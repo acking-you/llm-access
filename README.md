@@ -15,5 +15,5 @@ cargo clippy --workspace --all-targets --jobs 8 -- -D warnings
 
 Runtime credentials and production configuration are never committed.
 
-The workspace vendors the MIT-licensed `jieba-rs` source used by moderation so
-builds do not depend on an account-owned GitHub fork.
+The workspace pins the MIT-licensed `StaticFlow-AI/jieba-rs` snapshot used by
+moderation so builds do not depend on an account-owned GitHub fork.
