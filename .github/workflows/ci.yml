@@ -57,25 +57,19 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked --jobs 4 -- -D warnings
 
-      - name: Detect Neon CI credentials
-        id: neon-ci-credentials
+      - name: Validate Neon CI configuration
         env:
           NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
           NEON_PROJECT_ID: ${{ vars.NEON_PROJECT_ID }}
         run: |
-          if [ -n "$NEON_API_KEY" ] && [ -n "$NEON_PROJECT_ID" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-          fi
+          test -n "$NEON_API_KEY"
+          test -n "$NEON_PROJECT_ID"
 
       - name: Compute Neon branch expiration
-        if: steps.neon-ci-credentials.outputs.available == 'true'
         run: echo "NEON_BRANCH_EXPIRES_AT=$(date -u --date '+1 day' +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
 
       - name: Create Neon test branch
         id: create-neon-branch
-        if: steps.neon-ci-credentials.outputs.available == 'true'
         uses: neondatabase/create-branch-action@v6
         with:
           project_id: ${{ vars.NEON_PROJECT_ID }}
@@ -83,6 +77,7 @@ jobs:
           branch_name: ci-${{ github.run_id }}-${{ github.run_attempt }}
           database: llm_access_control
           role: llm_access_owner
+          branch_type: schema-only
           expires_at: ${{ env.NEON_BRANCH_EXPIRES_AT }}
 
       - name: Export Neon test database URL

@@ -15,5 +15,18 @@ cargo clippy --workspace --all-targets --jobs 8 -- -D warnings
 
 Runtime credentials and production configuration are never committed.
 
+## CI database
+
+The Rust CI job runs Postgres integration tests on a temporary, schema-only
+Neon branch. Configure these repository-level GitHub Actions values:
+
+- Secret `NEON_API_KEY`: a project-scoped Neon API key.
+- Variable `NEON_PROJECT_ID`: the Neon project that owns
+  `llm_access_control` and the `llm_access_owner` role.
+
+The workflow exports the temporary connection string as `TEST_POSTGRES_URL`,
+deletes the branch after the tests, and also sets a one-day expiration as a
+cleanup guard.
+
 The workspace pins the MIT-licensed `StaticFlow-AI/jieba-rs` snapshot used by
 moderation so builds do not depend on an account-owned GitHub fork.
