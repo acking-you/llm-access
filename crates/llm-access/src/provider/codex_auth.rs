@@ -1,0 +1,667 @@
+//! Codex upstream URL/version/session-header resolution + encrypted-reasoning
+//! retry.
+
+use axum::{
+    body::Bytes,
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use llm_access_codex::types::PreparedGatewayRequest;
+use llm_access_core::{provider::ProtocolFamily, store::AdminConfigStore};
+use serde_json::Value;
+
+use super::{
+    CodexAffinityRuntimeConfig, CodexAuthSnapshot, CodexDispatchRuntimeConfig,
+    CodexTurnMetadataHeader, CodexUpstreamSessionHeaders, DEFAULT_WIRE_ORIGINATOR,
+};
+
+pub fn normalized_codex_gateway_path(path: &str) -> Option<String> {
+    if is_native_codex_path(path) {
+        return Some(path.to_string());
+    }
+    let alias = path
+        .strip_prefix("/api/llm-gateway")
+        .or_else(|| path.strip_prefix("/api/codex-gateway"))
+        .or_else(|| path.strip_prefix("/api/llm-access"))?;
+    match alias {
+        "/models" | "/v1/models" => Some("/v1/models".to_string()),
+        "/chat/completions" | "/v1/chat/completions" => Some("/v1/chat/completions".to_string()),
+        "/responses" | "/v1/responses" => Some("/v1/responses".to_string()),
+        "/responses/compact" | "/v1/responses/compact" => Some("/v1/responses/compact".to_string()),
+        "/messages" | "/v1/messages" => Some("/v1/messages".to_string()),
+        value => {
+            let suffix = value.strip_prefix("/v1").unwrap_or(value);
+            let canonical = match suffix {
+                "/alpha/search"
+                | "/memories/trace_summarize"
+                | "/realtime/calls"
+                | "/live"
+                | "/files" => format!("/v1{suffix}"),
+                value if value.starts_with("/files/") && value.ends_with("/uploaded") => {
+                    format!("/v1{value}")
+                },
+                _ => return None,
+            };
+            if canonical.starts_with("/v1/files/") {
+                return is_file_finalize_path(&canonical).then_some(canonical);
+            }
+            Some(canonical)
+        },
+    }
+}
+
+fn is_native_codex_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/models"
+            | "/v1/messages"
+            | "/v1/chat/completions"
+            | "/v1/responses"
+            | "/v1/responses/compact"
+            | "/v1/alpha/search"
+            | "/v1/memories/trace_summarize"
+            | "/v1/realtime/calls"
+            | "/v1/live"
+            | "/v1/files"
+    ) || is_file_finalize_path(path)
+}
+
+fn is_file_finalize_path(path: &str) -> bool {
+    let Some(id) = path
+        .strip_prefix("/v1/files/")
+        .and_then(|value| value.strip_suffix("/uploaded"))
+    else {
+        return false;
+    };
+    !id.is_empty() && !id.contains('/')
+}
+pub fn codex_protocol_family_for_endpoint(endpoint: &str) -> ProtocolFamily {
+    if endpoint == "/v1/messages" || endpoint.starts_with("/v1/messages?") {
+        ProtocolFamily::Anthropic
+    } else {
+        ProtocolFamily::OpenAi
+    }
+}
+pub(crate) fn codex_upstream_base_url() -> String {
+    llm_access_codex::request::codex_upstream_base_url_from_env()
+}
+pub(crate) fn compute_codex_upstream_url(base: &str, path: &str) -> String {
+    llm_access_codex::request::compute_codex_upstream_url(base, path)
+}
+pub fn normalize_codex_client_version(raw: &str) -> Option<String> {
+    llm_access_codex::request::normalize_codex_client_version(raw)
+}
+pub(crate) fn resolve_codex_client_version(raw: Option<&str>) -> String {
+    raw.and_then(normalize_codex_client_version)
+        .unwrap_or_else(|| llm_access_core::store::DEFAULT_CODEX_CLIENT_VERSION.to_string())
+}
+fn resolve_codex_account_attempt_limit(raw: u64) -> usize {
+    usize::try_from(raw).unwrap_or(usize::MAX).max(1)
+}
+pub async fn load_codex_dispatch_runtime_config(
+    admin_config_store: &dyn AdminConfigStore,
+) -> Result<CodexDispatchRuntimeConfig, Response> {
+    match admin_config_store.get_admin_runtime_config().await {
+        Ok(config) => Ok(CodexDispatchRuntimeConfig {
+            client_version: resolve_codex_client_version(Some(&config.codex_client_version)),
+            account_attempt_limit: resolve_codex_account_attempt_limit(
+                config.account_failure_retry_limit,
+            ),
+            affinity: CodexAffinityRuntimeConfig::from_admin_config(&config),
+        }),
+        Err(_) => {
+            Err((StatusCode::INTERNAL_SERVER_ERROR, "runtime config store error").into_response())
+        },
+    }
+}
+pub fn codex_user_agent(client_version: &str) -> String {
+    llm_access_codex::request::codex_user_agent(client_version)
+}
+pub fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+}
+fn first_header_value(headers: &HeaderMap, names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| header_value(headers, name))
+        .and_then(normalize_explicit_codex_id)
+}
+fn normalize_explicit_codex_id(value: String) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control))
+        .then(|| value.to_string())
+}
+fn parse_codex_turn_metadata_header(headers: &HeaderMap) -> CodexTurnMetadataHeader {
+    let Some(raw) = header_value(headers, "x-codex-turn-metadata") else {
+        return CodexTurnMetadataHeader::default();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return CodexTurnMetadataHeader::default();
+    };
+    CodexTurnMetadataHeader {
+        session_id: json_string_field(&value, "session_id"),
+        thread_id: json_string_field(&value, "thread_id"),
+    }
+}
+fn json_string_field(value: &Value, name: &str) -> Option<String> {
+    value
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+}
+fn resolve_codex_upstream_session_headers(
+    request_headers: &HeaderMap,
+    prepared: Option<&PreparedGatewayRequest>,
+) -> CodexUpstreamSessionHeaders {
+    let metadata = parse_codex_turn_metadata_header(request_headers);
+    let session_id = prepared
+        .and_then(|request| request.upstream_session_id.clone())
+        .or_else(|| first_header_value(request_headers, &["session-id", "session_id"]))
+        .or_else(|| metadata.session_id.and_then(normalize_explicit_codex_id))
+        .or_else(|| prepared.and_then(|request| request.resolved_session_id.clone()));
+    let thread_id = first_header_value(request_headers, &["thread-id", "thread_id"])
+        .or_else(|| metadata.thread_id.and_then(normalize_explicit_codex_id));
+    let client_request_id = header_value(request_headers, "x-client-request-id")
+        .and_then(normalize_explicit_codex_id)
+        .or_else(|| thread_id.clone());
+
+    CodexUpstreamSessionHeaders {
+        session_id,
+        thread_id,
+        client_request_id,
+    }
+}
+
+pub(super) fn codex_websocket_upstream_headers(
+    request_headers: &HeaderMap,
+    auth: &CodexAuthSnapshot,
+    codex_client_version: &str,
+    responses_protocol: bool,
+    prepared: Option<&PreparedGatewayRequest>,
+) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let mut insert = |name: &'static str, value: String| {
+        if let Ok(value) = value.parse() {
+            headers.insert(name, value);
+        }
+    };
+    insert("authorization", format!("Bearer {}", auth.access_token));
+    insert(
+        "user-agent",
+        header_value(request_headers, header::USER_AGENT.as_str())
+            .unwrap_or_else(|| codex_user_agent(codex_client_version)),
+    );
+    insert(
+        "originator",
+        header_value(request_headers, "originator")
+            .unwrap_or_else(|| DEFAULT_WIRE_ORIGINATOR.to_string()),
+    );
+    insert("version", codex_client_version.to_string());
+    if responses_protocol && prepared.is_some_and(|request| request.use_responses_lite) {
+        insert("x-openai-internal-codex-responses-lite", "true".to_string());
+    }
+    let session_headers = resolve_codex_upstream_session_headers(request_headers, prepared);
+    if let Some(value) = session_headers.session_id {
+        insert("session-id", value.clone());
+        if responses_protocol && prepared.is_some() {
+            insert("conversation_id", value);
+        }
+    }
+    if let Some(value) = session_headers.thread_id {
+        insert("thread-id", value);
+    }
+    if let Some(value) = session_headers.client_request_id {
+        insert("x-client-request-id", value);
+    }
+    if let Some(value) = auth.account_id.clone() {
+        insert("chatgpt-account-id", value);
+    }
+    if auth.is_fedramp_account {
+        insert("x-openai-fedramp", "true".to_string());
+    }
+    for name in [
+        "x-codex-beta-features",
+        "x-codex-turn-state",
+        "x-codex-turn-metadata",
+        "x-codex-installation-id",
+        "x-codex-parent-thread-id",
+        "x-codex-window-id",
+        "x-openai-subagent",
+        "x-openai-memgen-request",
+        "x-responsesapi-include-timing-metrics",
+        "x-oai-attestation",
+        "traceparent",
+        "tracestate",
+        "baggage",
+    ] {
+        if let Some(value) = header_value(request_headers, name) {
+            insert(name, value);
+        }
+    }
+    let incoming_beta = header_value(request_headers, "openai-beta");
+    let beta = if responses_protocol
+        && !incoming_beta
+            .as_deref()
+            .is_some_and(|value| value.contains("responses_websockets="))
+    {
+        "responses_websockets=2026-02-06".to_string()
+    } else {
+        incoming_beta.unwrap_or_default()
+    };
+    if !beta.is_empty() {
+        insert("openai-beta", beta);
+    }
+    headers
+}
+pub fn is_codex_invalid_encrypted_content_response(status: StatusCode, bytes: &Bytes) -> bool {
+    if status != StatusCode::BAD_REQUEST {
+        return false;
+    }
+    if codex_error_code_from_bytes(bytes).as_deref() == Some("invalid_encrypted_content") {
+        return true;
+    }
+    std::str::from_utf8(bytes.as_ref())
+        .map(|body| body.contains("invalid_encrypted_content"))
+        .unwrap_or(false)
+}
+fn codex_error_code_from_bytes(bytes: &Bytes) -> Option<String> {
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .and_then(|value| codex_error_code_from_value(&value))
+}
+fn codex_error_code_from_value(value: &Value) -> Option<String> {
+    let error = value.get("error").unwrap_or(value);
+    if let Some(code) = json_string_field(error, "code") {
+        return Some(code);
+    }
+    let message = json_string_field(error, "message")?;
+    serde_json::from_str::<Value>(&message)
+        .ok()
+        .and_then(|nested| codex_error_code_from_value(&nested))
+}
+pub fn retry_codex_without_encrypted_reasoning(
+    prepared: &PreparedGatewayRequest,
+) -> Option<PreparedGatewayRequest> {
+    let mut value = serde_json::from_slice::<Value>(&prepared.request_body).ok()?;
+    let root = value.as_object_mut()?;
+    if !strip_codex_encrypted_reasoning_items(root) {
+        return None;
+    }
+    let request_body = Bytes::from(serde_json::to_vec(&value).ok()?);
+    let mut retry = prepared.clone();
+    retry.request_body = request_body;
+    Some(retry)
+}
+fn strip_codex_encrypted_reasoning_items(root: &mut serde_json::Map<String, Value>) -> bool {
+    let Some(input) = root.get_mut("input") else {
+        return false;
+    };
+    let mut remove_input = false;
+    let changed = match input {
+        Value::Array(items) => {
+            let mut changed = false;
+            let mut filtered = Vec::with_capacity(items.len());
+            for mut item in std::mem::take(items) {
+                let keep = sanitize_codex_encrypted_reasoning_item(&mut item, &mut changed);
+                if keep {
+                    filtered.push(item);
+                }
+            }
+            if changed {
+                if filtered.is_empty() {
+                    remove_input = true;
+                } else {
+                    *items = filtered;
+                }
+            }
+            changed
+        },
+        Value::Object(_) => {
+            let mut changed = false;
+            let keep = sanitize_codex_encrypted_reasoning_item(input, &mut changed);
+            if changed && !keep {
+                remove_input = true;
+            }
+            changed
+        },
+        _ => false,
+    };
+    if remove_input {
+        root.remove("input");
+    }
+    changed
+}
+fn sanitize_codex_encrypted_reasoning_item(item: &mut Value, changed: &mut bool) -> bool {
+    let Some(obj) = item.as_object_mut() else {
+        return true;
+    };
+    if obj.get("type").and_then(Value::as_str) != Some("reasoning") {
+        return true;
+    }
+    if obj.remove("encrypted_content").is_none() {
+        return true;
+    }
+    *changed = true;
+    obj.len() > 1
+}
+pub fn add_codex_upstream_headers(
+    mut upstream: reqwest::RequestBuilder,
+    request_headers: &HeaderMap,
+    prepared: &PreparedGatewayRequest,
+    auth: &CodexAuthSnapshot,
+    codex_client_version: &str,
+) -> reqwest::RequestBuilder {
+    let session_headers = resolve_codex_upstream_session_headers(request_headers, Some(prepared));
+    let incoming_turn_state = header_value(request_headers, "x-codex-turn-state");
+
+    upstream = upstream
+        .bearer_auth(&auth.access_token)
+        .header(
+            reqwest::header::ACCEPT,
+            if prepared.wants_stream || prepared.force_upstream_stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+        )
+        .header(
+            reqwest::header::USER_AGENT,
+            header_value(request_headers, header::USER_AGENT.as_str())
+                .unwrap_or_else(|| codex_user_agent(codex_client_version)),
+        )
+        .header(
+            reqwest::header::HeaderName::from_static("originator"),
+            header_value(request_headers, "originator")
+                .unwrap_or_else(|| DEFAULT_WIRE_ORIGINATOR.to_string()),
+        )
+        .header("version", codex_client_version);
+    if prepared.use_responses_lite {
+        upstream = upstream.header("x-openai-internal-codex-responses-lite", "true");
+    }
+    if !prepared.request_body.is_empty() {
+        upstream = upstream
+            .header(reqwest::header::CONTENT_TYPE, prepared.content_type.as_str())
+            .body(prepared.request_body.clone());
+    }
+    if let Some(client_request_id) = session_headers.client_request_id.as_deref() {
+        upstream = upstream.header("x-client-request-id", client_request_id);
+    }
+    if let Some(turn_state) = incoming_turn_state.as_deref() {
+        upstream = upstream.header("x-codex-turn-state", turn_state);
+    }
+    for header_name in [
+        "openai-beta",
+        "x-openai-subagent",
+        "x-codex-beta-features",
+        "x-codex-turn-metadata",
+        "x-codex-installation-id",
+        "x-codex-parent-thread-id",
+        "x-codex-window-id",
+        "x-openai-memgen-request",
+        "x-responsesapi-include-timing-metrics",
+        "x-oai-attestation",
+        "traceparent",
+        "tracestate",
+        "baggage",
+    ] {
+        if let Some(value) = header_value(request_headers, header_name) {
+            upstream = upstream.header(header_name, value);
+        }
+    }
+    if let Some(session_id) = session_headers.session_id.as_deref() {
+        upstream = upstream.header("session-id", session_id);
+    }
+    if let Some(thread_id) = session_headers.thread_id.as_deref() {
+        upstream = upstream.header("thread-id", thread_id);
+    }
+    if let Some(account_id) = auth.account_id.as_deref() {
+        upstream = upstream.header("chatgpt-account-id", account_id);
+    }
+    if auth.is_fedramp_account {
+        upstream = upstream.header("x-openai-fedramp", "true");
+    }
+    upstream
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::Bytes, http::Method};
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn upstream_headers_use_server_version_and_lite_profile() {
+        let mut headers = HeaderMap::new();
+        headers.insert("version", "0.1.0".parse().expect("header value"));
+        headers.insert(
+            "x-openai-internal-codex-responses-lite",
+            "false".parse().expect("header value"),
+        );
+        let prepared =
+            llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
+                "/v1/chat/completions",
+                "",
+                Method::POST,
+                &headers,
+                Bytes::from(
+                    json!({
+                        "model": "gpt-5.6-luna",
+                        "messages": [{"role": "user", "content": "hello"}]
+                    })
+                    .to_string(),
+                ),
+                1024 * 1024,
+                "0.144.1",
+            )
+            .expect("Luna request should normalize");
+        let auth = CodexAuthSnapshot {
+            access_token: "token".to_string(),
+            account_id: Some("account".to_string()),
+            is_fedramp_account: false,
+        };
+
+        let request = add_codex_upstream_headers(
+            reqwest::Client::new().post("https://example.com/responses"),
+            &headers,
+            &prepared,
+            &auth,
+            "0.144.1",
+        )
+        .build()
+        .expect("request should build");
+
+        assert_eq!(request.headers()["version"], "0.144.1");
+        assert_eq!(request.headers()["x-openai-internal-codex-responses-lite"], "true");
+    }
+
+    #[test]
+    fn standard_upstream_headers_omit_lite_identity() {
+        let headers = HeaderMap::new();
+        let prepared =
+            llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
+                "/v1/chat/completions",
+                "",
+                Method::POST,
+                &headers,
+                Bytes::from(
+                    json!({
+                        "model": "gpt-5.5",
+                        "messages": [{"role": "user", "content": "hello"}]
+                    })
+                    .to_string(),
+                ),
+                1024 * 1024,
+                "0.144.1",
+            )
+            .expect("standard request should normalize");
+        let auth = CodexAuthSnapshot {
+            access_token: "token".to_string(),
+            account_id: Some("account".to_string()),
+            is_fedramp_account: false,
+        };
+
+        let request = add_codex_upstream_headers(
+            reqwest::Client::new().post("https://example.com/responses"),
+            &headers,
+            &prepared,
+            &auth,
+            "0.144.1",
+        )
+        .build()
+        .expect("request should build");
+
+        assert_eq!(request.headers()["version"], "0.144.1");
+        assert!(request
+            .headers()
+            .get("x-openai-internal-codex-responses-lite")
+            .is_none());
+    }
+
+    #[test]
+    fn disabled_lite_feature_omits_lite_identity_for_luna() {
+        let headers = HeaderMap::new();
+        let prepared = llm_access_codex::request::prepare_gateway_request_from_bytes_with_policy(
+            "/v1/responses",
+            "",
+            Method::POST,
+            &headers,
+            Bytes::from(
+                json!({
+                    "model": "gpt-5.6-luna",
+                    "input": [{"role": "user", "content": "hello"}],
+                    "stream": true
+                })
+                .to_string(),
+            ),
+            1024 * 1024,
+            llm_access_codex::request::CodexRequestPolicy {
+                client_version: "0.144.1",
+                responses_lite_enabled: false,
+            },
+        )
+        .expect("disabled Lite request should normalize");
+        let auth = CodexAuthSnapshot {
+            access_token: "token".to_string(),
+            account_id: Some("account".to_string()),
+            is_fedramp_account: false,
+        };
+
+        let request = add_codex_upstream_headers(
+            reqwest::Client::new().post("https://example.com/responses"),
+            &headers,
+            &prepared,
+            &auth,
+            "0.144.1",
+        )
+        .build()
+        .expect("request should build");
+
+        assert!(request
+            .headers()
+            .get("x-openai-internal-codex-responses-lite")
+            .is_none());
+    }
+
+    #[test]
+    fn websocket_headers_use_cpa_upstream_session_identity() {
+        let headers = HeaderMap::new();
+        let mut prepared =
+            llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
+                "/v1/responses",
+                "",
+                Method::POST,
+                &headers,
+                Bytes::from(
+                    json!({
+                        "model": "gpt-5.5",
+                        "input": [{
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "hello"}]
+                        }],
+                        "stream": true
+                    })
+                    .to_string(),
+                ),
+                1024 * 1024,
+                "0.146.0",
+            )
+            .expect("responses request should normalize");
+        llm_access_codex::request::apply_cpa_request_identity(&mut prepared, "caller-a", &headers)
+            .expect("CPA identity");
+        let session_id = prepared
+            .upstream_session_id
+            .as_deref()
+            .expect("upstream session");
+        let auth = CodexAuthSnapshot {
+            access_token: "token".to_string(),
+            account_id: Some("account".to_string()),
+            is_fedramp_account: false,
+        };
+
+        let upstream =
+            codex_websocket_upstream_headers(&headers, &auth, "0.146.0", true, Some(&prepared));
+
+        assert_eq!(
+            upstream
+                .get("session-id")
+                .and_then(|value| value.to_str().ok()),
+            Some(session_id)
+        );
+        assert_eq!(
+            upstream
+                .get("conversation_id")
+                .and_then(|value| value.to_str().ok()),
+            Some(session_id)
+        );
+        assert!(upstream
+            .get("x-openai-internal-codex-responses-lite")
+            .is_none());
+    }
+
+    #[test]
+    fn websocket_headers_include_lite_identity_from_prepared_request() {
+        let headers = HeaderMap::new();
+        let prepared =
+            llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
+                "/v1/responses",
+                "",
+                Method::POST,
+                &headers,
+                Bytes::from(
+                    json!({
+                        "model": "gpt-5.6-terra",
+                        "input": [{"role": "user", "content": "hello"}],
+                        "stream": true
+                    })
+                    .to_string(),
+                ),
+                1024 * 1024,
+                "0.146.0",
+            )
+            .expect("Lite responses request should normalize");
+        let auth = CodexAuthSnapshot {
+            access_token: "token".to_string(),
+            account_id: Some("account".to_string()),
+            is_fedramp_account: false,
+        };
+
+        let upstream =
+            codex_websocket_upstream_headers(&headers, &auth, "0.146.0", true, Some(&prepared));
+
+        assert_eq!(
+            upstream
+                .get("x-openai-internal-codex-responses-lite")
+                .and_then(|value| value.to_str().ok()),
+            Some("true")
+        );
+    }
+}

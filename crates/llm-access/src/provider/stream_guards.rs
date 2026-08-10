@@ -1,0 +1,1875 @@
+//! Codex/Kiro stream record guards and Kiro upstream stream relay.
+
+use std::time::Instant;
+
+use async_stream::stream;
+use axum::{
+    body::{Body, Bytes},
+    http::{header, StatusCode},
+    response::Response,
+};
+use futures_util::StreamExt;
+use llm_access_kiro::{
+    anthropic::stream::{
+        resolve_input_tokens_with_threshold, SseEvent, StreamContext, ThinkingSignatureContext,
+    },
+    cache_sim::AnchorTokenCounts,
+    parser::decoder::EventStreamDecoder,
+    wire::{Event, RefusalDetails},
+};
+
+use super::{
+    codex_sse::{missing_codex_usage, record_codex_usage},
+    errors::{
+        anthropic_json_error, anthropic_json_error_body,
+        kiro_events_contain_content_length_exceeded, kiro_prompt_too_long_message,
+        randomized_same_account_retry_delay, SameAccountRetryReason,
+    },
+    kiro_dispatch::{
+        call_kiro_generate_for_route, is_invalid_kiro_thinking_signature,
+        prepare_kiro_policy_fallback_request, prepare_kiro_stream_response_for_route,
+        strip_kiro_reasoning_content, KiroStreamPrepareContext,
+    },
+    kiro_error::kiro_json_error,
+    kiro_model::decode_kiro_events_from_bytes,
+    kiro_policy::{kiro_refusal_message, record_kiro_upstream_refusal, KiroRefusalRecord},
+    kiro_usage::{
+        anthropic_usage_json_from_summary_with_policy, build_kiro_usage_summary, record_kiro_usage,
+    },
+    usage_meta::{
+        capture_client_request_body_json, capture_error_body, capture_error_bytes,
+        capture_error_message, capture_upstream_request_body_json,
+    },
+    CodexStreamRecordGuard, KiroPeekedStream, KiroPolicyFallbackPlan, KiroResponseContext,
+    KiroStreamRecordGuard, KiroUsageInputs, KiroUsageRecord, KiroUsageSummary, StreamRecordState,
+};
+
+fn record_kiro_policy_fallback_attempt(
+    meta: &mut super::ProviderUsageMetadata,
+    fallback: &super::KiroPolicyFallbackRequest,
+    refusal: &llm_access_kiro::wire::RefusalDetails,
+) {
+    let mut diagnostics = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    diagnostics.insert(
+        "kiro_policy_fallback".to_string(),
+        serde_json::json!({
+            "triggered": true,
+            "source_model": fallback.source_model,
+            "configured_model": fallback.configured_model,
+            "target_model": fallback.model,
+            "trigger_category": refusal.category,
+            "upstream_recommended_model": refusal.recommended_model,
+            "result": "retrying",
+        }),
+    );
+    meta.routing_diagnostics_json = Some(serde_json::Value::Object(diagnostics).to_string());
+    meta.record_same_account_retry(
+        SameAccountRetryReason::PolicyModelFallback,
+        std::time::Duration::ZERO,
+    );
+}
+
+fn finish_kiro_policy_fallback_diagnostics(
+    meta: &mut super::ProviderUsageMetadata,
+    result: &str,
+    failure_status: Option<StatusCode>,
+) {
+    let Some(mut diagnostics) = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+        .and_then(|value| value.as_object().cloned())
+    else {
+        return;
+    };
+    let Some(fallback) = diagnostics
+        .get_mut("kiro_policy_fallback")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    fallback.insert("result".to_string(), serde_json::json!(result));
+    if let Some(status) = failure_status {
+        fallback.insert("failure_status".to_string(), serde_json::json!(status.as_u16()));
+    }
+    meta.routing_diagnostics_json = Some(serde_json::Value::Object(diagnostics).to_string());
+}
+
+fn record_kiro_policy_fallback_prepare_failure(
+    meta: &mut super::ProviderUsageMetadata,
+    plan: &KiroPolicyFallbackPlan,
+    refusal: &llm_access_kiro::wire::RefusalDetails,
+    message: &str,
+) {
+    meta.capture_error_class("kiro_policy_fallback_prepare_failed");
+    let mut diagnostics = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    diagnostics.insert(
+        "kiro_policy_fallback".to_string(),
+        serde_json::json!({
+            "triggered": true,
+            "source_model": plan.source_model,
+            "configured_model": plan.configured_model,
+            "trigger_category": refusal.category,
+            "upstream_recommended_model": refusal.recommended_model,
+            "result": "failed",
+            "failure_stage": "prepare",
+            "failure_status": StatusCode::BAD_GATEWAY.as_u16(),
+            "failure_message": message,
+        }),
+    );
+    meta.routing_diagnostics_json = Some(serde_json::Value::Object(diagnostics).to_string());
+}
+
+fn kiro_sse_error(error_type: &str, message: &str) -> SseEvent {
+    SseEvent::new(
+        "error",
+        serde_json::json!({
+            "type": "error",
+            "error": {"type": error_type, "message": message},
+        }),
+    )
+}
+
+fn kiro_runtime_failure_message(code: &str, message: &str) -> String {
+    let message = message.trim();
+    if message.is_empty() {
+        format!("AWS Bedrock Runtime stream failed: {code}")
+    } else {
+        format!("AWS Bedrock Runtime stream failed ({code}): {message}")
+    }
+}
+
+fn capture_kiro_runtime_response_diagnostics(
+    meta: &mut super::ProviderUsageMetadata,
+    stream_ctx: &StreamContext,
+) {
+    let code_reference_count = stream_ctx.code_reference_count();
+    let terminal_metadata_observed = stream_ctx.upstream_stop_reason_observed();
+    if code_reference_count == 0 && !terminal_metadata_observed {
+        return;
+    }
+    let mut diagnostics = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    diagnostics.insert(
+        "kiro_runtime_response".to_string(),
+        serde_json::json!({
+            "terminal_metadata_observed": terminal_metadata_observed,
+            "code_reference_count": code_reference_count,
+        }),
+    );
+    meta.routing_diagnostics_json = Some(serde_json::Value::Object(diagnostics).to_string());
+}
+
+impl CodexStreamRecordGuard {
+    pub(super) fn observe_chunk(&mut self, bytes: &Bytes, event_type: Option<&str>) {
+        self.usage_meta
+            .observe_stream_write(bytes.len(), event_type);
+    }
+
+    pub(super) fn mark_upstream_failure(
+        &mut self,
+        status: StatusCode,
+        message: &str,
+        body: &Bytes,
+    ) {
+        self.status = status;
+        self.state = StreamRecordState::InternalFailure;
+        if body.is_empty() {
+            capture_error_message(&mut self.usage_meta, message);
+        } else {
+            capture_error_bytes(&mut self.usage_meta, body);
+            capture_error_message(&mut self.usage_meta, message);
+        }
+    }
+
+    pub(super) async fn finish_success(mut self) {
+        self.usage_meta.mark_post_headers_body();
+        self.usage_meta.mark_stream_completed_cleanly();
+        let usage = self
+            .usage_collector
+            .usage
+            .clone()
+            .unwrap_or_else(missing_codex_usage);
+        if let Err(err) = record_codex_usage(
+            self.control_store.as_ref(),
+            &self.key,
+            &self.prepared,
+            self.status,
+            &self.route,
+            usage,
+            &self.usage_meta,
+        )
+        .await
+        {
+            tracing::warn!(
+                key_id = %self.key.key_id,
+                account = %self.route.account_name,
+                error = %err,
+                "failed to record codex stream usage"
+            );
+        }
+        self.record_committed = true;
+    }
+}
+impl Drop for CodexStreamRecordGuard {
+    fn drop(&mut self) {
+        if self.record_committed {
+            return;
+        }
+        match self.state {
+            StreamRecordState::Pending => self.usage_meta.mark_downstream_disconnect(),
+            StreamRecordState::InternalFailure => self.usage_meta.mark_stream_internal_incomplete(),
+        }
+        let control_store = self.control_store.clone();
+        let key = self.key.clone();
+        let prepared = self.prepared.clone();
+        let route = self.route.clone();
+        let status = self.status;
+        let usage = self
+            .usage_collector
+            .usage
+            .clone()
+            .unwrap_or_else(missing_codex_usage);
+        let meta = self.usage_meta.clone();
+        tokio::spawn(async move {
+            if let Err(err) = record_codex_usage(
+                control_store.as_ref(),
+                &key,
+                &prepared,
+                status,
+                &route,
+                usage,
+                &meta,
+            )
+            .await
+            {
+                tracing::warn!(
+                    key_id = %key.key_id,
+                    account = %route.account_name,
+                    error = %err,
+                    "failed to record incomplete codex stream usage"
+                );
+            }
+        });
+        self.record_committed = true;
+    }
+}
+impl KiroStreamRecordGuard {
+    pub(super) fn observe_chunk(&mut self, bytes: &Bytes, event_type: Option<&str>) {
+        self.usage_meta
+            .observe_stream_write(bytes.len(), event_type);
+    }
+
+    pub(super) fn mark_internal_failure(&mut self) {
+        self.state = StreamRecordState::InternalFailure;
+    }
+
+    fn current_usage_summary(&self) -> KiroUsageSummary {
+        let (_resolved_input_tokens, output_tokens) = self.stream_ctx.final_usage();
+        let (credit_usage, credit_usage_missing) = self.stream_ctx.final_credit_usage();
+        build_kiro_usage_summary(
+            &self.model,
+            KiroUsageInputs {
+                request_input_tokens: self.stream_ctx.request_input_tokens(),
+                context_input_tokens: self.stream_ctx.context_input_tokens(),
+                context_usage_min_request_tokens: self.route.context_usage_min_request_tokens,
+                output_tokens,
+                credit_usage,
+                credit_usage_missing,
+                cache_estimation_enabled: self.route.cache_estimation_enabled,
+                upstream_token_usage: self.stream_ctx.upstream_token_usage(),
+            },
+            &self.cache_ctx,
+        )
+    }
+
+    pub(super) async fn finish_success(mut self, usage: KiroUsageSummary) {
+        self.usage_meta.mark_stream_completed_cleanly();
+        if let Err(err) = record_kiro_usage(KiroUsageRecord {
+            control_store: self.control_store.as_ref(),
+            key: &self.key,
+            route: &self.route,
+            endpoint: &self.endpoint,
+            model: &self.model,
+            status: self.status,
+            usage,
+            cache_ctx: &self.cache_ctx,
+            meta: &self.usage_meta,
+        })
+        .await
+        {
+            tracing::warn!(
+                key_id = %self.key.key_id,
+                account = %self.route.account_name,
+                error = %err,
+                "failed to record kiro stream usage"
+            );
+        }
+        self.record_committed = true;
+    }
+
+    pub(super) async fn finish_failure(mut self, usage: KiroUsageSummary) {
+        self.usage_meta.mark_stream_finish();
+        if let Err(err) = record_kiro_usage(KiroUsageRecord {
+            control_store: self.control_store.as_ref(),
+            key: &self.key,
+            route: &self.route,
+            endpoint: &self.endpoint,
+            model: &self.model,
+            status: self.status,
+            usage,
+            cache_ctx: &self.cache_ctx,
+            meta: &self.usage_meta,
+        })
+        .await
+        {
+            tracing::warn!(
+                key_id = %self.key.key_id,
+                account = %self.route.account_name,
+                error = %err,
+                "failed to record Kiro stream failure usage"
+            );
+        }
+        self.record_committed = true;
+    }
+}
+impl Drop for KiroStreamRecordGuard {
+    fn drop(&mut self) {
+        if self.record_committed {
+            return;
+        }
+        match self.state {
+            StreamRecordState::Pending => self.usage_meta.mark_downstream_disconnect(),
+            StreamRecordState::InternalFailure => self.usage_meta.mark_stream_internal_incomplete(),
+        }
+        let control_store = self.control_store.clone();
+        let key = self.key.clone();
+        let route = self.route.clone();
+        let endpoint = self.endpoint.clone();
+        let model = self.model.clone();
+        let status = self.status;
+        let cache_ctx = self.cache_ctx.clone();
+        let usage = self.current_usage_summary();
+        let meta = self.usage_meta.clone();
+        tokio::spawn(async move {
+            if let Err(err) = record_kiro_usage(KiroUsageRecord {
+                control_store: control_store.as_ref(),
+                key: &key,
+                route: &route,
+                endpoint: &endpoint,
+                model: &model,
+                status,
+                usage,
+                cache_ctx: &cache_ctx,
+                meta: &meta,
+            })
+            .await
+            {
+                tracing::warn!(
+                    key_id = %key.key_id,
+                    account = %route.account_name,
+                    error = %err,
+                    "failed to record incomplete kiro stream usage"
+                );
+            }
+        });
+        self.record_committed = true;
+    }
+}
+enum KiroInitialStreamOutcome {
+    Refusal(RefusalDetails),
+    Failure(String),
+}
+
+fn kiro_initial_stream_outcome(bytes: &[u8]) -> Result<Option<KiroInitialStreamOutcome>, String> {
+    let events = decode_kiro_events_from_bytes(bytes)?;
+    let refusal = events.iter().find_map(|event| match event {
+        Event::Metadata(metadata) => metadata
+            .stop_details
+            .as_ref()
+            .and_then(|details| details.refusal.clone()),
+        _ => None,
+    });
+    if let Some(refusal) = refusal {
+        return Ok(Some(KiroInitialStreamOutcome::Refusal(refusal)));
+    }
+    let failure = events.iter().find_map(|event| match event {
+        Event::Error {
+            error_code,
+            error_message,
+        } => Some(kiro_runtime_failure_message(error_code, error_message)),
+        Event::Exception {
+            exception_type,
+            message,
+        } => Some(kiro_runtime_failure_message(exception_type, message)),
+        _ => None,
+    });
+    Ok(failure
+        .filter(|message| !is_invalid_kiro_thinking_signature(message))
+        .map(KiroInitialStreamOutcome::Failure))
+}
+
+async fn record_kiro_pre_response_stream_failure(
+    ctx: &mut KiroResponseContext,
+    status: StatusCode,
+) {
+    ctx.usage_meta.mark_stream_finish();
+    let usage = build_kiro_usage_summary(
+        &ctx.model,
+        KiroUsageInputs {
+            request_input_tokens: ctx.request_input_tokens,
+            context_input_tokens: None,
+            context_usage_min_request_tokens: ctx.route.context_usage_min_request_tokens,
+            output_tokens: 0,
+            credit_usage: None,
+            credit_usage_missing: true,
+            cache_estimation_enabled: false,
+            upstream_token_usage: None,
+        },
+        &ctx.cache_ctx,
+    );
+    if let Err(err) = record_kiro_usage(KiroUsageRecord {
+        control_store: ctx.control_store.as_ref(),
+        key: &ctx.key,
+        route: &ctx.route,
+        endpoint: &ctx.public_path,
+        model: &ctx.model,
+        status,
+        usage,
+        cache_ctx: &ctx.cache_ctx,
+        meta: &ctx.usage_meta,
+    })
+    .await
+    {
+        tracing::error!(
+            status = status.as_u16(),
+            error = %err,
+            "failed to record Kiro stream failure before response headers"
+        );
+    }
+}
+
+pub async fn stream_kiro_upstream_response(
+    mut response: KiroPeekedStream,
+    mut ctx: KiroResponseContext,
+) -> Response {
+    let mut initial_policy_fallback_attempted = false;
+    loop {
+        let outcome = match kiro_initial_stream_outcome(&response.buffered_prefix) {
+            Ok(outcome) => outcome,
+            Err(message) => {
+                let status = StatusCode::BAD_GATEWAY;
+                if initial_policy_fallback_attempted {
+                    finish_kiro_policy_fallback_diagnostics(
+                        &mut ctx.usage_meta,
+                        "failed",
+                        Some(status),
+                    );
+                }
+                capture_client_request_body_json(&mut ctx.usage_meta, &ctx.client_request_body);
+                capture_upstream_request_body_json(&mut ctx.usage_meta, &ctx.upstream_request_body);
+                capture_error_message(&mut ctx.usage_meta, &message);
+                capture_error_body(
+                    &mut ctx.usage_meta,
+                    &anthropic_json_error_body("api_error", &message),
+                );
+                record_kiro_pre_response_stream_failure(&mut ctx, status).await;
+                return kiro_json_error(status, "api_error", &message);
+            },
+        };
+        let Some(outcome) = outcome else {
+            break;
+        };
+        let refusal = match outcome {
+            KiroInitialStreamOutcome::Refusal(refusal) => refusal,
+            KiroInitialStreamOutcome::Failure(message) => {
+                let status = StatusCode::BAD_GATEWAY;
+                if initial_policy_fallback_attempted {
+                    finish_kiro_policy_fallback_diagnostics(
+                        &mut ctx.usage_meta,
+                        "failed",
+                        Some(status),
+                    );
+                }
+                capture_client_request_body_json(&mut ctx.usage_meta, &ctx.client_request_body);
+                capture_upstream_request_body_json(&mut ctx.usage_meta, &ctx.upstream_request_body);
+                capture_error_message(&mut ctx.usage_meta, &message);
+                capture_error_body(
+                    &mut ctx.usage_meta,
+                    &anthropic_json_error_body("api_error", &message),
+                );
+                record_kiro_pre_response_stream_failure(&mut ctx, status).await;
+                return kiro_json_error(status, "api_error", &message);
+            },
+        };
+
+        if let Some(plan) = ctx.policy_fallback.take() {
+            let fallback = match prepare_kiro_policy_fallback_request(
+                &plan,
+                &ctx.route,
+                ctx.route_store.as_ref(),
+                ctx.kiro_cache_simulator.as_ref(),
+            )
+            .await
+            {
+                Ok(fallback) => fallback,
+                Err(message) => {
+                    let status = StatusCode::BAD_GATEWAY;
+                    record_kiro_policy_fallback_prepare_failure(
+                        &mut ctx.usage_meta,
+                        &plan,
+                        &refusal,
+                        &message,
+                    );
+                    capture_client_request_body_json(&mut ctx.usage_meta, &ctx.client_request_body);
+                    capture_upstream_request_body_json(
+                        &mut ctx.usage_meta,
+                        &ctx.upstream_request_body,
+                    );
+                    capture_error_message(&mut ctx.usage_meta, &message);
+                    capture_error_body(
+                        &mut ctx.usage_meta,
+                        &anthropic_json_error_body("api_error", &message),
+                    );
+                    record_kiro_pre_response_stream_failure(&mut ctx, status).await;
+                    return kiro_json_error(status, "api_error", &message);
+                },
+            };
+            if let Some(fallback) = fallback {
+                record_kiro_policy_fallback_attempt(&mut ctx.usage_meta, &fallback, &refusal);
+                if ctx.route.full_request_logging_enabled {
+                    capture_upstream_request_body_json(
+                        &mut ctx.usage_meta,
+                        &fallback.upstream_request_body,
+                    );
+                }
+                let fallback_response = match call_kiro_generate_for_route(
+                    &ctx.route,
+                    ctx.route_store.as_ref(),
+                    ctx.rpm_limiter.as_ref(),
+                    ctx.upstream_url.clone(),
+                    &fallback.upstream_request_body,
+                )
+                .await
+                {
+                    Ok(response) => response,
+                    Err(failure) => {
+                        let status = StatusCode::BAD_GATEWAY;
+                        let message = "AWS Bedrock Runtime policy fallback request failed";
+                        ctx.model = fallback.model;
+                        ctx.cache_ctx = fallback.cache_ctx;
+                        ctx.upstream_request_body = fallback.upstream_request_body;
+                        finish_kiro_policy_fallback_diagnostics(
+                            &mut ctx.usage_meta,
+                            "failed",
+                            Some(failure.status),
+                        );
+                        capture_error_message(&mut ctx.usage_meta, message);
+                        capture_error_bytes(&mut ctx.usage_meta, &failure.body);
+                        record_kiro_pre_response_stream_failure(&mut ctx, status).await;
+                        return kiro_json_error(status, "api_error", message);
+                    },
+                };
+                let fallback_stream = match prepare_kiro_stream_response_for_route(
+                    fallback_response,
+                    &ctx.route,
+                    KiroStreamPrepareContext {
+                        route_store: ctx.route_store.as_ref(),
+                        rpm_limiter: ctx.rpm_limiter.as_ref(),
+                        upstream_url: &ctx.upstream_url,
+                        request_body: &fallback.upstream_request_body,
+                        usage_meta: &mut ctx.usage_meta,
+                        model: &fallback.model,
+                        request_input_tokens: ctx.request_input_tokens,
+                        empty_response_retry_enabled: fallback.empty_response_retry_enabled,
+                    },
+                )
+                .await
+                {
+                    Ok(response) => response,
+                    Err(failure) => {
+                        let status = StatusCode::BAD_GATEWAY;
+                        let message =
+                            "AWS Bedrock Runtime policy fallback returned no usable stream";
+                        ctx.model = fallback.model;
+                        ctx.cache_ctx = fallback.cache_ctx;
+                        ctx.upstream_request_body = fallback.upstream_request_body;
+                        finish_kiro_policy_fallback_diagnostics(
+                            &mut ctx.usage_meta,
+                            "failed",
+                            Some(failure.status),
+                        );
+                        capture_error_message(&mut ctx.usage_meta, message);
+                        capture_error_bytes(&mut ctx.usage_meta, &failure.body);
+                        record_kiro_pre_response_stream_failure(&mut ctx, status).await;
+                        return kiro_json_error(status, "api_error", message);
+                    },
+                };
+                ctx.model = fallback.model;
+                ctx.upstream_request_body = fallback.upstream_request_body;
+                ctx.cache_ctx = fallback.cache_ctx;
+                ctx.thinking_enabled = fallback.thinking_enabled;
+                ctx.hidden_thinking_enabled = fallback.hidden_thinking_enabled;
+                ctx.tool_name_map = fallback.tool_name_map;
+                ctx.structured_output_tool_name = fallback.structured_output_tool_name;
+                ctx.response_identity = fallback.response_identity;
+                ctx.private_prompt_safety_enabled = fallback.private_prompt_safety_enabled;
+                ctx.empty_response_retry_enabled = fallback.empty_response_retry_enabled;
+                ctx.truncated_response_retry_enabled = fallback.truncated_response_retry_enabled;
+                initial_policy_fallback_attempted = true;
+                response = fallback_stream;
+                continue;
+            }
+        }
+
+        if initial_policy_fallback_attempted {
+            finish_kiro_policy_fallback_diagnostics(
+                &mut ctx.usage_meta,
+                "refused",
+                Some(StatusCode::FORBIDDEN),
+            );
+        }
+        let review_id = record_kiro_upstream_refusal(&ctx.moderation_gate, KiroRefusalRecord {
+            key: &ctx.key,
+            session_id: ctx.moderation_session_id.as_deref(),
+            endpoint: &ctx.public_path,
+            model: &ctx.model,
+            meta: &ctx.usage_meta,
+            request_body: &ctx.client_request_body,
+            refusal: &refusal,
+        });
+        let message = kiro_refusal_message(&refusal, review_id.as_deref());
+        let status = StatusCode::FORBIDDEN;
+        ctx.usage_meta.mark_session_blocked();
+        capture_error_message(&mut ctx.usage_meta, &message);
+        capture_error_body(
+            &mut ctx.usage_meta,
+            &anthropic_json_error_body("permission_error", &message),
+        );
+        record_kiro_pre_response_stream_failure(&mut ctx, status).await;
+        return kiro_json_error(status, "permission_error", &message);
+    }
+
+    let status = response.status;
+    let body_stream = stream! {
+        let KiroResponseContext {
+            key,
+            route,
+            public_path,
+            model,
+            request_input_tokens,
+            thinking_enabled,
+            hidden_thinking_enabled,
+            protected_thinking_signature_secret,
+            tool_name_map,
+            structured_output_tool_name,
+            response_identity,
+            private_prompt_safety_enabled,
+            empty_response_retry_enabled,
+            truncated_response_retry_enabled,
+            moderation_gate,
+            moderation_session_id,
+            client_request_body,
+            route_store,
+            rpm_limiter,
+            upstream_url,
+            upstream_request_body,
+            cache_ctx,
+            policy_fallback,
+            control_store,
+            kiro_cache_simulator,
+            usage_meta,
+            affinity_update,
+            _key_permit,
+            _account_permit,
+        } = ctx;
+        let stream_model = model.clone();
+        let thinking_signature_context = protected_thinking_signature_secret
+            .clone()
+            .map(|secret| ThinkingSignatureContext::new(key.key_id.clone(), secret));
+        let context_usage_min_request_tokens = route.context_usage_min_request_tokens;
+        let mut guard = KiroStreamRecordGuard {
+            control_store,
+            key,
+            route,
+            endpoint: public_path,
+            model,
+            status,
+            cache_ctx,
+            usage_meta,
+            stream_ctx: StreamContext::new_with_thinking_visibility(
+                &stream_model,
+                request_input_tokens,
+                thinking_enabled,
+                hidden_thinking_enabled,
+                tool_name_map,
+                structured_output_tool_name,
+            )
+            .with_context_usage_min_request_tokens(context_usage_min_request_tokens)
+            .with_thinking_signature_context(thinking_signature_context)
+            .with_private_prompt_safety_enabled(private_prompt_safety_enabled)
+            .with_response_identity(response_identity),
+            state: StreamRecordState::Pending,
+            record_committed: false,
+        };
+        let mut initial_events_sent = false;
+        let mut upstream_response = Some(response);
+        let mut retry_request_body = upstream_request_body.to_vec();
+        let mut truncated_retry_count = 0usize;
+        let mut invalid_signature_retried = false;
+        let mut policy_fallback = policy_fallback;
+        let mut policy_fallback_attempted = initial_policy_fallback_attempted;
+        let mut empty_response_retry_enabled = empty_response_retry_enabled;
+        let mut truncated_response_retry_enabled = truncated_response_retry_enabled;
+        let mut model_attempt_base = 0usize;
+        'attempts: for attempt in 0..6usize {
+            let content_chars_before = guard.stream_ctx.upstream_assistant_content_chars();
+            let tool_use_count_before = guard.stream_ctx.upstream_tool_use_count();
+            let reasoning_event_count_before = guard.stream_ctx.upstream_reasoning_event_count();
+            let response = upstream_response
+                .take()
+                .expect("Kiro stream attempt must have a response");
+            let mut body_stream = futures_util::stream::once(async move {
+                Ok(response.buffered_prefix)
+            })
+            .chain(response.remaining)
+            .boxed();
+            let mut decoder = EventStreamDecoder::new();
+            'read_attempt: while let Some(chunk_result) = body_stream.next().await {
+                let chunk = match chunk_result {
+                    Ok(chunk) => chunk,
+                    Err(err) => {
+                        guard.mark_internal_failure();
+                        yield Err(std::io::Error::other(format!("failed to read kiro upstream stream: {err}")));
+                        return;
+                    },
+                };
+                if let Err(err) = decoder.feed(&chunk) {
+                    guard.mark_internal_failure();
+                    yield Err(std::io::Error::other(format!("failed to decode kiro event bytes: {err}")));
+                    return;
+                }
+                for frame in decoder.decode_iter() {
+                    let frame = match frame {
+                        Ok(frame) => frame,
+                        Err(err) => {
+                            guard.mark_internal_failure();
+                            yield Err(std::io::Error::other(format!("failed to decode kiro event frame: {err}")));
+                            return;
+                        },
+                    };
+                    let event = match Event::from_frame(frame) {
+                        Ok(event) => event,
+                        Err(err) => {
+                            guard.mark_internal_failure();
+                            yield Err(std::io::Error::other(format!("failed to parse kiro event: {err}")));
+                            return;
+                        },
+                    };
+                    if !initial_events_sent
+                        && matches!(
+                            event,
+                            Event::AssistantResponse(_)
+                                | Event::ReasoningContent(_)
+                                | Event::ToolUse(_)
+                        )
+                    {
+                        for initial_event in guard.stream_ctx.generate_initial_events() {
+                            let bytes = Bytes::from(initial_event.to_sse_string());
+                            guard.observe_chunk(&bytes, Some(initial_event.event.as_str()));
+                            yield Ok::<Bytes, std::io::Error>(bytes);
+                        }
+                        initial_events_sent = true;
+                    }
+                    let translated = guard.stream_ctx.process_kiro_event(&event);
+                    if guard.stream_ctx.upstream_failure().is_some() {
+                        break 'read_attempt;
+                    }
+                    if let Some(refusal) = guard.stream_ctx.refusal_details().cloned() {
+                        if !initial_events_sent {
+                            if let Some(plan) = policy_fallback.take() {
+                                let fallback = match prepare_kiro_policy_fallback_request(
+                                    &plan,
+                                    &guard.route,
+                                    route_store.as_ref(),
+                                    kiro_cache_simulator.as_ref(),
+                                )
+                                .await
+                                {
+                                    Ok(fallback) => fallback,
+                                    Err(message) => {
+                                        let status = StatusCode::BAD_GATEWAY;
+                                        record_kiro_policy_fallback_prepare_failure(
+                                            &mut guard.usage_meta,
+                                            &plan,
+                                            &refusal,
+                                            &message,
+                                        );
+                                        guard.status = status;
+                                        capture_client_request_body_json(
+                                            &mut guard.usage_meta,
+                                            &client_request_body,
+                                        );
+                                        capture_upstream_request_body_json(
+                                            &mut guard.usage_meta,
+                                            &upstream_request_body,
+                                        );
+                                        capture_error_message(&mut guard.usage_meta, &message);
+                                        capture_error_body(
+                                            &mut guard.usage_meta,
+                                            &anthropic_json_error_body("api_error", &message),
+                                        );
+                                        let error_event = kiro_sse_error("api_error", &message);
+                                        let bytes = Bytes::from(error_event.to_sse_string());
+                                        guard.observe_chunk(
+                                            &bytes,
+                                            Some(error_event.event.as_str()),
+                                        );
+                                        yield Ok::<Bytes, std::io::Error>(bytes);
+                                        let usage = guard.current_usage_summary();
+                                        guard.finish_failure(usage).await;
+                                        return;
+                                    },
+                                };
+                                if let Some(fallback) = fallback {
+                                    record_kiro_policy_fallback_attempt(
+                                    &mut guard.usage_meta,
+                                    &fallback,
+                                    &refusal,
+                                );
+                                if guard.route.full_request_logging_enabled {
+                                    capture_upstream_request_body_json(
+                                        &mut guard.usage_meta,
+                                        &fallback.upstream_request_body,
+                                    );
+                                }
+                                let fallback_response = match call_kiro_generate_for_route(
+                                    &guard.route,
+                                    route_store.as_ref(),
+                                    rpm_limiter.as_ref(),
+                                    upstream_url.clone(),
+                                    &fallback.upstream_request_body,
+                                )
+                                .await
+                                {
+                                    Ok(response) => response,
+                                    Err(failure) => {
+                                        let message =
+                                            "AWS Bedrock Runtime policy fallback request failed";
+                                        guard.model = fallback.model.clone();
+                                        guard.cache_ctx = fallback.cache_ctx;
+                                        guard.status = StatusCode::BAD_GATEWAY;
+                                        finish_kiro_policy_fallback_diagnostics(
+                                            &mut guard.usage_meta,
+                                            "failed",
+                                            Some(failure.status),
+                                        );
+                                        capture_error_message(&mut guard.usage_meta, message);
+                                        capture_error_bytes(
+                                            &mut guard.usage_meta,
+                                            &failure.body,
+                                        );
+                                        let error_event = kiro_sse_error("api_error", message);
+                                        let bytes = Bytes::from(error_event.to_sse_string());
+                                        guard.observe_chunk(
+                                            &bytes,
+                                            Some(error_event.event.as_str()),
+                                        );
+                                        yield Ok::<Bytes, std::io::Error>(bytes);
+                                        let usage = guard.current_usage_summary();
+                                        guard.finish_failure(usage).await;
+                                        return;
+                                    },
+                                };
+                                let fallback_stream = match prepare_kiro_stream_response_for_route(
+                                    fallback_response,
+                                    &guard.route,
+                                    KiroStreamPrepareContext {
+                                        route_store: route_store.as_ref(),
+                                        rpm_limiter: rpm_limiter.as_ref(),
+                                        upstream_url: &upstream_url,
+                                        request_body: &fallback.upstream_request_body,
+                                        usage_meta: &mut guard.usage_meta,
+                                        model: &fallback.model,
+                                        request_input_tokens,
+                                        empty_response_retry_enabled: fallback
+                                            .empty_response_retry_enabled,
+                                    },
+                                )
+                                .await
+                                {
+                                    Ok(response) => response,
+                                    Err(failure) => {
+                                        let message = "AWS Bedrock Runtime policy fallback returned no usable stream";
+                                        guard.model = fallback.model.clone();
+                                        guard.cache_ctx = fallback.cache_ctx;
+                                        guard.status = StatusCode::BAD_GATEWAY;
+                                        finish_kiro_policy_fallback_diagnostics(
+                                            &mut guard.usage_meta,
+                                            "failed",
+                                            Some(failure.status),
+                                        );
+                                        capture_error_message(&mut guard.usage_meta, message);
+                                        capture_error_bytes(
+                                            &mut guard.usage_meta,
+                                            &failure.body,
+                                        );
+                                        let error_event = kiro_sse_error("api_error", message);
+                                        let bytes = Bytes::from(error_event.to_sse_string());
+                                        guard.observe_chunk(
+                                            &bytes,
+                                            Some(error_event.event.as_str()),
+                                        );
+                                        yield Ok::<Bytes, std::io::Error>(bytes);
+                                        let usage = guard.current_usage_summary();
+                                        guard.finish_failure(usage).await;
+                                        return;
+                                    },
+                                };
+                                guard.model = fallback.model.clone();
+                                guard.cache_ctx = fallback.cache_ctx;
+                                guard.stream_ctx = StreamContext::new_with_thinking_visibility(
+                                    &fallback.model,
+                                    request_input_tokens,
+                                    fallback.thinking_enabled,
+                                    fallback.hidden_thinking_enabled,
+                                    fallback.tool_name_map,
+                                    fallback.structured_output_tool_name,
+                                )
+                                .with_context_usage_min_request_tokens(
+                                    context_usage_min_request_tokens,
+                                )
+                                .with_thinking_signature_context(
+                                    protected_thinking_signature_secret.clone().map(|secret| {
+                                        ThinkingSignatureContext::new(
+                                            guard.key.key_id.clone(),
+                                            secret,
+                                        )
+                                    }),
+                                )
+                                .with_private_prompt_safety_enabled(
+                                    fallback.private_prompt_safety_enabled,
+                                )
+                                .with_response_identity(fallback.response_identity);
+                                retry_request_body = fallback.upstream_request_body.to_vec();
+                                empty_response_retry_enabled =
+                                    fallback.empty_response_retry_enabled;
+                                truncated_response_retry_enabled =
+                                    fallback.truncated_response_retry_enabled;
+                                truncated_retry_count = 0;
+                                invalid_signature_retried = false;
+                                policy_fallback_attempted = true;
+                                model_attempt_base = attempt + 1;
+                                upstream_response = Some(fallback_stream);
+                                    continue 'attempts;
+                                }
+                            }
+                        }
+                        if policy_fallback_attempted {
+                            finish_kiro_policy_fallback_diagnostics(
+                                &mut guard.usage_meta,
+                                "refused",
+                                Some(StatusCode::FORBIDDEN),
+                            );
+                        }
+                        let review_id = record_kiro_upstream_refusal(
+                            &moderation_gate,
+                            KiroRefusalRecord {
+                                key: &guard.key,
+                                session_id: moderation_session_id.as_deref(),
+                                endpoint: &guard.endpoint,
+                                model: &guard.model,
+                                meta: &guard.usage_meta,
+                                request_body: &client_request_body,
+                                refusal: &refusal,
+                            },
+                        );
+                        let message = kiro_refusal_message(&refusal, review_id.as_deref());
+                        guard.status = StatusCode::FORBIDDEN;
+                        guard.usage_meta.mark_session_blocked();
+                        capture_error_message(&mut guard.usage_meta, &message);
+                        capture_error_body(
+                            &mut guard.usage_meta,
+                            &anthropic_json_error_body("permission_error", &message),
+                        );
+                        let error_event = kiro_sse_error("permission_error", &message);
+                        let bytes = Bytes::from(error_event.to_sse_string());
+                        guard.observe_chunk(&bytes, Some(error_event.event.as_str()));
+                        yield Ok::<Bytes, std::io::Error>(bytes);
+                        let usage = guard.current_usage_summary();
+                        guard.finish_failure(usage).await;
+                        return;
+                    }
+                    for sse_event in translated {
+                        let bytes = Bytes::from(sse_event.to_sse_string());
+                        guard.observe_chunk(&bytes, Some(sse_event.event.as_str()));
+                        yield Ok::<Bytes, std::io::Error>(bytes);
+                    }
+                }
+            }
+            capture_kiro_runtime_response_diagnostics(
+                &mut guard.usage_meta,
+                &guard.stream_ctx,
+            );
+            if let Some(failure) = guard.stream_ctx.upstream_failure().cloned() {
+                let failure_text = kiro_runtime_failure_message(&failure.code, &failure.message);
+                if !invalid_signature_retried
+                    && !initial_events_sent
+                    && attempt + 1 - model_attempt_base < 3
+                    && is_invalid_kiro_thinking_signature(&failure_text)
+                    && strip_kiro_reasoning_content(&mut retry_request_body)
+                {
+                    invalid_signature_retried = true;
+                    guard.stream_ctx.clear_upstream_failure();
+                    let delay = randomized_same_account_retry_delay(
+                        SameAccountRetryReason::InvalidThinkingSignature,
+                    );
+                    guard.usage_meta.record_same_account_retry(
+                        SameAccountRetryReason::InvalidThinkingSignature,
+                        delay,
+                    );
+                    tokio::time::sleep(delay).await;
+                } else {
+                    let content_length_exceeded =
+                        failure.code == "ContentLengthExceededException";
+                    let (status, error_type, message) = if content_length_exceeded {
+                        (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "invalid_request_error",
+                            kiro_prompt_too_long_message(&guard.model, request_input_tokens),
+                        )
+                    } else {
+                        (StatusCode::BAD_GATEWAY, "api_error", failure_text)
+                    };
+                    guard.status = status;
+                    capture_error_message(&mut guard.usage_meta, &message);
+                    capture_error_body(
+                        &mut guard.usage_meta,
+                        &anthropic_json_error_body(error_type, &message),
+                    );
+                    let error_event = kiro_sse_error(error_type, &message);
+                    let bytes = Bytes::from(error_event.to_sse_string());
+                    guard.observe_chunk(&bytes, Some(error_event.event.as_str()));
+                    yield Ok::<Bytes, std::io::Error>(bytes);
+                    let usage = guard.current_usage_summary();
+                    guard.finish_failure(usage).await;
+                    return;
+                }
+            } else if guard.stream_ctx.terminal_response_observed() {
+                break;
+            } else {
+                let attempt_content_chars = guard
+                    .stream_ctx
+                    .upstream_assistant_content_chars()
+                    .saturating_sub(content_chars_before);
+                let attempt_tool_use_count = guard
+                    .stream_ctx
+                    .upstream_tool_use_count()
+                    .saturating_sub(tool_use_count_before);
+                let attempt_reasoning_seen = guard
+                    .stream_ctx
+                    .upstream_reasoning_event_count()
+                    > reasoning_event_count_before;
+                let empty_response = attempt_content_chars == 0
+                    && attempt_tool_use_count == 0
+                    && !attempt_reasoning_seen;
+                let truncated_response = guard.stream_ctx.upstream_assistant_content_chars() > 0
+                    && guard.stream_ctx.upstream_tool_use_count() == 0
+                    && (attempt_content_chars > 0 || !attempt_reasoning_seen);
+                let retry_reason = if empty_response
+                    && empty_response_retry_enabled
+                    && attempt + 1 - model_attempt_base < 3
+                {
+                    Some(SameAccountRetryReason::EmptyStream)
+                } else if truncated_response
+                    && truncated_response_retry_enabled
+                    && truncated_retry_count < 1
+                    && attempt + 1 - model_attempt_base < 3
+                {
+                    truncated_retry_count += 1;
+                    Some(SameAccountRetryReason::TruncatedResponse)
+                } else {
+                    None
+                };
+                if let Some(reason) = retry_reason {
+                    let delay = randomized_same_account_retry_delay(reason);
+                    guard.usage_meta.record_same_account_retry(reason, delay);
+                    tokio::time::sleep(delay).await;
+                } else {
+                    let message = if empty_response {
+                        "AWS Bedrock Runtime returned an empty response after retries"
+                    } else if truncated_response {
+                        "AWS Bedrock Runtime truncated the response and exhausted retries"
+                    } else {
+                        "AWS Bedrock Runtime response ended without a terminal event"
+                    };
+                    guard.status = StatusCode::BAD_GATEWAY;
+                    capture_error_message(&mut guard.usage_meta, message);
+                    capture_error_body(
+                        &mut guard.usage_meta,
+                        &anthropic_json_error_body("api_error", message),
+                    );
+                    let error_event = kiro_sse_error("api_error", message);
+                    let bytes = Bytes::from(error_event.to_sse_string());
+                    guard.observe_chunk(&bytes, Some(error_event.event.as_str()));
+                    yield Ok::<Bytes, std::io::Error>(bytes);
+                    let usage = guard.current_usage_summary();
+                    guard.finish_failure(usage).await;
+                    return;
+                }
+            }
+            let retry_response = match call_kiro_generate_for_route(
+                &guard.route,
+                route_store.as_ref(),
+                rpm_limiter.as_ref(),
+                upstream_url.clone(),
+                &retry_request_body,
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(failure) => {
+                    let message = "AWS Bedrock Runtime response retry failed";
+                    guard.status = StatusCode::BAD_GATEWAY;
+                    capture_error_message(&mut guard.usage_meta, message);
+                    capture_error_bytes(&mut guard.usage_meta, &failure.body);
+                    let error_event = kiro_sse_error("api_error", message);
+                    let bytes = Bytes::from(error_event.to_sse_string());
+                    guard.observe_chunk(&bytes, Some(error_event.event.as_str()));
+                    yield Ok::<Bytes, std::io::Error>(bytes);
+                    let usage = guard.current_usage_summary();
+                    guard.finish_failure(usage).await;
+                    return;
+                },
+            };
+            upstream_response = match prepare_kiro_stream_response_for_route(
+                retry_response,
+                &guard.route,
+                KiroStreamPrepareContext {
+                    route_store: route_store.as_ref(),
+                    rpm_limiter: rpm_limiter.as_ref(),
+                    upstream_url: &upstream_url,
+                    request_body: &retry_request_body,
+                    usage_meta: &mut guard.usage_meta,
+                    model: &guard.model,
+                    request_input_tokens,
+                    empty_response_retry_enabled,
+                },
+            )
+            .await
+            {
+                Ok(response) => Some(response),
+                Err(failure) => {
+                    let message = "AWS Bedrock Runtime response retry returned no usable stream";
+                    guard.status = StatusCode::BAD_GATEWAY;
+                    capture_error_message(&mut guard.usage_meta, message);
+                    capture_error_bytes(&mut guard.usage_meta, &failure.body);
+                    let error_event = kiro_sse_error("api_error", message);
+                    let bytes = Bytes::from(error_event.to_sse_string());
+                    guard.observe_chunk(&bytes, Some(error_event.event.as_str()));
+                    yield Ok::<Bytes, std::io::Error>(bytes);
+                    let usage = guard.current_usage_summary();
+                    guard.finish_failure(usage).await;
+                    return;
+                },
+            };
+        }
+        if policy_fallback_attempted {
+            finish_kiro_policy_fallback_diagnostics(
+                &mut guard.usage_meta,
+                "succeeded",
+                None,
+            );
+        }
+        if !initial_events_sent {
+            for initial_event in guard.stream_ctx.generate_initial_events() {
+                let bytes = Bytes::from(initial_event.to_sse_string());
+                guard.observe_chunk(&bytes, Some(initial_event.event.as_str()));
+                yield Ok::<Bytes, std::io::Error>(bytes);
+            }
+        }
+        guard.usage_meta.mark_post_headers_body();
+        let (_resolved_input_tokens, output_tokens) = guard.stream_ctx.final_usage();
+        let (credit_usage, credit_usage_missing) = guard.stream_ctx.final_credit_usage();
+        let usage = build_kiro_usage_summary(
+            &guard.model,
+            KiroUsageInputs {
+                request_input_tokens,
+                context_input_tokens: guard.stream_ctx.context_input_tokens(),
+                context_usage_min_request_tokens: guard.route.context_usage_min_request_tokens,
+                output_tokens,
+                credit_usage,
+                credit_usage_missing,
+                cache_estimation_enabled: guard.route.cache_estimation_enabled,
+                upstream_token_usage: guard.stream_ctx.upstream_token_usage(),
+            },
+            &guard.cache_ctx,
+        );
+        let mut final_events = guard.stream_ctx.generate_final_events();
+        let anthropic_usage = anthropic_usage_json_from_summary_with_policy(usage, &guard.cache_ctx);
+        for event in &mut final_events {
+            if event.event == "message_delta" {
+                if let Some(value) = event.data.get_mut("usage") {
+                    *value = anthropic_usage.clone();
+                }
+            }
+        }
+        let assistant_message = guard.stream_ctx.final_assistant_message();
+        let (real_input_tokens, _) = resolve_input_tokens_with_threshold(
+            request_input_tokens,
+            guard.stream_ctx.context_input_tokens(),
+            guard.route.context_usage_min_request_tokens,
+        );
+        kiro_cache_simulator.record_success_from_runtime_projection(
+            &guard.cache_ctx.projection,
+            &assistant_message,
+            &guard.cache_ctx.conversation_id,
+            Some(AnchorTokenCounts {
+                real_input_tokens,
+                local_input_tokens: request_input_tokens,
+            }),
+            guard.route.cache_estimation_enabled,
+            guard.cache_ctx.simulation_config,
+            Instant::now(),
+        );
+        if let Some(affinity_update) = affinity_update {
+            affinity_update.affinity.remember(
+                &guard.key.key_id,
+                &affinity_update.session_id,
+                &guard.route.account_name,
+            );
+        }
+        for event in final_events {
+            let bytes = Bytes::from(event.to_sse_string());
+            guard.observe_chunk(&bytes, Some(event.event.as_str()));
+            yield Ok::<Bytes, std::io::Error>(bytes);
+        }
+        guard.finish_success(usage).await;
+    };
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CONNECTION, "keep-alive")
+        .body(Body::from_stream(body_stream))
+        .unwrap_or_else(|_| {
+            kiro_json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                "failed to build stream response",
+            )
+        })
+}
+pub async fn non_stream_kiro_response(
+    response: reqwest::Response,
+    mut ctx: KiroResponseContext,
+) -> Response {
+    let mut usage_meta = ctx.usage_meta.clone();
+    let mut response = response;
+    let mut retry_request_body = ctx.upstream_request_body.to_vec();
+    let mut truncated_retry_count = 0usize;
+    let mut invalid_signature_retried = false;
+    let mut total_content_chars = 0usize;
+    let mut total_tool_use_events = 0usize;
+    let mut attempt = 0usize;
+    let mut policy_fallback = ctx.policy_fallback.take();
+    let mut policy_fallback_attempted = false;
+    let mut policy_fallback_refused = false;
+    let (status, events) = loop {
+        attempt += 1;
+        let status = response.status();
+        let bytes = match response.bytes().await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return kiro_json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "api_error",
+                    "failed to read kiro upstream response",
+                )
+            },
+        };
+        let events = match decode_kiro_events_from_bytes(&bytes) {
+            Ok(events) => events,
+            Err(err) => return kiro_json_error(StatusCode::BAD_GATEWAY, "api_error", &err),
+        };
+        let content_chars = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::AssistantResponse(response) => Some(response.content.chars().count()),
+                _ => None,
+            })
+            .sum::<usize>();
+        let tool_use_events = events
+            .iter()
+            .filter(|event| matches!(event, Event::ToolUse(_)))
+            .count();
+        let reasoning_seen = events
+            .iter()
+            .any(|event| matches!(event, Event::ReasoningContent(_)));
+        total_content_chars = total_content_chars.saturating_add(content_chars);
+        total_tool_use_events = total_tool_use_events.saturating_add(tool_use_events);
+        let terminal_event_observed = events.iter().any(|event| {
+            matches!(event, Event::Metering(_))
+                || matches!(event, Event::Metadata(metadata) if metadata.stop_reason.is_some())
+        });
+        let failure = events.iter().find_map(|event| match event {
+            Event::Error {
+                error_code,
+                error_message,
+            } => Some((error_code.as_str(), error_message.as_str())),
+            Event::Exception {
+                exception_type,
+                message,
+            } => Some((exception_type.as_str(), message.as_str())),
+            _ => None,
+        });
+        let failure_text =
+            failure.map(|(code, message)| kiro_runtime_failure_message(code, message));
+        let refusal = events.iter().find_map(|event| match event {
+            Event::Metadata(metadata) => metadata
+                .stop_details
+                .as_ref()
+                .and_then(|details| details.refusal.as_ref()),
+            _ => None,
+        });
+        if let Some(refusal) = refusal {
+            if let Some(plan) = policy_fallback.take() {
+                let fallback = match prepare_kiro_policy_fallback_request(
+                    &plan,
+                    &ctx.route,
+                    ctx.route_store.as_ref(),
+                    ctx.kiro_cache_simulator.as_ref(),
+                )
+                .await
+                {
+                    Ok(fallback) => fallback,
+                    Err(message) => {
+                        let status = StatusCode::BAD_GATEWAY;
+                        record_kiro_policy_fallback_prepare_failure(
+                            &mut usage_meta,
+                            &plan,
+                            refusal,
+                            &message,
+                        );
+                        capture_client_request_body_json(&mut usage_meta, &ctx.client_request_body);
+                        capture_upstream_request_body_json(
+                            &mut usage_meta,
+                            &ctx.upstream_request_body,
+                        );
+                        capture_error_message(&mut usage_meta, &message);
+                        capture_error_body(
+                            &mut usage_meta,
+                            &anthropic_json_error_body("api_error", &message),
+                        );
+                        usage_meta.mark_stream_finish();
+                        let usage = build_kiro_usage_summary(
+                            &ctx.model,
+                            KiroUsageInputs {
+                                request_input_tokens: ctx.request_input_tokens,
+                                context_input_tokens: None,
+                                context_usage_min_request_tokens: ctx
+                                    .route
+                                    .context_usage_min_request_tokens,
+                                output_tokens: 0,
+                                credit_usage: None,
+                                credit_usage_missing: true,
+                                cache_estimation_enabled: false,
+                                upstream_token_usage: None,
+                            },
+                            &ctx.cache_ctx,
+                        );
+                        if let Err(err) = record_kiro_usage(KiroUsageRecord {
+                            control_store: ctx.control_store.as_ref(),
+                            key: &ctx.key,
+                            route: &ctx.route,
+                            endpoint: &ctx.public_path,
+                            model: &ctx.model,
+                            status,
+                            usage,
+                            cache_ctx: &ctx.cache_ctx,
+                            meta: &usage_meta,
+                        })
+                        .await
+                        {
+                            tracing::error!(
+                                error = %err,
+                                "failed to record Kiro policy fallback preparation failure"
+                            );
+                        }
+                        return anthropic_json_error(status, "api_error", &message);
+                    },
+                };
+                if let Some(fallback) = fallback {
+                    record_kiro_policy_fallback_attempt(&mut usage_meta, &fallback, refusal);
+                    if ctx.route.full_request_logging_enabled {
+                        capture_upstream_request_body_json(
+                            &mut usage_meta,
+                            &fallback.upstream_request_body,
+                        );
+                    }
+                    retry_request_body = fallback.upstream_request_body.to_vec();
+                    ctx.model = fallback.model;
+                    ctx.upstream_request_body = fallback.upstream_request_body;
+                    ctx.cache_ctx = fallback.cache_ctx;
+                    ctx.thinking_enabled = fallback.thinking_enabled;
+                    ctx.hidden_thinking_enabled = fallback.hidden_thinking_enabled;
+                    ctx.tool_name_map = fallback.tool_name_map;
+                    ctx.structured_output_tool_name = fallback.structured_output_tool_name;
+                    ctx.response_identity = fallback.response_identity;
+                    ctx.private_prompt_safety_enabled = fallback.private_prompt_safety_enabled;
+                    ctx.empty_response_retry_enabled = fallback.empty_response_retry_enabled;
+                    ctx.truncated_response_retry_enabled =
+                        fallback.truncated_response_retry_enabled;
+                    policy_fallback_attempted = true;
+                    attempt = 0;
+                    truncated_retry_count = 0;
+                    invalid_signature_retried = false;
+                    total_content_chars = 0;
+                    total_tool_use_events = 0;
+                    response = match call_kiro_generate_for_route(
+                        &ctx.route,
+                        ctx.route_store.as_ref(),
+                        ctx.rpm_limiter.as_ref(),
+                        ctx.upstream_url.clone(),
+                        &retry_request_body,
+                    )
+                    .await
+                    {
+                        Ok(response) => response,
+                        Err(failure) => {
+                            let status = StatusCode::BAD_GATEWAY;
+                            let message = "AWS Bedrock Runtime policy fallback request failed";
+                            finish_kiro_policy_fallback_diagnostics(
+                                &mut usage_meta,
+                                "failed",
+                                Some(failure.status),
+                            );
+                            capture_error_message(&mut usage_meta, message);
+                            capture_error_bytes(&mut usage_meta, &failure.body);
+                            usage_meta.mark_stream_finish();
+                            let usage = build_kiro_usage_summary(
+                                &ctx.model,
+                                KiroUsageInputs {
+                                    request_input_tokens: ctx.request_input_tokens,
+                                    context_input_tokens: None,
+                                    context_usage_min_request_tokens: ctx
+                                        .route
+                                        .context_usage_min_request_tokens,
+                                    output_tokens: 0,
+                                    credit_usage: None,
+                                    credit_usage_missing: true,
+                                    cache_estimation_enabled: false,
+                                    upstream_token_usage: None,
+                                },
+                                &ctx.cache_ctx,
+                            );
+                            if let Err(err) = record_kiro_usage(KiroUsageRecord {
+                                control_store: ctx.control_store.as_ref(),
+                                key: &ctx.key,
+                                route: &ctx.route,
+                                endpoint: &ctx.public_path,
+                                model: &ctx.model,
+                                status,
+                                usage,
+                                cache_ctx: &ctx.cache_ctx,
+                                meta: &usage_meta,
+                            })
+                            .await
+                            {
+                                tracing::error!(
+                                    error = %err,
+                                    "failed to record Kiro policy fallback failure"
+                                );
+                            }
+                            return anthropic_json_error(status, "api_error", message);
+                        },
+                    };
+                    continue;
+                }
+            }
+            if policy_fallback_attempted {
+                policy_fallback_refused = true;
+                finish_kiro_policy_fallback_diagnostics(
+                    &mut usage_meta,
+                    "refused",
+                    Some(StatusCode::FORBIDDEN),
+                );
+            }
+        }
+        let empty_response = failure.is_none()
+            && !terminal_event_observed
+            && content_chars == 0
+            && tool_use_events == 0
+            && !reasoning_seen;
+        let truncated_response = failure.is_none()
+            && !terminal_event_observed
+            && total_content_chars > 0
+            && total_tool_use_events == 0
+            && (content_chars > 0 || !reasoning_seen);
+        let retry_reason = if !invalid_signature_retried
+            && content_chars == 0
+            && tool_use_events == 0
+            && !reasoning_seen
+            && attempt < 3
+            && failure_text
+                .as_deref()
+                .is_some_and(is_invalid_kiro_thinking_signature)
+            && strip_kiro_reasoning_content(&mut retry_request_body)
+        {
+            invalid_signature_retried = true;
+            Some(SameAccountRetryReason::InvalidThinkingSignature)
+        } else if empty_response && ctx.empty_response_retry_enabled && attempt < 3 {
+            Some(SameAccountRetryReason::EmptyStream)
+        } else if truncated_response
+            && ctx.truncated_response_retry_enabled
+            && truncated_retry_count < 1
+            && attempt < 3
+        {
+            truncated_retry_count += 1;
+            Some(SameAccountRetryReason::TruncatedResponse)
+        } else {
+            None
+        };
+        let Some(retry_reason) = retry_reason else {
+            break (status, events);
+        };
+        let delay = randomized_same_account_retry_delay(retry_reason);
+        usage_meta.record_same_account_retry(retry_reason, delay);
+        tokio::time::sleep(delay).await;
+        response = match call_kiro_generate_for_route(
+            &ctx.route,
+            ctx.route_store.as_ref(),
+            ctx.rpm_limiter.as_ref(),
+            ctx.upstream_url.clone(),
+            &retry_request_body,
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(failure) => {
+                capture_error_bytes(&mut usage_meta, &failure.body);
+                return kiro_json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "api_error",
+                    "AWS Bedrock Runtime response retry failed",
+                );
+            },
+        };
+    };
+    usage_meta.mark_post_headers_body();
+    usage_meta.mark_stream_finish();
+    if kiro_events_contain_content_length_exceeded(&events) {
+        let status = StatusCode::PAYLOAD_TOO_LARGE;
+        if policy_fallback_attempted {
+            finish_kiro_policy_fallback_diagnostics(&mut usage_meta, "failed", Some(status));
+        }
+        let message = kiro_prompt_too_long_message(&ctx.model, ctx.request_input_tokens);
+        let response = anthropic_json_error(status, "invalid_request_error", &message);
+        capture_error_message(&mut usage_meta, &message);
+        capture_error_body(
+            &mut usage_meta,
+            &anthropic_json_error_body("invalid_request_error", &message),
+        );
+        let usage = build_kiro_usage_summary(
+            &ctx.model,
+            KiroUsageInputs {
+                request_input_tokens: ctx.request_input_tokens,
+                context_input_tokens: None,
+                context_usage_min_request_tokens: ctx.route.context_usage_min_request_tokens,
+                output_tokens: 0,
+                credit_usage: None,
+                credit_usage_missing: true,
+                cache_estimation_enabled: false,
+                upstream_token_usage: None,
+            },
+            &ctx.cache_ctx,
+        );
+        if let Err(err) = record_kiro_usage(KiroUsageRecord {
+            control_store: ctx.control_store.as_ref(),
+            key: &ctx.key,
+            route: &ctx.route,
+            endpoint: &ctx.public_path,
+            model: &ctx.model,
+            status,
+            usage,
+            cache_ctx: &ctx.cache_ctx,
+            meta: &usage_meta,
+        })
+        .await
+        {
+            tracing::error!(
+                error = %err,
+                "Failed to record gateway usage for non-stream content length exception"
+            );
+            return kiro_json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                "failed to record usage",
+            );
+        }
+        return response;
+    }
+    let mut stream_ctx = StreamContext::new_with_thinking_visibility(
+        &ctx.model,
+        ctx.request_input_tokens,
+        ctx.thinking_enabled,
+        ctx.hidden_thinking_enabled,
+        ctx.tool_name_map,
+        ctx.structured_output_tool_name.clone(),
+    )
+    .with_context_usage_min_request_tokens(ctx.route.context_usage_min_request_tokens)
+    .with_thinking_signature_context(
+        ctx.protected_thinking_signature_secret
+            .clone()
+            .map(|secret| ThinkingSignatureContext::new(ctx.key.key_id.clone(), secret)),
+    )
+    .with_private_prompt_safety_enabled(ctx.private_prompt_safety_enabled)
+    .with_response_identity(ctx.response_identity.clone());
+    for event in &events {
+        let _ = stream_ctx.process_kiro_event(event);
+    }
+    capture_kiro_runtime_response_diagnostics(&mut usage_meta, &stream_ctx);
+    if let Some(failure) = stream_ctx.upstream_failure() {
+        let status = StatusCode::BAD_GATEWAY;
+        if policy_fallback_attempted {
+            finish_kiro_policy_fallback_diagnostics(&mut usage_meta, "failed", Some(status));
+        }
+        let message = kiro_runtime_failure_message(&failure.code, &failure.message);
+        capture_error_message(&mut usage_meta, &message);
+        capture_error_body(&mut usage_meta, &anthropic_json_error_body("api_error", &message));
+        let usage = build_kiro_usage_summary(
+            &ctx.model,
+            KiroUsageInputs {
+                request_input_tokens: ctx.request_input_tokens,
+                context_input_tokens: stream_ctx.context_input_tokens(),
+                context_usage_min_request_tokens: ctx.route.context_usage_min_request_tokens,
+                output_tokens: stream_ctx.final_usage().1,
+                credit_usage: stream_ctx.final_credit_usage().0,
+                credit_usage_missing: stream_ctx.final_credit_usage().1,
+                cache_estimation_enabled: false,
+                upstream_token_usage: stream_ctx.upstream_token_usage(),
+            },
+            &ctx.cache_ctx,
+        );
+        if let Err(err) = record_kiro_usage(KiroUsageRecord {
+            control_store: ctx.control_store.as_ref(),
+            key: &ctx.key,
+            route: &ctx.route,
+            endpoint: &ctx.public_path,
+            model: &ctx.model,
+            status,
+            usage,
+            cache_ctx: &ctx.cache_ctx,
+            meta: &usage_meta,
+        })
+        .await
+        {
+            tracing::error!(error = %err, "failed to record Kiro Runtime stream failure");
+        }
+        return anthropic_json_error(status, "api_error", &message);
+    }
+    if let Some(refusal) = stream_ctx.refusal_details().cloned() {
+        let review_id = record_kiro_upstream_refusal(&ctx.moderation_gate, KiroRefusalRecord {
+            key: &ctx.key,
+            session_id: ctx.moderation_session_id.as_deref(),
+            endpoint: &ctx.public_path,
+            model: &ctx.model,
+            meta: &usage_meta,
+            request_body: &ctx.client_request_body,
+            refusal: &refusal,
+        });
+        let message = kiro_refusal_message(&refusal, review_id.as_deref());
+        usage_meta.mark_session_blocked();
+        capture_error_message(&mut usage_meta, &message);
+        capture_error_body(
+            &mut usage_meta,
+            &anthropic_json_error_body("permission_error", &message),
+        );
+        let usage = build_kiro_usage_summary(
+            &ctx.model,
+            KiroUsageInputs {
+                request_input_tokens: ctx.request_input_tokens,
+                context_input_tokens: stream_ctx.context_input_tokens(),
+                context_usage_min_request_tokens: ctx.route.context_usage_min_request_tokens,
+                output_tokens: stream_ctx.final_usage().1,
+                credit_usage: stream_ctx.final_credit_usage().0,
+                credit_usage_missing: stream_ctx.final_credit_usage().1,
+                cache_estimation_enabled: ctx.route.cache_estimation_enabled,
+                upstream_token_usage: stream_ctx.upstream_token_usage(),
+            },
+            &ctx.cache_ctx,
+        );
+        if let Err(err) = record_kiro_usage(KiroUsageRecord {
+            control_store: ctx.control_store.as_ref(),
+            key: &ctx.key,
+            route: &ctx.route,
+            endpoint: &ctx.public_path,
+            model: &ctx.model,
+            status: StatusCode::FORBIDDEN,
+            usage,
+            cache_ctx: &ctx.cache_ctx,
+            meta: &usage_meta,
+        })
+        .await
+        {
+            tracing::error!(error = %err, "failed to record Kiro refusal usage");
+        }
+        return anthropic_json_error(StatusCode::FORBIDDEN, "permission_error", &message);
+    }
+    if !stream_ctx.terminal_response_observed() {
+        if policy_fallback_attempted {
+            finish_kiro_policy_fallback_diagnostics(
+                &mut usage_meta,
+                "failed",
+                Some(StatusCode::BAD_GATEWAY),
+            );
+        }
+        let message = "AWS Bedrock Runtime response ended without a terminal event";
+        capture_error_message(&mut usage_meta, message);
+        capture_error_body(&mut usage_meta, &anthropic_json_error_body("api_error", message));
+        let usage = build_kiro_usage_summary(
+            &ctx.model,
+            KiroUsageInputs {
+                request_input_tokens: ctx.request_input_tokens,
+                context_input_tokens: stream_ctx.context_input_tokens(),
+                context_usage_min_request_tokens: ctx.route.context_usage_min_request_tokens,
+                output_tokens: stream_ctx.final_usage().1,
+                credit_usage: stream_ctx.final_credit_usage().0,
+                credit_usage_missing: stream_ctx.final_credit_usage().1,
+                cache_estimation_enabled: false,
+                upstream_token_usage: stream_ctx.upstream_token_usage(),
+            },
+            &ctx.cache_ctx,
+        );
+        if let Err(err) = record_kiro_usage(KiroUsageRecord {
+            control_store: ctx.control_store.as_ref(),
+            key: &ctx.key,
+            route: &ctx.route,
+            endpoint: &ctx.public_path,
+            model: &ctx.model,
+            status: StatusCode::BAD_GATEWAY,
+            usage,
+            cache_ctx: &ctx.cache_ctx,
+            meta: &usage_meta,
+        })
+        .await
+        {
+            tracing::error!(error = %err, "failed to record truncated Kiro response usage");
+        }
+        return anthropic_json_error(StatusCode::BAD_GATEWAY, "api_error", message);
+    }
+    if policy_fallback_attempted && !policy_fallback_refused {
+        finish_kiro_policy_fallback_diagnostics(&mut usage_meta, "succeeded", None);
+    }
+    let _ = stream_ctx.generate_final_events();
+    let (_resolved_input_tokens, output_tokens) = stream_ctx.final_usage();
+    let (credit_usage, credit_usage_missing) = stream_ctx.final_credit_usage();
+    let usage = build_kiro_usage_summary(
+        &ctx.model,
+        KiroUsageInputs {
+            request_input_tokens: ctx.request_input_tokens,
+            context_input_tokens: stream_ctx.context_input_tokens(),
+            context_usage_min_request_tokens: ctx.route.context_usage_min_request_tokens,
+            output_tokens,
+            credit_usage,
+            credit_usage_missing,
+            cache_estimation_enabled: ctx.route.cache_estimation_enabled,
+            upstream_token_usage: stream_ctx.upstream_token_usage(),
+        },
+        &ctx.cache_ctx,
+    );
+    let assistant_message = stream_ctx.final_assistant_message();
+    let mut content = stream_ctx.final_content_blocks();
+    if let Some(tool_uses) = assistant_message.tool_uses.clone() {
+        content.extend(tool_uses.into_iter().map(|tool_use| {
+            serde_json::json!({
+                "type": "tool_use",
+                "id": tool_use.tool_use_id,
+                "name": tool_use.name,
+                "input": tool_use.input,
+            })
+        }));
+    }
+    let stop_reason = stream_ctx.state_manager.get_stop_reason();
+    let (real_input_tokens, _) = resolve_input_tokens_with_threshold(
+        ctx.request_input_tokens,
+        stream_ctx.context_input_tokens(),
+        ctx.route.context_usage_min_request_tokens,
+    );
+    ctx.kiro_cache_simulator
+        .record_success_from_runtime_projection(
+            &ctx.cache_ctx.projection,
+            &assistant_message,
+            &ctx.cache_ctx.conversation_id,
+            Some(AnchorTokenCounts {
+                real_input_tokens,
+                local_input_tokens: ctx.request_input_tokens,
+            }),
+            ctx.route.cache_estimation_enabled,
+            ctx.cache_ctx.simulation_config,
+            Instant::now(),
+        );
+    if let Err(err) = record_kiro_usage(KiroUsageRecord {
+        control_store: ctx.control_store.as_ref(),
+        key: &ctx.key,
+        route: &ctx.route,
+        endpoint: &ctx.public_path,
+        model: &ctx.model,
+        status,
+        usage,
+        cache_ctx: &ctx.cache_ctx,
+        meta: &usage_meta,
+    })
+    .await
+    {
+        tracing::error!(error = %err, "Failed to record gateway usage for non-stream response");
+        return kiro_json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "api_error",
+            "failed to record usage",
+        );
+    }
+    if let Some(affinity_update) = &ctx.affinity_update {
+        affinity_update.affinity.remember(
+            &ctx.key.key_id,
+            &affinity_update.session_id,
+            &ctx.route.account_name,
+        );
+    }
+    let body = serde_json::json!({
+        "id": format!("msg_{}", uuid::Uuid::new_v4().simple()),
+        "type": "message",
+        "role": "assistant",
+        "content": content,
+        "model": ctx.model,
+        "stop_reason": stop_reason,
+        "stop_sequence": null,
+        "usage": anthropic_usage_json_from_summary_with_policy(usage, &ctx.cache_ctx),
+    });
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(body.to_string()))
+        .unwrap_or_else(|_| {
+            kiro_json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                "failed to build response",
+            )
+        })
+}

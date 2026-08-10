@@ -1,0 +1,50 @@
+//! Kiro local endpoints.
+
+use axum::{
+    extract::{Json as JsonExtractor, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use llm_access_kiro::anthropic::{
+    count_tokens_response,
+    types::{CountTokensRequest, ErrorResponse, SystemMessage},
+};
+
+use crate::HttpState;
+
+/// Return the Kiro Anthropic-compatible model catalog.
+pub(crate) async fn get_models(State(state): State<HttpState>) -> impl IntoResponse {
+    Json(state.kiro_model_registry.public_models_response())
+}
+
+/// Estimate input tokens for a Kiro Anthropic-compatible request.
+pub(crate) async fn count_tokens(
+    State(state): State<HttpState>,
+    JsonExtractor(mut payload): JsonExtractor<CountTokensRequest>,
+) -> Response {
+    if let Some(model) = state.kiro_model_registry.resolve(&payload.model) {
+        if !model.enabled {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse::new(
+                    "invalid_request_error",
+                    format!("model `{}` is disabled", payload.model),
+                )),
+            )
+                .into_response();
+        }
+        if model.authoritative_target {
+            payload.model = model.target_model_id;
+        }
+        if let Some(prompt) = model.system_prompt {
+            payload
+                .system
+                .get_or_insert_with(Vec::new)
+                .push(SystemMessage {
+                    text: prompt,
+                });
+        }
+    }
+    Json(count_tokens_response(payload)).into_response()
+}

@@ -1,0 +1,58 @@
+[package]
+name = "llm-access"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["duckdb-prebuilt"]
+duckdb-prebuilt = ["duckdb-runtime"]
+duckdb-runtime = ["llm-access-store/duckdb-runtime"]
+duckdb-bundled = ["llm-access-store/duckdb-bundled"]
+
+[dependencies]
+anyhow = { workspace = true }
+async-stream = "0.3"
+async-trait = { workspace = true }
+axum = { workspace = true, features = ["ws"] }
+base64 = "0.22.1"
+better_mimalloc_rs = { workspace = true }
+better_mimalloc_sys = { version = "0.1.1", default-features = false, features = ["extended"] }
+chrono = { workspace = true }
+eventsource-stream = "0.2"
+flate2 = "1.1"
+futures-util = "0.3"
+httpdate = "1"
+llm-access-codex = { path = "../llm-access-codex" }
+llm-access-codex-image = { path = "../llm-access-codex-image" }
+llm-access-anthropic-pool = { path = "../llm-access-anthropic-pool" }
+llm-access-core = { path = "../llm-access-core" }
+llm-access-kiro = { path = "../llm-access-kiro" }
+llm-access-store = { path = "../llm-access-store" }
+llm-access-support = { path = "../llm-access-support" }
+llm-usage-journal = { path = "../llm-usage-journal" }
+lru = { workspace = true }
+maxminddb = "0.27"
+rand = "0.8"
+reqwest = { workspace = true, features = ["stream"] }
+redis = { workspace = true }
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustls = "0.23"
+rustls-native-certs = "0.8"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = "0.26"
+tokio-tungstenite = { version = "0.28", features = ["proxy", "rustls-tls-native-roots"] }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+url = "2.5"
+uuid = { version = "1.18", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

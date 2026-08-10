@@ -1,0 +1,85 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/llm-access",
+    "crates/llm-access-ai-review",
+    "crates/llm-access-anthropic-pool",
+    "crates/llm-access-codex",
+    "crates/llm-access-codex-image",
+    "crates/llm-access-core",
+    "crates/llm-access-kiro",
+    "crates/llm-access-migrations",
+    "crates/llm-access-store",
+    "crates/llm-access-support",
+    "crates/llm-usage-journal",
+]
+
+[workspace.dependencies]
+aho-corasick = "1.1"
+anyhow = "1.0"
+async-trait = "0.1.42"
+axum = "0.7"
+better_mimalloc_rs = { version = "0.1.1", features = ["config"] }
+bytes = "1.10"
+chrono = { version = "0.4.42", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+http = "1"
+icu_segmenter = "2.2"
+jieba-rs = { git = "https://github.com/StaticFlow-AI/jieba-rs.git", rev = "551eab4d40140c2dbd71f88b769a14ea658ba184" }
+lru = "0.16.3"
+reqwest = { version = "0.12", features = ["json", "socks"] }
+redis = { version = "0.28", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sqlx-core = { version = "0.8.6", default-features = false, features = ["_rt-tokio", "_tls-native-tls", "chrono", "json"] }
+sqlx-postgres = { version = "0.8.6", default-features = false, features = ["chrono", "json"] }
+thiserror = "2.0"
+tokio = { version = "1.35", features = ["full"] }
+tokio-stream = "0.1"
+tower-http = { version = "0.5", features = ["fs", "cors", "trace"] }
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"] }
+unicode-normalization = "0.1"
+
+[workspace.lints.rust]
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+empty_docs = "deny"
+tabs_in_doc_comments = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+unwrap_used = "warn"
+
+[workspace.lints.rustdoc]
+bare_urls = "deny"
+broken_intra_doc_links = "deny"
+invalid_codeblock_attributes = "deny"
+invalid_html_tags = "deny"
+invalid_rust_codeblocks = "deny"
+missing_crate_level_docs = "deny"
+private_intra_doc_links = "deny"
+unescaped_backticks = "deny"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[patch.crates-io]
+tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "0e5b2d73aa18dd9f0a50ee9ff199d5aef7594186" }
+tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "4fffad30fe373adbdcffab9545e9e9bf4f2fc19f" }

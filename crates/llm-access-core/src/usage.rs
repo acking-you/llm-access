@@ -1,0 +1,307 @@
+//! Provider-neutral usage event contract.
+
+use std::collections::BTreeMap;
+
+use http::HeaderMap;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::provider::{ProtocolFamily, ProviderType, RouteStrategy};
+
+/// Timing fields captured by provider handlers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageTiming {
+    /// End-to-end latency in milliseconds.
+    pub latency_ms: Option<i64>,
+    /// Time waiting for local routing or scheduler in milliseconds.
+    pub routing_wait_ms: Option<i64>,
+    /// Time from route entry until upstream headers in milliseconds.
+    pub upstream_headers_ms: Option<i64>,
+    /// Time from upstream headers until upstream body completion in
+    /// milliseconds.
+    pub post_headers_body_ms: Option<i64>,
+    /// Time spent reading the incoming request body in milliseconds.
+    pub request_body_read_ms: Option<i64>,
+    /// Time spent parsing the incoming request JSON in milliseconds.
+    pub request_json_parse_ms: Option<i64>,
+    /// Time from route entry until the provider handler has parsed the request.
+    pub pre_handler_ms: Option<i64>,
+    /// Time from route entry until first downstream SSE write in milliseconds.
+    pub first_sse_write_ms: Option<i64>,
+    /// Time from route entry until stream finish in milliseconds.
+    pub stream_finish_ms: Option<i64>,
+}
+
+/// Stream outcome fields captured by downstream streaming handlers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageStreamDetails {
+    /// Whether the downstream SSE stream reached a clean end.
+    pub stream_completed_cleanly: Option<bool>,
+    /// Whether the downstream SSE stream was dropped before completion.
+    pub downstream_disconnect: Option<bool>,
+    /// Last downstream SSE event type emitted by the gateway when known.
+    pub final_event_type: Option<String>,
+    /// Total downstream SSE bytes emitted by the gateway.
+    pub bytes_streamed: Option<i64>,
+}
+
+/// Same-account upstream retry details captured before the final route result.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageRetryDetails {
+    /// Number of upstream attempts retried against the same account.
+    pub same_account_retry_count: u64,
+    /// Total time intentionally slept before same-account retries.
+    pub same_account_retry_delay_ms: i64,
+    /// Stable, compact reason labels for same-account retries.
+    #[serde(default)]
+    pub same_account_retry_reasons: Vec<String>,
+}
+
+/// Lightweight snapshot of the final upstream HTTP request.
+///
+/// This metadata is recorded independently of heavyweight request-body
+/// capture so operators can always identify the upstream protocol endpoint
+/// without retaining prompt content.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageUpstreamRequest {
+    /// HTTP method sent upstream.
+    pub method: Option<String>,
+    /// Final upstream URL with sensitive URL components redacted.
+    pub url: Option<String>,
+    /// JSON snapshot of upstream request headers with sensitive values
+    /// redacted.
+    pub headers_json: Option<String>,
+}
+
+impl UsageUpstreamRequest {
+    /// Capture safe diagnostics from the exact HTTP request handed to the
+    /// provider client.
+    pub fn from_http_request(method: &str, url: &Url, headers: &HeaderMap) -> Self {
+        Self {
+            method: Some(method.to_string()),
+            url: Some(redacted_url(url)),
+            headers_json: Some(redacted_headers_json(headers)),
+        }
+    }
+}
+
+const REDACTED_VALUE: &str = "<redacted>";
+
+fn redacted_headers_json(headers: &HeaderMap) -> String {
+    let mut map = BTreeMap::<String, Vec<String>>::new();
+    for name in headers.keys() {
+        let key = name.as_str().to_ascii_lowercase();
+        let sensitive = is_sensitive_header_name(&key);
+        let values = headers
+            .get_all(name)
+            .iter()
+            .map(|value| {
+                if sensitive {
+                    REDACTED_VALUE.to_string()
+                } else {
+                    value.to_str().unwrap_or("<non-utf8>").to_string()
+                }
+            })
+            .collect::<Vec<_>>();
+        if !values.is_empty() {
+            map.insert(key, values);
+        }
+    }
+    serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    matches!(
+        name,
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "api-key"
+            | "x-api-key"
+            | "x-admin-token"
+            | "x-amz-security-token"
+            | "x-goog-api-key"
+    ) || name.ends_with("-api-key")
+}
+
+fn redacted_url(url: &Url) -> String {
+    let mut redacted = url.clone();
+    if !redacted.username().is_empty() {
+        let _ = redacted.set_username(REDACTED_VALUE);
+    }
+    if redacted.password().is_some() {
+        let _ = redacted.set_password(Some(REDACTED_VALUE));
+    }
+
+    let query = redacted
+        .query_pairs()
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect::<Vec<_>>();
+    if !query.is_empty() {
+        redacted.set_query(None);
+        let mut pairs = redacted.query_pairs_mut();
+        for (name, value) in query {
+            if is_sensitive_query_name(&name) {
+                pairs.append_pair(&name, REDACTED_VALUE);
+            } else {
+                pairs.append_pair(&name, &value);
+            }
+        }
+    }
+    redacted.to_string()
+}
+
+fn is_sensitive_query_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "access_token"
+            | "api_key"
+            | "apikey"
+            | "authorization"
+            | "code"
+            | "credential"
+            | "key"
+            | "password"
+            | "secret"
+            | "sig"
+            | "signature"
+            | "token"
+            | "x-amz-credential"
+            | "x-amz-signature"
+    )
+}
+
+/// One normalized usage event before persistence.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageEvent {
+    /// Stable event id.
+    pub event_id: String,
+    /// Creation timestamp in Unix milliseconds.
+    pub created_at_ms: i64,
+    /// Provider type.
+    pub provider_type: ProviderType,
+    /// Protocol family.
+    pub protocol_family: ProtocolFamily,
+    /// Key id at event time.
+    pub key_id: String,
+    /// Key name at event time.
+    pub key_name: String,
+    /// Account name used by the upstream request.
+    pub account_name: Option<String>,
+    /// Account group id captured at event time.
+    pub account_group_id_at_event: Option<String>,
+    /// Route strategy captured at event time.
+    pub route_strategy_at_event: Option<RouteStrategy>,
+    /// Incoming HTTP method.
+    pub request_method: String,
+    /// Operator-facing request URL.
+    pub request_url: String,
+    /// Client-facing endpoint.
+    pub endpoint: String,
+    /// Client-facing model.
+    pub model: Option<String>,
+    /// Upstream mapped model.
+    pub mapped_model: Option<String>,
+    /// Final HTTP status code.
+    pub status_code: i64,
+    /// Request body size in bytes.
+    pub request_body_bytes: Option<i64>,
+    /// Number of upstream route failovers.
+    pub quota_failover_count: u64,
+    /// Same-account upstream retry details.
+    #[serde(default)]
+    pub retry: UsageRetryDetails,
+    /// Provider routing diagnostics JSON.
+    pub routing_diagnostics_json: Option<String>,
+    /// Uncached input tokens.
+    pub input_uncached_tokens: i64,
+    /// Cached input tokens.
+    pub input_cached_tokens: i64,
+    /// Output tokens.
+    pub output_tokens: i64,
+    /// Billable tokens.
+    pub billable_tokens: i64,
+    /// Credit usage when known.
+    pub credit_usage: Option<String>,
+    /// Whether normal token usage was unavailable.
+    pub usage_missing: bool,
+    /// Whether credit usage was unavailable.
+    pub credit_usage_missing: bool,
+    /// Client IP captured from proxy headers.
+    pub client_ip: String,
+    /// Best-effort region label for the client IP.
+    pub ip_region: String,
+    /// JSON snapshot of request headers.
+    pub request_headers_json: String,
+    /// Lightweight final upstream request metadata.
+    #[serde(default)]
+    pub upstream_request: UsageUpstreamRequest,
+    /// Last user message content when cheaply extractable.
+    pub last_message_content: Option<String>,
+    /// Original client request body for diagnostic events.
+    pub client_request_body_json: Option<String>,
+    /// Upstream request body for diagnostic events.
+    pub upstream_request_body_json: Option<String>,
+    /// Canonical full request body for diagnostic events.
+    pub full_request_json: Option<String>,
+    /// Best-effort error message surfaced for failed requests.
+    pub error_message: Option<String>,
+    /// Stable upstream error class for failed requests (e.g. `cyber_policy`,
+    /// `server_overloaded`, `invalid_request`), when the failure was
+    /// classified.
+    #[serde(default)]
+    pub error_class: Option<String>,
+    /// Whether this event belongs to a Codex session that is now permanently
+    /// rejected for this key (the fatal `cyber_policy` strict-session block).
+    #[serde(default)]
+    pub session_blocked: bool,
+    /// Number of images returned by an `images/generations` or `images/edits`
+    /// request. `None` for non-image requests; surfaced so the usage UI can
+    /// visualize Codex image generation distinctly from token traffic.
+    #[serde(default)]
+    pub response_image_count: Option<i64>,
+    /// Raw error response body surfaced for failed requests.
+    pub error_body: Option<String>,
+    /// Raw response body captured for explicit diagnostic events.
+    #[serde(default)]
+    pub response_body: Option<String>,
+    /// Provider timing fields.
+    pub timing: UsageTiming,
+    /// Downstream stream outcome fields.
+    #[serde(default)]
+    pub stream: UsageStreamDetails,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_snapshot_redacts_credentials_and_keeps_protocol_metadata() {
+        let url =
+            Url::parse("https://user:password@example.test/v1/messages?api_key=secret&mode=fast")
+                .expect("valid URL");
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer secret".parse().expect("header value"));
+        headers.insert("x-amz-security-token", "aws-secret".parse().expect("header value"));
+        headers.insert("content-type", "application/json".parse().expect("header value"));
+
+        let snapshot = UsageUpstreamRequest::from_http_request("POST", &url, &headers);
+
+        assert_eq!(snapshot.method.as_deref(), Some("POST"));
+        let url = snapshot.url.expect("captured URL");
+        assert!(url.contains("%3Credacted%3E:%3Credacted%3E@example.test"));
+        assert!(url.contains("api_key=%3Credacted%3E"));
+        assert!(url.contains("mode=fast"));
+        assert!(!url.contains("password"));
+        assert!(!url.contains("secret"));
+
+        let headers: serde_json::Value =
+            serde_json::from_str(snapshot.headers_json.as_deref().expect("captured headers"))
+                .expect("valid headers JSON");
+        assert_eq!(headers["authorization"][0], REDACTED_VALUE);
+        assert_eq!(headers["x-amz-security-token"][0], REDACTED_VALUE);
+        assert_eq!(headers["content-type"][0], "application/json");
+    }
+}

@@ -1,0 +1,841 @@
+//! Native /responses handling: instruction injection, field stripping,
+//! tool-role repair, validation.
+
+
+use serde_json::{json, Map, Value};
+
+use super::{
+    normalize_reasoning_effort, tools::normalize_strict_output_format,
+    NATIVE_RESPONSES_MESSAGE_ROLES, NATIVE_RESPONSES_UPSTREAM_UNSUPPORTED_FIELDS,
+};
+use crate::{
+    error::{bad_request, CodexGatewayResult},
+    instructions::codex_default_instructions,
+    models::{
+        codex_model_is_version_compatible, codex_model_transport_profile,
+        CodexModelTransportProfile,
+    },
+};
+/// Set the native Codex instructions used by the upstream model preset.
+///
+/// The upstream Codex client resolves this text from model metadata rather than
+/// taking it from the user's request. The gateway mirrors that boundary by
+/// replacing any client-supplied `instructions`.
+pub fn set_codex_default_instructions(root: &mut Map<String, Value>) {
+    root.insert(
+        "instructions".to_string(),
+        Value::String(codex_default_instructions().to_string()),
+    );
+}
+
+/// Apply the pinned model's reasoning and Responses Lite transport contract.
+pub fn apply_codex_model_transport_profile(
+    path: &str,
+    root: &mut Map<String, Value>,
+    profile: Option<&CodexModelTransportProfile>,
+    responses_lite_enabled: bool,
+    synthesize_lite_prefix: bool,
+) -> CodexGatewayResult<bool> {
+    let Some(profile) = profile else {
+        if synthesize_lite_prefix {
+            root.entry("reasoning".to_string())
+                .or_insert_with(|| json!({"effort": "medium"}));
+        }
+        return Ok(false);
+    };
+    normalize_reasoning_for_profile(root, profile)?;
+    if path == "/v1/responses" {
+        ensure_encrypted_reasoning_content(root);
+    }
+    if !profile.supports_reasoning_summary_parameter {
+        root.remove("stream_options");
+    }
+    if !profile.use_responses_lite || !responses_lite_enabled {
+        lift_responses_lite_prefix_for_standard(root)?;
+        root.insert("instructions".to_string(), Value::String(profile.base_instructions.clone()));
+        return Ok(false);
+    }
+
+    validate_responses_lite_tool_choice(root)?;
+    strip_responses_lite_image_details(root);
+    if !matches!(path, "/v1/responses" | "/v1/responses/compact") {
+        return Err(bad_request("Responses Lite requires a responses endpoint"));
+    }
+    if synthesize_lite_prefix {
+        synthesize_adapted_responses_lite_prefix(root, profile)?;
+    } else {
+        normalize_native_responses_lite_prefix(root, profile)?;
+    }
+    root.insert("parallel_tool_calls".to_string(), Value::Bool(false));
+    let reasoning = root
+        .entry("reasoning".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| bad_request("responses reasoning must be an object"))?;
+    reasoning.insert("context".to_string(), Value::String("all_turns".to_string()));
+    Ok(true)
+}
+
+fn validate_responses_lite_tool_choice(root: &Map<String, Value>) -> CodexGatewayResult<()> {
+    match root.get("tool_choice") {
+        None => Ok(()),
+        Some(Value::String(choice)) if choice == "auto" => Ok(()),
+        _ => Err(bad_request("Responses Lite only supports top-level tool_choice `auto`")),
+    }
+}
+
+/// Remove response-only namespace metadata from historical tool-call items.
+///
+/// Codex returns `namespace` so the client can dispatch a live tool call, but
+/// the Responses request schema does not accept that field when the item is
+/// replayed as conversation input. Tool definitions remain untouched.
+pub fn strip_responses_input_item_namespaces(root: &mut Map<String, Value>) {
+    let Some(input) = root.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in input {
+        let Some(item) = item.as_object_mut() else {
+            continue;
+        };
+        if matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("function_call" | "custom_tool_call")
+        ) {
+            item.remove("namespace");
+        }
+    }
+}
+
+fn ensure_encrypted_reasoning_content(root: &mut Map<String, Value>) {
+    let include = root
+        .entry("include".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !include.is_array() {
+        *include = Value::Array(Vec::new());
+    }
+    let include = include
+        .as_array_mut()
+        .expect("include was normalized to an array");
+    if !include
+        .iter()
+        .any(|item| item.as_str() == Some("reasoning.encrypted_content"))
+    {
+        include.push(Value::String("reasoning.encrypted_content".to_string()));
+    }
+}
+
+fn normalize_reasoning_for_profile(
+    root: &mut Map<String, Value>,
+    profile: &CodexModelTransportProfile,
+) -> CodexGatewayResult<()> {
+    let reasoning = root
+        .entry("reasoning".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| bad_request("responses reasoning must be an object"))?;
+    if !reasoning.contains_key("effort") {
+        if let Some(default) = profile.default_reasoning_effort.as_deref() {
+            reasoning.insert("effort".to_string(), Value::String(default.to_string()));
+        }
+    }
+    if let Some(raw_effort) = reasoning.get("effort") {
+        let raw_effort = raw_effort
+            .as_str()
+            .ok_or_else(|| bad_request("responses reasoning.effort must be a string"))?;
+        let normalized = normalize_reasoning_effort(raw_effort)
+            .ok_or_else(|| bad_request("responses reasoning.effort must not be empty"))?;
+        let wire_effort = if normalized == "max"
+            && !profile.supported_reasoning_efforts.contains("max")
+            && profile.supported_reasoning_efforts.contains("xhigh")
+        {
+            "xhigh"
+        } else if profile.supported_reasoning_efforts.is_empty()
+            || profile.supported_reasoning_efforts.contains(&normalized)
+        {
+            if normalized == "ultra" {
+                "max"
+            } else {
+                normalized.as_str()
+            }
+        } else {
+            return Err(bad_request(&format!(
+                "model `{}` does not support reasoning effort `{normalized}`",
+                profile.slug
+            )));
+        };
+        reasoning.insert("effort".to_string(), Value::String(wire_effort.to_string()));
+    }
+    if !profile.supports_reasoning_summary_parameter {
+        reasoning.remove("summary");
+    }
+    Ok(())
+}
+
+fn strip_responses_lite_image_details(root: &mut Map<String, Value>) {
+    fn strip(value: &mut Value) {
+        match value {
+            Value::Array(items) => items.iter_mut().for_each(strip),
+            Value::Object(object) => {
+                if object.get("type").and_then(Value::as_str) == Some("input_image") {
+                    object.remove("detail");
+                }
+                object.values_mut().for_each(strip);
+            },
+            _ => {},
+        }
+    }
+
+    if let Some(input) = root.get_mut("input") {
+        strip(input);
+    }
+}
+
+fn synthesize_adapted_responses_lite_prefix(
+    root: &mut Map<String, Value>,
+    profile: &CodexModelTransportProfile,
+) -> CodexGatewayResult<()> {
+    let tools = take_responses_lite_tools(root)?;
+    take_responses_lite_instructions(root)?;
+    prepend_responses_lite_prefix(root, tools, profile.base_instructions.clone())
+}
+
+fn synthesize_native_responses_lite_prefix(
+    root: &mut Map<String, Value>,
+    profile: &CodexModelTransportProfile,
+) -> CodexGatewayResult<()> {
+    let tools = take_responses_lite_tools(root)?;
+    take_responses_lite_instructions(root)?;
+    prepend_responses_lite_prefix(root, tools, profile.base_instructions.clone())
+}
+
+fn prepend_responses_lite_prefix(
+    root: &mut Map<String, Value>,
+    tools: Vec<Value>,
+    instructions: String,
+) -> CodexGatewayResult<()> {
+    let input = root
+        .entry("input".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| bad_request("responses input must be an array"))?;
+    if input
+        .iter()
+        .any(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
+    {
+        return Err(bad_request(
+            "adapted Responses Lite input contains an unexpected additional_tools item",
+        ));
+    }
+    let mut prefix = vec![json!({
+        "type": "additional_tools",
+        "role": "developer",
+        "tools": tools,
+    })];
+    if !instructions.trim().is_empty() {
+        prefix.push(json!({
+            "type": "message",
+            "role": "developer",
+            "content": [{
+                "type": "input_text",
+                "text": instructions,
+            }],
+        }));
+    }
+    input.splice(0..0, prefix);
+    Ok(())
+}
+
+fn take_responses_lite_instructions(
+    root: &mut Map<String, Value>,
+) -> CodexGatewayResult<Option<String>> {
+    match root.remove("instructions") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(instructions)) if instructions.trim().is_empty() => Ok(None),
+        Some(Value::String(instructions)) => Ok(Some(instructions)),
+        Some(_) => Err(bad_request("Responses Lite instructions must be a string")),
+    }
+}
+
+fn take_responses_lite_tools(root: &mut Map<String, Value>) -> CodexGatewayResult<Vec<Value>> {
+    match root.remove("tools") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(tools)) => Ok(tools),
+        Some(_) => Err(bad_request("Responses Lite tools must be an array")),
+    }
+}
+
+fn lift_responses_lite_prefix_for_standard(
+    root: &mut Map<String, Value>,
+) -> CodexGatewayResult<()> {
+    let additional_tools_indices = root
+        .get("input")
+        .and_then(Value::as_array)
+        .map(|input| responses_lite_additional_tools_indices(input))
+        .unwrap_or_default();
+    if additional_tools_indices.is_empty() {
+        return Ok(());
+    }
+    if additional_tools_indices.as_slice() != [0] {
+        return Err(bad_request(
+            "Responses Lite input must start with exactly one additional_tools item",
+        ));
+    }
+    match root.get("tools") {
+        None | Some(Value::Null) => {},
+        Some(Value::Array(tools)) if tools.is_empty() => {},
+        Some(Value::Array(_)) => {
+            return Err(bad_request(
+                "cannot mix a Responses Lite additional_tools prefix with top-level tools",
+            ));
+        },
+        Some(_) => return Err(bad_request("responses tools must be an array")),
+    }
+
+    let tools = {
+        let input = root
+            .get_mut("input")
+            .and_then(Value::as_array_mut)
+            .expect("Responses Lite prefix was found in an input array");
+        let additional_tools = input
+            .first()
+            .and_then(Value::as_object)
+            .expect("additional_tools input item must be an object");
+        if additional_tools.get("role").and_then(Value::as_str) != Some("developer") {
+            return Err(bad_request(
+                "Responses Lite additional_tools must use developer role and an array of tools",
+            ));
+        }
+        let tools = additional_tools
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| {
+                bad_request(
+                    "Responses Lite additional_tools must use developer role and an array of tools",
+                )
+            })?;
+        input.remove(0);
+        if input
+            .first()
+            .is_some_and(is_responses_lite_instruction_item)
+        {
+            input.remove(0);
+        }
+        tools
+    };
+
+    root.insert("tools".to_string(), Value::Array(tools));
+    if let Some(reasoning) = root.get_mut("reasoning").and_then(Value::as_object_mut) {
+        reasoning.remove("context");
+    }
+    Ok(())
+}
+
+fn responses_lite_additional_tools_indices(input: &[Value]) -> Vec<usize> {
+    input
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            (item.get("type").and_then(Value::as_str) == Some("additional_tools")).then_some(index)
+        })
+        .collect()
+}
+
+fn is_responses_lite_instruction_item(item: &Value) -> bool {
+    let Some(item) = item.as_object() else {
+        return false;
+    };
+    matches!(item.get("type").and_then(Value::as_str), None | Some("message"))
+        && item.get("role").and_then(Value::as_str) == Some("developer")
+}
+
+fn responses_lite_instruction_item(instructions: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": "developer",
+        "content": [{
+            "type": "input_text",
+            "text": instructions,
+        }],
+    })
+}
+
+fn set_responses_lite_instruction_item(root: &mut Map<String, Value>, instructions: &str) {
+    let input = root
+        .get_mut("input")
+        .and_then(Value::as_array_mut)
+        .expect("Responses Lite input was validated as an array");
+    let item = responses_lite_instruction_item(instructions);
+    if input.get(1).is_some_and(is_responses_lite_instruction_item) {
+        input[1] = item;
+    } else {
+        input.insert(1, item);
+    }
+}
+
+fn normalize_native_responses_lite_prefix(
+    root: &mut Map<String, Value>,
+    profile: &CodexModelTransportProfile,
+) -> CodexGatewayResult<()> {
+    let input = root
+        .get("input")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad_request("Responses Lite requires an input array"))?;
+    let additional_tools_indices = responses_lite_additional_tools_indices(input);
+
+    if additional_tools_indices.is_empty() {
+        return synthesize_native_responses_lite_prefix(root, profile);
+    }
+    if additional_tools_indices.as_slice() != [0] {
+        return Err(bad_request(
+            "Responses Lite input must start with exactly one additional_tools item",
+        ));
+    }
+
+    let additional_tools = &input[0];
+    if additional_tools.get("role").and_then(Value::as_str) != Some("developer")
+        || !additional_tools.get("tools").is_some_and(Value::is_array)
+    {
+        return Err(bad_request(
+            "Responses Lite additional_tools must use developer role and an array of tools",
+        ));
+    }
+
+    take_responses_lite_instructions(root)?;
+    let tools = take_responses_lite_tools(root)?;
+    if !tools.is_empty() {
+        let additional_tools = root
+            .get_mut("input")
+            .and_then(Value::as_array_mut)
+            .and_then(|input| input.first_mut())
+            .and_then(Value::as_object_mut)
+            .expect("Responses Lite additional_tools item was validated as an object");
+        // Top-level fields describe the current standard Responses request.
+        // When both encodings are present, they replace the stale Lite prefix.
+        additional_tools.insert("tools".to_string(), Value::Array(tools));
+    }
+    set_responses_lite_instruction_item(root, &profile.base_instructions);
+    Ok(())
+}
+/// Normalize a native `/responses` request body in place for the upstream.
+///
+/// The strict contract validator runs first. Known compatibility-only fields
+/// are removed here before the request is forwarded to Codex upstream.
+pub fn normalize_native_responses_request(
+    path: &str,
+    root: &mut Map<String, Value>,
+) -> CodexGatewayResult<()> {
+    normalize_native_responses_text_format(root)?;
+    if path == "/v1/responses" {
+        remove_native_responses_upstream_unsupported_fields(root);
+    }
+    if path == "/v1/responses/compact" {
+        retain_native_compact_fields(root);
+    }
+    normalize_native_responses_input_roles(root);
+    Ok(())
+}
+
+/// Validate the current Codex HTTP contract and recognized compatibility
+/// fields.
+///
+/// The HTTP Responses API is deliberately not the public OpenAI Responses API:
+/// continuation state belongs to the WebSocket request. Unknown fields are
+/// rejected locally instead of silently discarded before upstream dispatch.
+pub fn validate_native_responses_contract(
+    path: &str,
+    root: &Map<String, Value>,
+) -> CodexGatewayResult<()> {
+    let allowed: &[&str] = match path {
+        "/v1/responses" => &[
+            "model",
+            "instructions",
+            "input",
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+            "reasoning",
+            "store",
+            "stream",
+            "stream_options",
+            "include",
+            "service_tier",
+            "prompt_cache_key",
+            "text",
+            "client_metadata",
+            "max_output_tokens", // OpenAI compatibility; stripped before upstream dispatch.
+        ],
+        "/v1/responses/compact" => &[
+            "model",
+            "input",
+            "instructions",
+            "tools",
+            "parallel_tool_calls",
+            "reasoning",
+            "service_tier",
+            "prompt_cache_key",
+            "text",
+        ],
+        _ => return Ok(()),
+    };
+    let mut unknown = root
+        .keys()
+        .filter(|key| !allowed.contains(&key.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    unknown.sort();
+    if !unknown.is_empty() {
+        if unknown.iter().any(|field| field == "previous_response_id") {
+            return Err(bad_request(
+                "native HTTP responses does not accept `previous_response_id`; continuation is a \
+                 WebSocket response.create field",
+            ));
+        }
+        return Err(bad_request(&format!(
+            "native {path} request contains unsupported top-level field(s): {}",
+            unknown.join(", ")
+        )));
+    }
+    if root
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_none_or(|model| model.is_empty())
+    {
+        return Err(bad_request("native responses requires a non-empty string `model`"));
+    }
+    if !root.get("input").is_some_and(Value::is_array) {
+        return Err(bad_request("native responses requires `input` to be an array"));
+    }
+    if root
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        return Err(bad_request("native responses requires a non-empty `input` array"));
+    }
+    Ok(())
+}
+
+/// Validate one current Codex Responses WebSocket `response.create` frame.
+///
+/// WebSocket continuation is the sole native surface that accepts
+/// `previous_response_id`. The gateway validates the complete envelope before
+/// opening an upstream turn so deterministic client mistakes never consume an
+/// account request.
+pub fn validate_responses_websocket_request(
+    value: &Value,
+    client_version: &str,
+) -> CodexGatewayResult<()> {
+    let root = value
+        .as_object()
+        .ok_or_else(|| bad_request("responses websocket frame must be a JSON object"))?;
+    if root.get("type").and_then(Value::as_str) != Some("response.create") {
+        return Err(bad_request("responses websocket only accepts `response.create` frames"));
+    }
+    let allowed = [
+        "type",
+        "model",
+        "instructions",
+        "previous_response_id",
+        "input",
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "reasoning",
+        "store",
+        "stream",
+        "stream_options",
+        "include",
+        "service_tier",
+        "prompt_cache_key",
+        "text",
+        "generate",
+        "client_metadata",
+    ];
+    let mut unknown = root
+        .keys()
+        .filter(|key| !allowed.contains(&key.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    unknown.sort();
+    if !unknown.is_empty() {
+        return Err(bad_request(&format!(
+            "response.create contains unsupported top-level field(s): {}",
+            unknown.join(", ")
+        )));
+    }
+    let model = root
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .ok_or_else(|| bad_request("response.create requires a non-empty string `model`"))?;
+    let profile = codex_model_transport_profile(model)
+        .map_err(|err| crate::error::internal_error("Failed to load Codex model profiles", err))?
+        .ok_or_else(|| bad_request(&format!("unsupported Codex model `{model}`")))?;
+    if !codex_model_is_version_compatible(profile, client_version) {
+        return Err(bad_request(&format!(
+            "model `{model}` requires Codex client version {} or newer",
+            profile.minimal_client_version
+        )));
+    }
+    let input = root
+        .get("input")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad_request("response.create requires `input` to be an array"))?;
+    let has_previous = match root.get("previous_response_id") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(value)) if !value.trim().is_empty() => true,
+        Some(Value::String(_)) => {
+            return Err(bad_request("response.create `previous_response_id` must not be empty"));
+        },
+        Some(_) => {
+            return Err(bad_request("response.create `previous_response_id` must be a string"));
+        },
+    };
+    if input.is_empty() && !has_previous {
+        return Err(bad_request(
+            "response.create requires non-empty `input` without `previous_response_id`",
+        ));
+    }
+    if root
+        .get("generate")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err(bad_request("response.create `generate` must be a boolean"));
+    }
+    validate_native_responses_request("/v1/responses", root)?;
+    validate_responses_media_urls(root)?;
+    validate_responses_context_window(root, Some(profile))
+}
+
+/// Reject remote media references before they consume an upstream account.
+/// Native Codex sends inline data URLs or uploaded file ids; arbitrary network
+/// fetches are neither deterministic nor part of that contract.
+pub fn validate_responses_media_urls(root: &Map<String, Value>) -> CodexGatewayResult<()> {
+    fn visit(value: &Value, path: &str) -> CodexGatewayResult<()> {
+        match value {
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    visit(item, &format!("{path}/{index}"))?;
+                }
+            },
+            Value::Object(object) => {
+                if object.get("type").and_then(Value::as_str) == Some("input_image") {
+                    if let Some(url) = object.get("image_url").and_then(Value::as_str) {
+                        if !url.starts_with("data:image/") {
+                            return Err(bad_request(&format!(
+                                "remote input_image URL is not supported at `{path}/image_url`; \
+                                 use an inline data:image URL or file_id"
+                            )));
+                        }
+                        if !url.split_once(',').is_some_and(|(metadata, payload)| {
+                            metadata.ends_with(";base64") && !payload.is_empty()
+                        }) {
+                            return Err(bad_request(&format!(
+                                "input_image must be a non-empty base64 data URL at \
+                                 `{path}/image_url`"
+                            )));
+                        }
+                    }
+                }
+                for (key, child) in object {
+                    visit(child, &format!("{path}/{key}"))?;
+                }
+            },
+            _ => {},
+        }
+        Ok(())
+    }
+    visit(&Value::Object(root.clone()), "$")
+}
+
+/// Apply the byte-based context estimate used by current Codex before routing.
+pub fn validate_responses_context_window(
+    root: &Map<String, Value>,
+    profile: Option<&CodexModelTransportProfile>,
+) -> CodexGatewayResult<()> {
+    let Some(profile) = profile else {
+        return Ok(());
+    };
+    let Some(context_window) = profile.context_window else {
+        return Ok(());
+    };
+    let context_window =
+        context_window.saturating_mul(profile.effective_context_window_percent) / 100;
+    let mut estimated_bytes = serde_json::to_vec(root)
+        .map(|bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+        .unwrap_or(u64::MAX);
+    fn adjustments(value: &Value, removed: &mut u64, added: &mut u64) {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    adjustments(item, removed, added);
+                }
+            },
+            Value::Object(object) => {
+                if object.get("type").and_then(Value::as_str) == Some("input_image") {
+                    if let Some(url) = object.get("image_url").and_then(Value::as_str) {
+                        if let Some((_, payload)) = url.split_once(',') {
+                            *removed = removed.saturating_add(payload.len() as u64);
+                            *added = added.saturating_add(7_373);
+                        }
+                    }
+                }
+                if matches!(
+                    object.get("type").and_then(Value::as_str),
+                    Some("reasoning" | "compaction" | "context_compaction")
+                ) {
+                    if let Some(content) = object.get("encrypted_content").and_then(Value::as_str) {
+                        let replacement = content.len().saturating_mul(3) / 4;
+                        *removed = removed.saturating_add(content.len() as u64);
+                        *added = added.saturating_add(replacement.saturating_sub(650) as u64);
+                    }
+                }
+                for child in object.values() {
+                    adjustments(child, removed, added);
+                }
+            },
+            _ => {},
+        }
+    }
+    let mut removed = 0;
+    let mut added = 0;
+    adjustments(&Value::Object(root.clone()), &mut removed, &mut added);
+    estimated_bytes = estimated_bytes
+        .saturating_sub(removed)
+        .saturating_add(added);
+    let estimated_tokens = estimated_bytes.saturating_add(3) / 4;
+    if estimated_tokens >= context_window {
+        return Err(bad_request(&format!(
+            "estimated Codex input is {estimated_tokens} tokens, exceeding the \
+             {context_window}-token context window"
+        )));
+    }
+    Ok(())
+}
+
+
+fn normalize_native_responses_text_format(root: &mut Map<String, Value>) -> CodexGatewayResult<()> {
+    let Some(format) = root
+        .get_mut("text")
+        .and_then(Value::as_object_mut)
+        .and_then(|text| text.get_mut("format"))
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    normalize_strict_output_format(format)
+}
+fn remove_native_responses_upstream_unsupported_fields(root: &mut Map<String, Value>) {
+    for field in NATIVE_RESPONSES_UPSTREAM_UNSUPPORTED_FIELDS {
+        root.remove(*field);
+    }
+}
+fn normalize_native_responses_input_roles(root: &mut Map<String, Value>) {
+    let Some(input) = root.get_mut("input") else {
+        return;
+    };
+    match input {
+        Value::Array(items) => {
+            for item in items {
+                normalize_native_responses_input_item_role(item);
+            }
+        },
+        Value::Object(_) => normalize_native_responses_input_item_role(input),
+        _ => {},
+    }
+}
+fn normalize_native_responses_input_item_role(value: &mut Value) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    if obj.get("role").and_then(Value::as_str) == Some("system") {
+        obj.insert("role".to_string(), Value::String("developer".to_string()));
+    }
+}
+/// Validate input-item roles in a native `/responses` request body.
+///
+/// No-op for non-`/v1/responses` paths. Returns a `400` if any input item
+/// carries an unsupported role: a Chat-Completions `tool` role gets a targeted
+/// message pointing at `function_call_output`, and any other unknown role is
+/// rejected with the list of supported roles. Items without a role are left for
+/// the upstream.
+pub fn validate_native_responses_request(
+    path: &str,
+    root: &Map<String, Value>,
+) -> CodexGatewayResult<()> {
+    if path != "/v1/responses" {
+        return Ok(());
+    }
+    validate_native_responses_input_roles(root.get("input"))
+}
+fn validate_native_responses_input_roles(input: Option<&Value>) -> CodexGatewayResult<()> {
+    let Some(Value::Array(items)) = input else {
+        return Ok(());
+    };
+
+    for (index, item) in items.iter().enumerate() {
+        let Some(item_obj) = item.as_object() else {
+            continue;
+        };
+        let Some(role) = item_obj.get("role").and_then(Value::as_str) else {
+            continue;
+        };
+        if NATIVE_RESPONSES_MESSAGE_ROLES.contains(&role) {
+            continue;
+        }
+        if role == "tool" {
+            let message = format!(
+                "responses input item {index} uses Chat Completions role `tool`; send tool \
+                 outputs as `function_call_output` items with `call_id` and `output`"
+            );
+            return Err(bad_request(&message));
+        }
+        let message = format!(
+            "responses input item {index} has unsupported role `{role}`; supported roles are \
+             `assistant`, `developer`, and `user`"
+        );
+        return Err(bad_request(&message));
+    }
+
+    Ok(())
+}
+/// Strip per-item `id` fields from a native `/responses` `input` array.
+///
+/// Returns `true` if any `id` was removed. Used when realigning the request
+/// with upstream `store` semantics: item ids are only valid when the upstream
+/// persists the response, so they must be dropped otherwise.
+pub fn strip_input_item_ids(root: &mut Map<String, Value>) -> bool {
+    let Some(Value::Array(items)) = root.get_mut("input") else {
+        return false;
+    };
+    let mut removed_any = false;
+    for item in items {
+        let Some(item_obj) = item.as_object_mut() else {
+            continue;
+        };
+        if item_obj.remove("id").is_some() {
+            removed_any = true;
+        }
+    }
+    removed_any
+}
+fn retain_native_compact_fields(root: &mut Map<String, Value>) {
+    root.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "model"
+                | "instructions"
+                | "input"
+                | "tools"
+                | "parallel_tool_calls"
+                | "reasoning"
+                | "service_tier"
+                | "prompt_cache_key"
+                | "text"
+                | "stream_options"
+        )
+    });
+}

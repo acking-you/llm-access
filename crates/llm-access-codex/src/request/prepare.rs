@@ -1,0 +1,468 @@
+//! Request body intake: read, size-guard, decode, and drive normalization.
+
+
+use std::{
+    collections::BTreeMap,
+    io::{Cursor, Read},
+};
+
+#[cfg(test)]
+use axum::body::{to_bytes, Body};
+use axum::{
+    body::Bytes,
+    http::{header, Method},
+};
+use http::HeaderMap;
+use serde_json::Value;
+
+use super::{
+    chat_completions::adapt_openai_chat_completions_request,
+    endpoint_contract::validate_native_endpoint_contract,
+    extract_non_empty_string,
+    last_message::extract_last_message_content_from_value,
+    native_responses::{
+        apply_codex_model_transport_profile, normalize_native_responses_request,
+        set_codex_default_instructions, strip_responses_input_item_namespaces,
+        validate_native_responses_contract, validate_native_responses_request,
+        validate_responses_context_window, validate_responses_media_urls,
+        validate_responses_websocket_request,
+    },
+    normalization::{
+        filter_responses_request_fields, normalize_codex_public_model, normalize_responses_request,
+        rewrite_responses_path, validate_responses_prompt_source, validate_responses_request,
+        validate_responses_stream_options,
+    },
+    path::{is_models_path, is_supported_codex_post_path},
+    policy::{normalize_gpt53_codex_spark_request, resolve_billable_multiplier},
+    session::{
+        resolve_codex_forked_from_thread_id, resolve_codex_session, validate_codex_identity_headers,
+    },
+    tools::normalize_responses_tool_schemas,
+};
+use crate::{
+    anthropic_messages::adapt_anthropic_messages_request,
+    conversation_normalizer::repair_responses_request,
+    error::{
+        bad_request, bad_request_with_detail, internal_error, method_not_allowed,
+        CodexGatewayResult,
+    },
+    models::{codex_model_is_version_compatible, codex_model_transport_profile},
+    types::{GatewayResponseAdapter, PreparedGatewayRequest},
+};
+const DEFAULT_PREPARE_CLIENT_VERSION: &str = "0.146.0";
+
+/// Server and per-key policy that controls the Codex upstream wire contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodexRequestPolicy<'a> {
+    /// Effective server-owned Codex client version.
+    pub client_version: &'a str,
+    /// Whether trusted model profiles may activate Responses Lite.
+    pub responses_lite_enabled: bool,
+}
+
+impl<'a> CodexRequestPolicy<'a> {
+    /// Build the backward-compatible default policy for one client version.
+    pub const fn new(client_version: &'a str) -> Self {
+        Self {
+            client_version,
+            responses_lite_enabled: true,
+        }
+    }
+}
+
+/// Normalize an incoming OpenAI-compatible request into the upstream Codex
+/// shape.
+///
+/// `max_request_body_bytes` caps the body read to prevent oversized payloads
+/// from exhausting backend memory.
+#[cfg(test)]
+pub async fn prepare_gateway_request(
+    gateway_path: &str,
+    query: &str,
+    method: Method,
+    headers: &HeaderMap,
+    body: Body,
+    max_request_body_bytes: usize,
+) -> CodexGatewayResult<PreparedGatewayRequest> {
+    let body = read_gateway_request_body(body, max_request_body_bytes).await?;
+    prepare_gateway_request_from_bytes(
+        gateway_path,
+        query,
+        method,
+        headers,
+        body,
+        max_request_body_bytes,
+    )
+}
+/// Read an Axum request body with the configured gateway byte limit.
+#[cfg(test)]
+pub async fn read_gateway_request_body(
+    body: Body,
+    max_request_body_bytes: usize,
+) -> CodexGatewayResult<Bytes> {
+    to_bytes(body, max_request_body_bytes)
+        .await
+        .map_err(|err| internal_error("Failed to read llm gateway request body", err))
+}
+/// Normalize an already-buffered OpenAI-compatible request body.
+pub fn prepare_gateway_request_from_bytes(
+    gateway_path: &str,
+    query: &str,
+    method: Method,
+    headers: &HeaderMap,
+    body: Bytes,
+    max_request_body_bytes: usize,
+) -> CodexGatewayResult<PreparedGatewayRequest> {
+    prepare_gateway_request_from_bytes_for_client_version(
+        gateway_path,
+        query,
+        method,
+        headers,
+        body,
+        max_request_body_bytes,
+        DEFAULT_PREPARE_CLIENT_VERSION,
+    )
+}
+
+/// Normalize a request using the effective server-owned Codex client version.
+pub fn prepare_gateway_request_from_bytes_for_client_version(
+    gateway_path: &str,
+    query: &str,
+    method: Method,
+    headers: &HeaderMap,
+    body: Bytes,
+    max_request_body_bytes: usize,
+    codex_client_version: &str,
+) -> CodexGatewayResult<PreparedGatewayRequest> {
+    prepare_gateway_request_from_bytes_with_policy(
+        gateway_path,
+        query,
+        method,
+        headers,
+        body,
+        max_request_body_bytes,
+        CodexRequestPolicy::new(codex_client_version),
+    )
+}
+
+/// Normalize a request with the effective server version and per-key features.
+pub fn prepare_gateway_request_from_bytes_with_policy(
+    gateway_path: &str,
+    query: &str,
+    method: Method,
+    headers: &HeaderMap,
+    body: Bytes,
+    max_request_body_bytes: usize,
+    policy: CodexRequestPolicy<'_>,
+) -> CodexGatewayResult<PreparedGatewayRequest> {
+    let allows_get = is_models_path(gateway_path);
+    let allows_post = is_supported_codex_post_path(gateway_path);
+    let method_allowed =
+        (method == Method::GET && allows_get) || (method == Method::POST && allows_post);
+    if !method_allowed {
+        return Err(method_not_allowed(
+            "Unsupported method for the requested llm gateway endpoint",
+        ));
+    }
+    let body = decode_gateway_request_body(headers, body, max_request_body_bytes)?;
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("application/json")
+        .to_string();
+    let is_json_content = content_type
+        .to_ascii_lowercase()
+        .starts_with("application/json");
+    let mut json_value = if is_json_content && !body.is_empty() {
+        serde_json::from_slice::<Value>(&body)
+            .map(Some)
+            .map_err(|err| bad_request_with_detail("Invalid JSON body", err))?
+    } else {
+        None
+    };
+    let is_model_endpoint = matches!(
+        gateway_path,
+        "/v1/chat/completions"
+            | "/v1/messages"
+            | "/v1/responses"
+            | "/v1/responses/compact"
+            | "/v1/alpha/search"
+            | "/v1/memories/trace_summarize"
+    );
+    if is_model_endpoint && !json_value.as_ref().is_some_and(Value::is_object) {
+        return Err(bad_request("Codex request requires a JSON object body"));
+    }
+    let model = json_value
+        .as_ref()
+        .and_then(|value| value.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string);
+    let profile_model = model
+        .as_deref()
+        .filter(|model| model.starts_with("gpt-"))
+        .unwrap_or(super::DEFAULT_PUBLIC_GPT_MODEL_ID);
+    let trusted_model_profile = codex_model_transport_profile(profile_model)
+        .map_err(|err| internal_error("Failed to load Codex model transport profiles", err))?;
+    if is_model_endpoint && model.is_none() {
+        return Err(bad_request("Codex request requires a non-empty string `model`"));
+    }
+    if is_model_endpoint && trusted_model_profile.is_none() {
+        return Err(bad_request(&format!("unsupported Codex model `{profile_model}`")));
+    }
+    if let Some(profile) = trusted_model_profile {
+        if !codex_model_is_version_compatible(profile, policy.client_version) {
+            return Err(bad_request(&format!(
+                "model `{}` requires Codex client version {} or newer",
+                profile.slug, profile.minimal_client_version
+            )));
+        }
+    }
+    let last_message_content = json_value
+        .as_ref()
+        .and_then(extract_last_message_content_from_value);
+    let billable_multiplier =
+        if matches!(gateway_path, "/v1/chat/completions" | "/v1/responses" | "/v1/messages") {
+            resolve_billable_multiplier(json_value.as_ref())
+        } else {
+            1
+        };
+    let original_wants_stream = json_value
+        .as_ref()
+        .and_then(|value| value.get("stream"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let original_path = format!("{gateway_path}{query}");
+    let mut force_upstream_stream = false;
+    let mut response_adapter = GatewayResponseAdapter::Responses;
+    let mut upstream_path = original_path.clone();
+    let mut thread_anchor = None;
+    let mut tool_name_restore_map = BTreeMap::new();
+
+    if gateway_path == "/v1/chat/completions" {
+        let Some(Value::Object(root)) = json_value.as_mut() else {
+            return Err(bad_request("chat.completions requires a JSON object body"));
+        };
+        let (mut adapted, restore_map) = adapt_openai_chat_completions_request(root)?;
+        tool_name_restore_map = restore_map;
+        response_adapter = GatewayResponseAdapter::ChatCompletions;
+        upstream_path = rewrite_responses_path(gateway_path, query);
+        if let Some(prompt_cache_key) = extract_non_empty_string(adapted.get("prompt_cache_key")) {
+            thread_anchor = Some(prompt_cache_key.to_string());
+        }
+        normalize_responses_request("/v1/responses", &mut adapted, thread_anchor.as_deref());
+        repair_responses_request(&mut adapted)?;
+        filter_responses_request_fields("/v1/responses", &mut adapted);
+        if !original_wants_stream {
+            adapted.insert("stream".to_string(), Value::Bool(true));
+            force_upstream_stream = true;
+        }
+        json_value = Some(Value::Object(adapted));
+    } else if gateway_path == "/v1/messages" {
+        let Some(Value::Object(root)) = json_value.as_mut() else {
+            return Err(bad_request("messages requires a JSON object body"));
+        };
+        let (mut adapted, restore_map) = adapt_anthropic_messages_request(root)?;
+        tool_name_restore_map = restore_map;
+        response_adapter = GatewayResponseAdapter::AnthropicMessages;
+        upstream_path = "/v1/responses".to_string();
+        if let Some(prompt_cache_key) = extract_non_empty_string(adapted.get("prompt_cache_key")) {
+            thread_anchor = Some(prompt_cache_key.to_string());
+        }
+        normalize_responses_request("/v1/responses", &mut adapted, thread_anchor.as_deref());
+        repair_responses_request(&mut adapted)?;
+        filter_responses_request_fields("/v1/responses", &mut adapted);
+        if !original_wants_stream {
+            adapted.insert("stream".to_string(), Value::Bool(true));
+            force_upstream_stream = true;
+        }
+        json_value = Some(Value::Object(adapted));
+    } else if is_responses_prompt_path(gateway_path) {
+        response_adapter = GatewayResponseAdapter::Responses;
+        if let Some(Value::Object(root)) = json_value.as_mut() {
+            validate_native_responses_contract(gateway_path, root)?;
+            if let Some(prompt_cache_key) = extract_non_empty_string(root.get("prompt_cache_key")) {
+                thread_anchor = Some(prompt_cache_key.to_string());
+            }
+            if !(policy.responses_lite_enabled
+                && trusted_model_profile.is_some_and(|profile| profile.use_responses_lite))
+            {
+                set_codex_default_instructions(root);
+            }
+            normalize_native_responses_request(gateway_path, root)?;
+            if gateway_path == "/v1/responses" && !original_wants_stream {
+                root.insert("stream".to_string(), Value::Bool(true));
+                force_upstream_stream = true;
+            }
+        }
+    }
+
+    validate_native_endpoint_contract(gateway_path, headers, body.as_ref(), json_value.as_ref())?;
+
+    let resolves_codex_session = matches!(gateway_path, "/v1/chat/completions" | "/v1/messages")
+        || is_responses_prompt_path(gateway_path);
+    if resolves_codex_session {
+        validate_codex_identity_headers(headers)?;
+        if let Some(Value::Object(root)) = json_value.as_mut() {
+            strip_responses_input_item_namespaces(root);
+        }
+    }
+
+    let resolved_session = resolves_codex_session
+        .then(|| resolve_codex_session(headers))
+        .flatten();
+    let forked_from_thread_id = resolves_codex_session
+        .then(|| resolve_codex_forked_from_thread_id(headers))
+        .flatten();
+
+    let mut use_responses_lite = false;
+    if matches!(gateway_path, "/v1/chat/completions" | "/v1/messages")
+        || is_responses_prompt_path(gateway_path)
+    {
+        let normalized_path = if matches!(gateway_path, "/v1/chat/completions" | "/v1/messages") {
+            "/v1/responses"
+        } else {
+            gateway_path
+        };
+        let Some(Value::Object(root)) = json_value.as_mut() else {
+            return Err(bad_request("responses request requires a JSON object body"));
+        };
+        validate_responses_prompt_source(normalized_path, root)?;
+        use_responses_lite = apply_codex_model_transport_profile(
+            normalized_path,
+            root,
+            trusted_model_profile,
+            policy.responses_lite_enabled,
+            matches!(gateway_path, "/v1/chat/completions" | "/v1/messages"),
+        )?;
+        normalize_gpt53_codex_spark_request(root);
+        normalize_responses_tool_schemas(root)?;
+        validate_responses_stream_options(root)?;
+        validate_native_responses_request(normalized_path, root)?;
+        validate_responses_media_urls(root)?;
+        validate_responses_context_window(root, trusted_model_profile)?;
+        if matches!(gateway_path, "/v1/chat/completions" | "/v1/messages") {
+            validate_responses_request(normalized_path, root)?;
+        }
+    }
+
+    let retain_client_body = resolves_codex_session;
+    let client_request_body = retain_client_body.then(|| body.clone());
+    let request_body = match json_value {
+        Some(value) => Bytes::from(
+            serde_json::to_vec(&value)
+                .map_err(|err| internal_error("Failed to encode gateway request body", err))?,
+        ),
+        None => body,
+    };
+
+    let (request_body, model) = normalize_codex_public_model(request_body, model)?;
+
+    Ok(PreparedGatewayRequest {
+        original_path,
+        upstream_path,
+        method,
+        client_request_body,
+        request_body,
+        model,
+        client_visible_model: None,
+        wants_stream: original_wants_stream,
+        force_upstream_stream,
+        content_type,
+        response_adapter,
+        use_responses_lite,
+        thread_anchor,
+        resolved_session_id: resolved_session.as_ref().map(|session| session.id.clone()),
+        resolved_session_source: resolved_session.as_ref().map(|session| session.source),
+        upstream_session_id: resolved_session.as_ref().map(|session| session.id.clone()),
+        forked_from_thread_id,
+        tool_name_restore_map,
+        billable_multiplier,
+        last_message_content,
+    })
+}
+
+/// Normalize one Codex Responses WebSocket `response.create` frame.
+///
+/// The official client derives this frame from the same model profile and
+/// Responses request builder as HTTP. Keeping that decision here prevents the
+/// WebSocket transport from drifting into a second model/Lite policy.
+pub fn prepare_responses_websocket_request(
+    value: &mut Value,
+    policy: CodexRequestPolicy<'_>,
+) -> CodexGatewayResult<bool> {
+    validate_responses_websocket_request(value, policy.client_version)?;
+    let root = value
+        .as_object_mut()
+        .expect("validated responses websocket frame must be an object");
+    let model = extract_non_empty_string(root.get("model"))
+        .expect("validated responses websocket frame must contain a model");
+    let trusted_model_profile = codex_model_transport_profile(model)
+        .map_err(|err| internal_error("Failed to load Codex model transport profiles", err))?
+        .expect("validated responses websocket model must have a profile");
+    if !(policy.responses_lite_enabled && trusted_model_profile.use_responses_lite) {
+        set_codex_default_instructions(root);
+    }
+    strip_responses_input_item_namespaces(root);
+    normalize_native_responses_request("/v1/responses", root)?;
+    validate_responses_prompt_source("/v1/responses", root)?;
+    let use_responses_lite = apply_codex_model_transport_profile(
+        "/v1/responses",
+        root,
+        Some(trusted_model_profile),
+        policy.responses_lite_enabled,
+        false,
+    )?;
+    normalize_gpt53_codex_spark_request(root);
+    normalize_responses_tool_schemas(root)?;
+    validate_responses_stream_options(root)?;
+    validate_native_responses_request("/v1/responses", root)?;
+    validate_responses_media_urls(root)?;
+    validate_responses_context_window(root, Some(trusted_model_profile))?;
+    Ok(use_responses_lite)
+}
+
+fn is_responses_prompt_path(gateway_path: &str) -> bool {
+    matches!(gateway_path, "/v1/responses" | "/v1/responses/compact")
+}
+
+fn decode_gateway_request_body(
+    headers: &HeaderMap,
+    body: Bytes,
+    max_request_body_bytes: usize,
+) -> CodexGatewayResult<Bytes> {
+    let Some(content_encoding) = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(body);
+    };
+
+    if content_encoding.eq_ignore_ascii_case("identity") {
+        return Ok(body);
+    }
+    if !content_encoding.eq_ignore_ascii_case("zstd") {
+        return Err(bad_request("Unsupported request content-encoding"));
+    }
+
+    let mut decoder = zstd::stream::Decoder::new(Cursor::new(body.as_ref()))
+        .map_err(|err| bad_request_with_detail("Invalid zstd request body", err))?;
+    let limit = u64::try_from(max_request_body_bytes)
+        .unwrap_or(u64::MAX - 1)
+        .saturating_add(1);
+    let mut decoded = Vec::new();
+    decoder
+        .by_ref()
+        .take(limit)
+        .read_to_end(&mut decoded)
+        .map_err(|err| bad_request_with_detail("Invalid zstd request body", err))?;
+    if decoded.len() > max_request_body_bytes {
+        return Err(bad_request("Decoded request body is too large"));
+    }
+    Ok(Bytes::from(decoded))
+}

@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust workspace
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2025-10-28
+          components: clippy
+
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler unzip
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Provision DuckDB prebuilt library
+        run: |
+          set -euo pipefail
+          sys_ver="$(awk '/^name = "libduckdb-sys"$/ { getline; gsub(/version = "|"/, ""); print; exit }' Cargo.lock)"
+          mid="$(printf '%s' "$sys_ver" | cut -d. -f2)"
+          duckdb_ver="$((10#$mid / 10000)).$(((10#$mid / 100) % 100)).$((10#$mid % 100))"
+          lib_dir="$RUNNER_TEMP/duckdb-lib"
+          mkdir -p "$lib_dir"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/libduckdb.zip" \
+            "https://github.com/duckdb/duckdb/releases/download/v${duckdb_ver}/libduckdb-linux-amd64.zip"
+          unzip -o "$RUNNER_TEMP/libduckdb.zip" -d "$lib_dir"
+          test -f "$lib_dir/libduckdb.so"
+          {
+            echo "DUCKDB_LIB_DIR=$lib_dir"
+            echo "DUCKDB_INCLUDE_DIR=$lib_dir"
+            echo "LD_LIBRARY_PATH=$lib_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked --jobs 4 -- -D warnings
+
+      - name: Detect Neon CI credentials
+        id: neon-ci-credentials
+        env:
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          NEON_PROJECT_ID: ${{ vars.NEON_PROJECT_ID }}
+        run: |
+          if [ -n "$NEON_API_KEY" ] && [ -n "$NEON_PROJECT_ID" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compute Neon branch expiration
+        if: steps.neon-ci-credentials.outputs.available == 'true'
+        run: echo "NEON_BRANCH_EXPIRES_AT=$(date -u --date '+1 day' +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
+
+      - name: Create Neon test branch
+        id: create-neon-branch
+        if: steps.neon-ci-credentials.outputs.available == 'true'
+        uses: neondatabase/create-branch-action@v6
+        with:
+          project_id: ${{ vars.NEON_PROJECT_ID }}
+          api_key: ${{ secrets.NEON_API_KEY }}
+          branch_name: ci-${{ github.run_id }}-${{ github.run_attempt }}
+          database: llm_access_control
+          role: llm_access_owner
+          expires_at: ${{ env.NEON_BRANCH_EXPIRES_AT }}
+
+      - name: Export Neon test database URL
+        if: steps.create-neon-branch.outputs.branch_id != ''
+        env:
+          DB_URL: ${{ steps.create-neon-branch.outputs.db_url }}
+        run: |
+          test -n "$DB_URL"
+          echo "::add-mask::$DB_URL"
+          printf 'TEST_POSTGRES_URL=%s\n' "$DB_URL" >> "$GITHUB_ENV"
+
+      - name: Run tests
+        run: cargo test --workspace --locked --jobs 4
+
+      - name: Delete Neon test branch
+        if: always() && steps.create-neon-branch.outputs.branch_id != ''
+        uses: neondatabase/delete-branch-action@v3
+        with:
+          project_id: ${{ vars.NEON_PROJECT_ID }}
+          api_key: ${{ secrets.NEON_API_KEY }}
+          branch: ${{ steps.create-neon-branch.outputs.branch_id }}
+
+  ai-review-ui:
+    name: AI review UI
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/llm-access-ai-review/ui
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/llm-access-ai-review/ui/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build UI
+        run: npm run build
