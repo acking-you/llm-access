@@ -1,13 +1,107 @@
 # llm-access Agent Guide
 
-- This is a private Rust workspace. Keep provider, routing, moderation,
-  credential, persistence, and deployment implementation inside this repository.
-- Preserve the public HTTP contracts consumed by StaticFlow unless a coordinated
-  client change is part of the task.
-- Run only one Rust build at a time. Use
-  `CARGO_TARGET_DIR=/mnt/wsl/data4tb/static-flow-data/cargo-target/llm-access`.
-- Run tests and Clippy for affected crates with warnings denied. Before commits,
-  run `rustfmt` only on the exact changed Rust files; never run workspace-wide
-  formatting commands.
+## Repository Role and Boundary
+
+This is the standalone private Rust workspace for StaticFlow's managed LLM
+services. It owns provider integrations, request conversion, routing, account
+and key policy, moderation, persistence, migrations, usage collection, image
+generation, and AI review.
+
+The public StaticFlow repository may check this repository out at
+`deps/llm-access`, but the checkout remains a separate Git repository with its
+own workspace, lockfile, toolchain, CI, history, and release revision. Never add
+these crates back to StaticFlow's root Cargo workspace or copy private service
+implementation into the public repository.
+
+Current ownership boundary:
+
+- This repository owns all `llm-access*` and `llm-usage-journal` Rust crates,
+  including the API, usage-worker, image-gateway, migration, and AI-review
+  binaries.
+- StaticFlow owns its admin/frontend consumers, mirrored public HTTP contract
+  types, Caddy and systemd integration, cloud release orchestration, and the
+  production operations runbook.
+- Preserve the HTTP contracts consumed by StaticFlow unless the task includes a
+  coordinated consumer change. For a contract change, update and verify both
+  repositories rather than adding a compatibility shim in either one.
+
+## Implementation Principles
+
+- Trace the real request path, provider boundary, persistence path, and runtime
+  evidence before changing routing, moderation, quota, or account-health
+  behavior.
+- Keep formal moderation synchronous and fail-closed on the request path. AI
+  review and administrative unban flows remain independent of request
+  acceptance.
+- Preserve provider errors and usage metadata precisely enough to distinguish
+  invalid requests, context failures, quota/cooldown state, and transport
+  failures. Do not mark an account unhealthy without evidence that the upstream
+  was called and the failure belongs to account health.
+- Prefer explicit migrations and faithful current behavior over runtime
+  fallbacks, heuristic repair, or hidden compatibility layers.
 - Never commit runtime credentials, auth payloads, database URLs, proxy secrets,
-  or generated usage data.
+  production configuration, or generated usage data.
+
+## Development and Quality Gates
+
+- Run commands from this repository root, even when it is mounted beneath a
+  StaticFlow checkout. Use `git -C deps/llm-access ...` from the parent when
+  repository identity matters.
+- Only one local Rust build or check may run at a time across StaticFlow and its
+  submodules. Before starting, check with
+  `pgrep -af 'cargo|rustc|trunk|ld|lld|mold'`.
+- Put all Cargo artifacts on the large mount:
+  `CARGO_TARGET_DIR=/mnt/wsl/data4tb/static-flow-data/cargo-target/llm-access`.
+  Confirm the mount with `df -h /mnt/wsl/data4tb`; do not use StaticFlow's
+  `cargo-target/static_flow` directory for this workspace.
+- During iteration, run focused tests for affected crates. Before considering a
+  coding task complete, run Clippy for every affected crate with
+  `--all-targets -- -D warnings`; use workspace-wide tests and Clippy for shared
+  contracts or cross-cutting changes.
+- Postgres integration tests use `TEST_POSTGRES_URL`. Use only an isolated test
+  database or temporary schema-only Neon branch; never point tests at the live
+  control database. State explicitly when those tests were skipped because the
+  variable was unavailable.
+- If `crates/llm-access-ai-review/ui` changes, run `npm ci` as needed and
+  `npm run build` in that directory.
+- Before a commit, enumerate changed Rust files and run
+  `rustfmt <exact changed files...>`. Never run `cargo fmt`, `cargo fmt --all`,
+  or another workspace-wide formatter entry point.
+
+Typical full-workspace gates:
+
+```bash
+export CARGO_TARGET_DIR=/mnt/wsl/data4tb/static-flow-data/cargo-target/llm-access
+cargo test --workspace --locked --jobs 4
+cargo clippy --workspace --all-targets --locked --jobs 4 -- -D warnings
+```
+
+## Git and StaticFlow Integration
+
+- Keep commits and branches in this repository independent from the StaticFlow
+  parent checkout. A parent commit does not record uncommitted child changes; it
+  records only this repository's commit ID.
+- For a coordinated change, commit the llm-access change first, then update the
+  StaticFlow consumer, release assets, and submodule pointer. Before a parent
+  commit is pushed, ensure its referenced llm-access commit is available from
+  the private remote so fresh checkouts are reproducible.
+- Do not advance the StaticFlow submodule pointer for documentation-only or
+  unrelated parent work. Do not rewrite or discard another task's child-repo
+  changes to make the parent appear clean.
+
+## Production and Release Boundary
+
+- A source change is not authorization to deploy. Release only when the user
+  explicitly asks for production publication.
+- Production cloud release scripts currently live in the StaticFlow integration
+  repository and consume this checkout through `LLM_ACCESS_DIR` (default
+  `deps/llm-access`). Run those scripts from the StaticFlow root, not from this
+  workspace.
+- The API (`llm-access.service`), usage worker
+  (`llm-access-usage-worker.service`), and image gateway
+  (`llm-access-codex-image.service`) are independently deployable. Do not
+  restart an unaffected service.
+- A release is complete only after the targeted service is active, its deployed
+  binary matches the intended child-repository revision, restart counters are
+  stable, and a focused health or real gateway request succeeds. A transient
+  connection refusal during restart is not the final result.
