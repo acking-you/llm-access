@@ -265,13 +265,14 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
             .flatten(),
     })
     .map_err(|_| "failed to encode Kiro policy fallback request".to_string())?;
-    let thinking_enabled = payload.thinking.as_ref().is_some_and(|thinking| {
-        thinking.exposes_anthropic_thinking(payload.output_config.as_ref())
-    });
-    let hidden_thinking_enabled = payload.thinking.as_ref().is_some_and(|thinking| {
-        thinking.is_enabled()
-            && !thinking.exposes_anthropic_thinking(payload.output_config.as_ref())
-    });
+    let thinking_enabled = payload
+        .thinking
+        .as_ref()
+        .is_some_and(|thinking| thinking.exposes_anthropic_thinking());
+    let hidden_thinking_enabled = payload
+        .thinking
+        .as_ref()
+        .is_some_and(|thinking| thinking.is_enabled() && !thinking.exposes_anthropic_thinking());
     let (private_prompt_safety_enabled, response_identity) =
         route_private_prompt_safety(route, &conversion);
 
@@ -835,13 +836,14 @@ pub async fn dispatch_kiro_proxy(
             request_profile: request_profile.clone(),
             model_registry: kiro_model_registry.clone(),
         });
-    let thinking_enabled = payload.thinking.as_ref().is_some_and(|thinking| {
-        thinking.exposes_anthropic_thinking(payload.output_config.as_ref())
-    });
-    let hidden_thinking_enabled = payload.thinking.as_ref().is_some_and(|thinking| {
-        thinking.is_enabled()
-            && !thinking.exposes_anthropic_thinking(payload.output_config.as_ref())
-    });
+    let thinking_enabled = payload
+        .thinking
+        .as_ref()
+        .is_some_and(|thinking| thinking.exposes_anthropic_thinking());
+    let hidden_thinking_enabled = payload
+        .thinking
+        .as_ref()
+        .is_some_and(|thinking| thinking.is_enabled() && !thinking.exposes_anthropic_thinking());
     let upstream_model_id = map_model(&effective_model).unwrap_or_else(|| effective_model.clone());
     let key_permit = match try_acquire_key_permit(
         &request_limiter,

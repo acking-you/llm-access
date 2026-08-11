@@ -41,9 +41,6 @@ use crate::{
     },
 };
 
-/// Placeholder emitted when a thinking block would otherwise be empty.
-const SYNTHETIC_THINKING_PLACEHOLDER: &str = " ";
-
 #[derive(Debug, Clone)]
 struct ToolUseAccumulator {
     start_order: usize,
@@ -415,19 +412,23 @@ impl StreamContext {
         }
     }
 
-    fn should_synthesize_thinking_block(&self) -> bool {
+    fn should_synthesize_identity_thinking_block(&self) -> bool {
         self.thinking_enabled
             && !self.structured_output_mode()
             && self.completed_thinking_content.is_none()
             && self.thinking_block_index.is_none()
             && !self.thinking_extracted
+            && self.canonical_identity_thinking().is_some()
     }
 
-    fn synthesize_thinking_block(&mut self) -> Vec<SseEvent> {
-        if !self.should_synthesize_thinking_block() {
+    fn synthesize_identity_thinking_block(&mut self) -> Vec<SseEvent> {
+        if !self.should_synthesize_identity_thinking_block() {
             return Vec::new();
         }
 
+        let Some(thinking) = self.canonical_identity_thinking() else {
+            return Vec::new();
+        };
         let index = self.state_manager.next_block_index();
         self.thinking_block_index = Some(index);
         self.in_thinking_block = true;
@@ -440,9 +441,6 @@ impl StreamContext {
                 "content_block":{"type":"thinking","thinking":"","signature":""}
             }),
         );
-        let thinking = self
-            .canonical_identity_thinking()
-            .unwrap_or_else(|| SYNTHETIC_THINKING_PLACEHOLDER.to_string());
         events.extend(self.create_guarded_thinking_delta_events(&thinking));
         self.in_thinking_block = false;
         self.thinking_extracted = true;
@@ -733,7 +731,8 @@ impl StreamContext {
             return events;
         }
 
-        if !self.in_thinking_block && !self.thinking_extracted {
+        let text = text.filter(|value| !value.is_empty());
+        if text.is_some() && !self.in_thinking_block && !self.thinking_extracted {
             let index = self.state_manager.next_block_index();
             self.thinking_block_index = Some(index);
             self.in_thinking_block = true;
@@ -748,7 +747,7 @@ impl StreamContext {
             ));
         }
 
-        if let Some(text) = text.filter(|value| !value.is_empty()) {
+        if let Some(text) = text {
             self.output_tokens += estimate_tokens(text);
             events.extend(self.create_guarded_thinking_delta_events(text));
         }
@@ -841,9 +840,6 @@ impl StreamContext {
                     if safe_len > 0 {
                         let safe = self.thinking_buffer[..safe_len].to_string();
                         if !safe.trim().is_empty() {
-                            if self.thinking_enabled {
-                                events.extend(self.synthesize_thinking_block());
-                            }
                             events.extend(self.create_guarded_text_delta_events(&safe));
                             self.thinking_buffer = self.thinking_buffer[safe_len..].to_string();
                         }
@@ -1309,16 +1305,13 @@ impl StreamContext {
                 }
             } else {
                 let buffer_content = self.thinking_buffer.clone();
-                if self.thinking_enabled {
-                    events.extend(self.synthesize_thinking_block());
-                }
                 events.extend(self.create_guarded_text_delta_events(&buffer_content));
             }
             self.thinking_buffer.clear();
         }
 
         events.extend(self.flush_guarded_text_delta_events());
-        events.extend(self.synthesize_thinking_block());
+        events.extend(self.synthesize_identity_thinking_block());
 
         if self.identity_response_enabled() {
             self.apply_identity_response();
@@ -3337,7 +3330,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_stream_synthesizes_signature_before_plain_text() {
+    fn adaptive_thinking_stream_does_not_synthesize_empty_block_before_plain_text() {
         let mut ctx =
             StreamContext::new_with_thinking("claude-opus-4-8", 1, true, HashMap::new(), None);
         let _ = ctx.generate_initial_events();
@@ -3345,25 +3338,16 @@ mod tests {
         let mut events = ctx.process_assistant_response("plain answer without thinking markers");
         events.extend(ctx.generate_final_events());
 
-        let signature_pos = events
-            .iter()
-            .position(|event| {
-                event.event == "content_block_delta"
-                    && event.data["delta"]["type"] == "signature_delta"
-            })
-            .expect("thinking signature should be synthesized");
-        let text_pos = events
-            .iter()
-            .position(|event| {
-                event.event == "content_block_delta" && event.data["delta"]["type"] == "text_delta"
-            })
-            .expect("text should still be emitted");
-        assert!(signature_pos < text_pos);
-        assert_bytecat_shaped_signature(
-            events[signature_pos].data["delta"]["signature"]
-                .as_str()
-                .expect("signature should be string"),
-            "claude-opus-4-8",
+        assert!(!events.iter().any(|event| {
+            event.event == "content_block_start"
+                && event.data["content_block"]["type"] == "thinking"
+        }));
+        assert!(!events.iter().any(|event| {
+            event.event == "content_block_delta" && event.data["delta"]["type"] == "signature_delta"
+        }));
+        assert_eq!(
+            collect_delta_text(&events, "text_delta", "text"),
+            "plain answer without thinking markers"
         );
     }
 
@@ -3402,31 +3386,44 @@ mod tests {
     }
 
     #[test]
-    fn thinking_stream_synthesizes_signature_for_empty_response() {
+    fn adaptive_thinking_stream_does_not_synthesize_block_for_empty_response() {
         let mut ctx =
             StreamContext::new_with_thinking("claude-opus-4-8", 1, true, HashMap::new(), None);
         let _ = ctx.generate_initial_events();
 
         let events = ctx.generate_final_events();
-        let signature = events
-            .iter()
-            .find_map(|event| {
-                (event.event == "content_block_delta"
-                    && event.data["delta"]["type"] == "signature_delta")
-                    .then(|| event.data["delta"]["signature"].as_str())
-                    .flatten()
-            })
-            .expect("empty thinking response should still carry a signature");
-        assert_bytecat_shaped_signature(signature, "claude-opus-4-8");
+        assert!(!events.iter().any(|event| {
+            event.event == "content_block_start"
+                && event.data["content_block"]["type"] == "thinking"
+        }));
+        assert!(ctx.final_content_blocks().is_empty());
+    }
 
-        let blocks = ctx.final_content_blocks();
-        assert_eq!(blocks[0]["type"], "thinking");
-        assert_bytecat_shaped_signature(
-            blocks[0]["signature"]
-                .as_str()
-                .expect("signature should be string"),
-            "claude-opus-4-8",
-        );
+    #[test]
+    fn adaptive_thinking_stream_ignores_signature_without_reasoning_text() {
+        let mut ctx =
+            StreamContext::new_with_thinking("claude-opus-4-8", 1, true, HashMap::new(), None);
+        let _ = ctx.generate_initial_events();
+
+        let mut events = ctx.process_kiro_event(&parse_kiro_event(
+            "reasoningContentEvent",
+            json!({"signature":"upstream-signature-48"}),
+        ));
+        events.extend(ctx.process_kiro_event(&parse_kiro_event(
+            "assistantResponseEvent",
+            json!({"content":"最终答案"}),
+        )));
+        events.extend(ctx.generate_final_events());
+
+        assert!(!events.iter().any(|event| {
+            event.event == "content_block_start"
+                && event.data["content_block"]["type"] == "thinking"
+        }));
+        assert!(!events.iter().any(|event| {
+            event.event == "content_block_delta" && event.data["delta"]["type"] == "signature_delta"
+        }));
+        assert_eq!(collect_delta_text(&events, "text_delta", "text"), "最终答案");
+        assert_eq!(ctx.final_content_blocks(), vec![json!({"type":"text", "text":"最终答案"})]);
     }
 
     #[test]

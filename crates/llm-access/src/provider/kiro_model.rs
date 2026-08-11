@@ -62,11 +62,13 @@ pub fn override_kiro_thinking_from_model_name(payload: &mut MessagesRequest) -> 
             || model.contains("4-8")
             || model.contains("4.8"));
     let is_adaptive = is_high_reasoning_opus || generation_5.is_some();
-    payload.thinking = Some(Thinking {
-        thinking_type: if is_adaptive { "adaptive".to_string() } else { "enabled".to_string() },
+    let thinking = payload.thinking.get_or_insert(Thinking {
+        thinking_type: String::new(),
         display: None,
         budget_tokens: 20_000,
     });
+    thinking.thinking_type =
+        if is_adaptive { "adaptive".to_string() } else { "enabled".to_string() };
     let mut implicit_effort = None;
     if is_adaptive {
         let output_config = payload.output_config.get_or_insert(OutputConfig {
@@ -237,5 +239,44 @@ mod billable_multiplier_tests {
             .expect("fable route json should parse");
 
         assert_eq!(multipliers.get("fable"), Some(&3.0));
+    }
+}
+
+#[cfg(test)]
+mod thinking_override_tests {
+    use llm_access_kiro::anthropic::types::MessagesRequest;
+    use serde_json::json;
+
+    use super::override_kiro_thinking_from_model_name;
+
+    #[test]
+    fn generation_five_override_preserves_explicit_thinking_display_and_budget() {
+        for display in ["summarized", "omitted"] {
+            let mut request: MessagesRequest = serde_json::from_value(json!({
+                "model": "claude-opus-5-max",
+                "max_tokens": 1024,
+                "messages": [{"role": "user", "content": "hello"}],
+                "thinking": {
+                    "type": "adaptive",
+                    "display": display,
+                    "budget_tokens": 12345
+                }
+            }))
+            .expect("request should deserialize");
+
+            override_kiro_thinking_from_model_name(&mut request);
+
+            let thinking = request.thinking.expect("thinking should remain enabled");
+            assert_eq!(thinking.thinking_type, "adaptive");
+            assert_eq!(thinking.display.as_deref(), Some(display));
+            assert_eq!(thinking.budget_tokens, 12_345);
+            assert_eq!(
+                request
+                    .output_config
+                    .as_ref()
+                    .and_then(|config| config.effort.as_deref()),
+                Some("max")
+            );
+        }
     }
 }

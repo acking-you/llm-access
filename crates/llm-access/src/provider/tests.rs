@@ -12351,7 +12351,7 @@ async fn kiro_dispatch_streaming_messages_preserve_reasoning_signature() {
 }
 
 #[tokio::test]
-async fn kiro_dispatch_streaming_messages_hides_adaptive_bare_reasoning() {
+async fn kiro_dispatch_streaming_messages_hides_omitted_reasoning_regardless_of_effort() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -12360,45 +12360,53 @@ async fn kiro_dispatch_streaming_messages_hides_adaptive_bare_reasoning() {
     std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream_base);
 
     let state = super::ProviderState::new(Arc::new(TestStore), static_kiro_route_store());
-    let response = super::provider_entry(
-        state,
-        Request::builder()
-            .method("POST")
-            .uri("/api/kiro-gateway/v1/messages")
-            .header("x-api-key", "valid-secret")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                r#"{
+    for thinking in [json!({"type": "adaptive"}), json!({"type": "adaptive", "display": "omitted"})]
+    {
+        let response = super::provider_entry(
+            state.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/kiro-gateway/v1/messages")
+                .header("x-api-key", "valid-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
                         "model": "claude-opus-4-8",
                         "max_tokens": 128,
                         "messages": [{"role": "user", "content": "hello"}],
                         "stream": true,
-                        "thinking": {"type": "adaptive"}
-                    }"#,
-            ))
-            .expect("request"),
-    )
-    .await;
+                        "thinking": thinking,
+                        "output_config": {"effort": "high"}
+                    })
+                    .to_string(),
+                ))
+                .expect("request"),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let body = String::from_utf8(body.to_vec()).expect("utf8 response");
+        assert!(!body.contains(r#""type":"thinking_delta""#));
+        assert!(!body.contains(r#""type":"signature_delta""#));
+        assert!(body.contains(r#""type":"text_delta""#));
+        assert!(body.contains(r#""text":"最终答案""#));
+    }
 
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
 
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("response body");
-    let body = String::from_utf8(body.to_vec()).expect("utf8 response");
-    assert!(!body.contains(r#""type":"thinking_delta""#));
-    assert!(!body.contains(r#""type":"signature_delta""#));
-    assert!(body.contains(r#""type":"text_delta""#));
-    assert!(body.contains(r#""text":"最终答案""#));
-
     let requests = captured.requests.lock().expect("captured requests");
-    let current_content = requests[0].body["conversationState"]["currentMessage"]
-        ["userInputMessage"]["content"]
-        .as_str()
-        .expect("current content");
-    assert!(current_content.contains("<thinking_mode>adaptive</thinking_mode>"));
-    assert!(current_content.contains("<thinking_effort>xhigh</thinking_effort>"));
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        let current_content = request.body["conversationState"]["currentMessage"]
+            ["userInputMessage"]["content"]
+            .as_str()
+            .expect("current content");
+        assert!(current_content.contains("<thinking_mode>adaptive</thinking_mode>"));
+        assert!(current_content.contains("<thinking_effort>high</thinking_effort>"));
+    }
 }
 
 #[tokio::test]

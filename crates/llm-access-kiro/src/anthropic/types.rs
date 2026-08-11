@@ -76,13 +76,15 @@ impl Thinking {
         self.thinking_type == "enabled" || self.thinking_type == "adaptive"
     }
 
-    pub fn exposes_anthropic_thinking(&self, output_config: Option<&OutputConfig>) -> bool {
+    /// Whether the caller requested visible Anthropic thinking text.
+    ///
+    /// Adaptive `output_config.effort` controls reasoning depth, not display.
+    /// A missing display has the same hidden-summary behavior as `omitted` on
+    /// current Claude Code requests.
+    pub fn exposes_anthropic_thinking(&self) -> bool {
         match self.thinking_type.as_str() {
             "enabled" => true,
-            "adaptive" => {
-                self.display.as_deref() == Some("summarized")
-                    || output_config.is_some_and(|config| config.effort.is_some())
-            },
+            "adaptive" => self.display.as_deref() == Some("summarized"),
             _ => false,
         }
     }
@@ -384,7 +386,7 @@ mod tests {
         .expect("thinking should deserialize");
 
         assert!(thinking.is_enabled());
-        assert!(!thinking.exposes_anthropic_thinking(None));
+        assert!(!thinking.exposes_anthropic_thinking());
 
         let format_only_config: OutputConfig = serde_json::from_value(json!({
             "format": {
@@ -400,7 +402,20 @@ mod tests {
             }
         }))
         .expect("output config should deserialize");
-        assert!(!thinking.exposes_anthropic_thinking(Some(&format_only_config)));
+        assert!(format_only_config.effort.is_none());
+        assert!(!thinking.exposes_anthropic_thinking());
+    }
+
+    #[test]
+    fn omitted_adaptive_thinking_does_not_expose_anthropic_thinking() {
+        let thinking: Thinking = serde_json::from_value(json!({
+            "type": "adaptive",
+            "display": "omitted"
+        }))
+        .expect("thinking should deserialize");
+
+        assert!(thinking.is_enabled());
+        assert!(!thinking.exposes_anthropic_thinking());
     }
 
     #[test]
@@ -411,12 +426,13 @@ mod tests {
         }))
         .expect("thinking should deserialize");
 
-        assert!(thinking.exposes_anthropic_thinking(None));
+        assert!(thinking.exposes_anthropic_thinking());
 
         let effort_config: OutputConfig = serde_json::from_value(json!({
             "effort": "medium"
         }))
         .expect("output config should deserialize");
-        assert!(thinking.exposes_anthropic_thinking(Some(&effort_config)));
+        assert_eq!(effort_config.effort.as_deref(), Some("medium"));
+        assert!(thinking.exposes_anthropic_thinking());
     }
 }
