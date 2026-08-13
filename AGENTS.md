@@ -76,6 +76,14 @@ cargo test --workspace --locked --jobs 4
 cargo clippy --workspace --all-targets --locked --jobs 4 -- -D warnings
 ```
 
+Pull-request CI uses `scripts/ci_affected.py` to keep this coverage proportional:
+Clippy runs for directly changed crates, tests run for those crates plus their
+reverse workspace dependents, and Rust/Node setup is skipped for unrelated
+documentation. Root manifests, the lockfile, the toolchain, Cargo config, and
+the CI selector/workflow remain full-workspace triggers. Every Rust plan still
+uses an isolated schema-only Neon branch; never weaken or silently skip that
+integration path to make CI faster.
+
 ## Git and StaticFlow Integration
 
 - Keep commits and branches in this repository independent from the StaticFlow
