@@ -121,7 +121,19 @@ fn validate_realtime_call(
 
 fn validate_file_create(json: Option<&Value>) -> CodexGatewayResult<()> {
     let root = require_object(json, "file create")?;
-    reject_unknown_fields(root, &["file_name", "file_size", "use_case"], "file create")?;
+    let hosted_context_fields = ["codex_connector_id", "codex_action_name", "codex_model"];
+    reject_unknown_fields(
+        root,
+        &[
+            "file_name",
+            "file_size",
+            "use_case",
+            "codex_connector_id",
+            "codex_action_name",
+            "codex_model",
+        ],
+        "file create",
+    )?;
     require_non_empty_string(root, "file_name", "file create")?;
     let size = root
         .get("file_size")
@@ -132,6 +144,14 @@ fn validate_file_create(json: Option<&Value>) -> CodexGatewayResult<()> {
     }
     if root.get("use_case").and_then(Value::as_str) != Some("codex") {
         return Err(bad_request("file create `use_case` must be `codex`"));
+    }
+    if hosted_context_fields
+        .iter()
+        .any(|field| root.contains_key(*field))
+    {
+        for field in hosted_context_fields {
+            require_non_empty_string(root, field, "hosted file create")?;
+        }
     }
     Ok(())
 }

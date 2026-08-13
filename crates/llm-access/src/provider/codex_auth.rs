@@ -3,7 +3,7 @@
 
 use axum::{
     body::Bytes,
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use llm_access_codex::types::PreparedGatewayRequest;
@@ -179,6 +179,25 @@ fn resolve_codex_upstream_session_headers(
     }
 }
 
+fn codex_routing_hint(prepared: &PreparedGatewayRequest) -> Option<String> {
+    if !matches!(
+        prepared.upstream_path.split('?').next(),
+        Some("/v1/responses" | "/v1/responses/compact")
+    ) {
+        return None;
+    }
+    let model = prepared.model.as_deref()?;
+    let body = serde_json::from_slice::<Value>(&prepared.request_body).ok()?;
+    let service_tier = body
+        .get("service_tier")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let hint = service_tier
+        .map_or_else(|| format!("model={model}"), |tier| format!("model={model};tier={tier}"));
+    hint.parse::<HeaderValue>().ok().map(|_| hint)
+}
+
 pub(super) fn codex_websocket_upstream_headers(
     request_headers: &HeaderMap,
     auth: &CodexAuthSnapshot,
@@ -204,6 +223,11 @@ pub(super) fn codex_websocket_upstream_headers(
             .unwrap_or_else(|| DEFAULT_WIRE_ORIGINATOR.to_string()),
     );
     insert("version", codex_client_version.to_string());
+    if responses_protocol {
+        if let Some(value) = prepared.and_then(codex_routing_hint) {
+            insert("x-codex-routing-hint", value);
+        }
+    }
     if responses_protocol && prepared.is_some_and(|request| request.use_responses_lite) {
         insert("x-openai-internal-codex-responses-lite", "true".to_string());
     }
@@ -382,6 +406,9 @@ pub fn add_codex_upstream_headers(
                 .unwrap_or_else(|| DEFAULT_WIRE_ORIGINATOR.to_string()),
         )
         .header("version", codex_client_version);
+    if let Some(routing_hint) = codex_routing_hint(prepared) {
+        upstream = upstream.header("x-codex-routing-hint", routing_hint);
+    }
     if prepared.use_responses_lite {
         upstream = upstream.header("x-openai-internal-codex-responses-lite", "true");
     }
@@ -445,6 +472,10 @@ mod tests {
             "x-openai-internal-codex-responses-lite",
             "false".parse().expect("header value"),
         );
+        headers.insert(
+            "x-codex-routing-hint",
+            "model=spoofed;tier=flex".parse().expect("header value"),
+        );
         let prepared =
             llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
                 "/v1/chat/completions",
@@ -454,7 +485,8 @@ mod tests {
                 Bytes::from(
                     json!({
                         "model": "gpt-5.6-luna",
-                        "messages": [{"role": "user", "content": "hello"}]
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "service_tier": "priority"
                     })
                     .to_string(),
                 ),
@@ -480,6 +512,7 @@ mod tests {
 
         assert_eq!(request.headers()["version"], "0.144.1");
         assert_eq!(request.headers()["x-openai-internal-codex-responses-lite"], "true");
+        assert_eq!(request.headers()["x-codex-routing-hint"], "model=gpt-5.6-luna;tier=priority");
     }
 
     #[test]
@@ -640,7 +673,8 @@ mod tests {
                     json!({
                         "model": "gpt-5.6-terra",
                         "input": [{"role": "user", "content": "hello"}],
-                        "stream": true
+                        "stream": true,
+                        "service_tier": "priority"
                     })
                     .to_string(),
                 ),
@@ -662,6 +696,12 @@ mod tests {
                 .get("x-openai-internal-codex-responses-lite")
                 .and_then(|value| value.to_str().ok()),
             Some("true")
+        );
+        assert_eq!(
+            upstream
+                .get("x-codex-routing-hint")
+                .and_then(|value| value.to_str().ok()),
+            Some("model=gpt-5.6-terra;tier=priority")
         );
     }
 }

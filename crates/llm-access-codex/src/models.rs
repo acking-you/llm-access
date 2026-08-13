@@ -388,7 +388,7 @@ pub fn normalize_public_model_catalog_value_for_client_version(
 
 /// Build the standalone service's default public model catalog.
 pub fn default_public_model_catalog_value() -> Result<Value> {
-    default_public_model_catalog_value_for_client_version("0.146.0")
+    default_public_model_catalog_value_for_client_version("0.148.0")
 }
 
 /// Build the standalone service's public catalog for one effective client
@@ -643,10 +643,11 @@ mod tests {
             .as_str()
             .is_some_and(|instructions| instructions.starts_with("You are Codex")));
         assert!(gpt55.get("model_messages").is_some());
-        assert!(models.iter().all(|item| item
-            .get("base_instructions")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|instructions| !instructions.trim().is_empty())));
+        assert!(models.iter().all(|item| {
+            item.get("base_instructions")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|instructions| !instructions.trim().is_empty())
+        }));
     }
 
     #[test]
@@ -667,6 +668,15 @@ mod tests {
         assert!(slugs.contains(&"gpt-5.6-luna"));
         assert!(!slugs.contains(&"gpt-5.3-codex"));
         assert!(!slugs.contains(&"gpt-5.5-mini"));
+
+        for model in value["models"]
+            .as_array()
+            .expect("models should be an array")
+        {
+            let enables_usage_instructions = model["slug"] != "codex-auto-review";
+            assert_eq!(model["include_plugin_usage_instructions"], enables_usage_instructions);
+            assert_eq!(model["include_apps_usage_instructions"], enables_usage_instructions);
+        }
     }
 
     #[test]

@@ -293,6 +293,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "kiro_policy_model_fallback",
         sql: include_str!("../migrations/postgres/0056_kiro_policy_model_fallback.sql"),
     },
+    SqlMigration {
+        version: 57,
+        name: "codex_client_version_0148",
+        sql: include_str!("../migrations/postgres/0057_codex_client_version_0148.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -706,6 +711,21 @@ mod tests {
         assert!(migration
             .sql
             .contains("WHERE codex_client_version = '0.142.0'"));
+    }
+
+    #[test]
+    fn postgres_migrations_include_codex_client_version_0148() {
+        let migrations = super::postgres_migrations();
+        let migration = migrations
+            .iter()
+            .find(|migration| migration.name == "codex_client_version_0148")
+            .expect("Codex 0.148 client version migration exists");
+
+        assert_eq!(migration.version, 57);
+        assert!(migration.sql.contains("codex_client_version = '0.148.0'"));
+        assert!(migration
+            .sql
+            .contains("codex_client_version IN ('0.144.1', '0.146.0')"));
     }
 
     #[test]
