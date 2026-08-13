@@ -2001,6 +2001,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepare_gateway_request_accepts_hosted_app_file_create_context() {
+        let headers = axum::http::HeaderMap::new();
+        let body = Body::from(
+            r#"{"file_name":"report.pdf","file_size":42,"use_case":"codex","codex_connector_id":"library","codex_action_name":"create_library_file","codex_model":"gpt-5.6-sol"}"#,
+        );
+
+        let prepared = prepare_gateway_request(
+            "/v1/files",
+            "",
+            axum::http::Method::POST,
+            &headers,
+            body,
+            1024 * 1024,
+        )
+        .await
+        .expect("hosted app file create request should pass through");
+
+        let upstream: serde_json::Value =
+            serde_json::from_slice(&prepared.request_body).expect("upstream body json");
+
+        assert_eq!(upstream["codex_connector_id"], "library");
+        assert_eq!(upstream["codex_action_name"], "create_library_file");
+        assert_eq!(upstream["codex_model"], "gpt-5.6-sol");
+    }
+
+    #[tokio::test]
+    async fn prepare_gateway_request_rejects_partial_hosted_app_file_create_context() {
+        let headers = axum::http::HeaderMap::new();
+        let err = prepare_gateway_request(
+            "/v1/files",
+            "",
+            axum::http::Method::POST,
+            &headers,
+            Body::from(
+                r#"{"file_name":"report.pdf","file_size":42,"use_case":"codex","codex_connector_id":"library"}"#,
+            ),
+            1024 * 1024,
+        )
+        .await
+        .expect_err("partial hosted app file context should be rejected");
+
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("codex_action_name"));
+    }
+
+    #[tokio::test]
     async fn prepare_gateway_request_rejects_nested_file_finalize_path() {
         let headers = axum::http::HeaderMap::new();
         let err = prepare_gateway_request(

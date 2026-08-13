@@ -49,7 +49,7 @@ use crate::{
     models::{codex_model_is_version_compatible, codex_model_transport_profile},
     types::{GatewayResponseAdapter, PreparedGatewayRequest},
 };
-const DEFAULT_PREPARE_CLIENT_VERSION: &str = "0.146.0";
+const DEFAULT_PREPARE_CLIENT_VERSION: &str = "0.148.0";
 
 /// Server and per-key policy that controls the Codex upstream wire contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
