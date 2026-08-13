@@ -81,10 +81,13 @@ cargo clippy --workspace --all-targets --locked --jobs 4 -- -D warnings
 - Keep commits and branches in this repository independent from the StaticFlow
   parent checkout. A parent commit does not record uncommitted child changes; it
   records only this repository's commit ID.
-- For a coordinated change, commit the llm-access change first, then update the
-  StaticFlow consumer, release assets, and submodule pointer. Before a parent
-  commit is pushed, ensure its referenced llm-access commit is available from
-  the private remote so fresh checkouts are reproducible.
+- For a coordinated change, commit the llm-access change first. When publishing
+  through pull requests, this repository's PR must pass required review and CI
+  and be merged into its default branch before the StaticFlow submodule pointer
+  is updated or any parent PR (including a draft) is created. A feature branch
+  or open child PR being remotely reachable is not sufficient. After merge,
+  fetch the child default branch and verify that the exact referenced commit is
+  its ancestor before committing or publishing the parent integration changes.
 - Do not advance the StaticFlow submodule pointer for documentation-only or
   unrelated parent work. Do not rewrite or discard another task's child-repo
   changes to make the parent appear clean.

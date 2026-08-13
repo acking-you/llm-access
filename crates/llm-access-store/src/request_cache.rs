@@ -437,6 +437,9 @@ impl RequestCache {
     #[cfg(feature = "duckdb-runtime")]
     // v3: segment totals gained credit_total / credit_missing_events.
     const USAGE_CATALOG_CACHE_NAMESPACE: &str = "usage:catalog:v3";
+    // v2: Postgres migration 0057 updates runtime config outside the cache
+    // write-through path, so the namespace must not reuse pre-migration data.
+    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v2";
 
     pub(crate) fn new(config: RequestCacheConfig) -> anyhow::Result<Self> {
         let client = redis::Client::open(config.url.clone())
@@ -456,7 +459,7 @@ impl RequestCache {
     }
 
     pub(crate) fn runtime_config_key(&self) -> String {
-        format!("{}:runtime:config", self.key_prefix)
+        format!("{}:{}", self.key_prefix, Self::RUNTIME_CONFIG_CACHE_NAMESPACE)
     }
 
     pub(crate) fn codex_status_key(&self) -> String {
@@ -1037,7 +1040,7 @@ mod tests {
             "llma:test:usage:catalog:v3:filter-options:start:-:end:-:key:-:provider:-:filters:-"
                 .to_string()
         );
-        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config".to_string());
+        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v2".to_string());
         assert_eq!(cache.codex_status_key(), "llma:test:status:codex".to_string());
     }
 
