@@ -95,17 +95,44 @@ def workspace_graph() -> tuple[dict[str, str], dict[str, set[str]]]:
     return directory_to_name, dependencies
 
 
+def parse_name_status(raw: str) -> list[str]:
+    """Parse NUL-delimited ``git diff --name-status`` output.
+
+    Rename and copy records contain both a source and destination path; both
+    sides can own workspace crates and therefore both must seed CI coverage.
+    """
+
+    fields = raw.split("\0")
+    paths: list[str] = []
+    index = 0
+    while index < len(fields):
+        status = fields[index]
+        index += 1
+        if not status:
+            break
+        path_count = 2 if status.startswith(("R", "C")) else 1
+        if index + path_count > len(fields):
+            raise ValueError(f"truncated git name-status record for {status!r}")
+        paths.extend(fields[index : index + path_count])
+        index += path_count
+    return paths
+
+
 def changed_files(base: str, head: str) -> list[str] | None:
-    """Return paths changed from the merge base, or None when unavailable."""
+    """Return rename-aware paths changed from base, or None when unavailable."""
 
     if not base or not head or set(base) <= {"0"}:
         return None
-    result = git("diff", "--name-only", f"{base}...{head}")
+    result = git("diff", "--name-status", "-z", f"{base}...{head}")
     if result.returncode != 0:
-        result = git("diff", "--name-only", base, head)
+        result = git("diff", "--name-status", "-z", base, head)
     if result.returncode != 0:
         return None
-    return [path for path in result.stdout.splitlines() if path.strip()]
+    try:
+        return parse_name_status(result.stdout)
+    except ValueError as error:
+        print(f"[detect] {error}")
+        return None
 
 
 def owning_crate(path: str, directory_to_name: dict[str, str]) -> str | None:
@@ -237,6 +264,23 @@ def cargo(command: str) -> int:
 def self_test() -> None:
     """Exercise the selector's safety boundaries and reverse dependency graph."""
 
+    assert parse_name_status(
+        "M\0AGENTS.md\0R100\0crates/llm-access-core/src/old.rs\0"
+        "crates/llm-access-store/src/new.rs\0C75\0old.txt\0new.txt\0"
+    ) == [
+        "AGENTS.md",
+        "crates/llm-access-core/src/old.rs",
+        "crates/llm-access-store/src/new.rs",
+        "old.txt",
+        "new.txt",
+    ]
+    renamed = classify(
+        parse_name_status(
+            "R100\0crates/llm-access-core/src/old.rs\0"
+            "crates/llm-access-store/src/new.rs\0"
+        )
+    )
+    assert renamed.clippy_crates == frozenset({"llm-access-core", "llm-access-store"})
     assert classify(["AGENTS.md"]).mode == "none"
     ui = classify([f"{UI_PREFIX}/src/App.tsx"])
     assert ui.mode == "none" and ui.ui_changed
