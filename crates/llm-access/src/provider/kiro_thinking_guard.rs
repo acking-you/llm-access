@@ -74,9 +74,10 @@ struct MatchedSignals {
 
 impl MatchedSignals {
     fn identity_only(&self) -> bool {
-        self.categories.iter().all(|category| {
-            matches!(category.as_str(), "identity_probe" | "kiro_environment_probe")
-        })
+        !self.categories.is_empty()
+            && self.categories.iter().all(|category| {
+                matches!(category.as_str(), "identity_probe" | "kiro_environment_probe")
+            })
     }
 }
 
@@ -124,8 +125,9 @@ pub(super) async fn inspect_messages(
                 started,
                 &MatchedSignals {
                     keywords: Vec::new(),
-                    categories: vec!["prompt_exfiltration".to_string()],
+                    categories: Vec::new(),
                 },
+                false,
                 None,
                 failure,
                 deps,
@@ -165,8 +167,9 @@ pub(super) async fn inspect_messages(
                 started,
                 &MatchedSignals {
                     keywords: Vec::new(),
-                    categories: vec!["prompt_exfiltration".to_string()],
+                    categories: Vec::new(),
                 },
+                false,
                 None,
                 failure,
                 deps,
@@ -237,6 +240,7 @@ pub(super) async fn inspect_messages(
                 body,
                 started,
                 &signals,
+                true,
                 Some(&review_id),
                 failure,
                 deps,
@@ -637,6 +641,7 @@ async fn block_for_failure(
     body: &Bytes,
     started: Instant,
     signals: &MatchedSignals,
+    matched: bool,
     review_id: Option<&str>,
     failure: ReviewFailure,
     deps: &ProviderDispatchDeps,
@@ -644,7 +649,7 @@ async fn block_for_failure(
 ) -> Response {
     let text = preset_response(payload, user_text, signals.identity_only(), &config, deps);
     let mut diagnostics: Value = serde_json::from_str(&diagnostics_json(
-        true,
+        matched,
         Some(signals),
         review_id,
         None,
@@ -655,6 +660,7 @@ async fn block_for_failure(
     .unwrap_or_else(|_| json!({}));
     diagnostics["review_failure_kind"] = Value::String(failure.kind.to_string());
     diagnostics["review_failure_message"] = Value::String(failure.message.clone());
+    diagnostics["kiro_thinking_guard"]["synthetic_response"] = Value::Bool(true);
     record_blocked_request(
         key,
         payload,
@@ -963,6 +969,25 @@ mod tests {
                 .iter()
                 .any(|category| category == "kiro_environment_probe"));
         }
+    }
+
+    #[test]
+    fn empty_or_mixed_signals_are_not_identity_only() {
+        assert!(!MatchedSignals {
+            keywords: Vec::new(),
+            categories: Vec::new(),
+        }
+        .identity_only());
+        assert!(!MatchedSignals {
+            keywords: vec!["probe".to_string()],
+            categories: vec!["identity_probe".to_string(), "prompt_exfiltration".to_string(),],
+        }
+        .identity_only());
+        assert!(MatchedSignals {
+            keywords: vec!["kiro".to_string()],
+            categories: vec!["kiro_environment_probe".to_string()],
+        }
+        .identity_only());
     }
 
     #[test]
