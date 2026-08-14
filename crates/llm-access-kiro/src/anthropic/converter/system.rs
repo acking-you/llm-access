@@ -2,14 +2,8 @@
 //! cleanup, and building the injected system content block.
 
 use super::{
-    identity::{
-        anthropic_identity_override, effective_response_identity_for_request,
-        normalize_claude_code_model_identity, strip_volatile_claude_code_billing_header,
-    },
-    invalid_request,
-    tools::structured_output_instruction,
-    ConversionError, KiroRequestProfile, SYSTEM_CHUNKED_POLICY, SYSTEM_PROMPT_PRIVACY_POLICY,
-    VISIBLE_THINKING_PRIVACY_POLICY,
+    invalid_request, tools::structured_output_instruction, ConversionError, KiroRequestProfile,
+    CLAUDE_CODE_BILLING_HEADER_PREFIX,
 };
 use crate::anthropic::types::{MessagesRequest, SystemMessage};
 
@@ -64,6 +58,20 @@ pub fn cleaned_system_message_text(message: &SystemMessage) -> Option<String> {
     (!content.trim().is_empty()).then_some(content)
 }
 
+fn strip_volatile_claude_code_billing_header(content: String) -> String {
+    content
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !(trimmed.starts_with(CLAUDE_CODE_BILLING_HEADER_PREFIX)
+                && (trimmed.contains("cc_version=")
+                    || trimmed.contains("cc_entrypoint=")
+                    || trimmed.contains("cch=")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn cleaned_client_system_content(req: &MessagesRequest) -> Option<String> {
     req.system
         .as_ref()
@@ -80,50 +88,19 @@ fn cleaned_client_system_content(req: &MessagesRequest) -> Option<String> {
 pub fn build_injected_system_content(
     req: &MessagesRequest,
     structured_output_tool_name: Option<&str>,
-    cctest_text_handling_enabled: bool,
     profile: Option<&KiroRequestProfile>,
 ) -> Option<String> {
-    if !cctest_text_handling_enabled {
-        let mut parts = Vec::new();
-        if let Some(system_content) = cleaned_client_system_content(req) {
-            parts.push(system_content);
-        }
-        if let Some(tool_name) = structured_output_tool_name {
-            parts.push(structured_output_instruction(tool_name));
-        }
-        if let Some(prompt) = profile.and_then(|profile| profile.system_prompt.as_ref()) {
-            parts.push(prompt.clone());
-        }
-        return (!parts.is_empty()).then(|| parts.join("\n"));
-    }
-
-    let identity = effective_response_identity_for_request(req, profile);
-    let identity_override = anthropic_identity_override(identity.as_ref());
-    let system_content = cleaned_client_system_content(req)
-        .map(|content| normalize_claude_code_model_identity(content, identity.as_ref()))
-        .map(|content| {
-            [
-                content,
-                SYSTEM_CHUNKED_POLICY.to_string(),
-                VISIBLE_THINKING_PRIVACY_POLICY.to_string(),
-                SYSTEM_PROMPT_PRIVACY_POLICY.to_string(),
-                identity_override.clone(),
-            ]
-            .join("\n")
-        });
-
     let mut parts = Vec::new();
-    parts.push(system_content.unwrap_or_else(|| {
-        [VISIBLE_THINKING_PRIVACY_POLICY, SYSTEM_PROMPT_PRIVACY_POLICY, identity_override.as_str()]
-            .join("\n")
-    }));
+    if let Some(system_content) = cleaned_client_system_content(req) {
+        parts.push(system_content);
+    }
     if let Some(tool_name) = structured_output_tool_name {
         parts.push(structured_output_instruction(tool_name));
     }
     if let Some(prompt) = profile.and_then(|profile| profile.system_prompt.as_ref()) {
         parts.push(prompt.clone());
     }
-    Some(parts.join("\n"))
+    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 #[cfg(test)]
@@ -147,17 +124,15 @@ mod tests {
             public_model_name: Some("Claude Fable 5".to_string()),
         };
 
-        let content = build_injected_system_content(&request, None, true, Some(&profile))
+        let content = build_injected_system_content(&request, None, Some(&profile))
             .expect("injected system content");
 
         assert!(content.starts_with("You are Claude Code, Anthropic's official CLI for Claude.\n"));
         assert!(content.contains("client instruction"));
         assert!(content.contains(
-            "You are powered by the model named Fable 5. The exact model ID is claude-fable-5."
+            "You are powered by the model named Claude Opus 5. The exact model ID is \
+             claude-opus-5."
         ));
-        assert!(content.contains("public API model ID is claude-fable-5"));
-        assert!(!content.contains("Claude Opus 5"));
-        assert!(!content.contains("claude-opus-5"));
         assert!(content.ends_with("managed instruction"));
     }
 }

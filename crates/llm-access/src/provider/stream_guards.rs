@@ -10,9 +10,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use llm_access_kiro::{
-    anthropic::stream::{
-        resolve_input_tokens_with_threshold, SseEvent, StreamContext, ThinkingSignatureContext,
-    },
+    anthropic::stream::{resolve_input_tokens_with_threshold, SseEvent, StreamContext},
     cache_sim::AnchorTokenCounts,
     parser::decoder::EventStreamDecoder,
     wire::{Event, RefusalDetails},
@@ -626,8 +624,6 @@ pub async fn stream_kiro_upstream_response(
                 ctx.hidden_thinking_enabled = fallback.hidden_thinking_enabled;
                 ctx.tool_name_map = fallback.tool_name_map;
                 ctx.structured_output_tool_name = fallback.structured_output_tool_name;
-                ctx.response_identity = fallback.response_identity;
-                ctx.private_prompt_safety_enabled = fallback.private_prompt_safety_enabled;
                 ctx.empty_response_retry_enabled = fallback.empty_response_retry_enabled;
                 ctx.truncated_response_retry_enabled = fallback.truncated_response_retry_enabled;
                 initial_policy_fallback_attempted = true;
@@ -674,11 +670,8 @@ pub async fn stream_kiro_upstream_response(
             request_input_tokens,
             thinking_enabled,
             hidden_thinking_enabled,
-            protected_thinking_signature_secret,
             tool_name_map,
             structured_output_tool_name,
-            response_identity,
-            private_prompt_safety_enabled,
             empty_response_retry_enabled,
             truncated_response_retry_enabled,
             moderation_gate,
@@ -698,9 +691,6 @@ pub async fn stream_kiro_upstream_response(
             _account_permit,
         } = ctx;
         let stream_model = model.clone();
-        let thinking_signature_context = protected_thinking_signature_secret
-            .clone()
-            .map(|secret| ThinkingSignatureContext::new(key.key_id.clone(), secret));
         let context_usage_min_request_tokens = route.context_usage_min_request_tokens;
         let mut guard = KiroStreamRecordGuard {
             control_store,
@@ -719,10 +709,7 @@ pub async fn stream_kiro_upstream_response(
                 tool_name_map,
                 structured_output_tool_name,
             )
-            .with_context_usage_min_request_tokens(context_usage_min_request_tokens)
-            .with_thinking_signature_context(thinking_signature_context)
-            .with_private_prompt_safety_enabled(private_prompt_safety_enabled)
-            .with_response_identity(response_identity),
+            .with_context_usage_min_request_tokens(context_usage_min_request_tokens),
             state: StreamRecordState::Pending,
             record_committed: false,
         };
@@ -952,19 +939,7 @@ pub async fn stream_kiro_upstream_response(
                                 )
                                 .with_context_usage_min_request_tokens(
                                     context_usage_min_request_tokens,
-                                )
-                                .with_thinking_signature_context(
-                                    protected_thinking_signature_secret.clone().map(|secret| {
-                                        ThinkingSignatureContext::new(
-                                            guard.key.key_id.clone(),
-                                            secret,
-                                        )
-                                    }),
-                                )
-                                .with_private_prompt_safety_enabled(
-                                    fallback.private_prompt_safety_enabled,
-                                )
-                                .with_response_identity(fallback.response_identity);
+                                );
                                 retry_request_body = fallback.upstream_request_body.to_vec();
                                 empty_response_retry_enabled =
                                     fallback.empty_response_retry_enabled;
@@ -1429,8 +1404,6 @@ pub async fn non_stream_kiro_response(
                     ctx.hidden_thinking_enabled = fallback.hidden_thinking_enabled;
                     ctx.tool_name_map = fallback.tool_name_map;
                     ctx.structured_output_tool_name = fallback.structured_output_tool_name;
-                    ctx.response_identity = fallback.response_identity;
-                    ctx.private_prompt_safety_enabled = fallback.private_prompt_safety_enabled;
                     ctx.empty_response_retry_enabled = fallback.empty_response_retry_enabled;
                     ctx.truncated_response_retry_enabled =
                         fallback.truncated_response_retry_enabled;
@@ -1631,14 +1604,7 @@ pub async fn non_stream_kiro_response(
         ctx.tool_name_map,
         ctx.structured_output_tool_name.clone(),
     )
-    .with_context_usage_min_request_tokens(ctx.route.context_usage_min_request_tokens)
-    .with_thinking_signature_context(
-        ctx.protected_thinking_signature_secret
-            .clone()
-            .map(|secret| ThinkingSignatureContext::new(ctx.key.key_id.clone(), secret)),
-    )
-    .with_private_prompt_safety_enabled(ctx.private_prompt_safety_enabled)
-    .with_response_identity(ctx.response_identity.clone());
+    .with_context_usage_min_request_tokens(ctx.route.context_usage_min_request_tokens);
     for event in &events {
         let _ = stream_ctx.process_kiro_event(event);
     }

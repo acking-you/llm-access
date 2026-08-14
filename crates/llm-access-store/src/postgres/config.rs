@@ -63,8 +63,9 @@ impl PostgresControlRepository {
                     kiro_prefix_cache_entry_ttl_seconds,
                     kiro_conversation_anchor_max_entries,
                     kiro_conversation_anchor_ttl_seconds,
-                    kiro_cctest_proxy_base_url,
-                    kiro_cctest_proxy_api_key,
+                    kiro_thinking_guard_codex_key_id,
+                    kiro_thinking_guard_keywords_json::text
+                        AS kiro_thinking_guard_keywords_json,
                     codex_session_affinity_enabled,
                     codex_session_affinity_max_entries,
                     codex_session_affinity_ttl_seconds,
@@ -78,7 +79,12 @@ impl PostgresControlRepository {
                     kiro_cache_snapshot_ttl_seconds,
                     kiro_cache_snapshot_max_tokens,
                     kiro_cache_snapshot_max_anchor_entries,
-                    codex_upstream_error_cooldown_seconds
+                    codex_upstream_error_cooldown_seconds,
+                    kiro_thinking_guard_timeout_ms,
+                    kiro_thinking_guard_identity_response_zh,
+                    kiro_thinking_guard_identity_response_en,
+                    kiro_thinking_guard_refusal_response_zh,
+                    kiro_thinking_guard_refusal_response_en
                  FROM llm_runtime_config
                  WHERE id = 'default'",
                 &[],
@@ -183,7 +189,8 @@ impl PostgresControlRepository {
                     kiro_prefix_cache_entry_ttl_seconds,
                     kiro_conversation_anchor_max_entries,
                     kiro_conversation_anchor_ttl_seconds,
-                    kiro_cctest_proxy_base_url, kiro_cctest_proxy_api_key,
+                    kiro_thinking_guard_codex_key_id,
+                    kiro_thinking_guard_keywords_json,
                     codex_session_affinity_enabled,
                     codex_session_affinity_max_entries,
                     codex_session_affinity_ttl_seconds,
@@ -197,14 +204,20 @@ impl PostgresControlRepository {
                     kiro_cache_snapshot_ttl_seconds,
                     kiro_cache_snapshot_max_tokens,
                     kiro_cache_snapshot_max_anchor_entries,
-                    codex_upstream_error_cooldown_seconds
+                    codex_upstream_error_cooldown_seconds,
+                    kiro_thinking_guard_timeout_ms,
+                    kiro_thinking_guard_identity_response_zh,
+                    kiro_thinking_guard_identity_response_en,
+                    kiro_thinking_guard_refusal_response_zh,
+                    kiro_thinking_guard_refusal_response_en
                 ) VALUES (
                     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
                     $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
                     $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35,
                     $36, $37, $38, $39::jsonb, $40::jsonb, $41::jsonb, $42,
-                    $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53,
-                    $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64
+                    $43, $44, $45, $46, $47, $48, $49, $50::jsonb, $51, $52,
+                    $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63,
+                    $64, $65, $66, $67, $68, $69
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     auth_cache_ttl_seconds = EXCLUDED.auth_cache_ttl_seconds,
@@ -279,10 +292,10 @@ impl PostgresControlRepository {
                         EXCLUDED.kiro_conversation_anchor_max_entries,
                     kiro_conversation_anchor_ttl_seconds =
                         EXCLUDED.kiro_conversation_anchor_ttl_seconds,
-                    kiro_cctest_proxy_base_url =
-                        EXCLUDED.kiro_cctest_proxy_base_url,
-                    kiro_cctest_proxy_api_key =
-                        EXCLUDED.kiro_cctest_proxy_api_key,
+                    kiro_thinking_guard_codex_key_id =
+                        EXCLUDED.kiro_thinking_guard_codex_key_id,
+                    kiro_thinking_guard_keywords_json =
+                        EXCLUDED.kiro_thinking_guard_keywords_json,
                     codex_session_affinity_enabled =
                         EXCLUDED.codex_session_affinity_enabled,
                     codex_session_affinity_max_entries =
@@ -309,7 +322,17 @@ impl PostgresControlRepository {
                     kiro_cache_snapshot_max_anchor_entries =
                         EXCLUDED.kiro_cache_snapshot_max_anchor_entries,
                     codex_upstream_error_cooldown_seconds =
-                        EXCLUDED.codex_upstream_error_cooldown_seconds",
+                        EXCLUDED.codex_upstream_error_cooldown_seconds,
+                    kiro_thinking_guard_timeout_ms =
+                        EXCLUDED.kiro_thinking_guard_timeout_ms,
+                    kiro_thinking_guard_identity_response_zh =
+                        EXCLUDED.kiro_thinking_guard_identity_response_zh,
+                    kiro_thinking_guard_identity_response_en =
+                        EXCLUDED.kiro_thinking_guard_identity_response_en,
+                    kiro_thinking_guard_refusal_response_zh =
+                        EXCLUDED.kiro_thinking_guard_refusal_response_zh,
+                    kiro_thinking_guard_refusal_response_en =
+                        EXCLUDED.kiro_thinking_guard_refusal_response_en",
                 &[
                     &record.id,
                     &record.auth_cache_ttl_seconds,
@@ -359,8 +382,8 @@ impl PostgresControlRepository {
                     &record.kiro_prefix_cache_entry_ttl_seconds,
                     &record.kiro_conversation_anchor_max_entries,
                     &record.kiro_conversation_anchor_ttl_seconds,
-                    &record.kiro_cctest_proxy_base_url,
-                    &record.kiro_cctest_proxy_api_key,
+                    &record.kiro_thinking_guard_codex_key_id,
+                    &record.kiro_thinking_guard_keywords_json,
                     &record.codex_session_affinity_enabled,
                     &record.codex_session_affinity_max_entries,
                     &record.codex_session_affinity_ttl_seconds,
@@ -375,6 +398,11 @@ impl PostgresControlRepository {
                     &record.kiro_cache_snapshot_max_tokens,
                     &record.kiro_cache_snapshot_max_anchor_entries,
                     &record.codex_upstream_error_cooldown_seconds,
+                    &record.kiro_thinking_guard_timeout_ms,
+                    &record.kiro_thinking_guard_identity_response_zh,
+                    &record.kiro_thinking_guard_identity_response_en,
+                    &record.kiro_thinking_guard_refusal_response_zh,
+                    &record.kiro_thinking_guard_refusal_response_en,
                 ],
             )
             .await

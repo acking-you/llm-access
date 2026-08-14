@@ -13,7 +13,6 @@ use super::normalize::normalize_request;
 use super::session::resolve_conversation_id_from_metadata;
 use super::{
     document::kiro_document_from_block,
-    identity::response_identity_for_current_turn,
     image::get_image_from_source,
     invalid_request,
     model::map_model,
@@ -122,19 +121,7 @@ pub fn web_search_tool_result_text(
 /// strip orphaned tool_uses, and assemble the final wire payload.
 #[cfg(test)]
 pub fn convert_request(req: &MessagesRequest) -> Result<ConversionResult, ConversionError> {
-    convert_request_with_cctest_text_handling(req, true)
-}
-
-#[cfg(test)]
-pub fn convert_request_with_cctest_text_handling(
-    req: &MessagesRequest,
-    cctest_text_handling_enabled: bool,
-) -> Result<ConversionResult, ConversionError> {
-    convert_request_with_validation_and_cctest_text_handling(
-        req,
-        true,
-        cctest_text_handling_enabled,
-    )
+    convert_request_with_validation(req, true)
 }
 
 #[cfg(test)]
@@ -142,28 +129,14 @@ pub fn convert_request_with_validation(
     req: &MessagesRequest,
     request_validation_enabled: bool,
 ) -> Result<ConversionResult, ConversionError> {
-    convert_request_with_validation_and_cctest_text_handling(req, request_validation_enabled, true)
-}
-
-#[cfg(test)]
-fn convert_request_with_validation_and_cctest_text_handling(
-    req: &MessagesRequest,
-    request_validation_enabled: bool,
-    cctest_text_handling_enabled: bool,
-) -> Result<ConversionResult, ConversionError> {
     let normalized = normalize_request(req)?;
-    convert_normalized_request_with_validation(
-        normalized,
-        request_validation_enabled,
-        cctest_text_handling_enabled,
-    )
+    convert_normalized_request_with_validation(normalized, request_validation_enabled)
 }
 
 #[cfg(test)]
 pub(crate) fn convert_normalized_request_with_validation(
     normalized: NormalizedRequest,
     request_validation_enabled: bool,
-    cctest_text_handling_enabled: bool,
 ) -> Result<ConversionResult, ConversionError> {
     let resolved_conversation =
         resolve_conversation_id_from_metadata(normalized.request.metadata.as_ref());
@@ -171,7 +144,6 @@ pub(crate) fn convert_normalized_request_with_validation(
         normalized,
         request_validation_enabled,
         resolved_conversation,
-        cctest_text_handling_enabled,
     )
 }
 
@@ -179,13 +151,11 @@ pub fn convert_normalized_request_with_resolved_session(
     normalized: NormalizedRequest,
     request_validation_enabled: bool,
     resolved_conversation: ResolvedConversationId,
-    cctest_text_handling_enabled: bool,
 ) -> Result<ConversionResult, ConversionError> {
     convert_normalized_request_with_resolved_session_and_profile(
         normalized,
         request_validation_enabled,
         resolved_conversation,
-        cctest_text_handling_enabled,
         None,
     )
 }
@@ -194,7 +164,6 @@ pub fn convert_normalized_request_with_resolved_session_and_profile(
     normalized: NormalizedRequest,
     request_validation_enabled: bool,
     resolved_conversation: ResolvedConversationId,
-    cctest_text_handling_enabled: bool,
     profile: Option<&KiroRequestProfile>,
 ) -> Result<ConversionResult, ConversionError> {
     let req = &normalized.request;
@@ -214,21 +183,12 @@ pub fn convert_normalized_request_with_resolved_session_and_profile(
         .any(request_message_contains_image);
 
     let mut user_input = merge_current_user_messages(&current_messages, &model_id)?;
-    // `content` contains only explicit user text; document payloads remain in
-    // `documents` and must never participate in identity-probe detection.
-    let response_identity = cctest_text_handling_enabled
-        .then(|| response_identity_for_current_turn(req, &user_input.content, profile))
-        .flatten();
     apply_thinking_prefix_to_current_turn(req, &mut user_input);
     let mut tool_name_map = HashMap::new();
     let mut tools = convert_tools(&req.tools, &mut tool_name_map);
     let structured_output_tool_name = append_structured_output_tool(req, &mut tools);
-    let system_prompt = build_injected_system_content(
-        req,
-        structured_output_tool_name.as_deref(),
-        cctest_text_handling_enabled,
-        profile,
-    );
+    let system_prompt =
+        build_injected_system_content(req, structured_output_tool_name.as_deref(), profile);
     let mut history = build_history(
         &messages[..current_range.start],
         &model_id,
@@ -275,7 +235,6 @@ pub fn convert_normalized_request_with_resolved_session_and_profile(
         session_tracking: resolved_conversation.session_tracking,
         has_history_images,
         structured_output_tool_name,
-        response_identity,
     })
 }
 

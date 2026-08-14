@@ -298,6 +298,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_client_version_0148",
         sql: include_str!("../migrations/postgres/0057_codex_client_version_0148.sql"),
     },
+    SqlMigration {
+        version: 58,
+        name: "kiro_thinking_guard",
+        sql: include_str!("../migrations/postgres/0058_kiro_thinking_guard.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -1005,5 +1010,22 @@ mod tests {
             .sql
             .contains("CREATE TABLE IF NOT EXISTS llm_moderation_allowlist_keywords"));
         assert!(migration.sql.contains("keyword TEXT NOT NULL UNIQUE"));
+    }
+
+    #[test]
+    fn postgres_migration_58_replaces_legacy_kiro_thinking_defenses() {
+        let migrations = super::postgres_migrations();
+        let migration = migrations
+            .iter()
+            .find(|migration| migration.version == 58)
+            .expect("migration 58 registered");
+
+        assert_eq!(migration.name, "kiro_thinking_guard");
+        assert!(migration.sql.contains("kiro_thinking_guard_enabled"));
+        assert!(migration
+            .sql
+            .contains("DROP COLUMN kiro_protected_content_validation_enabled"));
+        assert!(migration.sql.contains("kiro_thinking_guard_codex_key_id"));
+        assert!(migration.sql.contains("kiro_thinking_guard_keywords_json"));
     }
 }

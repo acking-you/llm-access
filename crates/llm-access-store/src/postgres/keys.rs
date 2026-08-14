@@ -33,7 +33,8 @@ impl PostgresControlRepository {
                     k.quota_billable_limit,
                     COALESCE(u.billable_tokens, 0),
                     COALESCE(r.codex_responses_lite_enabled, TRUE),
-                    COALESCE(r.codex_full_request_logging_enabled, FALSE)
+                    COALESCE(r.codex_full_request_logging_enabled, FALSE),
+                    COALESCE(r.kiro_thinking_guard_enabled, FALSE)
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
@@ -52,6 +53,7 @@ impl PostgresControlRepository {
             billable_tokens_used: row.get::<_, i64>(6),
             codex_responses_lite_enabled: row.get(7),
             codex_full_request_logging_enabled: row.get(8),
+            kiro_thinking_guard_enabled: row.get(9),
         }))
     }
 
@@ -116,10 +118,7 @@ impl PostgresControlRepository {
                     COALESCE(u.updated_at_ms, 0),
                     r.preferred_pool_strategy AS preferred_pool_strategy,
                     r.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
-                    r.kiro_protected_content_validation_enabled
-                        AS kiro_protected_content_validation_enabled,
-                    r.kiro_cctest_text_handling_enabled
-                        AS kiro_cctest_text_handling_enabled,
+                    r.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
                     r.kiro_anthropic_upstream_pool_mode
                         AS kiro_anthropic_upstream_pool_mode,
                     r.kiro_model_group_preferences_json::text
@@ -177,10 +176,7 @@ impl PostgresControlRepository {
                     COALESCE(u.updated_at_ms, k.updated_at_ms),
                     r.preferred_pool_strategy AS preferred_pool_strategy,
                     r.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
-                    r.kiro_protected_content_validation_enabled
-                        AS kiro_protected_content_validation_enabled,
-                    r.kiro_cctest_text_handling_enabled
-                        AS kiro_cctest_text_handling_enabled,
+                    r.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
                     r.kiro_anthropic_upstream_pool_mode
                         AS kiro_anthropic_upstream_pool_mode,
                     r.kiro_model_group_preferences_json::text
@@ -314,10 +310,7 @@ impl PostgresControlRepository {
                     COALESCE(u.updated_at_ms, k.updated_at_ms),
                     r.preferred_pool_strategy AS preferred_pool_strategy,
                     r.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
-                    r.kiro_protected_content_validation_enabled
-                        AS kiro_protected_content_validation_enabled,
-                    r.kiro_cctest_text_handling_enabled
-                        AS kiro_cctest_text_handling_enabled,
+                    r.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
                     r.kiro_anthropic_upstream_pool_mode
                         AS kiro_anthropic_upstream_pool_mode,
                     r.kiro_model_group_preferences_json::text
@@ -390,8 +383,7 @@ impl PostgresControlRepository {
                         r.kiro_policy_fallback_enabled, r.kiro_policy_fallback_model,
                         r.kiro_remote_media_resolution_enabled,
                         r.kiro_latency_routing_enabled,
-                        r.kiro_protected_content_validation_enabled,
-                        r.kiro_cctest_text_handling_enabled,
+                        r.kiro_thinking_guard_enabled,
                         r.kiro_cache_policy_override_json,
                         r.kiro_billable_model_multipliers_override_json,
                         COALESCE(u.input_uncached_tokens, 0) AS input_uncached_tokens,
@@ -603,10 +595,7 @@ impl PostgresControlRepository {
                     COALESCE(summary.total_remaining, 0.0),
                     page_keys.preferred_pool_strategy AS preferred_pool_strategy,
                     page_keys.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
-                    page_keys.kiro_protected_content_validation_enabled
-                        AS kiro_protected_content_validation_enabled,
-                    page_keys.kiro_cctest_text_handling_enabled
-                        AS kiro_cctest_text_handling_enabled,
+                    page_keys.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
                     page_keys.kiro_anthropic_upstream_pool_mode
                         AS kiro_anthropic_upstream_pool_mode,
                     page_keys.kiro_model_group_preferences_json::text
@@ -679,10 +668,7 @@ impl PostgresControlRepository {
                     COALESCE(u.updated_at_ms, k.updated_at_ms),
                     r.preferred_pool_strategy AS preferred_pool_strategy,
                     r.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
-                    r.kiro_protected_content_validation_enabled
-                        AS kiro_protected_content_validation_enabled,
-                    r.kiro_cctest_text_handling_enabled
-                        AS kiro_cctest_text_handling_enabled,
+                    r.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
                     r.kiro_anthropic_upstream_pool_mode
                         AS kiro_anthropic_upstream_pool_mode,
                     r.kiro_model_group_preferences_json::text
@@ -777,8 +763,7 @@ impl PostgresControlRepository {
                     kiro_request_validation_enabled, kiro_cache_estimation_enabled,
                     kiro_zero_cache_debug_enabled, kiro_full_request_logging_enabled,
                     kiro_remote_media_resolution_enabled, kiro_latency_routing_enabled,
-                    kiro_protected_content_validation_enabled,
-                    kiro_cctest_text_handling_enabled,
+                    kiro_thinking_guard_enabled,
                     kiro_cache_policy_override_json,
                     kiro_billable_model_multipliers_override_json,
                     kiro_anthropic_upstream_pool_mode,
@@ -789,9 +774,9 @@ impl PostgresControlRepository {
                     kiro_policy_fallback_model
                  ) VALUES (
                     $1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8, $9, $10, $11, $12,
-                    $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                    $24::jsonb, $25::jsonb, $26, COALESCE($27::jsonb, '{}'::jsonb),
-                    COALESCE($28::jsonb, '{}'::jsonb), $29, $30, $31
+                    $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
+                    $23::jsonb, $24::jsonb, $25, COALESCE($26::jsonb, '{}'::jsonb),
+                    COALESCE($27::jsonb, '{}'::jsonb), $28, $29, $30
                  )
                  ON CONFLICT(key_id) DO UPDATE SET
                     route_strategy = EXCLUDED.route_strategy,
@@ -820,10 +805,8 @@ impl PostgresControlRepository {
                         EXCLUDED.kiro_remote_media_resolution_enabled,
                     kiro_latency_routing_enabled =
                         EXCLUDED.kiro_latency_routing_enabled,
-                    kiro_protected_content_validation_enabled =
-                        EXCLUDED.kiro_protected_content_validation_enabled,
-                    kiro_cctest_text_handling_enabled =
-                        EXCLUDED.kiro_cctest_text_handling_enabled,
+                    kiro_thinking_guard_enabled =
+                        EXCLUDED.kiro_thinking_guard_enabled,
                     kiro_cache_policy_override_json =
                         EXCLUDED.kiro_cache_policy_override_json,
                     kiro_billable_model_multipliers_override_json =
@@ -862,8 +845,7 @@ impl PostgresControlRepository {
                     &route.kiro_full_request_logging_enabled,
                     &route.kiro_remote_media_resolution_enabled,
                     &route.kiro_latency_routing_enabled,
-                    &route.kiro_protected_content_validation_enabled,
-                    &route.kiro_cctest_text_handling_enabled,
+                    &route.kiro_thinking_guard_enabled,
                     &route.kiro_cache_policy_override_json,
                     &route.kiro_billable_model_multipliers_override_json,
                     &route.kiro_anthropic_upstream_pool_mode,
@@ -1046,10 +1028,7 @@ impl AdminKeyStore for PostgresControlRepository {
                 COALESCE(u.updated_at_ms, k.updated_at_ms),
                 r.preferred_pool_strategy AS preferred_pool_strategy,
                 r.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
-                r.kiro_protected_content_validation_enabled
-                    AS kiro_protected_content_validation_enabled,
-                r.kiro_cctest_text_handling_enabled
-                    AS kiro_cctest_text_handling_enabled,
+                r.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
                 r.kiro_anthropic_upstream_pool_mode
                     AS kiro_anthropic_upstream_pool_mode,
                 r.kiro_model_group_preferences_json::text
@@ -1154,8 +1133,7 @@ impl AdminKeyStore for PostgresControlRepository {
             kiro_policy_fallback_model: core_store::default_kiro_policy_fallback_model(),
             kiro_remote_media_resolution_enabled: false,
             kiro_latency_routing_enabled: true,
-            kiro_protected_content_validation_enabled: false,
-            kiro_cctest_text_handling_enabled: false,
+            kiro_thinking_guard_enabled: false,
             kiro_cache_policy_override_json: None,
             kiro_billable_model_multipliers_override_json: None,
             kiro_anthropic_upstream_pool_mode: core_store::default_anthropic_upstream_pool_mode(),
@@ -1294,11 +1272,8 @@ impl AdminKeyStore for PostgresControlRepository {
         if let Some(value) = patch.kiro_latency_routing_enabled {
             bundle.route.kiro_latency_routing_enabled = value;
         }
-        if let Some(value) = patch.kiro_protected_content_validation_enabled {
-            bundle.route.kiro_protected_content_validation_enabled = value;
-        }
-        if let Some(value) = patch.kiro_cctest_text_handling_enabled {
-            bundle.route.kiro_cctest_text_handling_enabled = value;
+        if let Some(value) = patch.kiro_thinking_guard_enabled {
+            bundle.route.kiro_thinking_guard_enabled = value;
         }
         if let Some(value) = patch.kiro_anthropic_upstream_pool_mode.as_ref() {
             bundle.route.kiro_anthropic_upstream_pool_mode = value.clone();

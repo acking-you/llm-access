@@ -768,10 +768,7 @@ impl ProviderRouteStore for PostgresControlRepository {
                 policy_fallback_model: snapshot.policy_fallback_model.clone(),
                 remote_media_resolution_enabled: snapshot.remote_media_resolution_enabled,
                 latency_routing_enabled: snapshot.latency_routing_enabled,
-                protected_content_validation_enabled: snapshot.protected_content_validation_enabled,
-                cctest_text_handling_enabled: snapshot.cctest_text_handling_enabled,
-                cctest_proxy_base_url: snapshot.cctest_proxy_base_url.clone(),
-                cctest_proxy_api_key: snapshot.cctest_proxy_api_key.clone(),
+                thinking_guard_enabled: snapshot.thinking_guard_enabled,
                 model_name_map_json: snapshot.model_name_map_json.clone(),
                 model_group_preferred_account_names: snapshot
                     .model_group_preferred_account_names
@@ -966,10 +963,7 @@ impl ProviderRouteStore for PostgresControlRepository {
             policy_fallback_model: core_store::default_kiro_policy_fallback_model(),
             remote_media_resolution_enabled: false,
             latency_routing_enabled: true,
-            protected_content_validation_enabled: false,
-            cctest_text_handling_enabled: false,
-            cctest_proxy_base_url: runtime_config.kiro_cctest_proxy_base_url,
-            cctest_proxy_api_key: runtime_config.kiro_cctest_proxy_api_key,
+            thinking_guard_enabled: false,
             model_name_map_json: "{}".to_string(),
             model_group_preferred_account_names: BTreeMap::new(),
             cache_kmodels_json: runtime_config.kiro_cache_kmodels_json,

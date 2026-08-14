@@ -3,7 +3,6 @@
 mod anthropic_upstream_diagnostics;
 mod anthropic_upstream_dispatch;
 mod anthropic_upstream_payload;
-mod cctest;
 mod client;
 mod codex_auth;
 mod codex_dispatch;
@@ -26,6 +25,7 @@ mod kiro_policy;
 mod kiro_protocol;
 mod kiro_session_affinity;
 mod kiro_summary;
+mod kiro_thinking_guard;
 mod kiro_usage;
 mod limiter;
 mod route_selection;
@@ -98,14 +98,14 @@ use llm_access_codex::{
 pub(crate) use llm_access_core::rpm_limiter::{RpmLimitRejection, RpmLimiter, RpmReservation};
 use llm_access_core::{
     store::{
-        AdminConfigStore, AuthenticatedKey, ControlStore, ProviderCodexRoute, ProviderKiroRoute,
-        ProviderProxyConfig, ProviderRouteStore,
+        AdminConfigStore, AdminKeyStore, AuthenticatedKey, ControlStore, ProviderCodexRoute,
+        ProviderKiroRoute, ProviderProxyConfig, ProviderRouteStore,
     },
     usage::UsageRetryDetails,
 };
 use llm_access_kiro::{
     anthropic::{
-        converter::{KiroRequestProfile, ResolvedConversationId, ResponseModelIdentity},
+        converter::{KiroRequestProfile, ResolvedConversationId},
         stream::StreamContext,
         types::MessagesRequest,
         websearch::{self},
@@ -147,7 +147,6 @@ const MIN_PROVIDER_CLIENT_POOL_IDLE_TIMEOUT_SECONDS: u64 = 30;
 const MAX_PROVIDER_CLIENT_POOL_IDLE_TIMEOUT_SECONDS: u64 = 3600;
 const DEFAULT_PROVIDER_CLIENT_POOL_MAX_IDLE_PER_HOST: usize = 4;
 const MAX_PROVIDER_CLIENT_POOL_MAX_IDLE_PER_HOST: usize = 16;
-const KIRO_THINKING_SIGNATURE_SECRET_ENV: &str = "KIRO_THINKING_SIGNATURE_SECRET";
 
 #[derive(Debug, Clone)]
 struct CodexDispatchRuntimeConfig {
@@ -195,6 +194,18 @@ struct ProviderUsageMetadata {
     response_body: Option<String>,
     request_activity: Option<Arc<RequestActivityTracker>>,
     activity_key_id: Option<String>,
+    kiro_thinking_review_context: Option<KiroThinkingReviewContext>,
+}
+
+#[derive(Debug, Clone)]
+struct KiroThinkingGuardDiagnostics {
+    json: String,
+}
+
+#[derive(Debug, Clone)]
+struct KiroThinkingReviewContext {
+    review_id: String,
+    source_key_id: String,
 }
 
 /// Shared provider request state.
@@ -216,7 +227,7 @@ pub struct ProviderState {
     kiro_session_affinity: Arc<KiroSessionAffinity>,
     kiro_latency_ranker: Arc<KiroLatencyRanker>,
     request_activity: Arc<RequestActivityTracker>,
-    protected_thinking_signature_secret: Option<Arc<str>>,
+    admin_key_store: Arc<dyn AdminKeyStore>,
     moderation_gate: Arc<crate::moderation::ModerationGate>,
     kiro_model_registry: Arc<crate::kiro_models::KiroModelRegistry>,
 }
@@ -240,7 +251,7 @@ pub struct ProviderDispatchDeps {
     kiro_session_affinity: Arc<KiroSessionAffinity>,
     kiro_latency_ranker: Arc<KiroLatencyRanker>,
     request_activity: Arc<RequestActivityTracker>,
-    protected_thinking_signature_secret: Option<Arc<str>>,
+    admin_key_store: Arc<dyn AdminKeyStore>,
     moderation_gate: Arc<crate::moderation::ModerationGate>,
     kiro_model_registry: Arc<crate::kiro_models::KiroModelRegistry>,
 }
@@ -417,11 +428,8 @@ struct KiroResponseContext {
     request_input_tokens: i32,
     thinking_enabled: bool,
     hidden_thinking_enabled: bool,
-    protected_thinking_signature_secret: Option<Arc<str>>,
     tool_name_map: std::collections::HashMap<String, String>,
     structured_output_tool_name: Option<String>,
-    response_identity: Option<ResponseModelIdentity>,
-    private_prompt_safety_enabled: bool,
     empty_response_retry_enabled: bool,
     truncated_response_retry_enabled: bool,
     moderation_gate: Arc<crate::moderation::ModerationGate>,
@@ -461,8 +469,6 @@ struct KiroPolicyFallbackRequest {
     hidden_thinking_enabled: bool,
     tool_name_map: std::collections::HashMap<String, String>,
     structured_output_tool_name: Option<String>,
-    response_identity: Option<ResponseModelIdentity>,
-    private_prompt_safety_enabled: bool,
     empty_response_retry_enabled: bool,
     truncated_response_retry_enabled: bool,
 }
@@ -640,17 +646,6 @@ static KIRO_REMOTE_MEDIA_CLIENT: std::sync::LazyLock<reqwest::Client> =
             .build()
             .expect("kiro remote media client should build")
     });
-static CCTEST_PROXY_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(Arc::new(kiro_media::PrivateFilteringDnsResolver))
-        .pool_idle_timeout(provider_client_pool_idle_timeout())
-        .pool_max_idle_per_host(provider_client_pool_max_idle_per_host())
-        .tcp_keepalive(Duration::from_secs(30))
-        .build()
-        .expect("cctest proxy client should build")
-});
-
 struct KiroUsageRecord<'a> {
     control_store: &'a dyn ControlStore,
     key: &'a AuthenticatedKey,
@@ -674,6 +669,14 @@ struct KiroPreflightFailureRecord<'a> {
     cache_simulator: &'a KiroCacheSimulator,
 }
 
+struct KiroThinkingGuardUsageRecord<'a> {
+    control_store: &'a dyn ControlStore,
+    key: &'a AuthenticatedKey,
+    endpoint: &'a str,
+    model: &'a str,
+    meta: &'a ProviderUsageMetadata,
+}
+
 struct KiroSelectionFailureRecord<'a> {
     control_store: &'a dyn ControlStore,
     key: &'a AuthenticatedKey,
@@ -692,20 +695,6 @@ struct KiroWebsearchUsageRecord<'a> {
     usage: KiroUsageSummary,
     meta: &'a ProviderUsageMetadata,
     capture_request_details: bool,
-}
-
-struct KiroCctestUsageRecord<'a> {
-    control_store: &'a dyn ControlStore,
-    key: &'a AuthenticatedKey,
-    route: &'a ProviderKiroRoute,
-    endpoint: &'a str,
-    model: Option<&'a str>,
-    status: StatusCode,
-    request_id: &'a str,
-    probe_kind: &'a str,
-    handling_mode: &'a str,
-    requires_signature: bool,
-    meta: &'a ProviderUsageMetadata,
 }
 
 #[derive(Debug, Clone)]

@@ -262,6 +262,7 @@ fn sse_payloads(bytes: &[u8]) -> Vec<SsePayload> {
 }
 pub async fn record_codex_preflight_failure(record: CodexPreflightFailureRecord<'_>) {
     record.meta.mark_stream_finish();
+    let is_guard_review = record.meta.kiro_thinking_review_context.is_some();
     let event = UsageEvent {
         event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
         created_at_ms: now_millis(),
@@ -293,10 +294,18 @@ pub async fn record_codex_preflight_failure(record: CodexPreflightFailureRecord<
         ip_region: record.meta.ip_region.clone(),
         request_headers_json: record.meta.request_headers_json.clone(),
         upstream_request: record.meta.upstream_request.clone(),
-        last_message_content: record.meta.last_message_content.clone(),
-        client_request_body_json: captured_body_json(&record.meta.client_request_body_json),
-        upstream_request_body_json: captured_body_json(&record.meta.upstream_request_body_json),
-        full_request_json: captured_body_json(&record.meta.full_request_json),
+        last_message_content: (!is_guard_review)
+            .then(|| record.meta.last_message_content.clone())
+            .flatten(),
+        client_request_body_json: (!is_guard_review)
+            .then(|| captured_body_json(&record.meta.client_request_body_json))
+            .flatten(),
+        upstream_request_body_json: (!is_guard_review)
+            .then(|| captured_body_json(&record.meta.upstream_request_body_json))
+            .flatten(),
+        full_request_json: (!is_guard_review)
+            .then(|| captured_body_json(&record.meta.full_request_json))
+            .flatten(),
         error_message: record.meta.error_message.clone(),
         error_class: record.meta.error_class.clone(),
         session_blocked: record.meta.session_blocked,
@@ -325,7 +334,9 @@ pub async fn record_codex_usage(
     usage: UsageBreakdown,
     meta: &ProviderUsageMetadata,
 ) -> anyhow::Result<()> {
-    let capture_request_details = !status.is_success() || key.codex_full_request_logging_enabled;
+    let is_guard_review = meta.kiro_thinking_review_context.is_some();
+    let capture_request_details =
+        (!status.is_success() || key.codex_full_request_logging_enabled) && !is_guard_review;
     let client_request_body_json = capture_request_details
         .then(|| {
             captured_body_json(&meta.client_request_body_json).or_else(|| {
@@ -382,7 +393,9 @@ pub async fn record_codex_usage(
         ip_region: meta.ip_region.clone(),
         request_headers_json: meta.request_headers_json.clone(),
         upstream_request: meta.upstream_request.clone(),
-        last_message_content: meta.last_message_content.clone(),
+        last_message_content: (!is_guard_review)
+            .then(|| meta.last_message_content.clone())
+            .flatten(),
         client_request_body_json,
         upstream_request_body_json,
         full_request_json,

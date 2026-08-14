@@ -99,10 +99,8 @@ pub struct KeyRouteConfig {
     pub kiro_remote_media_resolution_enabled: bool,
     /// Whether recent Kiro latency metrics may influence route ordering.
     pub kiro_latency_routing_enabled: bool,
-    /// Whether Kiro thinking signatures and encrypted content are validated.
-    pub kiro_protected_content_validation_enabled: bool,
-    /// Whether stable cctest text probes may use dedicated replay/proxy logic.
-    pub kiro_cctest_text_handling_enabled: bool,
+    /// Whether latest-user-turn Kiro probe review is enabled.
+    pub kiro_thinking_guard_enabled: bool,
     /// Optional Kiro cache policy override JSON.
     pub kiro_cache_policy_override_json: Option<String>,
     /// Optional Kiro billable multiplier override JSON.
@@ -280,13 +278,27 @@ pub struct RuntimeConfigRecord {
     /// Snapshot anchor-entry cap (0 = follow the live anchor budget).
     #[serde(default = "default_kiro_cache_snapshot_max_anchor_entries_i64")]
     pub kiro_cache_snapshot_max_anchor_entries: i64,
-    /// Optional Anthropic-compatible upstream base URL for cctest signature
-    /// probes.
+    /// Dedicated Codex key id for Kiro thinking-guard review.
     #[serde(default)]
-    pub kiro_cctest_proxy_base_url: Option<String>,
-    /// Optional API key for the cctest signature upstream.
-    #[serde(default)]
-    pub kiro_cctest_proxy_api_key: Option<String>,
+    pub kiro_thinking_guard_codex_key_id: Option<String>,
+    /// Classified Kiro thinking-guard phrases as JSON.
+    #[serde(default = "default_kiro_thinking_guard_keywords_json")]
+    pub kiro_thinking_guard_keywords_json: String,
+    /// Kiro thinking-guard review timeout in milliseconds.
+    #[serde(default = "default_kiro_thinking_guard_timeout_ms_i64")]
+    pub kiro_thinking_guard_timeout_ms: i64,
+    /// Chinese identity response template.
+    #[serde(default = "core_store::default_kiro_thinking_guard_identity_response_zh")]
+    pub kiro_thinking_guard_identity_response_zh: String,
+    /// English identity response template.
+    #[serde(default = "core_store::default_kiro_thinking_guard_identity_response_en")]
+    pub kiro_thinking_guard_identity_response_en: String,
+    /// Chinese prompt-exfiltration refusal.
+    #[serde(default = "core_store::default_kiro_thinking_guard_refusal_response_zh")]
+    pub kiro_thinking_guard_refusal_response_zh: String,
+    /// English prompt-exfiltration refusal.
+    #[serde(default = "core_store::default_kiro_thinking_guard_refusal_response_en")]
+    pub kiro_thinking_guard_refusal_response_en: String,
     /// Update timestamp in Unix milliseconds.
     pub updated_at_ms: i64,
 }
@@ -384,6 +396,15 @@ fn default_kiro_cache_snapshot_max_tokens_i64() -> i64 {
 
 fn default_kiro_cache_snapshot_max_anchor_entries_i64() -> i64 {
     core_store::DEFAULT_KIRO_CACHE_SNAPSHOT_MAX_ANCHOR_ENTRIES as i64
+}
+
+fn default_kiro_thinking_guard_keywords_json() -> String {
+    serde_json::to_string(&core_store::default_kiro_thinking_guard_keywords())
+        .expect("default Kiro thinking-guard keywords should serialize")
+}
+
+fn default_kiro_thinking_guard_timeout_ms_i64() -> i64 {
+    core_store::default_kiro_thinking_guard_timeout_ms() as i64
 }
 
 fn default_codex_session_affinity_enabled() -> bool {
@@ -509,8 +530,17 @@ impl Default for RuntimeConfigRecord {
             kiro_cache_snapshot_max_tokens: default_kiro_cache_snapshot_max_tokens_i64(),
             kiro_cache_snapshot_max_anchor_entries:
                 default_kiro_cache_snapshot_max_anchor_entries_i64(),
-            kiro_cctest_proxy_base_url: None,
-            kiro_cctest_proxy_api_key: None,
+            kiro_thinking_guard_codex_key_id: None,
+            kiro_thinking_guard_keywords_json: default_kiro_thinking_guard_keywords_json(),
+            kiro_thinking_guard_timeout_ms: default_kiro_thinking_guard_timeout_ms_i64(),
+            kiro_thinking_guard_identity_response_zh:
+                core_store::default_kiro_thinking_guard_identity_response_zh(),
+            kiro_thinking_guard_identity_response_en:
+                core_store::default_kiro_thinking_guard_identity_response_en(),
+            kiro_thinking_guard_refusal_response_zh:
+                core_store::default_kiro_thinking_guard_refusal_response_zh(),
+            kiro_thinking_guard_refusal_response_en:
+                core_store::default_kiro_thinking_guard_refusal_response_en(),
             updated_at_ms: now_ms(),
         }
     }
@@ -590,8 +620,24 @@ impl RuntimeConfigRecord {
             kiro_cache_snapshot_max_tokens: self.kiro_cache_snapshot_max_tokens as u64,
             kiro_cache_snapshot_max_anchor_entries: self.kiro_cache_snapshot_max_anchor_entries
                 as u64,
-            kiro_cctest_proxy_base_url: self.kiro_cctest_proxy_base_url.clone(),
-            kiro_cctest_proxy_api_key: self.kiro_cctest_proxy_api_key.clone(),
+            kiro_thinking_guard_codex_key_id: self.kiro_thinking_guard_codex_key_id.clone(),
+            kiro_thinking_guard_keywords: serde_json::from_str(
+                &self.kiro_thinking_guard_keywords_json,
+            )
+            .unwrap_or_else(|_| core_store::default_kiro_thinking_guard_keywords()),
+            kiro_thinking_guard_timeout_ms: self.kiro_thinking_guard_timeout_ms as u64,
+            kiro_thinking_guard_identity_response_zh: self
+                .kiro_thinking_guard_identity_response_zh
+                .clone(),
+            kiro_thinking_guard_identity_response_en: self
+                .kiro_thinking_guard_identity_response_en
+                .clone(),
+            kiro_thinking_guard_refusal_response_zh: self
+                .kiro_thinking_guard_refusal_response_zh
+                .clone(),
+            kiro_thinking_guard_refusal_response_en: self
+                .kiro_thinking_guard_refusal_response_en
+                .clone(),
         }
     }
 
@@ -672,8 +718,19 @@ impl RuntimeConfigRecord {
         self.kiro_cache_snapshot_max_tokens = config.kiro_cache_snapshot_max_tokens as i64;
         self.kiro_cache_snapshot_max_anchor_entries =
             config.kiro_cache_snapshot_max_anchor_entries as i64;
-        self.kiro_cctest_proxy_base_url = config.kiro_cctest_proxy_base_url.clone();
-        self.kiro_cctest_proxy_api_key = config.kiro_cctest_proxy_api_key.clone();
+        self.kiro_thinking_guard_codex_key_id = config.kiro_thinking_guard_codex_key_id.clone();
+        self.kiro_thinking_guard_keywords_json =
+            serde_json::to_string(&config.kiro_thinking_guard_keywords)
+                .expect("Kiro thinking-guard keywords should serialize");
+        self.kiro_thinking_guard_timeout_ms = config.kiro_thinking_guard_timeout_ms as i64;
+        self.kiro_thinking_guard_identity_response_zh =
+            config.kiro_thinking_guard_identity_response_zh.clone();
+        self.kiro_thinking_guard_identity_response_en =
+            config.kiro_thinking_guard_identity_response_en.clone();
+        self.kiro_thinking_guard_refusal_response_zh =
+            config.kiro_thinking_guard_refusal_response_zh.clone();
+        self.kiro_thinking_guard_refusal_response_en =
+            config.kiro_thinking_guard_refusal_response_en.clone();
         self.updated_at_ms = now_ms();
     }
 }

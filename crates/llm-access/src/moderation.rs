@@ -1036,6 +1036,7 @@ mod tests {
             billable_tokens_used: 0,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
+            kiro_thinking_guard_enabled: false,
         }
     }
 

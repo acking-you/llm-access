@@ -23,9 +23,9 @@ use super::{
     kiro_model::{build_kiro_cache_context, parse_kiro_billable_model_multipliers_json},
     usage_meta::captured_body_json,
     util::{clamp_u64_to_i64, now_millis},
-    KiroCacheContext, KiroCacheUsageAdjustment, KiroCctestUsageRecord, KiroPreflightFailureRecord,
-    KiroSelectionFailureRecord, KiroUsageInputs, KiroUsageRecord, KiroUsageSummary,
-    KiroWebsearchUsageRecord,
+    KiroCacheContext, KiroCacheUsageAdjustment, KiroPreflightFailureRecord,
+    KiroSelectionFailureRecord, KiroThinkingGuardUsageRecord, KiroUsageInputs, KiroUsageRecord,
+    KiroUsageSummary, KiroWebsearchUsageRecord,
 };
 
 fn kiro_usage_event_from_meta(
@@ -464,6 +464,28 @@ pub async fn record_kiro_preflight_failure(record: KiroPreflightFailureRecord<'_
         );
     }
 }
+
+pub async fn record_kiro_thinking_guard_usage(record: KiroThinkingGuardUsageRecord<'_>) {
+    let event = UsageEvent {
+        usage_missing: false,
+        credit_usage_missing: false,
+        ..kiro_usage_event_from_meta(
+            record.key,
+            None,
+            record.endpoint,
+            Some(record.model.to_string()),
+            StatusCode::OK,
+            record.meta,
+        )
+    };
+    if let Err(err) = record.control_store.apply_usage_rollup_owned(event).await {
+        tracing::warn!(
+            key_id = %record.key.key_id,
+            error = %err,
+            "failed to record Kiro thinking-guard usage"
+        );
+    }
+}
 pub async fn record_kiro_usage(record: KiroUsageRecord<'_>) -> anyhow::Result<()> {
     let billable_tokens = kiro_billable_tokens(record.model, record.usage, record.cache_ctx);
     let capture_request_details = record.status.as_u16() >= 400
@@ -577,34 +599,6 @@ pub async fn record_kiro_websearch_usage(
     record.control_store.apply_usage_rollup_owned(event).await
 }
 
-pub async fn record_kiro_cctest_usage(record: KiroCctestUsageRecord<'_>) -> anyhow::Result<()> {
-    let diagnostics = serde_json::json!({
-        "special_request_type": "cctest_text",
-        "cctest_request_id": record.request_id,
-        "cctest_probe_kind": record.probe_kind,
-        "cctest_handling_mode": record.handling_mode,
-        "requires_signature": record.requires_signature,
-    })
-    .to_string();
-    let event = UsageEvent {
-        routing_diagnostics_json: Some(diagnostics),
-        usage_missing: false,
-        credit_usage_missing: false,
-        client_request_body_json: captured_body_json(&record.meta.client_request_body_json),
-        upstream_request_body_json: captured_body_json(&record.meta.upstream_request_body_json),
-        full_request_json: captured_body_json(&record.meta.full_request_json)
-            .or_else(|| captured_body_json(&record.meta.client_request_body_json)),
-        ..kiro_usage_event_from_meta(
-            record.key,
-            Some(record.route),
-            record.endpoint,
-            record.model.map(ToString::to_string),
-            record.status,
-            record.meta,
-        )
-    };
-    record.control_store.apply_usage_rollup_owned(event).await
-}
 fn kiro_billable_tokens(model: &str, usage: KiroUsageSummary, cache_ctx: &KiroCacheContext) -> u64 {
     kiro_billable_tokens_with_multipliers(model, usage, &cache_ctx.billable_model_multipliers)
 }

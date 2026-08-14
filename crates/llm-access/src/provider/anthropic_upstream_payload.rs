@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use axum::{http::StatusCode, response::Response};
 use llm_access_kiro::anthropic::{
-    converter::{normalize_request_system_identity_for_profile, KiroRequestProfile},
+    converter::KiroRequestProfile,
     preflight::{preprocess_messages_request, PreprocessedMessagesRequest},
     types::{MessagesRequest, SystemMessage},
 };
@@ -46,9 +46,6 @@ pub(super) fn prepare_direct_anthropic_payload(
             public_model_id: Some(model.model_id.clone()),
             public_model_name: Some(model.display_name.clone()),
         });
-    if let Some(profile) = request_profile.as_ref() {
-        normalize_request_system_identity_for_profile(&mut request, profile);
-    }
     let authoritative_target = managed
         .as_ref()
         .is_some_and(|model| model.authoritative_target);

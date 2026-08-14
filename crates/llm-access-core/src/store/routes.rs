@@ -30,6 +30,8 @@ pub struct AuthenticatedKey {
     pub codex_responses_lite_enabled: bool,
     /// Whether every Codex request should retain full request payloads.
     pub codex_full_request_logging_enabled: bool,
+    /// Whether latest-user-turn Kiro probe review is enabled.
+    pub kiro_thinking_guard_enabled: bool,
 }
 
 /// Resolved proxy settings for one upstream provider request.
@@ -240,16 +242,8 @@ pub struct ProviderKiroRoute {
     pub remote_media_resolution_enabled: bool,
     /// Whether recent Kiro latency metrics may influence route ordering.
     pub latency_routing_enabled: bool,
-    /// Whether client-supplied protected thinking/encrypted content must be
-    /// authenticated by the gateway.
-    pub protected_content_validation_enabled: bool,
-    /// Whether stable cctest text probes may use dedicated replay/proxy logic.
-    pub cctest_text_handling_enabled: bool,
-    /// Optional Anthropic-compatible upstream base URL for cctest signature
-    /// probes.
-    pub cctest_proxy_base_url: Option<String>,
-    /// Optional API key for the cctest signature upstream.
-    pub cctest_proxy_api_key: Option<String>,
+    /// Whether latest-user-turn Kiro probe review is enabled.
+    pub thinking_guard_enabled: bool,
     /// JSON object mapping public model names to upstream Kiro model names.
     pub model_name_map_json: String,
     /// Exact request-model to preferred account names resolved from key config.

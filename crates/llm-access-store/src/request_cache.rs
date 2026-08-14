@@ -86,6 +86,8 @@ pub(crate) struct CachedAuthenticatedKey {
     pub codex_responses_lite_enabled: bool,
     #[serde(default)]
     pub codex_full_request_logging_enabled: bool,
+    #[serde(default)]
+    pub kiro_thinking_guard_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -200,13 +202,7 @@ pub(crate) struct CachedKiroRequestSnapshot {
     #[serde(default = "default_true")]
     pub latency_routing_enabled: bool,
     #[serde(default)]
-    pub protected_content_validation_enabled: bool,
-    #[serde(default)]
-    pub cctest_text_handling_enabled: bool,
-    #[serde(default)]
-    pub cctest_proxy_base_url: Option<String>,
-    #[serde(default)]
-    pub cctest_proxy_api_key: Option<String>,
+    pub thinking_guard_enabled: bool,
     pub model_name_map_json: String,
     pub cache_kmodels_json: String,
     pub cache_policy_json: String,
@@ -411,8 +407,7 @@ mod codex_image_cache_tests {
             "full_request_logging_enabled": false,
             "remote_media_resolution_enabled": false,
             "latency_routing_enabled": true,
-            "protected_content_validation_enabled": false,
-            "cctest_text_handling_enabled": false,
+            "thinking_guard_enabled": false,
             "model_name_map_json": "{}",
             "cache_kmodels_json": "{}",
             "cache_policy_json": "{}",
@@ -883,6 +878,7 @@ mod tests {
             billable_tokens_used: 10,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
+            kiro_thinking_guard_enabled: false,
         }
     }
 
@@ -1056,6 +1052,7 @@ mod tests {
             billable_tokens_used: 321,
             codex_responses_lite_enabled: false,
             codex_full_request_logging_enabled: true,
+            kiro_thinking_guard_enabled: false,
         };
 
         let json = serde_json::to_string(&payload).expect("serialize auth payload");
@@ -1101,8 +1098,7 @@ mod tests {
     #[test]
     fn cached_runtime_config_lookup_round_trips_as_json() {
         let record = crate::records::RuntimeConfigRecord {
-            kiro_cctest_proxy_base_url: Some("https://example.com/anthropic".to_string()),
-            kiro_cctest_proxy_api_key: Some("sk-test".to_string()),
+            kiro_thinking_guard_codex_key_id: Some("review-key".to_string()),
             codex_session_affinity_max_entries: 123,
             codex_fallback_affinity_prefix_bytes: 456,
             ..Default::default()
@@ -1117,11 +1113,7 @@ mod tests {
 
         assert_eq!(decoded, payload);
         let record = decoded.record.expect("runtime config record");
-        assert_eq!(
-            record.kiro_cctest_proxy_base_url.as_deref(),
-            Some("https://example.com/anthropic")
-        );
-        assert_eq!(record.kiro_cctest_proxy_api_key.as_deref(), Some("sk-test"));
+        assert_eq!(record.kiro_thinking_guard_codex_key_id.as_deref(), Some("review-key"));
         assert_eq!(record.codex_session_affinity_max_entries, 123);
         assert_eq!(record.codex_fallback_affinity_prefix_bytes, 456);
     }

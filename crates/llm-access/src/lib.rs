@@ -217,6 +217,7 @@ pub fn router_with_simulator(
     let moderation_gate = ModerationGate::new(runtime.admin_moderation_store());
     provider_state.set_moderation_gate(Arc::clone(&moderation_gate));
     provider_state.set_kiro_model_registry(runtime.kiro_model_registry());
+    provider_state.set_admin_key_store(runtime.admin_key_store());
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(Arc::clone(&moderation_gate).run_refresh_loop());
     }

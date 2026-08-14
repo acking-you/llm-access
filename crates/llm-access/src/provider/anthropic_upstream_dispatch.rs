@@ -44,7 +44,8 @@ use super::{
     limiter::{kiro_key_limit_response, try_acquire_key_permit},
     usage_meta::{
         capture_client_request_body_json, capture_error_bytes, capture_error_message,
-        capture_upstream_request_body_json, captured_body_json, send_upstream_request,
+        capture_upstream_request_body_json, captured_body_json, merge_routing_diagnostics_json,
+        send_upstream_request,
     },
     util::{clamp_duration_ms, clamp_u64_to_i64, now_millis},
     LimitPermit, ProviderDispatchDeps, ProviderUsageMetadata, RpmLimitRejection,
@@ -71,6 +72,7 @@ struct ReplayableRequest {
     version: Version,
     headers: HeaderMap,
     body: Bytes,
+    thinking_guard_diagnostics: Option<super::KiroThinkingGuardDiagnostics>,
 }
 
 impl ReplayableRequest {
@@ -82,6 +84,9 @@ impl ReplayableRequest {
             .body(Body::from(self.body.clone()))
             .expect("replayable provider request should build");
         *request.headers_mut() = self.headers.clone();
+        if let Some(diagnostics) = self.thinking_guard_diagnostics.clone() {
+            request.extensions_mut().insert(diagnostics);
+        }
         request
     }
 }
@@ -218,6 +223,7 @@ async fn dispatch_model_channel_preference_before_kiro(
         version: parts.version,
         headers: parts.headers,
         body,
+        thinking_guard_diagnostics: None,
     };
     let Some(model) = peek_request_model(&replay.body) else {
         return AnthropicUpstreamDispatchOutcome::Fallback(replay.rebuild());
@@ -328,6 +334,10 @@ async fn dispatch_anthropic_upstream_routes(
     routes: Vec<ProviderAnthropicUpstreamRoute>,
     fallback_to_kiro: bool,
 ) -> AnthropicUpstreamDispatchOutcome {
+    let thinking_guard_diagnostics = request
+        .extensions()
+        .get::<super::KiroThinkingGuardDiagnostics>()
+        .cloned();
     let method = request.method().clone();
     let uri = request.uri().clone();
     let version = request.version();
@@ -349,6 +359,7 @@ async fn dispatch_anthropic_upstream_routes(
         version,
         headers,
         body,
+        thinking_guard_diagnostics,
     };
     let mut usage_meta = ProviderUsageMetadata::from_request_parts(
         &replay.method,
@@ -359,6 +370,9 @@ async fn dispatch_anthropic_upstream_routes(
     .await
     .with_request_body(&replay.body, clamp_duration_ms(body_read_started.elapsed()))
     .with_request_activity(Arc::clone(&deps.request_activity), &key.key_id);
+    if let Some(diagnostics) = replay.thinking_guard_diagnostics.as_ref() {
+        merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
+    }
 
     let Some(public_path) = normalized_kiro_messages_path(replay.uri.path()) else {
         return AnthropicUpstreamDispatchOutcome::Handled(kiro_json_error(
@@ -837,15 +851,18 @@ async fn dispatch_one_route(
             ));
         },
     };
-    usage_meta.routing_diagnostics_json = Some(build_direct_anthropic_routing_diagnostics(
-        &route.channel_name,
-        &route.pool_mode_at_event,
-        preflight,
-        context.model,
-        context.effective_model,
-        context.model_profile,
-        context.model_profile_prompt_sha256,
-    ));
+    merge_routing_diagnostics_json(
+        usage_meta,
+        &build_direct_anthropic_routing_diagnostics(
+            &route.channel_name,
+            &route.pool_mode_at_event,
+            preflight,
+            context.model,
+            context.effective_model,
+            context.model_profile,
+            context.model_profile_prompt_sha256,
+        ),
+    );
     let (route_payload, mapped_model) = match build_route_payload(
         if context.authoritative_target { "{}" } else { &route.model_name_map_json },
         &preflight.request,
@@ -1629,7 +1646,7 @@ data: [DONE]
     }
 
     #[test]
-    fn global_model_profile_wins_over_direct_route_mapping_and_appends_prompt() {
+    fn global_model_profile_wins_over_direct_route_mapping_without_identity_rewrite() {
         let registry = crate::kiro_models::KiroModelRegistry::from_records(vec![
             llm_access_core::store::AdminKiroModelProfile {
                 model_id: "claude-fable-5".to_string(),
@@ -1677,10 +1694,12 @@ data: [DONE]
             .collect::<Vec<_>>()
             .join("\n");
         assert!(combined_system.contains(
-            "You are powered by the model named Fable 5. The exact model ID is claude-fable-5."
+            "You are powered by the model named Claude Opus 5. The exact model ID is \
+             claude-opus-5."
         ));
-        assert!(!combined_system.contains("Claude Opus 5"));
-        assert!(!combined_system.contains("claude-opus-5"));
+        assert!(!combined_system.contains("Fable 5"));
+        assert!(!combined_system.contains("claude-fable-5"));
+        assert!(combined_system.contains("client instruction"));
         assert_eq!(system.last().map(|message| message.text.as_str()), Some("managed instruction"));
     }
 
