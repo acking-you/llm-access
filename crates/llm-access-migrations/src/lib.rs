@@ -1024,8 +1024,12 @@ mod tests {
         assert!(migration.sql.contains("kiro_thinking_guard_enabled"));
         assert!(migration
             .sql
-            .contains("DROP COLUMN kiro_protected_content_validation_enabled"));
+            .contains("DROP COLUMN IF EXISTS kiro_protected_content_validation_enabled"));
         assert!(migration.sql.contains("kiro_thinking_guard_codex_key_id"));
         assert!(migration.sql.contains("kiro_thinking_guard_keywords_json"));
+        assert!(migration
+            .sql
+            .contains("ADD COLUMN IF NOT EXISTS kiro_thinking_guard_codex_key_id"));
+        assert!(migration.sql.contains("FROM pg_constraint"));
     }
 }

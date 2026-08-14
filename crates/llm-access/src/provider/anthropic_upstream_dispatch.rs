@@ -99,7 +99,10 @@ struct DirectAnthropicDispatchContext<'a> {
     authoritative_target: bool,
     model_profile: Option<&'a str>,
     model_profile_prompt_sha256: Option<&'a str>,
+    request_method: &'a Method,
+    request_uri: &'a Uri,
     request_headers: &'a HeaderMap,
+    request_body: &'a Bytes,
     deps: &'a ProviderDispatchDeps,
 }
 
@@ -353,7 +356,7 @@ async fn dispatch_anthropic_upstream_routes(
             ))
         },
     };
-    let replay = ReplayableRequest {
+    let mut replay = ReplayableRequest {
         method,
         uri,
         version,
@@ -441,7 +444,10 @@ async fn dispatch_anthropic_upstream_routes(
         authoritative_target,
         model_profile: model_profile.as_deref(),
         model_profile_prompt_sha256: model_profile_prompt_sha256.as_deref(),
+        request_method: &replay.method,
+        request_uri: &replay.uri,
         request_headers: &replay.headers,
+        request_body: &replay.body,
         deps: &deps,
     };
     let preference_model =
@@ -487,6 +493,7 @@ async fn dispatch_anthropic_upstream_routes(
     };
     let route_count = route_queue.len();
     let mut attempt_count = 0_usize;
+    let mut thinking_guard_diagnostics = replay.thinking_guard_diagnostics.clone();
     let mut last_failure: Option<axum::response::Response> = None;
     let mut last_upstream_rate_limit: Option<axum::response::Response> = None;
     let mut shortest_local_rpm_rejection: Option<(String, RpmLimitRejection)> = None;
@@ -495,7 +502,14 @@ async fn dispatch_anthropic_upstream_routes(
             break;
         }
         attempt_count = attempt_count.saturating_add(1);
-        let response = match dispatch_one_route(&context, &route, &preflight, &mut usage_meta).await
+        let response = match dispatch_one_route(
+            &context,
+            &route,
+            &preflight,
+            &mut usage_meta,
+            &mut thinking_guard_diagnostics,
+        )
+        .await
         {
             Ok(response) => response,
             Err(rejection) => {
@@ -543,6 +557,7 @@ async fn dispatch_anthropic_upstream_routes(
     }
 
     if fallback_to_kiro {
+        replay.thinking_guard_diagnostics = thinking_guard_diagnostics;
         AnthropicUpstreamDispatchOutcome::Fallback(replay.rebuild())
     } else {
         AnthropicUpstreamDispatchOutcome::Handled(
@@ -802,6 +817,7 @@ async fn dispatch_one_route(
     route: &ProviderAnthropicUpstreamRoute,
     preflight: &PreprocessedMessagesRequest,
     usage_meta: &mut ProviderUsageMetadata,
+    thinking_guard_diagnostics: &mut Option<super::KiroThinkingGuardDiagnostics>,
 ) -> Result<axum::response::Response, RpmLimitRejection> {
     let key_permit = match try_acquire_key_permit(
         &context.deps.request_limiter,
@@ -820,6 +836,25 @@ async fn dispatch_one_route(
         Ok(permit) => permit,
         Err(rejection) => return Ok(kiro_key_limit_response(&rejection)),
     };
+    if thinking_guard_diagnostics.is_none() && context.key.kiro_thinking_guard_enabled {
+        *thinking_guard_diagnostics = match super::kiro_thinking_guard::inspect_messages(
+            context.key,
+            &preflight.request,
+            context.request_method,
+            context.request_uri,
+            context.request_headers,
+            context.request_body,
+            context.deps,
+        )
+        .await
+        {
+            Ok(diagnostics) => Some(diagnostics),
+            Err(response) => return Ok(response),
+        };
+        if let Some(diagnostics) = thinking_guard_diagnostics.as_ref() {
+            merge_routing_diagnostics_json(usage_meta, &diagnostics.json);
+        }
+    }
 
     let upstream_url = match build_messages_url(&route.base_url) {
         Ok(url) => url,

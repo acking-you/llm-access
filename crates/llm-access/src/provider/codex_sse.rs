@@ -315,14 +315,21 @@ pub async fn record_codex_preflight_failure(record: CodexPreflightFailureRecord<
         timing: record.meta.to_timing(),
         stream: record.meta.to_stream_details(),
     };
-    if let Err(err) = record.control_store.apply_usage_rollup_owned(event).await {
-        tracing::warn!(
-            key_id = %record.key.key_id,
-            endpoint = record.endpoint,
-            status = %record.status,
-            error = %err,
-            "failed to record codex preflight failure usage"
-        );
+    match record.control_store.apply_usage_rollup_owned(event).await {
+        Ok(()) => {
+            if let Some(context) = record.meta.kiro_thinking_review_context.as_ref() {
+                context.mark_usage_recorded();
+            }
+        },
+        Err(err) => {
+            tracing::warn!(
+                key_id = %record.key.key_id,
+                endpoint = record.endpoint,
+                status = %record.status,
+                error = %err,
+                "failed to record codex preflight failure usage"
+            );
+        },
     }
 }
 pub async fn record_codex_usage(
@@ -408,7 +415,13 @@ pub async fn record_codex_usage(
         timing: meta.to_timing(),
         stream: meta.to_stream_details(),
     };
-    control_store.apply_usage_rollup_owned(event).await
+    let result = control_store.apply_usage_rollup_owned(event).await;
+    if result.is_ok() {
+        if let Some(context) = meta.kiro_thinking_review_context.as_ref() {
+            context.mark_usage_recorded();
+        }
+    }
+    result
 }
 
 fn non_empty_body_json(body: &[u8]) -> Option<String> {

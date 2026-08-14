@@ -36,7 +36,10 @@ mod util;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -206,6 +209,17 @@ struct KiroThinkingGuardDiagnostics {
 struct KiroThinkingReviewContext {
     review_id: String,
     source_key_id: String,
+    usage_recorded: Arc<AtomicBool>,
+}
+
+impl KiroThinkingReviewContext {
+    fn mark_usage_recorded(&self) {
+        self.usage_recorded.store(true, Ordering::Release);
+    }
+
+    fn usage_recorded(&self) -> bool {
+        self.usage_recorded.load(Ordering::Acquire)
+    }
 }
 
 /// Shared provider request state.
@@ -481,10 +495,10 @@ struct KiroResponseAffinityUpdate {
 struct KiroWebsearchDispatch {
     key: AuthenticatedKey,
     payload: MessagesRequest,
+    query: String,
     routes: Vec<ProviderKiroRoute>,
     control_store: Arc<dyn ControlStore>,
     route_store: Arc<dyn ProviderRouteStore>,
-    request_limiter: Arc<RequestLimiter>,
     rpm_limiter: Arc<RpmLimiter>,
     kiro_request_scheduler: Arc<KiroRequestScheduler>,
     kiro_session_affinity: Arc<KiroSessionAffinity>,
@@ -495,6 +509,7 @@ struct KiroWebsearchDispatch {
     request_input_tokens: i32,
     account_attempt_limit: usize,
     usage_meta: ProviderUsageMetadata,
+    key_permit: LimitPermit,
 }
 
 struct WebsearchResponseInput {

@@ -429,6 +429,9 @@ mod codex_image_cache_tests {
 }
 
 impl RequestCache {
+    // v2: authenticated-key payloads gained the Kiro thinking-guard enablement
+    // bit. Do not decode pre-migration entries as guard-disabled for six hours.
+    const AUTH_CACHE_NAMESPACE: &str = "auth:v2";
     #[cfg(feature = "duckdb-runtime")]
     // v3: segment totals gained credit_total / credit_missing_events.
     const USAGE_CATALOG_CACHE_NAMESPACE: &str = "usage:catalog:v3";
@@ -446,7 +449,7 @@ impl RequestCache {
     }
 
     pub(crate) fn auth_key(&self, secret_hash: &str) -> String {
-        format!("{}:auth:{secret_hash}", self.key_prefix)
+        format!("{}:{}:{secret_hash}", self.key_prefix, Self::AUTH_CACHE_NAMESPACE)
     }
 
     pub(crate) fn request_snapshot_key(&self, provider: &str, key_id: &str) -> String {
@@ -977,7 +980,7 @@ mod tests {
         })
         .expect("build request cache");
 
-        assert_eq!(cache.auth_key("secret-hash"), "llma:test:auth:secret-hash".to_string());
+        assert_eq!(cache.auth_key("secret-hash"), "llma:test:auth:v2:secret-hash".to_string());
         assert_eq!(
             cache.request_snapshot_key("codex", "key-1"),
             "llma:test:req:codex:key-1".to_string()

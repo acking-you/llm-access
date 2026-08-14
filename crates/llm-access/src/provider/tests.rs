@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{atomic::AtomicBool, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -39,7 +39,7 @@ use tokio::sync::Notify;
 use super::{
     build_codex_affinity_id, select_codex_route_with_account_permit, CodexAccountCooldowns,
     CodexAffinityId, CodexAffinityRuntimeConfig, CodexAffinitySource, CodexRouteSelectionContext,
-    CodexSessionAffinity, ProviderDispatcher, RequestLimiter,
+    CodexSessionAffinity, KiroThinkingReviewContext, ProviderDispatcher, RequestLimiter,
 };
 
 const SAMPLE_PNG_BASE64: &str =
@@ -50,6 +50,20 @@ const SAMPLE_PNG_BYTES: &[u8] = &[
     0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 252, 255, 31, 0, 3, 3, 2, 0,
     239, 191, 167, 219, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
 ];
+
+#[test]
+fn kiro_thinking_review_usage_state_is_shared_between_dispatch_and_guard() {
+    let dispatch_context = KiroThinkingReviewContext {
+        review_id: "review-1".to_string(),
+        source_key_id: "source-key".to_string(),
+        usage_recorded: Arc::new(AtomicBool::new(false)),
+    };
+    let guard_context = dispatch_context.clone();
+
+    assert!(!guard_context.usage_recorded());
+    dispatch_context.mark_usage_recorded();
+    assert!(guard_context.usage_recorded());
+}
 
 fn distinct_sample_png_base64(index: usize) -> String {
     let mut bytes = SAMPLE_PNG_BYTES.to_vec();

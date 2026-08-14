@@ -42,6 +42,7 @@ pub use thinking::{
     apply_legacy_adaptive_thinking_prefix, EffortSchemaPath,
 };
 pub use tool_result::extract_tool_result_content;
+pub use validate::validate_messages_request;
 
 use super::types::{MessagesRequest, SystemMessage};
 use crate::wire::{ConversationState, KiroDocument, KiroImage, ToolResult};

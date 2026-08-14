@@ -20,7 +20,8 @@ use llm_access_kiro::{
         converter::{
             additional_model_request_fields_for_effort, apply_legacy_adaptive_thinking_prefix,
             convert_normalized_request_with_resolved_session_and_profile, map_model,
-            normalize_request, ConversionError, KiroRequestProfile, SessionIdSource,
+            normalize_request, validate_messages_request, ConversionError, KiroRequestProfile,
+            SessionIdSource,
         },
         stream::anthropic_usage_json,
         types::{MessagesRequest, SystemMessage},
@@ -288,15 +289,12 @@ pub async fn dispatch_kiro_proxy(
             "unsupported method",
         );
     }
-    let request = match super::kiro_thinking_guard::inspect_request(&key, request, &deps).await {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
     let request =
         match maybe_dispatch_anthropic_upstream_pool(key.clone(), request, deps.clone()).await {
             AnthropicUpstreamDispatchOutcome::Handled(response) => return response,
             AnthropicUpstreamDispatchOutcome::Fallback(request) => request,
         };
+    let guard_deps = deps.clone();
     let ProviderDispatchDeps {
         route_store,
         control_store,
@@ -337,10 +335,11 @@ pub async fn dispatch_kiro_proxy(
     )
     .await
     .with_request_activity(Arc::clone(&request_activity), &key.key_id);
-    if let Some(diagnostics) = request
+    let mut thinking_guard_diagnostics = request
         .extensions()
         .get::<super::KiroThinkingGuardDiagnostics>()
-    {
+        .cloned();
+    if let Some(diagnostics) = thinking_guard_diagnostics.as_ref() {
         merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
     }
     let mut routes = match route_store.resolve_kiro_route_candidates(&key).await {
@@ -535,6 +534,30 @@ pub async fn dispatch_kiro_proxy(
             );
         }
     }
+    if routes[0].request_validation_enabled {
+        if let Err(err) = validate_messages_request(&payload) {
+            let message = err.to_string();
+            let response = kiro_conversion_error_response(err);
+            capture_error_message(&mut usage_meta, &message);
+            capture_error_body(
+                &mut usage_meta,
+                &anthropic_json_error_body("invalid_request_error", &message),
+            );
+            capture_client_request_body_json(&mut usage_meta, &body);
+            record_kiro_preflight_failure(KiroPreflightFailureRecord {
+                control_store: control_store.as_ref(),
+                key: &key,
+                route: &routes[0],
+                endpoint: public_path,
+                model: &effective_model,
+                status: StatusCode::BAD_REQUEST,
+                meta: &mut usage_meta,
+                cache_simulator: kiro_cache_simulator.as_ref(),
+            })
+            .await;
+            return response;
+        }
+    }
     let mut token_system = payload.system.clone().unwrap_or_default();
     if let Some(prompt) = request_profile
         .as_ref()
@@ -605,13 +628,48 @@ pub async fn dispatch_kiro_proxy(
         if routes[0].full_request_logging_enabled {
             capture_client_request_body_json(&mut usage_meta, &body);
         }
+        let Some(query) = websearch::extract_search_query(&payload) else {
+            return kiro_json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "Unable to extract web search query from messages.",
+            );
+        };
+        let key_permit = match try_acquire_key_permit(
+            &request_limiter,
+            &key,
+            routes[0].request_max_concurrency,
+            routes[0].request_min_start_interval_ms,
+        ) {
+            Ok(permit) => permit,
+            Err(rejection) => return kiro_key_limit_response(&rejection),
+        };
+        if thinking_guard_diagnostics.is_none() && key.kiro_thinking_guard_enabled {
+            thinking_guard_diagnostics = match super::kiro_thinking_guard::inspect_messages(
+                &key,
+                &payload,
+                &request_method,
+                &request_uri,
+                &request_headers,
+                &body,
+                &guard_deps,
+            )
+            .await
+            {
+                Ok(diagnostics) => Some(diagnostics),
+                Err(response) => return response,
+            };
+            if let Some(diagnostics) = thinking_guard_diagnostics.as_ref() {
+                merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
+            }
+        }
         return dispatch_kiro_websearch(KiroWebsearchDispatch {
             key,
             payload,
+            query,
             routes,
             control_store,
             route_store,
-            request_limiter,
             rpm_limiter,
             kiro_request_scheduler,
             kiro_session_affinity,
@@ -622,6 +680,7 @@ pub async fn dispatch_kiro_proxy(
             request_input_tokens,
             account_attempt_limit,
             usage_meta,
+            key_permit,
         })
         .await;
     }
@@ -745,6 +804,25 @@ pub async fn dispatch_kiro_proxy(
         Ok(permit) => permit,
         Err(rejection) => return kiro_key_limit_response(&rejection),
     };
+    if thinking_guard_diagnostics.is_none() && key.kiro_thinking_guard_enabled {
+        thinking_guard_diagnostics = match super::kiro_thinking_guard::inspect_messages(
+            &key,
+            &payload,
+            &request_method,
+            &request_uri,
+            &request_headers,
+            &body,
+            &guard_deps,
+        )
+        .await
+        {
+            Ok(diagnostics) => Some(diagnostics),
+            Err(response) => return response,
+        };
+        if let Some(diagnostics) = thinking_guard_diagnostics.as_ref() {
+            merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
+        }
+    }
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
     let mut attempted_identities = HashSet::new();
@@ -1404,10 +1482,10 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
     let KiroWebsearchDispatch {
         key,
         payload,
+        query,
         routes,
         control_store,
         route_store,
-        request_limiter,
         rpm_limiter,
         kiro_request_scheduler,
         kiro_session_affinity,
@@ -1418,23 +1496,8 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
         request_input_tokens,
         account_attempt_limit,
         mut usage_meta,
+        key_permit,
     } = input;
-    let key_permit = match try_acquire_key_permit(
-        &request_limiter,
-        &key,
-        routes[0].request_max_concurrency,
-        routes[0].request_min_start_interval_ms,
-    ) {
-        Ok(permit) => permit,
-        Err(rejection) => return kiro_key_limit_response(&rejection),
-    };
-    let Some(query) = websearch::extract_search_query(&payload) else {
-        return kiro_json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "Unable to extract web search query from messages.",
-        );
-    };
     let (tool_use_id, mcp_request) = websearch::create_mcp_request(&query);
     let request_body = match serde_json::to_string(&mcp_request) {
         Ok(body) => body,
