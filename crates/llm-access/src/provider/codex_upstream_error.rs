@@ -18,6 +18,7 @@ pub(crate) enum CodexUpstreamErrorClass {
     QuotaExceeded,
     UsageNotIncluded,
     CyberPolicy,
+    MisalignmentPolicyViolation,
     PolicyViolation,
     InvalidRequest,
     RemoteContentTimeout,
@@ -34,6 +35,7 @@ impl CodexUpstreamErrorClass {
             Self::QuotaExceeded => "quota_exceeded",
             Self::UsageNotIncluded => "usage_not_included",
             Self::CyberPolicy => "cyber_policy",
+            Self::MisalignmentPolicyViolation => "misalignment_policy_violation",
             Self::PolicyViolation => "policy_violation",
             Self::InvalidRequest => "invalid_request",
             Self::RemoteContentTimeout => "remote_content_timeout",
@@ -48,6 +50,7 @@ impl CodexUpstreamErrorClass {
         match self {
             Self::ServerOverloaded => Some("server_is_overloaded"),
             Self::CyberPolicy => Some("cyber_policy"),
+            Self::MisalignmentPolicyViolation => Some("misalignment_policy_violation"),
             _ => None,
         }
     }
@@ -228,6 +231,8 @@ fn incomplete_response_error(
 ) -> CodexClassifiedUpstreamError {
     let class = if codex_code_is_cyber_policy(reason) {
         CodexUpstreamErrorClass::CyberPolicy
+    } else if codex_code_is_misalignment_policy_violation(reason) {
+        CodexUpstreamErrorClass::MisalignmentPolicyViolation
     } else if codex_code_is_policy_violation(reason) {
         CodexUpstreamErrorClass::PolicyViolation
     } else {
@@ -274,6 +279,11 @@ fn classify_codex_error_value(
         || any_error_type_matches(value, codex_code_is_cyber_policy)
     {
         return CodexUpstreamErrorClass::CyberPolicy;
+    }
+    if any_error_code_matches(value, codex_code_is_misalignment_policy_violation)
+        || any_error_type_matches(value, codex_code_is_misalignment_policy_violation)
+    {
+        return CodexUpstreamErrorClass::MisalignmentPolicyViolation;
     }
     if any_error_code_matches(value, codex_code_is_policy_violation)
         || any_error_type_matches(value, codex_code_is_policy_violation)
@@ -419,6 +429,10 @@ fn codex_code_is_usage_not_included(code: &str) -> bool {
 
 fn codex_code_is_cyber_policy(code: &str) -> bool {
     normalized_code(code) == "cyber_policy"
+}
+
+fn codex_code_is_misalignment_policy_violation(code: &str) -> bool {
+    normalized_code(code) == "misalignment_policy_violation"
 }
 
 fn codex_code_is_policy_violation(code: &str) -> bool {

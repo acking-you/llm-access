@@ -1281,10 +1281,16 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("body");
-        let body = String::from_utf8(body.to_vec()).expect("utf8 body");
-        assert!(body.contains(r#""models":["#));
-        assert!(body.contains(r#""slug":"gpt-5.5""#));
-        assert!(body.contains(r#""base_instructions":"#));
+        let body: serde_json::Value =
+            serde_json::from_slice(&body).expect("model catalog should be json");
+        let models = body["models"].as_array().expect("models array");
+        let model = models
+            .iter()
+            .find(|model| model["slug"].as_str() == Some("gpt-5.5"))
+            .expect("gpt-5.5 model");
+        assert!(model["model_messages"].is_object());
+        assert!(model.get("base_instructions").is_none());
+        assert!(model.get("supports_parallel_tool_calls").is_none());
     }
 
     #[tokio::test]

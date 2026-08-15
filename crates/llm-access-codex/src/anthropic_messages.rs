@@ -1039,13 +1039,29 @@ fn anthropic_usage_from_response(source: &Value) -> Value {
                 .and_then(Value::as_u64)
         })
         .unwrap_or(0);
+    let cache_write_tokens = usage
+        .get("input_tokens_details")
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("cache_write_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            usage
+                .get("prompt_tokens_details")
+                .and_then(Value::as_object)
+                .and_then(|obj| obj.get("cache_write_tokens"))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0);
     let output_tokens = usage
         .get("output_tokens")
         .and_then(Value::as_u64)
         .or_else(|| usage.get("completion_tokens").and_then(Value::as_u64))
         .unwrap_or(0);
     json!({
-        "input_tokens": input_total.saturating_sub(cached_tokens),
+        "input_tokens": input_total
+            .saturating_sub(cached_tokens)
+            .saturating_sub(cache_write_tokens),
+        "cache_creation_input_tokens": cache_write_tokens,
         "cache_read_input_tokens": cached_tokens,
         "output_tokens": output_tokens,
     })
@@ -1274,6 +1290,7 @@ fn push_message_start(
                 "stop_sequence": Value::Null,
                 "usage": {
                     "input_tokens": 0,
+                    "cache_creation_input_tokens": 0,
                     "cache_read_input_tokens": 0,
                     "output_tokens": 0,
                 }
@@ -1641,8 +1658,9 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::{
-        adapt_anthropic_messages_request, convert_response_event_to_anthropic_sse_chunks,
-        map_response_to_anthropic_message, AnthropicStreamMetadata,
+        adapt_anthropic_messages_request, anthropic_usage_from_response,
+        convert_response_event_to_anthropic_sse_chunks, map_response_to_anthropic_message,
+        AnthropicStreamMetadata,
     };
 
     fn sse_event(value: Value) -> SseEvent {
@@ -1667,6 +1685,25 @@ mod tests {
                 serde_json::from_str::<Value>(data).ok()
             })
             .collect()
+    }
+
+    #[test]
+    fn anthropic_usage_preserves_cache_write_tokens() {
+        let mapped = anthropic_usage_from_response(&json!({
+            "usage": {
+                "input_tokens": 20,
+                "input_tokens_details": {
+                    "cached_tokens": 10,
+                    "cache_write_tokens": 4
+                },
+                "output_tokens": 7
+            }
+        }));
+
+        assert_eq!(mapped["input_tokens"], json!(6));
+        assert_eq!(mapped["cache_read_input_tokens"], json!(10));
+        assert_eq!(mapped["cache_creation_input_tokens"], json!(4));
+        assert_eq!(mapped["output_tokens"], json!(7));
     }
 
     #[test]

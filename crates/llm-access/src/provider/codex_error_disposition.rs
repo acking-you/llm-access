@@ -51,6 +51,7 @@ pub(crate) fn codex_error_disposition(
             }
         },
         CodexUpstreamErrorClass::ContextWindowExceeded
+        | CodexUpstreamErrorClass::MisalignmentPolicyViolation
         | CodexUpstreamErrorClass::InvalidRequest
         | CodexUpstreamErrorClass::UsageNotIncluded => CodexErrorDisposition::ReturnToClient {
             strict_session_block: false,

@@ -1237,6 +1237,7 @@ pub(super) fn codex_status_for_error_class(
     match class {
         CodexUpstreamErrorClass::ContextWindowExceeded
         | CodexUpstreamErrorClass::CyberPolicy
+        | CodexUpstreamErrorClass::MisalignmentPolicyViolation
         | CodexUpstreamErrorClass::PolicyViolation
         | CodexUpstreamErrorClass::InvalidRequest
         | CodexUpstreamErrorClass::RemoteContentTimeout => StatusCode::BAD_REQUEST,
@@ -1256,9 +1257,9 @@ pub(super) fn codex_status_for_error_class(
 }
 
 /// Record the upstream error class on the usage event, and flag it as a
-/// permanently session-blocking failure when its disposition is the fatal
-/// `cyber_policy` strict-session block, so the usage log can surface both
-/// without re-deriving the classification at read time.
+/// permanently session-blocking failure when its disposition is a strict
+/// session block, so the usage log can surface both without re-deriving the
+/// classification at read time.
 fn capture_codex_error_classification(
     meta: &mut ProviderUsageMetadata,
     error: &CodexClassifiedUpstreamError,
@@ -1422,6 +1423,9 @@ fn captured_policy_request_body<'a>(
 fn codex_upstream_policy_categories(class: CodexUpstreamErrorClass) -> Vec<String> {
     match class {
         CodexUpstreamErrorClass::CyberPolicy => vec!["cyber".to_string()],
+        CodexUpstreamErrorClass::MisalignmentPolicyViolation => {
+            vec!["misalignment_policy".to_string()]
+        },
         CodexUpstreamErrorClass::PolicyViolation => vec!["policy".to_string()],
         _ => vec!["upstream_policy".to_string()],
     }

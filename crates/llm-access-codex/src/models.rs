@@ -16,7 +16,7 @@ use crate::{
 const GATEWAY_MODELS_OWNER: &str = "static-flow";
 const DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT: u64 = 95;
 // Pinned from openai/codex main at
-// c42ea41ee0b836539a2a5d24f3faff96cc48db40.
+// 85fc4def358b7df21883e72ae8dda43a0f572f32.
 const BUNDLED_CODEX_MODELS_JSON: &str = include_str!("../codex_models.json");
 static DEFAULT_PUBLIC_MODEL_CATALOG: LazyLock<Result<Value, String>> = LazyLock::new(|| {
     let catalog = serde_json::from_str(BUNDLED_CODEX_MODELS_JSON).map_err(|err| err.to_string())?;
@@ -25,6 +25,7 @@ static DEFAULT_PUBLIC_MODEL_CATALOG: LazyLock<Result<Value, String>> = LazyLock:
 static CODEX_MODEL_TRANSPORT_PROFILES: LazyLock<
     Result<HashMap<String, CodexModelTransportProfile>, String>,
 > = LazyLock::new(|| parse_bundled_transport_profiles().map_err(|err| err.to_string()));
+const PERSONALITY_PLACEHOLDER: &str = "{{ personality }}";
 
 /// Trusted request-transport capabilities parsed from the pinned Codex catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +55,24 @@ pub struct CodexModelTransportProfile {
     /// Percentage of the context window available after protocol/output
     /// headroom.
     pub effective_context_window_percent: u64,
+}
+
+fn model_base_instructions(model: &Value) -> String {
+    let Some(template) = model
+        .pointer("/model_messages/instructions_template")
+        .and_then(Value::as_str)
+        .filter(|instructions| !instructions.trim().is_empty())
+    else {
+        return codex_default_instructions().to_string();
+    };
+    let Some(variables) = model.pointer("/model_messages/instructions_variables") else {
+        return template.to_string();
+    };
+    let personality_default = variables
+        .get("personality_default")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    template.replace(PERSONALITY_PLACEHOLDER, personality_default)
 }
 
 fn parse_bundled_transport_profiles() -> Result<HashMap<String, CodexModelTransportProfile>> {
@@ -105,11 +124,7 @@ fn parse_bundled_transport_profiles() -> Result<HashMap<String, CodexModelTransp
                 .get("default_reasoning_level")
                 .and_then(Value::as_str)
                 .map(ToString::to_string),
-            base_instructions: model
-                .get("base_instructions")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| codex_default_instructions().to_string()),
+            base_instructions: model_base_instructions(model),
             supports_reasoning_summary_parameter: model
                 .get("supports_reasoning_summary_parameter")
                 .and_then(Value::as_bool)
@@ -238,17 +253,8 @@ pub fn normalize_public_model_catalog_value(
         let (final_slug, was_alias) = map_catalog_slug(&raw_slug, map_gpt53_codex_to_spark);
         if let Some(object) = item.as_object_mut() {
             object.insert("slug".to_string(), Value::String(final_slug.to_string()));
-            let needs_fallback_instructions = object
-                .get("base_instructions")
-                .and_then(Value::as_str)
-                .map(|value| value.trim().is_empty())
-                .unwrap_or(true);
-            if needs_fallback_instructions {
-                object.insert(
-                    "base_instructions".to_string(),
-                    Value::String(codex_default_instructions().to_string()),
-                );
-            }
+            object.remove("base_instructions");
+            object.remove("supports_parallel_tool_calls");
             if was_alias
                 && object.get("display_name").and_then(Value::as_str) == Some(raw_slug.as_str())
             {
@@ -331,8 +337,6 @@ fn apply_trusted_profile_to_catalog_item(item: &mut Value, profile: &CodexModelT
     if let Some(default) = profile.default_reasoning_effort.as_deref() {
         object.insert("default_reasoning_level".to_string(), Value::String(default.to_string()));
     }
-    object
-        .insert("base_instructions".to_string(), Value::String(profile.base_instructions.clone()));
     object.insert(
         "supports_reasoning_summary_parameter".to_string(),
         Value::Bool(profile.supports_reasoning_summary_parameter),
@@ -496,9 +500,8 @@ mod tests {
     use super::{
         append_client_version_query, codex_model_transport_profile, gateway_models_owner,
         normalize_public_model_catalog_value_for_client_version, parse_public_model_catalog_json,
+        PERSONALITY_PLACEHOLDER,
     };
-    use crate::instructions::codex_default_instructions;
-
     #[test]
     fn codex_models_are_tagged_with_static_flow_owner() {
         assert_eq!(gateway_models_owner(), "static-flow");
@@ -529,6 +532,7 @@ mod tests {
                     "display_name": "gpt-5.5",
                     "supported_in_api": true,
                     "base_instructions": "upstream instructions",
+                    "supports_parallel_tool_calls": true,
                     "model_messages": {
                         "instructions_template": "upstream template",
                         "instructions_variables": null
@@ -549,12 +553,13 @@ mod tests {
         assert_eq!(models[0]["display_name"], "gpt-5.3-codex");
         assert_eq!(models[0]["supported_in_api"], true);
         assert_eq!(models[1]["slug"], "gpt-5.5");
-        assert_eq!(models[1]["base_instructions"], "upstream instructions");
+        assert!(models[1].get("base_instructions").is_none());
+        assert!(models[1].get("supports_parallel_tool_calls").is_none());
         assert_eq!(models[1]["model_messages"]["instructions_template"], "upstream template");
     }
 
     #[test]
-    fn public_model_catalog_preserves_upstream_model_prompts() {
+    fn public_model_catalog_preserves_current_prompt_metadata() {
         let body = serde_json::to_vec(&json!({
             "models": [
                 {
@@ -562,6 +567,7 @@ mod tests {
                     "display_name": "GPT-5.5",
                     "supported_in_api": true,
                     "base_instructions": "upstream model instructions",
+                    "supports_parallel_tool_calls": true,
                     "model_messages": {
                         "instructions_template": "upstream template",
                         "instructions_variables": {
@@ -577,7 +583,8 @@ mod tests {
             parse_public_model_catalog_json(&body, false).expect("catalog json should parse");
         let model = &value["models"][0];
 
-        assert_eq!(model["base_instructions"], "upstream model instructions");
+        assert!(model.get("base_instructions").is_none());
+        assert!(model.get("supports_parallel_tool_calls").is_none());
         assert_eq!(model["model_messages"]["instructions_template"], "upstream template");
         assert_eq!(
             model["model_messages"]["instructions_variables"]["personality_pragmatic"],
@@ -586,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn public_model_catalog_default_instructions_json_round_trips() {
+    fn public_model_catalog_does_not_inject_legacy_instruction_fields() {
         let body = serde_json::to_vec(&json!({
             "models": [
                 {
@@ -601,15 +608,12 @@ mod tests {
         let value =
             parse_public_model_catalog_json(&body, false).expect("catalog json should parse");
         let encoded = serde_json::to_vec(&value).expect("catalog json should encode");
-        let raw_json = String::from_utf8(encoded.clone()).expect("catalog json is utf8");
-        assert!(raw_json.contains("You are a coding agent running in the Codex CLI"));
-
         let decoded: serde_json::Value =
             serde_json::from_slice(&encoded).expect("encoded catalog should decode");
-        assert_eq!(
-            decoded["models"][0]["base_instructions"].as_str(),
-            Some(codex_default_instructions())
-        );
+        assert!(decoded["models"][0].get("base_instructions").is_none());
+        assert!(decoded["models"][0]
+            .get("supports_parallel_tool_calls")
+            .is_none());
     }
 
     #[test]
@@ -628,26 +632,22 @@ mod tests {
     }
 
     #[test]
-    fn default_public_model_catalog_carries_model_specific_instructions() {
+    fn default_public_model_catalog_matches_current_model_field_shape() {
         let value = super::default_public_model_catalog_value()
             .expect("default model catalog should build");
         let models = value["models"]
             .as_array()
             .expect("models should be an array");
 
-        let gpt55 = models
+        assert!(models
             .iter()
-            .find(|item| item["slug"].as_str() == Some("gpt-5.5"))
-            .expect("gpt-5.5 should be in bundled catalog");
-        assert!(gpt55["base_instructions"]
-            .as_str()
-            .is_some_and(|instructions| instructions.starts_with("You are Codex")));
-        assert!(gpt55.get("model_messages").is_some());
-        assert!(models.iter().all(|item| {
-            item.get("base_instructions")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|instructions| !instructions.trim().is_empty())
-        }));
+            .all(|item| item.get("model_messages").is_some()));
+        assert!(models
+            .iter()
+            .all(|item| item.get("base_instructions").is_none()));
+        assert!(models
+            .iter()
+            .all(|item| item.get("supports_parallel_tool_calls").is_none()));
     }
 
     #[test]
@@ -735,8 +735,19 @@ mod tests {
             assert_eq!(profile.tool_mode.as_deref(), Some("code_mode_only"));
             assert!(profile.supported_reasoning_efforts.contains("max"));
             assert!(profile.base_instructions.starts_with("You are Codex"));
+            assert!(!profile.base_instructions.contains(PERSONALITY_PLACEHOLDER));
             assert_eq!(profile.effective_context_window_percent, 95);
         }
+    }
+
+    #[test]
+    fn bundled_standard_profile_renders_default_personality_variable() {
+        let profile = codex_model_transport_profile("gpt-5.5")
+            .expect("profile catalog should parse")
+            .expect("standard model profile should exist");
+
+        assert!(profile.base_instructions.starts_with("You are Codex"));
+        assert!(!profile.base_instructions.contains(PERSONALITY_PLACEHOLDER));
     }
 
     #[test]

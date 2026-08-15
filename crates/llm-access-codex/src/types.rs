@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use http::Method;
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
 
 /// Source used to resolve the stable Codex session id for affinity and
 /// upstream session headers.
@@ -52,8 +52,12 @@ pub struct UsageBreakdown {
     pub input_uncached_tokens: u64,
     /// Cached input tokens.
     pub input_cached_tokens: u64,
+    /// Input tokens written into the provider cache.
+    pub cache_write_input_tokens: u64,
     /// Output tokens.
     pub output_tokens: u64,
+    /// Provider-reported units consumed from the Codex rollout budget.
+    pub codex_rollout_budget_units: Option<Number>,
     /// Whether upstream usage was missing and had to be marked unknown.
     pub usage_missing: bool,
 }

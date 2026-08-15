@@ -2854,6 +2854,11 @@ fn codex_upstream_error_classifier_matches_codex_api_error_codes() {
             CodexUpstreamErrorClass::PolicyViolation,
         ),
         (
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"code":"misalignment_policy_violation","message":"Request blocked by the misalignment policy."}}"#,
+            CodexUpstreamErrorClass::MisalignmentPolicyViolation,
+        ),
+        (
             StatusCode::BAD_REQUEST,
             r#"{"error":{"type":"invalid_request_error","message":"Unable to download content from the provided URL before the timeout. Check that the URL is publicly accessible and responds promptly, or upload the file and provide a file_id instead."}}"#,
             CodexUpstreamErrorClass::RemoteContentTimeout,
@@ -3052,6 +3057,30 @@ fn codex_upstream_error_classifier_matches_codex_api_error_codes() {
     assert_eq!(codex_error_disposition(&bio_policy), CodexErrorDisposition::ReturnToClient {
         strict_session_block: true
     });
+    let invalid_prompt = classify_codex_upstream_failure(
+        StatusCode::BAD_REQUEST,
+        &HeaderMap::new(),
+        captured_json_bytes(r#"{"error":{"code":"invalid_prompt","message":"Invalid prompt."}}"#),
+    );
+    assert_eq!(invalid_prompt.class, CodexUpstreamErrorClass::PolicyViolation);
+    assert_eq!(codex_error_disposition(&invalid_prompt), CodexErrorDisposition::ReturnToClient {
+        strict_session_block: true
+    });
+    let misalignment_policy = classify_codex_sse_event_failure(
+        StatusCode::OK,
+        &HeaderMap::new(),
+        Some("response.failed"),
+        r#"{"type":"response.failed","response":{"error":{"code":"misalignment_policy_violation","message":"Request blocked by the misalignment policy."}}}"#,
+    )
+    .expect("misalignment response.failed must classify as a failure");
+    assert_eq!(misalignment_policy.class, CodexUpstreamErrorClass::MisalignmentPolicyViolation);
+    assert_eq!(misalignment_policy.surface_error_code(), Some("misalignment_policy_violation"));
+    assert_eq!(
+        codex_error_disposition(&misalignment_policy),
+        CodexErrorDisposition::ReturnToClient {
+            strict_session_block: false
+        }
+    );
     let filtered_incomplete = classify_codex_sse_event_failure(
         StatusCode::OK,
         &HeaderMap::new(),

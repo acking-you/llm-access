@@ -362,6 +362,8 @@ pub async fn record_codex_usage(
             captured_body_json(&meta.full_request_json).or_else(|| client_request_body_json.clone())
         })
         .flatten();
+    let routing_diagnostics_json =
+        codex_usage_routing_diagnostics(meta.routing_diagnostics_json.as_deref(), &usage);
     let event = UsageEvent {
         event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
         created_at_ms: now_millis(),
@@ -386,7 +388,7 @@ pub async fn record_codex_usage(
             .or(Some(clamp_usize_to_i64(prepared.request_body.len()))),
         quota_failover_count: meta.quota_failover_count,
         retry: meta.retry.clone(),
-        routing_diagnostics_json: meta.routing_diagnostics_json.clone(),
+        routing_diagnostics_json,
         input_uncached_tokens: clamp_u64_to_i64(usage.input_uncached_tokens),
         input_cached_tokens: clamp_u64_to_i64(usage.input_cached_tokens),
         output_tokens: clamp_u64_to_i64(usage.output_tokens),
@@ -424,6 +426,32 @@ pub async fn record_codex_usage(
     result
 }
 
+fn codex_usage_routing_diagnostics(
+    existing: Option<&str>,
+    usage: &UsageBreakdown,
+) -> Option<String> {
+    if usage.cache_write_input_tokens == 0 && usage.codex_rollout_budget_units.is_none() {
+        return existing.map(ToString::to_string);
+    }
+    let mut diagnostics = existing
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    let mut codex_usage = diagnostics
+        .remove("codex_usage")
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    codex_usage.insert(
+        "cache_write_input_tokens".to_string(),
+        Value::from(usage.cache_write_input_tokens),
+    );
+    if let Some(units) = usage.codex_rollout_budget_units.as_ref() {
+        codex_usage.insert("codex_rollout_budget_units".to_string(), Value::Number(units.clone()));
+    }
+    diagnostics.insert("codex_usage".to_string(), Value::Object(codex_usage));
+    Some(Value::Object(diagnostics).to_string())
+}
+
 fn non_empty_body_json(body: &[u8]) -> Option<String> {
     (!body.is_empty()).then(|| String::from_utf8_lossy(body).into_owned())
 }
@@ -431,5 +459,33 @@ pub fn missing_codex_usage() -> UsageBreakdown {
     UsageBreakdown {
         usage_missing: true,
         ..UsageBreakdown::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use llm_access_codex::types::UsageBreakdown;
+    use serde_json::{json, Number, Value};
+
+    use super::codex_usage_routing_diagnostics;
+
+    #[test]
+    fn codex_usage_diagnostics_preserve_current_usage_extensions() {
+        let usage = UsageBreakdown {
+            cache_write_input_tokens: 4,
+            codex_rollout_budget_units: Number::from_f64(2.5),
+            ..UsageBreakdown::default()
+        };
+        let diagnostics = codex_usage_routing_diagnostics(
+            Some(r#"{"route":{"strategy":"affinity"},"codex_usage":{"source":"upstream"}}"#),
+            &usage,
+        )
+        .expect("diagnostics should be present");
+        let diagnostics: Value = serde_json::from_str(&diagnostics).expect("valid diagnostics");
+
+        assert_eq!(diagnostics["route"]["strategy"], json!("affinity"));
+        assert_eq!(diagnostics["codex_usage"]["source"], json!("upstream"));
+        assert_eq!(diagnostics["codex_usage"]["cache_write_input_tokens"], json!(4));
+        assert_eq!(diagnostics["codex_usage"]["codex_rollout_budget_units"], json!(2.5));
     }
 }

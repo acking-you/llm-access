@@ -274,7 +274,13 @@ fn normalize_responses_usage_for_chat_completion(usage: Value) -> Value {
         if let Some(cached_tokens) = cached_tokens {
             prompt_details.insert("cached_tokens".to_string(), json!(cached_tokens));
         }
-        for key in ["cached_creation_tokens", "text_tokens", "audio_tokens", "image_tokens"] {
+        for key in [
+            "cache_write_tokens",
+            "cached_creation_tokens",
+            "text_tokens",
+            "audio_tokens",
+            "image_tokens",
+        ] {
             copy_detail_field_if_absent(prompt_details, input_details.as_ref(), key);
         }
     }
@@ -1255,7 +1261,8 @@ mod tests {
             "usage": {
                 "input_tokens": 100,
                 "input_tokens_details": {
-                    "cached_tokens": 40
+                    "cached_tokens": 40,
+                    "cache_write_tokens": 5
                 },
                 "output_tokens": 25
             },
@@ -1274,6 +1281,7 @@ mod tests {
         assert_eq!(mapped["usage"]["completion_tokens"], json!(25));
         assert_eq!(mapped["usage"]["total_tokens"], json!(125));
         assert_eq!(mapped["usage"]["prompt_tokens_details"]["cached_tokens"], json!(40));
+        assert_eq!(mapped["usage"]["prompt_tokens_details"]["cache_write_tokens"], json!(5));
         assert_eq!(mapped["usage"]["input_tokens"], json!(100));
         assert_eq!(mapped["usage"]["output_tokens"], json!(25));
     }
@@ -1289,7 +1297,8 @@ mod tests {
                 "usage": {
                     "input_tokens": 50,
                     "input_tokens_details": {
-                        "cached_tokens": 30
+                        "cached_tokens": 30,
+                        "cache_write_tokens": 3
                     },
                     "output_tokens": 20
                 }
@@ -1302,6 +1311,7 @@ mod tests {
         assert_eq!(chunk["usage"]["completion_tokens"], json!(20));
         assert_eq!(chunk["usage"]["total_tokens"], json!(70));
         assert_eq!(chunk["usage"]["prompt_tokens_details"]["cached_tokens"], json!(30));
+        assert_eq!(chunk["usage"]["prompt_tokens_details"]["cache_write_tokens"], json!(3));
         assert_eq!(chunk["usage"]["input_tokens"], json!(50));
         assert_eq!(chunk["usage"]["output_tokens"], json!(20));
     }
@@ -1441,20 +1451,44 @@ fn usage_breakdown_from_usage_value(value: &Value) -> Option<UsageBreakdown> {
                 .and_then(Value::as_u64)
         })
         .unwrap_or(0);
+    let cache_write_input_tokens = usage
+        .get("input_tokens_details")
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("cache_write_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            usage
+                .get("prompt_tokens_details")
+                .and_then(Value::as_object)
+                .and_then(|obj| obj.get("cache_write_tokens"))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0);
     let output_tokens = usage
         .get("output_tokens")
         .and_then(Value::as_u64)
         .or_else(|| usage.get("completion_tokens").and_then(Value::as_u64))
         .unwrap_or(0);
+    let codex_rollout_budget_units = usage
+        .get("codex_rollout_budget_units")
+        .and_then(Value::as_number)
+        .cloned();
 
-    if input_total == 0 && input_cached_tokens == 0 && output_tokens == 0 {
+    if input_total == 0
+        && input_cached_tokens == 0
+        && cache_write_input_tokens == 0
+        && output_tokens == 0
+        && codex_rollout_budget_units.is_none()
+    {
         return None;
     }
 
     Some(UsageBreakdown {
         input_uncached_tokens: input_total.saturating_sub(input_cached_tokens),
         input_cached_tokens,
+        cache_write_input_tokens,
         output_tokens,
+        codex_rollout_budget_units,
         usage_missing: false,
     })
 }
@@ -1582,8 +1616,35 @@ fn should_forward_upstream_header(name: &reqwest::header::HeaderName) -> bool {
 #[cfg(test)]
 mod sse_usage_collector_tests {
     use eventsource_stream::Event;
+    use serde_json::json;
 
-    use super::SseUsageCollector;
+    use super::{extract_usage_from_bytes, SseUsageCollector};
+
+    #[test]
+    fn extracts_current_codex_cache_write_and_rollout_budget_usage() {
+        let usage = extract_usage_from_bytes(
+            json!({
+                "usage": {
+                    "input_tokens": 30,
+                    "input_tokens_details": {
+                        "cached_tokens": 10,
+                        "cache_write_tokens": 4
+                    },
+                    "output_tokens": 7,
+                    "codex_rollout_budget_units": 2.5
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .expect("usage should parse");
+
+        assert_eq!(usage.input_uncached_tokens, 20);
+        assert_eq!(usage.input_cached_tokens, 10);
+        assert_eq!(usage.cache_write_input_tokens, 4);
+        assert_eq!(usage.output_tokens, 7);
+        assert_eq!(usage.codex_rollout_budget_units, serde_json::Number::from_f64(2.5));
+    }
 
     #[test]
     fn output_items_do_not_mark_stream_completed() {
