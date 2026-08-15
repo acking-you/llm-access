@@ -719,9 +719,7 @@ pub(crate) struct PatchLlmGatewayKeyRequest {
     #[serde(default)]
     kiro_latency_routing_enabled: Option<bool>,
     #[serde(default)]
-    kiro_protected_content_validation_enabled: Option<bool>,
-    #[serde(default)]
-    kiro_cctest_text_handling_enabled: Option<bool>,
+    kiro_thinking_guard_enabled: Option<bool>,
     #[serde(default)]
     kiro_cache_policy_override_json: Option<Option<String>>,
     #[serde(default)]
@@ -5237,15 +5235,52 @@ fn apply_runtime_config_update(
         kiro_cache_snapshot_max_anchor_entries,
         MAX_RUNTIME_KIRO_CACHE_SNAPSHOT_CAP,
     )?;
-    let kiro_cctest_proxy_base_url = match request.kiro_cctest_proxy_base_url.as_deref() {
-        Some(value) => normalize_cctest_proxy_base_url(value)?,
-        None => current.kiro_cctest_proxy_base_url,
-    };
-    let kiro_cctest_proxy_api_key = request
-        .kiro_cctest_proxy_api_key
+    let kiro_thinking_guard_codex_key_id = request
+        .kiro_thinking_guard_codex_key_id
         .as_deref()
         .map(normalize_optional_string)
-        .unwrap_or(current.kiro_cctest_proxy_api_key);
+        .unwrap_or(current.kiro_thinking_guard_codex_key_id);
+    let kiro_thinking_guard_keywords = request
+        .kiro_thinking_guard_keywords
+        .unwrap_or(current.kiro_thinking_guard_keywords);
+    validate_kiro_thinking_guard_keywords(&kiro_thinking_guard_keywords)?;
+    let kiro_thinking_guard_timeout_ms = request
+        .kiro_thinking_guard_timeout_ms
+        .unwrap_or(current.kiro_thinking_guard_timeout_ms);
+    validate_range(
+        "kiro_thinking_guard_timeout_ms",
+        kiro_thinking_guard_timeout_ms,
+        1_000,
+        120_000,
+    )?;
+    let kiro_thinking_guard_identity_response_zh = normalize_guard_template(
+        "kiro_thinking_guard_identity_response_zh",
+        request
+            .kiro_thinking_guard_identity_response_zh
+            .unwrap_or(current.kiro_thinking_guard_identity_response_zh),
+        true,
+    )?;
+    let kiro_thinking_guard_identity_response_en = normalize_guard_template(
+        "kiro_thinking_guard_identity_response_en",
+        request
+            .kiro_thinking_guard_identity_response_en
+            .unwrap_or(current.kiro_thinking_guard_identity_response_en),
+        true,
+    )?;
+    let kiro_thinking_guard_refusal_response_zh = normalize_guard_template(
+        "kiro_thinking_guard_refusal_response_zh",
+        request
+            .kiro_thinking_guard_refusal_response_zh
+            .unwrap_or(current.kiro_thinking_guard_refusal_response_zh),
+        false,
+    )?;
+    let kiro_thinking_guard_refusal_response_en = normalize_guard_template(
+        "kiro_thinking_guard_refusal_response_en",
+        request
+            .kiro_thinking_guard_refusal_response_en
+            .unwrap_or(current.kiro_thinking_guard_refusal_response_en),
+        false,
+    )?;
 
     Ok(AdminRuntimeConfig {
         auth_cache_ttl_seconds,
@@ -5303,8 +5338,13 @@ fn apply_runtime_config_update(
         kiro_cache_snapshot_ttl_seconds,
         kiro_cache_snapshot_max_tokens,
         kiro_cache_snapshot_max_anchor_entries,
-        kiro_cctest_proxy_base_url,
-        kiro_cctest_proxy_api_key,
+        kiro_thinking_guard_codex_key_id,
+        kiro_thinking_guard_keywords,
+        kiro_thinking_guard_timeout_ms,
+        kiro_thinking_guard_identity_response_zh,
+        kiro_thinking_guard_identity_response_en,
+        kiro_thinking_guard_refusal_response_zh,
+        kiro_thinking_guard_refusal_response_en,
     })
 }
 
@@ -7026,20 +7066,47 @@ fn normalize_usage_query_base_url(value: &str) -> Result<String, AdminHttpError>
     }
 }
 
-fn normalize_cctest_proxy_base_url(value: &str) -> Result<Option<String>, AdminHttpError> {
-    let trimmed = value.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Ok(None);
+fn validate_kiro_thinking_guard_keywords(
+    keywords: &BTreeMap<String, Vec<String>>,
+) -> Result<(), AdminHttpError> {
+    const CATEGORIES: [&str; 3] =
+        ["identity_probe", "kiro_environment_probe", "prompt_exfiltration"];
+    if keywords
+        .keys()
+        .any(|category| !CATEGORIES.contains(&category.as_str()))
+    {
+        return Err(bad_request("kiro_thinking_guard_keywords contains an unsupported category"));
     }
-    let parsed = url::Url::parse(trimmed)
-        .map_err(|_| bad_request("kiro_cctest_proxy_base_url is invalid"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(bad_request("kiro_cctest_proxy_base_url is invalid"));
+    let phrase_count = keywords.values().map(Vec::len).sum::<usize>();
+    if phrase_count == 0 || phrase_count > 512 {
+        return Err(bad_request(
+            "kiro_thinking_guard_keywords must contain between 1 and 512 phrases",
+        ));
     }
-    if parsed.host_str().is_none() {
-        return Err(bad_request("kiro_cctest_proxy_base_url is invalid"));
+    if keywords.values().flatten().any(|phrase| {
+        let length = phrase.trim().chars().count();
+        !(2..=128).contains(&length)
+    }) {
+        return Err(bad_request(
+            "kiro_thinking_guard_keywords phrases must contain between 2 and 128 characters",
+        ));
     }
-    Ok(Some(trimmed.to_string()))
+    Ok(())
+}
+
+fn normalize_guard_template(
+    field: &str,
+    value: String,
+    identity: bool,
+) -> Result<String, AdminHttpError> {
+    let value = value.trim().to_string();
+    if value.is_empty() || value.chars().count() > 2_000 {
+        return Err(bad_request(&format!("{field} must contain between 1 and 2000 characters")));
+    }
+    if identity && (!value.contains("{model_name}") || !value.contains("{model_id}")) {
+        return Err(bad_request(&format!("{field} must contain {{model_name}} and {{model_id}}")));
+    }
+    Ok(value)
 }
 
 fn validate_runtime_refresh_window(
@@ -7415,9 +7482,7 @@ fn normalize_key_patch(
         kiro_policy_fallback_model,
         kiro_remote_media_resolution_enabled: request.kiro_remote_media_resolution_enabled,
         kiro_latency_routing_enabled: request.kiro_latency_routing_enabled,
-        kiro_protected_content_validation_enabled: request
-            .kiro_protected_content_validation_enabled,
-        kiro_cctest_text_handling_enabled: request.kiro_cctest_text_handling_enabled,
+        kiro_thinking_guard_enabled: request.kiro_thinking_guard_enabled,
         kiro_cache_policy_override_json: request.kiro_cache_policy_override_json,
         kiro_billable_model_multipliers_override_json,
         updated_at_ms: now_ms(),

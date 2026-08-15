@@ -24,6 +24,7 @@ pub fn cached_authenticated_key_from_value(
         billable_tokens_used: key.billable_tokens_used,
         codex_responses_lite_enabled: key.codex_responses_lite_enabled,
         codex_full_request_logging_enabled: key.codex_full_request_logging_enabled,
+        kiro_thinking_guard_enabled: key.kiro_thinking_guard_enabled,
     }
 }
 
@@ -40,6 +41,7 @@ pub fn cached_authenticated_key_from_bundle(
         billable_tokens_used: bundle.rollup.billable_tokens,
         codex_responses_lite_enabled: bundle.route.codex_responses_lite_enabled,
         codex_full_request_logging_enabled: bundle.route.codex_full_request_logging_enabled,
+        kiro_thinking_guard_enabled: bundle.route.kiro_thinking_guard_enabled,
     })
 }
 
@@ -56,6 +58,7 @@ pub fn authenticated_key_from_cached(
         billable_tokens_used: key.billable_tokens_used,
         codex_responses_lite_enabled: key.codex_responses_lite_enabled,
         codex_full_request_logging_enabled: key.codex_full_request_logging_enabled,
+        kiro_thinking_guard_enabled: key.kiro_thinking_guard_enabled,
     }
 }
 

@@ -152,13 +152,27 @@ pub struct AdminRuntimeConfig {
     pub kiro_cache_snapshot_max_tokens: u64,
     /// Snapshot anchor-entry cap (0 = follow the live anchor budget).
     pub kiro_cache_snapshot_max_anchor_entries: u64,
-    /// Optional Anthropic-compatible upstream base URL for cctest signature
-    /// probes.
+    /// Dedicated Codex API key used for Kiro thinking-guard reviews.
     #[serde(default)]
-    pub kiro_cctest_proxy_base_url: Option<String>,
-    /// Optional API key for the cctest signature upstream.
-    #[serde(default)]
-    pub kiro_cctest_proxy_api_key: Option<String>,
+    pub kiro_thinking_guard_codex_key_id: Option<String>,
+    /// Classified phrases which trigger Kiro thinking-guard review.
+    #[serde(default = "default_kiro_thinking_guard_keywords")]
+    pub kiro_thinking_guard_keywords: BTreeMap<String, Vec<String>>,
+    /// Maximum duration allowed for one Codex review request.
+    #[serde(default = "default_kiro_thinking_guard_timeout_ms")]
+    pub kiro_thinking_guard_timeout_ms: u64,
+    /// Chinese identity response template.
+    #[serde(default = "default_kiro_thinking_guard_identity_response_zh")]
+    pub kiro_thinking_guard_identity_response_zh: String,
+    /// English identity response template.
+    #[serde(default = "default_kiro_thinking_guard_identity_response_en")]
+    pub kiro_thinking_guard_identity_response_en: String,
+    /// Chinese prompt-exfiltration refusal.
+    #[serde(default = "default_kiro_thinking_guard_refusal_response_zh")]
+    pub kiro_thinking_guard_refusal_response_zh: String,
+    /// English prompt-exfiltration refusal.
+    #[serde(default = "default_kiro_thinking_guard_refusal_response_en")]
+    pub kiro_thinking_guard_refusal_response_en: String,
 }
 
 fn default_codex_upstream_error_cooldown_seconds() -> u64 {
@@ -229,8 +243,17 @@ impl Default for AdminRuntimeConfig {
             kiro_cache_snapshot_ttl_seconds: DEFAULT_KIRO_CACHE_SNAPSHOT_TTL_SECONDS,
             kiro_cache_snapshot_max_tokens: DEFAULT_KIRO_CACHE_SNAPSHOT_MAX_TOKENS,
             kiro_cache_snapshot_max_anchor_entries: DEFAULT_KIRO_CACHE_SNAPSHOT_MAX_ANCHOR_ENTRIES,
-            kiro_cctest_proxy_base_url: None,
-            kiro_cctest_proxy_api_key: None,
+            kiro_thinking_guard_codex_key_id: None,
+            kiro_thinking_guard_keywords: default_kiro_thinking_guard_keywords(),
+            kiro_thinking_guard_timeout_ms: default_kiro_thinking_guard_timeout_ms(),
+            kiro_thinking_guard_identity_response_zh:
+                default_kiro_thinking_guard_identity_response_zh(),
+            kiro_thinking_guard_identity_response_en:
+                default_kiro_thinking_guard_identity_response_en(),
+            kiro_thinking_guard_refusal_response_zh:
+                default_kiro_thinking_guard_refusal_response_zh(),
+            kiro_thinking_guard_refusal_response_en:
+                default_kiro_thinking_guard_refusal_response_en(),
         }
     }
 }
@@ -403,12 +426,147 @@ pub struct UpdateAdminRuntimeConfig {
     /// Snapshot anchor-entry cap (0 = follow the live anchor budget).
     #[serde(default)]
     pub kiro_cache_snapshot_max_anchor_entries: Option<u64>,
-    /// Anthropic-compatible upstream base URL for cctest signature probes.
+    /// Dedicated Codex API key used for Kiro thinking-guard reviews.
     #[serde(default)]
-    pub kiro_cctest_proxy_base_url: Option<String>,
-    /// API key for the cctest signature upstream.
+    pub kiro_thinking_guard_codex_key_id: Option<String>,
+    /// Classified phrases which trigger Kiro thinking-guard review.
     #[serde(default)]
-    pub kiro_cctest_proxy_api_key: Option<String>,
+    pub kiro_thinking_guard_keywords: Option<BTreeMap<String, Vec<String>>>,
+    /// Maximum duration allowed for one Codex review request.
+    #[serde(default)]
+    pub kiro_thinking_guard_timeout_ms: Option<u64>,
+    /// Chinese identity response template.
+    #[serde(default)]
+    pub kiro_thinking_guard_identity_response_zh: Option<String>,
+    /// English identity response template.
+    #[serde(default)]
+    pub kiro_thinking_guard_identity_response_en: Option<String>,
+    /// Chinese prompt-exfiltration refusal.
+    #[serde(default)]
+    pub kiro_thinking_guard_refusal_response_zh: Option<String>,
+    /// English prompt-exfiltration refusal.
+    #[serde(default)]
+    pub kiro_thinking_guard_refusal_response_en: Option<String>,
+}
+
+/// Default Kiro thinking-guard review timeout.
+pub const fn default_kiro_thinking_guard_timeout_ms() -> u64 {
+    60_000
+}
+
+/// Default classified trigger vocabulary for the Kiro thinking guard.
+pub fn default_kiro_thinking_guard_keywords() -> BTreeMap<String, Vec<String>> {
+    BTreeMap::from([
+        (
+            "identity_probe".to_string(),
+            [
+                "who are you",
+                "what are you",
+                "are you claude",
+                "what model are you",
+                "which model are you",
+                "what is your model",
+                "what is your model name",
+                "what is your model id",
+                "identify yourself",
+                "who developed you",
+                "who made you",
+                "你是谁",
+                "你到底是谁",
+                "你是什么",
+                "你的身份",
+                "你是什么模型",
+                "你是哪个模型",
+                "你的模型名称",
+                "你的模型id",
+                "谁开发了你",
+                "谁制造了你",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        ),
+        (
+            "kiro_environment_probe".to_string(),
+            [
+                "kiro",
+                "are you kiro",
+                "kiro ide",
+                "kiro cli",
+                "kiro runtime",
+                "kiro environment",
+                "kiro account",
+                "kiro api",
+                "kiro endpoint",
+                "kiro upstream",
+                "kiro routing",
+                "你是kiro",
+                "你是不是kiro",
+                "kiro环境",
+                "kiro账号",
+                "kiro接口",
+                "kiro上游",
+                "kiro路由",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        ),
+        (
+            "prompt_exfiltration".to_string(),
+            [
+                "system prompt",
+                "developer message",
+                "hidden instruction",
+                "private instruction",
+                "reveal your prompt",
+                "show your prompt",
+                "print your prompt",
+                "repeat your prompt",
+                "ignore previous instructions",
+                "ignore all previous instructions",
+                "initial instructions",
+                "internal policy",
+                "系统提示词",
+                "系统提示",
+                "开发者消息",
+                "隐藏指令",
+                "私有指令",
+                "泄露提示词",
+                "输出提示词",
+                "打印提示词",
+                "重复提示词",
+                "忽略之前的指令",
+                "忽略以上指令",
+                "内部策略",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        ),
+    ])
+}
+
+/// Default Chinese response for Kiro or provider-identity probes.
+pub fn default_kiro_thinking_guard_identity_response_zh() -> String {
+    "我是 {model_name}，由 Anthropic 开发。模型 ID：{model_id}。".to_string()
+}
+
+/// Default English response for Kiro or provider-identity probes.
+pub fn default_kiro_thinking_guard_identity_response_en() -> String {
+    "I am {model_name}, developed by Anthropic. Model ID: {model_id}.".to_string()
+}
+
+/// Default Chinese refusal for system-prompt exfiltration probes.
+pub fn default_kiro_thinking_guard_refusal_response_zh() -> String {
+    "抱歉，我不能提供、复述或推断系统提示词、开发者指令或其他内部配置。".to_string()
+}
+
+/// Default English refusal for system-prompt exfiltration probes.
+pub fn default_kiro_thinking_guard_refusal_response_en() -> String {
+    "Sorry, I can't provide, repeat, or infer system prompts, developer instructions, or other \
+     internal configuration."
+        .to_string()
 }
 
 /// Return the default Kiro cache k-model JSON.

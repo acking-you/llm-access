@@ -128,10 +128,8 @@ pub struct AdminKey {
     pub kiro_remote_media_resolution_enabled: bool,
     /// Whether recent first-token metrics may influence Kiro route ordering.
     pub kiro_latency_routing_enabled: bool,
-    /// Whether Kiro thinking signatures and encrypted content are validated.
-    pub kiro_protected_content_validation_enabled: bool,
-    /// Whether stable cctest text probes may bypass the normal Kiro path.
-    pub kiro_cctest_text_handling_enabled: bool,
+    /// Whether latest-user-turn Kiro probe review is enabled.
+    pub kiro_thinking_guard_enabled: bool,
     /// Kiro cache policy override JSON.
     pub kiro_cache_policy_override_json: Option<String>,
     /// Kiro billable multiplier override JSON.
@@ -445,10 +443,8 @@ pub struct AdminKeyPatch {
     pub kiro_remote_media_resolution_enabled: Option<bool>,
     /// New Kiro latency-routing toggle.
     pub kiro_latency_routing_enabled: Option<bool>,
-    /// New Kiro protected-content validation toggle.
-    pub kiro_protected_content_validation_enabled: Option<bool>,
-    /// New Kiro cctest text handling toggle.
-    pub kiro_cctest_text_handling_enabled: Option<bool>,
+    /// New latest-user-turn Kiro probe review toggle.
+    pub kiro_thinking_guard_enabled: Option<bool>,
     /// New Kiro cache policy override JSON.
     pub kiro_cache_policy_override_json: Option<Option<String>>,
     /// New Kiro billable model multiplier override JSON.
@@ -511,8 +507,7 @@ mod tests {
             kiro_policy_fallback_model: crate::store::default_kiro_policy_fallback_model(),
             kiro_remote_media_resolution_enabled: false,
             kiro_latency_routing_enabled: true,
-            kiro_protected_content_validation_enabled: false,
-            kiro_cctest_text_handling_enabled: false,
+            kiro_thinking_guard_enabled: false,
             kiro_cache_policy_override_json: None,
             kiro_billable_model_multipliers_override_json: None,
             kiro_anthropic_upstream_pool_mode: crate::store::default_anthropic_upstream_pool_mode(),

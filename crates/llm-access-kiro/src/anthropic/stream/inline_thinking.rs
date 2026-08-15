@@ -6,7 +6,7 @@
 
 use serde_json::json;
 
-use super::signature::{synthetic_thinking_signature, ThinkingSignatureContext};
+use super::signature::synthetic_thinking_signature;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum InlineThinkingBlock {
@@ -19,27 +19,11 @@ pub fn build_inline_thinking_content_blocks(
     model: &str,
     thinking_enabled: bool,
 ) -> Vec<serde_json::Value> {
-    build_inline_thinking_content_blocks_with_signature_context(
-        content,
-        model,
-        thinking_enabled,
-        None,
-    )
-}
-
-pub fn build_inline_thinking_content_blocks_with_signature_context(
-    content: &str,
-    model: &str,
-    thinking_enabled: bool,
-    signature_context: Option<&ThinkingSignatureContext>,
-) -> Vec<serde_json::Value> {
     let mut blocks = Vec::new();
     for block in split_inline_thinking_content(content, thinking_enabled) {
         match block {
             InlineThinkingBlock::Thinking(thinking) => {
-                let signature = signature_context
-                    .map(|context| context.signature(model, &thinking))
-                    .unwrap_or_else(|| synthetic_thinking_signature(model, &thinking));
+                let signature = synthetic_thinking_signature(model, &thinking);
                 blocks.push(json!({
                     "type": "thinking",
                     "thinking": thinking,

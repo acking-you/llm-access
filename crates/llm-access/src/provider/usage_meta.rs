@@ -59,6 +59,7 @@ impl ProviderUsageMetadata {
             response_body: None,
             request_activity: None,
             activity_key_id: None,
+            kiro_thinking_review_context: None,
         }
     }
 
@@ -105,6 +106,7 @@ impl ProviderUsageMetadata {
             response_body: None,
             request_activity: None,
             activity_key_id: None,
+            kiro_thinking_review_context: None,
         }
     }
 
@@ -355,6 +357,19 @@ pub fn capture_response_body(meta: &mut ProviderUsageMetadata, body: &str) {
         return;
     }
     meta.response_body = Some(body.to_string());
+}
+
+pub fn merge_routing_diagnostics_json(meta: &mut ProviderUsageMetadata, diagnostics: &str) {
+    let mut merged = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<Value>(value).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    if let Ok(Value::Object(extra)) = serde_json::from_str::<Value>(diagnostics) {
+        merged.extend(extra);
+    }
+    meta.routing_diagnostics_json = Some(Value::Object(merged).to_string());
 }
 pub fn capture_codex_dispatch_request_json(
     meta: &mut ProviderUsageMetadata,

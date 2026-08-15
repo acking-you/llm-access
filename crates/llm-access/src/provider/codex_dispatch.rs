@@ -103,6 +103,10 @@ pub async fn dispatch_codex_proxy(
     request: Request<Body>,
     deps: ProviderDispatchDeps,
 ) -> Response {
+    let kiro_thinking_review_context = request
+        .extensions()
+        .get::<super::KiroThinkingReviewContext>()
+        .cloned();
     let cpa_caller_credential = request
         .extensions()
         .get::<super::CodexCallerCredential>()
@@ -130,6 +134,17 @@ pub async fn dispatch_codex_proxy(
     )
     .await
     .with_request_activity(Arc::clone(&request_activity), &key.key_id);
+    usage_meta.kiro_thinking_review_context = kiro_thinking_review_context.clone();
+    if let Some(context) = kiro_thinking_review_context.as_ref() {
+        usage_meta.routing_diagnostics_json = Some(
+            json!({
+                "special_request_type": "kiro_thinking_guard_review",
+                "review_id": context.review_id,
+                "source_key_id": context.source_key_id,
+            })
+            .to_string(),
+        );
+    }
     let mut routes = match route_store.resolve_codex_route_candidates(&key).await {
         Ok(routes) if !routes.is_empty() => routes,
         Ok(_) => {
@@ -451,17 +466,25 @@ pub async fn dispatch_codex_proxy(
     let session_counts =
         (routes.len() > 1 && codex_affinity_id.is_some() && preferred_account_name.is_none())
             .then(|| codex_session_affinity.account_session_counts(&runtime_config.affinity));
-    usage_meta.routing_diagnostics_json = Some(
-        json!({
-            "codex_session_source": prepared
-                .resolved_session_source
-                .map(|source| source.as_str()),
-            "codex_affinity_hit": preferred_account_name.is_some(),
-            "codex_parent_affinity_hit": parent_affinity_hit,
-            "codex_new_session_spread": session_counts.is_some(),
-        })
-        .to_string(),
-    );
+    let mut routing_diagnostics = json!({
+        "codex_session_source": prepared
+            .resolved_session_source
+            .map(|source| source.as_str()),
+        "codex_affinity_hit": preferred_account_name.is_some(),
+        "codex_parent_affinity_hit": parent_affinity_hit,
+        "codex_new_session_spread": session_counts.is_some(),
+    });
+    if let (Some(object), Some(context)) =
+        (routing_diagnostics.as_object_mut(), kiro_thinking_review_context.as_ref())
+    {
+        object.insert(
+            "special_request_type".to_string(),
+            Value::String("kiro_thinking_guard_review".to_string()),
+        );
+        object.insert("review_id".to_string(), Value::String(context.review_id.clone()));
+        object.insert("source_key_id".to_string(), Value::String(context.source_key_id.clone()));
+    }
+    usage_meta.routing_diagnostics_json = Some(routing_diagnostics.to_string());
     let method = match reqwest::Method::from_bytes(prepared.method.as_str().as_bytes()) {
         Ok(method) => method,
         Err(_) => return (StatusCode::METHOD_NOT_ALLOWED, "unsupported method").into_response(),

@@ -9,10 +9,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use llm_access_core::store::{
-    AdminConfigStore, AdminKiroStatusCacheUpdate, AuthenticatedKey, ControlStore,
-    EmptyAdminConfigStore, ProviderAnthropicUpstreamRoute, ProviderCodexAuthUpdate,
-    ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderProxyConfig,
-    ProviderRouteStore,
+    AdminConfigStore, AdminKeyStore, AdminKiroStatusCacheUpdate, AuthenticatedKey, ControlStore,
+    EmptyAdminConfigStore, EmptyAdminKeyStore, ProviderAnthropicUpstreamRoute,
+    ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute,
+    ProviderProxyConfig, ProviderRouteStore,
 };
 use llm_access_kiro::{
     cache_sim::{KiroCacheRuntimeStats, KiroCacheSimulationConfig, KiroCacheSimulator},
@@ -32,14 +32,6 @@ use crate::{
     activity::RequestActivityTracker, geoip::GeoIpResolver, kiro_latency::KiroLatencyRanker,
     moderation::ModerationGate,
 };
-
-fn protected_thinking_signature_secret_from_env() -> Option<Arc<str>> {
-    std::env::var(super::KIRO_THINKING_SIGNATURE_SECRET_ENV)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .map(Arc::from)
-}
 
 impl ProviderState {
     /// Create provider request state.
@@ -145,7 +137,7 @@ impl ProviderState {
             kiro_session_affinity: Arc::new(KiroSessionAffinity::from_env()),
             kiro_latency_ranker,
             request_activity,
-            protected_thinking_signature_secret: protected_thinking_signature_secret_from_env(),
+            admin_key_store: Arc::new(EmptyAdminKeyStore),
             moderation_gate: ModerationGate::disabled(),
             kiro_model_registry: Arc::new(crate::kiro_models::KiroModelRegistry::default()),
         }
@@ -161,6 +153,10 @@ impl ProviderState {
         registry: Arc<crate::kiro_models::KiroModelRegistry>,
     ) {
         self.kiro_model_registry = registry;
+    }
+
+    pub(crate) fn set_admin_key_store(&mut self, store: Arc<dyn AdminKeyStore>) {
+        self.admin_key_store = store;
     }
 
     pub(crate) fn route_store(&self) -> Arc<dyn ProviderRouteStore> {
@@ -235,7 +231,7 @@ impl ProviderState {
             kiro_session_affinity: Arc::clone(&self.kiro_session_affinity),
             kiro_latency_ranker: Arc::clone(&self.kiro_latency_ranker),
             request_activity: Arc::clone(&self.request_activity),
-            protected_thinking_signature_secret: self.protected_thinking_signature_secret.clone(),
+            admin_key_store: Arc::clone(&self.admin_key_store),
             moderation_gate: Arc::clone(&self.moderation_gate),
             kiro_model_registry: Arc::clone(&self.kiro_model_registry),
         }

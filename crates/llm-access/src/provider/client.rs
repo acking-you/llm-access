@@ -5,7 +5,7 @@ use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use llm_access_core::store::ProviderProxyConfig;
 
 use super::{
-    kiro_media, ProviderClientCacheKey, ANTHROPIC_UPSTREAM_CLIENT_CACHE, CCTEST_PROXY_CLIENT,
+    kiro_media, ProviderClientCacheKey, ANTHROPIC_UPSTREAM_CLIENT_CACHE,
     DEFAULT_ANTHROPIC_UPSTREAM_CLIENT, DEFAULT_PROVIDER_CLIENT,
     DEFAULT_PROVIDER_CLIENT_CACHE_CAPACITY, DEFAULT_PROVIDER_CLIENT_POOL_IDLE_TIMEOUT_SECONDS,
     DEFAULT_PROVIDER_CLIENT_POOL_MAX_IDLE_PER_HOST, MAX_PROVIDER_CLIENT_CACHE_CAPACITY,
@@ -101,10 +101,6 @@ fn provider_client_cache_key(proxy_config: &ProviderProxyConfig) -> ProviderClie
         proxy_username: proxy_config.proxy_username.clone(),
         proxy_password: proxy_config.proxy_password.clone(),
     }
-}
-
-pub fn cctest_proxy_client() -> reqwest::Client {
-    CCTEST_PROXY_CLIENT.clone()
 }
 
 pub fn provider_client_cache_capacity() -> NonZeroUsize {

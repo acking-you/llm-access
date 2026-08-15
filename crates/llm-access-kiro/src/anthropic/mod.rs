@@ -2,7 +2,6 @@
 
 pub mod converter;
 pub mod preflight;
-pub mod protected_content;
 pub mod stream;
 pub mod types;
 pub mod websearch;

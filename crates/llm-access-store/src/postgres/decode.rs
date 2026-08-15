@@ -69,8 +69,8 @@ pub fn decode_runtime_config_row(row: PgRow) -> anyhow::Result<RuntimeConfigReco
         kiro_prefix_cache_entry_ttl_seconds: row.get(45),
         kiro_conversation_anchor_max_entries: row.get(46),
         kiro_conversation_anchor_ttl_seconds: row.get(47),
-        kiro_cctest_proxy_base_url: row.get(48),
-        kiro_cctest_proxy_api_key: row.get(49),
+        kiro_thinking_guard_codex_key_id: row.get(48),
+        kiro_thinking_guard_keywords_json: row.get(49),
         codex_session_affinity_enabled: row.get(50),
         codex_session_affinity_max_entries: row.get(51),
         codex_session_affinity_ttl_seconds: row.get(52),
@@ -85,6 +85,11 @@ pub fn decode_runtime_config_row(row: PgRow) -> anyhow::Result<RuntimeConfigReco
         kiro_cache_snapshot_max_tokens: row.get(61),
         kiro_cache_snapshot_max_anchor_entries: row.get(62),
         codex_upstream_error_cooldown_seconds: row.get(63),
+        kiro_thinking_guard_timeout_ms: row.get(64),
+        kiro_thinking_guard_identity_response_zh: row.get(65),
+        kiro_thinking_guard_identity_response_en: row.get(66),
+        kiro_thinking_guard_refusal_response_zh: row.get(67),
+        kiro_thinking_guard_refusal_response_en: row.get(68),
     })
 }
 
@@ -151,11 +156,8 @@ fn decode_key_bundle(row: &PgRow) -> anyhow::Result<KeyBundle> {
             kiro_latency_routing_enabled: row
                 .get_optional_bool("kiro_latency_routing_enabled")
                 .unwrap_or(true),
-            kiro_protected_content_validation_enabled: row
-                .get_optional_bool("kiro_protected_content_validation_enabled")
-                .unwrap_or(false),
-            kiro_cctest_text_handling_enabled: row
-                .get_optional_bool("kiro_cctest_text_handling_enabled")
+            kiro_thinking_guard_enabled: row
+                .get_optional_bool("kiro_thinking_guard_enabled")
                 .unwrap_or(false),
             kiro_cache_policy_override_json: row.get(27),
             kiro_billable_model_multipliers_override_json: row.get(28),
@@ -248,10 +250,7 @@ pub fn admin_key_from_bundle(bundle: &KeyBundle) -> AdminKey {
         kiro_policy_fallback_model: bundle.route.kiro_policy_fallback_model.clone(),
         kiro_remote_media_resolution_enabled: bundle.route.kiro_remote_media_resolution_enabled,
         kiro_latency_routing_enabled: bundle.route.kiro_latency_routing_enabled,
-        kiro_protected_content_validation_enabled: bundle
-            .route
-            .kiro_protected_content_validation_enabled,
-        kiro_cctest_text_handling_enabled: bundle.route.kiro_cctest_text_handling_enabled,
+        kiro_thinking_guard_enabled: bundle.route.kiro_thinking_guard_enabled,
         kiro_cache_policy_override_json: bundle.route.kiro_cache_policy_override_json.clone(),
         kiro_billable_model_multipliers_override_json: bundle
             .route

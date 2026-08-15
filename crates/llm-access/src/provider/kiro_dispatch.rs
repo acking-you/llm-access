@@ -20,10 +20,9 @@ use llm_access_kiro::{
         converter::{
             additional_model_request_fields_for_effort, apply_legacy_adaptive_thinking_prefix,
             convert_normalized_request_with_resolved_session_and_profile, map_model,
-            normalize_request, ConversionError, ConversionResult, KiroRequestProfile,
-            ResponseModelIdentity, SessionIdSource,
+            normalize_request, validate_messages_request, ConversionError, KiroRequestProfile,
+            SessionIdSource,
         },
-        protected_content::{restore_protected_reasoning_signatures, validate_protected_content},
         stream::anthropic_usage_json,
         types::{MessagesRequest, SystemMessage},
         websearch::{self, McpResponse},
@@ -40,10 +39,9 @@ use super::{
         dispatch_anthropic_upstream_after_unsupported_kiro_model,
         maybe_dispatch_anthropic_upstream_pool, AnthropicUpstreamDispatchOutcome,
     },
-    cctest::{self, build_direct_replay_body, bytes_to_string, CctestProbeMatch},
-    client::{cctest_proxy_client, provider_client},
+    client::provider_client,
     errors::{
-        anthropic_json_error, anthropic_json_error_body, is_monthly_request_limit,
+        anthropic_json_error_body, is_monthly_request_limit,
         kiro_chunk_contains_content_length_exceeded, kiro_proactive_compact_message,
         kiro_proactive_compact_response, kiro_prompt_too_long_message,
         kiro_prompt_too_long_response_for_body, kiro_rate_limit_cooldown,
@@ -53,7 +51,6 @@ use super::{
     },
     kiro_capabilities::{resolve_kiro_runtime_capabilities, KiroRuntimeCapabilities},
     kiro_error::{
-        kiro_bedrock_anthropic_error, kiro_bedrock_anthropic_error_body,
         kiro_conversion_error_response, kiro_json_error, kiro_upstream_error_response,
         KiroRouteFailure, KiroRouteFailureKind, AWS_BEDROCK_ALL_ACCOUNTS_COOLING_DOWN_MESSAGE,
         AWS_BEDROCK_ROUTE_SELECTION_FAILED_MESSAGE,
@@ -69,19 +66,19 @@ use super::{
     },
     kiro_summary::extract_last_message_from_kiro_messages,
     kiro_usage::{
-        build_kiro_usage_summary, record_kiro_cctest_usage, record_kiro_preflight_failure,
-        record_kiro_selection_failure, record_kiro_usage, record_kiro_websearch_usage,
+        build_kiro_usage_summary, record_kiro_preflight_failure, record_kiro_selection_failure,
+        record_kiro_usage, record_kiro_websearch_usage,
     },
     limiter::{kiro_key_limit_response, try_acquire_key_permit},
     route_selection::{hydrate_kiro_route_for_dispatch, select_kiro_route_with_account_permit},
     stream_guards::{non_stream_kiro_response, stream_kiro_upstream_response},
     usage_meta::{
         capture_client_request_body_json, capture_error_body, capture_error_bytes,
-        capture_error_message, capture_response_body, capture_upstream_request_body_json,
+        capture_error_message, capture_upstream_request_body_json, merge_routing_diagnostics_json,
         send_upstream_request,
     },
     util::{clamp_duration_ms, now_millis},
-    KiroCctestUsageRecord, KiroPeekedStream, KiroPolicyFallbackPlan, KiroPolicyFallbackRequest,
+    KiroPeekedStream, KiroPolicyFallbackPlan, KiroPolicyFallbackRequest,
     KiroPreflightFailureRecord, KiroResponseAffinityUpdate, KiroResponseContext,
     KiroSelectionFailureRecord, KiroStreamPeekError, KiroUsageInputs, KiroUsageRecord,
     KiroUsageSummary, KiroWebsearchDispatch, KiroWebsearchUsageRecord, ProviderDispatchDeps,
@@ -96,7 +93,6 @@ use crate::{
     },
 };
 
-const INCONSISTENT_ROUTE_CONFIGURATION_MESSAGE: &str = "Route configuration is inconsistent.";
 const KIRO_SAME_ACCOUNT_MAX_ATTEMPTS: usize = 3;
 
 fn kiro_model_group_preferred_account_names_for_model(
@@ -155,15 +151,6 @@ fn log_kiro_model_group_preference_routing(
     );
 }
 
-fn route_private_prompt_safety(
-    route: &ProviderKiroRoute,
-    conversion: &ConversionResult,
-) -> (bool, Option<ResponseModelIdentity>) {
-    let enabled = route.cctest_text_handling_enabled;
-    let response_identity = if enabled { conversion.response_identity.clone() } else { None };
-    (enabled, response_identity)
-}
-
 pub(super) async fn prepare_kiro_policy_fallback_request(
     plan: &KiroPolicyFallbackPlan,
     route: &ProviderKiroRoute,
@@ -201,7 +188,6 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         normalized,
         route.request_validation_enabled,
         plan.resolved_session.clone(),
-        route.cctest_text_handling_enabled,
         plan.request_profile.as_ref(),
     )
     .map_err(|err| format!("configured Kiro policy fallback model cannot be converted: {err}"))?;
@@ -273,9 +259,6 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         .thinking
         .as_ref()
         .is_some_and(|thinking| thinking.is_enabled() && !thinking.exposes_anthropic_thinking());
-    let (private_prompt_safety_enabled, response_identity) =
-        route_private_prompt_safety(route, &conversion);
-
     Ok(Some(KiroPolicyFallbackRequest {
         source_model: plan.source_model.clone(),
         configured_model: plan.configured_model.clone(),
@@ -286,8 +269,6 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         hidden_thinking_enabled,
         tool_name_map: conversion.tool_name_map,
         structured_output_tool_name: conversion.structured_output_tool_name,
-        response_identity,
-        private_prompt_safety_enabled,
         empty_response_retry_enabled: capabilities.empty_response_retry_enabled,
         truncated_response_retry_enabled: capabilities.truncated_response_retry_enabled,
     }))
@@ -313,6 +294,7 @@ pub async fn dispatch_kiro_proxy(
             AnthropicUpstreamDispatchOutcome::Handled(response) => return response,
             AnthropicUpstreamDispatchOutcome::Fallback(request) => request,
         };
+    let guard_deps = deps.clone();
     let ProviderDispatchDeps {
         route_store,
         control_store,
@@ -329,7 +311,7 @@ pub async fn dispatch_kiro_proxy(
         kiro_session_affinity,
         kiro_latency_ranker,
         request_activity,
-        protected_thinking_signature_secret,
+        admin_key_store,
         moderation_gate,
         kiro_model_registry,
     } = deps;
@@ -353,6 +335,13 @@ pub async fn dispatch_kiro_proxy(
     )
     .await
     .with_request_activity(Arc::clone(&request_activity), &key.key_id);
+    let mut thinking_guard_diagnostics = request
+        .extensions()
+        .get::<super::KiroThinkingGuardDiagnostics>()
+        .cloned();
+    if let Some(diagnostics) = thinking_guard_diagnostics.as_ref() {
+        merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
+    }
     let mut routes = match route_store.resolve_kiro_route_candidates(&key).await {
         Ok(routes) if !routes.is_empty() => routes,
         Ok(_) => {
@@ -388,9 +377,6 @@ pub async fn dispatch_kiro_proxy(
             "unsupported method",
         );
     }
-    if let Some(response) = inconsistent_cctest_text_handling_response(&routes) {
-        return response;
-    }
     let request_method = request.method().clone();
     let request_uri = request.uri().clone();
     let request_version = request.version();
@@ -408,50 +394,6 @@ pub async fn dispatch_kiro_proxy(
     };
     usage_meta =
         usage_meta.with_request_body(&body, clamp_duration_ms(body_read_started.elapsed()));
-    if routes[0].cctest_text_handling_enabled {
-        let cctest_started = Instant::now();
-        let inspection = cctest::inspect_cctest_text_probe(&body);
-        if inspection.should_log_debug() {
-            capture_client_request_body_json(&mut usage_meta, &body);
-            usage_meta.full_request_json = Some(body.clone());
-            usage_meta.routing_diagnostics_json = Some(inspection.diagnostics_json());
-            tracing::info!(
-                key_id = %key.key_id,
-                key_name = %key.key_name,
-                endpoint = %public_path,
-                request_url = %usage_meta.request_url,
-                cctest_body_bytes = inspection.body_bytes,
-                cctest_candidate = inspection.looks_like_cctest_candidate,
-                cctest_has_billing_header = inspection.has_billing_header,
-                cctest_has_cli_entrypoint = inspection.has_cli_entrypoint,
-                cctest_has_cli_version = inspection.has_cli_version,
-                cctest_has_messages_field = inspection.has_messages_field,
-                cctest_json_parsed = inspection.json_parsed,
-                cctest_has_multimodal_content = inspection.has_multimodal_content,
-                cctest_has_web_search_tool = inspection.has_web_search_tool,
-                cctest_request_id = inspection.request_id.as_deref().unwrap_or(""),
-                cctest_probe_kind = inspection.probe_kind.unwrap_or(""),
-                cctest_requires_signature = inspection.requires_signature,
-                cctest_rejection_reason = inspection.rejection_reason.unwrap_or(""),
-                cctest_matched = inspection.matched_probe.is_some(),
-                "kiro cctest probe inspection"
-            );
-        }
-        if let Some(probe) = inspection.matched_probe {
-            usage_meta.mark_pre_handler_done(clamp_duration_ms(cctest_started.elapsed()));
-            return handle_cctest_text_probe(CctestTextProbeDispatch {
-                key,
-                route: routes[0].clone(),
-                endpoint: public_path,
-                request_headers,
-                body,
-                probe,
-                control_store,
-                usage_meta,
-            })
-            .await;
-        }
-    }
     let parse_started = Instant::now();
     let mut payload = match serde_json::from_slice::<MessagesRequest>(&body) {
         Ok(payload) => payload,
@@ -502,8 +444,9 @@ pub async fn dispatch_kiro_proxy(
         .as_ref()
         .filter(|model| model.overridden || !model.builtin)
     {
-        usage_meta.routing_diagnostics_json = Some(
-            serde_json::json!({
+        merge_routing_diagnostics_json(
+            &mut usage_meta,
+            &serde_json::json!({
                 "requested_model": requested_model,
                 "effective_model": effective_model,
                 "model_profile": model.model_id,
@@ -591,6 +534,30 @@ pub async fn dispatch_kiro_proxy(
             );
         }
     }
+    if routes[0].request_validation_enabled {
+        if let Err(err) = validate_messages_request(&payload) {
+            let message = err.to_string();
+            let response = kiro_conversion_error_response(err);
+            capture_error_message(&mut usage_meta, &message);
+            capture_error_body(
+                &mut usage_meta,
+                &anthropic_json_error_body("invalid_request_error", &message),
+            );
+            capture_client_request_body_json(&mut usage_meta, &body);
+            record_kiro_preflight_failure(KiroPreflightFailureRecord {
+                control_store: control_store.as_ref(),
+                key: &key,
+                route: &routes[0],
+                endpoint: public_path,
+                model: &effective_model,
+                status: StatusCode::BAD_REQUEST,
+                meta: &mut usage_meta,
+                cache_simulator: kiro_cache_simulator.as_ref(),
+            })
+            .await;
+            return response;
+        }
+    }
     let mut token_system = payload.system.clone().unwrap_or_default();
     if let Some(prompt) = request_profile
         .as_ref()
@@ -607,57 +574,6 @@ pub async fn dispatch_kiro_proxy(
         payload.tools.as_deref(),
     ) as i32;
     let implicit_model_effort = override_kiro_thinking_from_model_name(&mut payload);
-    let protected_thinking_signature_secret = if routes[0].protected_content_validation_enabled {
-        let Some(secret) = protected_thinking_signature_secret.clone() else {
-            return kiro_bedrock_anthropic_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "api_error",
-                "InternalServerException",
-                "protected content validation is enabled but KIRO_THINKING_SIGNATURE_SECRET is \
-                 not configured",
-            );
-        };
-        if let Err(err) =
-            validate_protected_content(&payload, &key.key_id, &effective_model, secret.as_ref())
-        {
-            let message = err.to_string();
-            let response = kiro_bedrock_anthropic_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "ValidationException",
-                &message,
-            );
-            let response_body = kiro_bedrock_anthropic_error_body(
-                "invalid_request_error",
-                "ValidationException",
-                &message,
-            );
-            capture_error_message(&mut usage_meta, &message);
-            capture_error_body(&mut usage_meta, &response_body);
-            capture_client_request_body_json(&mut usage_meta, &body);
-            record_kiro_preflight_failure(KiroPreflightFailureRecord {
-                control_store: control_store.as_ref(),
-                key: &key,
-                route: &routes[0],
-                endpoint: public_path,
-                model: &effective_model,
-                status: StatusCode::BAD_REQUEST,
-                meta: &mut usage_meta,
-                cache_simulator: kiro_cache_simulator.as_ref(),
-            })
-            .await;
-            return response;
-        }
-        restore_protected_reasoning_signatures(
-            &mut payload,
-            &key.key_id,
-            &effective_model,
-            secret.as_ref(),
-        );
-        Some(secret)
-    } else {
-        None
-    };
     if route_mcp_web_search {
         if let Some(prompt) = request_profile
             .as_ref()
@@ -712,13 +628,48 @@ pub async fn dispatch_kiro_proxy(
         if routes[0].full_request_logging_enabled {
             capture_client_request_body_json(&mut usage_meta, &body);
         }
+        let Some(query) = websearch::extract_search_query(&payload) else {
+            return kiro_json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "Unable to extract web search query from messages.",
+            );
+        };
+        let key_permit = match try_acquire_key_permit(
+            &request_limiter,
+            &key,
+            routes[0].request_max_concurrency,
+            routes[0].request_min_start_interval_ms,
+        ) {
+            Ok(permit) => permit,
+            Err(rejection) => return kiro_key_limit_response(&rejection),
+        };
+        if thinking_guard_diagnostics.is_none() && key.kiro_thinking_guard_enabled {
+            thinking_guard_diagnostics = match super::kiro_thinking_guard::inspect_messages(
+                &key,
+                &payload,
+                &request_method,
+                &request_uri,
+                &request_headers,
+                &body,
+                &guard_deps,
+            )
+            .await
+            {
+                Ok(diagnostics) => Some(diagnostics),
+                Err(response) => return response,
+            };
+            if let Some(diagnostics) = thinking_guard_diagnostics.as_ref() {
+                merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
+            }
+        }
         return dispatch_kiro_websearch(KiroWebsearchDispatch {
             key,
             payload,
+            query,
             routes,
             control_store,
             route_store,
-            request_limiter,
             rpm_limiter,
             kiro_request_scheduler,
             kiro_session_affinity,
@@ -729,6 +680,7 @@ pub async fn dispatch_kiro_proxy(
             request_input_tokens,
             account_attempt_limit,
             usage_meta,
+            key_permit,
         })
         .await;
     }
@@ -761,7 +713,6 @@ pub async fn dispatch_kiro_proxy(
         normalized,
         routes[0].request_validation_enabled,
         resolved_session.clone(),
-        routes[0].cctest_text_handling_enabled,
         request_profile.as_ref(),
     ) {
         Ok(conversion) => conversion,
@@ -793,8 +744,7 @@ pub async fn dispatch_kiro_proxy(
                         kiro_session_affinity: kiro_session_affinity.clone(),
                         kiro_latency_ranker: kiro_latency_ranker.clone(),
                         request_activity: request_activity.clone(),
-                        protected_thinking_signature_secret: protected_thinking_signature_secret
-                            .clone(),
+                        admin_key_store: admin_key_store.clone(),
                         moderation_gate: moderation_gate.clone(),
                         kiro_model_registry: kiro_model_registry.clone(),
                     },
@@ -854,6 +804,25 @@ pub async fn dispatch_kiro_proxy(
         Ok(permit) => permit,
         Err(rejection) => return kiro_key_limit_response(&rejection),
     };
+    if thinking_guard_diagnostics.is_none() && key.kiro_thinking_guard_enabled {
+        thinking_guard_diagnostics = match super::kiro_thinking_guard::inspect_messages(
+            &key,
+            &payload,
+            &request_method,
+            &request_uri,
+            &request_headers,
+            &body,
+            &guard_deps,
+        )
+        .await
+        {
+            Ok(diagnostics) => Some(diagnostics),
+            Err(response) => return response,
+        };
+        if let Some(diagnostics) = thinking_guard_diagnostics.as_ref() {
+            merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
+        }
+    }
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
     let mut attempted_identities = HashSet::new();
@@ -1362,8 +1331,6 @@ pub async fn dispatch_kiro_proxy(
                         affinity: Arc::clone(&kiro_session_affinity),
                         session_id,
                     });
-            let (private_prompt_safety_enabled, response_identity) =
-                route_private_prompt_safety(&route, &conversion);
             let response_ctx = KiroResponseContext {
                 key,
                 route,
@@ -1372,11 +1339,8 @@ pub async fn dispatch_kiro_proxy(
                 request_input_tokens,
                 thinking_enabled,
                 hidden_thinking_enabled,
-                protected_thinking_signature_secret: protected_thinking_signature_secret.clone(),
                 tool_name_map: conversion.tool_name_map.clone(),
                 structured_output_tool_name: conversion.structured_output_tool_name.clone(),
-                response_identity,
-                private_prompt_safety_enabled,
                 empty_response_retry_enabled: capabilities.empty_response_retry_enabled,
                 truncated_response_retry_enabled: capabilities.truncated_response_retry_enabled,
                 moderation_gate: moderation_gate.clone(),
@@ -1406,8 +1370,6 @@ pub async fn dispatch_kiro_proxy(
                     affinity: Arc::clone(&kiro_session_affinity),
                     session_id,
                 });
-        let (private_prompt_safety_enabled, response_identity) =
-            route_private_prompt_safety(&route, &conversion);
         let response_ctx = KiroResponseContext {
             key,
             route,
@@ -1416,11 +1378,8 @@ pub async fn dispatch_kiro_proxy(
             request_input_tokens,
             thinking_enabled,
             hidden_thinking_enabled,
-            protected_thinking_signature_secret,
             tool_name_map: conversion.tool_name_map.clone(),
             structured_output_tool_name: conversion.structured_output_tool_name.clone(),
-            response_identity,
-            private_prompt_safety_enabled,
             empty_response_retry_enabled: capabilities.empty_response_retry_enabled,
             truncated_response_retry_enabled: capabilities.truncated_response_retry_enabled,
             moderation_gate,
@@ -1443,260 +1402,6 @@ pub async fn dispatch_kiro_proxy(
         };
         return non_stream_kiro_response(response, response_ctx).await;
     }
-}
-
-fn inconsistent_cctest_text_handling_response(routes: &[ProviderKiroRoute]) -> Option<Response> {
-    let first = routes.first()?;
-    if routes
-        .iter()
-        .skip(1)
-        .any(|route| route.cctest_text_handling_enabled != first.cctest_text_handling_enabled)
-    {
-        tracing::error!(
-            accounts = ?routes
-                .iter()
-                .map(|route| (
-                    route.account_name.as_str(),
-                    route.cctest_text_handling_enabled,
-                ))
-                .collect::<Vec<_>>(),
-            "kiro route candidates disagree on cctest text handling"
-        );
-        return Some(kiro_json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "api_error",
-            INCONSISTENT_ROUTE_CONFIGURATION_MESSAGE,
-        ));
-    }
-    None
-}
-
-struct CctestTextProbeDispatch {
-    key: AuthenticatedKey,
-    route: ProviderKiroRoute,
-    endpoint: &'static str,
-    request_headers: HeaderMap,
-    body: Bytes,
-    probe: CctestProbeMatch,
-    control_store: Arc<dyn llm_access_core::store::ControlStore>,
-    usage_meta: ProviderUsageMetadata,
-}
-
-async fn handle_cctest_text_probe(input: CctestTextProbeDispatch) -> Response {
-    let CctestTextProbeDispatch {
-        key,
-        route,
-        endpoint,
-        request_headers,
-        body,
-        probe,
-        control_store,
-        mut usage_meta,
-    } = input;
-    capture_client_request_body_json(&mut usage_meta, &body);
-    usage_meta.full_request_json = Some(body.clone());
-    let proxy_base_url = route.cctest_proxy_base_url.clone();
-    let proxy_api_key = route.cctest_proxy_api_key.clone();
-    tracing::info!(
-        key_id = %key.key_id,
-        key_name = %key.key_name,
-        account = %route.account_name,
-        endpoint,
-        cctest_request_id = %probe.request_id,
-        cctest_probe_kind = %probe.kind.as_str(),
-        cctest_requires_signature = probe.requires_signature,
-        "handling kiro cctest probe"
-    );
-    let (status, content_type, response_body, handling_mode) = if probe.requires_signature {
-        match (proxy_base_url.as_deref(), proxy_api_key.as_deref()) {
-            (Some(base_url), Some(api_key)) => {
-                forward_cctest_signature_probe(
-                    &request_headers,
-                    &body,
-                    base_url,
-                    api_key,
-                    endpoint,
-                    &mut usage_meta,
-                )
-                .await
-            },
-            (None, _) => cctest_proxy_config_error(
-                &mut usage_meta,
-                "AWS Bedrock error message: cctest signature proxy base URL is not configured",
-            ),
-            (_, None) => cctest_proxy_config_error(
-                &mut usage_meta,
-                "AWS Bedrock error message: cctest signature proxy API key is not configured",
-            ),
-        }
-    } else {
-        let (content_type, response_text) = build_direct_replay_body(&probe);
-        let response_body = Bytes::from(response_text);
-        (StatusCode::OK, content_type, response_body, "replay")
-    };
-    capture_response_body(&mut usage_meta, &bytes_to_string(&response_body));
-    mark_cctest_response_stream_details(&mut usage_meta, &content_type, response_body.len());
-    tracing::info!(
-        key_id = %key.key_id,
-        key_name = %key.key_name,
-        account = %route.account_name,
-        endpoint,
-        cctest_request_id = %probe.request_id,
-        cctest_probe_kind = %probe.kind.as_str(),
-        cctest_handling_mode = handling_mode,
-        status = status.as_u16(),
-        content_type = %content_type,
-        response_bytes = response_body.len(),
-        "completed kiro cctest probe"
-    );
-    let response = response_with_body(status, &content_type, response_body.clone());
-    if let Err(err) = record_kiro_cctest_usage(KiroCctestUsageRecord {
-        control_store: control_store.as_ref(),
-        key: &key,
-        route: &route,
-        endpoint,
-        model: probe.model.as_deref(),
-        status,
-        request_id: &probe.request_id,
-        probe_kind: probe.kind.as_str(),
-        handling_mode,
-        requires_signature: probe.requires_signature,
-        meta: &usage_meta,
-    })
-    .await
-    {
-        tracing::warn!(
-            key_id = %key.key_id,
-            account = %route.account_name,
-            request_id = %probe.request_id,
-            error = %err,
-            "failed to record kiro cctest usage"
-        );
-    }
-    response
-}
-
-async fn forward_cctest_signature_probe(
-    request_headers: &HeaderMap,
-    body: &Bytes,
-    base_url: &str,
-    api_key: &str,
-    endpoint: &str,
-    usage_meta: &mut ProviderUsageMetadata,
-) -> (StatusCode, String, Bytes, &'static str) {
-    capture_upstream_request_body_json(usage_meta, body);
-    let target_url = cctest::proxy_target_url(base_url, endpoint);
-    if let Err(message) = cctest::validate_proxy_target_url(&target_url) {
-        return cctest_proxy_config_error(usage_meta, message);
-    }
-    tracing::info!(
-        endpoint,
-        target_url = %target_url,
-        request_bytes = body.len(),
-        "forwarding kiro cctest signature probe"
-    );
-    let client = cctest_proxy_client();
-    let mut request = client
-        .post(&target_url)
-        .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {api_key}"))
-        .header("x-api-key", api_key)
-        .body(body.clone());
-    for header_name in ["anthropic-version", "anthropic-beta", "user-agent"] {
-        if let Some(value) = request_headers.get(header_name) {
-            request = request.header(header_name, value.clone());
-        }
-    }
-    match send_upstream_request(&client, request, usage_meta, None).await {
-        Ok(response) => {
-            usage_meta.mark_upstream_headers();
-            let status =
-                StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            let content_type = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("application/json")
-                .to_string();
-            let bytes = response.bytes().await.unwrap_or_else(|_| Bytes::new());
-            usage_meta.mark_post_headers_body();
-            if !status.is_success() {
-                capture_error_bytes(usage_meta, &bytes);
-            }
-            tracing::info!(
-                endpoint,
-                target_url = %target_url,
-                status = status.as_u16(),
-                content_type = %content_type,
-                response_bytes = bytes.len(),
-                "received kiro cctest signature proxy response"
-            );
-            (status, content_type, bytes, "proxy")
-        },
-        Err(err) => {
-            let message =
-                format!("AWS Bedrock error message: cctest signature proxy request failed: {err}");
-            let body = anthropic_json_error_body("api_error", &message);
-            capture_error_message(usage_meta, &message);
-            capture_error_body(usage_meta, &body);
-            tracing::warn!(
-                endpoint,
-                target_url = %target_url,
-                error = %err,
-                "kiro cctest signature proxy request failed"
-            );
-            (
-                StatusCode::BAD_GATEWAY,
-                "application/json".to_string(),
-                Bytes::from(body),
-                "proxy_error",
-            )
-        },
-    }
-}
-
-fn response_with_body(status: StatusCode, content_type: &str, body: Bytes) -> Response {
-    Response::builder()
-        .status(status)
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header(header::CONTENT_TYPE, content_type)
-        .body(Body::from(body))
-        .unwrap_or_else(|_| {
-            anthropic_json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "api_error",
-                "failed to build response",
-            )
-        })
-}
-
-fn mark_cctest_response_stream_details(
-    usage_meta: &mut ProviderUsageMetadata,
-    content_type: &str,
-    bytes_len: usize,
-) {
-    if content_type.starts_with("text/event-stream") {
-        usage_meta.observe_stream_write(bytes_len, Some("message_stop"));
-        usage_meta.mark_stream_completed_cleanly();
-    } else {
-        usage_meta.mark_stream_finish();
-    }
-}
-
-fn cctest_proxy_config_error(
-    usage_meta: &mut ProviderUsageMetadata,
-    message: &str,
-) -> (StatusCode, String, Bytes, &'static str) {
-    let body = anthropic_json_error_body("api_error", message);
-    capture_error_message(usage_meta, message);
-    capture_error_body(usage_meta, &body);
-    tracing::warn!(error_message = %message, "kiro cctest proxy configuration is incomplete");
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        "application/json".to_string(),
-        Bytes::from(body),
-        "proxy_config_error",
-    )
 }
 
 async fn record_kiro_route_selection_failure_response(
@@ -1777,10 +1482,10 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
     let KiroWebsearchDispatch {
         key,
         payload,
+        query,
         routes,
         control_store,
         route_store,
-        request_limiter,
         rpm_limiter,
         kiro_request_scheduler,
         kiro_session_affinity,
@@ -1791,23 +1496,8 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
         request_input_tokens,
         account_attempt_limit,
         mut usage_meta,
+        key_permit,
     } = input;
-    let key_permit = match try_acquire_key_permit(
-        &request_limiter,
-        &key,
-        routes[0].request_max_concurrency,
-        routes[0].request_min_start_interval_ms,
-    ) {
-        Ok(permit) => permit,
-        Err(rejection) => return kiro_key_limit_response(&rejection),
-    };
-    let Some(query) = websearch::extract_search_query(&payload) else {
-        return kiro_json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "Unable to extract web search query from messages.",
-        );
-    };
     let (tool_use_id, mcp_request) = websearch::create_mcp_request(&query);
     let request_body = match serde_json::to_string(&mcp_request) {
         Ok(body) => body,

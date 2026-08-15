@@ -22,10 +22,6 @@ mod usage;
 
 pub use context::{BufferedStreamContext, KiroRuntimeFailure, StreamContext};
 pub use inline_thinking::{build_inline_thinking_content_blocks, find_real_thinking_start_tag};
-pub use signature::{
-    extract_protected_roundtrip_thinking_signature, protected_thinking_signature,
-    verify_protected_thinking_signature, ThinkingSignatureContext,
-};
 pub use sse_event::SseEvent;
 pub use state::SseStateManager;
 pub use usage::{

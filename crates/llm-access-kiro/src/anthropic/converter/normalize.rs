@@ -11,9 +11,13 @@ use super::{
     tool_result::extract_tool_result_content,
     tools::normalize_tools,
     ConversionError, NormalizationEvent, NormalizedRequest, SystemRoleDisposition,
-    CLAUDE_AGENT_SDK_SYSTEM_IDENTITY_LINE, CLAUDE_CODE_CLI_SYSTEM_IDENTITY_LINE,
 };
 use crate::anthropic::types::{MessagesRequest, SystemMessage};
+
+const CLAUDE_CODE_CLI_SYSTEM_LINE: &str =
+    "You are Claude Code, Anthropic's official CLI for Claude.";
+const CLAUDE_AGENT_SDK_SYSTEM_LINE: &str =
+    "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 
 pub fn push_normalization_event(
     events: &mut Vec<NormalizationEvent>,
@@ -251,10 +255,10 @@ fn system_role_disposition(
 fn is_stable_system_prefix_message(text: &str) -> bool {
     let trimmed = text.trim_start();
     trimmed.starts_with("SessionStart hook additional context:")
-        || text.lines().map(str::trim_start).any(|line| {
-            line == CLAUDE_CODE_CLI_SYSTEM_IDENTITY_LINE
-                || line == CLAUDE_AGENT_SDK_SYSTEM_IDENTITY_LINE
-        })
+        || text
+            .lines()
+            .map(str::trim_start)
+            .any(|line| line == CLAUDE_CODE_CLI_SYSTEM_LINE || line == CLAUDE_AGENT_SDK_SYSTEM_LINE)
 }
 
 fn interrupted_user_message_payload(text: &str) -> Option<String> {

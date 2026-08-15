@@ -158,8 +158,7 @@ fn empty_key_patch_request() -> PatchLlmGatewayKeyRequest {
         kiro_policy_fallback_model: None,
         kiro_remote_media_resolution_enabled: None,
         kiro_latency_routing_enabled: None,
-        kiro_protected_content_validation_enabled: None,
-        kiro_cctest_text_handling_enabled: None,
+        kiro_thinking_guard_enabled: None,
         kiro_cache_policy_override_json: None,
         kiro_billable_model_multipliers_override_json: None,
     }
@@ -213,8 +212,7 @@ fn sample_kiro_key(policy_override_json: Option<String>) -> core_store::AdminKey
         kiro_policy_fallback_model: core_store::default_kiro_policy_fallback_model(),
         kiro_remote_media_resolution_enabled: false,
         kiro_latency_routing_enabled: true,
-        kiro_protected_content_validation_enabled: false,
-        kiro_cctest_text_handling_enabled: false,
+        kiro_thinking_guard_enabled: false,
         kiro_cache_policy_override_json: policy_override_json,
         kiro_billable_model_multipliers_override_json: None,
         kiro_anthropic_upstream_pool_mode: core_store::default_anthropic_upstream_pool_mode(),
@@ -485,13 +483,13 @@ fn normalize_key_patch_accepts_kiro_remote_media_resolution_toggle() {
 }
 
 #[test]
-fn normalize_key_patch_accepts_kiro_protected_content_validation_toggle() {
+fn normalize_key_patch_accepts_kiro_thinking_guard_toggle() {
     let mut request = empty_key_patch_request();
-    request.kiro_protected_content_validation_enabled = Some(true);
+    request.kiro_thinking_guard_enabled = Some(true);
 
-    let patch = normalize_key_patch(request).expect("protected content validation toggle");
+    let patch = normalize_key_patch(request).expect("thinking guard toggle");
 
-    assert_eq!(patch.kiro_protected_content_validation_enabled, Some(true));
+    assert_eq!(patch.kiro_thinking_guard_enabled, Some(true));
 }
 
 #[test]
@@ -816,33 +814,34 @@ fn runtime_config_update_accepts_kiro_compact_trigger_tokens() {
 }
 
 #[test]
-fn runtime_config_update_accepts_cctest_proxy_config() {
+fn runtime_config_update_accepts_thinking_guard_config() {
+    let mut keywords = BTreeMap::new();
+    keywords.insert("kiro_environment_probe".to_string(), vec!["kiro".to_string()]);
     let updated =
         apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
-            kiro_cctest_proxy_base_url: Some(" https://example.com/anthropic/ ".to_string()),
-            kiro_cctest_proxy_api_key: Some(" sk-test ".to_string()),
+            kiro_thinking_guard_codex_key_id: Some(" review-key ".to_string()),
+            kiro_thinking_guard_keywords: Some(keywords.clone()),
+            kiro_thinking_guard_timeout_ms: Some(15_000),
             ..UpdateAdminRuntimeConfig::default()
         })
-        .expect("cctest proxy config should be valid");
+        .expect("thinking guard config should be valid");
 
-    assert_eq!(
-        updated.kiro_cctest_proxy_base_url.as_deref(),
-        Some("https://example.com/anthropic")
-    );
-    assert_eq!(updated.kiro_cctest_proxy_api_key.as_deref(), Some("sk-test"));
+    assert_eq!(updated.kiro_thinking_guard_codex_key_id.as_deref(), Some("review-key"));
+    assert_eq!(updated.kiro_thinking_guard_keywords, keywords);
+    assert_eq!(updated.kiro_thinking_guard_timeout_ms, 15_000);
 }
 
 #[test]
-fn runtime_config_update_rejects_invalid_cctest_proxy_url() {
+fn runtime_config_update_rejects_invalid_thinking_guard_timeout() {
     let err =
         apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
-            kiro_cctest_proxy_base_url: Some("ftp://example.com".to_string()),
+            kiro_thinking_guard_timeout_ms: Some(999),
             ..UpdateAdminRuntimeConfig::default()
         })
-        .expect_err("unsupported cctest proxy URL scheme should be rejected");
+        .expect_err("short thinking guard timeout should be rejected");
 
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
-    assert!(err.message.contains("kiro_cctest_proxy_base_url"));
+    assert!(err.message.contains("kiro_thinking_guard_timeout_ms"));
 }
 
 #[test]
