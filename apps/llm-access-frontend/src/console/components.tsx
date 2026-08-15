@@ -15,10 +15,13 @@ import {
 } from "lucide-react";
 import {
   type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   useEffect,
   useId,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import type { JsonObject, JsonValue, Tone } from "./model";
@@ -504,49 +507,168 @@ export interface LineSeries {
   values: number[];
 }
 
+function chartX(index: number, count: number, width: number): number {
+  return count === 1 ? width / 2 : (index / (count - 1)) * width;
+}
+
+function chartY(value: number, max: number, height: number): number {
+  const inset = 8;
+  return height - inset - (Math.max(0, value) / Math.max(max, 1)) * (height - inset * 2);
+}
+
 function linePath(values: number[], max: number, width: number, height: number): string {
   if (values.length === 0) return "";
   return values
     .map((value, index) => {
-      const x = values.length === 1 ? width / 2 : (index / (values.length - 1)) * width;
-      const y = height - (Math.max(0, value) / Math.max(max, 1)) * height;
+      const x = chartX(index, values.length, width);
+      const y = chartY(value, max, height);
       return `${index === 0 ? "M" : "L"}${x.toFixed(2)},${y.toFixed(2)}`;
     })
     .join(" ");
 }
 
-export function LineChart(props: { series: LineSeries[]; height?: number; emptyLabel?: string }) {
+export function LineChart(props: {
+  series: LineSeries[];
+  labels?: string[];
+  valueFormatter?: (value: number) => string;
+  height?: number;
+  emptyLabel?: string;
+  ariaLabel?: string;
+}) {
   const width = 760;
   const height = props.height ?? 220;
-  const max = Math.max(0, ...props.series.flatMap((series) => series.values));
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const [hiddenKeys, setHiddenKeys] = useState<Set<string>>(() => new Set());
+  const pointCount = Math.max(props.labels?.length ?? 0, ...props.series.map((series) => series.values.length));
+  const visibleSeries = props.series.filter((series) => !hiddenKeys.has(series.key));
+  const max = Math.max(0, ...visibleSeries.flatMap((series) => series.values));
+  const formatValue = props.valueFormatter ?? compactNumber;
+
+  useEffect(() => {
+    setActiveIndex((current) => current === null || current < pointCount ? current : Math.max(0, pointCount - 1));
+  }, [pointCount]);
+
   if (!props.series.some((series) => series.values.length > 0)) {
     return <EmptyState title="暂无趋势" description={props.emptyLabel ?? "这个时间范围内没有采样点。"} />;
   }
+
+  const labelAt = (index: number) => props.labels?.[index] ?? `采样点 ${index + 1}`;
+  const selectPointerIndex = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (event.clientX - bounds.left) / Math.max(bounds.width, 1)));
+    setActiveIndex(Math.round(ratio * Math.max(0, pointCount - 1)));
+  };
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    setActiveIndex((current) => {
+      if (event.key === "Home") return 0;
+      if (event.key === "End") return pointCount - 1;
+      const fallback = current ?? pointCount - 1;
+      return Math.max(0, Math.min(pointCount - 1, fallback + (event.key === "ArrowLeft" ? -1 : 1)));
+    });
+  };
+  const toggleSeries = (key: string) => {
+    setHiddenKeys((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+  const activeX = activeIndex === null ? null : chartX(activeIndex, pointCount, width);
+  const activePercent = activeIndex === null || pointCount <= 1 ? 50 : (activeIndex / (pointCount - 1)) * 100;
+  const activeSummary = activeIndex === null
+    ? "使用鼠标、触控或左右方向键查看每个时间点。"
+    : `${labelAt(activeIndex)}，${visibleSeries.map((series) => `${series.label} ${formatValue(series.values[activeIndex] ?? 0)}`).join("，")}`;
+
   return (
     <div className="console-chart">
       <div className="console-chart-legend">
         {props.series.map((series) => (
-          <span key={series.key}>
+          <button
+            type="button"
+            key={series.key}
+            aria-pressed={!hiddenKeys.has(series.key)}
+            className={hiddenKeys.has(series.key) ? "muted" : undefined}
+            onClick={() => toggleSeries(series.key)}
+            title={`${hiddenKeys.has(series.key) ? "显示" : "隐藏"}${series.label}`}
+          >
             <i style={{ background: series.color }} />
             {series.label}
-          </span>
+          </button>
         ))}
+        <span className="console-chart-legend-hint">点击图例筛选</span>
       </div>
-      <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" role="img" aria-label="趋势图">
-        {[0.25, 0.5, 0.75, 1].map((ratio) => (
-          <line key={ratio} x1="0" x2={width} y1={height * ratio} y2={height * ratio} className="grid" />
-        ))}
-        {props.series.map((series) => (
-          <path
-            key={series.key}
-            d={linePath(series.values, max, width, height - 8)}
-            fill="none"
-            stroke={series.color}
-            strokeWidth="2.5"
-            vectorEffect="non-scaling-stroke"
-          />
-        ))}
-      </svg>
+      <div
+        ref={stageRef}
+        className="console-chart-stage"
+        role="group"
+        tabIndex={0}
+        aria-label={`${props.ariaLabel ?? "趋势图"}。${activeSummary}`}
+        onFocus={() => setActiveIndex((current) => current ?? pointCount - 1)}
+        onBlur={() => setActiveIndex(null)}
+        onKeyDown={handleKeyDown}
+        onPointerDown={selectPointerIndex}
+        onPointerMove={selectPointerIndex}
+        onPointerLeave={(event) => {
+          if (event.pointerType !== "touch" && stageRef.current !== document.activeElement) setActiveIndex(null);
+        }}
+      >
+        <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" aria-hidden="true">
+          {[0.25, 0.5, 0.75, 1].map((ratio) => (
+            <line key={ratio} x1="0" x2={width} y1={height * ratio} y2={height * ratio} className="grid" />
+          ))}
+          {visibleSeries.map((series) => (
+            <path
+              key={series.key}
+              d={linePath(series.values, max, width, height)}
+              fill="none"
+              stroke={series.color}
+              strokeWidth="2.5"
+              vectorEffect="non-scaling-stroke"
+            />
+          ))}
+          {activeIndex !== null && activeX !== null ? (
+            <g className="console-chart-focus">
+              <line x1={activeX} x2={activeX} y1="0" y2={height} />
+              {visibleSeries.map((series) => (
+                <circle
+                  key={series.key}
+                  cx={activeX}
+                  cy={chartY(series.values[activeIndex] ?? 0, max, height)}
+                  r="4"
+                  style={{ stroke: series.color }}
+                  vectorEffect="non-scaling-stroke"
+                />
+              ))}
+            </g>
+          ) : null}
+        </svg>
+        {activeIndex !== null ? (
+          <div
+            className="console-chart-tooltip"
+            style={{ left: `clamp(76px, ${activePercent}%, calc(100% - 76px))` }}
+          >
+            <strong>{labelAt(activeIndex)}</strong>
+            {visibleSeries.map((series) => (
+              <span key={series.key}>
+                <i style={{ background: series.color }} />
+                <em>{series.label}</em>
+                <b>{formatValue(series.values[activeIndex] ?? 0)}</b>
+              </span>
+            ))}
+            {visibleSeries.length === 0 ? <small>从上方图例恢复数据线</small> : null}
+          </div>
+        ) : null}
+      </div>
+      {props.labels && props.labels.length > 1 ? (
+        <div className="console-chart-axis" aria-hidden="true">
+          <span>{props.labels[0]}</span>
+          <span>{props.labels[props.labels.length - 1]}</span>
+        </div>
+      ) : null}
     </div>
   );
 }

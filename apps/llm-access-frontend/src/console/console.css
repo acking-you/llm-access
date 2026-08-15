@@ -808,7 +808,7 @@
 }
 
 .console-chart {
-  min-height: 240px;
+  min-height: 258px;
 }
 
 .console-chart-legend {
@@ -820,10 +820,33 @@
   margin-bottom: 14px;
 }
 
-.console-chart-legend span {
+.console-chart-legend button {
   align-items: center;
+  appearance: none;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
   display: inline-flex;
+  font: inherit;
   gap: 5px;
+  min-height: auto;
+  padding: 2px 0;
+  transition: color 160ms var(--ease), opacity 160ms var(--ease);
+}
+
+.console-chart-legend button:hover {
+  color: var(--foreground);
+}
+
+.console-chart-legend button:focus-visible {
+  border-radius: 4px;
+  outline: 2px solid var(--ring);
+  outline-offset: 3px;
+}
+
+.console-chart-legend button.muted {
+  opacity: 0.4;
 }
 
 .console-chart-legend i {
@@ -832,7 +855,25 @@
   width: 7px;
 }
 
+.console-chart-legend-hint {
+  margin-left: auto;
+  opacity: 0.72;
+}
+
+.console-chart-stage {
+  border-radius: 6px;
+  cursor: crosshair;
+  outline: none;
+  position: relative;
+  touch-action: pan-y;
+}
+
+.console-chart-stage:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in oklch, var(--ring) 55%, transparent);
+}
+
 .console-chart svg {
+  display: block;
   height: 220px;
   overflow: visible;
   width: 100%;
@@ -842,6 +883,80 @@
   stroke: var(--border);
   stroke-width: 1;
   vector-effect: non-scaling-stroke;
+}
+
+.console-chart-focus line {
+  stroke: color-mix(in oklch, var(--foreground) 35%, transparent);
+  stroke-dasharray: 3 4;
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.console-chart-focus circle {
+  fill: var(--card);
+  stroke-width: 2.5;
+}
+
+.console-chart-tooltip {
+  background: color-mix(in oklch, var(--popover) 96%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 152px;
+  padding: 9px 10px;
+  pointer-events: none;
+  position: absolute;
+  top: 8px;
+  transform: translateX(-50%);
+  z-index: 2;
+}
+
+.console-chart-tooltip > strong {
+  color: var(--foreground);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+
+.console-chart-tooltip > span {
+  align-items: center;
+  color: var(--muted-foreground);
+  display: grid;
+  font-size: 10px;
+  gap: 6px;
+  grid-template-columns: 7px 1fr auto;
+}
+
+.console-chart-tooltip i {
+  border-radius: 50%;
+  height: 7px;
+  width: 7px;
+}
+
+.console-chart-tooltip em {
+  font-style: normal;
+}
+
+.console-chart-tooltip b {
+  color: var(--foreground);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.console-chart-tooltip small {
+  color: var(--muted-foreground);
+  font-size: 10px;
+}
+
+.console-chart-axis {
+  color: var(--muted-foreground);
+  display: flex;
+  font-size: 9px;
+  justify-content: space-between;
+  margin-top: 7px;
 }
 
 .console-bar-list {

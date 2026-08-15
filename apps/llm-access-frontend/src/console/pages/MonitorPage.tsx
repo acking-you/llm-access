@@ -31,6 +31,14 @@ const WINDOWS: Record<string, number> = {
   "7d": 7 * 24 * 60 * 60_000,
 };
 
+const TRAFFIC_TIME_FORMAT = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+
 function rankingColumns(): Column[] {
   return [
     { key: "label", label: "对象", className: "strong" },
@@ -104,6 +112,10 @@ export function MonitorPage() {
   const ok = numberValue(summary?.ok_requests);
   const successRate = total > 0 ? (ok / total) * 100 : 100;
   const trafficPoints = listAt(traffic, "points");
+  const trafficLabels = trafficPoints.map((point) => {
+    const timestamp = numberValue(point.bucket_start_ms);
+    return timestamp > 0 ? TRAFFIC_TIME_FORMAT.format(new Date(timestamp)) : "未知时间";
+  });
   const series = useMemo(
     () => [
       {
@@ -160,7 +172,13 @@ export function MonitorPage() {
 
       <div className="console-dashboard-grid wide-left">
         <Panel title="代理流量趋势" description={`${formatBytes(pathValue(traffic, "totals.total_bytes"))} total · ${compactNumber(pathValue(traffic, "totals.event_count"))} events`}>
-          <LineChart series={series} emptyLabel="代理流量查询可能仍在准备分段数据。" />
+          <LineChart
+            series={series}
+            labels={trafficLabels}
+            valueFormatter={formatBytes}
+            ariaLabel="代理请求与响应流量趋势"
+            emptyLabel="代理流量查询可能仍在准备分段数据。"
+          />
         </Panel>
         <Panel title="非 2xx 分布" description="只显示当前窗口内出现过的状态码。">
           {nonOkCodes.length > 0 ? (
