@@ -54,6 +54,11 @@ interface StreamPresentation {
   evidence: string;
 }
 
+interface RequestStreamSignal {
+  explicit: boolean | undefined;
+  bodySeen: boolean;
+}
+
 const PAGE_SIZE = 50;
 
 const DEFAULT_FILTERS: UsageFilters = {
@@ -96,33 +101,43 @@ function parseDiagnostics(value: unknown): JsonObject {
   }
 }
 
-function requestStreamFlag(row: JsonObject): boolean | undefined {
+function requestStreamSignal(row: JsonObject): RequestStreamSignal {
+  let bodySeen = false;
   for (const candidate of [row.client_request_body_json, row.full_request_json]) {
     if (typeof candidate !== "string" || !candidate.trim()) continue;
+    bodySeen = true;
     try {
       const parsed = JSON.parse(candidate) as JsonValue;
-      if (isObject(parsed) && typeof parsed.stream === "boolean") return parsed.stream;
+      if (isObject(parsed) && typeof parsed.stream === "boolean") {
+        return { explicit: parsed.stream, bodySeen: true };
+      }
     } catch {
-      // The stream telemetry below still provides a reliable fallback.
+      // A malformed retained body must not override concrete downstream evidence.
     }
   }
-  return undefined;
+  return { explicit: undefined, bodySeen };
+}
+
+function hasTelemetryValue(value: JsonValue | undefined): boolean {
+  return value !== null && value !== undefined && value !== "";
 }
 
 function streamPresentation(row: JsonObject): StreamPresentation {
   const status = numberValue(row.status_code);
   const statusOk = status >= 200 && status < 300;
-  const explicit = requestStreamFlag(row);
-  const streamTelemetryPresent = [
+  const signal = requestStreamSignal(row);
+  const downstreamStreamEvidence = [
     row.first_sse_write_ms,
-    row.stream_finish_ms,
     row.stream_completed_cleanly,
     row.downstream_disconnect,
     row.final_event_type,
     row.bytes_streamed,
-  ].some((value) => value !== null && value !== undefined && value !== "");
-  const streaming = explicit ?? (streamTelemetryPresent ? true : statusOk ? false : undefined);
-  const shape = streaming === true ? "流式请求" : streaming === false ? "非流式请求" : "建流前失败 / 未知";
+  ].some(hasTelemetryValue);
+  const endpoint = text(row.endpoint, "");
+  const endpointRequiresStreaming = endpoint === "/mcp";
+  const streaming = signal.explicit
+    ?? (downstreamStreamEvidence ? true : endpointRequiresStreaming ? true : statusOk ? false : undefined);
+  const shape = streaming === true ? "流式请求" : streaming === false ? "非流式请求" : "输出前失败 / 流式未知";
   const shapeTone: Tone = streaming === true ? "info" : streaming === false ? "neutral" : "warning";
   let outcome = "状态未知";
   let outcomeTone: Tone = "warning";
@@ -138,14 +153,31 @@ function streamPresentation(row: JsonObject): StreamPresentation {
   } else if (streaming === false && statusOk) {
     outcome = "正常结束";
     outcomeTone = "success";
+  } else if (streaming === true && statusOk && hasTelemetryValue(row.stream_finish_ms)) {
+    outcome = "正常结束";
+    outcomeTone = "success";
+  } else if (streaming === true && statusOk) {
+    outcome = "结束未标记";
   } else if (!statusOk && status > 0) {
     outcome = streaming === true ? "建流失败" : "异常结束";
     outcomeTone = "danger";
   }
-  const evidence = [
-    text(row.final_event_type, ""),
-    row.bytes_streamed !== null && row.bytes_streamed !== undefined ? formatBytes(row.bytes_streamed) : "",
-  ].filter(Boolean).join(" · ");
+  const evidenceParts: string[] = [];
+  if (signal.explicit !== undefined) evidenceParts.push(`请求体 stream=${signal.explicit}`);
+  else if (signal.bodySeen && streaming === false) evidenceParts.push("请求体未设置 stream（默认非流式）");
+  else if (endpointRequiresStreaming) evidenceParts.push("MCP 流式接口");
+  else if (streaming === false) evidenceParts.push("普通 HTTP 响应（未写入 SSE）");
+  if (hasTelemetryValue(row.first_sse_write_ms)) evidenceParts.push(`首个 SSE ${formatDuration(row.first_sse_write_ms)}`);
+  if (text(row.final_event_type, "")) evidenceParts.push(text(row.final_event_type));
+  if (hasTelemetryValue(row.bytes_streamed)) evidenceParts.push(formatBytes(row.bytes_streamed));
+  if (row.downstream_disconnect === true) evidenceParts.push("下游连接已断开");
+  else if (row.stream_completed_cleanly === true) evidenceParts.push("流结束标记完整");
+  else if (row.stream_completed_cleanly === false) evidenceParts.push("流未正常完成");
+  if (hasTelemetryValue(row.stream_finish_ms)) evidenceParts.push(`完成 ${formatDuration(row.stream_finish_ms)}`);
+  if (evidenceParts.length === 0) {
+    evidenceParts.push(streaming === false ? "普通 HTTP 响应（未写入 SSE）" : "在首个 SSE 前结束，无法确认请求类型");
+  }
+  const evidence = evidenceParts.join(" · ");
   return { shape, shapeTone, outcome, outcomeTone, evidence };
 }
 
@@ -530,7 +562,7 @@ export function UsagePage() {
         <Panel title="请求日志" description="点击整行即可在页面内分栏查看，所有异常和特殊标记都保留。" flush className="console-usage-list-panel">
           <div className="console-usage-legend">
             <span>请求形态</span><Pill tone="info">流式请求</Pill><Pill tone="neutral">非流式请求</Pill>
-            <span>结束方式</span><Pill tone="success">正常结束</Pill><Pill tone="danger">用户中途断开</Pill><Pill tone="danger">上游 / 传输中断</Pill><Pill tone="warning">状态未知</Pill>
+            <span>结束方式</span><Pill tone="success">正常结束</Pill><Pill tone="danger">用户中途断开</Pill><Pill tone="danger">上游 / 传输中断</Pill><Pill tone="warning">结束未标记</Pill>
           </div>
           <div className="console-table-wrap console-usage-table-wrap">
             <table className="console-table console-usage-table">
@@ -548,7 +580,7 @@ export function UsagePage() {
                       <td data-label="Key / 账号"><strong title={text(row.key_id)}>{text(row.key_name)}</strong><span title={text(row.account_name)}>{text(row.account_name)}</span></td>
                       <td data-label="模型"><strong className="mono" title={text(row.model)}>{text(row.model)}</strong><span>{text(row.endpoint)}</span></td>
                       <td data-label="状态与特殊标记"><div className="console-usage-badges">{badges.map((badge, badgeIndex) => <Pill key={`${badge.label}-${badgeIndex}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>{errorSummary ? <span className="usage-error-summary" title={errorSummary}>{errorSummary}</span> : null}</td>
-                      <td data-label="请求形态 / 结束"><div className="usage-stream-state"><Pill tone={stream.shapeTone}>{stream.shape}</Pill><Pill tone={stream.outcomeTone}>{stream.outcome}</Pill></div><span title={stream.evidence}>{stream.evidence || "无流遥测"}</span></td>
+                      <td data-label="请求形态 / 结束"><div className="usage-stream-state"><Pill tone={stream.shapeTone}>{stream.shape}</Pill><Pill tone={stream.outcomeTone}>{stream.outcome}</Pill></div><span title={stream.evidence}>{stream.evidence}</span></td>
                       <td data-label="延迟"><div className="usage-latencies"><LatencyBadge value={row.latency_ms} kind="total" /><LatencyBadge value={row.first_sse_write_ms} kind="first" label="首字" /></div>{tps > 0 ? <span>{tps.toFixed(1)} t/s</span> : null}</td>
                       <td data-label="Input / Cached / Output"><div className="usage-token-triplet"><span><i>I</i>{compactNumber(row.input_uncached_tokens)}</span><span><i>C</i>{compactNumber(row.input_cached_tokens)}</span><span><i>O</i>{compactNumber(row.output_tokens)}</span></div></td>
                       <td data-label="Billable / Credits"><strong className="tabular">{compactNumber(row.billable_tokens)} billable</strong><span className={boolValue(row.credit_usage_missing) ? "usage-missing" : undefined}>{typeof row.credit_usage === "number" ? `${row.credit_usage.toFixed(4)} credits` : "credit —"}{boolValue(row.credit_usage_missing) ? " · missing" : ""}</span></td>
