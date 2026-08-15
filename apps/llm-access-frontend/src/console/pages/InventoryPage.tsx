@@ -1,4 +1,4 @@
-import { Activity, ListChecks, Pencil, Plus, RefreshCw, RotateCcw, ScanSearch, Trash2, Upload } from "lucide-react";
+import { Activity, ArrowLeft, ListChecks, Pencil, Plus, RefreshCw, RotateCcw, ScanSearch, Trash2, Upload } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import {
   type Column,
@@ -503,6 +503,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   }), [keyAccountOptions, keyGroupOptions, proxyConfigs]);
   const resetCreditRows = resetCredits ? listAt(resetCredits.details, "credits") : [];
   const mutationPath = (row: JsonObject) => `${config.basePath}/${encodeURIComponent(text(row[config.idField]))}`;
+  const accountProvider = props.kind === "codex-accounts" ? "codex" : props.kind === "kiro-accounts" ? "kiro" : null;
+  const accountWorkspaceOpen = accountProvider !== null && selected !== null;
 
   const executeDialog = async (body: JsonValue) => {
     if (!dialog) return;
@@ -623,38 +625,58 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   return (
     <div className="console-page">
       <PageHeader
-        eyebrow={config.eyebrow}
-        title={config.title}
-        description={config.description}
-        meta={config.readOnly ? <Pill tone="neutral">read only view</Pill> : <><Pill tone="info">server-side validation</Pill><span>所有写入沿用 llm-access 当前管理 API。</span></>}
+        eyebrow={accountWorkspaceOpen ? `${accountProvider === "codex" ? "Codex" : "Kiro"} · 账号池` : config.eyebrow}
+        title={accountWorkspaceOpen ? text(selected?.[config.idField], config.title) : config.title}
+        description={accountWorkspaceOpen ? "账号的完整状态、额度、调度、代理与操作配置。所有区域随页面自然滚动。" : config.description}
+        meta={accountWorkspaceOpen ? <><Pill tone="info">账号工作区</Pill><span>修改直接写入 llm-access 当前管理 API。</span></> : config.readOnly ? <Pill tone="neutral">read only view</Pill> : <><Pill tone="info">server-side validation</Pill><span>所有写入沿用 llm-access 当前管理 API。</span></>}
         actions={
-          <>
-            <RefreshButton loading={loading} onClick={() => void load()} />
-            {config.secondaryCreates?.map((action) => (
-              <button key={action.label} type="button" className="ghost" onClick={() => setDialog({ title: action.label, description: action.description, path: action.path, method: "POST", template: action.template })}>
-                <Upload size={15} />{action.label}
-              </button>
-            ))}
-            {config.create ? (
-              <button type="button" className="primary" onClick={() => setDialog({ title: config.create?.label ?? "创建", description: config.create?.description ?? "", path: config.create?.path ?? config.basePath, method: "POST", template: config.create?.template ?? {} })}>
-                <Plus size={15} />{config.create.label}
-              </button>
-            ) : null}
-          </>
+          accountWorkspaceOpen ? (
+            <>
+              <button type="button" className="ghost" onClick={() => setSelected(null)}><ArrowLeft size={15} />返回账号池</button>
+              <RefreshButton loading={loading} onClick={() => void load()} />
+            </>
+          ) : (
+            <>
+              <RefreshButton loading={loading} onClick={() => void load()} />
+              {config.secondaryCreates?.map((action) => (
+                <button key={action.label} type="button" className="ghost" onClick={() => setDialog({ title: action.label, description: action.description, path: action.path, method: "POST", template: action.template })}>
+                  <Upload size={15} />{action.label}
+                </button>
+              ))}
+              {config.create ? (
+                <button type="button" className="primary" onClick={() => setDialog({ title: config.create?.label ?? "创建", description: config.create?.description ?? "", path: config.create?.path ?? config.basePath, method: "POST", template: config.create?.template ?? {} })}>
+                  <Plus size={15} />{config.create.label}
+                </button>
+              ) : null}
+            </>
+          )
         }
       />
 
-      <StatStrip
-        loading={loading}
-        items={[
-          { label: "总数", value: compactNumber(total), hint: `${rows.length} loaded`, tone: "info" },
-          { label: "Active", value: compactNumber(summary?.active_count), hint: "当前可路由", tone: "success" },
-          { label: "Disabled", value: compactNumber(summary?.disabled_count), hint: "已停用", tone: numberValue(summary?.disabled_count) > 0 ? "warning" : "neutral" },
-          { label: "Unavailable", value: compactNumber(summary?.unavailable_count), hint: "不可用", tone: numberValue(summary?.unavailable_count) > 0 ? "danger" : "neutral" },
-        ]}
-      />
+      {accountWorkspaceOpen && selected ? (
+        <section className="console-account-workspace" aria-label={`${text(selected[config.idField])} 账号配置`}>
+          <AccountEditor
+            provider={accountProvider}
+            account={selected}
+            proxies={proxyConfigs}
+            onUpdated={setSelected}
+            onReload={load}
+            onOpenResetCredits={accountProvider === "codex" ? (account) => void openResetCredits(account) : undefined}
+          />
+        </section>
+      ) : (
+        <>
+          <StatStrip
+            loading={loading}
+            items={[
+              { label: "总数", value: compactNumber(total), hint: `${rows.length} loaded`, tone: "info" },
+              { label: "Active", value: compactNumber(summary?.active_count), hint: "当前可路由", tone: "success" },
+              { label: "Disabled", value: compactNumber(summary?.disabled_count), hint: "已停用", tone: numberValue(summary?.disabled_count) > 0 ? "warning" : "neutral" },
+              { label: "Unavailable", value: compactNumber(summary?.unavailable_count), hint: "不可用", tone: numberValue(summary?.unavailable_count) > 0 ? "danger" : "neutral" },
+            ]}
+          />
 
-      <Panel flush>
+          <Panel flush>
         <Toolbar search={search} searchPlaceholder="搜索名称、状态、模型或账号" onSearch={(value) => { setSearch(value); setOffset(0); }}>
           {props.kind === "codex-keys" || props.kind === "codex-accounts" ? (
             <label className="console-check"><input type="checkbox" checked={activeOnly} onChange={(event) => { setActiveOnly(event.target.checked); setOffset(0); }} />仅 Active</label>
@@ -675,45 +697,38 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
         <DataTable rows={rows} columns={config.columns} onSelect={setSelected} rowActions={config.readOnly ? undefined : actions} />
         {total > limit ? <Pager offset={offset} limit={limit} total={total} onChange={setOffset} /> : null}
-      </Panel>
+          </Panel>
 
-      {props.kind === "codex-accounts" ? (
-        <Panel
-          title="最近批量导入作业"
-          description="跟踪校验、导入、跳过与失败结果；点击作业查看逐项明细。"
-          actions={<button type="button" className="ghost" disabled={loading || importJobPending} onClick={() => void load()}><ListChecks size={15} />刷新作业</button>}
-          flush
-        >
-          <DataTable
-            rows={listAt(importJobs, "jobs")}
-            columns={[
-              { key: "job_id", label: "Job ID", className: "strong", render: (row) => <span className="mono small">{text(row.job_id)}</span> },
-              { key: "status", label: "状态", render: (row) => <StatusCell value={row.status} /> },
-              { key: "progress", label: "进度", render: (row) => `${compactNumber(row.completed_count)} / ${compactNumber(row.total_count)}` },
-              { key: "succeeded_count", label: "成功", render: (row) => compactNumber(row.succeeded_count) },
-              { key: "skipped_count", label: "跳过", render: (row) => compactNumber(row.skipped_count) },
-              { key: "failed_count", label: "失败", render: (row) => compactNumber(row.failed_count) },
-              { key: "created_at_ms", label: "创建时间", render: (row) => <span className="mono small">{formatTime(row.created_at_ms)}</span> },
-            ]}
-            onSelect={(row) => void openImportJob(row)}
-            emptyTitle="暂无批量导入作业"
-            emptyDescription="通过页面顶部的“批量导入作业”创建第一条作业。"
-          />
-        </Panel>
-      ) : null}
+          {props.kind === "codex-accounts" ? (
+            <Panel
+              title="最近批量导入作业"
+              description="跟踪校验、导入、跳过与失败结果；点击作业查看逐项明细。"
+              actions={<button type="button" className="ghost" disabled={loading || importJobPending} onClick={() => void load()}><ListChecks size={15} />刷新作业</button>}
+              flush
+            >
+              <DataTable
+                rows={listAt(importJobs, "jobs")}
+                columns={[
+                  { key: "job_id", label: "Job ID", className: "strong", render: (row) => <span className="mono small">{text(row.job_id)}</span> },
+                  { key: "status", label: "状态", render: (row) => <StatusCell value={row.status} /> },
+                  { key: "progress", label: "进度", render: (row) => `${compactNumber(row.completed_count)} / ${compactNumber(row.total_count)}` },
+                  { key: "succeeded_count", label: "成功", render: (row) => compactNumber(row.succeeded_count) },
+                  { key: "skipped_count", label: "跳过", render: (row) => compactNumber(row.skipped_count) },
+                  { key: "failed_count", label: "失败", render: (row) => compactNumber(row.failed_count) },
+                  { key: "created_at_ms", label: "创建时间", render: (row) => <span className="mono small">{formatTime(row.created_at_ms)}</span> },
+                ]}
+                onSelect={(row) => void openImportJob(row)}
+                emptyTitle="暂无批量导入作业"
+                emptyDescription="通过页面顶部的“批量导入作业”创建第一条作业。"
+              />
+            </Panel>
+          ) : null}
+        </>
+      )}
 
-      <Drawer open={selected !== null} title={text(selected?.[config.idField], config.title)} description="当前记录的完整服务端视图。" onClose={() => setSelected(null)} wide>
+      <Drawer open={selected !== null && accountProvider === null} title={text(selected?.[config.idField], config.title)} description="当前记录的完整服务端视图。" onClose={() => setSelected(null)} wide>
         {selected ? (
-          props.kind === "codex-accounts" || props.kind === "kiro-accounts" ? (
-            <AccountEditor
-              provider={props.kind === "codex-accounts" ? "codex" : "kiro"}
-              account={selected}
-              proxies={proxyConfigs}
-              onUpdated={setSelected}
-              onReload={load}
-              onOpenResetCredits={props.kind === "codex-accounts" ? (account) => void openResetCredits(account) : undefined}
-            />
-          ) : <div className="console-detail-stack">
+          <div className="console-detail-stack">
             {config.actions && config.actions.length > 2 ? (
               <div className="console-inline-actions">
                 {config.actions.slice(2).map((action) => (

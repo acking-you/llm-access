@@ -1232,6 +1232,14 @@
   gap: 18px;
 }
 
+.console-account-workspace {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-sm);
+  padding: 22px;
+}
+
 .console-account-section {
   border-bottom: 1px solid var(--border);
   padding-bottom: 18px;
@@ -2167,6 +2175,7 @@
   .console-page-head { flex-direction: column; gap: 14px; }
   .console-page-actions { width: 100%; }
   .console-page-actions > button { flex: 1; }
+  .console-account-workspace { padding: 15px; }
   .console-stat-strip { grid-template-columns: 1fr; }
   .console-stat:nth-child(even) { border-left: 0; }
   .console-stat:nth-child(n + 2) { border-top: 1px solid var(--border); }
