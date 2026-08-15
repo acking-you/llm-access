@@ -789,6 +789,7 @@ mod tests {
         ProviderCodexRoute {
             rpm_identity: "codex-account".to_string(),
             account_name: "codex-account".to_string(),
+            installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
             account_group_id_at_event: None,
             route_strategy_at_event: RouteStrategy::Auto,
             auth_json,

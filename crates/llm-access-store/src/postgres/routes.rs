@@ -41,6 +41,7 @@ impl PostgresControlRepository {
             .query(
                 "SELECT
                     account_name,
+                    installation_id::text,
                     account_id,
                     status,
                     settings_json::text,
@@ -62,12 +63,13 @@ impl PostgresControlRepository {
             .into_iter()
             .map(|row| CodexRouteCandidateRow {
                 account_name: row.get(0),
-                account_id: row.get(1),
-                status: row.get(2),
-                settings_json: row.get(3),
-                last_refresh_at_ms: row.get(4),
-                last_error: row.get(5),
-                access_token: row.get(6),
+                installation_id: row.get(1),
+                account_id: row.get(2),
+                status: row.get(3),
+                settings_json: row.get(4),
+                last_refresh_at_ms: row.get(5),
+                last_error: row.get(6),
+                access_token: row.get(7),
             })
             .collect())
     }
@@ -85,6 +87,7 @@ impl PostgresControlRepository {
             .query(
                 "SELECT
                     account_name,
+                    installation_id::text,
                     account_id,
                     status,
                     settings_json::text,
@@ -107,12 +110,13 @@ impl PostgresControlRepository {
             .into_iter()
             .map(|row| CodexRouteCandidateRow {
                 account_name: row.get(0),
-                account_id: row.get(1),
-                status: row.get(2),
-                settings_json: row.get(3),
-                last_refresh_at_ms: row.get(4),
-                last_error: row.get(5),
-                access_token: row.get(6),
+                installation_id: row.get(1),
+                account_id: row.get(2),
+                status: row.get(3),
+                settings_json: row.get(4),
+                last_refresh_at_ms: row.get(5),
+                last_error: row.get(6),
+                access_token: row.get(7),
             })
             .collect())
     }
@@ -582,6 +586,7 @@ impl ProviderRouteStore for PostgresControlRepository {
                     .clone()
                     .unwrap_or_else(|| view.account_name.clone()),
                 account_name: view.account_name,
+                installation_id: view.installation_id,
                 account_group_id_at_event: account_group_id_at_event.clone(),
                 route_strategy_at_event,
                 auth_json: String::new(),
@@ -669,6 +674,7 @@ impl ProviderRouteStore for PostgresControlRepository {
                 .clone()
                 .unwrap_or_else(|| view.account_name.clone()),
             account_name: view.account_name,
+            installation_id: view.installation_id,
             account_group_id_at_event: None,
             route_strategy_at_event: RouteStrategy::Auto,
             auth_json: auth.auth_json,

@@ -634,6 +634,7 @@ impl PostgresControlRepository {
                     )?;
                     Ok((row.account_name.clone(), crate::request_cache::CachedCodexAccountView {
                         account_name: row.account_name,
+                        installation_id: row.installation_id,
                         account_id: row.account_id,
                         generation: 0,
                         status: row.status,
@@ -700,6 +701,7 @@ impl PostgresControlRepository {
             )?;
             let view = crate::request_cache::CachedCodexAccountView {
                 account_name: row.account_name.clone(),
+                installation_id: row.installation_id,
                 account_id: row.account_id,
                 generation,
                 status: row.status,

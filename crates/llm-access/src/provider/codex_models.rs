@@ -155,6 +155,7 @@ async fn fetch_codex_models_payload(
             Ok(ctx) => CodexAuthSnapshot {
                 access_token: ctx.access_token,
                 account_id: ctx.account_id,
+                installation_id: route.installation_id.clone(),
                 is_fedramp_account: ctx.is_fedramp_account,
             },
             Err(_) => {
@@ -185,6 +186,7 @@ async fn fetch_codex_models_payload(
             Ok(ctx) => CodexAuthSnapshot {
                 access_token: ctx.access_token,
                 account_id: ctx.account_id,
+                installation_id: route.installation_id.clone(),
                 is_fedramp_account: ctx.is_fedramp_account,
             },
             Err(_) => {
@@ -256,7 +258,8 @@ async fn send_codex_models_request(
             header_value(request_headers, "originator")
                 .unwrap_or_else(|| DEFAULT_WIRE_ORIGINATOR.to_string()),
         )
-        .header("version", client_version);
+        .header("version", client_version)
+        .header("x-codex-installation-id", &auth.installation_id);
     if let Some(account_id) = auth.account_id.as_deref() {
         request = request.header("chatgpt-account-id", account_id);
     }

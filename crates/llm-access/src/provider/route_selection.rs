@@ -414,6 +414,7 @@ pub async fn hydrate_codex_route_for_dispatch(
     };
     let mut route = route;
     route.auth_json = loaded.auth_json;
+    route.installation_id = loaded.installation_id;
     route.map_gpt53_codex_to_spark = loaded.map_gpt53_codex_to_spark;
     route.auth_refresh_enabled = loaded.auth_refresh_enabled;
     route.account_request_max_concurrency = loaded.account_request_max_concurrency;

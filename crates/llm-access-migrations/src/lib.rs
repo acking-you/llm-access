@@ -303,6 +303,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "kiro_thinking_guard",
         sql: include_str!("../migrations/postgres/0058_kiro_thinking_guard.sql"),
     },
+    SqlMigration {
+        version: 59,
+        name: "codex_account_installation_id",
+        sql: include_str!("../migrations/postgres/0059_codex_account_installation_id.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -1031,5 +1036,22 @@ mod tests {
             .sql
             .contains("ADD COLUMN IF NOT EXISTS kiro_thinking_guard_codex_key_id"));
         assert!(migration.sql.contains("FROM pg_constraint"));
+    }
+
+    #[test]
+    fn postgres_migration_59_adds_codex_account_installation_id() {
+        let migrations = super::postgres_migrations();
+        let migration = migrations
+            .iter()
+            .find(|migration| migration.version == 59)
+            .expect("migration 59 registered");
+
+        assert_eq!(migration.name, "codex_account_installation_id");
+        assert!(migration.sql.contains("installation_id UUID"));
+        assert!(migration.sql.contains("gen_random_uuid()"));
+        assert!(migration.sql.contains("SET NOT NULL"));
+        assert!(migration
+            .sql
+            .contains("idx_llm_codex_accounts_installation_id"));
     }
 }

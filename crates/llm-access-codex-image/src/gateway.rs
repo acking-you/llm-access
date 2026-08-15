@@ -263,6 +263,7 @@ impl CodexImageGateway {
                     );
                     self.spawn_image_usage_event(&ctx, ImageUsageOutcome {
                         account_name: None,
+                        installation_id: None,
                         status: StatusCode::TOO_MANY_REQUESTS,
                         response_image_count: None,
                         usage_tokens: None,
@@ -278,6 +279,7 @@ impl CodexImageGateway {
         let mut concurrency_blocked = 0_usize;
         let mut last_error_class = None::<String>;
         let mut last_upstream_request = UsageUpstreamRequest::default();
+        let mut last_installation_id = None::<String>;
         let mut attempted_identities = HashSet::<String>::new();
         let mut shortest_local_rpm_rejection = None::<RpmLimitRejection>;
         let mut last_upstream_rate_limit = None::<SavedImageUpstreamFailure>;
@@ -342,6 +344,7 @@ impl CodexImageGateway {
                 auth.account_id,
                 auth.fedramp,
                 &self.codex_client_version,
+                &route.installation_id,
             )
             .body(ctx.image_request.raw.to_string());
             let request = match request_builder.build() {
@@ -358,7 +361,6 @@ impl CodexImageGateway {
                 request.url(),
                 request.headers(),
             );
-            last_upstream_request = upstream_request.clone();
             let rpm_reservation = match self.rpm_limiter.try_reserve(
                 &format!("codex:{}", route.rpm_identity),
                 route.account_request_rpm_limit,
@@ -374,6 +376,8 @@ impl CodexImageGateway {
                 },
             };
             rpm_reservation.commit();
+            last_upstream_request = upstream_request.clone();
+            last_installation_id = Some(route.installation_id.clone());
             let upstream = match client.execute(request).await {
                 Ok(response) => response,
                 Err(err) => {
@@ -430,6 +434,7 @@ impl CodexImageGateway {
                 if status == StatusCode::TOO_MANY_REQUESTS {
                     last_upstream_rate_limit = Some(SavedImageUpstreamFailure {
                         account_name: route.account_name.clone(),
+                        installation_id: route.installation_id.clone(),
                         headers,
                         bytes,
                         upstream_request,
@@ -465,6 +470,7 @@ impl CodexImageGateway {
             );
             self.spawn_image_usage_event(&ctx, ImageUsageOutcome {
                 account_name: Some(route.account_name.clone()),
+                installation_id: Some(route.installation_id.clone()),
                 status,
                 response_image_count: metrics.image_count,
                 usage_tokens,
@@ -478,6 +484,7 @@ impl CodexImageGateway {
         if let Some(failure) = last_upstream_rate_limit {
             self.spawn_image_usage_event(&ctx, ImageUsageOutcome {
                 account_name: Some(failure.account_name),
+                installation_id: Some(failure.installation_id),
                 status: StatusCode::TOO_MANY_REQUESTS,
                 response_image_count: None,
                 usage_tokens: None,
@@ -512,6 +519,7 @@ impl CodexImageGateway {
             );
             self.spawn_image_usage_event(&ctx, ImageUsageOutcome {
                 account_name: None,
+                installation_id: last_installation_id,
                 status: StatusCode::TOO_MANY_REQUESTS,
                 response_image_count: None,
                 usage_tokens: None,
@@ -562,6 +570,7 @@ impl CodexImageGateway {
         );
         self.spawn_image_usage_event(&ctx, ImageUsageOutcome {
             account_name: None,
+            installation_id: last_installation_id,
             status,
             response_image_count: None,
             usage_tokens: None,
@@ -625,7 +634,13 @@ impl CodexImageGateway {
             request_body_bytes: None,
             quota_failover_count: outcome.failover_count,
             retry: Default::default(),
-            routing_diagnostics_json: None,
+            routing_diagnostics_json: outcome.installation_id.map(|installation_id| {
+                serde_json::json!({
+                    "codex_installation_id": installation_id,
+                    "codex_installation_id_source": "account_managed",
+                })
+                .to_string()
+            }),
             input_uncached_tokens: 0,
             input_cached_tokens: 0,
             output_tokens: billable,
@@ -689,6 +704,7 @@ impl CodexImageGateway {
             .ok()
             .flatten()?;
         Some(ProviderCodexRoute {
+            installation_id: hydrated.installation_id,
             auth_json: hydrated.auth_json,
             cached_error_message: candidate
                 .cached_error_message
@@ -827,6 +843,9 @@ struct ImageDispatchRequest<'a> {
 struct ImageUsageOutcome {
     /// Account that served the request, or `None` when no account was reached.
     account_name: Option<String>,
+    /// Server-managed Codex installation id used for the final upstream
+    /// attempt.
+    installation_id: Option<String>,
     /// Final HTTP status returned to the client.
     status: StatusCode,
     /// Number of images in a successful response, when known.
@@ -845,6 +864,7 @@ struct ImageUsageOutcome {
 
 struct SavedImageUpstreamFailure {
     account_name: String,
+    installation_id: String,
     headers: reqwest::header::HeaderMap,
     bytes: Bytes,
     upstream_request: UsageUpstreamRequest,
@@ -912,6 +932,7 @@ fn add_image_upstream_headers(
     account_id: Option<String>,
     fedramp: bool,
     codex_client_version: &str,
+    installation_id: &str,
 ) -> reqwest::RequestBuilder {
     let mut builder = builder
         .bearer_auth(access_token)
@@ -926,12 +947,12 @@ fn add_image_upstream_headers(
             reqwest::header::HeaderName::from_static("originator"),
             extract_header_value(headers, "originator")
                 .unwrap_or_else(|| "codex_cli_rs".to_string()),
-        );
+        )
+        .header("x-codex-installation-id", installation_id);
     for header_name in [
         "openai-beta",
         "x-openai-subagent",
         "x-codex-beta-features",
-        "x-codex-installation-id",
         "traceparent",
         "tracestate",
         "baggage",
@@ -1235,6 +1256,7 @@ mod tests {
     fn image_route(account_name: &str, rpm_identity: &str, rpm_limit: u64) -> ProviderCodexRoute {
         ProviderCodexRoute {
             account_name: account_name.to_string(),
+            installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
             rpm_identity: rpm_identity.to_string(),
             account_group_id_at_event: None,
             route_strategy_at_event: RouteStrategy::Auto,
@@ -1257,6 +1279,33 @@ mod tests {
             cached_error_message: None,
             proxy: None,
         }
+    }
+
+    #[test]
+    fn image_upstream_headers_force_account_installation_id() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-codex-installation-id",
+            "11111111-1111-4111-8111-111111111111"
+                .parse()
+                .expect("header value"),
+        );
+        let request = add_image_upstream_headers(
+            reqwest::Client::new().post("https://example.test/v1/images/generations"),
+            &headers,
+            "token",
+            None,
+            false,
+            "0.114.0",
+            "f930da16-c89f-4d3c-b5d0-58b50f5d71e8",
+        )
+        .build()
+        .expect("request");
+
+        assert_eq!(
+            request.headers()["x-codex-installation-id"],
+            "f930da16-c89f-4d3c-b5d0-58b50f5d71e8"
+        );
     }
 
     #[test]

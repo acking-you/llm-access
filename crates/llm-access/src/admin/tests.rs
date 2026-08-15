@@ -495,6 +495,8 @@ fn normalize_key_patch_accepts_kiro_thinking_guard_toggle() {
 #[test]
 fn normalize_account_patch_accepts_auto_refresh_toggle() {
     let patch = normalize_account_patch(PatchLlmGatewayAccountRequest {
+        installation_id: None,
+        regenerate_installation_id: false,
         status: None,
         route_weight_tier: None,
         proxy_mode: None,
@@ -521,6 +523,8 @@ fn normalize_account_patch_accepts_auto_refresh_toggle() {
 #[test]
 fn normalize_account_patch_rejects_invalid_auto_reset_threshold() {
     let result = normalize_account_patch(PatchLlmGatewayAccountRequest {
+        installation_id: None,
+        regenerate_installation_id: false,
         status: None,
         route_weight_tier: None,
         proxy_mode: None,
@@ -539,6 +543,30 @@ fn normalize_account_patch_rejects_invalid_auto_reset_threshold() {
     });
 
     assert!(result.is_err());
+}
+
+#[test]
+fn normalize_account_patch_canonicalizes_or_regenerates_installation_id() {
+    let mut request: PatchLlmGatewayAccountRequest = serde_json::from_value(serde_json::json!({
+        "installation_id": "F930DA16-C89F-4D3C-B5D0-58B50F5D71E8"
+    }))
+    .expect("patch request");
+    let patch = normalize_account_patch(request).expect("explicit installation id");
+    assert_eq!(patch.installation_id.as_deref(), Some("f930da16-c89f-4d3c-b5d0-58b50f5d71e8"));
+
+    request = serde_json::from_value(serde_json::json!({
+        "regenerate_installation_id": true
+    }))
+    .expect("patch request");
+    let patch = normalize_account_patch(request).expect("regenerated installation id");
+    let generated = uuid::Uuid::parse_str(
+        patch
+            .installation_id
+            .as_deref()
+            .expect("generated installation id"),
+    )
+    .expect("generated UUID");
+    assert_eq!(generated.get_version_num(), 4);
 }
 
 #[test]
@@ -1016,6 +1044,7 @@ fn proxy_traffic_refresh_query_uses_retained_window_capped_at_30d() {
 fn admin_codex_accounts_include_cached_rate_limits_and_usage_errors() {
     let accounts = vec![core_store::AdminCodexAccount {
         name: "alpha".to_string(),
+        installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
         status: "active".to_string(),
         account_id: Some("acct-alpha".to_string()),
         email: Some("alpha@example.com".to_string()),
@@ -1084,6 +1113,7 @@ fn admin_codex_accounts_include_cached_rate_limits_and_usage_errors() {
 fn disabled_admin_codex_accounts_do_not_keep_cached_rate_limits() {
     let accounts = vec![core_store::AdminCodexAccount {
         name: "alpha".to_string(),
+        installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
         status: "disabled".to_string(),
         account_id: Some("acct-alpha".to_string()),
         email: Some("alpha@example.com".to_string()),
@@ -1148,6 +1178,7 @@ fn disabled_admin_codex_accounts_do_not_keep_cached_rate_limits() {
 fn admin_codex_accounts_keep_newer_local_error_until_status_catches_up() {
     let accounts = vec![core_store::AdminCodexAccount {
         name: "alpha".to_string(),
+        installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
         status: "active".to_string(),
         account_id: Some("acct-alpha".to_string()),
         email: Some("alpha@example.com".to_string()),

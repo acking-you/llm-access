@@ -308,6 +308,8 @@ pub struct RuntimeConfigRecord {
 pub struct CodexAccountRecord {
     /// Account display name.
     pub account_name: String,
+    /// Stable gateway-managed Codex installation identity.
+    pub installation_id: String,
     /// Upstream account id when known.
     pub account_id: Option<String>,
     /// Account email when known.

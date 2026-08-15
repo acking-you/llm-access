@@ -872,6 +872,10 @@ pub(crate) struct ListCodexImportJobsRequest {
 #[derive(Debug, Deserialize)]
 pub(crate) struct PatchLlmGatewayAccountRequest {
     #[serde(default)]
+    installation_id: Option<String>,
+    #[serde(default)]
+    regenerate_installation_id: bool,
+    #[serde(default)]
     status: Option<String>,
     #[serde(default)]
     route_weight_tier: Option<String>,
@@ -2387,6 +2391,7 @@ pub(crate) async fn import_llm_gateway_account(
     };
     let account = NewAdminCodexAccount {
         name,
+        installation_id: uuid::Uuid::new_v4().to_string(),
         account_id: auth.account_id,
         auth_json: auth.auth_json,
         map_gpt53_codex_to_spark: false,
@@ -2561,6 +2566,29 @@ pub(crate) async fn patch_llm_gateway_account(
         },
         Ok(None) => not_found("LLM gateway account not found").into_response(),
         Err(_) => internal_error("Failed to update llm gateway account").into_response(),
+    }
+}
+
+pub(crate) async fn get_llm_gateway_account(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    let name = match normalize_account_name(&name) {
+        Ok(name) => name,
+        Err(response) => return response.into_response(),
+    };
+    match state
+        .admin_codex_account_store
+        .get_admin_codex_account(&name)
+        .await
+    {
+        Ok(Some(account)) => Json(account).into_response(),
+        Ok(None) => not_found("LLM gateway account not found").into_response(),
+        Err(_) => internal_error("Failed to load llm gateway account").into_response(),
     }
 }
 
@@ -4411,6 +4439,7 @@ pub(crate) async fn approve_and_issue_llm_gateway_account_contribution_request(
         };
         Some(NewAdminCodexAccount {
             name: imported_account_name.clone(),
+            installation_id: uuid::Uuid::new_v4().to_string(),
             account_id: auth.account_id,
             auth_json: auth.auth_json,
             map_gpt53_codex_to_spark: false,
@@ -6342,6 +6371,7 @@ async fn run_codex_batch_import_job(
             .admin_codex_account_store
             .create_admin_codex_account(NewAdminCodexAccount {
                 name: item.requested_name.clone(),
+                installation_id: uuid::Uuid::new_v4().to_string(),
                 account_id: auth.account_id.clone(),
                 auth_json: auth.auth_json.clone(),
                 map_gpt53_codex_to_spark: false,
@@ -6486,6 +6516,7 @@ fn codex_validation_route(
     core_store::ProviderCodexRoute {
         rpm_identity: account_name.to_string(),
         account_name: account_name.to_string(),
+        installation_id: uuid::Uuid::new_v4().to_string(),
         account_group_id_at_event: None,
         route_strategy_at_event: RouteStrategy::Fixed,
         auth_json: auth.auth_json.clone(),
@@ -6553,6 +6584,7 @@ async fn validate_codex_access_token_for_import_with_client_version(
         .header(reqwest::header::ACCEPT, "application/json")
         .header(reqwest::header::USER_AGENT, format!("{CODEX_WIRE_ORIGINATOR}/{client_version}"))
         .header("version", client_version)
+        .header("x-codex-installation-id", &route.installation_id)
         .header(reqwest::header::HeaderName::from_static("originator"), CODEX_WIRE_ORIGINATOR)
         .timeout(Duration::from_secs(CODEX_ACCESS_TOKEN_VALIDATION_TIMEOUT_SECONDS));
     if let Some(account_id) = auth.account_id.as_deref() {
@@ -8055,6 +8087,20 @@ fn normalize_proxy_config_patch(
 fn normalize_account_patch(
     request: PatchLlmGatewayAccountRequest,
 ) -> Result<AdminCodexAccountPatch, AdminHttpError> {
+    if request.installation_id.is_some() && request.regenerate_installation_id {
+        return Err(bad_request(
+            "installation_id and regenerate_installation_id cannot be used together",
+        ));
+    }
+    let installation_id = if request.regenerate_installation_id {
+        Some(uuid::Uuid::new_v4().to_string())
+    } else {
+        request
+            .installation_id
+            .as_deref()
+            .map(normalize_codex_installation_id)
+            .transpose()?
+    };
     let status = request
         .status
         .as_deref()
@@ -8110,6 +8156,7 @@ fn normalize_account_patch(
         }
     }
     Ok(AdminCodexAccountPatch {
+        installation_id,
         status,
         map_gpt53_codex_to_spark: request.map_gpt53_codex_to_spark,
         auto_refresh_enabled: request.auto_refresh_enabled,
@@ -8125,6 +8172,12 @@ fn normalize_account_patch(
         codex_image_generation_max_concurrency: request.codex_image_generation_max_concurrency,
         updated_at_ms: now_ms(),
     })
+}
+
+fn normalize_codex_installation_id(raw: &str) -> Result<String, AdminHttpError> {
+    uuid::Uuid::parse_str(raw.trim())
+        .map(|value| value.to_string())
+        .map_err(|_| bad_request("installation_id must be a valid UUID"))
 }
 
 fn normalize_codex_route_weight_tier(raw: &str) -> Result<String, AdminHttpError> {

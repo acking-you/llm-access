@@ -108,6 +108,7 @@ const CODEX_STATUS_CACHE_TTL: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 struct CodexRouteCandidateRow {
     account_name: String,
+    installation_id: String,
     account_id: Option<String>,
     status: String,
     settings_json: String,
@@ -463,6 +464,7 @@ struct ProxyEndpointCheckRow {
 #[derive(Debug, Clone)]
 struct CodexAdminAccountListRow {
     account_name: String,
+    installation_id: String,
     account_id: Option<String>,
     email: Option<String>,
     status: String,

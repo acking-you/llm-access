@@ -11,6 +11,8 @@ use super::{KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED};
 pub struct AdminCodexAccount {
     /// Account display name.
     pub name: String,
+    /// Persistent Codex installation identity used for every upstream request.
+    pub installation_id: String,
     /// Runtime status.
     pub status: String,
     /// Upstream account id.
@@ -173,6 +175,10 @@ fn admin_codex_account_matches_query(
     };
     let search = search.to_ascii_lowercase();
     account.name.to_ascii_lowercase().contains(&search)
+        || account
+            .installation_id
+            .to_ascii_lowercase()
+            .contains(&search)
         || account.status.to_ascii_lowercase().contains(&search)
         || account
             .plan_type
@@ -259,6 +265,8 @@ pub struct CodexStatusRefreshTarget {
 pub struct NewAdminCodexAccount {
     /// Account display name.
     pub name: String,
+    /// Initial persistent Codex installation identity.
+    pub installation_id: String,
     /// Upstream account id.
     pub account_id: Option<String>,
     /// Persisted auth JSON.
@@ -276,6 +284,8 @@ pub struct NewAdminCodexAccount {
 /// Patch for one Codex account.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AdminCodexAccountPatch {
+    /// Replacement persistent Codex installation identity.
+    pub installation_id: Option<String>,
     /// New runtime status.
     pub status: Option<String>,
     /// New GPT-5.3 Codex Spark mapping toggle.
@@ -453,6 +463,7 @@ mod tests {
     ) -> super::AdminCodexAccount {
         super::AdminCodexAccount {
             name: name.to_string(),
+            installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
             status: status.to_string(),
             account_id: Some(format!("acct-{name}")),
             email: Some(format!("{name}@example.com")),

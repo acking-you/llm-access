@@ -371,6 +371,19 @@ pub fn merge_routing_diagnostics_json(meta: &mut ProviderUsageMetadata, diagnost
     }
     meta.routing_diagnostics_json = Some(Value::Object(merged).to_string());
 }
+pub fn capture_codex_account_installation_id(
+    meta: &mut ProviderUsageMetadata,
+    installation_id: &str,
+) {
+    merge_routing_diagnostics_json(
+        meta,
+        &serde_json::json!({
+            "codex_installation_id": installation_id,
+            "codex_installation_id_source": "account_managed",
+        })
+        .to_string(),
+    );
+}
 pub fn capture_codex_dispatch_request_json(
     meta: &mut ProviderUsageMetadata,
     client_body: &Bytes,

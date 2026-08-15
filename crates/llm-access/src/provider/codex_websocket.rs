@@ -16,7 +16,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use llm_access_codex::{
     request::{
-        apply_cpa_request_identity, extract_last_message_content,
+        apply_cpa_request_identity, extract_last_message_content, force_account_installation_id,
         prepare_responses_websocket_request, resolve_codex_session,
         validate_codex_identity_headers, CodexRequestPolicy,
     },
@@ -62,6 +62,7 @@ use super::{
         hydrate_codex_route_for_dispatch, select_codex_route_with_account_permit,
         CodexRouteSelectionContext,
     },
+    usage_meta::capture_codex_account_installation_id,
     CodexAccountCooldowns, CodexAffinityRuntimeConfig, CodexAuthSnapshot, CodexSessionAffinity,
     LimitPermit, ProviderState, ProviderUsageMetadata, RequestLimiter, RpmLimiter,
 };
@@ -177,6 +178,7 @@ pub async fn codex_websocket_entry(
             Ok(context) => CodexAuthSnapshot {
                 access_token: context.access_token,
                 account_id: context.account_id,
+                installation_id: route.installation_id.clone(),
                 is_fedramp_account: context.is_fedramp_account,
             },
             Err(_) => {
@@ -577,6 +579,7 @@ async fn relay_websocket(
                             Ok(context) => CodexAuthSnapshot {
                                 access_token: context.access_token,
                                 account_id: context.account_id,
+                                installation_id: route.installation_id.clone(),
                                 is_fedramp_account: context.is_fedramp_account,
                             },
                             Err(_) => {
@@ -591,6 +594,21 @@ async fn relay_websocket(
                         };
                         _account_permit = selected_permit;
                     }
+                    if let Err(error) = force_account_installation_id(
+                        &mut prepared,
+                        &usage_headers,
+                        &route.installation_id,
+                    ) {
+                        tracing::error!(error = %error, "failed to apply Codex account installation id");
+                        let _ = downstream
+                            .send(local_error_message(
+                                "failed to apply Codex account installation identity",
+                                "gateway_error",
+                            ))
+                            .await;
+                        return;
+                    }
+                    capture_codex_account_installation_id(&mut meta, &route.installation_id);
                     if let Some(review_id) = websocket_moderation_review_id(
                         &moderation_gate,
                         &route,
@@ -813,6 +831,30 @@ async fn relay_websocket(
                                     continue;
                                 }
                             }
+                            if let Err(error) =
+                                force_account_installation_id(
+                                    &mut prepared,
+                                    &usage_headers,
+                                    &route.installation_id,
+                                )
+                            {
+                                tracing::error!(error = %error, "failed to apply Codex account installation id");
+                                if send_local_error(
+                                    &mut downstream_tx,
+                                    "failed to apply Codex account installation identity",
+                                    "gateway_error",
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                            capture_codex_account_installation_id(
+                                &mut meta,
+                                &route.installation_id,
+                            );
                             if let Some(review_id) = websocket_moderation_review_id(
                                 &moderation_gate,
                                 &route,

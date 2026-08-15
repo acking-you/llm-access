@@ -58,6 +58,7 @@ impl PostgresControlRepository {
             .query(
                 "SELECT
                     account_name,
+                    installation_id::text,
                     account_id,
                     email,
                     status,
@@ -229,6 +230,7 @@ impl PostgresControlRepository {
             .query(
                 "SELECT
                     account_name,
+                    installation_id::text,
                     account_id,
                     email,
                     status,
@@ -386,6 +388,7 @@ impl PostgresControlRepository {
             account_rows AS (
                 SELECT
                     a.account_name,
+                    a.installation_id::text AS installation_id,
                     a.account_id,
                     a.email,
                     a.status,
@@ -512,6 +515,7 @@ impl PostgresControlRepository {
         let filter_sql = "
             WHERE ($1::text IS NULL
                    OR lower(account_name) LIKE $1
+                   OR lower(installation_id) LIKE $1
                    OR lower(status) LIKE $1
                    OR lower(COALESCE(plan_type, '')) LIKE $1
                    OR lower(COALESCE(account_id, '')) LIKE $1
@@ -554,6 +558,7 @@ impl PostgresControlRepository {
             "{base_cte}
              SELECT
                 account_name,
+                installation_id,
                 account_id,
                 email,
                 status,
@@ -611,7 +616,8 @@ impl PostgresControlRepository {
             .client
             .query_opt(
                 "SELECT
-                    account_name, account_id, email, status, auth_json::text, settings_json::text,
+                    account_name, installation_id::text, account_id, email, status,
+                    auth_json::text, settings_json::text,
                     last_refresh_at_ms, last_error, created_at_ms, updated_at_ms
                  FROM llm_codex_accounts
                  WHERE account_name = $1",
@@ -704,6 +710,7 @@ impl PostgresControlRepository {
             self.resolve_codex_account_proxy_view_with_context(&settings, context);
         AdminCodexAccount {
             name: row.account_name.clone(),
+            installation_id: row.installation_id.clone(),
             status: row.status.clone(),
             account_id: row.account_id.clone(),
             email: row.email.clone(),
@@ -751,6 +758,7 @@ impl PostgresControlRepository {
             self.resolve_codex_account_proxy_view_with_context(&settings, context);
         Ok(AdminCodexAccount {
             name: record.account_name.clone(),
+            installation_id: record.installation_id.clone(),
             status: record.status.clone(),
             account_id: record.account_id.clone(),
             email: record.email.clone(),
@@ -805,9 +813,9 @@ impl PostgresControlRepository {
         self.client
             .execute(
                 "INSERT INTO llm_codex_accounts (
-                    account_name, account_id, email, status, auth_json, settings_json,
-                    last_refresh_at_ms, last_error, created_at_ms, updated_at_ms
-                 ) VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10)
+                    account_name, installation_id, account_id, email, status, auth_json,
+                    settings_json, last_refresh_at_ms, last_error, created_at_ms, updated_at_ms
+                 ) VALUES ($1, $2::uuid, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11)
                  ON CONFLICT(account_name) DO UPDATE SET
                     account_id = EXCLUDED.account_id,
                     email = EXCLUDED.email,
@@ -820,6 +828,7 @@ impl PostgresControlRepository {
                     updated_at_ms = EXCLUDED.updated_at_ms",
                 &[
                     &record.account_name,
+                    &record.installation_id,
                     &record.account_id,
                     &record.email,
                     &record.status,
@@ -985,6 +994,7 @@ impl AdminCodexAccountStore for PostgresControlRepository {
         };
         let record = CodexAccountRecord {
             account_name: account.name.clone(),
+            installation_id: account.installation_id.clone(),
             account_id: account.account_id.clone(),
             email: None,
             status: core_store::KEY_STATUS_ACTIVE.to_string(),
@@ -1018,6 +1028,9 @@ impl AdminCodexAccountStore for PostgresControlRepository {
         let Some(mut record) = self.get_codex_account_row(name).await? else {
             return Ok(None);
         };
+        if let Some(value) = patch.installation_id.as_ref() {
+            record.installation_id = value.clone();
+        }
         if let Some(value) = patch.status.as_ref() {
             record.status = value.clone();
         }
@@ -1061,7 +1074,24 @@ impl AdminCodexAccountStore for PostgresControlRepository {
         record.settings_json =
             serde_json::to_string(&settings).context("serialize postgres codex settings")?;
         record.updated_at_ms = patch.updated_at_ms;
-        self.upsert_codex_account(&record).await?;
+        self.client
+            .execute(
+                "UPDATE llm_codex_accounts
+                 SET installation_id = $2::uuid,
+                     status = $3,
+                     settings_json = $4::jsonb,
+                     updated_at_ms = $5
+                 WHERE account_name = $1",
+                &[
+                    &record.account_name,
+                    &record.installation_id,
+                    &record.status,
+                    &record.settings_json,
+                    &record.updated_at_ms,
+                ],
+            )
+            .await
+            .context("patch postgres codex account")?;
         self.invalidate_account_cache(core_store::PROVIDER_CODEX, &record.account_name)
             .await;
         self.bump_dispatch_generation(core_store::PROVIDER_CODEX)
@@ -1151,6 +1181,7 @@ impl AdminCodexAccountStore for PostgresControlRepository {
         );
         Ok(Some(ProviderCodexRoute {
             account_name: record.account_name.clone(),
+            installation_id: record.installation_id.clone(),
             rpm_identity: record
                 .account_id
                 .clone()

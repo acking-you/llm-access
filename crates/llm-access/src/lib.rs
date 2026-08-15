@@ -343,7 +343,8 @@ pub fn router_with_simulator(
         )
         .route(
             "/admin/llm-gateway/accounts/:name",
-            axum::routing::patch(admin::patch_llm_gateway_account)
+            get(admin::get_llm_gateway_account)
+                .patch(admin::patch_llm_gateway_account)
                 .delete(admin::delete_llm_gateway_account),
         )
         .route(

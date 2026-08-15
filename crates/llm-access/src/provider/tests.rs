@@ -1325,6 +1325,7 @@ fn codex_route_for_account(account_name: &str, access_token: &str) -> ProviderCo
     ProviderCodexRoute {
         rpm_identity: account_name.to_string(),
         account_name: account_name.to_string(),
+        installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
         account_group_id_at_event: None,
         route_strategy_at_event: RouteStrategy::Auto,
         auth_json: format!(r#"{{"access_token":"{access_token}"}}"#),
@@ -11510,6 +11511,7 @@ async fn kiro_generate_uses_fixed_social_profile_arn_when_route_is_missing_it() 
             codex_route: ProviderCodexRoute {
                 rpm_identity: "codex-a".to_string(),
                 account_name: "codex-a".to_string(),
+                installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
                 account_group_id_at_event: None,
                 route_strategy_at_event: RouteStrategy::Auto,
                 auth_json: r#"{"access_token":"upstream-token"}"#.to_string(),
@@ -11585,6 +11587,7 @@ async fn kiro_generate_headers_include_runtime_middleware_for_external_idp_inter
             codex_route: ProviderCodexRoute {
                 rpm_identity: "codex-a".to_string(),
                 account_name: "codex-a".to_string(),
+                installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
                 account_group_id_at_event: None,
                 route_strategy_at_event: RouteStrategy::Auto,
                 auth_json: r#"{"access_token":"upstream-token"}"#.to_string(),
@@ -12674,6 +12677,7 @@ async fn kiro_dispatch_applies_key_model_mapping_before_upstream_conversion() {
             codex_route: ProviderCodexRoute {
                 rpm_identity: "codex-a".to_string(),
                 account_name: "codex-a".to_string(),
+                installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
                 account_group_id_at_event: None,
                 route_strategy_at_event: RouteStrategy::Auto,
                 auth_json: r#"{"access_token":"upstream-token"}"#.to_string(),

@@ -156,6 +156,16 @@ fn json_string_field(value: &Value, name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
         .map(ToString::to_string)
 }
+fn account_codex_turn_metadata_header(
+    headers: &HeaderMap,
+    installation_id: &str,
+) -> Option<String> {
+    let raw = header_value(headers, "x-codex-turn-metadata")?;
+    let mut value = serde_json::from_str::<Value>(&raw).ok()?;
+    let metadata = value.as_object_mut()?;
+    metadata.insert("installation_id".to_string(), Value::String(installation_id.to_string()));
+    Some(value.to_string())
+}
 fn resolve_codex_upstream_session_headers(
     request_headers: &HeaderMap,
     prepared: Option<&PreparedGatewayRequest>,
@@ -250,11 +260,14 @@ pub(super) fn codex_websocket_upstream_headers(
     if auth.is_fedramp_account {
         insert("x-openai-fedramp", "true".to_string());
     }
+    insert("x-codex-installation-id", auth.installation_id.clone());
+    if let Some(value) = account_codex_turn_metadata_header(request_headers, &auth.installation_id)
+    {
+        insert("x-codex-turn-metadata", value);
+    }
     for name in [
         "x-codex-beta-features",
         "x-codex-turn-state",
-        "x-codex-turn-metadata",
-        "x-codex-installation-id",
         "x-codex-parent-thread-id",
         "x-codex-window-id",
         "x-openai-subagent",
@@ -405,7 +418,8 @@ pub fn add_codex_upstream_headers(
             header_value(request_headers, "originator")
                 .unwrap_or_else(|| DEFAULT_WIRE_ORIGINATOR.to_string()),
         )
-        .header("version", codex_client_version);
+        .header("version", codex_client_version)
+        .header("x-codex-installation-id", &auth.installation_id);
     if let Some(routing_hint) = codex_routing_hint(prepared) {
         upstream = upstream.header("x-codex-routing-hint", routing_hint);
     }
@@ -423,12 +437,15 @@ pub fn add_codex_upstream_headers(
     if let Some(turn_state) = incoming_turn_state.as_deref() {
         upstream = upstream.header("x-codex-turn-state", turn_state);
     }
+    if let Some(turn_metadata) =
+        account_codex_turn_metadata_header(request_headers, &auth.installation_id)
+    {
+        upstream = upstream.header("x-codex-turn-metadata", turn_metadata);
+    }
     for header_name in [
         "openai-beta",
         "x-openai-subagent",
         "x-codex-beta-features",
-        "x-codex-turn-metadata",
-        "x-codex-installation-id",
         "x-codex-parent-thread-id",
         "x-codex-window-id",
         "x-openai-memgen-request",
@@ -476,6 +493,18 @@ mod tests {
             "x-codex-routing-hint",
             "model=spoofed;tier=flex".parse().expect("header value"),
         );
+        headers.insert(
+            "x-codex-installation-id",
+            "11111111-1111-4111-8111-111111111111"
+                .parse()
+                .expect("header value"),
+        );
+        headers.insert(
+            "x-codex-turn-metadata",
+            r#"{"installation_id":"11111111-1111-4111-8111-111111111111","session_id":"session-a"}"#
+                .parse()
+                .expect("header value"),
+        );
         let prepared =
             llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
                 "/v1/chat/completions",
@@ -497,6 +526,7 @@ mod tests {
         let auth = CodexAuthSnapshot {
             access_token: "token".to_string(),
             account_id: Some("account".to_string()),
+            installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
             is_fedramp_account: false,
         };
 
@@ -513,6 +543,18 @@ mod tests {
         assert_eq!(request.headers()["version"], "0.144.1");
         assert_eq!(request.headers()["x-openai-internal-codex-responses-lite"], "true");
         assert_eq!(request.headers()["x-codex-routing-hint"], "model=gpt-5.6-luna;tier=priority");
+        assert_eq!(
+            request.headers()["x-codex-installation-id"],
+            "f930da16-c89f-4d3c-b5d0-58b50f5d71e8"
+        );
+        let turn_metadata: Value = serde_json::from_str(
+            request.headers()["x-codex-turn-metadata"]
+                .to_str()
+                .expect("turn metadata header"),
+        )
+        .expect("turn metadata JSON");
+        assert_eq!(turn_metadata["installation_id"], "f930da16-c89f-4d3c-b5d0-58b50f5d71e8");
+        assert_eq!(turn_metadata["session_id"], "session-a");
     }
 
     #[test]
@@ -538,6 +580,7 @@ mod tests {
         let auth = CodexAuthSnapshot {
             access_token: "token".to_string(),
             account_id: Some("account".to_string()),
+            installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
             is_fedramp_account: false,
         };
 
@@ -584,6 +627,7 @@ mod tests {
         let auth = CodexAuthSnapshot {
             access_token: "token".to_string(),
             account_id: Some("account".to_string()),
+            installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
             is_fedramp_account: false,
         };
 
@@ -637,6 +681,7 @@ mod tests {
         let auth = CodexAuthSnapshot {
             access_token: "token".to_string(),
             account_id: Some("account".to_string()),
+            installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
             is_fedramp_account: false,
         };
 
@@ -685,6 +730,7 @@ mod tests {
         let auth = CodexAuthSnapshot {
             access_token: "token".to_string(),
             account_id: Some("account".to_string()),
+            installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
             is_fedramp_account: false,
         };
 

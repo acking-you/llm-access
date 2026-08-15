@@ -1559,6 +1559,7 @@ async fn list_route_reset_credit_details_once(
         .get(&source_url)
         .header(reqwest::header::USER_AGENT, codex_user_agent(&client_version))
         .header("version", &client_version)
+        .header("x-codex-installation-id", &route.installation_id)
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", context.access_token))
         .header(reqwest::header::ACCEPT, "application/json")
         .timeout(RESET_CREDIT_HTTP_REQUEST_TIMEOUT);
@@ -1675,6 +1676,7 @@ async fn consume_route_reset_credit_once_with_binding(
         .post(&source_url)
         .header(reqwest::header::USER_AGENT, codex_user_agent(&client_version))
         .header("version", &client_version)
+        .header("x-codex-installation-id", &route.installation_id)
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", context.access_token))
         .header(reqwest::header::ACCEPT, "application/json")
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -1930,6 +1932,7 @@ async fn fetch_route_usage_once(
         .get(&source_url)
         .header(reqwest::header::USER_AGENT, codex_user_agent(&client_version))
         .header("version", &client_version)
+        .header("x-codex-installation-id", &route.installation_id)
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", context.access_token))
         .header(reqwest::header::ACCEPT, "application/json")
         .timeout(Duration::from_secs(20));
@@ -2451,6 +2454,7 @@ mod tests {
         ProviderCodexRoute {
             rpm_identity: "account-1".to_string(),
             account_name: "codex-primary".to_string(),
+            installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
             account_group_id_at_event: None,
             route_strategy_at_event: RouteStrategy::Auto,
             auth_json: serde_json::json!({
@@ -2777,6 +2781,7 @@ mod tests {
     fn sample_admin_account(name: &str) -> AdminCodexAccount {
         AdminCodexAccount {
             name: name.to_string(),
+            installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
             status: KEY_STATUS_ACTIVE.to_string(),
             account_id: Some(format!("acct-{name}")),
             email: Some(format!("{name}@example.com")),

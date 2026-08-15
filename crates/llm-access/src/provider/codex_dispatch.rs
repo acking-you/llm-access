@@ -23,7 +23,8 @@ use llm_access_codex::{
         align_responses_store_with_upstream, apply_codex_fast_policy, apply_cpa_request_identity,
         apply_gpt53_codex_spark_mapping,
         extract_last_message_content as extract_codex_last_message_content,
-        prepare_gateway_request_from_bytes_with_policy, CodexRequestPolicy,
+        force_account_installation_id, prepare_gateway_request_from_bytes_with_policy,
+        CodexRequestPolicy,
     },
     response::{
         adapt_completed_response_json, apply_upstream_response_headers,
@@ -74,10 +75,10 @@ use super::{
         CodexRouteSelectionContext, CodexRouteSelectionDiagnostics,
     },
     usage_meta::{
-        capture_client_request_body_json, capture_codex_dispatch_request_json,
-        capture_codex_prepared_request_json, capture_error_body, capture_error_bytes,
-        capture_error_message, extract_model_from_json_body, send_upstream_request,
-        strip_codex_stream_request_bodies,
+        capture_client_request_body_json, capture_codex_account_installation_id,
+        capture_codex_dispatch_request_json, capture_codex_prepared_request_json,
+        capture_error_body, capture_error_bytes, capture_error_message,
+        extract_model_from_json_body, send_upstream_request, strip_codex_stream_request_bodies,
     },
     util::{clamp_duration_ms, now_millis},
     CodexAccountCooldowns, CodexAffinityId, CodexAffinityRuntimeConfig, CodexAuthSnapshot,
@@ -593,6 +594,7 @@ pub async fn dispatch_codex_proxy(
             Ok(ctx) => CodexAuthSnapshot {
                 access_token: ctx.access_token,
                 account_id: ctx.account_id,
+                installation_id: route.installation_id.clone(),
                 is_fedramp_account: ctx.is_fedramp_account,
             },
             Err(_) => {
@@ -617,7 +619,7 @@ pub async fn dispatch_codex_proxy(
             Ok(prepared) => prepared,
             Err(err) => return (err.status, err.message).into_response(),
         };
-        let prepared = match align_responses_store_with_upstream(&prepared, &upstream_base) {
+        let mut prepared = match align_responses_store_with_upstream(&prepared, &upstream_base) {
             Ok(prepared) => prepared,
             Err(err) => {
                 tracing::error!(
@@ -653,6 +655,36 @@ pub async fn dispatch_codex_proxy(
                 return codex_surface_error_response(&gateway_path, err.status, &err.message);
             },
         };
+        if let Err(err) =
+            force_account_installation_id(&mut prepared, &request_headers, &route.installation_id)
+        {
+            capture_codex_account_installation_id(&mut usage_meta, &route.installation_id);
+            capture_client_request_body_json(&mut usage_meta, &body);
+            capture_error_message(&mut usage_meta, &err.message);
+            usage_meta.capture_error_class(if err.status.is_client_error() {
+                "invalid_request"
+            } else {
+                "gateway_preflight"
+            });
+            capture_error_body(
+                &mut usage_meta,
+                &codex_surface_error_body(&gateway_path, err.status, &err.message),
+            );
+            record_codex_preflight_failure(CodexPreflightFailureRecord {
+                control_store: control_store.as_ref(),
+                key: &key,
+                endpoint: &gateway_path,
+                model: prepared
+                    .client_visible_model
+                    .clone()
+                    .or_else(|| prepared.model.clone()),
+                status: err.status,
+                meta: &mut usage_meta,
+            })
+            .await;
+            return codex_surface_error_response(&gateway_path, err.status, &err.message);
+        }
+        capture_codex_account_installation_id(&mut usage_meta, &route.installation_id);
         let upstream_url = compute_codex_upstream_url(&upstream_base, &prepared.upstream_path);
         let client = match provider_client(route.proxy.as_ref()) {
             Ok(client) => client,
@@ -732,6 +764,7 @@ pub async fn dispatch_codex_proxy(
                     auth = CodexAuthSnapshot {
                         access_token: ctx.access_token,
                         account_id: ctx.account_id,
+                        installation_id: route.installation_id.clone(),
                         is_fedramp_account: ctx.is_fedramp_account,
                     };
                     let delay =

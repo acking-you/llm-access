@@ -251,6 +251,7 @@ pub(crate) struct CachedCodexAccountView {
     #[serde(default)]
     pub generation: i64,
     pub account_name: String,
+    pub installation_id: String,
     #[serde(default)]
     pub account_id: Option<String>,
     pub status: String,
@@ -364,6 +365,7 @@ mod codex_image_cache_tests {
         let view: CachedCodexAccountView = serde_json::from_value(json!({
             "generation": 1,
             "account_name": "acc-a",
+            "installation_id": "f930da16-c89f-4d3c-b5d0-58b50f5d71e8",
             "status": "active",
             "map_gpt53_codex_to_spark": false,
             "auth_refresh_enabled": true,
@@ -379,6 +381,26 @@ mod codex_image_cache_tests {
 
         assert!(!view.codex_image_generation_enabled);
         assert_eq!(view.codex_image_generation_max_concurrency, 3);
+    }
+
+    #[test]
+    fn cached_codex_account_view_requires_installation_id() {
+        let result = serde_json::from_value::<CachedCodexAccountView>(json!({
+            "generation": 1,
+            "account_name": "acc-a",
+            "status": "active",
+            "map_gpt53_codex_to_spark": false,
+            "auth_refresh_enabled": true,
+            "route_weight_tier": null,
+            "request_max_concurrency": null,
+            "request_min_start_interval_ms": null,
+            "last_refresh_at_ms": null,
+            "last_error": null,
+            "access_token": null,
+            "proxy": null
+        }));
+
+        assert!(result.is_err());
     }
 
     #[test]

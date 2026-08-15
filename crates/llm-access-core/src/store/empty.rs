@@ -848,6 +848,7 @@ impl AdminCodexAccountStore for EmptyAdminCodexAccountStore {
     ) -> anyhow::Result<AdminCodexAccount> {
         Ok(AdminCodexAccount {
             name: account.name,
+            installation_id: account.installation_id,
             status: KEY_STATUS_ACTIVE.to_string(),
             account_id: account.account_id,
             email: None,

@@ -14,6 +14,7 @@ fn route(account_name: &str, key_enabled: bool, account_enabled: bool) -> Provid
     ProviderCodexRoute {
         rpm_identity: account_name.to_string(),
         account_name: account_name.to_string(),
+        installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
         account_group_id_at_event: None,
         route_strategy_at_event: RouteStrategy::Auto,
         auth_json: r#"{"access_token":"token"}"#.to_string(),

@@ -716,6 +716,7 @@ struct KiroWebsearchUsageRecord<'a> {
 struct CodexAuthSnapshot {
     access_token: String,
     account_id: Option<String>,
+    installation_id: String,
     is_fedramp_account: bool,
 }
 

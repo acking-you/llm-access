@@ -20,6 +20,7 @@ mod chat_completions;
 mod cpa_identity;
 mod endpoint_contract;
 mod headers;
+mod installation_identity;
 mod last_message;
 mod native_responses;
 mod normalization;
@@ -34,6 +35,7 @@ pub use headers::{
     external_origin, extract_client_ip_from_headers, extract_header_value,
     resolve_request_url_from_headers, serialize_headers_json,
 };
+pub use installation_identity::force_account_installation_id;
 pub use last_message::extract_last_message_content;
 pub use native_responses::validate_responses_websocket_request;
 pub use normalization::{

@@ -50,6 +50,8 @@ pub struct ProviderProxyConfig {
 pub struct ProviderCodexRoute {
     /// Selected account name.
     pub account_name: String,
+    /// Stable gateway-managed Codex installation identity for this account.
+    pub installation_id: String,
     /// Stable upstream identity used to share RPM state across local aliases.
     pub rpm_identity: String,
     /// Account group id from the key route config at resolution time.
