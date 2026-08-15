@@ -1,4 +1,4 @@
-import { CalendarDays, Check, ChevronDown, Copy, Filter, RotateCcw, X } from "lucide-react";
+import { CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Filter, RotateCcw, X } from "lucide-react";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ErrorNotice,
@@ -101,6 +101,33 @@ function compactDateTimeLabel(value: string): string {
   return value ? value.replace("T", " ").slice(0, 16) : "—";
 }
 
+function parseLocalDateTime(value: string): Date | undefined {
+  if (!value) return undefined;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value);
+  if (!match) return undefined;
+  const [, year, month, day, hour, minute, second = "0"] = match;
+  const parsed = new Date(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second));
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+}
+
+function isSameCalendarDay(left: Date | undefined, right: Date): boolean {
+  return Boolean(left && left.getFullYear() === right.getFullYear() && left.getMonth() === right.getMonth() && left.getDate() === right.getDate());
+}
+
+function monthGrid(month: Date): Date[] {
+  const first = new Date(month.getFullYear(), month.getMonth(), 1);
+  const start = new Date(first);
+  start.setDate(first.getDate() - ((first.getDay() + 6) % 7));
+  return Array.from({ length: 42 }, (_, index) => {
+    const date = new Date(start);
+    date.setDate(start.getDate() + index);
+    return date;
+  });
+}
+
+const HOURS = Array.from({ length: 24 }, (_, index) => String(index).padStart(2, "0"));
+const MINUTES_AND_SECONDS = Array.from({ length: 60 }, (_, index) => String(index).padStart(2, "0"));
+
 type DatePreset = "today" | "7d" | "week" | "30d" | "month";
 
 function presetRange(preset: DatePreset): { start: string; end: string } {
@@ -134,6 +161,8 @@ function DateTimeRangeFilter(props: {
   const [open, setOpen] = useState(false);
   const [draftStart, setDraftStart] = useState(props.start);
   const [draftEnd, setDraftEnd] = useState(props.end);
+  const [activeBoundary, setActiveBoundary] = useState<"start" | "end">("start");
+  const [calendarMonth, setCalendarMonth] = useState(() => new Date(new Date().getFullYear(), new Date().getMonth(), 1));
   const rootRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -156,6 +185,9 @@ function DateTimeRangeFilter(props: {
     if (!open) {
       setDraftStart(props.start);
       setDraftEnd(props.end);
+      const focusDate = parseLocalDateTime(props.start) ?? parseLocalDateTime(props.end) ?? new Date();
+      setActiveBoundary(props.start && !props.end ? "end" : "start");
+      setCalendarMonth(new Date(focusDate.getFullYear(), focusDate.getMonth(), 1));
     }
     setOpen((current) => !current);
   };
@@ -165,6 +197,51 @@ function DateTimeRangeFilter(props: {
     setDraftEnd(range.end);
     props.onChange(range);
     setOpen(false);
+  };
+  const startDate = parseLocalDateTime(draftStart);
+  const endDate = parseLocalDateTime(draftEnd);
+  const activeDate = activeBoundary === "start" ? startDate : endDate;
+  const activeTime = activeDate ?? (() => {
+    const fallback = new Date();
+    fallback.setHours(activeBoundary === "start" ? 0 : 23, activeBoundary === "start" ? 0 : 59, activeBoundary === "start" ? 0 : 59, 0);
+    return fallback;
+  })();
+  const selectDate = (date: Date) => {
+    setCalendarMonth(new Date(date.getFullYear(), date.getMonth(), 1));
+    const current = activeBoundary === "start" ? startDate : endDate;
+    const next = new Date(date);
+    next.setHours(
+      current?.getHours() ?? (activeBoundary === "start" ? 0 : 23),
+      current?.getMinutes() ?? (activeBoundary === "start" ? 0 : 59),
+      current?.getSeconds() ?? (activeBoundary === "start" ? 0 : 59),
+      0,
+    );
+    if (activeBoundary === "start") {
+      setDraftStart(localDateTimeValue(next));
+      if (endDate && next.getTime() > endDate.getTime()) {
+        const adjustedEnd = new Date(next);
+        adjustedEnd.setHours(23, 59, 59, 0);
+        setDraftEnd(localDateTimeValue(adjustedEnd));
+      }
+      setActiveBoundary("end");
+    } else {
+      setDraftEnd(localDateTimeValue(next));
+      if (startDate && next.getTime() < startDate.getTime()) {
+        const adjustedStart = new Date(next);
+        adjustedStart.setHours(0, 0, 0, 0);
+        setDraftStart(localDateTimeValue(adjustedStart));
+      }
+    }
+  };
+  const updateTime = (part: "hour" | "minute" | "second", value: string) => {
+    const current = new Date(activeTime);
+    if (part === "hour") current.setHours(Number(value));
+    if (part === "minute") current.setMinutes(Number(value));
+    if (part === "second") current.setSeconds(Number(value));
+    current.setMilliseconds(0);
+    if (activeBoundary === "start") setDraftStart(localDateTimeValue(current));
+    else setDraftEnd(localDateTimeValue(current));
+    setCalendarMonth(new Date(current.getFullYear(), current.getMonth(), 1));
   };
   const label = props.start || props.end
     ? `${compactDateTimeLabel(props.start)} ~ ${compactDateTimeLabel(props.end)}`
@@ -180,9 +257,51 @@ function DateTimeRangeFilter(props: {
       {open ? (
         <div className="console-date-range-popover" role="dialog" aria-label="选择 Usage 日志日期范围">
           <div className="console-date-range-fields">
-            <label><span>开始时间</span><input type="datetime-local" step="1" value={draftStart} onChange={(event) => setDraftStart(event.target.value)} /></label>
+            <button type="button" className={activeBoundary === "start" ? "active" : ""} onClick={() => { setActiveBoundary("start"); if (startDate) setCalendarMonth(new Date(startDate.getFullYear(), startDate.getMonth(), 1)); }}>
+              <span>开始时间</span><strong>{draftStart ? draftStart.replace("T", " ") : "选择开始时间"}</strong>
+            </button>
             <i>~</i>
-            <label><span>结束时间</span><input type="datetime-local" step="1" value={draftEnd} onChange={(event) => setDraftEnd(event.target.value)} /></label>
+            <button type="button" className={activeBoundary === "end" ? "active" : ""} onClick={() => { setActiveBoundary("end"); if (endDate) setCalendarMonth(new Date(endDate.getFullYear(), endDate.getMonth(), 1)); }}>
+              <span>结束时间</span><strong>{draftEnd ? draftEnd.replace("T", " ") : "选择结束时间"}</strong>
+            </button>
+          </div>
+          <div className="console-date-calendar-layout">
+            <div className="console-date-calendar">
+              <div className="console-date-calendar-head">
+                <strong>{calendarMonth.getFullYear()} 年 {calendarMonth.getMonth() + 1} 月</strong>
+                <div>
+                  <button type="button" aria-label="上个月" onClick={() => setCalendarMonth(new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() - 1, 1))}><ChevronLeft size={15} /></button>
+                  <button type="button" aria-label="下个月" onClick={() => setCalendarMonth(new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() + 1, 1))}><ChevronRight size={15} /></button>
+                </div>
+              </div>
+              <div className="console-date-calendar-weekdays">{["一", "二", "三", "四", "五", "六", "日"].map((day) => <span key={day}>{day}</span>)}</div>
+              <div className="console-date-calendar-days">
+                {monthGrid(calendarMonth).map((date) => {
+                  const dayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+                  const startDay = startDate ? new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate()).getTime() : Number.NaN;
+                  const endDay = endDate ? new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate()).getTime() : Number.NaN;
+                  const inRange = Number.isFinite(startDay) && Number.isFinite(endDay) && dayStart > Math.min(startDay, endDay) && dayStart < Math.max(startDay, endDay);
+                  const classes = [
+                    date.getMonth() === calendarMonth.getMonth() ? "" : "outside",
+                    isSameCalendarDay(startDate, date) ? "range-start" : "",
+                    isSameCalendarDay(endDate, date) ? "range-end" : "",
+                    isSameCalendarDay(new Date(), date) ? "today" : "",
+                    inRange ? "in-range" : "",
+                  ].filter(Boolean).join(" ");
+                  return <button type="button" className={classes} key={localDateTimeValue(date)} aria-label={`${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`} onClick={() => selectDate(date)}>{date.getDate()}</button>;
+                })}
+              </div>
+            </div>
+            <div className="console-date-time-panel">
+              <span>{activeBoundary === "start" ? "开始时间" : "结束时间"}</span>
+              <strong>{String(activeTime.getHours()).padStart(2, "0")}:{String(activeTime.getMinutes()).padStart(2, "0")}:{String(activeTime.getSeconds()).padStart(2, "0")}</strong>
+              <div>
+                <label><span>时</span><select aria-label="小时" value={String(activeTime.getHours()).padStart(2, "0")} onChange={(event) => updateTime("hour", event.target.value)}>{HOURS.map((value) => <option key={value}>{value}</option>)}</select></label>
+                <label><span>分</span><select aria-label="分钟" value={String(activeTime.getMinutes()).padStart(2, "0")} onChange={(event) => updateTime("minute", event.target.value)}>{MINUTES_AND_SECONDS.map((value) => <option key={value}>{value}</option>)}</select></label>
+                <label><span>秒</span><select aria-label="秒" value={String(activeTime.getSeconds()).padStart(2, "0")} onChange={(event) => updateTime("second", event.target.value)}>{MINUTES_AND_SECONDS.map((value) => <option key={value}>{value}</option>)}</select></label>
+              </div>
+              <button type="button" className="ghost" onClick={() => { const today = new Date(); selectDate(today); setCalendarMonth(new Date(today.getFullYear(), today.getMonth(), 1)); }}>选择今天</button>
+            </div>
           </div>
           <div className="console-date-range-presets">
             <button type="button" onClick={() => applyPreset("today")}>今天</button>

@@ -628,7 +628,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         eyebrow={accountWorkspaceOpen ? `${accountProvider === "codex" ? "Codex" : "Kiro"} · 账号池` : config.eyebrow}
         title={accountWorkspaceOpen ? text(selected?.[config.idField], config.title) : config.title}
         description={accountWorkspaceOpen ? "账号的完整状态、额度、调度、代理与操作配置。所有区域随页面自然滚动。" : config.description}
-        meta={accountWorkspaceOpen ? <><Pill tone="info">账号工作区</Pill><span>修改直接写入 llm-access 当前管理 API。</span></> : config.readOnly ? <Pill tone="neutral">read only view</Pill> : <><Pill tone="info">server-side validation</Pill><span>所有写入沿用 llm-access 当前管理 API。</span></>}
+        meta={accountWorkspaceOpen ? <><Pill tone="info">账号工作区</Pill><span className="mono">{text(selected?.[config.idField])}</span></> : config.readOnly ? <Pill tone="neutral">read only view</Pill> : <Pill tone="info">server-side validation</Pill>}
         actions={
           accountWorkspaceOpen ? (
             <>

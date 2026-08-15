@@ -179,10 +179,7 @@ export function OverviewPage(props: OverviewPageProps) {
         title="LLM Access"
         description="Codex、Kiro、用量分析和审核策略共用的一体化运维控制台。"
         meta={
-          <>
-            <Pill tone="success">local control plane</Pill>
-            <span>管理请求通过本机前端代理发送，不在浏览器中保存服务端凭据。</span>
-          </>
+          <Pill tone="success">local control plane</Pill>
         }
         actions={<RefreshButton loading={loading} onClick={() => void load()} />}
       />

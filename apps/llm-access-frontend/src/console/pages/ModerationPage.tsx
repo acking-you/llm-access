@@ -167,7 +167,7 @@ export function ModerationPage() {
         eyebrow="POLICY & MODERATION"
         title="审核策略"
         description="同步关键词门禁、白名单、分类和封禁会话共用同一管理面；AI Review 仍作为独立异步复核能力。"
-        meta={<><Pill tone={keywords.stats.loaded ? "success" : "warning"}>{keywords.stats.loaded ? "gate loaded" : "gate unavailable"}</Pill><span>策略写入后由 llm-access 热加载。</span></>}
+        meta={<Pill tone={keywords.stats.loaded ? "success" : "warning"}>{keywords.stats.loaded ? "gate loaded" : "gate unavailable"}</Pill>}
         actions={<><RefreshButton loading={loading} onClick={() => void load()} />{tab !== "sessions" ? <button type="button" className="primary" onClick={() => setImportState({ kind: tab as ImportState["kind"] })}><Plus size={15} />添加</button> : null}</>}
       />
 

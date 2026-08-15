@@ -279,43 +279,30 @@
 .console-page {
   margin: 0 auto;
   max-width: 1480px;
-  padding: 30px 32px 56px;
+  padding: 18px 32px 56px;
 }
 
 .console-page-head {
-  align-items: flex-start;
+  align-items: center;
   display: flex;
-  gap: 28px;
+  gap: 16px;
   justify-content: space-between;
-  margin-bottom: 24px;
+  margin-bottom: 14px;
+  min-height: 34px;
 }
 
-.console-page-title {
-  max-width: 780px;
+.console-page-head.actions-only {
+  justify-content: flex-end;
 }
 
-.console-eyebrow {
-  color: var(--muted-foreground);
-  display: block;
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.1em;
-  margin-bottom: 7px;
-}
-
-.console-page-title h1 {
-  font-size: clamp(24px, 2.2vw, 32px);
-  font-weight: 650;
-  letter-spacing: -0.035em;
-  line-height: 1.15;
-  margin: 0;
-}
-
-.console-page-title > p {
-  color: var(--muted-foreground);
-  font-size: 14px;
-  line-height: 1.6;
-  margin: 8px 0 0;
+.console-visually-hidden {
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  height: 1px;
+  overflow: hidden;
+  position: absolute;
+  white-space: nowrap;
+  width: 1px;
 }
 
 .console-page-meta {
@@ -325,7 +312,7 @@
   flex-wrap: wrap;
   font-size: 12px;
   gap: 8px;
-  margin-top: 13px;
+  margin: 0;
 }
 
 .console-page-actions,
@@ -1574,10 +1561,12 @@
   border-radius: 10px;
   box-shadow: var(--shadow-lg);
   left: 0;
+  max-height: calc(100vh - 96px);
+  overflow-y: auto;
   padding: 12px;
   position: absolute;
   top: calc(100% + 7px);
-  width: min(520px, calc(100vw - 52px));
+  width: min(580px, calc(100vw - 52px));
   z-index: 45;
 }
 
@@ -1588,16 +1577,39 @@
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
 }
 
-.console-date-range-fields label {
-  color: var(--muted-foreground);
+.console-date-range-fields button {
+  align-items: flex-start;
+  background: var(--card);
   display: flex;
   flex-direction: column;
-  font-size: 10px;
   gap: 5px;
+  justify-content: center;
+  min-height: 52px;
   min-width: 0;
+  padding: 7px 10px;
+  text-align: left;
 }
 
-.console-date-range-fields input,
+.console-date-range-fields button.active {
+  border-color: var(--foreground);
+  box-shadow: 0 0 0 1px var(--foreground);
+}
+
+.console-date-range-fields button span {
+  color: var(--muted-foreground);
+  font-size: 9px;
+}
+
+.console-date-range-fields button strong {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  width: 100%;
+}
+
 .console-usage-compact-field input,
 .console-usage-compact-field select {
   background: var(--card);
@@ -1611,7 +1623,156 @@
   color: var(--muted-foreground);
   font-size: 11px;
   font-style: normal;
-  padding-bottom: 10px;
+  padding-bottom: 20px;
+}
+
+.console-date-calendar-layout {
+  border-bottom: 1px solid var(--border);
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 176px;
+  margin-top: 11px;
+  padding-block: 11px;
+}
+
+.console-date-calendar {
+  min-width: 0;
+  padding-right: 12px;
+}
+
+.console-date-calendar-head {
+  align-items: center;
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 7px;
+  min-height: 30px;
+  padding-left: 7px;
+}
+
+.console-date-calendar-head > strong {
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.console-date-calendar-head > div {
+  display: flex;
+  gap: 3px;
+}
+
+.console-date-calendar-head button {
+  background: transparent;
+  border-color: transparent;
+  min-height: 28px;
+  min-width: 28px;
+  padding: 4px;
+}
+
+.console-date-calendar-weekdays,
+.console-date-calendar-days {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+}
+
+.console-date-calendar-weekdays span {
+  color: var(--muted-foreground);
+  font-size: 9px;
+  padding-block: 4px 6px;
+  text-align: center;
+}
+
+.console-date-calendar-days button {
+  background: transparent;
+  border: 0;
+  border-radius: 7px;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  min-height: 32px;
+  min-width: 0;
+  padding: 0;
+  position: relative;
+}
+
+.console-date-calendar-days button:hover:not(:disabled) {
+  background: var(--muted);
+}
+
+.console-date-calendar-days button.outside {
+  color: color-mix(in oklch, var(--muted-foreground) 52%, transparent);
+}
+
+.console-date-calendar-days button.in-range {
+  background: var(--muted);
+  border-radius: 0;
+}
+
+.console-date-calendar-days button.range-start,
+.console-date-calendar-days button.range-end {
+  background: var(--foreground);
+  border-radius: 7px;
+  color: var(--background);
+  font-weight: 700;
+}
+
+.console-date-calendar-days button.today:not(.range-start, .range-end)::after {
+  background: var(--info);
+  border-radius: 50%;
+  bottom: 3px;
+  content: "";
+  height: 3px;
+  left: 50%;
+  position: absolute;
+  transform: translateX(-50%);
+  width: 3px;
+}
+
+.console-date-time-panel {
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  padding-left: 12px;
+}
+
+.console-date-time-panel > span {
+  color: var(--muted-foreground);
+  font-size: 9px;
+}
+
+.console-date-time-panel > strong {
+  font-family: var(--mono);
+  font-size: 18px;
+  font-weight: 550;
+  letter-spacing: -0.03em;
+  margin-top: 3px;
+}
+
+.console-date-time-panel > div {
+  display: grid;
+  gap: 5px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-top: 10px;
+}
+
+.console-date-time-panel label {
+  color: var(--muted-foreground);
+  display: flex;
+  flex-direction: column;
+  font-size: 9px;
+  gap: 4px;
+}
+
+.console-date-time-panel select {
+  background: var(--card);
+  font-family: var(--mono);
+  font-size: 10px;
+  min-height: 31px;
+  padding-inline: 5px;
+}
+
+.console-date-time-panel > button {
+  font-size: 10px;
+  margin-top: auto;
+  min-height: 30px;
+  width: 100%;
 }
 
 .console-date-range-presets {
@@ -2370,8 +2531,8 @@
 @media (max-width: 560px) {
   .console-app-header { gap: 5px; padding-inline: 7px; }
   .console-brand > span:last-child { display: none; }
-  .console-page { padding: 22px 13px 44px; }
-  .console-page-head { flex-direction: column; gap: 14px; }
+  .console-page { padding: 14px 13px 44px; }
+  .console-page-head { align-items: stretch; flex-direction: column; gap: 8px; }
   .console-page-actions { width: 100%; }
   .console-page-actions > button { flex: 1; }
   .console-account-workspace { padding: 15px; }
@@ -2410,6 +2571,10 @@
   .console-usage-filter-actions button { flex: 1; }
   .console-date-range-fields { align-items: stretch; grid-template-columns: 1fr; }
   .console-date-range-fields > i { display: none; }
+  .console-date-calendar-layout { grid-template-columns: 1fr; }
+  .console-date-calendar { padding-right: 0; }
+  .console-date-time-panel { border-left: 0; border-top: 1px solid var(--border); margin-top: 10px; padding-left: 0; padding-top: 10px; }
+  .console-date-time-panel > button { margin-top: 10px; }
   .console-date-range-presets { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .console-usage-section { padding: 13px; }
   .console-timing-list > div { grid-template-columns: 88px minmax(64px, 1fr) 84px; }
@@ -2419,6 +2584,7 @@
   .console-route,
   .console-overlay,
   .console-command-overlay,
+  .console-date-range-popover,
   .console-drawer,
   .console-confirm,
   .console-connection,

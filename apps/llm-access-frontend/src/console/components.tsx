@@ -39,13 +39,9 @@ export interface PageHeaderProps {
 
 export function PageHeader(props: PageHeaderProps) {
   return (
-    <header className="console-page-head">
-      <div className="console-page-title">
-        <span className="console-eyebrow">{props.eyebrow}</span>
-        <h1>{props.title}</h1>
-        <p>{props.description}</p>
-        {props.meta ? <div className="console-page-meta">{props.meta}</div> : null}
-      </div>
+    <header className={`console-page-head ${props.meta ? "" : "actions-only"}`} aria-label={props.title}>
+      <h1 className="console-visually-hidden">{props.title}</h1>
+      {props.meta ? <div className="console-page-meta">{props.meta}</div> : null}
       {props.actions ? <div className="console-page-actions">{props.actions}</div> : null}
     </header>
   );

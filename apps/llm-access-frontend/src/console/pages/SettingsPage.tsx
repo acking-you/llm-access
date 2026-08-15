@@ -140,7 +140,7 @@ export function SettingsPage() {
         eyebrow="RUNTIME CONFIG"
         title="运行时配置"
         description="覆盖 StaticFlow Admin 中全部 llm-access 运行参数；保存时提交完整、类型保持不变的配置快照。"
-        meta={<><Pill tone={dirty ? "warning" : "success"}>{dirty ? "unsaved changes" : "in sync"}</Pill><span>复杂对象由前端解析；JSON 文本字段由服务端校验。</span></>}
+        meta={<Pill tone={dirty ? "warning" : "success"}>{dirty ? "unsaved changes" : "in sync"}</Pill>}
         actions={
           <>
             <RefreshButton loading={loading} onClick={() => void load()} label="重新加载" />

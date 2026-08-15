@@ -194,7 +194,7 @@ export function RequestsPage() {
         eyebrow="REVIEW QUEUES"
         title="申请与贡献审核"
         description="集中处理 Key 申请、Codex 账号贡献与赞助展示，详情保留完整的管理端字段。"
-        meta={<><Pill tone="warning">manual decision</Pill><span>批准与拒绝均由服务端保存审核记录。</span></>}
+        meta={<Pill tone="warning">manual decision</Pill>}
         actions={<RefreshButton loading={loading} onClick={() => void load()} />}
       />
 
