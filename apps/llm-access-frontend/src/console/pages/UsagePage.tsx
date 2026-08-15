@@ -1,4 +1,4 @@
-import { Check, Copy, Filter, RotateCcw, X } from "lucide-react";
+import { CalendarDays, Check, ChevronDown, Copy, Filter, RotateCcw, X } from "lucide-react";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ErrorNotice,
@@ -73,10 +73,132 @@ const DEFAULT_FILTERS: UsageFilters = {
   end: "",
 };
 
+function usageFilterCount(filters: UsageFilters): number {
+  return [
+    filters.start || filters.end,
+    filters.keyId,
+    filters.account,
+    filters.model,
+    filters.endpoint,
+    filters.statusKind,
+    filters.statusCode,
+    filters.source !== "hot" ? filters.source : "",
+  ].filter(Boolean).length;
+}
+
 function timestamp(value: string): number | undefined {
   if (!value.trim()) return undefined;
   const parsed = new Date(value).getTime();
   return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function localDateTimeValue(date: Date): string {
+  const part = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${part(date.getMonth() + 1)}-${part(date.getDate())}T${part(date.getHours())}:${part(date.getMinutes())}:${part(date.getSeconds())}`;
+}
+
+function compactDateTimeLabel(value: string): string {
+  return value ? value.replace("T", " ").slice(0, 16) : "—";
+}
+
+type DatePreset = "today" | "7d" | "week" | "30d" | "month";
+
+function presetRange(preset: DatePreset): { start: string; end: string } {
+  const now = new Date();
+  const start = new Date(now);
+  const end = new Date(now);
+  end.setHours(23, 59, 59, 0);
+  if (preset === "today") {
+    start.setHours(0, 0, 0, 0);
+  } else if (preset === "7d") {
+    start.setDate(start.getDate() - 6);
+    start.setHours(0, 0, 0, 0);
+  } else if (preset === "week") {
+    start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+    start.setHours(0, 0, 0, 0);
+  } else if (preset === "30d") {
+    start.setDate(start.getDate() - 29);
+    start.setHours(0, 0, 0, 0);
+  } else {
+    start.setDate(1);
+    start.setHours(0, 0, 0, 0);
+  }
+  return { start: localDateTimeValue(start), end: localDateTimeValue(end) };
+}
+
+function DateTimeRangeFilter(props: {
+  start: string;
+  end: string;
+  onChange: (range: { start: string; end: string }) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [draftStart, setDraftStart] = useState(props.start);
+  const [draftEnd, setDraftEnd] = useState(props.end);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [open]);
+
+  const toggle = () => {
+    if (!open) {
+      setDraftStart(props.start);
+      setDraftEnd(props.end);
+    }
+    setOpen((current) => !current);
+  };
+  const applyPreset = (preset: DatePreset) => {
+    const range = presetRange(preset);
+    setDraftStart(range.start);
+    setDraftEnd(range.end);
+    props.onChange(range);
+    setOpen(false);
+  };
+  const label = props.start || props.end
+    ? `${compactDateTimeLabel(props.start)} ~ ${compactDateTimeLabel(props.end)}`
+    : "日期范围";
+
+  return (
+    <div className="console-date-range" ref={rootRef}>
+      <button type="button" className={`console-date-range-trigger ${props.start || props.end ? "active" : ""}`} aria-expanded={open} aria-haspopup="dialog" onClick={toggle}>
+        <CalendarDays size={15} />
+        <span>{label}</span>
+        <ChevronDown size={14} className={open ? "open" : ""} />
+      </button>
+      {open ? (
+        <div className="console-date-range-popover" role="dialog" aria-label="选择 Usage 日志日期范围">
+          <div className="console-date-range-fields">
+            <label><span>开始时间</span><input type="datetime-local" step="1" value={draftStart} onChange={(event) => setDraftStart(event.target.value)} /></label>
+            <i>~</i>
+            <label><span>结束时间</span><input type="datetime-local" step="1" value={draftEnd} onChange={(event) => setDraftEnd(event.target.value)} /></label>
+          </div>
+          <div className="console-date-range-presets">
+            <button type="button" onClick={() => applyPreset("today")}>今天</button>
+            <button type="button" onClick={() => applyPreset("7d")}>近 7 天</button>
+            <button type="button" onClick={() => applyPreset("week")}>本周</button>
+            <button type="button" onClick={() => applyPreset("30d")}>近 30 天</button>
+            <button type="button" onClick={() => applyPreset("month")}>本月</button>
+          </div>
+          <div className="console-date-range-actions">
+            <button type="button" className="ghost" onClick={() => { setDraftStart(""); setDraftEnd(""); props.onChange({ start: "", end: "" }); setOpen(false); }}>清空</button>
+            <button type="button" className="primary" onClick={() => { props.onChange({ start: draftStart, end: draftEnd }); setOpen(false); }}>确定</button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 function pretty(value: JsonValue | undefined): string {
@@ -423,6 +545,7 @@ export function UsagePage() {
   const [selected, setSelected] = useState<JsonObject | null>(null);
   const [detail, setDetail] = useState<JsonObject | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [advancedFiltersOpen, setAdvancedFiltersOpen] = useState(false);
   const detailRequest = useRef(0);
 
   const load = useCallback(async () => {
@@ -491,7 +614,13 @@ export function UsagePage() {
   const modelOptions = optionValues(filterOptions.models);
   const accountOptions = optionValues(filterOptions.accounts);
   const endpointOptions = optionValues(filterOptions.endpoints);
-  const activeFilterCount = Object.entries(applied).filter(([key, value]) => value && !(key === "source" && value === "hot")).length;
+  const activeFilterCount = usageFilterCount(applied);
+  const draftFilterCount = usageFilterCount(draft);
+  const advancedDraftCount = [draft.endpoint, draft.statusKind, draft.statusCode, draft.source !== "hot" ? draft.source : ""].filter(Boolean).length;
+  const filtersDirty = (Object.keys(DEFAULT_FILTERS) as Array<keyof UsageFilters>).some((key) => draft[key] !== applied[key]);
+  const canResetFilters = draftFilterCount > 0 || activeFilterCount > 0 || filtersDirty;
+  const sourceLabel = applied.source === "archive" ? "历史归档" : applied.source === "all" ? "在线 + 归档" : "在线数据";
+  const statusLabel = applied.statusKind === "ok" ? "仅正常 2xx" : applied.statusKind === "non_ok" ? "仅异常请求" : applied.statusCode ? `HTTP ${applied.statusCode}` : "全部状态";
 
   const updateDraft = (patch: Partial<UsageFilters>) => setDraft((current) => ({ ...current, ...patch }));
   const applyFilters = (event: FormEvent) => {
@@ -535,26 +664,45 @@ export function UsagePage() {
         { label: "Credits", value: numberValue(pathValue(snapshot, "totals.credit_total")).toFixed(4), hint: `${compactNumber(pathValue(snapshot, "totals.credit_missing_events"))} missing`, tone: numberValue(pathValue(snapshot, "totals.credit_missing_events")) > 0 ? "warning" : "neutral" },
       ]} />
 
-      <Panel title="筛选 Usage 日志" description="编辑筛选条件后点击“查询”；翻页、刷新和打开详情不会丢失当前条件。">
+      <section className="console-usage-filter-shell" aria-label="筛选 Usage 日志">
         <form className="console-usage-filter" onSubmit={applyFilters}>
-          <label><span>开始时间</span><input type="datetime-local" step="1" value={draft.start} onChange={(event) => updateDraft({ start: event.target.value })} /></label>
-          <label><span>结束时间</span><input type="datetime-local" step="1" value={draft.end} onChange={(event) => updateDraft({ end: event.target.value })} /></label>
-          <label><span>Key</span><select value={draft.keyId} onChange={(event) => updateDraft({ keyId: event.target.value })}><option value="">全部 Key</option>{keys.map((key) => <option key={text(key.id)} value={text(key.id)}>{text(key.name)} · {text(key.id)}</option>)}</select></label>
-          <label><span>账号</span><input list="usage-accounts" value={draft.account} onChange={(event) => updateDraft({ account: event.target.value })} placeholder="全部账号" /></label>
-          <label><span>模型</span><input list="usage-models" value={draft.model} onChange={(event) => updateDraft({ model: event.target.value })} placeholder="全部模型" /></label>
-          <label><span>Endpoint</span><input list="usage-endpoints" value={draft.endpoint} onChange={(event) => updateDraft({ endpoint: event.target.value })} placeholder="全部 Endpoint" /></label>
-          <label><span>状态类型</span><select value={draft.statusKind} onChange={(event) => updateDraft({ statusKind: event.target.value })}><option value="">全部</option><option value="ok">正常 2xx</option><option value="non_ok">异常 / 非 2xx</option></select></label>
-          <label><span>HTTP 状态码</span><input type="number" min="100" max="599" value={draft.statusCode} onChange={(event) => updateDraft({ statusCode: event.target.value })} placeholder="如 429" /></label>
-          <label><span>数据来源</span><select value={draft.source} onChange={(event) => updateDraft({ source: event.target.value })}><option value="hot">在线</option><option value="archive">历史归档</option><option value="all">全部</option></select></label>
-          <div className="console-usage-filter-actions">
-            <button type="button" className="ghost" onClick={resetFilters}><RotateCcw size={14} />重置</button>
-            <button type="submit" className="primary"><Filter size={14} />查询</button>
+          <div className="console-usage-filter-primary">
+            <DateTimeRangeFilter start={draft.start} end={draft.end} onChange={(range) => updateDraft(range)} />
+            <div className="console-usage-compact-field"><select aria-label="Key" value={draft.keyId} onChange={(event) => updateDraft({ keyId: event.target.value })}><option value="">全部 Key</option>{keys.map((key) => <option key={text(key.id)} value={text(key.id)}>{text(key.name)} · {text(key.id)}</option>)}</select></div>
+            <div className="console-usage-compact-field"><input aria-label="账号" list="usage-accounts" value={draft.account} onChange={(event) => updateDraft({ account: event.target.value })} placeholder="全部账号" /></div>
+            <div className="console-usage-compact-field"><input aria-label="模型" list="usage-models" value={draft.model} onChange={(event) => updateDraft({ model: event.target.value })} placeholder="全部模型" /></div>
+            <button type="button" className={`console-usage-filter-expand ${advancedFiltersOpen ? "open" : ""}`} aria-expanded={advancedFiltersOpen} onClick={() => setAdvancedFiltersOpen((current) => !current)}>
+              更多筛选
+              {advancedDraftCount > 0 ? <span>{advancedDraftCount}</span> : null}
+              <ChevronDown size={14} />
+            </button>
+          </div>
+          {advancedFiltersOpen ? (
+            <div className="console-usage-filter-advanced">
+              <div className="console-usage-compact-field"><input aria-label="Endpoint" list="usage-endpoints" value={draft.endpoint} onChange={(event) => updateDraft({ endpoint: event.target.value })} placeholder="全部 Endpoint" /></div>
+              <div className="console-usage-compact-field"><select aria-label="状态类型" value={draft.statusKind} onChange={(event) => updateDraft({ statusKind: event.target.value })}><option value="">全部状态</option><option value="ok">正常 2xx</option><option value="non_ok">异常 / 非 2xx</option></select></div>
+              <div className="console-usage-compact-field"><input aria-label="HTTP 状态码" type="number" min="100" max="599" value={draft.statusCode} onChange={(event) => updateDraft({ statusCode: event.target.value })} placeholder="HTTP 状态码，如 429" /></div>
+              <div className="console-usage-compact-field"><select aria-label="数据来源" value={draft.source} onChange={(event) => updateDraft({ source: event.target.value })}><option value="hot">在线数据</option><option value="archive">历史归档</option><option value="all">在线 + 归档</option></select></div>
+            </div>
+          ) : null}
+          <div className="console-usage-filter-footer">
+            <div className="console-usage-filter-state">
+              <i className={loading ? "loading" : filtersDirty ? "dirty" : "ready"} />
+              <strong>{loading ? "正在查询" : filtersDirty ? "条件已修改，等待查询" : `${compactNumber(total)} 条匹配`}</strong>
+              <span>已应用 {activeFilterCount} 项</span>
+              <span>{sourceLabel}</span>
+              <span>{statusLabel}</span>
+            </div>
+            <div className="console-usage-filter-actions">
+              <button type="button" className="ghost" disabled={!canResetFilters || loading} onClick={resetFilters}><RotateCcw size={14} />重置</button>
+              <button type="submit" className="primary" disabled={loading}><Filter size={14} />{loading ? "查询中…" : "查询"}</button>
+            </div>
           </div>
           <datalist id="usage-accounts">{datalists.accounts.map((value) => <option key={value} value={value} />)}</datalist>
           <datalist id="usage-models">{datalists.models.map((value) => <option key={value} value={value} />)}</datalist>
           <datalist id="usage-endpoints">{datalists.endpoints.map((value) => <option key={value} value={value} />)}</datalist>
         </form>
-      </Panel>
+      </section>
 
       {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
 

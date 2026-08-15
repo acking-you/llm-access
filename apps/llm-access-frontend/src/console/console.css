@@ -1508,13 +1508,87 @@
   gap: 7px;
 }
 
-.console-usage-filter {
-  display: grid;
-  gap: 11px;
-  grid-template-columns: repeat(5, minmax(150px, 1fr));
+.console-usage-filter-shell {
+  background: color-mix(in oklch, var(--card) 72%, var(--muted));
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  margin-bottom: 18px;
+  padding: 12px;
 }
 
-.console-usage-filter > label {
+.console-usage-filter {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.console-usage-filter-primary {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.console-date-range {
+  flex: 2 1 340px;
+  min-width: 280px;
+  position: relative;
+}
+
+.console-date-range-trigger {
+  background: var(--card);
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 450;
+  justify-content: flex-start;
+  min-width: 0;
+  padding-inline: 10px;
+  width: 100%;
+}
+
+.console-date-range-trigger.active {
+  color: var(--foreground);
+}
+
+.console-date-range-trigger > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.console-date-range-trigger > svg:last-child {
+  margin-left: auto;
+  transition: transform var(--dur) var(--ease);
+}
+
+.console-date-range-trigger > svg:last-child.open {
+  transform: rotate(180deg);
+}
+
+.console-date-range-popover {
+  animation: console-dialog-in 160ms var(--ease) both;
+  background: var(--popover);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-lg);
+  left: 0;
+  padding: 12px;
+  position: absolute;
+  top: calc(100% + 7px);
+  width: min(520px, calc(100vw - 52px));
+  z-index: 45;
+}
+
+.console-date-range-fields {
+  align-items: end;
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+}
+
+.console-date-range-fields label {
   color: var(--muted-foreground);
   display: flex;
   flex-direction: column;
@@ -1523,16 +1597,140 @@
   min-width: 0;
 }
 
-.console-usage-filter input,
-.console-usage-filter select {
-  background: var(--background);
+.console-date-range-fields input,
+.console-usage-compact-field input,
+.console-usage-compact-field select {
+  background: var(--card);
   color: var(--foreground);
+  font-size: 12px;
+  min-width: 0;
   width: 100%;
 }
 
-.console-usage-filter-actions {
-  align-items: flex-end;
+.console-date-range-fields > i {
+  color: var(--muted-foreground);
+  font-size: 11px;
+  font-style: normal;
+  padding-bottom: 10px;
+}
+
+.console-date-range-presets {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  margin-top: 10px;
+}
+
+.console-date-range-presets button {
+  background: var(--muted);
+  border-color: transparent;
+  font-size: 10px;
+  min-height: 29px;
+  padding: 4px 7px;
+}
+
+.console-date-range-actions {
+  border-top: 1px solid var(--border);
   display: flex;
+  gap: 7px;
+  justify-content: flex-end;
+  margin-top: 11px;
+  padding-top: 10px;
+}
+
+.console-date-range-actions button {
+  min-height: 31px;
+}
+
+.console-usage-compact-field {
+  flex: 1 1 170px;
+  min-width: 145px;
+}
+
+.console-usage-filter-expand {
+  background: transparent;
+  color: var(--muted-foreground);
+  flex: 0 0 auto;
+  padding-inline: 9px;
+}
+
+.console-usage-filter-expand:hover:not(:disabled),
+.console-usage-filter-expand.open {
+  color: var(--foreground);
+}
+
+.console-usage-filter-expand > span {
+  align-items: center;
+  background: var(--foreground);
+  border-radius: 999px;
+  color: var(--background);
+  display: inline-flex;
+  font-size: 9px;
+  height: 18px;
+  justify-content: center;
+  min-width: 18px;
+  padding-inline: 5px;
+}
+
+.console-usage-filter-expand > svg {
+  transition: transform var(--dur) var(--ease);
+}
+
+.console-usage-filter-expand.open > svg {
+  transform: rotate(180deg);
+}
+
+.console-usage-filter-advanced {
+  animation: console-route-in 170ms var(--ease) both;
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(4, minmax(150px, 1fr));
+}
+
+.console-usage-filter-footer {
+  align-items: center;
+  border-top: 1px solid var(--border);
+  display: flex;
+  gap: 14px;
+  justify-content: space-between;
+  padding-top: 9px;
+}
+
+.console-usage-filter-state {
+  align-items: center;
+  color: var(--muted-foreground);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 10px;
+  gap: 7px;
+  min-width: 0;
+}
+
+.console-usage-filter-state > i {
+  background: var(--faint);
+  border-radius: 50%;
+  height: 7px;
+  width: 7px;
+}
+
+.console-usage-filter-state > i.ready { background: var(--success); }
+.console-usage-filter-state > i.dirty { background: var(--warning); }
+.console-usage-filter-state > i.loading { animation: console-pulse 1.2s ease-in-out infinite; background: var(--info); }
+
+.console-usage-filter-state strong {
+  color: var(--foreground);
+  font-size: 11px;
+}
+
+.console-usage-filter-state > span {
+  border-left: 1px solid var(--border);
+  padding-left: 7px;
+}
+
+.console-usage-filter-actions {
+  align-items: center;
+  display: flex;
+  flex: 0 0 auto;
   gap: 7px;
   justify-content: flex-end;
 }
@@ -2131,7 +2329,8 @@
   .console-dashboard-grid.three { grid-template-columns: 1fr; }
   .console-form-grid.account-config { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .console-toggle-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .console-usage-filter { grid-template-columns: repeat(3, minmax(150px, 1fr)); }
+  .console-date-range { flex-basis: 100%; }
+  .console-usage-filter-advanced { grid-template-columns: repeat(2, minmax(150px, 1fr)); }
 }
 
 @media (max-width: 820px) {
@@ -2165,7 +2364,7 @@
   .console-toolbar { align-items: stretch; flex-direction: column; }
   .console-toolbar-fields { margin-left: 0; }
   .console-search { min-width: 100%; }
-  .console-usage-filter { grid-template-columns: repeat(2, minmax(150px, 1fr)); }
+  .console-usage-compact-field { flex-basis: calc(50% - 8px); }
 }
 
 @media (max-width: 560px) {
@@ -2199,10 +2398,19 @@
   .console-toggle-grid,
   .console-quota-grid { grid-template-columns: 1fr; }
   .console-probe-row { align-items: stretch; grid-template-columns: 1fr; }
-  .console-usage-filter,
   .console-token-grid { grid-template-columns: 1fr; }
+  .console-usage-filter-shell { padding: 10px; }
+  .console-date-range,
+  .console-usage-compact-field { flex-basis: 100%; min-width: 0; }
+  .console-usage-filter-expand { flex: 1 1 100%; }
+  .console-usage-filter-advanced { grid-template-columns: 1fr; }
+  .console-usage-filter-footer { align-items: stretch; flex-direction: column; }
+  .console-usage-filter-state > span:last-child { display: none; }
   .console-usage-filter-actions { justify-content: stretch; }
   .console-usage-filter-actions button { flex: 1; }
+  .console-date-range-fields { align-items: stretch; grid-template-columns: 1fr; }
+  .console-date-range-fields > i { display: none; }
+  .console-date-range-presets { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .console-usage-section { padding: 13px; }
   .console-timing-list > div { grid-template-columns: 88px minmax(64px, 1fr) 84px; }
 }
