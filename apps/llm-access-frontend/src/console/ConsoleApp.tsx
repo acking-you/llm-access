@@ -39,8 +39,7 @@ import { UsagePage } from "./pages/UsagePage";
 type RouteId =
   | "dashboard"
   | "monitor"
-  | "codex-usage"
-  | "kiro-usage"
+  | "usage"
   | "journal"
   | "codex-keys"
   | "codex-accounts"
@@ -70,8 +69,7 @@ interface RouteDefinition {
 const ROUTES: RouteDefinition[] = [
   { id: "dashboard", path: "/console", label: "控制台总览", description: "健康、请求、账号池与后台处理", icon: Gauge, group: "概览" },
   { id: "monitor", path: "/console/observability", label: "流量与故障", description: "延迟、状态码、failover 与代理流量", icon: Activity, group: "可观测性" },
-  { id: "codex-usage", path: "/console/usage/codex", label: "Codex 用量", description: "请求、Token 与路由明细", icon: DatabaseZap, group: "可观测性" },
-  { id: "kiro-usage", path: "/console/usage/kiro", label: "Kiro 用量", description: "Credits、缓存与流明细", icon: DatabaseZap, group: "可观测性" },
+  { id: "usage", path: "/console/usage", label: "Usage 日志", description: "全局请求、Token、Credits 与路由明细", icon: DatabaseZap, group: "可观测性" },
   { id: "journal", path: "/console/journal", label: "Usage Journal", description: "热日志、Worker 与文件预览", icon: Boxes, group: "可观测性" },
   { id: "codex-keys", path: "/console/codex/keys", label: "Keys", description: "额度、路由和能力开关", icon: KeyRound, group: "Codex" },
   { id: "codex-accounts", path: "/console/codex/accounts", label: "账号池", description: "套餐、健康、限流与代理", icon: Users, group: "Codex" },
@@ -94,6 +92,7 @@ const GROUPS: RouteDefinition["group"][] = ["概览", "可观测性", "Codex", "
 
 function routeFromPath(pathname: string): RouteId {
   const normalized = pathname === "/" ? "/console" : pathname.replace(/\/+$/, "");
+  if (normalized === "/console/usage/codex" || normalized === "/console/usage/kiro") return "usage";
   return ROUTES.find((route) => route.path === normalized)?.id ?? "dashboard";
 }
 
@@ -116,7 +115,7 @@ export function ConsoleApp() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [connectionOpen, setConnectionOpen] = useState(false);
-  const [adminToken, setAdminToken] = useState("");
+  const [adminToken, setAdminToken] = useState(() => gatewayApi.getAdminToken());
   const [healthy, setHealthy] = useState<boolean | null>(null);
   const [theme, setTheme] = useTheme();
 
@@ -230,7 +229,7 @@ export function ConsoleApp() {
           <div className="console-connection" role="dialog" aria-modal="true" onMouseDown={(event) => event.stopPropagation()}>
             <div className="console-connection-head"><span><Network size={18} />连接设置</span><button type="button" className="icon-btn ghost" onClick={() => setConnectionOpen(false)}><X size={16} /></button></div>
             <p>默认通过 llm-access-frontend 的同源代理访问本机管理面。只有部署为直连模式时才需要临时 Admin Token。</p>
-            <label className="console-field"><span>Session-only Admin Token</span><input type="password" value={adminToken} onChange={(event) => setAdminToken(event.target.value)} placeholder={gatewayApi.hasAdminToken() ? "已在当前标签页设置" : "留空使用本机访问策略"} /></label>
+            <label className="console-field"><span>Session-only Admin Token（完整值）</span><input type="text" value={adminToken} onChange={(event) => setAdminToken(event.target.value)} placeholder="留空使用本机访问策略" /></label>
             <div className="console-connection-actions"><button type="button" className="ghost" onClick={() => { gatewayApi.setAdminToken(""); setAdminToken(""); }}>清除</button><button type="button" className="primary" onClick={() => { gatewayApi.setAdminToken(adminToken); setConnectionOpen(false); }}>保存到 Session</button></div>
           </div>
         </div>
@@ -245,8 +244,7 @@ function renderRoute(route: RouteId, navigate: (route: string) => void): ReactNo
   switch (route) {
     case "dashboard": return <OverviewPage onNavigate={navigate} />;
     case "monitor": return <MonitorPage />;
-    case "codex-usage": return <UsagePage provider="codex" />;
-    case "kiro-usage": return <UsagePage provider="kiro" />;
+    case "usage": return <UsagePage />;
     case "journal": return <JournalPage />;
     case "requests": return <RequestsPage />;
     case "kiro-runtime": return <KiroRuntimePage onNavigate={navigate} />;

@@ -146,11 +146,11 @@ export function JournalPage() {
         </div>
       </Panel>
 
-      <Panel title="当前事件" description="点击行查看经前端二次脱敏后的原始 Journal 记录。" flush>
+      <Panel title="当前事件" description="点击行查看完整的原始 Journal 记录。" flush>
         <DataTable rows={events} columns={EVENT_COLUMNS} onSelect={setSelected} emptyTitle="当前文件没有完整事件" emptyDescription="写入块完成后会出现在这里。" />
       </Panel>
 
-      <JsonInspector value={selected ?? {}} title={selected ? "选中事件（敏感字段已隐藏）" : "选择一条事件查看原始数据"} />
+      <JsonInspector value={selected ?? {}} title={selected ? "选中事件完整数据" : "选择一条事件查看原始数据"} />
     </div>
   );
 }

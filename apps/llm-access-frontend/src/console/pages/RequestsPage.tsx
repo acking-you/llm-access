@@ -6,7 +6,7 @@ import {
   DataTable,
   Drawer,
   ErrorNotice,
-  JsonActionDialog,
+  TypedActionDialog,
   JsonInspector,
   InlineNotice,
   PageHeader,
@@ -193,7 +193,7 @@ export function RequestsPage() {
       <PageHeader
         eyebrow="REVIEW QUEUES"
         title="申请与贡献审核"
-        description="集中处理 Key 申请、Codex 账号贡献与赞助展示，敏感 token 仅在脱敏详情中确认存在性。"
+        description="集中处理 Key 申请、Codex 账号贡献与赞助展示，详情保留完整的管理端字段。"
         meta={<><Pill tone="warning">manual decision</Pill><span>批准与拒绝均由服务端保存审核记录。</span></>}
         actions={<RefreshButton loading={loading} onClick={() => void load()} />}
       />
@@ -220,14 +220,14 @@ export function RequestsPage() {
         <Pager offset={offset} limit={PAGE_SIZE} total={total} onChange={setOffset} />
       </Panel>
 
-      <Drawer open={selected !== null} title={text(selected?.request_id, "申请详情")} description="敏感凭据在前端展示前已统一隐藏。" onClose={() => setSelected(null)} wide>
+      <Drawer open={selected !== null} title={text(selected?.request_id, "申请详情")} description="当前申请的完整管理端记录。" onClose={() => setSelected(null)} wide>
         {selected ? <JsonInspector value={selected} /> : null}
       </Drawer>
 
-      <JsonActionDialog open={dialog !== null} title={dialog?.title ?? "审核操作"} description={dialog?.description ?? ""} initialValue={dialog?.template} pending={pending} error={dialogError} destructive={dialog?.title.includes("拒绝")} onClose={() => setDialog(null)} onSubmit={(value) => void runAction(value)} />
+      <TypedActionDialog open={dialog !== null} title={dialog?.title ?? "审核操作"} description={dialog?.description ?? ""} initialValue={dialog?.template} pending={pending} error={dialogError} destructive={dialog?.title.includes("拒绝")} onClose={() => setDialog(null)} onSubmit={(value) => void runAction(value)} />
 
       <Drawer open={actionResult !== null} title="审核操作已完成" description="签发结果只在当前浏览器内存中展示。" onClose={() => setActionResult(null)} wide>
-        {actionResult ? <div className="console-detail-stack"><InlineNotice tone="warning">批准申请可能返回一次性 Key secret，请在关闭前安全保存。</InlineNotice><JsonInspector value={actionResult} title="原始审核结果" redactSensitive={false} /></div> : null}
+        {actionResult ? <div className="console-detail-stack"><InlineNotice tone="warning">批准申请返回的完整 Key secret 会直接保留在这里，并可从结果中复制。</InlineNotice><JsonInspector value={actionResult} title="完整审核结果" /></div> : null}
       </Drawer>
 
       <ConfirmDialog open={deleteRow !== null} title="删除赞助申请？" description="删除后不可从当前队列恢复。" pending={pending} onClose={() => setDeleteRow(null)} onConfirm={() => void removeSponsor()} />

@@ -6,7 +6,7 @@ import {
   DataTable,
   Drawer,
   ErrorNotice,
-  JsonActionDialog,
+  TypedActionDialog,
   JsonInspector,
   PageHeader,
   Panel,
@@ -16,7 +16,7 @@ import {
 } from "../components";
 import { gatewayApi } from "../gateway-api";
 import type { JsonObject, JsonValue } from "../model";
-import { compactNumber, formatBytes, formatDuration, listAt, numberValue, pathValue, redactUrlCredentials, statusTone, text } from "../model";
+import { compactNumber, formatBytes, formatDuration, listAt, numberValue, pathValue, statusTone, text } from "../model";
 
 interface ActionDialog {
   title: string;
@@ -29,7 +29,7 @@ interface ActionDialog {
 const COLUMNS: Column[] = [
   { key: "name", label: "名称", className: "strong" },
   { key: "status", label: "状态", render: (row) => <Pill tone={statusTone(row.status)}>{text(row.status)}</Pill> },
-  { key: "proxy_url", label: "Proxy URL", render: (row) => <span className="mono small">{redactUrlCredentials(row.proxy_url)}</span> },
+  { key: "proxy_url", label: "Proxy URL", render: (row) => <span className="mono small">{text(row.proxy_url)}</span> },
   { key: "effective_source", label: "来源", render: (row) => <Pill tone="info">{text(row.effective_source)}</Pill> },
   { key: "codex", label: "Codex check", render: (row) => <span>{text(pathValue(row, "latest_codex_check.status_code"))} · {formatDuration(pathValue(row, "latest_codex_check.latency_ms"))}</span> },
   { key: "kiro", label: "Kiro check", render: (row) => <span>{text(pathValue(row, "latest_kiro_check.status_code"))} · {formatDuration(pathValue(row, "latest_kiro_check.latency_ms"))}</span> },
@@ -107,7 +107,7 @@ export function ProxiesPage() {
       <button type="button" className="icon-btn ghost" title="连通性检查" aria-label="连通性检查" onClick={() => setDialog({ title: `检查 ${text(row.name)}`, description: "connectivity 只验证代理目标；full_chain 会继续验证 Provider 链路。", path: `${mutationPath(row)}/check/codex`, method: "POST", template: { mode: "connectivity" } })}><Activity size={15} /></button>
       <button type="button" className="icon-btn ghost" title="Kiro 连通性检查" aria-label="Kiro 连通性检查" onClick={() => setDialog({ title: `检查 ${text(row.name)} / Kiro`, description: "connectivity 只验证代理目标；full_chain 会继续验证 Provider 链路。", path: `${mutationPath(row)}/check/kiro`, method: "POST", template: { mode: "connectivity" } })}><Bot size={15} /></button>
       <button type="button" className="icon-btn ghost" title="刷新流量" aria-label="刷新流量" onClick={() => setDialog({ title: `刷新 ${text(row.name)} 流量`, description: "从日志分段重算该代理的保留窗口流量快照。", path: `${mutationPath(row)}/traffic-refresh`, method: "POST", template: {} })}><RefreshCw size={15} /></button>
-      <button type="button" className="icon-btn ghost" title="编辑" aria-label="编辑" onClick={() => setDialog({ title: `编辑 ${text(row.name)}`, description: "只提交需要改变的字段。", path: mutationPath(row), method: "PATCH", template: {} })}><Pencil size={15} /></button>
+      <button type="button" className="icon-btn ghost" title="编辑" aria-label="编辑" onClick={() => setDialog({ title: `编辑 ${text(row.name)}`, description: "直接修改代理槽位字段；完整 URL、用户名和密码均按服务端当前值回填。", path: mutationPath(row), method: "PATCH", template: { name: row.name ?? "", proxy_url: row.proxy_url ?? "", proxy_username: row.proxy_username ?? null, proxy_password: row.proxy_password ?? null, status: row.status ?? "active" } })}><Pencil size={15} /></button>
       <button type="button" className="icon-btn danger" title="删除" aria-label="删除" disabled={!canEdit} onClick={() => setDeleteRow(row)}><Trash2 size={15} /></button>
     </>
   );
@@ -155,7 +155,7 @@ export function ProxiesPage() {
         {mutationResult ? <JsonInspector value={mutationResult} /> : null}
       </Drawer>
 
-      <JsonActionDialog open={dialog !== null} title={dialog?.title ?? "代理操作"} description={dialog?.description ?? ""} initialValue={dialog?.template} pending={pending} error={dialogError} onClose={() => setDialog(null)} onSubmit={(value) => void execute(value)} />
+      <TypedActionDialog open={dialog !== null} title={dialog?.title ?? "代理操作"} description={dialog?.description ?? ""} initialValue={dialog?.template} pending={pending} error={dialogError} fieldOptions={{ proxy_config_id: [{ value: "", label: "不绑定 / 恢复默认" }, ...rows.map((row) => ({ value: text(row.id), label: `${text(row.name)} · ${text(row.proxy_url)}` }))] }} onClose={() => setDialog(null)} onSubmit={(value) => void execute(value)} />
       <ConfirmDialog open={deleteRow !== null} title={`删除 ${text(deleteRow?.name)}？`} description="仍被 Provider 或账号引用的代理会被服务端拒绝删除。" pending={pending} onClose={() => setDeleteRow(null)} onConfirm={() => void remove()} />
     </div>
   );

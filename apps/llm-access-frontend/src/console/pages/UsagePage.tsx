@@ -1,186 +1,573 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Check, Copy, Filter, RotateCcw, X } from "lucide-react";
+import { type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  type Column,
-  DataTable,
-  Drawer,
   ErrorNotice,
   JsonInspector,
   KeyValueGrid,
-  PageHeader,
   Pager,
+  PageHeader,
   Panel,
   Pill,
   RefreshButton,
   StatStrip,
-  StatusCell,
-  Toolbar,
 } from "../components";
 import { gatewayApi } from "../gateway-api";
-import type { JsonObject } from "../model";
+import type { JsonObject, JsonValue, Tone } from "../model";
 import {
   asArray,
+  asObject,
+  boolValue,
   compactNumber,
   formatBytes,
   formatDuration,
   formatTime,
+  isObject,
   listAt,
   numberValue,
   pathValue,
   text,
 } from "../model";
 
-interface UsagePageProps {
-  provider: "codex" | "kiro";
+interface UsageFilters {
+  keyId: string;
+  model: string;
+  account: string;
+  endpoint: string;
+  statusKind: string;
+  statusCode: string;
+  source: string;
+  start: string;
+  end: string;
+}
+
+interface UsageBadge {
+  label: string;
+  tone: Tone;
+  title?: string;
+}
+
+interface StreamPresentation {
+  shape: string;
+  shapeTone: Tone;
+  outcome: string;
+  outcomeTone: Tone;
+  evidence: string;
 }
 
 const PAGE_SIZE = 50;
 
-export function UsagePage(props: UsagePageProps) {
+const DEFAULT_FILTERS: UsageFilters = {
+  keyId: "",
+  model: "",
+  account: "",
+  endpoint: "",
+  statusKind: "",
+  statusCode: "",
+  source: "hot",
+  start: "",
+  end: "",
+};
+
+function timestamp(value: string): number | undefined {
+  if (!value.trim()) return undefined;
+  const parsed = new Date(value).getTime();
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function pretty(value: JsonValue | undefined): string {
+  if (value === null || value === undefined || value === "") return "—";
+  if (typeof value === "string") {
+    try {
+      return JSON.stringify(JSON.parse(value) as JsonValue, null, 2);
+    } catch {
+      return value;
+    }
+  }
+  return JSON.stringify(value, null, 2);
+}
+
+function parseDiagnostics(value: unknown): JsonObject {
+  if (isObject(value)) return value;
+  if (typeof value !== "string" || !value.trim()) return {};
+  try {
+    return asObject(JSON.parse(value) as JsonValue);
+  } catch {
+    return {};
+  }
+}
+
+function requestStreamFlag(row: JsonObject): boolean | undefined {
+  for (const candidate of [row.client_request_body_json, row.full_request_json]) {
+    if (typeof candidate !== "string" || !candidate.trim()) continue;
+    try {
+      const parsed = JSON.parse(candidate) as JsonValue;
+      if (isObject(parsed) && typeof parsed.stream === "boolean") return parsed.stream;
+    } catch {
+      // The stream telemetry below still provides a reliable fallback.
+    }
+  }
+  return undefined;
+}
+
+function streamPresentation(row: JsonObject): StreamPresentation {
+  const status = numberValue(row.status_code);
+  const statusOk = status >= 200 && status < 300;
+  const explicit = requestStreamFlag(row);
+  const streamTelemetryPresent = [
+    row.first_sse_write_ms,
+    row.stream_finish_ms,
+    row.stream_completed_cleanly,
+    row.downstream_disconnect,
+    row.final_event_type,
+    row.bytes_streamed,
+  ].some((value) => value !== null && value !== undefined && value !== "");
+  const streaming = explicit ?? (streamTelemetryPresent ? true : statusOk ? false : undefined);
+  const shape = streaming === true ? "流式请求" : streaming === false ? "非流式请求" : "建流前失败 / 未知";
+  const shapeTone: Tone = streaming === true ? "info" : streaming === false ? "neutral" : "warning";
+  let outcome = "状态未知";
+  let outcomeTone: Tone = "warning";
+  if (row.downstream_disconnect === true) {
+    outcome = "用户中途断开";
+    outcomeTone = "danger";
+  } else if (row.stream_completed_cleanly === true) {
+    outcome = "正常结束";
+    outcomeTone = "success";
+  } else if (row.stream_completed_cleanly === false) {
+    outcome = "上游 / 传输中断";
+    outcomeTone = "danger";
+  } else if (streaming === false && statusOk) {
+    outcome = "正常结束";
+    outcomeTone = "success";
+  } else if (!statusOk && status > 0) {
+    outcome = streaming === true ? "建流失败" : "异常结束";
+    outcomeTone = "danger";
+  }
+  const evidence = [
+    text(row.final_event_type, ""),
+    row.bytes_streamed !== null && row.bytes_streamed !== undefined ? formatBytes(row.bytes_streamed) : "",
+  ].filter(Boolean).join(" · ");
+  return { shape, shapeTone, outcome, outcomeTone, evidence };
+}
+
+function diagnosticBadges(row: JsonObject): UsageBadge[] {
+  const diagnostics = parseDiagnostics(row.routing_diagnostics_json);
+  const badges: UsageBadge[] = [];
+  const upstreamPool = text(diagnostics.upstream_pool, "");
+  if (upstreamPool === "direct_anthropic_test") badges.push({ label: "Anthropic 测试", tone: "info" });
+  if (upstreamPool === "direct_anthropic") badges.push({ label: "Anthropic 直连", tone: "info" });
+
+  if (text(diagnostics.special_request_type, "") === "kiro_thinking_guard_review") {
+    badges.push({ label: "Codex 自动审核", tone: "info" });
+  }
+  const guard = asObject(diagnostics.kiro_thinking_guard);
+  if (boolValue(guard.matched)) {
+    const outcome = text(guard.review_outcome, "blocked");
+    badges.push({
+      label: outcome === "allow" ? "审核放行" : `审核拦截 · ${outcome}`,
+      tone: outcome === "allow" ? "success" : "danger",
+    });
+  }
+
+  const adjustment = asObject(diagnostics.kiro_cache_adjustment);
+  const multiplier = numberValue(adjustment.applied_input_growth_multiplier, Number.NaN);
+  if (Number.isFinite(multiplier)) badges.push({ label: `input ×${multiplier.toFixed(3)}`, tone: "info" });
+
+  const fallback = asObject(diagnostics.kiro_policy_fallback);
+  if (boolValue(fallback.triggered) || text(fallback.result, "") !== "") {
+    const source = text(fallback.source_model, "?");
+    const target = text(fallback.target_model, "?");
+    badges.push({ label: `Fallback ${source} → ${target}`, tone: "warning", title: text(fallback.result) });
+  }
+  return badges;
+}
+
+function rowBadges(row: JsonObject): UsageBadge[] {
+  const badges: UsageBadge[] = [];
+  const status = numberValue(row.status_code);
+  badges.push({ label: `HTTP ${status || "—"}`, tone: status >= 200 && status < 300 ? "success" : "danger" });
+  const errorClass = text(row.error_class, "");
+  if (errorClass) badges.push({ label: errorClass, tone: "danger" });
+  if (boolValue(row.session_blocked)) badges.push({ label: "会话永久封禁", tone: "danger" });
+  if (boolValue(row.usage_missing)) badges.push({ label: "Token usage 缺失", tone: "warning" });
+  if (boolValue(row.credit_usage_missing)) badges.push({ label: "Credit 缺失", tone: "warning" });
+  const retries = numberValue(row.same_account_retry_count);
+  if (retries > 0) {
+    const reasons = Array.isArray(row.same_account_retry_reasons) ? row.same_account_retry_reasons.map((item) => text(item)).join("；") : "";
+    badges.push({ label: `同号重试 ×${retries}`, tone: "warning", title: `${formatDuration(row.same_account_retry_delay_ms)}${reasons ? ` · ${reasons}` : ""}` });
+  }
+  const failovers = numberValue(row.quota_failover_count);
+  if (failovers > 0) badges.push({ label: `Failover ×${failovers}`, tone: "warning" });
+  const imageCount = numberValue(row.response_image_count ?? row.image_count);
+  if (imageCount > 0) badges.push({ label: `${imageCount} images`, tone: "info" });
+  return [...badges, ...diagnosticBadges(row)];
+}
+
+function LatencyBadge(props: { value: unknown; kind: "total" | "first"; label?: string }) {
+  if (typeof props.value !== "number" || !Number.isFinite(props.value)) return <span className="console-latency-empty">{props.label ?? "—"}</span>;
+  const value = Math.max(0, props.value);
+  const level = props.kind === "first"
+    ? value < 3_000 ? "fast" : value < 10_000 ? "warning" : "critical"
+    : value < 8_000 ? "fast" : value < 24_000 ? "good" : value < 48_000 ? "warning" : value < 96_000 ? "slow" : "critical";
+  return <span className={`console-latency ${level}`}>{props.label ? `${props.label} ` : ""}{formatDuration(value)}</span>;
+}
+
+function CopyBlock(props: { title: string; value: JsonValue | undefined; className?: string }) {
+  const [copied, setCopied] = useState(false);
+  const value = pretty(props.value);
+  return (
+    <section className={`console-payload ${props.className ?? ""}`}>
+      <div className="console-payload-head">
+        <h4>{props.title}</h4>
+        <button
+          type="button"
+          className="icon-btn ghost"
+          title={`复制${props.title}`}
+          onClick={() => {
+            void navigator.clipboard.writeText(value).then(() => {
+              setCopied(true);
+              window.setTimeout(() => setCopied(false), 1_200);
+            });
+          }}
+        >
+          {copied ? <Check size={14} /> : <Copy size={14} />}
+        </button>
+      </div>
+      <pre>{value}</pre>
+    </section>
+  );
+}
+
+function TimingBreakdown(props: { detail: JsonObject }) {
+  const total = Math.max(1, numberValue(props.detail.latency_ms));
+  const rows: Array<{ label: string; value: unknown; emphasis?: "first" | "total" }> = [
+    { label: "整体延迟", value: props.detail.latency_ms, emphasis: "total" },
+    { label: "路由等待", value: props.detail.routing_wait_ms },
+    { label: "上游响应头", value: props.detail.upstream_headers_ms },
+    { label: "响应头后 Body", value: props.detail.post_headers_body_ms },
+    { label: "读取请求 Body", value: props.detail.request_body_read_ms },
+    { label: "JSON 解析", value: props.detail.request_json_parse_ms },
+    { label: "Handler 前置", value: props.detail.pre_handler_ms },
+    { label: "首字 / First SSE", value: props.detail.first_sse_write_ms, emphasis: "first" },
+    { label: "流完成", value: props.detail.stream_finish_ms },
+    { label: "其他耗时", value: props.detail.other_latency_ms },
+  ];
+  return (
+    <section className="console-usage-section">
+      <div className="console-section-head"><div><h3>延迟分解</h3><p>首字和整体延迟沿用旧版阈值颜色；条形长度相对整体耗时。</p></div></div>
+      <div className="console-timing-list">
+        {rows.map((row) => {
+          const value = typeof row.value === "number" && Number.isFinite(row.value) ? Math.max(0, row.value) : null;
+          return (
+            <div key={row.label}>
+              <span>{row.label}</span>
+              <div><i style={{ width: `${value === null ? 0 : Math.max(1.5, Math.min(100, value / total * 100))}%` }} /></div>
+              {row.emphasis ? <LatencyBadge value={row.value} kind={row.emphasis} /> : <strong>{formatDuration(row.value)}</strong>}
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function DetailSection(props: { title: string; description?: string; children: ReactNode }) {
+  return (
+    <section className="console-usage-section">
+      <div className="console-section-head"><div><h3>{props.title}</h3>{props.description ? <p>{props.description}</p> : null}</div></div>
+      {props.children}
+    </section>
+  );
+}
+
+function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () => void }) {
+  if (props.loading) return <div className="console-detail-loading">正在从用量分段加载完整请求详情…</div>;
+  const detail = props.detail;
+  const status = numberValue(detail.status_code);
+  const badges = rowBadges(detail);
+  const errorSummary = text(detail.error_message, text(detail.error_class, text(detail.error_body, "")));
+  const tps = numberValue(detail.latency_ms) > 0 && numberValue(detail.output_tokens) > 0
+    ? numberValue(detail.output_tokens) / (numberValue(detail.latency_ms) / 1_000)
+    : 0;
+  const stream = streamPresentation(detail);
+  return (
+    <div className="console-usage-detail">
+      <header className="console-usage-detail-head">
+        <div>
+          <span className="console-eyebrow">REQUEST INSPECTOR</span>
+          <h2>{text(detail.key_name)} · {text(detail.model)}</h2>
+          <p className="mono">{text(detail.request_method)} {text(detail.request_url)}</p>
+        </div>
+        <button type="button" className="icon-btn ghost" aria-label="关闭详情" title="关闭详情" onClick={props.onClose}><X size={16} /></button>
+      </header>
+
+      <div className="console-usage-badges">{badges.map((badge, index) => <Pill key={`${badge.label}-${index}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>
+      {errorSummary ? <div className="console-usage-error"><strong>{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}
+
+      <DetailSection title="请求概览" description="身份、路由、客户端与流式结果。">
+        <KeyValueGrid items={[
+          { label: "Event ID", value: text(detail.id) },
+          { label: "时间", value: formatTime(detail.created_at) },
+          { label: "Key", value: `${text(detail.key_name)} · ${text(detail.key_id)}` },
+          { label: "账号", value: text(detail.account_name) },
+          { label: "模型", value: text(detail.model) },
+          { label: "Endpoint", value: text(detail.endpoint) },
+          { label: "客户端", value: `${text(detail.client_ip)} · ${text(detail.ip_region)}` },
+          { label: "状态", value: status ? `HTTP ${status}` : "—", tone: status >= 200 && status < 300 ? "success" : "danger" },
+          { label: "请求 Body", value: formatBytes(detail.request_body_bytes) },
+          { label: "流式字节", value: formatBytes(detail.bytes_streamed) },
+          { label: "Final event", value: text(detail.final_event_type) },
+          { label: "请求形态", value: stream.shape, tone: stream.shapeTone },
+          { label: "结束方式", value: stream.outcome, tone: stream.outcomeTone },
+          { label: "Stream 证据", value: stream.evidence || "—" },
+        ]} />
+      </DetailSection>
+
+      <TimingBreakdown detail={detail} />
+
+      <DetailSection title="Token、Credit 与特殊状态" description="Input uncached / cached / output 分项不合并，缺失标记原样保留。">
+        <div className="console-token-grid">
+          <div><span>Input uncached</span><strong>{compactNumber(detail.input_uncached_tokens)}</strong></div>
+          <div><span>Input cached</span><strong>{compactNumber(detail.input_cached_tokens)}</strong></div>
+          <div><span>Output</span><strong>{compactNumber(detail.output_tokens)}</strong></div>
+          <div><span>Billable</span><strong>{compactNumber(detail.billable_tokens)}</strong></div>
+          <div><span>Credit</span><strong>{typeof detail.credit_usage === "number" ? detail.credit_usage.toFixed(4) : "—"}</strong></div>
+          <div><span>Output 速度</span><strong>{tps > 0 ? `${tps.toFixed(1)} t/s` : "—"}</strong></div>
+        </div>
+        <KeyValueGrid items={[
+          { label: "Token usage 缺失", value: boolValue(detail.usage_missing) ? "是" : "否", tone: boolValue(detail.usage_missing) ? "warning" : "success" },
+          { label: "Credit 缺失", value: boolValue(detail.credit_usage_missing) ? "是" : "否", tone: boolValue(detail.credit_usage_missing) ? "warning" : "success" },
+          { label: "同号重试", value: `${compactNumber(detail.same_account_retry_count)} · ${formatDuration(detail.same_account_retry_delay_ms)}` },
+          { label: "重试原因", value: Array.isArray(detail.same_account_retry_reasons) ? detail.same_account_retry_reasons.map((item) => text(item)).join("；") || "—" : "—" },
+          { label: "Quota failover", value: compactNumber(detail.quota_failover_count) },
+          { label: "Session blocked", value: boolValue(detail.session_blocked) ? "是" : "否", tone: boolValue(detail.session_blocked) ? "danger" : "success" },
+          { label: "错误分类", value: text(detail.error_class) },
+          { label: "图片数量", value: compactNumber(detail.response_image_count ?? detail.image_count) },
+        ]} />
+      </DetailSection>
+
+      <DetailSection title="路由诊断" description="显示完整诊断对象，包括 Kiro cache 调整、policy fallback、guard、Anthropic 通道与 Codex affinity。">
+        <CopyBlock title="Routing diagnostics" value={detail.routing_diagnostics_json} />
+      </DetailSection>
+
+      <DetailSection title="消息与 Headers" description="管理端完整显示服务端保存的最后消息和上下游 Headers。">
+        <div className="console-payload-grid">
+          <CopyBlock title="Last message" value={detail.last_message_content} />
+          <CopyBlock title="Request headers" value={detail.request_headers_json} />
+          <CopyBlock title="Upstream headers / request metadata" value={detail.upstream_request} />
+        </div>
+      </DetailSection>
+
+      <DetailSection title="完整请求与响应" description="按服务端保存内容完整展示且不截断；每个分区均可独立复制。">
+        <div className="console-payload-grid">
+          <CopyBlock title="Client request body" value={detail.client_request_body_json} />
+          <CopyBlock title="Full request" value={detail.full_request_json} />
+          <CopyBlock title="Upstream request body" value={detail.upstream_request_body_json} />
+          <CopyBlock title="Error body" value={detail.error_body} />
+          <CopyBlock title="Response body" value={detail.response_body} />
+        </div>
+      </DetailSection>
+
+      <details className="console-usage-raw">
+        <summary>完整服务端事件字段</summary>
+        <JsonInspector value={detail} title="完整事件 JSON（只读）" />
+      </details>
+    </div>
+  );
+}
+
+function optionValues(value: unknown): string[] {
+  return asArray(value).map((entry) => isObject(entry) ? text(entry.name ?? entry.value ?? entry.id, "") : text(entry, "")).filter(Boolean);
+}
+
+export function UsagePage() {
   const [snapshot, setSnapshot] = useState<JsonObject>({});
-  const [filters, setFilters] = useState<JsonObject>({});
+  const [filterOptions, setFilterOptions] = useState<JsonObject>({});
+  const [keys, setKeys] = useState<JsonObject[]>([]);
+  const [draft, setDraft] = useState<UsageFilters>({ ...DEFAULT_FILTERS });
+  const [applied, setApplied] = useState<UsageFilters>({ ...DEFAULT_FILTERS });
   const [offset, setOffset] = useState(0);
-  const [search, setSearch] = useState("");
-  const [model, setModel] = useState("");
-  const [account, setAccount] = useState("");
-  const [statusKind, setStatusKind] = useState("");
-  const [source, setSource] = useState("all");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [selected, setSelected] = useState<JsonObject | null>(null);
   const [detail, setDetail] = useState<JsonObject | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const detailRequest = useRef(0);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const data = await gatewayApi.usage({
-        provider: props.provider,
+      setSnapshot(await gatewayApi.usage({
+        provider: "codex",
         limit: PAGE_SIZE,
         offset,
-        key_id: search,
-        model,
-        account_name: account,
-        status_kind: statusKind,
-        source,
-      });
-      setSnapshot(data);
-      if (props.provider === "codex" && Object.keys(filters).length === 0) {
-        gatewayApi.usageFilters().then(setFilters).catch(() => undefined);
-      }
+        key_id: applied.keyId,
+        model: applied.model,
+        account_name: applied.account,
+        endpoint: applied.endpoint,
+        status_code: applied.statusCode || undefined,
+        status_kind: applied.statusKind,
+        source: applied.source,
+        start_ms: timestamp(applied.start),
+        end_ms: timestamp(applied.end),
+      }));
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : String(loadError));
     } finally {
       setLoading(false);
     }
-  }, [account, filters, model, offset, props.provider, search, source, statusKind]);
+  }, [applied, offset]);
 
   useEffect(() => void load(), [load]);
 
-  const events = listAt(snapshot, "events");
-  const total = numberValue(snapshot.total);
-  const columns = useMemo<Column[]>(
-    () => [
-      { key: "created_at", label: "时间", render: (row) => <span className="mono small">{formatTime(row.created_at)}</span> },
-      { key: "key_name", label: "Key", className: "strong", render: (row) => <span title={text(row.key_id)}>{text(row.key_name)}</span> },
-      { key: "account_name", label: "账号", render: (row) => text(row.account_name) },
-      { key: "model", label: "模型", render: (row) => <span className="mono small">{text(row.model)}</span> },
-      { key: "status_code", label: "状态", render: (row) => <StatusCell value={numberValue(row.status_code) < 400 ? "ok" : row.status_code} /> },
-      { key: "latency_ms", label: "延迟", render: (row) => <span className="tabular">{formatDuration(row.latency_ms)}</span> },
-      { key: "first_sse_write_ms", label: "首字", render: (row) => <span className="tabular">{formatDuration(row.first_sse_write_ms)}</span> },
-      {
-        key: "tokens",
-        label: "Token I / C / O",
-        render: (row) => (
-          <span className="mono small">
-            {compactNumber(row.input_uncached_tokens)} / {compactNumber(row.input_cached_tokens)} / {compactNumber(row.output_tokens)}
-          </span>
-        ),
-      },
-      { key: "credit_usage", label: props.provider === "kiro" ? "Credits" : "Billable", render: (row) => props.provider === "kiro" ? numberValue(row.credit_usage).toFixed(4) : compactNumber(row.billable_tokens) },
-    ],
-    [props.provider],
-  );
+  useEffect(() => {
+    let active = true;
+    Promise.all([
+      gatewayApi.usageFilters().catch(() => ({})),
+      gatewayApi.keys("codex", "?limit=200&offset=0").catch(() => ({})),
+      gatewayApi.keys("kiro", "?limit=200&offset=0").catch(() => ({})),
+    ]).then(([options, codexKeySnapshot, kiroKeySnapshot]) => {
+      if (!active) return;
+      setFilterOptions(options);
+      const merged = [...listAt(codexKeySnapshot, "keys"), ...listAt(kiroKeySnapshot, "keys")];
+      setKeys(merged.filter((key, index) => merged.findIndex((candidate) => text(candidate.id) === text(key.id)) === index));
+    });
+    return () => { active = false; };
+  }, []);
 
   const openDetail = async (row: JsonObject) => {
+    const requestId = detailRequest.current + 1;
+    detailRequest.current = requestId;
+    setSelected(row);
+    setDetail(row);
     setDetailLoading(true);
-    setDetail({});
     try {
-      setDetail(await gatewayApi.usageDetail(props.provider, text(row.id, "")));
+      const next = await gatewayApi.usageDetail("codex", text(row.id, ""));
+      if (detailRequest.current === requestId) setDetail(next);
     } catch (detailError) {
-      setError(detailError instanceof Error ? detailError.message : String(detailError));
-      setDetail(null);
+      if (detailRequest.current === requestId) {
+        setError(detailError instanceof Error ? detailError.message : String(detailError));
+        setDetail(row);
+      }
     } finally {
-      setDetailLoading(false);
+      if (detailRequest.current === requestId) setDetailLoading(false);
     }
   };
 
-  const modelOptions = asArray(filters.models);
-  const title = props.provider === "codex" ? "Codex 用量明细" : "Kiro 用量明细";
+  const events = listAt(snapshot, "events");
+  const total = numberValue(snapshot.total);
+  const modelOptions = optionValues(filterOptions.models);
+  const accountOptions = optionValues(filterOptions.accounts);
+  const endpointOptions = optionValues(filterOptions.endpoints);
+  const activeFilterCount = Object.entries(applied).filter(([key, value]) => value && !(key === "source" && value === "hot")).length;
+
+  const updateDraft = (patch: Partial<UsageFilters>) => setDraft((current) => ({ ...current, ...patch }));
+  const applyFilters = (event: FormEvent) => {
+    event.preventDefault();
+    if (draft.start && draft.end && numberValue(timestamp(draft.start)) > numberValue(timestamp(draft.end))) {
+      setError("开始时间不能晚于结束时间。");
+      return;
+    }
+    setError(null);
+    setOffset(0);
+    setApplied({ ...draft });
+  };
+  const resetFilters = () => {
+    setDraft({ ...DEFAULT_FILTERS });
+    setOffset(0);
+    setApplied({ ...DEFAULT_FILTERS });
+  };
+
+  const datalists = useMemo(() => ({
+    models: modelOptions,
+    accounts: accountOptions,
+    endpoints: endpointOptions,
+  }), [modelOptions.join("\0"), accountOptions.join("\0"), endpointOptions.join("\0")]);
 
   return (
-    <div className="console-page">
+    <div className="console-page console-usage-page">
       <PageHeader
-        eyebrow="USAGE EXPLORER"
-        title={title}
-        description="从聚合指标下钻到单次请求，查看路由、延迟、流状态、Token、Credits 与已脱敏请求细节。"
-        meta={<><Pill tone="info">retention {compactNumber(snapshot.retention_days)} days</Pill><span>点击任意请求查看完整明细。</span></>}
+        eyebrow="USAGE LOG EXPLORER"
+        title="整体 Usage 日志"
+        description="汇总 Codex、Kiro 与 Anthropic 路由的请求总账；完整筛选、颜色延迟、状态标记、Token/Credit 分项和请求响应详情都集中在这里。"
+        meta={<><Pill tone="info">retention {compactNumber(snapshot.retention_days)} days</Pill><span>{compactNumber(snapshot.current_rpm)} RPM · {compactNumber(snapshot.current_in_flight)} in flight · {activeFilterCount} 个筛选</span></>}
         actions={<RefreshButton loading={loading} onClick={() => void load()} />}
       />
 
-      <StatStrip
-        loading={loading}
-        items={[
-          { label: "匹配请求", value: compactNumber(total), hint: `本页 ${events.length} 条`, tone: "info" },
-          { label: "Input", value: compactNumber(pathValue(snapshot, "totals.input_uncached_tokens")), hint: "uncached tokens" },
-          { label: "Cached", value: compactNumber(pathValue(snapshot, "totals.input_cached_tokens")), hint: "input cached" },
-          { label: "Output", value: compactNumber(pathValue(snapshot, "totals.output_tokens")), hint: "output tokens" },
-          { label: props.provider === "kiro" ? "Credits" : "Billable", value: props.provider === "kiro" ? numberValue(pathValue(snapshot, "totals.credit_total")).toFixed(4) : compactNumber(pathValue(snapshot, "totals.billable_tokens")), hint: `${compactNumber(pathValue(snapshot, "totals.credit_missing_events"))} missing`, tone: numberValue(pathValue(snapshot, "totals.credit_missing_events")) > 0 ? "warning" : "neutral" },
-        ]}
-      />
+      <StatStrip loading={loading} items={[
+        { label: "匹配请求", value: compactNumber(total), hint: `本页 ${events.length} 条`, tone: "info" },
+        { label: "Input uncached", value: compactNumber(pathValue(snapshot, "totals.input_uncached_tokens")), hint: "未缓存输入" },
+        { label: "Input cached", value: compactNumber(pathValue(snapshot, "totals.input_cached_tokens")), hint: "缓存输入", tone: "success" },
+        { label: "Output", value: compactNumber(pathValue(snapshot, "totals.output_tokens")), hint: "输出 Token" },
+        { label: "Billable", value: compactNumber(pathValue(snapshot, "totals.billable_tokens")), hint: "计费 Token" },
+        { label: "Credits", value: numberValue(pathValue(snapshot, "totals.credit_total")).toFixed(4), hint: `${compactNumber(pathValue(snapshot, "totals.credit_missing_events"))} missing`, tone: numberValue(pathValue(snapshot, "totals.credit_missing_events")) > 0 ? "warning" : "neutral" },
+      ]} />
 
-      <Panel flush>
-        <Toolbar search={search} searchPlaceholder="Key ID（精确）" onSearch={(value) => { setSearch(value); setOffset(0); }}>
-          <label className="console-compact-field"><span>模型</span><input list={`usage-models-${props.provider}`} value={model} onChange={(event) => { setModel(event.target.value); setOffset(0); }} placeholder="全部" /><datalist id={`usage-models-${props.provider}`}>{modelOptions.map((entry, index) => <option key={index} value={text(entry)} />)}</datalist></label>
-          <label className="console-compact-field"><span>账号</span><input value={account} onChange={(event) => { setAccount(event.target.value); setOffset(0); }} placeholder="全部" /></label>
-          <label className="console-compact-field"><span>状态</span><select value={statusKind} onChange={(event) => { setStatusKind(event.target.value); setOffset(0); }}><option value="">全部</option><option value="ok">2xx</option><option value="non_ok">非 2xx</option></select></label>
-          <label className="console-compact-field"><span>Source</span><select value={source} onChange={(event) => { setSource(event.target.value); setOffset(0); }}><option value="all">全部</option><option value="journal">Journal</option><option value="analytics">Analytics</option></select></label>
-        </Toolbar>
-        {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
-        <DataTable rows={events} columns={columns} onSelect={(row) => void openDetail(row)} emptyTitle="暂无用量记录" emptyDescription="调整来源或筛选条件后重试。" />
-        <Pager offset={offset} limit={PAGE_SIZE} total={total} onChange={setOffset} />
+      <Panel title="筛选 Usage 日志" description="编辑筛选条件后点击“查询”；翻页、刷新和打开详情不会丢失当前条件。">
+        <form className="console-usage-filter" onSubmit={applyFilters}>
+          <label><span>开始时间</span><input type="datetime-local" step="1" value={draft.start} onChange={(event) => updateDraft({ start: event.target.value })} /></label>
+          <label><span>结束时间</span><input type="datetime-local" step="1" value={draft.end} onChange={(event) => updateDraft({ end: event.target.value })} /></label>
+          <label><span>Key</span><select value={draft.keyId} onChange={(event) => updateDraft({ keyId: event.target.value })}><option value="">全部 Key</option>{keys.map((key) => <option key={text(key.id)} value={text(key.id)}>{text(key.name)} · {text(key.id)}</option>)}</select></label>
+          <label><span>账号</span><input list="usage-accounts" value={draft.account} onChange={(event) => updateDraft({ account: event.target.value })} placeholder="全部账号" /></label>
+          <label><span>模型</span><input list="usage-models" value={draft.model} onChange={(event) => updateDraft({ model: event.target.value })} placeholder="全部模型" /></label>
+          <label><span>Endpoint</span><input list="usage-endpoints" value={draft.endpoint} onChange={(event) => updateDraft({ endpoint: event.target.value })} placeholder="全部 Endpoint" /></label>
+          <label><span>状态类型</span><select value={draft.statusKind} onChange={(event) => updateDraft({ statusKind: event.target.value })}><option value="">全部</option><option value="ok">正常 2xx</option><option value="non_ok">异常 / 非 2xx</option></select></label>
+          <label><span>HTTP 状态码</span><input type="number" min="100" max="599" value={draft.statusCode} onChange={(event) => updateDraft({ statusCode: event.target.value })} placeholder="如 429" /></label>
+          <label><span>数据来源</span><select value={draft.source} onChange={(event) => updateDraft({ source: event.target.value })}><option value="hot">在线</option><option value="archive">历史归档</option><option value="all">全部</option></select></label>
+          <div className="console-usage-filter-actions">
+            <button type="button" className="ghost" onClick={resetFilters}><RotateCcw size={14} />重置</button>
+            <button type="submit" className="primary"><Filter size={14} />查询</button>
+          </div>
+          <datalist id="usage-accounts">{datalists.accounts.map((value) => <option key={value} value={value} />)}</datalist>
+          <datalist id="usage-models">{datalists.models.map((value) => <option key={value} value={value} />)}</datalist>
+          <datalist id="usage-endpoints">{datalists.endpoints.map((value) => <option key={value} value={value} />)}</datalist>
+        </form>
       </Panel>
 
-      <Drawer
-        open={detail !== null}
-        title={detailLoading ? "正在加载请求…" : text(detail?.id, "Usage detail")}
-        description={detailLoading ? undefined : `${text(detail?.request_method)} ${text(detail?.request_url)}`}
-        onClose={() => setDetail(null)}
-        wide
-      >
-        {detailLoading ? (
-          <div className="console-detail-loading">正在从用量分段加载请求详情…</div>
-        ) : detail ? (
-          <div className="console-detail-stack">
-            <KeyValueGrid
-              items={[
-                { label: "Created", value: formatTime(detail.created_at) },
-                { label: "Status", value: <StatusCell value={numberValue(detail.status_code) < 400 ? "ok" : detail.status_code} /> },
-                { label: "Key", value: text(detail.key_name) },
-                { label: "Account", value: text(detail.account_name) },
-                { label: "Model", value: text(detail.model) },
-                { label: "Latency", value: formatDuration(detail.latency_ms) },
-                { label: "First token", value: formatDuration(detail.first_sse_write_ms) },
-                { label: "Routing wait", value: formatDuration(detail.routing_wait_ms) },
-                { label: "Stream bytes", value: formatBytes(detail.bytes_streamed) },
-                { label: "Final event", value: text(detail.final_event_type) },
-                { label: "Failovers", value: compactNumber(detail.quota_failover_count) },
-                { label: "Client", value: `${text(detail.client_ip)} · ${text(detail.ip_region)}` },
-              ]}
-            />
-            <JsonInspector value={detail} />
+      {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
+
+      <div className={`console-usage-workspace ${selected ? "with-detail" : ""}`}>
+        <Panel title="请求日志" description="点击整行即可在页面内分栏查看，所有异常和特殊标记都保留。" flush className="console-usage-list-panel">
+          <div className="console-usage-legend">
+            <span>请求形态</span><Pill tone="info">流式请求</Pill><Pill tone="neutral">非流式请求</Pill>
+            <span>结束方式</span><Pill tone="success">正常结束</Pill><Pill tone="danger">用户中途断开</Pill><Pill tone="danger">上游 / 传输中断</Pill><Pill tone="warning">状态未知</Pill>
           </div>
+          <div className="console-table-wrap console-usage-table-wrap">
+            <table className="console-table console-usage-table">
+              <thead><tr><th>时间 / ID</th><th>Key / 账号</th><th>模型</th><th>状态与特殊标记</th><th>请求形态 / 结束</th><th>延迟</th><th>Input / Cached / Output</th><th>Billable / Credits</th></tr></thead>
+              <tbody>
+                {events.map((row, index) => {
+                  const badges = rowBadges(row);
+                  const selectedRow = text(selected?.id, "") === text(row.id, "");
+                  const errorSummary = text(row.error_message, text(row.error_class, ""));
+                  const tps = numberValue(row.latency_ms) > 0 && numberValue(row.output_tokens) > 0 ? numberValue(row.output_tokens) / (numberValue(row.latency_ms) / 1_000) : 0;
+                  const stream = streamPresentation(row);
+                  return (
+                    <tr key={text(row.id, String(index))} className={`clickable ${selectedRow ? "selected" : ""}`} tabIndex={0} onClick={() => void openDetail(row)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void openDetail(row); } }}>
+                      <td data-label="时间 / ID"><strong className="usage-time">{formatTime(row.created_at)}</strong><span className="mono usage-id" title={text(row.id)}>{text(row.id)}</span></td>
+                      <td data-label="Key / 账号"><strong title={text(row.key_id)}>{text(row.key_name)}</strong><span title={text(row.account_name)}>{text(row.account_name)}</span></td>
+                      <td data-label="模型"><strong className="mono" title={text(row.model)}>{text(row.model)}</strong><span>{text(row.endpoint)}</span></td>
+                      <td data-label="状态与特殊标记"><div className="console-usage-badges">{badges.map((badge, badgeIndex) => <Pill key={`${badge.label}-${badgeIndex}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>{errorSummary ? <span className="usage-error-summary" title={errorSummary}>{errorSummary}</span> : null}</td>
+                      <td data-label="请求形态 / 结束"><div className="usage-stream-state"><Pill tone={stream.shapeTone}>{stream.shape}</Pill><Pill tone={stream.outcomeTone}>{stream.outcome}</Pill></div><span title={stream.evidence}>{stream.evidence || "无流遥测"}</span></td>
+                      <td data-label="延迟"><div className="usage-latencies"><LatencyBadge value={row.latency_ms} kind="total" /><LatencyBadge value={row.first_sse_write_ms} kind="first" label="首字" /></div>{tps > 0 ? <span>{tps.toFixed(1)} t/s</span> : null}</td>
+                      <td data-label="Input / Cached / Output"><div className="usage-token-triplet"><span><i>I</i>{compactNumber(row.input_uncached_tokens)}</span><span><i>C</i>{compactNumber(row.input_cached_tokens)}</span><span><i>O</i>{compactNumber(row.output_tokens)}</span></div></td>
+                      <td data-label="Billable / Credits"><strong className="tabular">{compactNumber(row.billable_tokens)} billable</strong><span className={boolValue(row.credit_usage_missing) ? "usage-missing" : undefined}>{typeof row.credit_usage === "number" ? `${row.credit_usage.toFixed(4)} credits` : "credit —"}{boolValue(row.credit_usage_missing) ? " · missing" : ""}</span></td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            {!loading && events.length === 0 ? <div className="console-empty"><strong>当前筛选下没有 Usage 日志</strong><span>调整时间、数据来源或状态条件后重新查询。</span></div> : null}
+          </div>
+          <Pager offset={offset} limit={PAGE_SIZE} total={total} onChange={setOffset} />
+        </Panel>
+
+        {selected && detail ? (
+          <aside className="console-usage-inspector" aria-label="Usage 请求详情">
+            <UsageDetail detail={detail} loading={detailLoading} onClose={() => { detailRequest.current += 1; setSelected(null); setDetail(null); setDetailLoading(false); }} />
+          </aside>
         ) : null}
-      </Drawer>
+      </div>
     </div>
   );
 }

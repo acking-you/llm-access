@@ -3,11 +3,12 @@ import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react
 import {
   type Column,
   ConfirmDialog,
+  CopyValue,
   DataTable,
   Drawer,
   ErrorNotice,
   InlineNotice,
-  JsonActionDialog,
+  TypedActionDialog,
   JsonInspector,
   PageHeader,
   Pager,
@@ -19,12 +20,14 @@ import {
   Toolbar,
 } from "../components";
 import { gatewayApi } from "../gateway-api";
+import { AccountEditor } from "../account-editor";
 import type { JsonObject, JsonValue, Tone } from "../model";
 import {
   compactNumber,
   formatDuration,
   formatPercent,
   formatTime,
+  isObject,
   listAt,
   numberValue,
   pathValue,
@@ -83,6 +86,7 @@ const timeColumn: Column = { key: "updated_at", label: "更新时间", render: (
 
 const keyColumns: Column[] = [
   nameColumn,
+  { key: "secret", label: "完整 Key", render: (row) => <CopyValue value={row.secret} label="Key" className="compact" /> },
   statusColumn,
   { key: "remaining_billable", label: "剩余额度", render: (row) => compactNumber(row.remaining_billable) },
   { key: "usage_credit_total", label: "Credits", render: (row) => numberValue(row.usage_credit_total).toFixed(4) },
@@ -106,7 +110,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     create: {
       label: "创建 Key",
       path: "/admin/llm-gateway/keys",
-      description: "服务端生成 secret；创建成功后请立即从响应中安全保存。",
+      description: "服务端生成 secret；创建结果会直接显示完整 Key 并提供复制按钮。",
       template: { name: "", quota_billable_limit: 0, public_visible: false, request_max_concurrency: null, request_min_start_interval_ms: null },
     },
   },
@@ -133,8 +137,8 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     create: {
       label: "导入账号",
       path: "/admin/llm-gateway/accounts",
-      description: "支持 tokens 或完整 auth_json；敏感字段只发送给本机代理。",
-      template: { name: "", tokens: { access_token: "", refresh_token: "", id_token: "", account_id: "" } },
+      description: "支持 tokens 或完整 auth_json；提交字段与服务端响应都在管理端完整展示。",
+      template: { name: "", tokens: { access_token: "", refresh_token: "", id_token: "", account_id: "" }, auth_json: null },
     },
     secondaryCreates: [
       {
@@ -177,7 +181,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     listKey: "keys",
     idField: "id",
     columns: [
-      ...keyColumns.slice(0, 2),
+      ...keyColumns.slice(0, 3),
       { key: "kiro_candidate_credit_summary.total_remaining", label: "候选余额", render: (row) => numberValue(pathValue(row, "kiro_candidate_credit_summary.total_remaining")).toFixed(2) },
       { key: "kiro_candidate_credit_summary.candidate_count", label: "候选账号", render: (row) => compactNumber(pathValue(row, "kiro_candidate_credit_summary.candidate_count")) },
       { key: "kiro_cache_estimation_enabled", label: "缓存估算", render: (row) => <Pill tone={row.kiro_cache_estimation_enabled ? "success" : "neutral"}>{row.kiro_cache_estimation_enabled ? "on" : "off"}</Pill> },
@@ -187,7 +191,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     supportsServerSearch: false,
     patchable: true,
     deletable: true,
-    create: { label: "创建 Key", path: "/admin/kiro-gateway/keys", description: "服务端生成 Kiro Key secret。", template: { name: "", quota_billable_limit: 0, public_visible: false } },
+    create: { label: "创建 Key", path: "/admin/kiro-gateway/keys", description: "服务端生成 Kiro Key secret，创建结果会直接显示完整值。", template: { name: "", quota_billable_limit: 0, public_visible: false } },
   },
   "kiro-accounts": {
     eyebrow: "KIRO POOL",
@@ -213,11 +217,11 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       label: "创建手工账号",
       path: "/admin/kiro-gateway/accounts",
       description: "用于无法从本地 Kiro SQLite 导入的账号。",
-      template: { name: "", access_token: "", refresh_token: "", profile_arn: "", expires_at: "", auth_method: "social", region: "us-east-1", provider: "Google", email: "", kiro_channel_max_concurrency: 1, kiro_channel_rpm_limit: 0, kiro_channel_min_start_interval_ms: 0, disabled: false },
+      template: { name: "", access_token: "", refresh_token: "", profile_arn: "", expires_at: "", auth_method: "social", client_id: "", client_secret: "", region: "us-east-1", auth_region: "us-east-1", api_region: "us-east-1", machine_id: "", provider: "Google", email: "", subscription_title: "", kiro_channel_max_concurrency: 1, kiro_channel_rpm_limit: 5, kiro_channel_min_start_interval_ms: 0, minimum_remaining_credits_before_block: 0, manual_usage_limit: null, pool_strategy: "balanced", disabled: false },
     },
     secondaryCreates: [
-      { label: "从本地 SQLite 导入", path: "/admin/kiro-gateway/accounts/import-local", description: "由服务端读取本机 Kiro auth SQLite。", template: { name: "", sqlite_path: "", kiro_channel_max_concurrency: 1, kiro_channel_rpm_limit: 0, kiro_channel_min_start_interval_ms: 0 } },
-      { label: "导入 Auth JSON", path: "/admin/kiro-gateway/accounts/import-auth", description: "粘贴已解析的 Kiro Auth 字段。", template: { name: "", access_token: "", refresh_token: "", profile_arn: "", expires_at: "", auth_method: "social", provider: "Google", email: "" } },
+      { label: "从本地 SQLite 导入", path: "/admin/kiro-gateway/accounts/import-local", description: "由服务端读取本机 Kiro auth SQLite。", template: { name: "", sqlite_path: "", kiro_channel_max_concurrency: 1, kiro_channel_rpm_limit: 5, kiro_channel_min_start_interval_ms: 0 } },
+      { label: "导入 Auth JSON", path: "/admin/kiro-gateway/accounts/import-auth", description: "逐项填写已解析的 Kiro Auth 字段。", template: { name: "", access_token: "", refresh_token: "", profile_arn: "", expires_at: "", auth_method: "social", client_id: "", client_secret: "", region: "us-east-1", auth_region: "us-east-1", api_region: "us-east-1", machine_id: "", provider: "Google", email: "", subscription_title: "", kiro_channel_max_concurrency: 1, kiro_channel_rpm_limit: 5, kiro_channel_min_start_interval_ms: 0, minimum_remaining_credits_before_block: 0, manual_usage_limit: null, pool_strategy: "balanced", disabled: false, source_db_path: "", last_imported_at: null } },
     ],
     actions: [
       { label: "刷新余额", path: (row) => `/admin/kiro-gateway/accounts/${encodeURIComponent(text(row.name))}/balance`, method: "POST", template: {}, description: "向 Kiro 上游刷新余额与订阅状态。", icon: "refresh" },
@@ -294,7 +298,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       { key: "usage.billable_tokens", label: "Billable", render: (row) => compactNumber(pathValue(row, "usage.billable_tokens")) },
       { key: "last_test_status", label: "最近测试", render: (row) => <Pill tone={statusTone(row.last_test_status)}>{text(row.last_test_status)}</Pill> },
     ],
-    create: { label: "创建通道", path: "/admin/kiro-gateway/anthropic-upstreams", description: "API key 只在提交时发送，列表仅显示 has_api_key。", template: { name: "", base_url: "https://api.anthropic.com", api_key: "", status: "active", weight: 1, max_concurrency: 1, rpm_limit: 0, min_start_interval_ms: 0, cache_hit_rate_limits: [], proxy_mode: "inherit", proxy_config_id: null } },
+    create: { label: "创建通道", path: "/admin/kiro-gateway/anthropic-upstreams", description: "配置 Anthropic 通道及其完整 API key。", template: { name: "", base_url: "https://api.anthropic.com", api_key: "", status: "active", weight: 100, max_concurrency: 3, rpm_limit: 5, min_start_interval_ms: 0, cache_hit_rate_limits: [], proxy_mode: "inherit", proxy_config_id: null } },
     actions: [
       { label: "刷新模型", path: (row) => `/admin/kiro-gateway/anthropic-upstreams/${encodeURIComponent(text(row.name))}/refresh-models`, method: "POST", template: {}, description: "从通道刷新可用模型清单。", icon: "refresh" },
       { label: "测试模型", path: (row) => `/admin/kiro-gateway/anthropic-upstreams/${encodeURIComponent(text(row.name))}/test`, method: "POST", template: { model: "claude-sonnet-4-6" }, description: "发送最小模型探测。", icon: "probe" },
@@ -309,6 +313,71 @@ function configsPlaceholderGroups(): Column[] {
     { key: "provider_type", label: "Provider", render: (row) => <Pill tone="info">{text(row.provider_type)}</Pill> },
     timeColumn,
   ];
+}
+
+function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
+  if (kind === "codex-keys" || kind === "kiro-keys") {
+    return {
+      name: row.name ?? "",
+      status: row.status ?? "active",
+      public_visible: row.public_visible ?? false,
+      quota_billable_limit: row.quota_billable_limit ?? 0,
+      route_strategy: row.route_strategy ?? "auto",
+      account_group_id: row.account_group_id ?? null,
+      fixed_account_name: row.fixed_account_name ?? null,
+      auto_account_names: row.auto_account_names ?? [],
+      preferred_pool_strategy: row.preferred_pool_strategy ?? "balanced",
+      kiro_anthropic_upstream_pool_mode: row.kiro_anthropic_upstream_pool_mode ?? "disabled",
+      model_name_map: row.model_name_map ?? {},
+      kiro_model_group_preferences: row.kiro_model_group_preferences ?? {},
+      kiro_model_channel_preferences: row.kiro_model_channel_preferences ?? {},
+      request_max_concurrency: row.request_max_concurrency ?? null,
+      request_min_start_interval_ms: row.request_min_start_interval_ms ?? null,
+      request_max_concurrency_unlimited: row.request_max_concurrency === null,
+      request_min_start_interval_ms_unlimited: row.request_min_start_interval_ms === null,
+      moderation_enabled: row.moderation_enabled ?? false,
+      codex_fast_enabled: row.codex_fast_enabled ?? false,
+      codex_responses_lite_enabled: row.codex_responses_lite_enabled ?? false,
+      codex_full_request_logging_enabled: row.codex_full_request_logging_enabled ?? false,
+      codex_strict_session_rejection_enabled: row.codex_strict_session_rejection_enabled ?? false,
+      codex_image_generation_enabled: row.codex_image_generation_enabled ?? false,
+      codex_image_standalone_generation_enabled: row.codex_image_standalone_generation_enabled ?? false,
+      codex_image_direct_generation_enabled: row.codex_image_direct_generation_enabled ?? false,
+      kiro_request_validation_enabled: row.kiro_request_validation_enabled ?? false,
+      kiro_cache_estimation_enabled: row.kiro_cache_estimation_enabled ?? false,
+      kiro_zero_cache_debug_enabled: row.kiro_zero_cache_debug_enabled ?? false,
+      kiro_full_request_logging_enabled: row.kiro_full_request_logging_enabled ?? false,
+      kiro_policy_fallback_enabled: row.kiro_policy_fallback_enabled ?? false,
+      kiro_policy_fallback_model: row.kiro_policy_fallback_model ?? null,
+      kiro_remote_media_resolution_enabled: row.kiro_remote_media_resolution_enabled ?? false,
+      kiro_latency_routing_enabled: row.kiro_latency_routing_enabled ?? false,
+      kiro_thinking_guard_enabled: row.kiro_thinking_guard_enabled ?? false,
+      kiro_cache_policy_override_json: row.kiro_cache_policy_override_json ?? null,
+      kiro_billable_model_multipliers_override_json: row.kiro_billable_model_multipliers_override_json ?? null,
+    };
+  }
+  if (kind === "codex-groups" || kind === "kiro-groups") {
+    return { name: row.name ?? "", account_names: row.account_names ?? [] };
+  }
+  if (kind === "kiro-models") {
+    return { display_name: row.display_name ?? "", target_model_id: row.target_model_id ?? "", system_prompt: "", clear_system_prompt: false, enabled: row.enabled ?? true };
+  }
+  if (kind === "kiro-upstreams") {
+    return {
+      status: row.status ?? "active",
+      base_url: row.base_url ?? "",
+      api_key: "",
+      weight: row.weight ?? 1,
+      max_concurrency: row.max_concurrency ?? 1,
+      rpm_limit: row.rpm_limit ?? 1,
+      min_start_interval_ms: row.min_start_interval_ms ?? 0,
+      cache_hit_rate_limits: row.cache_hit_rate_limits ?? [],
+      proxy_mode: row.proxy_mode ?? "inherit",
+      proxy_config_id: row.proxy_config_id ?? null,
+      clear_last_error: false,
+    };
+  }
+  return {};
 }
 
 interface DialogState {
@@ -342,6 +411,10 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const [importJobPending, setImportJobPending] = useState(false);
   const [resetCredits, setResetCredits] = useState<{ accountName: string; details: JsonObject } | null>(null);
   const [resetCreditsPending, setResetCreditsPending] = useState(false);
+  const [consumeCredit, setConsumeCredit] = useState<{ accountName: string; creditId: JsonValue } | null>(null);
+  const [proxyConfigs, setProxyConfigs] = useState<JsonObject[]>([]);
+  const [keyGroupOptions, setKeyGroupOptions] = useState<JsonObject[]>([]);
+  const [keyAccountOptions, setKeyAccountOptions] = useState<JsonObject[]>([]);
   const limit = 100;
 
   const load = useCallback(async () => {
@@ -357,6 +430,31 @@ export function InventoryPage(props: { kind: InventoryKind }) {
       if (props.kind === "codex-accounts" && unhealthyOnly) query.set("unhealthy_only", "true");
       if (props.kind === "kiro-status" && issue) query.set("issue", issue);
       const resourceRequest = gatewayApi.request<JsonObject>(`${config.basePath}?${query.toString()}`);
+      if (props.kind === "codex-keys" || props.kind === "kiro-keys") {
+        const provider = props.kind === "codex-keys" ? "codex" : "kiro";
+        try {
+          const [groups, accounts] = await Promise.all([
+            gatewayApi.groupOptions(provider),
+            gatewayApi.accounts(provider, "?limit=200&offset=0"),
+          ]);
+          setKeyGroupOptions(listAt(groups, "options").filter((option) => !text(option.single_account_name, "")));
+          setKeyAccountOptions(listAt(accounts, "accounts"));
+        } catch (optionError) {
+          setKeyGroupOptions([]);
+          setKeyAccountOptions([]);
+          const detail = optionError instanceof Error ? optionError.message : String(optionError);
+          setError(`Key 库存已加载，但账号与账号组选项暂时不可用：${detail}`);
+        }
+      }
+      if (props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "kiro-upstreams") {
+        try {
+          setProxyConfigs(listAt(await gatewayApi.proxyConfigs(), "proxy_configs"));
+        } catch (proxyError) {
+          setProxyConfigs([]);
+          const detail = proxyError instanceof Error ? proxyError.message : String(proxyError);
+          setError(`账号库存已加载，但代理槽位暂时不可用：${detail}`);
+        }
+      }
       if (props.kind === "codex-accounts") {
         setSnapshot(await resourceRequest);
         try {
@@ -389,6 +487,20 @@ export function InventoryPage(props: { kind: InventoryKind }) {
 
   const total = numberValue(snapshot.total, rows.length);
   const summary = pathValue(snapshot, "summary") as JsonObject | undefined;
+  const dialogFieldOptions = useMemo(() => ({
+    account_group_id: [
+      { value: "", label: "不绑定账号组" },
+      ...keyGroupOptions.map((group) => ({ value: text(group.id), label: `${text(group.name)} · ${compactNumber(group.account_count)} accounts` })),
+    ],
+    fixed_account_name: [
+      { value: "", label: "不绑定固定账号" },
+      ...keyAccountOptions.map((account) => ({ value: text(account.name), label: text(account.name) })),
+    ],
+    proxy_config_id: [
+      { value: "", label: "不绑定 / 恢复默认" },
+      ...proxyConfigs.map((proxy) => ({ value: text(proxy.id), label: `${text(proxy.name)} · ${text(proxy.proxy_url)}` })),
+    ],
+  }), [keyAccountOptions, keyGroupOptions, proxyConfigs]);
   const resetCreditRows = resetCredits ? listAt(resetCredits.details, "credits") : [];
   const mutationPath = (row: JsonObject) => `${config.basePath}/${encodeURIComponent(text(row[config.idField]))}`;
 
@@ -456,9 +568,34 @@ export function InventoryPage(props: { kind: InventoryKind }) {
     }
   };
 
+  const confirmConsumeCredit = async () => {
+    if (!consumeCredit) return;
+    setResetCreditsPending(true);
+    setError(null);
+    try {
+      const result = await gatewayApi.mutate(
+        `/admin/llm-gateway/accounts/${encodeURIComponent(consumeCredit.accountName)}/rate-limit-reset-credits/consume`,
+        "POST",
+        { idempotency_key: window.crypto.randomUUID(), credit_id: consumeCredit.creditId },
+      );
+      setConsumeCredit(null);
+      setResetCredits(null);
+      setMutationResult(result);
+      await load();
+    } catch (consumeError) {
+      setError(consumeError instanceof Error ? consumeError.message : String(consumeError));
+    } finally {
+      setResetCreditsPending(false);
+    }
+  };
+
   const actions = (row: JsonObject): ReactNode => (
     <>
-      {config.actions?.slice(0, 2).map((action) => (
+      {props.kind === "codex-accounts" || props.kind === "kiro-accounts" ? (
+        <button type="button" className="icon-btn ghost" title="配置账号" aria-label="配置账号" onClick={() => setSelected(row)}>
+          <Pencil size={15} />
+        </button>
+      ) : config.actions?.slice(0, 2).map((action) => (
         <button
           key={action.label}
           type="button"
@@ -470,8 +607,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           {action.icon === "probe" ? <ScanSearch size={15} /> : <RefreshCw size={15} />}
         </button>
       ))}
-      {config.patchable ? (
-        <button type="button" className="icon-btn ghost" title="编辑 JSON Patch" aria-label="编辑" onClick={() => setDialog({ title: `编辑 ${text(row[config.idField])}`, description: "只填写需要改变的字段；空对象不会修改任何配置。", path: mutationPath(row), method: "PATCH", template: {} })}>
+      {config.patchable && props.kind !== "codex-accounts" && props.kind !== "kiro-accounts" ? (
+        <button type="button" className="icon-btn ghost" title="配置" aria-label="配置" onClick={() => setDialog({ title: `配置 ${text(row[config.idField])}`, description: "当前服务端配置已经逐项回填，直接修改需要调整的字段。", path: mutationPath(row), method: "PATCH", template: patchTemplate(props.kind, row) })}>
           <Pencil size={15} />
         </button>
       ) : null}
@@ -565,9 +702,18 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         </Panel>
       ) : null}
 
-      <Drawer open={selected !== null} title={text(selected?.[config.idField], config.title)} description="当前记录的完整服务端视图（敏感字段已隐藏）。" onClose={() => setSelected(null)} wide>
+      <Drawer open={selected !== null} title={text(selected?.[config.idField], config.title)} description="当前记录的完整服务端视图。" onClose={() => setSelected(null)} wide>
         {selected ? (
-          <div className="console-detail-stack">
+          props.kind === "codex-accounts" || props.kind === "kiro-accounts" ? (
+            <AccountEditor
+              provider={props.kind === "codex-accounts" ? "codex" : "kiro"}
+              account={selected}
+              proxies={proxyConfigs}
+              onUpdated={setSelected}
+              onReload={load}
+              onOpenResetCredits={props.kind === "codex-accounts" ? (account) => void openResetCredits(account) : undefined}
+            />
+          ) : <div className="console-detail-stack">
             {config.actions && config.actions.length > 2 ? (
               <div className="console-inline-actions">
                 {config.actions.slice(2).map((action) => (
@@ -575,14 +721,17 @@ export function InventoryPage(props: { kind: InventoryKind }) {
                     <Activity size={15} />{action.label}
                   </button>
                 ))}
-                {props.kind === "codex-accounts" ? (
-                  <button type="button" className="ghost" disabled={resetCreditsPending} onClick={() => void openResetCredits(selected)}>
-                    <RotateCcw size={15} />{resetCreditsPending ? "读取中…" : "Reset credits"}
-                  </button>
-                ) : null}
               </div>
             ) : null}
-            <JsonInspector value={selected} />
+            {props.kind === "codex-keys" || props.kind === "kiro-keys" ? (
+              <section className="console-account-section">
+                <div className="console-section-head">
+                  <div><h3>完整 Key</h3><p>当前管理端保存的可用 secret，点击右侧按钮可直接复制。</p></div>
+                </div>
+                <CopyValue value={selected.secret} label="Key" />
+              </section>
+            ) : null}
+            <JsonInspector value={selected} title="完整服务端字段" />
           </div>
         ) : null}
       </Drawer>
@@ -590,7 +739,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
       <Drawer
         open={selectedImportJob !== null}
         title="批量导入作业明细"
-        description="逐项结果由 llm-access 服务端持久化；敏感认证材料不会出现在作业视图中。"
+        description="逐项结果由 llm-access 服务端持久化并按服务端返回内容完整展示。"
         onClose={() => setSelectedImportJob(null)}
         wide
       >
@@ -620,15 +769,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
                       className="primary"
                       disabled={!available}
                       onClick={() => {
-                        const accountName = resetCredits.accountName;
-                        setResetCredits(null);
-                        setDialog({
-                          title: `使用 ${accountName} 的 reset credit`,
-                          description: "服务端会校验 credit 状态；请保持自动生成的 idempotency_key 唯一。",
-                          path: `/admin/llm-gateway/accounts/${encodeURIComponent(accountName)}/rate-limit-reset-credits/consume`,
-                          method: "POST",
-                          template: { idempotency_key: window.crypto.randomUUID(), credit_id: credit.id ?? null },
-                        });
+                        setConsumeCredit({ accountName: resetCredits.accountName, creditId: credit.id ?? null });
                       }}
                     >
                       <RotateCcw size={15} />使用
@@ -643,15 +784,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
                     type="button"
                     className="primary"
                     onClick={() => {
-                      const accountName = resetCredits.accountName;
-                      setResetCredits(null);
-                      setDialog({
-                        title: `使用 ${accountName} 的 reset credit`,
-                        description: "服务端会自动选择一个可用 credit；请保持自动生成的 idempotency_key 唯一。",
-                        path: `/admin/llm-gateway/accounts/${encodeURIComponent(accountName)}/rate-limit-reset-credits/consume`,
-                        method: "POST",
-                        template: { idempotency_key: window.crypto.randomUUID(), credit_id: null },
-                      });
+                      setConsumeCredit({ accountName: resetCredits.accountName, creditId: null });
                     }}
                   >
                     <RotateCcw size={15} />使用
@@ -664,13 +797,14 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         ) : null}
       </Drawer>
 
-      <JsonActionDialog
+      <TypedActionDialog
         open={dialog !== null}
         title={dialog?.title ?? "操作"}
         description={dialog?.description ?? ""}
         initialValue={dialog?.template}
         pending={dialogPending}
         error={dialogError}
+        fieldOptions={props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "kiro-upstreams" ? dialogFieldOptions : undefined}
         onClose={() => { if (!dialogPending) setDialog(null); }}
         onSubmit={(value) => void executeDialog(value)}
       />
@@ -684,8 +818,14 @@ export function InventoryPage(props: { kind: InventoryKind }) {
       >
         {mutationResult ? (
           <div className="console-detail-stack">
-            <InlineNotice tone="warning">若结果包含新建 Key secret，请现在复制并保存；关闭后前端不会保留。</InlineNotice>
-            <JsonInspector value={mutationResult} title="原始操作结果" redactSensitive={false} />
+            <InlineNotice tone="success">操作结果按服务端响应完整展示。</InlineNotice>
+            {isObject(mutationResult) && mutationResult.secret ? (
+              <section className="console-account-section">
+                <div className="console-section-head"><div><h3>完整 Key</h3><p>可直接查看和复制服务端生成的完整 secret。</p></div></div>
+                <CopyValue value={mutationResult.secret} label="Key" />
+              </section>
+            ) : null}
+            <JsonInspector value={mutationResult} title="原始操作结果" />
           </div>
         ) : null}
       </Drawer>
@@ -697,6 +837,16 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         pending={deletePending}
         onClose={() => setDeleteRow(null)}
         onConfirm={() => void remove()}
+      />
+      <ConfirmDialog
+        open={consumeCredit !== null}
+        title={`使用 ${consumeCredit?.accountName ?? "Codex"} 的 Reset Credit？`}
+        description="确认后直接调用上游重置限流窗口；幂等键由前端自动生成，无需填写任何参数。"
+        pending={resetCreditsPending}
+        confirmLabel="确认使用"
+        destructive={false}
+        onClose={() => setConsumeCredit(null)}
+        onConfirm={() => void confirmConsumeCredit()}
       />
     </div>
   );

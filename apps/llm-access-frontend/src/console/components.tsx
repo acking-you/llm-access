@@ -8,9 +8,11 @@ import {
   CircleAlert,
   Copy,
   LoaderCircle,
+  Plus,
   RefreshCw,
   Search,
   SlidersHorizontal,
+  Trash2,
   X,
 } from "lucide-react";
 import {
@@ -25,7 +27,7 @@ import {
   useState,
 } from "react";
 import type { JsonObject, JsonValue, Tone } from "./model";
-import { compactNumber, pathValue, redact, stableId, statusTone, text } from "./model";
+import { compactNumber, isObject, pathValue, stableId, statusTone, text } from "./model";
 
 export interface PageHeaderProps {
   eyebrow: string;
@@ -346,16 +348,13 @@ export function Drawer(props: {
   );
 }
 
-export function JsonInspector(props: { value: JsonValue; title?: string; redactSensitive?: boolean }) {
+export function JsonInspector(props: { value: JsonValue; title?: string }) {
   const [copied, setCopied] = useState(false);
-  const safe = useMemo(
-    () => JSON.stringify(props.redactSensitive === false ? props.value : redact(props.value), null, 2),
-    [props.redactSensitive, props.value],
-  );
+  const safe = useMemo(() => JSON.stringify(props.value, null, 2), [props.value]);
   return (
     <div className="console-json">
       <div className="console-json-head">
-        <span>{props.title ?? "原始数据（敏感字段已隐藏）"}</span>
+        <span>{props.title ?? "完整原始数据"}</span>
         <button
           type="button"
           className="icon-btn ghost"
@@ -390,7 +389,34 @@ export function KeyValueGrid(props: {
   );
 }
 
-export function JsonActionDialog(props: {
+export function CopyValue(props: { value: unknown; label?: string; className?: string }) {
+  const [copied, setCopied] = useState(false);
+  const value = text(props.value, "");
+  return (
+    <div className={`console-copy-value ${props.className ?? ""}`}>
+      <code title={value}>{value || "—"}</code>
+      {value ? (
+        <button
+          type="button"
+          className="icon-btn ghost"
+          title={`复制${props.label ?? "完整值"}`}
+          aria-label={`复制${props.label ?? "完整值"}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            void navigator.clipboard.writeText(value).then(() => {
+              setCopied(true);
+              window.setTimeout(() => setCopied(false), 1_200);
+            });
+          }}
+        >
+          {copied ? <Check size={14} /> : <Copy size={14} />}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+export function TypedActionDialog(props: {
   open: boolean;
   title: string;
   description: string;
@@ -399,27 +425,21 @@ export function JsonActionDialog(props: {
   destructive?: boolean;
   pending?: boolean;
   error?: string | null;
+  fieldOptions?: Record<string, Array<{ value: string; label: string }>>;
   onClose: () => void;
   onSubmit: (value: JsonValue) => void;
 }) {
   const id = useId();
-  const [raw, setRaw] = useState("{}");
-  const [parseError, setParseError] = useState<string | null>(null);
+  const [value, setValue] = useState<JsonValue>({});
 
   useEffect(() => {
     if (!props.open) return;
-    setRaw(JSON.stringify(props.initialValue ?? {}, null, 2));
-    setParseError(null);
+    setValue(structuredClone(props.initialValue ?? {}));
   }, [props.open, props.initialValue]);
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    try {
-      props.onSubmit(JSON.parse(raw) as JsonValue);
-      setParseError(null);
-    } catch (error) {
-      setParseError(error instanceof Error ? error.message : String(error));
-    }
+    props.onSubmit(value);
   };
 
   return (
@@ -446,15 +466,292 @@ export function JsonActionDialog(props: {
         </>
       }
     >
-      <form id={id} onSubmit={submit}>
-        <label className="console-field">
-          <span>JSON 请求体</span>
-          <textarea className="console-code-editor" value={raw} onChange={(event) => setRaw(event.target.value)} />
-        </label>
-        {parseError || props.error ? <ErrorNotice error={parseError ?? props.error ?? ""} /> : null}
+      <form id={id} className="console-typed-action" onSubmit={submit}>
+        {isObject(value) && Object.keys(value).length === 0 ? (
+          <InlineNotice tone="info">这个操作不需要填写参数，确认后会直接执行。</InlineNotice>
+        ) : (
+          <TypedValueFields value={value} fieldOptions={props.fieldOptions} onChange={setValue} />
+        )}
+        {props.error ? <ErrorNotice error={props.error} /> : null}
       </form>
     </Drawer>
   );
+}
+
+function fieldLabel(key: string): string {
+  const labels: Record<string, string> = {
+    name: "名称",
+    status: "状态",
+    mode: "检查模式",
+    admin_note: "管理员备注",
+    quota_billable_limit: "Billable 额度",
+    public_visible: "公开可见",
+    request_max_concurrency: "最大并发",
+    request_min_start_interval_ms: "最小起步间隔（ms）",
+    route_strategy: "路由策略",
+    account_group_id: "账号组 ID",
+    fixed_account_name: "固定账号",
+    auto_account_names: "自动路由账号",
+    preferred_pool_strategy: "首选账号池策略",
+    kiro_anthropic_upstream_pool_mode: "Anthropic 直连模式",
+    request_max_concurrency_unlimited: "并发不限制",
+    request_min_start_interval_ms_unlimited: "起步间隔不限制",
+    moderation_enabled: "内容审核",
+    codex_fast_enabled: "Codex Fast",
+    codex_responses_lite_enabled: "Responses Lite",
+    codex_full_request_logging_enabled: "Codex 完整请求日志",
+    codex_strict_session_rejection_enabled: "严格会话拒绝",
+    codex_image_generation_enabled: "Codex 生图",
+    codex_image_standalone_generation_enabled: "Standalone 生图",
+    codex_image_direct_generation_enabled: "Direct 生图",
+    kiro_request_validation_enabled: "Kiro 请求验证",
+    kiro_cache_estimation_enabled: "Kiro 缓存估算",
+    kiro_zero_cache_debug_enabled: "Kiro 0-cache 调试",
+    kiro_full_request_logging_enabled: "Kiro 完整请求日志",
+    kiro_policy_fallback_enabled: "Kiro Policy Fallback",
+    kiro_policy_fallback_model: "Fallback 模型",
+    kiro_remote_media_resolution_enabled: "远程媒体解析",
+    kiro_latency_routing_enabled: "Kiro 延迟路由",
+    kiro_thinking_guard_enabled: "Kiro Thinking Guard",
+    clear_last_error: "清除最近错误",
+    proxy_url: "完整 Proxy URL",
+    proxy_username: "代理用户名",
+    proxy_password: "代理密码",
+    proxy_config_id: "代理槽位 ID",
+    provider_type: "Provider",
+    source_type: "导入来源",
+    validate_before_import: "导入前验证",
+    account_names: "账号列表",
+    access_token: "Access Token",
+    refresh_token: "Refresh Token",
+    id_token: "ID Token",
+    account_id: "Account ID",
+    profile_arn: "Profile ARN",
+    expires_at: "过期时间",
+    auth_method: "认证方式",
+    region: "Region",
+    provider: "登录 Provider",
+    email: "Email",
+    model: "探测模型",
+    client_id: "Client ID",
+    client_secret: "Client Secret",
+    auth_region: "Auth Region",
+    api_region: "API Region",
+    machine_id: "Machine ID",
+    subscription_title: "订阅名称",
+    kiro_channel_max_concurrency: "Kiro 最大并发",
+    kiro_channel_rpm_limit: "Kiro RPM",
+    kiro_channel_min_start_interval_ms: "Kiro 最小起步间隔（ms）",
+    minimum_remaining_credits_before_block: "最低剩余 Credits",
+    manual_usage_limit: "手工 Usage 上限",
+    pool_strategy: "账号池策略",
+    disabled: "停用账号",
+    sqlite_path: "SQLite 路径",
+    source_db_path: "来源数据库路径",
+    last_imported_at: "最后导入时间戳（ms）",
+    base_url: "Base URL",
+    api_key: "完整 API Key",
+    weight: "路由权重",
+    max_concurrency: "最大并发",
+    rpm_limit: "RPM",
+    min_start_interval_ms: "最小起步间隔（ms）",
+    cache_hit_rate_limits: "Cache Hit Rate 限制",
+    min_context_tokens: "最小上下文 Token",
+    max_cache_hit_rate_basis_points: "最大缓存命中率（基点）",
+    model_id: "Model ID",
+    display_name: "显示名称",
+    target_model_id: "目标 Model ID",
+    system_prompt: "System Prompt",
+    clear_system_prompt: "清空 System Prompt",
+  };
+  return labels[key] ?? key.replaceAll("_", " ");
+}
+
+function selectOptions(key: string, dynamic?: Record<string, Array<{ value: string; label: string }>>): Array<{ value: string; label: string }> | null {
+  if (dynamic?.[key]) return dynamic[key];
+  const options: Record<string, Array<{ value: string; label: string }>> = {
+    mode: [{ value: "connectivity", label: "Connectivity · 仅检查代理" }, { value: "full_chain", label: "Full chain · 检查完整 Provider 链路" }],
+    status: [{ value: "active", label: "Active" }, { value: "disabled", label: "Disabled" }],
+    proxy_mode: [{ value: "inherit", label: "继承 Provider" }, { value: "direct", label: "Direct" }, { value: "fixed", label: "固定代理槽位" }],
+    auth_method: [{ value: "social", label: "Social" }, { value: "builder-id", label: "Builder ID" }, { value: "iam", label: "IAM" }],
+    provider: [{ value: "Google", label: "Google" }, { value: "Github", label: "GitHub" }],
+    provider_type: [{ value: "codex", label: "Codex" }, { value: "kiro", label: "Kiro" }],
+    source_type: [{ value: "local_json", label: "本地 Auth JSON" }, { value: "manual", label: "手工录入" }],
+    route_strategy: [{ value: "auto", label: "自动（按账号池策略）" }, { value: "fixed", label: "绑定固定账号" }],
+    pool_strategy: [{ value: "balanced", label: "Balanced" }, { value: "credit_first", label: "Credit first" }],
+    preferred_pool_strategy: [{ value: "balanced", label: "Balanced" }, { value: "credit_first", label: "Credit first" }],
+    kiro_anthropic_upstream_pool_mode: [{ value: "disabled", label: "关闭" }, { value: "preferred_before_kiro", label: "优先直连 Anthropic，失败回落 Kiro" }, { value: "kiro_before_anthropic", label: "Kiro 优先，不支持模型时直连" }, { value: "only", label: "仅直连 Anthropic" }],
+  };
+  return options[key] ?? null;
+}
+
+function updateNested(value: JsonValue, path: Array<string | number>, next: JsonValue): JsonValue {
+  if (path.length === 0) return next;
+  const [head, ...tail] = path;
+  if (Array.isArray(value)) {
+    const copy = [...value];
+    copy[Number(head)] = updateNested(copy[Number(head)] ?? null, tail, next);
+    return copy;
+  }
+  const object = isObject(value) ? value : {};
+  return { ...object, [String(head)]: updateNested(object[String(head)] ?? null, tail, next) };
+}
+
+function collectionItemTemplate(key: string, value: JsonValue[]): JsonObject | null {
+  if (key === "items") {
+    return {
+      name: "",
+      tokens: { access_token: "", refresh_token: "", id_token: "", account_id: "" },
+      auth_json: null,
+    };
+  }
+  if (key === "cache_hit_rate_limits") {
+    return { min_context_tokens: 0, max_cache_hit_rate_basis_points: 10_000 };
+  }
+  const existing = value.find(isObject);
+  if (existing) return structuredClone(existing);
+  return null;
+}
+
+function nullableNumberField(key: string): boolean {
+  return [
+    "request_max_concurrency",
+    "request_min_start_interval_ms",
+    "manual_usage_limit",
+    "last_imported_at",
+  ].includes(key);
+}
+
+function StructuredJsonField(props: { label: string; value: JsonValue; onChange: (value: JsonValue) => void }) {
+  const [raw, setRaw] = useState(() => props.value === null ? "" : JSON.stringify(props.value, null, 2));
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <label className="console-form-field wide">
+      <span>{props.label}</span>
+      <textarea
+        className="console-code-editor compact"
+        value={raw}
+        onChange={(event) => {
+          const nextRaw = event.target.value;
+          setRaw(nextRaw);
+          if (!nextRaw.trim()) {
+            props.onChange(null);
+            setError(null);
+            return;
+          }
+          try {
+            const next = JSON.parse(nextRaw) as JsonValue;
+            if (!isObject(next)) throw new Error("必须是 JSON 对象");
+            props.onChange(next);
+            setError(null);
+          } catch (parseError) {
+            setError(parseError instanceof Error ? parseError.message : String(parseError));
+          }
+        }}
+      />
+      <small>{error ? `格式错误：${error}` : "可粘贴完整 auth.json 对象；留空时使用上方 Token 字段。"}</small>
+    </label>
+  );
+}
+
+function TypedValueFields(props: { value: JsonValue; fieldOptions?: Record<string, Array<{ value: string; label: string }>>; onChange: (value: JsonValue) => void }) {
+  const render = (value: JsonValue, path: Array<string | number>, key: string): ReactNode => {
+    const set = (next: JsonValue) => props.onChange(updateNested(props.value, path, next));
+    if (key === "auth_json") {
+      return <StructuredJsonField key={path.join(".")} label="完整 auth.json" value={value} onChange={set} />;
+    }
+    if (isObject(value) && (key.includes("_map") || key.includes("preferences"))) {
+      return (
+        <label className="console-form-field wide" key={path.join(".")}>
+          <span>{fieldLabel(key)}</span>
+          <textarea
+            className="console-code-editor compact"
+            value={Object.entries(value).map(([source, target]) => `${source} = ${text(target, "")}`).join("\n")}
+            onChange={(event) => {
+              const next: JsonObject = {};
+              event.target.value.split("\n").forEach((line) => {
+                const [source, ...targetParts] = line.split("=");
+                const normalizedSource = source.trim();
+                const target = targetParts.join("=").trim();
+                if (normalizedSource && target) next[normalizedSource] = target;
+              });
+              set(next);
+            }}
+          />
+          <small>每行一条映射，格式为 source = target。</small>
+        </label>
+      );
+    }
+    if (isObject(value)) {
+      return (
+        <fieldset className="console-typed-fieldset" key={path.join(".") || "root"}>
+          {key ? <legend>{fieldLabel(key)}</legend> : null}
+          <div className="console-form-grid">
+            {Object.entries(value).map(([childKey, childValue]) => render(childValue, [...path, childKey], childKey))}
+          </div>
+        </fieldset>
+      );
+    }
+    if (Array.isArray(value)) {
+      const itemTemplate = collectionItemTemplate(key, value);
+      if (itemTemplate) {
+        return (
+          <fieldset className="console-typed-fieldset console-object-collection" key={path.join(".")}>
+            <legend>{fieldLabel(key)}</legend>
+            {value.filter(isObject).map((item, index) => (
+              <section className="console-object-collection-item" key={`${path.join(".")}-${index}`}>
+                <div className="console-object-collection-head">
+                  <strong>项目 {index + 1}</strong>
+                  <button type="button" className="icon-btn danger" title="移除项目" aria-label={`移除项目 ${index + 1}`} onClick={() => set(value.filter((_, itemIndex) => itemIndex !== index))}><Trash2 size={14} /></button>
+                </div>
+                <div className="console-form-grid">
+                  {Object.entries(item).map(([childKey, childValue]) => render(childValue, [...path, index, childKey], childKey))}
+                </div>
+              </section>
+            ))}
+            <button type="button" className="ghost console-object-collection-add" onClick={() => set([...value, structuredClone(itemTemplate)])}><Plus size={14} />添加项目</button>
+            <small>{value.length === 0 ? "尚未添加项目。" : `共 ${value.length} 个项目。`}</small>
+          </fieldset>
+        );
+      }
+      const primitives = value.every((item) => item === null || ["string", "number", "boolean"].includes(typeof item));
+      if (primitives) {
+        return (
+          <label className="console-form-field wide" key={path.join(".")}>
+            <span>{fieldLabel(key)}</span>
+            <textarea className="console-code-editor compact" value={value.map((item) => text(item, "")).join("\n")} onChange={(event) => set(event.target.value.split("\n").map((item) => item.trim()).filter(Boolean))} />
+            <small>每行一项；留空表示空列表。</small>
+          </label>
+        );
+      }
+      return (
+        <label className="console-form-field wide" key={path.join(".")}>
+          <span>{fieldLabel(key)}</span>
+          <textarea className="console-code-editor compact" value={JSON.stringify(value, null, 2)} onChange={(event) => { try { const next = JSON.parse(event.target.value) as JsonValue; if (Array.isArray(next)) set(next); } catch { /* keep editing until the collection is valid */ } }} />
+          <small>这是批量对象集合；按数组中的独立项目编辑。</small>
+        </label>
+      );
+    }
+    if (typeof value === "boolean") {
+      return <label className="console-typed-toggle" key={path.join(".")}><input type="checkbox" checked={value} onChange={(event) => set(event.target.checked)} /><span><b>{fieldLabel(key)}</b><small>{value ? "已开启" : "已关闭"}</small></span></label>;
+    }
+    const options = selectOptions(key, props.fieldOptions);
+    if (options) {
+      return <label className="console-form-field" key={path.join(".")}><span>{fieldLabel(key)}</span><select value={text(value, "")} onChange={(event) => set(event.target.value)}>{options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>;
+    }
+    if (typeof value === "number" || (value === null && nullableNumberField(key))) {
+      return <label className="console-form-field" key={path.join(".")}><span>{fieldLabel(key)}</span><input type="number" value={typeof value === "number" ? value : ""} onChange={(event) => set(event.target.value === "" ? null : Number(event.target.value))} />{value === null ? <small>留空表示不设置。</small> : null}</label>;
+    }
+    const multiline = key.endsWith("_json") || key.includes("message") || key.includes("prompt") || key === "admin_note";
+    return (
+      <label className={`console-form-field ${multiline ? "wide" : ""}`} key={path.join(".")}>
+        <span>{fieldLabel(key)}</span>
+        {multiline ? <textarea className="console-code-editor compact" value={text(value, "")} onChange={(event) => set(event.target.value)} /> : <input type="text" value={text(value, "")} onChange={(event) => set(event.target.value === "" && value === null ? null : event.target.value)} />}
+        {value === null ? <small>留空表示不设置。</small> : null}
+      </label>
+    );
+  };
+  return <>{render(props.value, [], "")}</>;
 }
 
 export function ConfirmDialog(props: {
@@ -462,6 +759,8 @@ export function ConfirmDialog(props: {
   title: string;
   description: string;
   pending?: boolean;
+  confirmLabel?: string;
+  destructive?: boolean;
   onClose: () => void;
   onConfirm: () => void;
 }) {
@@ -478,9 +777,9 @@ export function ConfirmDialog(props: {
           <button type="button" className="ghost" onClick={props.onClose} disabled={props.pending}>
             取消
           </button>
-          <button type="button" className="danger" onClick={props.onConfirm} disabled={props.pending}>
+          <button type="button" className={props.destructive === false ? "primary" : "danger"} onClick={props.onConfirm} disabled={props.pending}>
             {props.pending ? <LoaderCircle size={15} className="spin" /> : null}
-            确认删除
+            {props.confirmLabel ?? "确认删除"}
           </button>
         </div>
       </div>

@@ -71,7 +71,7 @@ export const gatewayApi = {
     if (normalized) window.sessionStorage.setItem(ADMIN_TOKEN_KEY, normalized);
     else window.sessionStorage.removeItem(ADMIN_TOKEN_KEY);
   },
-  hasAdminToken: () => Boolean(adminToken()),
+  getAdminToken: () => adminToken(),
   health: () => request<JsonObject>("/healthz"),
   config: () => request<JsonObject>("/admin/llm-gateway/config"),
   updateConfig: (body: JsonObject) =>
