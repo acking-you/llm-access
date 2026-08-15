@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="llm-access frontend">
+  <rect width="32" height="32" rx="7" fill="#171b1f" />
+  <path d="M16 4.5l8.5 3.2v6.1c0 5.5-3.6 9.5-8.5 11.7-4.9-2.2-8.5-6.2-8.5-11.7V7.7L16 4.5z" fill="#1677ff" />
+  <path d="M12 15.7l2.9 2.9 5.2-5.8" fill="none" stroke="#0e1013" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

@@ -1,0 +1,185 @@
+import { RotateCcw, Save } from "lucide-react";
+import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import {
+  ErrorNotice,
+  InlineNotice,
+  PageHeader,
+  Panel,
+  Pill,
+  RefreshButton,
+} from "../components";
+import { gatewayApi } from "../gateway-api";
+import type { JsonObject, JsonValue } from "../model";
+import { isObject, text } from "../model";
+
+type SectionKey = "core" | "codex" | "kiro" | "usage";
+
+const SECTIONS: Record<SectionKey, { title: string; description: string }> = {
+  core: { title: "核心运行参数", description: "鉴权缓存、请求体、账号失败重试等共享边界。" },
+  codex: { title: "Codex", description: "客户端版本、权重、状态刷新、会话亲和与上游冷却。" },
+  kiro: { title: "Kiro", description: "刷新、缓存、计费、compact、thinking guard 与快照策略。" },
+  usage: { title: "Usage Pipeline", description: "Journal、DuckDB、查询服务与分析保留期。" },
+};
+
+function sectionFor(key: string): SectionKey {
+  if (key.startsWith("codex_")) return "codex";
+  if (key.startsWith("kiro_")) return "kiro";
+  if (key.startsWith("usage_") || key.startsWith("duckdb_")) return "usage";
+  return "core";
+}
+
+function readable(key: string): string {
+  return key.replaceAll("_", " ");
+}
+
+function fieldValue(value: JsonValue): string | number {
+  if (typeof value === "string" || typeof value === "number") return value;
+  if (value === null) return "";
+  return JSON.stringify(value, null, 2);
+}
+
+function isLongField(key: string, value: JsonValue): boolean {
+  return (
+    key.endsWith("_json") ||
+    key.includes("keywords") ||
+    key.includes("response_") ||
+    isObject(value) ||
+    Array.isArray(value) ||
+    (typeof value === "string" && value.length > 100)
+  );
+}
+
+export function SettingsPage() {
+  const [source, setSource] = useState<JsonObject>({});
+  const [draft, setDraft] = useState<JsonObject>({});
+  const [complexDrafts, setComplexDrafts] = useState<Record<string, string>>({});
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+
+  const applySource = (config: JsonObject) => {
+    setSource(config);
+    setDraft(structuredClone(config));
+    setComplexDrafts(
+      Object.fromEntries(
+        Object.entries(config)
+          .filter(([key, value]) => isLongField(key, value))
+          .map(([key, value]) => [key, fieldValue(value).toString()]),
+      ),
+    );
+  };
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      applySource(await gatewayApi.config());
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : String(loadError));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => void load(), [load]);
+
+  const grouped = useMemo(() => {
+    const result: Record<SectionKey, Array<[string, JsonValue]>> = { core: [], codex: [], kiro: [], usage: [] };
+    Object.entries(draft).forEach(([key, value]) => result[sectionFor(key)].push([key, value]));
+    return result;
+  }, [draft]);
+
+  const dirty = JSON.stringify(source) !== JSON.stringify(draft) || Object.entries(complexDrafts).some(([key, value]) => {
+    const current = draft[key];
+    return value !== fieldValue(current).toString();
+  });
+
+  const updateSimple = (key: string, raw: string) => {
+    const original = source[key];
+    let value: JsonValue = raw;
+    if (typeof original === "number") {
+      const numeric = Number(raw);
+      value = Number.isFinite(numeric) ? numeric : 0;
+    } else if (original === null) {
+      value = raw.trim() ? raw : null;
+    }
+    setDraft((current) => ({ ...current, [key]: value }));
+  };
+
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    setSaving(true);
+    setError(null);
+    setSaved(false);
+    try {
+      const payload = structuredClone(draft);
+      for (const [key, raw] of Object.entries(complexDrafts)) {
+        const original = source[key];
+        if (isObject(original) || Array.isArray(original)) {
+          payload[key] = JSON.parse(raw) as JsonValue;
+        } else {
+          payload[key] = raw;
+        }
+      }
+      applySource(await gatewayApi.updateConfig(payload));
+      setSaved(true);
+      window.setTimeout(() => setSaved(false), 2_000);
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : String(saveError));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const reset = () => applySource(source);
+
+  return (
+    <form className="console-page" onSubmit={(event) => void save(event)}>
+      <PageHeader
+        eyebrow="RUNTIME CONFIG"
+        title="运行时配置"
+        description="覆盖 StaticFlow Admin 中全部 llm-access 运行参数；保存时提交完整、类型保持不变的配置快照。"
+        meta={<><Pill tone={dirty ? "warning" : "success"}>{dirty ? "unsaved changes" : "in sync"}</Pill><span>复杂对象由前端解析；JSON 文本字段由服务端校验。</span></>}
+        actions={
+          <>
+            <RefreshButton loading={loading} onClick={() => void load()} label="重新加载" />
+            <button type="button" className="ghost" disabled={!dirty || saving} onClick={reset}><RotateCcw size={15} />撤销</button>
+            <button type="submit" className="primary" disabled={!dirty || saving}><Save size={15} />{saving ? "保存中…" : "保存配置"}</button>
+          </>
+        }
+      />
+
+      {error ? <ErrorNotice error={error} /> : null}
+      {saved ? <InlineNotice tone="success">运行时配置已保存并从服务端重新读取。</InlineNotice> : null}
+
+      {(Object.keys(SECTIONS) as SectionKey[]).map((sectionKey) => (
+        <Panel key={sectionKey} title={SECTIONS[sectionKey].title} description={SECTIONS[sectionKey].description}>
+          <div className="console-settings-grid">
+            {grouped[sectionKey].map(([key, value]) => (
+              <label key={key} className={`console-setting ${isLongField(key, value) ? "wide" : ""}`}>
+                <span>{readable(key)}</span>
+                <small>{key}</small>
+                {typeof value === "boolean" ? (
+                  <select value={String(value)} onChange={(event) => setDraft((current) => ({ ...current, [key]: event.target.value === "true" }))}>
+                    <option value="true">Enabled</option>
+                    <option value="false">Disabled</option>
+                  </select>
+                ) : isLongField(key, value) ? (
+                  <textarea className="console-code-editor compact" value={complexDrafts[key] ?? fieldValue(value)} onChange={(event) => setComplexDrafts((current) => ({ ...current, [key]: event.target.value }))} />
+                ) : (
+                  <input type={typeof value === "number" ? "number" : "text"} value={fieldValue(value)} onChange={(event) => updateSimple(key, event.target.value)} />
+                )}
+              </label>
+            ))}
+          </div>
+        </Panel>
+      ))}
+
+      <div className="console-sticky-save">
+        <span>{dirty ? "存在尚未保存的运行时修改" : `已加载 ${Object.keys(draft).length} 个配置字段`}</span>
+        <button type="submit" className="primary" disabled={!dirty || saving}><Save size={15} />保存全部</button>
+      </div>
+    </form>
+  );
+}

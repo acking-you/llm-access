@@ -1,0 +1,259 @@
+import {
+  Activity,
+  Bot,
+  Boxes,
+  BrainCircuit,
+  ChevronRight,
+  DatabaseZap,
+  Gauge,
+  KeyRound,
+  Menu,
+  Moon,
+  Network,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Search,
+  Settings2,
+  ShieldCheck,
+  Sparkles,
+  Sun,
+  Users,
+  X,
+  type LucideIcon,
+} from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { App as AiReviewConsole } from "../App";
+import { useTheme } from "../theme";
+import { gatewayApi } from "./gateway-api";
+import { InventoryPage, type InventoryKind } from "./pages/InventoryPage";
+import { JournalPage } from "./pages/JournalPage";
+import { KiroRuntimePage } from "./pages/KiroRuntimePage";
+import { ModerationPage } from "./pages/ModerationPage";
+import { MonitorPage } from "./pages/MonitorPage";
+import { OverviewPage } from "./pages/OverviewPage";
+import { ProxiesPage } from "./pages/ProxiesPage";
+import { RequestsPage } from "./pages/RequestsPage";
+import { SettingsPage } from "./pages/SettingsPage";
+import { UsagePage } from "./pages/UsagePage";
+
+type RouteId =
+  | "dashboard"
+  | "monitor"
+  | "codex-usage"
+  | "kiro-usage"
+  | "journal"
+  | "codex-keys"
+  | "codex-accounts"
+  | "codex-groups"
+  | "requests"
+  | "kiro-runtime"
+  | "kiro-accounts"
+  | "kiro-status"
+  | "kiro-keys"
+  | "kiro-groups"
+  | "kiro-models"
+  | "kiro-upstreams"
+  | "moderation"
+  | "ai-review"
+  | "runtime-settings"
+  | "proxies";
+
+interface RouteDefinition {
+  id: RouteId;
+  path: string;
+  label: string;
+  description: string;
+  icon: LucideIcon;
+  group: "概览" | "可观测性" | "Codex" | "Kiro" | "策略" | "系统";
+}
+
+const ROUTES: RouteDefinition[] = [
+  { id: "dashboard", path: "/console", label: "控制台总览", description: "健康、请求、账号池与后台处理", icon: Gauge, group: "概览" },
+  { id: "monitor", path: "/console/observability", label: "流量与故障", description: "延迟、状态码、failover 与代理流量", icon: Activity, group: "可观测性" },
+  { id: "codex-usage", path: "/console/usage/codex", label: "Codex 用量", description: "请求、Token 与路由明细", icon: DatabaseZap, group: "可观测性" },
+  { id: "kiro-usage", path: "/console/usage/kiro", label: "Kiro 用量", description: "Credits、缓存与流明细", icon: DatabaseZap, group: "可观测性" },
+  { id: "journal", path: "/console/journal", label: "Usage Journal", description: "热日志、Worker 与文件预览", icon: Boxes, group: "可观测性" },
+  { id: "codex-keys", path: "/console/codex/keys", label: "Keys", description: "额度、路由和能力开关", icon: KeyRound, group: "Codex" },
+  { id: "codex-accounts", path: "/console/codex/accounts", label: "账号池", description: "套餐、健康、限流与代理", icon: Users, group: "Codex" },
+  { id: "codex-groups", path: "/console/codex/groups", label: "账号组", description: "Key 使用的稳定账号集合", icon: Boxes, group: "Codex" },
+  { id: "requests", path: "/console/codex/requests", label: "申请审核", description: "Key、账号贡献与赞助队列", icon: ShieldCheck, group: "Codex" },
+  { id: "kiro-runtime", path: "/console/kiro/runtime", label: "运行与缓存", description: "Prefix Tree、anchors 与进程内存", icon: BrainCircuit, group: "Kiro" },
+  { id: "kiro-accounts", path: "/console/kiro/accounts", label: "账号池", description: "学生额度、通道限制和代理", icon: Bot, group: "Kiro" },
+  { id: "kiro-status", path: "/console/kiro/health", label: "账号健康", description: "面向故障定位的状态视图", icon: Activity, group: "Kiro" },
+  { id: "kiro-keys", path: "/console/kiro/keys", label: "Keys", description: "缓存、模型、fallback 和路由", icon: KeyRound, group: "Kiro" },
+  { id: "kiro-groups", path: "/console/kiro/groups", label: "账号组", description: "Kiro 路由候选集合", icon: Boxes, group: "Kiro" },
+  { id: "kiro-models", path: "/console/kiro/models", label: "模型目录", description: "内置覆盖与自定义模型", icon: Sparkles, group: "Kiro" },
+  { id: "kiro-upstreams", path: "/console/kiro/upstreams", label: "Anthropic 通道", description: "直连通道、权重、模型和使用量", icon: Network, group: "Kiro" },
+  { id: "moderation", path: "/console/policy/moderation", label: "审核策略", description: "封禁、关键词、白名单与分类", icon: ShieldCheck, group: "策略" },
+  { id: "ai-review", path: "/console/policy/ai-review", label: "AI Reviewer", description: "模型复核、Runs、Prompts 和事件", icon: BrainCircuit, group: "策略" },
+  { id: "runtime-settings", path: "/console/system/runtime", label: "运行时配置", description: "完整 llm-access 运行参数", icon: Settings2, group: "系统" },
+  { id: "proxies", path: "/console/system/proxies", label: "代理与绑定", description: "代理槽位、Provider 绑定与检查", icon: Network, group: "系统" },
+];
+
+const GROUPS: RouteDefinition["group"][] = ["概览", "可观测性", "Codex", "Kiro", "策略", "系统"];
+
+function routeFromPath(pathname: string): RouteId {
+  const normalized = pathname === "/" ? "/console" : pathname.replace(/\/+$/, "");
+  return ROUTES.find((route) => route.path === normalized)?.id ?? "dashboard";
+}
+
+function routeDefinition(id: RouteId): RouteDefinition {
+  return ROUTES.find((route) => route.id === id) ?? ROUTES[0];
+}
+
+function inventoryKind(route: RouteId): InventoryKind | null {
+  const inventoryRoutes: InventoryKind[] = [
+    "codex-keys", "codex-accounts", "codex-groups", "kiro-keys", "kiro-accounts",
+    "kiro-status", "kiro-groups", "kiro-models", "kiro-upstreams",
+  ];
+  return inventoryRoutes.includes(route as InventoryKind) ? (route as InventoryKind) : null;
+}
+
+export function ConsoleApp() {
+  const [route, setRoute] = useState<RouteId>(() => routeFromPath(window.location.pathname));
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem("llm-access-sidebar") === "collapsed");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [connectionOpen, setConnectionOpen] = useState(false);
+  const [adminToken, setAdminToken] = useState("");
+  const [healthy, setHealthy] = useState<boolean | null>(null);
+  const [theme, setTheme] = useTheme();
+
+  const navigate = useCallback((id: string) => {
+    const next = routeDefinition(id as RouteId);
+    window.history.pushState({}, "", next.path);
+    setRoute(next.id);
+    setSidebarOpen(false);
+    setSearchOpen(false);
+    setQuery("");
+    window.scrollTo({ top: 0, behavior: "auto" });
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => setRoute(routeFromPath(window.location.pathname));
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setSearchOpen(true);
+      }
+      if (event.key === "Escape") {
+        setSearchOpen(false);
+        setSidebarOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem("llm-access-sidebar", sidebarCollapsed ? "collapsed" : "expanded");
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const check = () => gatewayApi.health().then(() => !cancelled && setHealthy(true)).catch(() => !cancelled && setHealthy(false));
+    void check();
+    const timer = window.setInterval(() => void check(), 30_000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [connectionOpen]);
+
+  const filteredRoutes = useMemo(() => {
+    const normalized = query.trim().toLowerCase();
+    if (!normalized) return ROUTES;
+    return ROUTES.filter((item) => `${item.label} ${item.description} ${item.group}`.toLowerCase().includes(normalized));
+  }, [query]);
+
+  const activeDefinition = routeDefinition(route);
+
+  return (
+    <div className={`llm-console ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
+      <header className="console-app-header">
+        <button type="button" className="icon-btn ghost console-mobile-menu" aria-label="打开导航" onClick={() => setSidebarOpen(true)}><Menu size={18} /></button>
+        <button type="button" className="console-brand" onClick={() => navigate("dashboard")}>
+          <span className="console-brand-mark"><span /></span>
+          <span><strong>llm-access</strong><small>frontend</small></span>
+        </button>
+        <div className="console-top-context"><span>{activeDefinition.group}</span><ChevronRight size={13} /><strong>{activeDefinition.label}</strong></div>
+        <div className="console-header-actions">
+          <button type="button" className="console-command-trigger" onClick={() => setSearchOpen(true)}><Search size={15} /><span>快速跳转</span><kbd>⌘ K</kbd></button>
+          <button type="button" className="console-health-button" onClick={() => setConnectionOpen(true)}><i className={healthy === null ? "pending" : healthy ? "ok" : "failed"} /><span>{healthy === null ? "checking" : healthy ? "connected" : "offline"}</span></button>
+          <button type="button" className="icon-btn ghost" aria-label="切换主题" onClick={() => setTheme(theme === "dark" ? "light" : theme === "light" ? "system" : "dark")}>{theme === "dark" ? <Moon size={17} /> : <Sun size={17} />}</button>
+        </div>
+      </header>
+
+      <div className="console-app-body">
+        {sidebarOpen ? <div className="console-mobile-scrim" onClick={() => setSidebarOpen(false)} /> : null}
+        <aside className={`console-sidebar ${sidebarOpen ? "mobile-open" : ""}`}>
+          <div className="console-sidebar-mobile-head"><span>Navigation</span><button type="button" className="icon-btn ghost" aria-label="关闭导航" onClick={() => setSidebarOpen(false)}><X size={17} /></button></div>
+          <nav>
+            {GROUPS.map((group) => (
+              <div className="console-nav-group" key={group}>
+                <span className="console-nav-label">{group}</span>
+                {ROUTES.filter((item) => item.group === group).map((item) => {
+                  const Icon = item.icon;
+                  return <button key={item.id} type="button" className={route === item.id ? "active" : ""} title={sidebarCollapsed ? item.label : undefined} onClick={() => navigate(item.id)}><Icon size={17} /><span>{item.label}</span></button>;
+                })}
+              </div>
+            ))}
+          </nav>
+          <button type="button" className="console-sidebar-collapse" onClick={() => setSidebarCollapsed((value) => !value)}>{sidebarCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}<span>{sidebarCollapsed ? "展开" : "收起侧栏"}</span></button>
+        </aside>
+
+        <main className={`console-main ${route === "ai-review" ? "embedded-review" : ""}`} id="main-content">
+          <div className="console-route" key={route}>{renderRoute(route, navigate)}</div>
+        </main>
+      </div>
+
+      {searchOpen ? (
+        <div className="console-command-overlay" onMouseDown={() => setSearchOpen(false)}>
+          <div className="console-command" role="dialog" aria-modal="true" aria-label="快速跳转" onMouseDown={(event) => event.stopPropagation()}>
+            <label><Search size={18} /><input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索页面、资源或操作…" /><kbd>esc</kbd></label>
+            <div className="console-command-results">
+              {filteredRoutes.map((item) => {
+                const Icon = item.icon;
+                return <button key={item.id} type="button" onClick={() => navigate(item.id)}><span className="console-command-icon"><Icon size={17} /></span><span><strong>{item.label}</strong><small>{item.description}</small></span><em>{item.group}</em></button>;
+              })}
+              {filteredRoutes.length === 0 ? <div className="console-command-empty">没有匹配页面</div> : null}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {connectionOpen ? (
+        <div className="console-command-overlay" onMouseDown={() => setConnectionOpen(false)}>
+          <div className="console-connection" role="dialog" aria-modal="true" onMouseDown={(event) => event.stopPropagation()}>
+            <div className="console-connection-head"><span><Network size={18} />连接设置</span><button type="button" className="icon-btn ghost" onClick={() => setConnectionOpen(false)}><X size={16} /></button></div>
+            <p>默认通过 llm-access-frontend 的同源代理访问本机管理面。只有部署为直连模式时才需要临时 Admin Token。</p>
+            <label className="console-field"><span>Session-only Admin Token</span><input type="password" value={adminToken} onChange={(event) => setAdminToken(event.target.value)} placeholder={gatewayApi.hasAdminToken() ? "已在当前标签页设置" : "留空使用本机访问策略"} /></label>
+            <div className="console-connection-actions"><button type="button" className="ghost" onClick={() => { gatewayApi.setAdminToken(""); setAdminToken(""); }}>清除</button><button type="button" className="primary" onClick={() => { gatewayApi.setAdminToken(adminToken); setConnectionOpen(false); }}>保存到 Session</button></div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function renderRoute(route: RouteId, navigate: (route: string) => void): ReactNode {
+  const inventory = inventoryKind(route);
+  if (inventory) return <InventoryPage kind={inventory} />;
+  switch (route) {
+    case "dashboard": return <OverviewPage onNavigate={navigate} />;
+    case "monitor": return <MonitorPage />;
+    case "codex-usage": return <UsagePage provider="codex" />;
+    case "kiro-usage": return <UsagePage provider="kiro" />;
+    case "journal": return <JournalPage />;
+    case "requests": return <RequestsPage />;
+    case "kiro-runtime": return <KiroRuntimePage onNavigate={navigate} />;
+    case "moderation": return <ModerationPage />;
+    case "ai-review": return <AiReviewConsole />;
+    case "runtime-settings": return <SettingsPage />;
+    case "proxies": return <ProxiesPage />;
+    default: return <OverviewPage onNavigate={navigate} />;
+  }
+}

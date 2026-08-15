@@ -5,7 +5,8 @@
 This is the standalone private Rust workspace for StaticFlow's managed LLM
 services. It owns provider integrations, request conversion, routing, account
 and key policy, moderation, persistence, migrations, usage collection, image
-generation, and AI review.
+generation, AI review, and the standalone `apps/llm-access-frontend`
+operational console.
 
 The public StaticFlow repository may check this repository out at
 `deps/llm-access`, but the checkout remains a separate Git repository with its
@@ -18,9 +19,12 @@ Current ownership boundary:
 - This repository owns all `llm-access*` and `llm-usage-journal` Rust crates,
   including the API, usage-worker, image-gateway, migration, and AI-review
   binaries.
-- StaticFlow owns its admin/frontend consumers, mirrored public HTTP contract
-  types, Caddy and systemd integration, cloud release orchestration, and the
-  production operations runbook.
+- This repository owns the standalone llm-access administration frontend under
+  `apps/llm-access-frontend`, including its API client, visualizations, and AI
+  review workspace.
+- StaticFlow owns the public-site consumers, the legacy admin handoff, mirrored
+  public HTTP contract types, Caddy and systemd integration, cloud release
+  orchestration, and the production operations runbook.
 - Preserve the HTTP contracts consumed by StaticFlow unless the task includes a
   coordinated consumer change. For a contract change, update and verify both
   repositories rather than adding a compatibility shim in either one.
@@ -62,7 +66,7 @@ Current ownership boundary:
   database or temporary schema-only Neon branch; never point tests at the live
   control database. State explicitly when those tests were skipped because the
   variable was unavailable.
-- If `crates/llm-access-ai-review/ui` changes, run `npm ci` as needed and
+- If `apps/llm-access-frontend` changes, run `npm ci` as needed and
   `npm run build` in that directory.
 - Before a commit, enumerate changed Rust files and run
   `rustfmt <exact changed files...>`. Never run `cargo fmt`, `cargo fmt --all`,

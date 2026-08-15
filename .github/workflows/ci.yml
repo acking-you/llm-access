@@ -150,8 +150,8 @@ jobs:
           api_key: ${{ secrets.NEON_API_KEY }}
           branch: ${{ steps.create-neon-branch.outputs.branch_id }}
 
-  ai-review-ui:
-    name: AI review UI
+  llm-access-frontend:
+    name: llm-access frontend
     needs: changes
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
@@ -160,9 +160,9 @@ jobs:
         if: needs.changes.result != 'success'
         run: exit 1
 
-      - name: No AI review UI files changed
+      - name: No llm-access frontend files changed
         if: needs.changes.outputs.ui_changed != 'true'
-        run: echo "No AI review UI changes detected."
+        run: echo "No llm-access frontend files changed."
 
       - name: Checkout repository
         if: needs.changes.outputs.ui_changed == 'true'
@@ -174,14 +174,14 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: crates/llm-access-ai-review/ui/package-lock.json
+          cache-dependency-path: apps/llm-access-frontend/package-lock.json
 
       - name: Install dependencies
         if: needs.changes.outputs.ui_changed == 'true'
-        working-directory: crates/llm-access-ai-review/ui
+        working-directory: apps/llm-access-frontend
         run: npm ci
 
       - name: Build UI
         if: needs.changes.outputs.ui_changed == 'true'
-        working-directory: crates/llm-access-ai-review/ui
+        working-directory: apps/llm-access-frontend
         run: npm run build

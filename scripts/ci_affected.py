@@ -22,7 +22,7 @@ from pathlib import Path
 
 
 REPO = Path(__file__).resolve().parent.parent
-UI_PREFIX = "crates/llm-access-ai-review/ui"
+UI_PREFIX = "apps/llm-access-frontend"
 CROSS_CUTTING_FILES = {
     ".github/workflows/ci.yml",
     "Cargo.lock",
