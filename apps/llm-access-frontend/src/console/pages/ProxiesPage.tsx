@@ -16,7 +16,7 @@ import {
 } from "../components";
 import { gatewayApi } from "../gateway-api";
 import type { JsonObject, JsonValue } from "../model";
-import { compactNumber, formatBytes, formatDuration, listAt, numberValue, pathValue, statusTone, text } from "../model";
+import { compactNumber, formatBytes, formatDuration, listAt, numberValue, pathValue, redactUrlCredentials, statusTone, text } from "../model";
 
 interface ActionDialog {
   title: string;
@@ -29,7 +29,7 @@ interface ActionDialog {
 const COLUMNS: Column[] = [
   { key: "name", label: "名称", className: "strong" },
   { key: "status", label: "状态", render: (row) => <Pill tone={statusTone(row.status)}>{text(row.status)}</Pill> },
-  { key: "proxy_url", label: "Proxy URL", render: (row) => <span className="mono small">{text(row.proxy_url)}</span> },
+  { key: "proxy_url", label: "Proxy URL", render: (row) => <span className="mono small">{redactUrlCredentials(row.proxy_url)}</span> },
   { key: "effective_source", label: "来源", render: (row) => <Pill tone="info">{text(row.effective_source)}</Pill> },
   { key: "codex", label: "Codex check", render: (row) => <span>{text(pathValue(row, "latest_codex_check.status_code"))} · {formatDuration(pathValue(row, "latest_codex_check.latency_ms"))}</span> },
   { key: "kiro", label: "Kiro check", render: (row) => <span>{text(pathValue(row, "latest_kiro_check.status_code"))} · {formatDuration(pathValue(row, "latest_kiro_check.latency_ms"))}</span> },

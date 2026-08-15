@@ -36,7 +36,8 @@ current browser tab's `sessionStorage` and sent as `x-admin-token`.
 
 The client treats the llm-access HTTP API as the source of truth. Raw detail
 drawers apply an additional browser-side redaction pass before rendering or
-copying fields whose names look like credentials.
+copying fields whose names look like credentials. Credential-bearing proxy URLs
+are rendered without their username and password components.
 
 ## Quality gates
 

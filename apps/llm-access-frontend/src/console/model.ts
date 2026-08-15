@@ -128,12 +128,28 @@ export function statusTone(value: unknown): Tone {
 }
 
 const SENSITIVE_KEY = /(access[_-]?token|refresh[_-]?token|id[_-]?token|secret|password|api[_-]?key|authorization|cookie)/i;
+const PROXY_URL_KEY = /(?:^|_)proxy(?:_[a-z]+)*_url$/i;
+
+export function redactUrlCredentials(value: unknown): string {
+  const raw = text(value);
+  if (raw === "—") return raw;
+  try {
+    const parsed = new URL(raw);
+    if (!parsed.username && !parsed.password) return raw;
+    parsed.username = "";
+    parsed.password = "";
+    return `${parsed.toString()} (credentials hidden)`;
+  } catch {
+    return raw.replace(/\/\/[^/@]+@/, "//***@");
+  }
+}
 
 export function redact(value: JsonValue, key = ""): JsonValue {
   if (SENSITIVE_KEY.test(key)) {
     if (value === null || value === "" || value === false) return value;
     return "<redacted>";
   }
+  if (PROXY_URL_KEY.test(key) && typeof value === "string") return redactUrlCredentials(value);
   if (Array.isArray(value)) return value.map((item) => redact(item));
   if (isObject(value)) {
     return Object.fromEntries(Object.entries(value).map(([childKey, child]) => [childKey, redact(child, childKey)]));
