@@ -100,6 +100,29 @@ integration path to make CI faster.
   unrelated parent work. Do not rewrite or discard another task's child-repo
   changes to make the parent appear clean.
 
+### Active Direct-Main Workflow
+
+The private-repository GitHub Actions allowance is currently exhausted. Until
+the user explicitly says that private Actions capacity has been restored, use
+local code review and local quality gates instead of opening a PR or waiting for
+GitHub-hosted CI:
+
+- Complete maintainer work on `main`, then perform a dedicated local review of
+  the exact diff for correctness, security, provider/API contract alignment,
+  failure behavior, and test coverage. Resolve every credible finding before
+  publishing.
+- Run `rustfmt` on the exact changed Rust files, the affected tests, and Clippy
+  for every affected crate with `--all-targets -- -D warnings`. Hosted minutes
+  being unavailable never permits weaker local verification.
+- Fetch `origin` and confirm that local `main` has not diverged. When the task
+  includes publication, commit and push directly to `origin/main`, then verify
+  that the remote branch tip equals the local commit.
+- For a coordinated StaticFlow change, publish and verify this child commit
+  first. Only then may StaticFlow record and publish the corresponding gitlink.
+- Do not create a private-repository PR merely to trigger unavailable CI. The
+  PR-based rules above become active again when the user says hosted Actions
+  capacity has been restored.
+
 ## Production and Release Boundary
 
 - A source change is not authorization to deploy. Release only when the user
