@@ -21,7 +21,7 @@ use llm_access_kiro::{
             additional_model_request_fields_for_effort, apply_legacy_adaptive_thinking_prefix,
             convert_normalized_request_with_resolved_session_and_profile, map_model,
             normalize_request, validate_messages_request, ConversionError, KiroRequestProfile,
-            SessionIdSource,
+            NormalizedRequest, SessionIdSource,
         },
         stream::anthropic_usage_json,
         types::{MessagesRequest, SystemMessage},
@@ -94,6 +94,17 @@ use crate::{
 };
 
 const KIRO_SAME_ACCOUNT_MAX_ATTEMPTS: usize = 3;
+
+fn normalize_and_validate_kiro_request(
+    payload: &MessagesRequest,
+    request_validation_enabled: bool,
+) -> Result<NormalizedRequest, ConversionError> {
+    let normalized = normalize_request(payload)?;
+    if request_validation_enabled {
+        validate_messages_request(&normalized.request)?;
+    }
+    Ok(normalized)
+}
 
 fn kiro_model_group_preferred_account_names_for_model(
     routes: &[ProviderKiroRoute],
@@ -534,30 +545,33 @@ pub async fn dispatch_kiro_proxy(
             );
         }
     }
-    if routes[0].request_validation_enabled {
-        if let Err(err) = validate_messages_request(&payload) {
-            let message = err.to_string();
-            let response = kiro_conversion_error_response(err);
-            capture_error_message(&mut usage_meta, &message);
-            capture_error_body(
-                &mut usage_meta,
-                &anthropic_json_error_body("invalid_request_error", &message),
-            );
-            capture_client_request_body_json(&mut usage_meta, &body);
-            record_kiro_preflight_failure(KiroPreflightFailureRecord {
-                control_store: control_store.as_ref(),
-                key: &key,
-                route: &routes[0],
-                endpoint: public_path,
-                model: &effective_model,
-                status: StatusCode::BAD_REQUEST,
-                meta: &mut usage_meta,
-                cache_simulator: kiro_cache_simulator.as_ref(),
-            })
-            .await;
-            return response;
-        }
-    }
+    let mut normalized =
+        match normalize_and_validate_kiro_request(&payload, routes[0].request_validation_enabled) {
+            Ok(normalized) => normalized,
+            Err(err) => {
+                let message = err.to_string();
+                let response = kiro_conversion_error_response(err);
+                capture_error_message(&mut usage_meta, &message);
+                capture_error_body(
+                    &mut usage_meta,
+                    &anthropic_json_error_body("invalid_request_error", &message),
+                );
+                capture_client_request_body_json(&mut usage_meta, &body);
+                record_kiro_preflight_failure(KiroPreflightFailureRecord {
+                    control_store: control_store.as_ref(),
+                    key: &key,
+                    route: &routes[0],
+                    endpoint: public_path,
+                    model: &effective_model,
+                    status: StatusCode::BAD_REQUEST,
+                    meta: &mut usage_meta,
+                    cache_simulator: kiro_cache_simulator.as_ref(),
+                })
+                .await;
+                return response;
+            },
+        };
+    payload.clone_from(&normalized.request);
     let mut token_system = payload.system.clone().unwrap_or_default();
     if let Some(prompt) = request_profile
         .as_ref()
@@ -684,31 +698,7 @@ pub async fn dispatch_kiro_proxy(
         })
         .await;
     }
-    let normalized = match normalize_request(&payload) {
-        Ok(normalized) => normalized,
-        Err(err) => {
-            let message = err.to_string();
-            let response = kiro_conversion_error_response(err);
-            capture_error_message(&mut usage_meta, &message);
-            capture_error_body(
-                &mut usage_meta,
-                &anthropic_json_error_body("invalid_request_error", &message),
-            );
-            capture_client_request_body_json(&mut usage_meta, &body);
-            record_kiro_preflight_failure(KiroPreflightFailureRecord {
-                control_store: control_store.as_ref(),
-                key: &key,
-                route: &routes[0],
-                endpoint: public_path,
-                model: &effective_model,
-                status: StatusCode::BAD_REQUEST,
-                meta: &mut usage_meta,
-                cache_simulator: kiro_cache_simulator.as_ref(),
-            })
-            .await;
-            return response;
-        },
-    };
+    normalized.request.clone_from(&payload);
     let conversion = match convert_normalized_request_with_resolved_session_and_profile(
         normalized,
         routes[0].request_validation_enabled,
@@ -2643,7 +2633,10 @@ mod compaction_gate_tests {
     };
     use serde_json::json;
 
-    use super::{estimate_effective_input_tokens, request_is_compaction_summary};
+    use super::{
+        estimate_effective_input_tokens, normalize_and_validate_kiro_request,
+        request_is_compaction_summary,
+    };
 
     fn request(
         system: Option<Vec<&str>>,
@@ -2690,6 +2683,30 @@ mod compaction_gate_tests {
             ),
         ]);
         assert!(request_is_compaction_summary(&req));
+    }
+
+    #[test]
+    fn normalizes_non_initial_system_role_before_strict_validation() {
+        let req = request(None, vec![
+            ("user", json!("first user turn")),
+            ("assistant", json!("first assistant turn")),
+            ("user", json!("second user turn")),
+            ("system", json!("runtime context inserted in conversation order")),
+            ("assistant", json!("second assistant turn")),
+            ("user", json!("current user turn")),
+        ]);
+
+        let normalized = normalize_and_validate_kiro_request(&req, true)
+            .expect("system role should normalize before strict validation");
+
+        assert_eq!(normalized.request.messages[3].role, "user");
+        assert_eq!(
+            normalized.request.messages[3].content,
+            json!(
+                "<system_context>\nruntime context inserted in conversation \
+                 order\n</system_context>"
+            )
+        );
     }
 
     #[test]
