@@ -107,6 +107,21 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+html.theme-transitioning,
+html.theme-transitioning body,
+html.theme-transitioning body * {
+  transition:
+    background-color 260ms var(--ease),
+    border-color 260ms var(--ease),
+    color 220ms var(--ease),
+    fill 220ms var(--ease),
+    stroke 220ms var(--ease),
+    box-shadow 260ms var(--ease),
+    filter 260ms var(--ease),
+    opacity 180ms var(--ease),
+    transform 300ms var(--ease) !important;
+}
+
 button,
 input,
 select,

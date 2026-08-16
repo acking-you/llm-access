@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="llm-access">
+  <g transform="rotate(-7 16 16)">
+    <rect x="2.5" y="2.5" width="27" height="27" rx="8" fill="#111214" />
+  </g>
+  <circle
+    cx="16"
+    cy="16"
+    r="5"
+    fill="none"
+    stroke="#ffffff"
+    stroke-width="2"
+    stroke-dasharray="23.56 7.85"
+    transform="rotate(-135 16 16)"
+  />
+</svg>

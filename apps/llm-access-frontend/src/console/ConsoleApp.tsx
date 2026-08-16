@@ -117,7 +117,7 @@ export function ConsoleApp() {
   const [connectionOpen, setConnectionOpen] = useState(false);
   const [adminToken, setAdminToken] = useState(() => gatewayApi.getAdminToken());
   const [healthy, setHealthy] = useState<boolean | null>(null);
-  const [theme, setTheme] = useTheme();
+  const [, setTheme, activeTheme] = useTheme();
 
   const navigate = useCallback((id: string) => {
     const next = routeDefinition(id as RouteId);
@@ -175,14 +175,25 @@ export function ConsoleApp() {
       <header className="console-app-header">
         <button type="button" className="icon-btn ghost console-mobile-menu" aria-label="打开导航" onClick={() => setSidebarOpen(true)}><Menu size={18} /></button>
         <button type="button" className="console-brand" onClick={() => navigate("dashboard")}>
-          <span className="console-brand-mark"><span /></span>
+          <img className="console-brand-mark" src="/llm-access-mark.svg" alt="" aria-hidden="true" />
           <span><strong>llm-access</strong><small>frontend</small></span>
         </button>
         <div className="console-top-context"><span>{activeDefinition.group}</span><ChevronRight size={13} /><strong>{activeDefinition.label}</strong></div>
         <div className="console-header-actions">
           <button type="button" className="console-command-trigger" onClick={() => setSearchOpen(true)}><Search size={15} /><span>快速跳转</span><kbd>⌘ K</kbd></button>
           <button type="button" className="console-health-button" onClick={() => setConnectionOpen(true)}><i className={healthy === null ? "pending" : healthy ? "ok" : "failed"} /><span>{healthy === null ? "checking" : healthy ? "connected" : "offline"}</span></button>
-          <button type="button" className="icon-btn ghost" aria-label="切换主题" onClick={() => setTheme(theme === "dark" ? "light" : theme === "light" ? "system" : "dark")}>{theme === "dark" ? <Moon size={17} /> : <Sun size={17} />}</button>
+          <button
+            type="button"
+            className="icon-btn ghost console-theme-toggle"
+            aria-label={activeTheme === "dark" ? "切换为明亮模式" : "切换为暗黑模式"}
+            title={activeTheme === "dark" ? "切换为明亮模式" : "切换为暗黑模式"}
+            onClick={() => setTheme(activeTheme === "dark" ? "light" : "dark")}
+          >
+            <span className="console-theme-icon" aria-hidden="true">
+              <Sun className={activeTheme === "light" ? "active" : ""} size={17} />
+              <Moon className={activeTheme === "dark" ? "active" : ""} size={17} />
+            </span>
+          </button>
         </div>
       </header>
 

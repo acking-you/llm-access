@@ -47,24 +47,16 @@
 }
 
 .console-brand-mark {
-  align-items: center;
-  background: var(--foreground);
-  border-radius: 8px;
-  display: inline-flex;
+  display: block;
+  flex: 0 0 auto;
   height: 27px;
-  justify-content: center;
-  transform: rotate(-7deg);
+  object-fit: contain;
+  transition: filter 260ms var(--ease);
   width: 27px;
 }
 
-.console-brand-mark > span {
-  border: 2px solid var(--background);
-  border-left-color: transparent;
-  border-radius: 50%;
-  display: block;
-  height: 12px;
-  transform: rotate(7deg);
-  width: 12px;
+.dark .console-brand-mark {
+  filter: invert(1);
 }
 
 .console-brand > span:last-child {
@@ -102,8 +94,36 @@
 .console-header-actions {
   align-items: center;
   display: flex;
+  flex: 0 0 auto;
   gap: 7px;
   margin-left: auto;
+}
+
+.console-theme-toggle {
+  flex: 0 0 34px;
+  overflow: hidden;
+}
+
+.console-theme-icon {
+  display: block;
+  height: 17px;
+  position: relative;
+  width: 17px;
+}
+
+.console-theme-icon svg {
+  inset: 0;
+  opacity: 0;
+  position: absolute;
+  transform: rotate(-55deg) scale(0.55);
+  transition:
+    opacity 180ms var(--ease),
+    transform 300ms var(--ease);
+}
+
+.console-theme-icon svg.active {
+  opacity: 1;
+  transform: rotate(0deg) scale(1);
 }
 
 .console-command-trigger,
