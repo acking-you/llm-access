@@ -168,20 +168,26 @@ jobs:
         if: needs.changes.outputs.ui_changed == 'true'
         uses: actions/checkout@v4
 
+      - name: Setup pnpm
+        if: needs.changes.outputs.ui_changed == 'true'
+        uses: pnpm/action-setup@v6
+        with:
+          package_json_file: apps/llm-access-frontend/package.json
+
       - name: Setup Node.js
         if: needs.changes.outputs.ui_changed == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: apps/llm-access-frontend/package-lock.json
+          cache: pnpm
+          cache-dependency-path: apps/llm-access-frontend/pnpm-lock.yaml
 
       - name: Install dependencies
         if: needs.changes.outputs.ui_changed == 'true'
         working-directory: apps/llm-access-frontend
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Build UI
         if: needs.changes.outputs.ui_changed == 'true'
         working-directory: apps/llm-access-frontend
-        run: npm run build
+        run: pnpm build

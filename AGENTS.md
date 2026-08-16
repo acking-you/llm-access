@@ -66,8 +66,8 @@ Current ownership boundary:
   database or temporary schema-only Neon branch; never point tests at the live
   control database. State explicitly when those tests were skipped because the
   variable was unavailable.
-- If `apps/llm-access-frontend` changes, run `npm ci` as needed and
-  `npm run build` in that directory.
+- If `apps/llm-access-frontend` changes, run `pnpm install --frozen-lockfile`
+  as needed and `pnpm typecheck && pnpm build` in that directory.
 - Before a commit, enumerate changed Rust files and run
   `rustfmt <exact changed files...>`. Never run `cargo fmt`, `cargo fmt --all`,
   or another workspace-wide formatter entry point.

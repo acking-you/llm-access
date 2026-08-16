@@ -50,8 +50,8 @@ Configuration is read from the environment (optionally sourced from the
 | `LLM_ACCESS_ADMIN_TOKEN` / `ADMIN_TOKEN` | admin API token forwarded on privileged calls |
 | model API-key env vars | per model profile (`api_key_env`) |
 
-The console (`ui/`) is a Vite + React app. For local operator use, run
-`npm run build && npm run preview`; the preview server proxies `/api/ai-review`
+The console (`apps/llm-access-frontend`) is a Vite + React app. For local
+operator use, run `pnpm build && pnpm preview`; the preview server proxies `/api/ai-review`
 to the backend. Fonts are bundled locally, so it runs offline.
 
 ## Security & deployment model

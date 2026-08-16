@@ -7,8 +7,8 @@ first-class workspace inside the same application.
 ## Local development
 
 ```bash
-npm ci
-npm run dev
+pnpm install --frozen-lockfile
+pnpm dev
 ```
 
 The default development and preview port is `127.0.0.1:19191`. Vite proxies the
@@ -42,7 +42,7 @@ are rendered without their username and password components.
 ## Quality gates
 
 ```bash
-npm run typecheck
-npm run build
+pnpm typecheck
+pnpm build
 python3 ../../scripts/ci_affected.py self-test
 ```
