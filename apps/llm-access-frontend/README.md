@@ -27,7 +27,9 @@ sent as `x-admin-token`.
 
 The `/admin` proxy buffers each control-plane response before returning it.
 This keeps the response boundary intact when the preview service itself is
-published through a pb-mapper TCP tunnel.
+published through a pb-mapper TCP tunnel. Large JSON responses are gzip
+compressed when the browser supports it so usage-detail payloads remain usable
+over slower remote links.
 
 ## Workspaces
 
