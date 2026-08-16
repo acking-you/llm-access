@@ -1,4 +1,4 @@
-import { Activity, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Filter, RotateCcw, X } from "lucide-react";
+import { Activity, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Filter, LoaderCircle, RotateCcw, X } from "lucide-react";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ErrorNotice,
@@ -61,6 +61,7 @@ interface RequestStreamSignal {
 }
 
 const PAGE_SIZE = 50;
+const PAYLOAD_PREVIEW_CHARACTERS = 16_000;
 
 const DEFAULT_FILTERS: UsageFilters = {
   keyId: "",
@@ -333,6 +334,11 @@ function pretty(value: JsonValue | undefined): string {
   return JSON.stringify(value, null, 2);
 }
 
+function rawPayload(value: JsonValue | undefined): string {
+  if (value === null || value === undefined || value === "") return "";
+  return typeof value === "string" ? value : JSON.stringify(value);
+}
+
 function parseDiagnostics(value: unknown): JsonObject {
   if (isObject(value)) return value;
   if (typeof value !== "string" || !value.trim()) return {};
@@ -487,27 +493,53 @@ function rowBadges(row: JsonObject): UsageBadge[] {
 
 function CopyBlock(props: { title: string; value: JsonValue | undefined; className?: string }) {
   const [copied, setCopied] = useState(false);
-  const value = pretty(props.value);
+  const [expanded, setExpanded] = useState(false);
+  const raw = useMemo(() => rawPayload(props.value), [props.value]);
+  const isLarge = raw.length > PAYLOAD_PREVIEW_CHARACTERS;
+  const value = useMemo(() => {
+    if (isLarge && !expanded) {
+      return `${raw.slice(0, PAYLOAD_PREVIEW_CHARACTERS)}\n\n… 已折叠，点击“查看全部”显示完整内容`;
+    }
+    return pretty(props.value);
+  }, [expanded, isLarge, props.value, raw]);
+
   return (
     <section className={`console-payload ${props.className ?? ""}`}>
       <div className="console-payload-head">
         <h4>{props.title}</h4>
-        <button
-          type="button"
-          className="icon-btn ghost"
-          title={`复制${props.title}`}
-          onClick={() => {
-            void navigator.clipboard.writeText(value).then(() => {
-              setCopied(true);
-              window.setTimeout(() => setCopied(false), 1_200);
-            });
-          }}
-        >
-          {copied ? <Check size={14} /> : <Copy size={14} />}
-        </button>
+        <div className="console-payload-actions">
+          {isLarge ? (
+            <button type="button" className="ghost console-payload-toggle" onClick={() => setExpanded((current) => !current)}>
+              {expanded ? "收起" : `查看全部 · ${formatBytes(raw.length)}`}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="icon-btn ghost"
+            title={`复制${props.title}`}
+            onClick={() => {
+              void navigator.clipboard.writeText(pretty(props.value)).then(() => {
+                setCopied(true);
+                window.setTimeout(() => setCopied(false), 1_200);
+              });
+            }}
+          >
+            {copied ? <Check size={14} /> : <Copy size={14} />}
+          </button>
+        </div>
       </div>
       <pre>{value}</pre>
     </section>
+  );
+}
+
+function RawEventInspector(props: { detail: JsonObject }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className="console-usage-raw" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>完整服务端事件字段</summary>
+      {open ? <JsonInspector value={props.detail} title="完整事件 JSON（只读）" /> : null}
+    </details>
   );
 }
 
@@ -554,10 +586,25 @@ function DetailSection(props: { title: string; children: ReactNode }) {
 }
 
 function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () => void }) {
-  if (props.loading) return <div className="console-detail-loading">正在从用量分段加载完整请求详情…</div>;
   const detail = props.detail;
   const status = numberValue(detail.status_code);
   const badges = rowBadges(detail);
+  if (props.loading) {
+    return (
+      <div className="console-usage-detail">
+        <header className="console-usage-detail-head">
+          <div>
+            <span className="console-eyebrow">REQUEST INSPECTOR</span>
+            <h2>{text(detail.key_name)} · {text(detail.model)}</h2>
+            <p className="mono">{text(detail.id)}</p>
+          </div>
+          <button type="button" className="icon-btn ghost" aria-label="关闭详情" title="关闭详情" onClick={props.onClose}><X size={16} /></button>
+        </header>
+        <div className="console-usage-badges">{badges.map((badge, index) => <Pill key={`${badge.label}-${index}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>
+        <div className="console-detail-loading"><LoaderCircle size={20} className="spin" /><strong>正在加载完整请求详情</strong></div>
+      </div>
+    );
+  }
   const errorSummary = text(detail.error_message, text(detail.error_class, text(detail.error_body, "")));
   const tps = numberValue(detail.latency_ms) > 0 && numberValue(detail.output_tokens) > 0
     ? numberValue(detail.output_tokens) / (numberValue(detail.latency_ms) / 1_000)
@@ -644,10 +691,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
         </div>
       </DetailSection>
 
-      <details className="console-usage-raw">
-        <summary>完整服务端事件字段</summary>
-        <JsonInspector value={detail} title="完整事件 JSON（只读）" />
-      </details>
+      <RawEventInspector key={text(detail.id)} detail={detail} />
     </div>
   );
 }
@@ -881,7 +925,7 @@ export function UsagePage() {
 
         {selected && detail ? (
           <aside className="console-usage-inspector" aria-label="Usage 请求详情">
-            <UsageDetail detail={detail} loading={detailLoading} onClose={() => { detailRequest.current += 1; setSelected(null); setDetail(null); setDetailLoading(false); }} />
+            <UsageDetail key={text(detail.id)} detail={detail} loading={detailLoading} onClose={() => { detailRequest.current += 1; setSelected(null); setDetail(null); setDetailLoading(false); }} />
           </aside>
         ) : null}
       </div>
