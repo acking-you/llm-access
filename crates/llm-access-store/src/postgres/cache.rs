@@ -588,6 +588,8 @@ impl PostgresControlRepository {
                 .kiro_context_usage_min_request_tokens
                 .max(0) as u64,
             compact_trigger_tokens: runtime_config.kiro_compact_trigger_tokens.max(0) as u64,
+            upstream_headers_timeout_ms: runtime_config.kiro_upstream_headers_timeout_ms.max(0)
+                as u64,
             prefix_cache_mode: runtime_config.kiro_prefix_cache_mode.clone(),
             prefix_cache_max_tokens: runtime_config.kiro_prefix_cache_max_tokens.max(0) as u64,
             prefix_cache_entry_ttl_seconds: runtime_config

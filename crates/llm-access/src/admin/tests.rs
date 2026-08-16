@@ -842,6 +842,31 @@ fn runtime_config_update_accepts_kiro_compact_trigger_tokens() {
 }
 
 #[test]
+fn runtime_config_update_accepts_kiro_upstream_headers_timeout() {
+    let updated =
+        apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
+            kiro_upstream_headers_timeout_ms: Some(45_000),
+            ..UpdateAdminRuntimeConfig::default()
+        })
+        .expect("Kiro upstream headers timeout should be valid");
+
+    assert_eq!(updated.kiro_upstream_headers_timeout_ms, 45_000);
+}
+
+#[test]
+fn runtime_config_update_rejects_too_short_kiro_upstream_headers_timeout() {
+    let err =
+        apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
+            kiro_upstream_headers_timeout_ms: Some(999),
+            ..UpdateAdminRuntimeConfig::default()
+        })
+        .expect_err("sub-second Kiro upstream headers timeout should be rejected");
+
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(err.message.contains("kiro_upstream_headers_timeout_ms"));
+}
+
+#[test]
 fn runtime_config_update_accepts_thinking_guard_config() {
     let mut keywords = BTreeMap::new();
     keywords.insert("kiro_environment_probe".to_string(), vec!["kiro".to_string()]);

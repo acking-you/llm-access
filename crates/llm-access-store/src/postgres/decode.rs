@@ -90,6 +90,7 @@ pub fn decode_runtime_config_row(row: PgRow) -> anyhow::Result<RuntimeConfigReco
         kiro_thinking_guard_identity_response_en: row.get(66),
         kiro_thinking_guard_refusal_response_zh: row.get(67),
         kiro_thinking_guard_refusal_response_en: row.get(68),
+        kiro_upstream_headers_timeout_ms: row.get(69),
     })
 }
 

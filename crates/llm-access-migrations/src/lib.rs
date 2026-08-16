@@ -308,6 +308,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_account_installation_id",
         sql: include_str!("../migrations/postgres/0059_codex_account_installation_id.sql"),
     },
+    SqlMigration {
+        version: 60,
+        name: "kiro_upstream_headers_timeout",
+        sql: include_str!("../migrations/postgres/0060_kiro_upstream_headers_timeout.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -1053,5 +1058,19 @@ mod tests {
         assert!(migration
             .sql
             .contains("idx_llm_codex_accounts_installation_id"));
+    }
+
+    #[test]
+    fn postgres_migration_60_adds_kiro_upstream_headers_timeout() {
+        let migrations = super::postgres_migrations();
+        let migration = migrations
+            .iter()
+            .find(|migration| migration.version == 60)
+            .expect("migration 60 registered");
+
+        assert_eq!(migration.name, "kiro_upstream_headers_timeout");
+        assert!(migration.sql.contains("kiro_upstream_headers_timeout_ms"));
+        assert!(migration.sql.contains("DEFAULT 60000"));
+        assert!(migration.sql.contains("BETWEEN 1000 AND 300000"));
     }
 }

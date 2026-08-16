@@ -95,6 +95,50 @@ use crate::{
 
 const KIRO_SAME_ACCOUNT_MAX_ATTEMPTS: usize = 3;
 
+#[derive(Debug)]
+struct KiroUpstreamHeadersTimeout {
+    timeout_ms: u64,
+}
+
+impl std::fmt::Display for KiroUpstreamHeadersTimeout {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "timed out waiting for upstream HTTP response headers after {}ms",
+            self.timeout_ms
+        )
+    }
+}
+
+impl std::error::Error for KiroUpstreamHeadersTimeout {}
+
+fn is_kiro_upstream_headers_timeout(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<KiroUpstreamHeadersTimeout>().is_some()
+}
+
+fn record_kiro_upstream_headers_timeout(usage_meta: &mut ProviderUsageMetadata, timeout_ms: u64) {
+    let prior_count = usage_meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+        .and_then(|value| {
+            value
+                .pointer("/kiro_upstream_headers_timeout/count")
+                .and_then(serde_json::Value::as_u64)
+        })
+        .unwrap_or(0);
+    merge_routing_diagnostics_json(
+        usage_meta,
+        &serde_json::json!({
+            "kiro_upstream_headers_timeout": {
+                "count": prior_count.saturating_add(1),
+                "timeout_ms": timeout_ms,
+            }
+        })
+        .to_string(),
+    );
+}
+
 fn normalize_and_validate_kiro_request(
     payload: &MessagesRequest,
     request_validation_enabled: bool,
@@ -2099,15 +2143,38 @@ async fn call_kiro_generate_for_route_inner(
         {
             Ok(response) => response,
             Err(err) => {
+                let headers_timeout = is_kiro_upstream_headers_timeout(&err);
+                if headers_timeout {
+                    record_kiro_upstream_headers_timeout(
+                        usage_meta,
+                        route.upstream_headers_timeout_ms,
+                    );
+                    tracing::warn!(
+                        account_name = %route.account_name,
+                        routing_identity = %route.routing_identity,
+                        upstream_url = %upstream_url,
+                        attempt = attempt + 1,
+                        timeout_ms = route.upstream_headers_timeout_ms,
+                        "Kiro upstream did not return HTTP response headers before the deadline"
+                    );
+                }
                 last_failure = Some(KiroRouteFailure::synthetic(
-                    StatusCode::BAD_GATEWAY,
+                    if headers_timeout {
+                        StatusCode::GATEWAY_TIMEOUT
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    },
                     format!("kiro upstream transport failure: {err}"),
                     KiroRouteFailureKind::RetryNext,
                 ));
                 if attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS {
                     record_same_account_retry_and_sleep(
                         usage_meta,
-                        SameAccountRetryReason::Transport,
+                        if headers_timeout {
+                            SameAccountRetryReason::UpstreamHeadersTimeout
+                        } else {
+                            SameAccountRetryReason::Transport
+                        },
                         None,
                     )
                     .await;
@@ -2258,15 +2325,38 @@ pub async fn call_kiro_mcp_for_route(
         {
             Ok(response) => response,
             Err(err) => {
+                let headers_timeout = is_kiro_upstream_headers_timeout(&err);
+                if headers_timeout {
+                    record_kiro_upstream_headers_timeout(
+                        usage_meta,
+                        route.upstream_headers_timeout_ms,
+                    );
+                    tracing::warn!(
+                        account_name = %route.account_name,
+                        routing_identity = %route.routing_identity,
+                        upstream_url = %upstream_url,
+                        attempt,
+                        timeout_ms = route.upstream_headers_timeout_ms,
+                        "Kiro MCP upstream did not return HTTP response headers before the deadline"
+                    );
+                }
                 last_failure = Some(KiroRouteFailure::synthetic(
-                    StatusCode::BAD_GATEWAY,
+                    if headers_timeout {
+                        StatusCode::GATEWAY_TIMEOUT
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    },
                     format!("kiro mcp transport failure: {err}"),
                     KiroRouteFailureKind::RetryNext,
                 ));
                 if attempt < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS {
                     record_same_account_retry_and_sleep(
                         usage_meta,
-                        SameAccountRetryReason::Transport,
+                        if headers_timeout {
+                            SameAccountRetryReason::UpstreamHeadersTimeout
+                        } else {
+                            SameAccountRetryReason::Transport
+                        },
                         None,
                     )
                     .await;
@@ -2375,7 +2465,14 @@ async fn send_kiro_generate_request(
         Some(&call_ctx.auth),
     )?
     .body(request_body);
-    Ok(send_upstream_request(&client, request, usage_meta, Some(rpm_reservation)).await?)
+    send_kiro_upstream_request_with_headers_timeout(
+        route,
+        &client,
+        request,
+        usage_meta,
+        rpm_reservation,
+    )
+    .await
 }
 async fn send_kiro_mcp_request(
     route: &ProviderKiroRoute,
@@ -2394,7 +2491,35 @@ async fn send_kiro_mcp_request(
         Some(&call_ctx.auth),
     )?
     .body(request_body);
-    Ok(send_upstream_request(&client, request, usage_meta, Some(rpm_reservation)).await?)
+    send_kiro_upstream_request_with_headers_timeout(
+        route,
+        &client,
+        request,
+        usage_meta,
+        rpm_reservation,
+    )
+    .await
+}
+
+async fn send_kiro_upstream_request_with_headers_timeout(
+    route: &ProviderKiroRoute,
+    client: &reqwest::Client,
+    request: reqwest::RequestBuilder,
+    usage_meta: &mut ProviderUsageMetadata,
+    rpm_reservation: super::RpmReservation,
+) -> anyhow::Result<reqwest::Response> {
+    let timeout_ms = route.upstream_headers_timeout_ms;
+    match tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        send_upstream_request(client, request, usage_meta, Some(rpm_reservation)),
+    )
+    .await
+    {
+        Ok(result) => Ok(result?),
+        Err(_) => Err(anyhow::Error::new(KiroUpstreamHeadersTimeout {
+            timeout_ms,
+        })),
+    }
 }
 fn kiro_request_body_with_profile_arn(
     request_body: Vec<u8>,

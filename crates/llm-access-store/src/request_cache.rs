@@ -4,7 +4,7 @@ use anyhow::Context;
 use llm_access_core::store::{
     AdminKiroBalanceView, AdminKiroCacheView, AdminProxyBinding, AdminProxyConfig,
     CodexRateLimitStatus, ProviderProxyConfig, DEFAULT_KIRO_COMPACT_TRIGGER_TOKENS,
-    DEFAULT_KIRO_CONTEXT_USAGE_MIN_REQUEST_TOKENS,
+    DEFAULT_KIRO_CONTEXT_USAGE_MIN_REQUEST_TOKENS, DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS,
 };
 use redis::AsyncCommands;
 #[cfg(feature = "duckdb-runtime")]
@@ -40,6 +40,10 @@ const fn default_kiro_context_usage_min_request_tokens() -> u64 {
 
 const fn default_kiro_compact_trigger_tokens() -> u64 {
     DEFAULT_KIRO_COMPACT_TRIGGER_TOKENS
+}
+
+const fn default_kiro_upstream_headers_timeout_ms() -> u64 {
+    DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS
 }
 
 fn default_kiro_pool_strategy() -> String {
@@ -210,6 +214,8 @@ pub(crate) struct CachedKiroRequestSnapshot {
     pub context_usage_min_request_tokens: u64,
     #[serde(default = "default_kiro_compact_trigger_tokens")]
     pub compact_trigger_tokens: u64,
+    #[serde(default = "default_kiro_upstream_headers_timeout_ms")]
+    pub upstream_headers_timeout_ms: u64,
     pub prefix_cache_mode: String,
     pub prefix_cache_max_tokens: u64,
     pub prefix_cache_entry_ttl_seconds: u64,
@@ -447,6 +453,7 @@ mod codex_image_cache_tests {
             snapshot.anthropic_upstream_pool_mode,
             llm_access_core::store::ANTHROPIC_UPSTREAM_POOL_MODE_DISABLED
         );
+        assert_eq!(snapshot.upstream_headers_timeout_ms, 60_000);
     }
 }
 

@@ -69,8 +69,9 @@ pub use config::{
     default_kiro_thinking_guard_identity_response_zh, default_kiro_thinking_guard_keywords,
     default_kiro_thinking_guard_refusal_response_en,
     default_kiro_thinking_guard_refusal_response_zh, default_kiro_thinking_guard_timeout_ms,
-    is_kiro_billable_model_family, parse_kiro_billable_model_multipliers_with_defaults,
-    AdminRuntimeConfig, UpdateAdminRuntimeConfig, KIRO_BILLABLE_MODEL_FAMILIES,
+    default_kiro_upstream_headers_timeout_ms, is_kiro_billable_model_family,
+    parse_kiro_billable_model_multipliers_with_defaults, AdminRuntimeConfig,
+    UpdateAdminRuntimeConfig, KIRO_BILLABLE_MODEL_FAMILIES,
 };
 pub use empty::{
     EmptyAdminAccountGroupStore, EmptyAdminAnthropicUpstreamStore, EmptyAdminCodexAccountStore,
@@ -213,6 +214,8 @@ pub const DEFAULT_KIRO_STATUS_REFRESH_MIN_INTERVAL_SECONDS: u64 = 30;
 pub const DEFAULT_KIRO_STATUS_REFRESH_MAX_INTERVAL_SECONDS: u64 = 240;
 /// Default maximum Kiro account refresh jitter.
 pub const DEFAULT_KIRO_STATUS_ACCOUNT_JITTER_MAX_SECONDS: u64 = 10;
+/// Default deadline for receiving Kiro upstream HTTP response headers.
+pub const DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS: u64 = 60_000;
 /// Default usage-event flush batch size.
 pub const DEFAULT_USAGE_EVENT_FLUSH_BATCH_SIZE: u64 = 256;
 /// Default usage-event timed flush interval.

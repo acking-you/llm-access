@@ -14,6 +14,24 @@ import { isObject, text } from "../model";
 
 type SectionKey = "core" | "codex" | "kiro" | "usage";
 
+interface FieldMetadata {
+  label: string;
+  description?: string;
+  min?: number;
+  max?: number;
+  step?: number;
+}
+
+const FIELD_METADATA: Record<string, FieldMetadata> = {
+  kiro_upstream_headers_timeout_ms: {
+    label: "上游响应头超时（ms）",
+    description: "仅限制等待 Kiro HTTP headers；headers 到达后的流式输出不受影响。",
+    min: 1_000,
+    max: 300_000,
+    step: 1_000,
+  },
+};
+
 const SECTIONS: Record<SectionKey, { title: string }> = {
   core: { title: "核心运行参数" },
   codex: { title: "Codex" },
@@ -29,7 +47,7 @@ function sectionFor(key: string): SectionKey {
 }
 
 function readable(key: string): string {
-  return key.replaceAll("_", " ");
+  return FIELD_METADATA[key]?.label ?? key.replaceAll("_", " ");
 }
 
 function fieldValue(value: JsonValue): string | number {
@@ -159,7 +177,7 @@ export function SettingsPage() {
             {grouped[sectionKey].map(([key, value]) => (
               <label key={key} className={`console-setting ${isLongField(key, value) ? "wide" : ""}`}>
                 <span>{readable(key)}</span>
-                <small>{key}</small>
+                <small>{key}{FIELD_METADATA[key]?.description ? ` · ${FIELD_METADATA[key].description}` : ""}</small>
                 {typeof value === "boolean" ? (
                   <select value={String(value)} onChange={(event) => setDraft((current) => ({ ...current, [key]: event.target.value === "true" }))}>
                     <option value="true">Enabled</option>
@@ -168,7 +186,14 @@ export function SettingsPage() {
                 ) : isLongField(key, value) ? (
                   <textarea className="console-code-editor compact" value={complexDrafts[key] ?? fieldValue(value)} onChange={(event) => setComplexDrafts((current) => ({ ...current, [key]: event.target.value }))} />
                 ) : (
-                  <input type={typeof value === "number" ? "number" : "text"} value={fieldValue(value)} onChange={(event) => updateSimple(key, event.target.value)} />
+                  <input
+                    type={typeof value === "number" ? "number" : "text"}
+                    min={FIELD_METADATA[key]?.min}
+                    max={FIELD_METADATA[key]?.max}
+                    step={FIELD_METADATA[key]?.step}
+                    value={fieldValue(value)}
+                    onChange={(event) => updateSimple(key, event.target.value)}
+                  />
                 )}
               </label>
             ))}

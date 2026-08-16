@@ -29,6 +29,7 @@ const RETRYABLE_STATUS_MAX_DELAY_MS: u64 = 3_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SameAccountRetryReason {
     Transport,
+    UpstreamHeadersTimeout,
     AuthRefresh,
     RetryableStatus,
     EmptyStream,
@@ -41,6 +42,7 @@ impl SameAccountRetryReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Transport => "transport",
+            Self::UpstreamHeadersTimeout => "upstream_headers_timeout",
             Self::AuthRefresh => "auth_refresh",
             Self::RetryableStatus => "retryable_status",
             Self::EmptyStream => "empty_stream",
@@ -88,7 +90,7 @@ pub fn retry_after_header_duration(headers: &HeaderMap) -> Option<Duration> {
 }
 pub fn randomized_same_account_retry_delay(reason: SameAccountRetryReason) -> Duration {
     let (min_ms, max_ms) = match reason {
-        SameAccountRetryReason::Transport => {
+        SameAccountRetryReason::Transport | SameAccountRetryReason::UpstreamHeadersTimeout => {
             (TRANSPORT_RETRY_MIN_DELAY_MS, TRANSPORT_RETRY_MAX_DELAY_MS)
         },
         SameAccountRetryReason::AuthRefresh => {

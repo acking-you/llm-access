@@ -452,6 +452,15 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
     const target = text(fallback.target_model, "?");
     badges.push({ label: `Fallback ${source} → ${target}`, tone: "warning", title: text(fallback.result) });
   }
+  const headersTimeout = asObject(diagnostics.kiro_upstream_headers_timeout);
+  const headersTimeoutCount = numberValue(headersTimeout.count);
+  if (headersTimeoutCount > 0) {
+    badges.push({
+      label: `Header 超时 ×${headersTimeoutCount}`,
+      tone: "warning",
+      title: `Kiro 上游在 ${formatDuration(headersTimeout.timeout_ms)} 内未返回 HTTP headers，已触发重试或 failover`,
+    });
+  }
   return badges;
 }
 
@@ -554,6 +563,8 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
     ? numberValue(detail.output_tokens) / (numberValue(detail.latency_ms) / 1_000)
     : 0;
   const stream = streamPresentation(detail);
+  const headersTimeout = asObject(parseDiagnostics(detail.routing_diagnostics_json).kiro_upstream_headers_timeout);
+  const headersTimeoutCount = numberValue(headersTimeout.count);
   return (
     <div className="console-usage-detail">
       <header className="console-usage-detail-head">
@@ -603,6 +614,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           { label: "Credit 缺失", value: boolValue(detail.credit_usage_missing) ? "是" : "否", tone: boolValue(detail.credit_usage_missing) ? "warning" : "success" },
           { label: "同号重试", value: <>{compactNumber(detail.same_account_retry_count)} · <LatencyValue value={detail.same_account_retry_delay_ms} kind="phase" /></> },
           { label: "重试原因", value: Array.isArray(detail.same_account_retry_reasons) ? detail.same_account_retry_reasons.map((item) => text(item)).join("；") || "—" : "—" },
+          { label: "上游 Header 超时", value: headersTimeoutCount > 0 ? `${compactNumber(headersTimeoutCount)} 次 · deadline ${formatDuration(headersTimeout.timeout_ms)}` : "否", tone: headersTimeoutCount > 0 ? "warning" : "success" },
           { label: "Quota failover", value: compactNumber(detail.quota_failover_count) },
           { label: "Session blocked", value: boolValue(detail.session_blocked) ? "是" : "否", tone: boolValue(detail.session_blocked) ? "danger" : "success" },
           { label: "错误分类", value: text(detail.error_class) },

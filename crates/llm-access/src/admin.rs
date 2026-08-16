@@ -114,6 +114,8 @@ const MIN_RUNTIME_USAGE_JOURNAL_CONSUMER_LEASE_MS: u64 = 1_000;
 const MAX_RUNTIME_USAGE_JOURNAL_CONSUMER_LEASE_MS: u64 = 60 * 60 * 1000;
 const MAX_RUNTIME_KIRO_CONTEXT_USAGE_MIN_REQUEST_TOKENS: u64 = 1_000_000;
 const MAX_RUNTIME_KIRO_COMPACT_TRIGGER_TOKENS: u64 = 1_000_000;
+const MIN_RUNTIME_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS: u64 = 1_000;
+const MAX_RUNTIME_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS: u64 = 300_000;
 const MAX_RUNTIME_KIRO_CACHE_SNAPSHOT_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
 const MAX_RUNTIME_KIRO_CACHE_SNAPSHOT_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
 // Caps are persisted as Postgres BIGINT (`i64`); bound them to `i64::MAX` so an
@@ -5014,6 +5016,15 @@ fn apply_runtime_config_update(
         kiro_status_account_jitter_max_seconds,
         MAX_RUNTIME_STATUS_ACCOUNT_JITTER_SECONDS,
     )?;
+    let kiro_upstream_headers_timeout_ms = request
+        .kiro_upstream_headers_timeout_ms
+        .unwrap_or(current.kiro_upstream_headers_timeout_ms);
+    validate_range(
+        "kiro_upstream_headers_timeout_ms",
+        kiro_upstream_headers_timeout_ms,
+        MIN_RUNTIME_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS,
+        MAX_RUNTIME_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS,
+    )?;
 
     let usage_event_flush_batch_size = request
         .usage_event_flush_batch_size
@@ -5334,6 +5345,7 @@ fn apply_runtime_config_update(
         kiro_status_refresh_min_interval_seconds,
         kiro_status_refresh_max_interval_seconds,
         kiro_status_account_jitter_max_seconds,
+        kiro_upstream_headers_timeout_ms,
         usage_event_flush_batch_size,
         usage_event_flush_interval_seconds,
         usage_event_flush_max_buffer_bytes,
