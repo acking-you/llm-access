@@ -60,7 +60,7 @@ interface RequestStreamSignal {
   bodySeen: boolean;
 }
 
-const PAGE_SIZE = 50;
+const PAGE_SIZE = 10;
 const PAYLOAD_PREVIEW_CHARACTERS = 16_000;
 
 const DEFAULT_FILTERS: UsageFilters = {
