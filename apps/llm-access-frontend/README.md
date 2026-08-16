@@ -16,12 +16,18 @@ control-plane paths to these local services:
 
 | Path | Default target |
 |---|---|
-| `/admin`, `/healthz`, `/version` | `http://127.0.0.1:19182` |
+| `/admin` | `http://127.0.0.1:39180` |
+| `/healthz`, `/version` | `http://127.0.0.1:19182` |
 | `/api/ai-review` | `http://127.0.0.1:19190` |
 
-Override them with `LLM_ACCESS_TARGET` and `AI_REVIEW_TARGET`. A remote admin
-token can be entered from the connection indicator; it is held only in the
-current browser tab's `sessionStorage` and sent as `x-admin-token`.
+Override them with `LLM_ACCESS_ADMIN_TARGET`, `LLM_ACCESS_TARGET`, and
+`AI_REVIEW_TARGET`. A remote admin token can be entered from the connection
+indicator; it is held only in the current browser tab's `sessionStorage` and
+sent as `x-admin-token`.
+
+The `/admin` proxy buffers each control-plane response before returning it.
+This keeps the response boundary intact when the preview service itself is
+published through a pb-mapper TCP tunnel.
 
 ## Workspaces
 
