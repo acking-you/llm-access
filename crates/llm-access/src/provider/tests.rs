@@ -7106,7 +7106,10 @@ async fn codex_dispatch_inherits_parent_account_affinity_for_forked_thread() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].authorization.as_deref(), Some("Bearer upstream-token-a"));
     assert_eq!(requests[1].authorization.as_deref(), Some("Bearer upstream-token-a"));
-    assert_eq!(requests[1].session_id.as_deref(), Some("child-thread"));
+    let child_cache_key = requests[1].body["prompt_cache_key"]
+        .as_str()
+        .expect("CPA-derived child cache identity");
+    assert_eq!(requests[1].session_id.as_deref(), Some(child_cache_key));
 }
 
 #[tokio::test]

@@ -23,6 +23,9 @@ pub enum CodexResolvedSessionSource {
     /// CPA-compatible identity derived from the request's stable conversation
     /// root.
     CpaDerived,
+    /// CPA-compatible identity scoped to one long-lived execution session,
+    /// such as a downstream Responses WebSocket connection.
+    CpaExecution,
 }
 
 impl CodexResolvedSessionSource {
@@ -35,6 +38,7 @@ impl CodexResolvedSessionSource {
             Self::MetadataThreadId => "metadata_thread_id",
             Self::PromptCacheKey => "prompt_cache_key",
             Self::CpaDerived => "cpa_derived",
+            Self::CpaExecution => "cpa_execution",
         }
     }
 

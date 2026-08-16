@@ -43,6 +43,26 @@ pub fn apply_cpa_request_identity(
     caller_id: &str,
     headers: &HeaderMap,
 ) -> CodexGatewayResult<()> {
+    apply_cpa_request_identity_inner(prepared, caller_id, headers, None)
+}
+
+/// Add CPA's connection-scoped execution identity to one upstream Codex
+/// request.
+pub fn apply_cpa_execution_request_identity(
+    prepared: &mut PreparedGatewayRequest,
+    caller_id: &str,
+    headers: &HeaderMap,
+    execution_session_id: &str,
+) -> CodexGatewayResult<()> {
+    apply_cpa_request_identity_inner(prepared, caller_id, headers, Some(execution_session_id))
+}
+
+fn apply_cpa_request_identity_inner(
+    prepared: &mut PreparedGatewayRequest,
+    caller_id: &str,
+    headers: &HeaderMap,
+    execution_session_id: Option<&str>,
+) -> CodexGatewayResult<()> {
     let mut upstream = serde_json::from_slice::<Value>(&prepared.request_body)
         .map_err(|err| internal_error("failed to decode adapted CPA request", err))?;
     let Some(root) = upstream.as_object_mut() else {
@@ -64,17 +84,35 @@ pub fn apply_cpa_request_identity(
         }
         return Ok(());
     }
-    if prepared.resolved_session_id.is_some() || has_explicit_header_identity(headers) {
+
+    if let Some(execution_session_id) = execution_session_id
+        .map(str::trim)
+        .filter(|value| is_explicit_id(value))
+    {
+        let cache_key = provider_session_uuid("execution-session", execution_session_id);
+        apply_cache_key(
+            prepared,
+            root,
+            cache_key,
+            crate::types::CodexResolvedSessionSource::CpaExecution,
+        );
+        prepared.request_body = serde_json::to_vec(&upstream)
+            .map_err(|err| internal_error("failed to encode CPA upstream request", err))?
+            .into();
         return Ok(());
     }
+
     let Some(original_body) = prepared.client_request_body.as_deref() else {
-        return Ok(());
+        return apply_openai_chat_fallback(prepared, upstream, caller_id);
     };
     let original = serde_json::from_slice::<Value>(original_body)
         .map_err(|err| internal_error("failed to decode original CPA request", err))?;
     let Some(original) = original.as_object() else {
-        return Ok(());
+        return apply_openai_chat_fallback(prepared, upstream, caller_id);
     };
+    if has_explicit_request_identity(headers, original) {
+        return apply_openai_chat_fallback(prepared, upstream, caller_id);
+    }
     let format = match prepared.response_adapter {
         GatewayResponseAdapter::ChatCompletions => "openai",
         GatewayResponseAdapter::AnthropicMessages => "claude",
@@ -90,15 +128,21 @@ pub fn apply_cpa_request_identity(
         },
     };
     if user.is_empty() {
-        return Ok(());
+        return apply_openai_chat_fallback(prepared, upstream, caller_id);
     }
-    let mut scope_hasher = Sha256::new();
-    scope_hasher.update(CALLER_SCOPE_PREFIX);
-    scope_hasher.update(caller_id.trim().as_bytes());
+    let caller_id = caller_id.trim();
+    let caller_scope = if caller_id.is_empty() {
+        String::new()
+    } else {
+        let mut scope_hasher = Sha256::new();
+        scope_hasher.update(CALLER_SCOPE_PREFIX);
+        scope_hasher.update(caller_id.as_bytes());
+        format!("{:x}", scope_hasher.finalize())
+    };
     let canonical = CanonicalRoot {
         version: IDENTITY_VERSION,
         format,
-        caller_scope: format!("{:x}", scope_hasher.finalize()),
+        caller_scope,
         instructions,
         user,
         resource: String::new(),
@@ -109,21 +153,67 @@ pub fn apply_cpa_request_identity(
             .map_err(|err| internal_error("failed to encode CPA cache identity", err))?,
     );
     let derived_id = format!("{IDENTITY_PREFIX}{:x}", hasher.finalize());
-    let identity = format!("cli-proxy-api\0codex\0derived-session\0{derived_id}");
+    let cache_key = provider_session_uuid("derived-session", &derived_id);
+    apply_cache_key(
+        prepared,
+        root,
+        cache_key,
+        crate::types::CodexResolvedSessionSource::CpaDerived,
+    );
+    prepared.request_body = serde_json::to_vec(&upstream)
+        .map_err(|err| internal_error("failed to encode CPA upstream request", err))?
+        .into();
+    Ok(())
+}
+
+fn apply_openai_chat_fallback(
+    prepared: &mut PreparedGatewayRequest,
+    mut upstream: Value,
+    caller_id: &str,
+) -> CodexGatewayResult<()> {
+    if prepared.response_adapter != GatewayResponseAdapter::ChatCompletions {
+        return Ok(());
+    }
+    let caller_id = caller_id.trim();
+    if caller_id.is_empty() {
+        return Ok(());
+    }
+    let Some(root) = upstream.as_object_mut() else {
+        return Ok(());
+    };
+    let identity = format!("cli-proxy-api:codex:prompt-cache:{caller_id}");
     let cache_key = Uuid::new_v5(&Uuid::NAMESPACE_OID, identity.as_bytes()).to_string();
     root.insert("prompt_cache_key".to_string(), Value::String(cache_key.clone()));
     prepared.request_body = serde_json::to_vec(&upstream)
         .map_err(|err| internal_error("failed to encode CPA upstream request", err))?
         .into();
     prepared.thread_anchor = Some(cache_key.clone());
-    prepared.upstream_session_id = Some(cache_key.clone());
-    prepared.resolved_session_id = Some(cache_key);
-    prepared.resolved_session_source = Some(crate::types::CodexResolvedSessionSource::CpaDerived);
+    prepared.upstream_session_id = Some(cache_key);
     Ok(())
 }
 
-fn has_explicit_header_identity(headers: &HeaderMap) -> bool {
-    [
+fn apply_cache_key(
+    prepared: &mut PreparedGatewayRequest,
+    root: &mut Map<String, Value>,
+    cache_key: String,
+    source: crate::types::CodexResolvedSessionSource,
+) {
+    root.insert("prompt_cache_key".to_string(), Value::String(cache_key.clone()));
+    prepared.thread_anchor = Some(cache_key.clone());
+    prepared.upstream_session_id = Some(cache_key.clone());
+    if prepared.resolved_session_id.is_none() {
+        prepared.resolved_session_id = Some(cache_key);
+        prepared.resolved_session_source = Some(source);
+    }
+}
+
+fn provider_session_uuid(kind: &str, identity_value: &str) -> String {
+    let identity = format!("cli-proxy-api\0codex\0{kind}\0{}", identity_value.trim());
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, identity.as_bytes()).to_string()
+}
+
+fn has_explicit_request_identity(headers: &HeaderMap, body: &Map<String, Value>) -> bool {
+    let has_header = [
         "x-claude-code-session-id",
         "x-session-id",
         "session-id",
@@ -134,15 +224,72 @@ fn has_explicit_header_identity(headers: &HeaderMap) -> bool {
     .into_iter()
     .any(|name| {
         headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(is_explicit_id)
-    })
+            .get_all(name)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(is_explicit_id)
+    });
+    if has_header {
+        return true;
+    }
+    if ["session_id", "sessionId", "conversation_id", "prompt_cache_key"]
+        .into_iter()
+        .any(|name| {
+            body.get(name)
+                .and_then(Value::as_str)
+                .is_some_and(is_explicit_id)
+        })
+    {
+        return true;
+    }
+    if let Some(user_id) = body
+        .get("metadata")
+        .and_then(Value::as_object)
+        .and_then(|metadata| metadata.get("user_id"))
+        .and_then(Value::as_str)
+    {
+        if claude_metadata_session_id(user_id).is_some() || is_explicit_id(user_id) {
+            return true;
+        }
+    }
+    match body.get("conversation") {
+        Some(Value::Object(conversation)) => conversation
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(is_explicit_id),
+        Some(Value::String(conversation)) => is_explicit_id(conversation),
+        _ => false,
+    }
+}
+
+fn claude_metadata_session_id(user_id: &str) -> Option<String> {
+    let user_id = user_id.trim();
+    if user_id.starts_with('{') {
+        return serde_json::from_str::<Value>(user_id)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|value| is_explicit_id(value));
+    }
+    let (_, session_id) = user_id.rsplit_once("_session_")?;
+    (!session_id.is_empty()
+        && session_id
+            .bytes()
+            .all(|byte| (byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()) || byte == b'-')
+        && is_explicit_id(session_id))
+    .then(|| session_id.to_string())
 }
 
 fn is_explicit_id(value: &str) -> bool {
+    if value.chars().any(char::is_control) {
+        return false;
+    }
     let value = value.trim();
-    !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+    !value.is_empty() && value.len() <= 256
 }
 
 fn canonical_messages_root(
@@ -263,8 +410,8 @@ fn append_canonical_parts(parts: &mut Vec<CanonicalPart>, value: &Value) {
             }
         },
         Value::Object(object) => {
-            if let Some(text) = object.get("text") {
-                append_canonical_parts(parts, text);
+            if let Some(text) = object.get("text").and_then(Value::as_str) {
+                append_canonical_parts(parts, &Value::String(text.to_string()));
                 return;
             }
             for key in ["content", "parts"] {
@@ -452,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_body_session_id_does_not_suppress_cpa_identity() {
+    fn body_session_id_suppresses_derivation_and_uses_openai_chat_fallback() {
         let headers = HeaderMap::new();
         let mut prepared = prepare_gateway_request_from_bytes_for_client_version(
             "/v1/chat/completions",
@@ -473,15 +620,16 @@ mod tests {
         .expect("chat request should normalize");
 
         apply_cpa_request_identity(&mut prepared, "secret-a", &headers)
-            .expect("CPA identity should be derived");
+            .expect("CPA chat fallback should apply");
 
         let cache_key = prompt_cache_key(&prepared);
-        assert!(Uuid::parse_str(&cache_key).is_ok());
-        assert_eq!(prepared.resolved_session_id.as_deref(), Some(cache_key.as_str()));
-        assert_eq!(
-            prepared.resolved_session_source,
-            Some(crate::types::CodexResolvedSessionSource::CpaDerived)
-        );
+        let expected =
+            Uuid::new_v5(&Uuid::NAMESPACE_OID, b"cli-proxy-api:codex:prompt-cache:secret-a")
+                .to_string();
+        assert_eq!(cache_key, expected);
+        assert_eq!(prepared.upstream_session_id.as_deref(), Some(expected.as_str()));
+        assert!(prepared.resolved_session_id.is_none());
+        assert!(prepared.resolved_session_source.is_none());
         let upstream =
             serde_json::from_slice::<Value>(&prepared.request_body).expect("adapted upstream JSON");
         assert!(upstream.get("session_id").is_none());
@@ -549,5 +697,129 @@ mod tests {
             prepared.resolved_session_source,
             Some(crate::types::CodexResolvedSessionSource::CpaDerived)
         );
+    }
+
+    #[test]
+    fn responses_body_identity_suppresses_derived_prompt_cache_key() {
+        let headers = HeaderMap::new();
+        let mut prepared = prepare_gateway_request_from_bytes_for_client_version(
+            "/v1/responses",
+            "",
+            Method::POST,
+            &headers,
+            Bytes::from(
+                json!({
+                    "model":"gpt-5.5",
+                    "input":[{"role":"user","content":"hello"}]
+                })
+                .to_string(),
+            ),
+            1024 * 1024,
+            "0.146.0",
+        )
+        .expect("responses request should normalize");
+        prepared.client_request_body = Some(Bytes::from(
+            json!({
+                "model":"gpt-5.5",
+                "conversation":{"id":"conversation-a"},
+                "input":[{"role":"user","content":"hello"}]
+            })
+            .to_string(),
+        ));
+
+        apply_cpa_request_identity(&mut prepared, "secret-a", &headers)
+            .expect("explicit conversation should suppress derivation");
+
+        let upstream =
+            serde_json::from_slice::<Value>(&prepared.request_body).expect("adapted upstream JSON");
+        assert!(upstream.get("prompt_cache_key").is_none());
+        assert!(prepared.upstream_session_id.is_none());
+    }
+
+    #[test]
+    fn thread_header_keeps_affinity_but_does_not_suppress_cpa_cache_identity() {
+        let mut headers = HeaderMap::new();
+        headers.insert("thread-id", "thread-a".parse().expect("header"));
+        let mut prepared = prepare_gateway_request_from_bytes_for_client_version(
+            "/v1/responses",
+            "",
+            Method::POST,
+            &headers,
+            Bytes::from(
+                json!({
+                    "model":"gpt-5.5",
+                    "input":[{"role":"user","content":"hello"}]
+                })
+                .to_string(),
+            ),
+            1024 * 1024,
+            "0.146.0",
+        )
+        .expect("responses request should normalize");
+
+        apply_cpa_request_identity(&mut prepared, "secret-a", &headers)
+            .expect("thread header must not suppress derivation");
+
+        let cache_key = prompt_cache_key(&prepared);
+        assert_eq!(prepared.resolved_session_id.as_deref(), Some("thread-a"));
+        assert_eq!(
+            prepared.resolved_session_source,
+            Some(crate::types::CodexResolvedSessionSource::HeaderThreadId)
+        );
+        assert_eq!(prepared.upstream_session_id.as_deref(), Some(cache_key.as_str()));
+    }
+
+    #[test]
+    fn execution_session_uses_cpa_provider_scoped_uuid() {
+        let headers = HeaderMap::new();
+        let mut prepared = prepare_gateway_request_from_bytes_for_client_version(
+            "/v1/responses",
+            "",
+            Method::POST,
+            &headers,
+            Bytes::from(
+                json!({
+                    "model":"gpt-5.5",
+                    "input":[{"role":"user","content":"hello"}]
+                })
+                .to_string(),
+            ),
+            1024 * 1024,
+            "0.146.0",
+        )
+        .expect("responses request should normalize");
+
+        apply_cpa_execution_request_identity(&mut prepared, "secret-a", &headers, "connection-a")
+            .expect("execution identity should apply");
+
+        let expected = provider_session_uuid("execution-session", "connection-a");
+        assert_eq!(prompt_cache_key(&prepared), expected);
+        assert_eq!(prepared.resolved_session_id.as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            prepared.resolved_session_source,
+            Some(crate::types::CodexResolvedSessionSource::CpaExecution)
+        );
+    }
+
+    #[test]
+    fn non_string_text_field_falls_through_to_content_like_cpa() {
+        let parts = canonical_parts(&json!({
+            "text":{"ignored":true},
+            "content":"fallback text"
+        }));
+
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].kind, "text");
+        assert_eq!(parts[0].value, "fallback text");
+    }
+
+    #[test]
+    fn explicit_identity_rejects_trimmed_control_characters_and_checks_all_headers() {
+        assert!(!is_explicit_id("\nidentity"));
+
+        let mut headers = HeaderMap::new();
+        headers.append("x-session-id", "".parse().expect("empty header"));
+        headers.append("x-session-id", "session-a".parse().expect("valid header"));
+        assert!(has_explicit_request_identity(&headers, &Map::new()));
     }
 }

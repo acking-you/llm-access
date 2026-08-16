@@ -30,7 +30,7 @@ mod prepare;
 mod session;
 mod tools;
 
-pub use cpa_identity::apply_cpa_request_identity;
+pub use cpa_identity::{apply_cpa_execution_request_identity, apply_cpa_request_identity};
 pub use headers::{
     external_origin, extract_client_ip_from_headers, extract_header_value,
     resolve_request_url_from_headers, serialize_headers_json,

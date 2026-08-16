@@ -16,8 +16,8 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use llm_access_codex::{
     request::{
-        apply_cpa_request_identity, extract_last_message_content, force_account_installation_id,
-        prepare_responses_websocket_request, resolve_codex_session,
+        apply_cpa_execution_request_identity, extract_last_message_content,
+        force_account_installation_id, prepare_responses_websocket_request, resolve_codex_session,
         validate_codex_identity_headers, CodexRequestPolicy,
     },
     response::extract_usage_from_bytes,
@@ -450,6 +450,7 @@ async fn relay_websocket(
     let mut pending_usage = None::<PendingWebsocketUsage>;
     let mut websocket_session_id = None::<String>;
     let mut websocket_use_responses_lite = None::<bool>;
+    let websocket_execution_session_id = uuid::Uuid::new_v4().to_string();
     let upstream = match upstream {
         Some(upstream) => upstream,
         None => loop {
@@ -496,10 +497,11 @@ async fn relay_websocket(
                         &usage_headers,
                         use_responses_lite,
                     );
-                    if let Err(error) = apply_cpa_request_identity(
+                    if let Err(error) = apply_cpa_execution_request_identity(
                         &mut prepared,
                         &cpa_caller_credential,
                         &usage_headers,
+                        &websocket_execution_session_id,
                     ) {
                         tracing::error!(error = %error, "failed to derive Codex websocket CPA session");
                         let _ = downstream
@@ -1352,6 +1354,7 @@ mod tests {
     #[test]
     fn cpa_session_is_pinned_across_responses_frames() {
         let headers = HeaderMap::new();
+        let execution_session_id = "websocket-connection-a";
         let first = json!({
             "type": "response.create",
             "model": "gpt-5.5",
@@ -1363,8 +1366,13 @@ mod tests {
         });
         let mut first_prepared =
             websocket_prepared_request(&first, Bytes::from(first.to_string()), &headers, false);
-        apply_cpa_request_identity(&mut first_prepared, "caller-a", &headers)
-            .expect("CPA websocket identity");
+        apply_cpa_execution_request_identity(
+            &mut first_prepared,
+            "caller-a",
+            &headers,
+            execution_session_id,
+        )
+        .expect("CPA websocket identity");
         let session_id = first_prepared
             .upstream_session_id
             .clone()
@@ -1388,6 +1396,10 @@ mod tests {
 
         assert_eq!(second_body["prompt_cache_key"], session_id);
         assert_eq!(second_prepared.resolved_session_id, first_prepared.resolved_session_id);
+        assert_eq!(
+            first_prepared.resolved_session_source,
+            Some(CodexResolvedSessionSource::CpaExecution)
+        );
     }
 
     #[test]
