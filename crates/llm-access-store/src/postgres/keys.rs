@@ -487,6 +487,12 @@ impl PostgresControlRepository {
 	                    SELECT DISTINCT
 	                        candidates.key_id,
 	                        accounts.account_name,
+	                        accounts.status = 'active'
+	                            AND NOT CASE
+	                                WHEN jsonb_typeof(accounts.auth_json -> 'disabled') = 'boolean'
+	                                THEN (accounts.auth_json ->> 'disabled')::boolean
+	                                ELSE false
+	                            END AS enabled,
 	                        CASE COALESCE(
 	                            NULLIF(
 	                                BTRIM(
@@ -511,6 +517,10 @@ impl PostgresControlRepository {
 	                    SELECT
 	                        candidates.key_id,
 	                        COUNT(*)::BIGINT AS candidate_count,
+	                        COUNT(*) FILTER (WHERE candidates.enabled)::BIGINT
+	                            AS enabled_candidate_count,
+	                        COUNT(*) FILTER (WHERE NOT candidates.enabled)::BIGINT
+	                            AS disabled_candidate_count,
 	                        COUNT(*) FILTER (
 	                            WHERE candidates.pool_strategy = page_keys.preferred_pool_strategy
 	                        )::BIGINT AS preferred_pool_candidate_count,
@@ -588,6 +598,8 @@ impl PostgresControlRepository {
 	                    page_keys.last_used_at_ms,
 	                    page_keys.rollup_updated_at_ms,
 	                    COALESCE(summary.candidate_count, 0),
+	                    COALESCE(summary.enabled_candidate_count, 0),
+	                    COALESCE(summary.disabled_candidate_count, 0),
                         COALESCE(summary.preferred_pool_candidate_count, 0),
 	                    COALESCE(summary.loaded_balance_count, 0),
                     COALESCE(summary.missing_balance_count, 0),

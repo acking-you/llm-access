@@ -21,6 +21,7 @@ import {
 } from "../components";
 import { gatewayApi } from "../gateway-api";
 import { AccountEditor } from "../account-editor";
+import { KeyEditor, keyCandidateAvailability } from "../key-editor";
 import type { JsonObject, JsonValue, Tone } from "../model";
 import {
   compactNumber,
@@ -94,6 +95,22 @@ const keyColumns: Column[] = [
   { key: "request_max_concurrency", label: "并发", render: (row) => text(row.request_max_concurrency, "unlimited") },
   { key: "last_used_at", label: "最后使用", render: (row) => <span className="mono small">{formatTime(row.last_used_at)}</span> },
 ];
+
+function kiroKeyColumns(accounts: JsonObject[], groups: JsonObject[]): Column[] {
+  return [
+  ...keyColumns.slice(0, 3),
+  { key: "kiro_candidate_credit_summary.total_remaining", label: "候选余额", render: (row) => <strong className="tabular">{numberValue(pathValue(row, "kiro_candidate_credit_summary.total_remaining")).toFixed(2)}</strong> },
+  { key: "kiro_candidate_credit_summary.enabled_candidate_count", label: "启用 / 候选", render: (row) => {
+    const enabled = keyCandidateAvailability(row, accounts, groups).enabled;
+    const total = numberValue(pathValue(row, "kiro_candidate_credit_summary.candidate_count"));
+    return <span className="console-inline-metric"><Pill tone={enabled > 0 ? "success" : "danger"}>{compactNumber(enabled)} 启用</Pill><span className="small">/ {compactNumber(total)}</span></span>;
+  } },
+  { key: "kiro_candidate_credit_summary.preferred_pool_candidate_count", label: "优先池", render: (row) => compactNumber(pathValue(row, "kiro_candidate_credit_summary.preferred_pool_candidate_count")) },
+  { key: "kiro_cache_estimation_enabled", label: "缓存估算", render: (row) => <Pill tone={row.kiro_cache_estimation_enabled ? "success" : "neutral"}>{row.kiro_cache_estimation_enabled ? "on" : "off"}</Pill> },
+  { key: "kiro_latency_routing_enabled", label: "延迟路由", render: (row) => <Pill tone={row.kiro_latency_routing_enabled ? "success" : "neutral"}>{row.kiro_latency_routing_enabled ? "on" : "off"}</Pill> },
+  { key: "last_used_at", label: "最后使用", render: (row) => <span className="mono small">{formatTime(row.last_used_at)}</span> },
+  ];
+}
 
 const configs: Record<InventoryKind, ResourceConfig> = {
   "codex-keys": {
@@ -180,14 +197,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     basePath: "/admin/kiro-gateway/keys",
     listKey: "keys",
     idField: "id",
-    columns: [
-      ...keyColumns.slice(0, 3),
-      { key: "kiro_candidate_credit_summary.total_remaining", label: "候选余额", render: (row) => numberValue(pathValue(row, "kiro_candidate_credit_summary.total_remaining")).toFixed(2) },
-      { key: "kiro_candidate_credit_summary.candidate_count", label: "候选账号", render: (row) => compactNumber(pathValue(row, "kiro_candidate_credit_summary.candidate_count")) },
-      { key: "kiro_cache_estimation_enabled", label: "缓存估算", render: (row) => <Pill tone={row.kiro_cache_estimation_enabled ? "success" : "neutral"}>{row.kiro_cache_estimation_enabled ? "on" : "off"}</Pill> },
-      { key: "kiro_latency_routing_enabled", label: "延迟路由", render: (row) => <Pill tone={row.kiro_latency_routing_enabled ? "success" : "neutral"}>{row.kiro_latency_routing_enabled ? "on" : "off"}</Pill> },
-      { key: "last_used_at", label: "最后使用", render: (row) => <span className="mono small">{formatTime(row.last_used_at)}</span> },
-    ],
+    columns: keyColumns,
     supportsServerSearch: false,
     patchable: true,
     deletable: true,
@@ -388,6 +398,34 @@ interface DialogState {
   template: JsonValue;
 }
 
+async function fetchAllAccountOptions(provider: "codex" | "kiro"): Promise<{ accounts: JsonObject[]; summary: JsonObject }> {
+  const accounts: JsonObject[] = [];
+  let summary: JsonObject = {};
+  let offset = 0;
+  for (;;) {
+    const page = await gatewayApi.accounts(provider, `?limit=200&offset=${offset}`);
+    if (offset === 0) summary = isObject(page.summary) ? page.summary : {};
+    const rows = listAt(page, "accounts");
+    accounts.push(...rows);
+    if (!page.has_more || rows.length === 0) break;
+    offset += rows.length;
+  }
+  return { accounts, summary };
+}
+
+async function fetchAllGroups(provider: "codex" | "kiro"): Promise<JsonObject[]> {
+  const groups: JsonObject[] = [];
+  let offset = 0;
+  for (;;) {
+    const page = await gatewayApi.groups(provider, `?limit=200&offset=${offset}`);
+    const rows = listAt(page, "groups");
+    groups.push(...rows);
+    if (!page.has_more || rows.length === 0) break;
+    offset += rows.length;
+  }
+  return groups;
+}
+
 export function InventoryPage(props: { kind: InventoryKind }) {
   const config = configs[props.kind];
   const [snapshot, setSnapshot] = useState<JsonObject>({});
@@ -415,6 +453,9 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const [proxyConfigs, setProxyConfigs] = useState<JsonObject[]>([]);
   const [keyGroupOptions, setKeyGroupOptions] = useState<JsonObject[]>([]);
   const [keyAccountOptions, setKeyAccountOptions] = useState<JsonObject[]>([]);
+  const [keyAccountSummary, setKeyAccountSummary] = useState<JsonObject>({});
+  const [keyModelOptions, setKeyModelOptions] = useState<JsonObject[]>([]);
+  const [keyUpstreamOptions, setKeyUpstreamOptions] = useState<JsonObject[]>([]);
   const limit = 100;
 
   const load = useCallback(async () => {
@@ -433,15 +474,23 @@ export function InventoryPage(props: { kind: InventoryKind }) {
       if (props.kind === "codex-keys" || props.kind === "kiro-keys") {
         const provider = props.kind === "codex-keys" ? "codex" : "kiro";
         try {
-          const [groups, accounts] = await Promise.all([
-            gatewayApi.groupOptions(provider),
-            gatewayApi.accounts(provider, "?limit=200&offset=0"),
+          const [groups, accountInventory, models, upstreams] = await Promise.all([
+            fetchAllGroups(provider),
+            fetchAllAccountOptions(provider),
+            provider === "kiro" ? gatewayApi.models() : Promise.resolve({}),
+            provider === "kiro" ? gatewayApi.upstreams() : Promise.resolve({}),
           ]);
-          setKeyGroupOptions(listAt(groups, "options").filter((option) => !text(option.single_account_name, "")));
-          setKeyAccountOptions(listAt(accounts, "accounts"));
+          setKeyGroupOptions(groups);
+          setKeyAccountOptions(accountInventory.accounts);
+          setKeyAccountSummary(accountInventory.summary);
+          setKeyModelOptions(listAt(models, "models"));
+          setKeyUpstreamOptions(listAt(upstreams, "channels"));
         } catch (optionError) {
           setKeyGroupOptions([]);
           setKeyAccountOptions([]);
+          setKeyAccountSummary({});
+          setKeyModelOptions([]);
+          setKeyUpstreamOptions([]);
           const detail = optionError instanceof Error ? optionError.message : String(optionError);
           setError(`Key 库存已加载，但账号与账号组选项暂时不可用：${detail}`);
         }
@@ -504,7 +553,14 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const resetCreditRows = resetCredits ? listAt(resetCredits.details, "credits") : [];
   const mutationPath = (row: JsonObject) => `${config.basePath}/${encodeURIComponent(text(row[config.idField]))}`;
   const accountProvider = props.kind === "codex-accounts" ? "codex" : props.kind === "kiro-accounts" ? "kiro" : null;
+  const keyProvider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : null;
   const accountWorkspaceOpen = accountProvider !== null && selected !== null;
+  const keyWorkspaceOpen = keyProvider !== null && selected !== null;
+  const resourceWorkspaceOpen = accountWorkspaceOpen || keyWorkspaceOpen;
+  const tableColumns = useMemo(
+    () => props.kind === "kiro-keys" ? kiroKeyColumns(keyAccountOptions, keyGroupOptions) : config.columns,
+    [config.columns, keyAccountOptions, keyGroupOptions, props.kind],
+  );
 
   const executeDialog = async (body: JsonValue) => {
     if (!dialog) return;
@@ -610,7 +666,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         </button>
       ))}
       {config.patchable && props.kind !== "codex-accounts" && props.kind !== "kiro-accounts" ? (
-        <button type="button" className="icon-btn ghost" title="配置" aria-label="配置" onClick={() => setDialog({ title: `配置 ${text(row[config.idField])}`, description: "当前服务端配置已经逐项回填，直接修改需要调整的字段。", path: mutationPath(row), method: "PATCH", template: patchTemplate(props.kind, row) })}>
+        <button type="button" className="icon-btn ghost" title="配置" aria-label="配置" onClick={() => keyProvider ? setSelected(row) : setDialog({ title: `配置 ${text(row[config.idField])}`, description: "当前服务端配置已经逐项回填，直接修改需要调整的字段。", path: mutationPath(row), method: "PATCH", template: patchTemplate(props.kind, row) })}>
           <Pencil size={15} />
         </button>
       ) : null}
@@ -625,14 +681,14 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   return (
     <div className="console-page">
       <PageHeader
-        eyebrow={accountWorkspaceOpen ? `${accountProvider === "codex" ? "Codex" : "Kiro"} · 账号池` : config.eyebrow}
-        title={accountWorkspaceOpen ? text(selected?.[config.idField], config.title) : config.title}
-        description={accountWorkspaceOpen ? "账号的完整状态、额度、调度、代理与操作配置。所有区域随页面自然滚动。" : config.description}
-        meta={accountWorkspaceOpen ? <><Pill tone="info">账号工作区</Pill><span className="mono">{text(selected?.[config.idField])}</span></> : config.readOnly ? <Pill tone="neutral">read only view</Pill> : <Pill tone="info">server-side validation</Pill>}
+        eyebrow={resourceWorkspaceOpen ? `${keyProvider ?? accountProvider} · ${keyWorkspaceOpen ? "Keys" : "账号池"}` : config.eyebrow}
+        title={resourceWorkspaceOpen ? text(selected?.[config.idField], config.title) : config.title}
+        description={resourceWorkspaceOpen ? (keyWorkspaceOpen ? "Key 的额度、实际启用候选、路由、模型策略与能力配置。" : "账号的完整状态、额度、调度、代理与操作配置。所有区域随页面自然滚动。") : config.description}
+        meta={resourceWorkspaceOpen ? <><Pill tone="info">{keyWorkspaceOpen ? "Key 配置工作区" : "账号工作区"}</Pill><span className="mono">{text(selected?.[config.idField])}</span></> : config.readOnly ? <Pill tone="neutral">read only view</Pill> : <Pill tone="info">server-side validation</Pill>}
         actions={
-          accountWorkspaceOpen ? (
+          resourceWorkspaceOpen ? (
             <>
-              <button type="button" className="ghost" onClick={() => setSelected(null)}><ArrowLeft size={15} />返回账号池</button>
+              <button type="button" className="ghost" onClick={() => setSelected(null)}><ArrowLeft size={15} />{keyWorkspaceOpen ? "返回 Keys" : "返回账号池"}</button>
               <RefreshButton loading={loading} onClick={() => void load()} />
             </>
           ) : (
@@ -653,6 +709,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         }
       />
 
+      {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
+
       {accountWorkspaceOpen && selected ? (
         <section className="console-account-workspace" aria-label={`${text(selected[config.idField])} 账号配置`}>
           <AccountEditor
@@ -664,11 +722,30 @@ export function InventoryPage(props: { kind: InventoryKind }) {
             onOpenResetCredits={accountProvider === "codex" ? (account) => void openResetCredits(account) : undefined}
           />
         </section>
+      ) : keyWorkspaceOpen && selected && keyProvider ? (
+        <section className="console-account-workspace console-key-workspace" aria-label={`${text(selected[config.idField])} Key 配置`}>
+          <KeyEditor
+            provider={keyProvider}
+            keyItem={selected}
+            accounts={keyAccountOptions}
+            groups={keyGroupOptions}
+            models={keyModelOptions}
+            upstreams={keyUpstreamOptions}
+            accountSummary={keyAccountSummary}
+            onUpdated={setSelected}
+            onReload={load}
+          />
+        </section>
       ) : (
         <>
           <StatStrip
             loading={loading}
-            items={[
+            items={props.kind === "kiro-keys" ? [
+              { label: "Keys", value: compactNumber(total), hint: `${compactNumber(summary?.active_count)} active`, tone: "info" },
+              { label: "启用账号", value: compactNumber(keyAccountSummary.active_count), hint: `账号池共 ${compactNumber(keyAccountSummary.total)}`, tone: "success" },
+              { label: "非启用账号", value: compactNumber(keyAccountSummary.disabled_count), hint: "停用或不可用", tone: numberValue(keyAccountSummary.disabled_count) > 0 ? "warning" : "neutral" },
+              { label: "其中不可用", value: compactNumber(keyAccountSummary.unavailable_count), hint: "需要检查", tone: numberValue(keyAccountSummary.unavailable_count) > 0 ? "danger" : "neutral" },
+            ] : [
               { label: "总数", value: compactNumber(total), hint: `${rows.length} loaded`, tone: "info" },
               { label: "Active", value: compactNumber(summary?.active_count), hint: "当前可路由", tone: "success" },
               { label: "Disabled", value: compactNumber(summary?.disabled_count), hint: "已停用", tone: numberValue(summary?.disabled_count) > 0 ? "warning" : "neutral" },
@@ -694,8 +771,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
             <label className="console-compact-field"><span>问题</span><select value={issue} onChange={(event) => { setIssue(event.target.value); setOffset(0); }}><option value="">全部</option><option value="abnormal">仅异常</option></select></label>
           ) : null}
         </Toolbar>
-        {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
-        <DataTable rows={rows} columns={config.columns} onSelect={setSelected} rowActions={config.readOnly ? undefined : actions} />
+        <DataTable rows={rows} columns={tableColumns} onSelect={setSelected} rowActions={config.readOnly ? undefined : actions} />
         {total > limit ? <Pager offset={offset} limit={limit} total={total} onChange={setOffset} /> : null}
           </Panel>
 
@@ -725,7 +801,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         </>
       )}
 
-      <Drawer open={selected !== null && accountProvider === null} title={text(selected?.[config.idField], config.title)} description="当前记录的完整服务端视图。" onClose={() => setSelected(null)} wide>
+      <Drawer open={selected !== null && accountProvider === null && keyProvider === null} title={text(selected?.[config.idField], config.title)} description="当前记录的完整服务端视图。" onClose={() => setSelected(null)} wide>
         {selected ? (
           <div className="console-detail-stack">
             {config.actions && config.actions.length > 2 ? (
@@ -839,7 +915,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
                 <CopyValue value={mutationResult.secret} label="Key" />
               </section>
             ) : null}
-            <JsonInspector value={mutationResult} title="原始操作结果" />
+            <JsonInspector value={mutationResult} title="完整操作结果" />
           </div>
         ) : null}
       </Drawer>

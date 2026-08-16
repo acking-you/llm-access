@@ -7284,6 +7284,11 @@ fn build_kiro_candidate_credit_summary(
             continue;
         };
         summary.candidate_count += 1;
+        if account.disabled {
+            summary.disabled_candidate_count += 1;
+        } else {
+            summary.enabled_candidate_count += 1;
+        }
         let account_pool_strategy =
             core_store::normalize_kiro_pool_strategy(&account.pool_strategy)
                 .unwrap_or(core_store::KIRO_POOL_STRATEGY_BALANCED);

@@ -155,6 +155,12 @@ pub struct AdminKey {
 pub struct AdminKiroKeyCandidateCreditSummary {
     /// Number of candidate accounts matched by the key route.
     pub candidate_count: usize,
+    /// Number of matched candidate accounts currently enabled for routing.
+    #[serde(default)]
+    pub enabled_candidate_count: usize,
+    /// Number of matched candidate accounts currently disabled.
+    #[serde(default)]
+    pub disabled_candidate_count: usize,
     /// Number of candidate accounts in the key's preferred scheduler pool.
     #[serde(default)]
     pub preferred_pool_candidate_count: usize,

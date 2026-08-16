@@ -7,6 +7,7 @@ import {
   Panel,
   Pill,
   RefreshButton,
+  StructuredValueEditor,
 } from "../components";
 import { gatewayApi } from "../gateway-api";
 import type { JsonObject, JsonValue } from "../model";
@@ -56,6 +57,16 @@ function fieldValue(value: JsonValue): string | number {
   return JSON.stringify(value, null, 2);
 }
 
+function parsedJsonString(key: string, value: JsonValue): JsonValue | null {
+  if (!key.endsWith("_json") || typeof value !== "string" || !value.trim()) return null;
+  try {
+    const parsed = JSON.parse(value) as JsonValue;
+    return isObject(parsed) || Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 function isLongField(key: string, value: JsonValue): boolean {
   return (
     key.endsWith("_json") ||
@@ -70,7 +81,6 @@ function isLongField(key: string, value: JsonValue): boolean {
 export function SettingsPage() {
   const [source, setSource] = useState<JsonObject>({});
   const [draft, setDraft] = useState<JsonObject>({});
-  const [complexDrafts, setComplexDrafts] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -79,13 +89,6 @@ export function SettingsPage() {
   const applySource = (config: JsonObject) => {
     setSource(config);
     setDraft(structuredClone(config));
-    setComplexDrafts(
-      Object.fromEntries(
-        Object.entries(config)
-          .filter(([key, value]) => isLongField(key, value))
-          .map(([key, value]) => [key, fieldValue(value).toString()]),
-      ),
-    );
   };
 
   const load = useCallback(async () => {
@@ -108,10 +111,7 @@ export function SettingsPage() {
     return result;
   }, [draft]);
 
-  const dirty = JSON.stringify(source) !== JSON.stringify(draft) || Object.entries(complexDrafts).some(([key, value]) => {
-    const current = draft[key];
-    return value !== fieldValue(current).toString();
-  });
+  const dirty = JSON.stringify(source) !== JSON.stringify(draft);
 
   const updateSimple = (key: string, raw: string) => {
     const original = source[key];
@@ -131,16 +131,7 @@ export function SettingsPage() {
     setError(null);
     setSaved(false);
     try {
-      const payload = structuredClone(draft);
-      for (const [key, raw] of Object.entries(complexDrafts)) {
-        const original = source[key];
-        if (isObject(original) || Array.isArray(original)) {
-          payload[key] = JSON.parse(raw) as JsonValue;
-        } else {
-          payload[key] = raw;
-        }
-      }
-      applySource(await gatewayApi.updateConfig(payload));
+      applySource(await gatewayApi.updateConfig(structuredClone(draft)));
       setSaved(true);
       window.setTimeout(() => setSaved(false), 2_000);
     } catch (saveError) {
@@ -175,18 +166,27 @@ export function SettingsPage() {
         <Panel key={sectionKey} title={SECTIONS[sectionKey].title}>
           <div className="console-settings-grid">
             {grouped[sectionKey].map(([key, value]) => (
-              <label key={key} className={`console-setting ${isLongField(key, value) ? "wide" : ""}`}>
+              <div key={key} className={`console-setting ${isLongField(key, value) ? "wide" : ""}`}>
                 <span>{readable(key)}</span>
                 <small>{key}{FIELD_METADATA[key]?.description ? ` · ${FIELD_METADATA[key].description}` : ""}</small>
                 {typeof value === "boolean" ? (
-                  <select value={String(value)} onChange={(event) => setDraft((current) => ({ ...current, [key]: event.target.value === "true" }))}>
+                  <select aria-label={readable(key)} value={String(value)} onChange={(event) => setDraft((current) => ({ ...current, [key]: event.target.value === "true" }))}>
                     <option value="true">Enabled</option>
                     <option value="false">Disabled</option>
                   </select>
+                ) : isObject(value) || Array.isArray(value) ? (
+                  <StructuredValueEditor rootKey={key} value={value} onChange={(next) => setDraft((current) => ({ ...current, [key]: next }))} />
+                ) : parsedJsonString(key, value) !== null ? (
+                  <StructuredValueEditor
+                    rootKey={key}
+                    value={parsedJsonString(key, value) as JsonValue}
+                    onChange={(next) => setDraft((current) => ({ ...current, [key]: JSON.stringify(next) }))}
+                  />
                 ) : isLongField(key, value) ? (
-                  <textarea className="console-code-editor compact" value={complexDrafts[key] ?? fieldValue(value)} onChange={(event) => setComplexDrafts((current) => ({ ...current, [key]: event.target.value }))} />
+                  <textarea aria-label={readable(key)} className="console-code-editor compact" value={fieldValue(value)} onChange={(event) => updateSimple(key, event.target.value)} />
                 ) : (
                   <input
+                    aria-label={readable(key)}
                     type={typeof value === "number" ? "number" : "text"}
                     min={FIELD_METADATA[key]?.min}
                     max={FIELD_METADATA[key]?.max}
@@ -195,7 +195,7 @@ export function SettingsPage() {
                     onChange={(event) => updateSimple(key, event.target.value)}
                   />
                 )}
-              </label>
+              </div>
             ))}
           </div>
         </Panel>

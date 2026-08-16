@@ -1407,8 +1407,8 @@ mod tests {
                  NULL, NULL, NULL, 10, 10),
                         ('kiro-b', 'social', NULL, NULL, NULL, 'active', '{{}}'::jsonb, 1, 0, \
                  NULL, NULL, NULL, 20, 20),
-                        ('kiro-c', 'social', NULL, NULL, NULL, 'active', '{{}}'::jsonb, 1, 0, \
-                 NULL, NULL, NULL, 30, 30),
+                        ('kiro-c', 'social', NULL, NULL, NULL, 'active', \
+                 '{{\"disabled\":true}}'::jsonb, 1, 0, NULL, NULL, NULL, 30, 30),
                         ('kiro-d', 'social', NULL, NULL, NULL, 'active', '{{}}'::jsonb, 1, 0, \
                  NULL, NULL, NULL, 40, 40);
                      INSERT INTO llm_kiro_status_cache (
@@ -3459,6 +3459,8 @@ mod tests {
             .expect("newest key candidate summary");
         assert_eq!(first_page.keys[0].preferred_pool_strategy, "credit_first");
         assert_eq!(newest_summary.candidate_count, 4);
+        assert_eq!(newest_summary.enabled_candidate_count, 3);
+        assert_eq!(newest_summary.disabled_candidate_count, 1);
         assert_eq!(newest_summary.preferred_pool_candidate_count, 0);
         assert_eq!(newest_summary.loaded_balance_count, 3);
         assert_eq!(newest_summary.missing_balance_count, 1);
@@ -3468,6 +3470,8 @@ mod tests {
             .kiro_candidate_credit_summary
             .expect("middle key candidate summary");
         assert_eq!(middle_summary.candidate_count, 2);
+        assert_eq!(middle_summary.enabled_candidate_count, 1);
+        assert_eq!(middle_summary.disabled_candidate_count, 1);
         assert_eq!(middle_summary.preferred_pool_candidate_count, 2);
         assert_eq!(middle_summary.loaded_balance_count, 1);
         assert_eq!(middle_summary.missing_balance_count, 1);
@@ -3489,6 +3493,8 @@ mod tests {
             .kiro_candidate_credit_summary
             .expect("oldest key candidate summary");
         assert_eq!(oldest_summary.candidate_count, 2);
+        assert_eq!(oldest_summary.enabled_candidate_count, 2);
+        assert_eq!(oldest_summary.disabled_candidate_count, 0);
         assert_eq!(oldest_summary.preferred_pool_candidate_count, 2);
         assert_eq!(oldest_summary.loaded_balance_count, 2);
         assert_eq!(oldest_summary.missing_balance_count, 0);

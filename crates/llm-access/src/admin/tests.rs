@@ -600,6 +600,8 @@ fn apply_kiro_candidate_credit_summaries_uses_all_accounts_for_auto_pool() {
         .expect("summary should be attached");
 
     assert_eq!(summary.candidate_count, 3);
+    assert_eq!(summary.enabled_candidate_count, 3);
+    assert_eq!(summary.disabled_candidate_count, 0);
     assert_eq!(summary.preferred_pool_candidate_count, 3);
     assert_eq!(summary.loaded_balance_count, 3);
     assert_eq!(summary.missing_balance_count, 0);
@@ -624,6 +626,8 @@ fn apply_kiro_candidate_credit_summaries_respects_account_group_scope() {
         .expect("summary should be attached");
 
     assert_eq!(summary.candidate_count, 2);
+    assert_eq!(summary.enabled_candidate_count, 2);
+    assert_eq!(summary.disabled_candidate_count, 0);
     assert_eq!(summary.preferred_pool_candidate_count, 2);
     assert_eq!(summary.loaded_balance_count, 2);
     assert_eq!(summary.total_limit, 2_000.0);
@@ -649,6 +653,23 @@ fn apply_kiro_candidate_credit_summaries_counts_preferred_pool_matches() {
 
     assert_eq!(summary.candidate_count, 3);
     assert_eq!(summary.preferred_pool_candidate_count, 1);
+}
+
+#[test]
+fn apply_kiro_candidate_credit_summaries_reports_enabled_and_disabled_candidates() {
+    let key = sample_kiro_key(None);
+    let active = sample_kiro_account("kiro-active", 800.0, 1_000.0);
+    let mut disabled = sample_kiro_account("kiro-disabled", 650.0, 1_000.0);
+    disabled.disabled = true;
+
+    let keys = apply_kiro_candidate_credit_summaries(vec![key], &[active, disabled], &[]);
+    let summary = keys[0]
+        .kiro_candidate_credit_summary
+        .expect("summary should be attached");
+
+    assert_eq!(summary.candidate_count, 2);
+    assert_eq!(summary.enabled_candidate_count, 1);
+    assert_eq!(summary.disabled_candidate_count, 1);
 }
 
 #[test]

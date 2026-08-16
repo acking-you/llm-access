@@ -283,11 +283,13 @@ fn decode_kiro_candidate_credit_summary_row(
 ) -> AdminKiroKeyCandidateCreditSummary {
     AdminKiroKeyCandidateCreditSummary {
         candidate_count: row.get::<_, i64>(offset).max(0) as usize,
-        preferred_pool_candidate_count: row.get::<_, i64>(offset + 1).max(0) as usize,
-        loaded_balance_count: row.get::<_, i64>(offset + 2).max(0) as usize,
-        missing_balance_count: row.get::<_, i64>(offset + 3).max(0) as usize,
-        total_limit: row.get(offset + 4),
-        total_remaining: row.get(offset + 5),
+        enabled_candidate_count: row.get::<_, i64>(offset + 1).max(0) as usize,
+        disabled_candidate_count: row.get::<_, i64>(offset + 2).max(0) as usize,
+        preferred_pool_candidate_count: row.get::<_, i64>(offset + 3).max(0) as usize,
+        loaded_balance_count: row.get::<_, i64>(offset + 4).max(0) as usize,
+        missing_balance_count: row.get::<_, i64>(offset + 5).max(0) as usize,
+        total_limit: row.get(offset + 6),
+        total_remaining: row.get(offset + 7),
     }
 }
 

@@ -538,7 +538,7 @@ function RawEventInspector(props: { detail: JsonObject }) {
   return (
     <details className="console-usage-raw" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>完整服务端事件字段</summary>
-      {open ? <JsonInspector value={props.detail} title="完整事件 JSON（只读）" /> : null}
+      {open ? <JsonInspector value={props.detail} title="完整事件数据（只读）" /> : null}
     </details>
   );
 }

@@ -2,11 +2,13 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  Braces,
   Check,
   ChevronLeft,
   ChevronRight,
   CircleAlert,
   Copy,
+  Eye,
   LoaderCircle,
   Plus,
   RefreshCw,
@@ -374,26 +376,79 @@ export function Drawer(props: {
 
 export function JsonInspector(props: { value: JsonValue; title?: string }) {
   const [copied, setCopied] = useState(false);
+  const [raw, setRaw] = useState(false);
   const safe = useMemo(() => JSON.stringify(props.value, null, 2), [props.value]);
   return (
-    <div className="console-json">
+    <section className="console-data-inspector">
       <div className="console-json-head">
-        <span>{props.title ?? "完整原始数据"}</span>
-        <button
-          type="button"
-          className="icon-btn ghost"
-          aria-label="复制 JSON"
-          onClick={() => {
-            void navigator.clipboard.writeText(safe).then(() => {
-              setCopied(true);
-              window.setTimeout(() => setCopied(false), 1_200);
-            });
-          }}
-        >
-          {copied ? <Check size={15} /> : <Copy size={15} />}
-        </button>
+        <span>{props.title ?? "完整数据"}</span>
+        <div>
+          <button type="button" className={`icon-btn ghost ${raw ? "active" : ""}`} title={raw ? "返回可视化" : "查看原始 JSON"} aria-label={raw ? "返回可视化" : "查看原始 JSON"} onClick={() => setRaw((current) => !current)}>
+            {raw ? <Eye size={15} /> : <Braces size={15} />}
+          </button>
+          <button
+            type="button"
+            className="icon-btn ghost"
+            aria-label="复制完整数据"
+            onClick={() => {
+              void navigator.clipboard.writeText(safe).then(() => {
+                setCopied(true);
+                window.setTimeout(() => setCopied(false), 1_200);
+              });
+            }}
+          >
+            {copied ? <Check size={15} /> : <Copy size={15} />}
+          </button>
+        </div>
       </div>
-      <pre>{safe}</pre>
+      {raw ? <pre className="console-data-raw">{safe}</pre> : <VisualData value={props.value} depth={0} />}
+    </section>
+  );
+}
+
+function dataCount(value: JsonValue): number {
+  if (Array.isArray(value)) return value.length;
+  return isObject(value) ? Object.keys(value).length : 0;
+}
+
+function VisualScalar(props: { value: JsonValue }) {
+  if (props.value === null) return <span className="console-data-empty">未设置</span>;
+  if (typeof props.value === "boolean") return <Pill tone={props.value ? "success" : "neutral"}>{props.value ? "已开启" : "已关闭"}</Pill>;
+  if (typeof props.value === "number") return <strong className="mono tabular">{props.value.toLocaleString("zh-CN", { maximumFractionDigits: 6 })}</strong>;
+  const value = typeof props.value === "string" ? props.value : JSON.stringify(props.value);
+  return <code title={value}>{value || "—"}</code>;
+}
+
+function VisualData(props: { value: JsonValue; depth: number }) {
+  if (!isObject(props.value) && !Array.isArray(props.value)) {
+    return <div className="console-data-scalar"><VisualScalar value={props.value} /></div>;
+  }
+  const entries: Array<[string, JsonValue]> = Array.isArray(props.value)
+    ? props.value.map((value, index) => [String(index + 1), value])
+    : Object.entries(props.value);
+  if (entries.length === 0) return <div className="console-data-empty-block">暂无数据</div>;
+  return (
+    <div className={`console-data-tree depth-${Math.min(props.depth, 2)}`}>
+      {entries.map(([key, value]) => {
+        const nested = isObject(value) || Array.isArray(value);
+        if (!nested) {
+          return (
+            <div className="console-data-row" key={key}>
+              <span>{Array.isArray(props.value) ? `项目 ${key}` : fieldLabel(key)}</span>
+              <VisualScalar value={value} />
+            </div>
+          );
+        }
+        return (
+          <details className="console-data-group" key={key} open={props.depth < 1}>
+            <summary>
+              <span>{Array.isArray(props.value) ? `项目 ${key}` : fieldLabel(key)}</span>
+              <Pill tone="neutral">{dataCount(value)} 项</Pill>
+            </summary>
+            <VisualData value={value} depth={props.depth + 1} />
+          </details>
+        );
+      })}
     </div>
   );
 }
@@ -485,7 +540,7 @@ export function TypedActionDialog(props: {
             disabled={props.pending}
           >
             {props.pending ? <LoaderCircle size={15} className="spin" /> : null}
-            {props.submitLabel ?? "执行"}
+            {props.submitLabel ?? "确认"}
           </button>
         </>
       }
@@ -587,6 +642,19 @@ function fieldLabel(key: string): string {
     target_model_id: "目标 Model ID",
     system_prompt: "System Prompt",
     clear_system_prompt: "清空 System Prompt",
+    small_input_high_credit_boost: "小输入高 Credits 加权",
+    target_input_tokens: "目标输入 Token",
+    credit_start: "Credits 起点",
+    credit_end: "Credits 终点",
+    prefix_tree_credit_ratio_bands: "Prefix Tree Credits / 缓存比例分段",
+    cache_ratio_start: "缓存比例起点",
+    cache_ratio_end: "缓存比例终点",
+    high_credit_diagnostic_threshold: "高 Credits 诊断阈值",
+    anthropic_cache_creation_input_ratio: "Anthropic Cache Creation 输入比例",
+    minimum_cache_hit_rate: "最低缓存命中率",
+    enabled: "启用",
+    ratio: "目标命中率",
+    max_input_growth_multiplier: "最大输入增长倍率",
   };
   return labels[key] ?? key.replaceAll("_", " ");
 }
@@ -646,65 +714,110 @@ function nullableNumberField(key: string): boolean {
   ].includes(key);
 }
 
-function StructuredJsonField(props: { label: string; value: JsonValue; onChange: (value: JsonValue) => void }) {
-  const [raw, setRaw] = useState(() => props.value === null ? "" : JSON.stringify(props.value, null, 2));
-  const [error, setError] = useState<string | null>(null);
+function VisualMapField(props: { label: string; value: JsonObject; onChange: (value: JsonObject) => void }) {
+  const [rows, setRows] = useState<Array<[string, JsonValue]>>(() => Object.entries(props.value));
+
+  useEffect(() => setRows(Object.entries(props.value)), [props.value]);
+
+  const commit = (nextRows: Array<[string, JsonValue]>) => {
+    const next: JsonObject = {};
+    nextRows.forEach(([source, target]) => {
+      if (source.trim() && target !== null && text(target, "").trim()) next[source.trim()] = target;
+    });
+    props.onChange(next);
+  };
+  const update = (index: number, side: "source" | "target", raw: string) => {
+    const nextRows = rows.map(([source, target]) => [source, target] as [string, JsonValue]);
+    const current = nextRows[index] ?? ["", ""];
+    const numeric = typeof current[1] === "number";
+    nextRows[index] = side === "source"
+      ? [raw, current[1]]
+      : [current[0], numeric ? (raw === "" ? null : Number(raw)) : raw];
+    setRows(nextRows);
+    if (nextRows[index][0].trim() && text(nextRows[index][1], "").trim()) commit(nextRows);
+  };
+  const remove = (index: number) => {
+    const nextRows = rows.filter((_, rowIndex) => rowIndex !== index);
+    setRows(nextRows);
+    commit(nextRows);
+  };
+
   return (
-    <label className="console-form-field wide">
-      <span>{props.label}</span>
-      <textarea
-        className="console-code-editor compact"
-        value={raw}
-        onChange={(event) => {
-          const nextRaw = event.target.value;
-          setRaw(nextRaw);
-          if (!nextRaw.trim()) {
-            props.onChange(null);
-            setError(null);
-            return;
-          }
-          try {
-            const next = JSON.parse(nextRaw) as JsonValue;
-            if (!isObject(next)) throw new Error("必须是 JSON 对象");
-            props.onChange(next);
-            setError(null);
-          } catch (parseError) {
-            setError(parseError instanceof Error ? parseError.message : String(parseError));
-          }
-        }}
-      />
-      <small>{error ? `格式错误：${error}` : "可粘贴完整 auth.json 对象；留空时使用上方 Token 字段。"}</small>
-    </label>
+    <fieldset className="console-typed-fieldset console-visual-map">
+      <div className="console-object-collection-head">
+        <strong>{props.label}</strong>
+        <button type="button" className="ghost" disabled={rows.some(([source, target]) => !source.trim() || !text(target, "").trim())} onClick={() => setRows((current) => [...current, ["", ""]])}><Plus size={14} />添加映射</button>
+      </div>
+      {rows.map(([source, target], index) => (
+        <div className="console-mapping-row" key={`${source}-${index}`}>
+          <input value={source} placeholder="来源" aria-label={`${props.label}来源`} onChange={(event) => update(index, "source", event.target.value)} />
+          <span>→</span>
+          <input type={typeof target === "number" ? "number" : "text"} value={text(target, "")} placeholder="目标" aria-label={`${props.label}目标`} onChange={(event) => update(index, "target", event.target.value)} />
+          <button type="button" className="icon-btn danger" title="删除映射" aria-label="删除映射" onClick={() => remove(index)}><Trash2 size={14} /></button>
+        </div>
+      ))}
+      {rows.length === 0 ? <small>当前没有覆盖项。</small> : null}
+    </fieldset>
   );
 }
 
-function TypedValueFields(props: { value: JsonValue; fieldOptions?: Record<string, Array<{ value: string; label: string }>>; onChange: (value: JsonValue) => void }) {
+function StructuredJsonField(props: { label: string; value: JsonValue; onChange: (value: JsonValue) => void }) {
+  const [raw, setRaw] = useState(() => props.value === null ? "" : JSON.stringify(props.value, null, 2));
+  const [error, setError] = useState<string | null>(null);
+  const [rawMode, setRawMode] = useState(() => !isObject(props.value));
+
+  useEffect(() => {
+    setRaw(props.value === null ? "" : JSON.stringify(props.value, null, 2));
+  }, [props.value]);
+
+  return (
+    <fieldset className="console-typed-fieldset console-auth-editor">
+      <div className="console-object-collection-head">
+        <strong>{props.label}</strong>
+        {isObject(props.value) ? <button type="button" className="ghost" onClick={() => setRawMode((current) => !current)}>{rawMode ? <Eye size={14} /> : <Braces size={14} />}{rawMode ? "可视化编辑" : "粘贴 / 导入"}</button> : null}
+      </div>
+      {rawMode || !isObject(props.value) ? (
+        <label className="console-form-field wide">
+          <span>导入完整对象</span>
+          <textarea
+            className="console-code-editor compact"
+            value={raw}
+            placeholder="粘贴完整 auth.json；解析后可切换到可视化编辑。"
+            onChange={(event) => {
+              const nextRaw = event.target.value;
+              setRaw(nextRaw);
+              if (!nextRaw.trim()) {
+                props.onChange(null);
+                setError(null);
+                return;
+              }
+              try {
+                const next = JSON.parse(nextRaw) as JsonValue;
+                if (!isObject(next)) throw new Error("必须是 JSON 对象");
+                props.onChange(next);
+                setError(null);
+              } catch (parseError) {
+                setError(parseError instanceof Error ? parseError.message : String(parseError));
+              }
+            }}
+          />
+          <small>{error ? `格式错误：${error}` : "仅导入时需要粘贴；解析成功后可以逐字段查看和修改。"}</small>
+        </label>
+      ) : (
+        <StructuredValueEditor value={props.value} onChange={props.onChange} />
+      )}
+    </fieldset>
+  );
+}
+
+function TypedValueFields(props: { value: JsonValue; rootKey?: string; fieldOptions?: Record<string, Array<{ value: string; label: string }>>; onChange: (value: JsonValue) => void }) {
   const render = (value: JsonValue, path: Array<string | number>, key: string): ReactNode => {
     const set = (next: JsonValue) => props.onChange(updateNested(props.value, path, next));
     if (key === "auth_json") {
       return <StructuredJsonField key={path.join(".")} label="完整 auth.json" value={value} onChange={set} />;
     }
     if (isObject(value) && (key.includes("_map") || key.includes("preferences"))) {
-      return (
-        <label className="console-form-field wide" key={path.join(".")}>
-          <span>{fieldLabel(key)}</span>
-          <textarea
-            className="console-code-editor compact"
-            value={Object.entries(value).map(([source, target]) => `${source} = ${text(target, "")}`).join("\n")}
-            onChange={(event) => {
-              const next: JsonObject = {};
-              event.target.value.split("\n").forEach((line) => {
-                const [source, ...targetParts] = line.split("=");
-                const normalizedSource = source.trim();
-                const target = targetParts.join("=").trim();
-                if (normalizedSource && target) next[normalizedSource] = target;
-              });
-              set(next);
-            }}
-          />
-          <small>每行一条映射，格式为 source = target。</small>
-        </label>
-      );
+      return <VisualMapField key={path.join(".")} label={fieldLabel(key)} value={value} onChange={set} />;
     }
     if (isObject(value)) {
       return (
@@ -725,7 +838,7 @@ function TypedValueFields(props: { value: JsonValue; fieldOptions?: Record<strin
             {value.filter(isObject).map((item, index) => (
               <section className="console-object-collection-item" key={`${path.join(".")}-${index}`}>
                 <div className="console-object-collection-head">
-                  <strong>项目 {index + 1}</strong>
+                  <strong>{key === "prefix_tree_credit_ratio_bands" ? "分段" : "项目"} {index + 1}</strong>
                   <button type="button" className="icon-btn danger" title="移除项目" aria-label={`移除项目 ${index + 1}`} onClick={() => set(value.filter((_, itemIndex) => itemIndex !== index))}><Trash2 size={14} /></button>
                 </div>
                 <div className="console-form-grid">
@@ -749,11 +862,16 @@ function TypedValueFields(props: { value: JsonValue; fieldOptions?: Record<strin
         );
       }
       return (
-        <label className="console-form-field wide" key={path.join(".")}>
-          <span>{fieldLabel(key)}</span>
-          <textarea className="console-code-editor compact" value={JSON.stringify(value, null, 2)} onChange={(event) => { try { const next = JSON.parse(event.target.value) as JsonValue; if (Array.isArray(next)) set(next); } catch { /* keep editing until the collection is valid */ } }} />
-          <small>这是批量对象集合；按数组中的独立项目编辑。</small>
-        </label>
+        <fieldset className="console-typed-fieldset console-object-collection" key={path.join(".")}>
+          <legend>{fieldLabel(key)}</legend>
+          {value.map((item, index) => (
+            <section className="console-object-collection-item" key={`${path.join(".")}-${index}`}>
+              <div className="console-object-collection-head"><strong>项目 {index + 1}</strong><button type="button" className="icon-btn danger" title="移除项目" aria-label={`移除项目 ${index + 1}`} onClick={() => set(value.filter((_, itemIndex) => itemIndex !== index))}><Trash2 size={14} /></button></div>
+              {render(item, [...path, index], `项目 ${index + 1}`)}
+            </section>
+          ))}
+          <button type="button" className="ghost console-object-collection-add" onClick={() => set([...value, structuredClone(value[0] ?? "")])}><Plus size={14} />添加项目</button>
+        </fieldset>
       );
     }
     if (typeof value === "boolean") {
@@ -775,7 +893,16 @@ function TypedValueFields(props: { value: JsonValue; fieldOptions?: Record<strin
       </label>
     );
   };
-  return <>{render(props.value, [], "")}</>;
+  return <>{render(props.value, [], props.rootKey ?? "")}</>;
+}
+
+export function StructuredValueEditor(props: {
+  value: JsonValue;
+  rootKey?: string;
+  fieldOptions?: Record<string, Array<{ value: string; label: string }>>;
+  onChange: (value: JsonValue) => void;
+}) {
+  return <div className="console-structured-editor"><TypedValueFields {...props} /></div>;
 }
 
 export function ConfirmDialog(props: {
