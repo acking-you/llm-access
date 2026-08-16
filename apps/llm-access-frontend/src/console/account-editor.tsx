@@ -136,7 +136,7 @@ function AccountIdentity(props: { provider: "codex" | "kiro"; account: JsonObjec
   return (
     <section className="console-account-section">
       <div className="console-section-head">
-        <div><h3>账号与健康状态</h3><p>服务端当前保存的身份、刷新状态与有效代理。</p></div>
+        <h3>账号与健康状态</h3>
         <Pill tone={text(account.status, boolValue(account.disabled) ? "disabled" : "active") === "disabled" ? "danger" : "success"}>
           {text(account.status, boolValue(account.disabled) ? "disabled" : "active")}
         </Pill>
@@ -282,7 +282,7 @@ export function AccountEditor(props: AccountEditorProps) {
       {props.provider === "codex" ? (
         <>
           <section className="console-account-section">
-            <div className="console-section-head"><div><h3>限额窗口</h3><p>旧版账号卡片中的 5H、WEEK 与 Reset Credits 状态。</p></div></div>
+            <div className="console-section-head"><h3>限额窗口</h3></div>
             <div className="console-quota-grid">
               <div><span><b>5H 主窗口</b><strong>{formatPercent(current.primary_remaining_percent)}</strong></span><ProgressBar value={numberValue(current.primary_remaining_percent)} /></div>
               <div><span><b>WEEK 次窗口</b><strong>{formatPercent(current.secondary_remaining_percent)}</strong></span><ProgressBar value={numberValue(current.secondary_remaining_percent)} tone="info" /></div>
@@ -294,7 +294,7 @@ export function AccountEditor(props: AccountEditorProps) {
           </section>
 
           <form className="console-account-section" onSubmit={(event) => void saveCodex(event)}>
-            <div className="console-section-head"><div><h3>调度、代理与生图</h3><p>保存时一次更新账号级调度参数；留空的并发与间隔表示不限制。</p></div></div>
+            <div className="console-section-head"><h3>调度、代理与生图</h3></div>
             <div className="console-form-grid account-config">
               <label className="console-form-field"><span>最大并发</span><input type="number" min="1" max="1024" value={codex.requestMax} placeholder="不限制" onChange={(event) => setCodex({ ...codex, requestMax: event.target.value })} /><small>同时处理的请求数；留空表示 ∞。</small></label>
               <label className="console-form-field"><span>RPM</span><input type="number" min="1" required value={codex.requestRpm} onChange={(event) => setCodex({ ...codex, requestRpm: event.target.value })} /><small>每分钟允许启动的请求数。</small></label>
@@ -312,7 +312,7 @@ export function AccountEditor(props: AccountEditorProps) {
           </form>
 
           <section className="console-account-section">
-            <div className="console-section-head"><div><h3>账号操作</h3><p>每个动作直接调用对应管理 API，不再要求填写 JSON。</p></div></div>
+            <div className="console-section-head"><h3>账号操作</h3></div>
             <div className="console-operation-grid">
               <button type="button" className="ghost" disabled={busy} onClick={() => void mutate("刷新 Token", `${accountBase}/refresh-auth`, "POST")}><RefreshCw size={15} />刷新 Token</button>
               <button type="button" className="ghost" disabled={busy} onClick={() => void mutate("刷新 Usage", `${accountBase}/refresh-usage`, "POST")}><Activity size={15} />刷新 Usage</button>
@@ -329,7 +329,7 @@ export function AccountEditor(props: AccountEditorProps) {
       ) : (
         <>
           <section className="console-account-section">
-            <div className="console-section-head"><div><h3>Credits 与缓存</h3><p>上游 Usage 快照、下一次重置时间与本地缓存新鲜度。</p></div></div>
+            <div className="console-section-head"><h3>Credits 与缓存</h3></div>
             <div className="console-quota-grid single">
               <div><span><b>{text(current.subscription_title, text(pathValue(current, "balance.subscription_title"), "Kiro"))}</b><strong>{numberValue(pathValue(current, "balance.remaining")).toFixed(2)} / {numberValue(pathValue(current, "balance.usage_limit")).toFixed(2)}</strong></span><ProgressBar value={numberValue(pathValue(current, "balance.usage_limit")) > 0 ? (numberValue(pathValue(current, "balance.remaining")) / numberValue(pathValue(current, "balance.usage_limit"))) * 100 : 0} /></div>
             </div>
@@ -337,7 +337,7 @@ export function AccountEditor(props: AccountEditorProps) {
           </section>
 
           <form className="console-account-section" onSubmit={(event) => void saveKiro(event)}>
-            <div className="console-section-head"><div><h3>调度、余额策略与代理</h3><p>与旧版 Scheduler / Proxy 区域一致，所有值从当前账号回填。</p></div></div>
+            <div className="console-section-head"><h3>调度、余额策略与代理</h3></div>
             <div className="console-form-grid account-config">
               <label className="console-form-field"><span>最大并发</span><input type="number" min="1" max="1024" required value={kiro.requestMax} onChange={(event) => setKiro({ ...kiro, requestMax: event.target.value })} /><small>账号可同时处理的 Kiro 请求。</small></label>
               <label className="console-form-field"><span>RPM</span><input type="number" min="1" required value={kiro.requestRpm} onChange={(event) => setKiro({ ...kiro, requestRpm: event.target.value })} /><small>必须大于 0。</small></label>
@@ -351,7 +351,7 @@ export function AccountEditor(props: AccountEditorProps) {
           </form>
 
           <section className="console-account-section">
-            <div className="console-section-head"><div><h3>账号操作</h3><p>余额刷新、模型探测与启停均为明确操作。</p></div></div>
+            <div className="console-section-head"><h3>账号操作</h3></div>
             <div className="console-probe-row"><label className="console-form-field"><span>模型探测</span><input value={kiro.probeModel} onChange={(event) => setKiro({ ...kiro, probeModel: event.target.value })} /></label><button type="button" className="ghost" disabled={busy || !kiro.probeModel.trim()} onClick={() => void mutate("模型探测", `${accountBase}/probe-model`, "POST", { model: kiro.probeModel.trim() })}><ScanSearch size={15} />执行探测</button></div>
             <div className="console-operation-grid">
               <button type="button" className="ghost" disabled={busy} onClick={() => void mutate("刷新余额", `${accountBase}/balance`, "POST")}><RefreshCw size={15} />刷新余额</button>

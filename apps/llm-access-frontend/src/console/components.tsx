@@ -27,7 +27,7 @@ import {
   useState,
 } from "react";
 import type { JsonObject, JsonValue, Tone } from "./model";
-import { compactNumber, isObject, pathValue, stableId, statusTone, text } from "./model";
+import { compactNumber, formatDuration, isObject, pathValue, stableId, statusTone, text } from "./model";
 
 export interface PageHeaderProps {
   eyebrow: string;
@@ -63,7 +63,7 @@ export function Pill(props: { children: ReactNode; tone?: Tone }) {
 export interface StatItem {
   label: string;
   value: ReactNode;
-  hint?: string;
+  hint?: ReactNode;
   tone?: Tone;
   delta?: number;
 }
@@ -94,7 +94,7 @@ export function StatStrip(props: { items: StatItem[]; loading?: boolean }) {
 
 export function Panel(props: {
   title?: string;
-  description?: string;
+  meta?: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
   className?: string;
@@ -102,11 +102,11 @@ export function Panel(props: {
 }) {
   return (
     <section className={`console-panel ${props.flush ? "flush" : ""} ${props.className ?? ""}`}>
-      {props.title || props.actions ? (
+      {props.title || props.meta || props.actions ? (
         <div className="console-panel-head">
-          <div>
+          <div className="console-panel-title-line">
             {props.title ? <h2>{props.title}</h2> : null}
-            {props.description ? <p>{props.description}</p> : null}
+            {props.meta ? <span>{props.meta}</span> : null}
           </div>
           {props.actions ? <div className="console-panel-actions">{props.actions}</div> : null}
         </div>
@@ -115,6 +115,34 @@ export function Panel(props: {
         {props.children}
       </div>
     </section>
+  );
+}
+
+export type LatencyKind = "total" | "first" | "phase";
+
+function latencyLevel(value: number, kind: LatencyKind): "fast" | "good" | "warning" | "slow" | "critical" {
+  if (kind === "first") return value < 3_000 ? "fast" : value < 10_000 ? "warning" : "critical";
+  if (kind === "phase") {
+    return value < 500 ? "fast" : value < 1_500 ? "good" : value < 3_000 ? "warning" : value < 10_000 ? "slow" : "critical";
+  }
+  return value < 8_000 ? "fast" : value < 24_000 ? "good" : value < 48_000 ? "warning" : value < 96_000 ? "slow" : "critical";
+}
+
+export function LatencyValue(props: {
+  value: unknown;
+  kind?: LatencyKind;
+  label?: string;
+  variant?: "badge" | "plain";
+}) {
+  if (typeof props.value !== "number" || !Number.isFinite(props.value)) {
+    return <span className="console-latency-empty">{props.label ? `${props.label} —` : "—"}</span>;
+  }
+  const value = Math.max(0, props.value);
+  return (
+    <span className={`console-latency ${latencyLevel(value, props.kind ?? "total")} ${props.variant ?? "badge"}`}>
+      {props.label ? `${props.label} ` : ""}
+      {formatDuration(value)}
+    </span>
   );
 }
 

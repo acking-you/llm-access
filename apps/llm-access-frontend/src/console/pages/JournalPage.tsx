@@ -5,6 +5,7 @@ import {
   ErrorNotice,
   JsonInspector,
   KeyValueGrid,
+  LatencyValue,
   PageHeader,
   Panel,
   Pill,
@@ -33,7 +34,7 @@ const EVENT_COLUMNS: Column[] = [
   { key: "key_name", label: "Key", className: "strong" },
   { key: "model", label: "Model", render: (row) => <span className="mono small">{text(row.model)}</span> },
   { key: "status_code", label: "状态", render: (row) => <Pill tone={numberValue(row.status_code) < 400 ? "success" : "danger"}>{text(row.status_code)}</Pill> },
-  { key: "latency_ms", label: "延迟", render: (row) => formatDuration(row.latency_ms) },
+  { key: "latency_ms", label: "延迟", render: (row) => <LatencyValue value={row.latency_ms} kind="total" /> },
   { key: "billable_tokens", label: "Billable", render: (row) => compactNumber(row.billable_tokens) },
   { key: "bytes_streamed", label: "流量", render: (row) => formatBytes(row.bytes_streamed) },
 ];
@@ -101,7 +102,7 @@ export function JournalPage() {
       />
 
       <div className="console-dashboard-grid">
-        <Panel title="消费进度" description="当前消费文件中的块与事件处理比例。">
+        <Panel title="消费进度">
           <div className="console-progress-stack">
             <div>
               <div className="console-progress-label"><span>Import progress</span><strong>{progress.toFixed(1)}%</strong></div>
@@ -119,7 +120,7 @@ export function JournalPage() {
             { label: "Cgroup current", value: formatBytes(memoryCurrent) },
           ]} />
         </Panel>
-        <Panel title="当前预览文件" description={text(pathValue(preview, "preview.path"), "尚无可预览文件") }>
+        <Panel title="当前预览文件" meta={text(pathValue(preview, "preview.path"), "尚无可预览文件") }>
           <KeyValueGrid items={[
             { label: "Sequence", value: compactNumber(pathValue(preview, "preview.file_sequence")) },
             { label: "Total events", value: compactNumber(pathValue(preview, "preview.total_events")) },
@@ -129,7 +130,7 @@ export function JournalPage() {
         </Panel>
       </div>
 
-      <Panel title="文件状态" description="仅展示服务端返回的文件元数据，不直接操作 Journal 文件。" flush>
+      <Panel title="文件状态" flush>
         <div className="console-file-groups">
           {fileGroups.map(([label, files]) => (
             <div key={label}>
@@ -146,7 +147,7 @@ export function JournalPage() {
         </div>
       </Panel>
 
-      <Panel title="当前事件" description="点击行查看完整的原始 Journal 记录。" flush>
+      <Panel title="当前事件" flush>
         <DataTable rows={events} columns={EVENT_COLUMNS} onSelect={setSelected} emptyTitle="当前文件没有完整事件" emptyDescription="写入块完成后会出现在这里。" />
       </Panel>
 

@@ -8,6 +8,7 @@ import {
   ErrorNotice,
   TypedActionDialog,
   JsonInspector,
+  LatencyValue,
   PageHeader,
   Panel,
   Pill,
@@ -16,7 +17,7 @@ import {
 } from "../components";
 import { gatewayApi } from "../gateway-api";
 import type { JsonObject, JsonValue } from "../model";
-import { compactNumber, formatBytes, formatDuration, listAt, numberValue, pathValue, statusTone, text } from "../model";
+import { compactNumber, formatBytes, listAt, numberValue, pathValue, statusTone, text } from "../model";
 
 interface ActionDialog {
   title: string;
@@ -31,8 +32,8 @@ const COLUMNS: Column[] = [
   { key: "status", label: "状态", render: (row) => <Pill tone={statusTone(row.status)}>{text(row.status)}</Pill> },
   { key: "proxy_url", label: "Proxy URL", render: (row) => <span className="mono small">{text(row.proxy_url)}</span> },
   { key: "effective_source", label: "来源", render: (row) => <Pill tone="info">{text(row.effective_source)}</Pill> },
-  { key: "codex", label: "Codex check", render: (row) => <span>{text(pathValue(row, "latest_codex_check.status_code"))} · {formatDuration(pathValue(row, "latest_codex_check.latency_ms"))}</span> },
-  { key: "kiro", label: "Kiro check", render: (row) => <span>{text(pathValue(row, "latest_kiro_check.status_code"))} · {formatDuration(pathValue(row, "latest_kiro_check.latency_ms"))}</span> },
+  { key: "codex", label: "Codex check", render: (row) => <span className="console-inline-metric">{text(pathValue(row, "latest_codex_check.status_code"))}<LatencyValue value={pathValue(row, "latest_codex_check.latency_ms")} kind="total" /></span> },
+  { key: "kiro", label: "Kiro check", render: (row) => <span className="console-inline-metric">{text(pathValue(row, "latest_kiro_check.status_code"))}<LatencyValue value={pathValue(row, "latest_kiro_check.latency_ms")} kind="total" /></span> },
   { key: "traffic", label: "流量", render: (row) => pathValue(row, "traffic_snapshot.totals.total_bytes") === undefined ? "not calculated" : formatBytes(pathValue(row, "traffic_snapshot.totals.total_bytes")) },
 ];
 
@@ -131,7 +132,7 @@ export function ProxiesPage() {
         { label: "编辑范围", value: canEdit ? "Core" : "Edge", hint: canEdit ? "metadata + overrides" : "node overrides", tone: canEdit ? "success" : "warning" },
       ]} />
 
-      <Panel title="Provider 绑定" description="绑定为空时使用环境变量或服务默认解析结果。">
+      <Panel title="Provider 绑定">
         <div className="console-binding-grid">
           {bindingRows.map((binding) => (
             <div key={text(binding.provider_type)}>

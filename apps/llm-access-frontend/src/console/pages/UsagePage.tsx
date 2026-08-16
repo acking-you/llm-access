@@ -1,9 +1,10 @@
-import { CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Filter, RotateCcw, X } from "lucide-react";
+import { Activity, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Filter, RotateCcw, X } from "lucide-react";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ErrorNotice,
   JsonInspector,
   KeyValueGrid,
+  LatencyValue,
   Pager,
   PageHeader,
   Panel,
@@ -408,13 +409,13 @@ function streamPresentation(row: JsonObject): StreamPresentation {
   else if (signal.bodySeen && streaming === false) evidenceParts.push("请求体未设置 stream（默认非流式）");
   else if (endpointRequiresStreaming) evidenceParts.push("MCP 流式接口");
   else if (streaming === false) evidenceParts.push("普通 HTTP 响应（未写入 SSE）");
-  if (hasTelemetryValue(row.first_sse_write_ms)) evidenceParts.push(`首个 SSE ${formatDuration(row.first_sse_write_ms)}`);
+  if (hasTelemetryValue(row.first_sse_write_ms)) evidenceParts.push("已写入首个 SSE");
   if (text(row.final_event_type, "")) evidenceParts.push(text(row.final_event_type));
   if (hasTelemetryValue(row.bytes_streamed)) evidenceParts.push(formatBytes(row.bytes_streamed));
   if (row.downstream_disconnect === true) evidenceParts.push("下游连接已断开");
   else if (row.stream_completed_cleanly === true) evidenceParts.push("流结束标记完整");
   else if (row.stream_completed_cleanly === false) evidenceParts.push("流未正常完成");
-  if (hasTelemetryValue(row.stream_finish_ms)) evidenceParts.push(`完成 ${formatDuration(row.stream_finish_ms)}`);
+  if (hasTelemetryValue(row.stream_finish_ms)) evidenceParts.push("已记录流完成耗时");
   if (evidenceParts.length === 0) {
     evidenceParts.push(streaming === false ? "普通 HTTP 响应（未写入 SSE）" : "在首个 SSE 前结束，无法确认请求类型");
   }
@@ -466,22 +467,13 @@ function rowBadges(row: JsonObject): UsageBadge[] {
   const retries = numberValue(row.same_account_retry_count);
   if (retries > 0) {
     const reasons = Array.isArray(row.same_account_retry_reasons) ? row.same_account_retry_reasons.map((item) => text(item)).join("；") : "";
-    badges.push({ label: `同号重试 ×${retries}`, tone: "warning", title: `${formatDuration(row.same_account_retry_delay_ms)}${reasons ? ` · ${reasons}` : ""}` });
+    badges.push({ label: `同号重试 ×${retries} · ${formatDuration(row.same_account_retry_delay_ms)}`, tone: "warning", title: reasons });
   }
   const failovers = numberValue(row.quota_failover_count);
   if (failovers > 0) badges.push({ label: `Failover ×${failovers}`, tone: "warning" });
   const imageCount = numberValue(row.response_image_count ?? row.image_count);
   if (imageCount > 0) badges.push({ label: `${imageCount} images`, tone: "info" });
   return [...badges, ...diagnosticBadges(row)];
-}
-
-function LatencyBadge(props: { value: unknown; kind: "total" | "first"; label?: string }) {
-  if (typeof props.value !== "number" || !Number.isFinite(props.value)) return <span className="console-latency-empty">{props.label ?? "—"}</span>;
-  const value = Math.max(0, props.value);
-  const level = props.kind === "first"
-    ? value < 3_000 ? "fast" : value < 10_000 ? "warning" : "critical"
-    : value < 8_000 ? "fast" : value < 24_000 ? "good" : value < 48_000 ? "warning" : value < 96_000 ? "slow" : "critical";
-  return <span className={`console-latency ${level}`}>{props.label ? `${props.label} ` : ""}{formatDuration(value)}</span>;
 }
 
 function CopyBlock(props: { title: string; value: JsonValue | undefined; className?: string }) {
@@ -526,7 +518,7 @@ function TimingBreakdown(props: { detail: JsonObject }) {
   ];
   return (
     <section className="console-usage-section">
-      <div className="console-section-head"><div><h3>延迟分解</h3><p>首字和整体延迟沿用旧版阈值颜色；条形长度相对整体耗时。</p></div></div>
+      <div className="console-section-head"><h3>延迟分解</h3></div>
       <div className="console-timing-list">
         {rows.map((row) => {
           const value = typeof row.value === "number" && Number.isFinite(row.value) ? Math.max(0, row.value) : null;
@@ -534,7 +526,7 @@ function TimingBreakdown(props: { detail: JsonObject }) {
             <div key={row.label}>
               <span>{row.label}</span>
               <div><i style={{ width: `${value === null ? 0 : Math.max(1.5, Math.min(100, value / total * 100))}%` }} /></div>
-              {row.emphasis ? <LatencyBadge value={row.value} kind={row.emphasis} /> : <strong>{formatDuration(row.value)}</strong>}
+              <LatencyValue value={row.value} kind={row.emphasis ?? "phase"} />
             </div>
           );
         })}
@@ -543,10 +535,10 @@ function TimingBreakdown(props: { detail: JsonObject }) {
   );
 }
 
-function DetailSection(props: { title: string; description?: string; children: ReactNode }) {
+function DetailSection(props: { title: string; children: ReactNode }) {
   return (
     <section className="console-usage-section">
-      <div className="console-section-head"><div><h3>{props.title}</h3>{props.description ? <p>{props.description}</p> : null}</div></div>
+      <div className="console-section-head"><h3>{props.title}</h3></div>
       {props.children}
     </section>
   );
@@ -576,7 +568,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       <div className="console-usage-badges">{badges.map((badge, index) => <Pill key={`${badge.label}-${index}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>
       {errorSummary ? <div className="console-usage-error"><strong>{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}
 
-      <DetailSection title="请求概览" description="身份、路由、客户端与流式结果。">
+      <DetailSection title="请求概览">
         <KeyValueGrid items={[
           { label: "Event ID", value: text(detail.id) },
           { label: "时间", value: formatTime(detail.created_at) },
@@ -597,7 +589,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
 
       <TimingBreakdown detail={detail} />
 
-      <DetailSection title="Token、Credit 与特殊状态" description="Input uncached / cached / output 分项不合并，缺失标记原样保留。">
+      <DetailSection title="Token、Credit 与特殊状态">
         <div className="console-token-grid">
           <div><span>Input uncached</span><strong>{compactNumber(detail.input_uncached_tokens)}</strong></div>
           <div><span>Input cached</span><strong>{compactNumber(detail.input_cached_tokens)}</strong></div>
@@ -609,7 +601,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
         <KeyValueGrid items={[
           { label: "Token usage 缺失", value: boolValue(detail.usage_missing) ? "是" : "否", tone: boolValue(detail.usage_missing) ? "warning" : "success" },
           { label: "Credit 缺失", value: boolValue(detail.credit_usage_missing) ? "是" : "否", tone: boolValue(detail.credit_usage_missing) ? "warning" : "success" },
-          { label: "同号重试", value: `${compactNumber(detail.same_account_retry_count)} · ${formatDuration(detail.same_account_retry_delay_ms)}` },
+          { label: "同号重试", value: <>{compactNumber(detail.same_account_retry_count)} · <LatencyValue value={detail.same_account_retry_delay_ms} kind="phase" /></> },
           { label: "重试原因", value: Array.isArray(detail.same_account_retry_reasons) ? detail.same_account_retry_reasons.map((item) => text(item)).join("；") || "—" : "—" },
           { label: "Quota failover", value: compactNumber(detail.quota_failover_count) },
           { label: "Session blocked", value: boolValue(detail.session_blocked) ? "是" : "否", tone: boolValue(detail.session_blocked) ? "danger" : "success" },
@@ -618,11 +610,11 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
         ]} />
       </DetailSection>
 
-      <DetailSection title="路由诊断" description="显示完整诊断对象，包括 Kiro cache 调整、policy fallback、guard、Anthropic 通道与 Codex affinity。">
+      <DetailSection title="路由诊断">
         <CopyBlock title="Routing diagnostics" value={detail.routing_diagnostics_json} />
       </DetailSection>
 
-      <DetailSection title="消息与 Headers" description="管理端完整显示服务端保存的最后消息和上下游 Headers。">
+      <DetailSection title="消息与 Headers">
         <div className="console-payload-grid">
           <CopyBlock title="Last message" value={detail.last_message_content} />
           <CopyBlock title="Request headers" value={detail.request_headers_json} />
@@ -630,7 +622,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
         </div>
       </DetailSection>
 
-      <DetailSection title="完整请求与响应" description="按服务端保存内容完整展示且不截断；每个分区均可独立复制。">
+      <DetailSection title="完整请求与响应">
         <div className="console-payload-grid">
           <CopyBlock title="Client request body" value={detail.client_request_body_json} />
           <CopyBlock title="Full request" value={detail.full_request_json} />
@@ -770,7 +762,21 @@ export function UsagePage() {
         eyebrow="USAGE LOG EXPLORER"
         title="整体 Usage 日志"
         description="汇总 Codex、Kiro 与 Anthropic 路由的请求总账；完整筛选、颜色延迟、状态标记、Token/Credit 分项和请求响应详情都集中在这里。"
-        meta={<><Pill tone="info">retention {compactNumber(snapshot.retention_days)} days</Pill><span>{compactNumber(snapshot.current_rpm)} RPM · {compactNumber(snapshot.current_in_flight)} in flight · {activeFilterCount} 个筛选</span></>}
+        meta={
+          <div className="console-usage-live-metrics">
+            <span className="console-usage-live-metric rpm" aria-label={`当前 ${compactNumber(snapshot.current_rpm)} RPM`}>
+              <i />
+              <Activity size={16} />
+              <strong>{compactNumber(snapshot.current_rpm)}</strong>
+              <b>RPM</b>
+            </span>
+            <span className="console-usage-live-metric inflight" aria-label={`当前 ${compactNumber(snapshot.current_in_flight)} 个请求处理中`}>
+              <strong>{compactNumber(snapshot.current_in_flight)}</strong>
+              <b>处理中</b>
+            </span>
+            <Pill tone="info">保留 {compactNumber(snapshot.retention_days)} 天</Pill>
+          </div>
+        }
         actions={<RefreshButton loading={loading} onClick={() => void load()} />}
       />
 
@@ -826,7 +832,7 @@ export function UsagePage() {
       {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
 
       <div className={`console-usage-workspace ${selected ? "with-detail" : ""}`}>
-        <Panel title="请求日志" description="点击整行即可在页面内分栏查看，所有异常和特殊标记都保留。" flush className="console-usage-list-panel">
+        <Panel title="请求日志" flush className="console-usage-list-panel">
           <div className="console-usage-legend">
             <span>请求形态</span><Pill tone="info">流式请求</Pill><Pill tone="neutral">非流式请求</Pill>
             <span>结束方式</span><Pill tone="success">正常结束</Pill><Pill tone="danger">用户中途断开</Pill><Pill tone="danger">上游 / 传输中断</Pill><Pill tone="warning">结束未标记</Pill>
@@ -848,7 +854,7 @@ export function UsagePage() {
                       <td data-label="模型"><strong className="mono" title={text(row.model)}>{text(row.model)}</strong><span>{text(row.endpoint)}</span></td>
                       <td data-label="状态与特殊标记"><div className="console-usage-badges">{badges.map((badge, badgeIndex) => <Pill key={`${badge.label}-${badgeIndex}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>{errorSummary ? <span className="usage-error-summary" title={errorSummary}>{errorSummary}</span> : null}</td>
                       <td data-label="请求形态 / 结束"><div className="usage-stream-state"><Pill tone={stream.shapeTone}>{stream.shape}</Pill><Pill tone={stream.outcomeTone}>{stream.outcome}</Pill></div><span title={stream.evidence}>{stream.evidence}</span></td>
-                      <td data-label="延迟"><div className="usage-latencies"><LatencyBadge value={row.latency_ms} kind="total" /><LatencyBadge value={row.first_sse_write_ms} kind="first" label="首字" /></div>{tps > 0 ? <span>{tps.toFixed(1)} t/s</span> : null}</td>
+                      <td data-label="延迟"><div className="usage-latencies"><LatencyValue value={row.latency_ms} kind="total" label="整体" /><LatencyValue value={row.first_sse_write_ms} kind="first" label="首字" /><LatencyValue value={row.stream_finish_ms} kind="total" label="完成" /></div>{tps > 0 ? <span>{tps.toFixed(1)} t/s</span> : null}</td>
                       <td data-label="Input / Cached / Output"><div className="usage-token-triplet"><span><i>I</i>{compactNumber(row.input_uncached_tokens)}</span><span><i>C</i>{compactNumber(row.input_cached_tokens)}</span><span><i>O</i>{compactNumber(row.output_tokens)}</span></div></td>
                       <td data-label="Billable / Credits"><strong className="tabular">{compactNumber(row.billable_tokens)} billable</strong><span className={boolValue(row.credit_usage_missing) ? "usage-missing" : undefined}>{typeof row.credit_usage === "number" ? `${row.credit_usage.toFixed(4)} credits` : "credit —"}{boolValue(row.credit_usage_missing) ? " · missing" : ""}</span></td>
                     </tr>

@@ -217,7 +217,7 @@ export function OverviewPage(props: OverviewPageProps) {
       />
 
       <div className="console-dashboard-grid">
-        <Panel title="运行信号" description="本地控制面与云端核心的当前可用性。">
+        <Panel title="运行信号">
           <div className="console-signal-list">
             {healthSignals.map((signal) => (
               <div key={signal.label}>
@@ -228,7 +228,7 @@ export function OverviewPage(props: OverviewPageProps) {
           </div>
         </Panel>
 
-        <Panel title="后台处理" description="Usage Journal 消费进度与缓存占用。">
+        <Panel title="后台处理">
           <div className="console-progress-stack">
             <div>
               <div className="console-progress-label">
@@ -259,7 +259,7 @@ export function OverviewPage(props: OverviewPageProps) {
         </Panel>
       </div>
 
-      <Panel title="工作区" description="按运维目标进入，避免先加载不需要的完整库存。" flush>
+      <Panel title="工作区" flush>
         <div className="console-workspace-links">
           {workspaces.map((workspace) => {
             const Icon = workspace.icon;

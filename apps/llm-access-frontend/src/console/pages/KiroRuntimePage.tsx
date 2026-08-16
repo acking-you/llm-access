@@ -69,14 +69,14 @@ export function KiroRuntimePage(props: { onNavigate: (route: string) => void }) 
       ]} />
 
       <div className="console-dashboard-grid">
-        <Panel title="容量水位" description="运行时结构达到上限前的空间。">
+        <Panel title="容量水位">
           <div className="console-progress-stack">
             <div><div className="console-progress-label"><span>Prefix Tree tokens</span><strong>{cachePercent.toFixed(1)}%</strong></div><ProgressBar value={cachePercent} tone={cachePercent > 85 ? "warning" : "info"} /></div>
             <div><div className="console-progress-label"><span>Conversation anchors</span><strong>{anchorPercent.toFixed(1)}%</strong></div><ProgressBar value={anchorPercent} tone={anchorPercent > 85 ? "warning" : "info"} /></div>
             <div><div className="console-progress-label"><span>Cgroup memory</span><strong>{memoryPercent.toFixed(1)}%</strong></div><ProgressBar value={memoryPercent} tone={memoryPercent > 85 ? "danger" : "success"} /></div>
           </div>
         </Panel>
-        <Panel title="估算内存" description="由运行时结构规模推导，不等同于进程 RSS。">
+        <Panel title="估算内存">
           <KeyValueGrid items={[
             { label: "Prefix Tree", value: formatBytes(pathValue(stats, "prefix_tree.estimated_memory_bytes")) },
             { label: "Anchors", value: formatBytes(pathValue(stats, "conversation_anchors.estimated_memory_bytes")) },

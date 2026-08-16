@@ -315,6 +315,64 @@
   margin: 0;
 }
 
+.console-usage-live-metrics {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.console-usage-live-metric {
+  align-items: center;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--foreground);
+  display: inline-flex;
+  gap: 6px;
+  height: 38px;
+  padding: 0 12px;
+  white-space: nowrap;
+}
+
+.console-usage-live-metric.rpm {
+  background: color-mix(in oklch, var(--success) 8%, var(--card));
+  border-color: color-mix(in oklch, var(--success) 36%, var(--border));
+  box-shadow: 0 0 0 2px color-mix(in oklch, var(--success) 7%, transparent);
+}
+
+.console-usage-live-metric.rpm > i {
+  background: var(--success);
+  border-radius: 999px;
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--success) 14%, transparent);
+  height: 7px;
+  width: 7px;
+}
+
+.console-usage-live-metric.rpm > svg {
+  color: var(--success);
+}
+
+.console-usage-live-metric.inflight {
+  background: color-mix(in oklch, var(--info) 7%, var(--card));
+  border-color: color-mix(in oklch, var(--info) 28%, var(--border));
+}
+
+.console-usage-live-metric strong {
+  font-family: var(--mono);
+  font-size: 19px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 750;
+  letter-spacing: -0.04em;
+  line-height: 1;
+}
+
+.console-usage-live-metric b {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
 .console-page-actions,
 .console-panel-actions,
 .console-inline-actions,
@@ -412,27 +470,37 @@
 }
 
 .console-panel-head {
-  align-items: flex-start;
+  align-items: center;
   border-bottom: 1px solid var(--border);
   display: flex;
   gap: 18px;
   justify-content: space-between;
-  min-height: 58px;
-  padding: 14px 17px;
+  min-height: 44px;
+  padding: 10px 16px;
 }
 
 .console-panel-head h2 {
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 650;
   letter-spacing: -0.01em;
   margin: 0;
 }
 
-.console-panel-head p {
+.console-panel-title-line {
+  align-items: baseline;
+  display: flex;
+  gap: 10px;
+  min-width: 0;
+}
+
+.console-panel-title-line > span {
   color: var(--muted-foreground);
-  font-size: 11px;
-  line-height: 1.45;
-  margin: 4px 0 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .console-panel-body {
@@ -1248,13 +1316,6 @@
   margin: 0;
 }
 
-.console-section-head p {
-  color: var(--muted-foreground);
-  font-size: 11px;
-  line-height: 1.5;
-  margin: 4px 0 0;
-}
-
 .console-form-grid {
   display: grid;
   gap: 12px;
@@ -2034,7 +2095,20 @@
 .console-latency.warning { background: var(--keep-soft); border-color: color-mix(in oklch, var(--warning) 25%, transparent); color: color-mix(in oklch, var(--warning) 84%, var(--foreground)); }
 .console-latency.slow { background: color-mix(in oklch, #f97316 12%, var(--card)); border-color: color-mix(in oklch, #f97316 25%, transparent); color: color-mix(in oklch, #ea580c 85%, var(--foreground)); }
 .console-latency.critical { background: var(--fail-soft); border-color: color-mix(in oklch, var(--destructive) 25%, transparent); color: var(--destructive); }
+.console-latency.plain {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  font-size: inherit;
+  padding: 0;
+}
 .console-latency-empty { color: var(--muted-foreground); font-size: 9px; }
+
+.console-inline-metric {
+  align-items: center;
+  display: inline-flex;
+  gap: 7px;
+}
 
 .usage-token-triplet {
   display: grid;
@@ -2535,6 +2609,9 @@
   .console-page-head { align-items: stretch; flex-direction: column; gap: 8px; }
   .console-page-actions { width: 100%; }
   .console-page-actions > button { flex: 1; }
+  .console-usage-live-metrics { align-items: stretch; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .console-usage-live-metrics > .console-pill { align-self: center; justify-self: start; }
+  .console-usage-live-metric { justify-content: center; }
   .console-account-workspace { padding: 15px; }
   .console-stat-strip { grid-template-columns: 1fr; }
   .console-stat:nth-child(even) { border-left: 0; }

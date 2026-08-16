@@ -14,11 +14,11 @@ import { isObject, text } from "../model";
 
 type SectionKey = "core" | "codex" | "kiro" | "usage";
 
-const SECTIONS: Record<SectionKey, { title: string; description: string }> = {
-  core: { title: "核心运行参数", description: "鉴权缓存、请求体、账号失败重试等共享边界。" },
-  codex: { title: "Codex", description: "客户端版本、权重、状态刷新、会话亲和与上游冷却。" },
-  kiro: { title: "Kiro", description: "刷新、缓存、计费、compact、thinking guard 与快照策略。" },
-  usage: { title: "Usage Pipeline", description: "Journal、DuckDB、查询服务与分析保留期。" },
+const SECTIONS: Record<SectionKey, { title: string }> = {
+  core: { title: "核心运行参数" },
+  codex: { title: "Codex" },
+  kiro: { title: "Kiro" },
+  usage: { title: "Usage Pipeline" },
 };
 
 function sectionFor(key: string): SectionKey {
@@ -154,7 +154,7 @@ export function SettingsPage() {
       {saved ? <InlineNotice tone="success">运行时配置已保存并从服务端重新读取。</InlineNotice> : null}
 
       {(Object.keys(SECTIONS) as SectionKey[]).map((sectionKey) => (
-        <Panel key={sectionKey} title={SECTIONS[sectionKey].title} description={SECTIONS[sectionKey].description}>
+        <Panel key={sectionKey} title={SECTIONS[sectionKey].title}>
           <div className="console-settings-grid">
             {grouped[sectionKey].map(([key, value]) => (
               <label key={key} className={`console-setting ${isLongField(key, value) ? "wide" : ""}`}>

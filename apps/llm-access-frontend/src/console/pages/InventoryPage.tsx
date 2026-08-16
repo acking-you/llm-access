@@ -702,7 +702,6 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           {props.kind === "codex-accounts" ? (
             <Panel
               title="最近批量导入作业"
-              description="跟踪校验、导入、跳过与失败结果；点击作业查看逐项明细。"
               actions={<button type="button" className="ghost" disabled={loading || importJobPending} onClick={() => void load()}><ListChecks size={15} />刷新作业</button>}
               flush
             >
@@ -741,7 +740,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
             {props.kind === "codex-keys" || props.kind === "kiro-keys" ? (
               <section className="console-account-section">
                 <div className="console-section-head">
-                  <div><h3>完整 Key</h3><p>当前管理端保存的可用 secret，点击右侧按钮可直接复制。</p></div>
+                  <h3>完整 Key</h3>
                 </div>
                 <CopyValue value={selected.secret} label="Key" />
               </section>
@@ -836,7 +835,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
             <InlineNotice tone="success">操作结果按服务端响应完整展示。</InlineNotice>
             {isObject(mutationResult) && mutationResult.secret ? (
               <section className="console-account-section">
-                <div className="console-section-head"><div><h3>完整 Key</h3><p>可直接查看和复制服务端生成的完整 secret。</p></div></div>
+                <div className="console-section-head"><h3>完整 Key</h3></div>
                 <CopyValue value={mutationResult.secret} label="Key" />
               </section>
             ) : null}

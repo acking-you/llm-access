@@ -4,7 +4,6 @@ import type { JsonObject } from "../model";
 import {
   compactNumber,
   formatBytes,
-  formatDuration,
   listAt,
   numberValue,
   pathValue,
@@ -14,6 +13,7 @@ import {
   type Column,
   DataTable,
   ErrorNotice,
+  LatencyValue,
   LineChart,
   PageHeader,
   Panel,
@@ -44,24 +44,24 @@ function rankingColumns(): Column[] {
     { key: "label", label: "对象", className: "strong" },
     { key: "request_count", label: "请求", render: (row) => compactNumber(row.request_count) },
     { key: "non_ok_count", label: "非 2xx", render: (row) => compactNumber(row.non_ok_count) },
-    { key: "avg_first_token_ms", label: "平均首字", render: (row) => formatDuration(row.avg_first_token_ms) },
-    { key: "avg_routing_wait_ms", label: "平均路由", render: (row) => formatDuration(row.avg_routing_wait_ms) },
+    { key: "avg_first_token_ms", label: "平均首字", render: (row) => <LatencyValue value={row.avg_first_token_ms} kind="first" /> },
+    { key: "avg_routing_wait_ms", label: "平均路由", render: (row) => <LatencyValue value={row.avg_routing_wait_ms} kind="phase" /> },
     { key: "failover_request_count", label: "Failover", render: (row) => compactNumber(row.failover_request_count) },
     { key: "downstream_disconnect_count", label: "断流", render: (row) => compactNumber(row.downstream_disconnect_count) },
   ];
 }
 
 const RANKINGS = [
-  ["首字延迟 Top 账号", "按平均 first token latency 排序。", "top_first_token_accounts"],
-  ["首字延迟 Top 代理", "定位高延迟出口与代理链路。", "top_first_token_proxies"],
-  ["异常请求 Top 账号", "按非 2xx 请求量排序。", "top_non_ok_accounts"],
-  ["异常请求 Top 代理", "观察失败是否集中于单一出口。", "top_non_ok_proxies"],
-  ["路由等待 Top 账号", "账号选择与限流等待的聚合时间。", "top_routing_wait_accounts"],
-  ["路由等待 Top 代理", "按平均 routing wait 排序。", "top_routing_wait_proxies"],
-  ["Failover Top 账号", "发生配额或健康切换的账号。", "top_failover_accounts"],
-  ["Failover Top 代理", "发生 failover 的代理出口。", "top_failover_proxies"],
-  ["断流 Top 账号", "客户端在流结束前断开的账号。", "top_disconnect_accounts"],
-  ["断流 Top 代理", "客户端断流关联的代理出口。", "top_disconnect_proxies"],
+  ["首字延迟 Top 账号", "top_first_token_accounts"],
+  ["首字延迟 Top 代理", "top_first_token_proxies"],
+  ["异常请求 Top 账号", "top_non_ok_accounts"],
+  ["异常请求 Top 代理", "top_non_ok_proxies"],
+  ["路由等待 Top 账号", "top_routing_wait_accounts"],
+  ["路由等待 Top 代理", "top_routing_wait_proxies"],
+  ["Failover Top 账号", "top_failover_accounts"],
+  ["Failover Top 代理", "top_failover_proxies"],
+  ["断流 Top 账号", "top_disconnect_accounts"],
+  ["断流 Top 代理", "top_disconnect_proxies"],
 ] as const;
 
 export function MonitorPage() {
@@ -161,8 +161,8 @@ export function MonitorPage() {
         items={[
           { label: "总请求", value: compactNumber(total), hint: `${compactNumber(summary?.distinct_accounts)} 个账号`, tone: "info" },
           { label: "成功率", value: `${successRate.toFixed(2)}%`, hint: `${compactNumber(summary?.non_ok_requests)} 非 2xx`, tone: successRate >= 99 ? "success" : "warning" },
-          { label: "平均首字", value: formatDuration(summary?.avg_first_token_ms), hint: `max ${formatDuration(summary?.max_first_token_ms)}` },
-          { label: "平均延迟", value: formatDuration(summary?.avg_latency_ms), hint: `路由 ${formatDuration(summary?.avg_routing_wait_ms)}` },
+          { label: "平均首字", value: <LatencyValue value={summary?.avg_first_token_ms} kind="first" variant="plain" />, hint: <><span>max</span><LatencyValue value={summary?.max_first_token_ms} kind="first" variant="plain" /></> },
+          { label: "平均延迟", value: <LatencyValue value={summary?.avg_latency_ms} kind="total" variant="plain" />, hint: <><span>路由</span><LatencyValue value={summary?.avg_routing_wait_ms} kind="phase" variant="plain" /></> },
           { label: "Failover", value: compactNumber(summary?.failover_request_count), hint: `${compactNumber(summary?.total_quota_failovers)} quota hops`, tone: numberValue(summary?.failover_request_count) > 0 ? "warning" : "neutral" },
           { label: "断流", value: compactNumber(summary?.downstream_disconnect_count), hint: "downstream disconnect", tone: numberValue(summary?.downstream_disconnect_count) > 0 ? "warning" : "neutral" },
           { label: "Usage 缺失", value: compactNumber(summary?.usage_missing_count), hint: "missing provider usage", tone: numberValue(summary?.usage_missing_count) > 0 ? "warning" : "success" },
@@ -171,7 +171,7 @@ export function MonitorPage() {
       />
 
       <div className="console-dashboard-grid wide-left">
-        <Panel title="代理流量趋势" description={`${formatBytes(pathValue(traffic, "totals.total_bytes"))} total · ${compactNumber(pathValue(traffic, "totals.event_count"))} events`}>
+        <Panel title="代理流量趋势" meta={`${formatBytes(pathValue(traffic, "totals.total_bytes"))} total · ${compactNumber(pathValue(traffic, "totals.event_count"))} events`}>
           <LineChart
             series={series}
             labels={trafficLabels}
@@ -180,7 +180,7 @@ export function MonitorPage() {
             emptyLabel="代理流量查询可能仍在准备分段数据。"
           />
         </Panel>
-        <Panel title="非 2xx 分布" description="只显示当前窗口内出现过的状态码。">
+        <Panel title="非 2xx 分布">
           {nonOkCodes.length > 0 ? (
             <div className="console-bar-list">
               {nonOkCodes.map((row) => {
@@ -199,8 +199,8 @@ export function MonitorPage() {
       </div>
 
       <div className="console-dashboard-grid">
-        {RANKINGS.map(([title, description, key]) => (
-          <Panel key={key} title={title} description={description} flush>
+        {RANKINGS.map(([title, key]) => (
+          <Panel key={key} title={title} flush>
             <DataTable rows={listAt(metrics, key)} columns={rankingColumns()} />
           </Panel>
         ))}
