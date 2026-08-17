@@ -27,6 +27,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::request_cache::{RequestCache, RequestCacheConfig};
 
+mod account_usage;
 mod anthropic_upstream;
 mod cache;
 mod cache_convert;
@@ -51,7 +52,6 @@ mod usage;
 
 #[cfg(test)]
 use proxy_support::resolve_provider_proxy_config_from_context;
-
 
 trait SqlxBindParam {
     fn add_to(&self, args: &mut PgArguments) -> anyhow::Result<()>;
@@ -840,6 +840,7 @@ mod tests {
     use llm_access_core::{
         provider::{ProtocolFamily, ProviderType, RouteStrategy},
         store::{
+            AccountModelUsageRollupDelta, AdminAccountUsageStore,
             AdminAnthropicUpstreamChannelPatch, AdminAnthropicUpstreamModelsStatusUpdate,
             AdminAnthropicUpstreamStore, AdminAnthropicUpstreamTestStatusUpdate,
             AdminCodexAccountPageQuery, AdminCodexAccountSortMode, AdminCodexAccountStore,
@@ -950,6 +951,7 @@ mod tests {
                     llm_usage_segment_events,
                     llm_usage_segment_key_rollups,
                     llm_usage_segments,
+                    llm_account_model_usage_rollups,
                     llm_key_usage_rollup_applied_batches,
                     llm_key_usage_rollups,
                     llm_key_route_config,
@@ -1850,6 +1852,25 @@ mod tests {
         let repo = super::PostgresControlRepository::connect(&database_url, None)
             .await
             .expect("connect postgres repository");
+        let client = SqlxClient::connect(&database_url)
+            .await
+            .expect("connect postgres test database");
+        client
+            .batch_execute(
+                r#"INSERT INTO llm_codex_accounts (
+                    account_name, account_id, status, auth_json, settings_json,
+                    created_at_ms, updated_at_ms
+                ) VALUES (
+                    'codex-usage', 'acct-usage', 'active',
+                    '{"access_token":"token"}'::jsonb,
+                    '{"auth_refresh_enabled":true,"route_weight_tier":"auto",
+                      "proxy_mode":"inherit"}'::jsonb,
+                    1700000000000, 1700000000000
+                )"#,
+            )
+            .await
+            .expect("seed account usage owner");
+        client.close().await;
         let batch = UsageRollupBatch {
             batch_id: "rollup-idempotent-1".to_string(),
             source_node_id: Some("node-a".to_string()),
@@ -1866,6 +1887,17 @@ mod tests {
                 last_used_at_ms: Some(1_700_000_000_020),
             }],
             last_used_at_ms_counts: Vec::new(),
+            account_model_deltas: vec![AccountModelUsageRollupDelta {
+                provider_type: "codex".to_string(),
+                account_name: "codex-usage".to_string(),
+                model: "gpt-5.6-sol".to_string(),
+                input_uncached_tokens: 3,
+                input_cached_tokens: 5,
+                output_tokens: 7,
+                billable_tokens: 12,
+                usage_missing_events: 1,
+                last_used_at_ms: Some(1_700_000_000_020),
+            }],
         };
 
         let first = repo
@@ -1904,6 +1936,18 @@ mod tests {
         assert_eq!(row.get::<_, i64>("credit_missing_events"), 1);
         assert_eq!(row.get::<_, Option<i64>>("last_used_at_ms"), Some(1_700_000_000_020));
         client.close().await;
+
+        let usage = repo
+            .get_admin_account_usage(ProviderType::Codex, "codex-usage")
+            .await
+            .expect("load account usage")
+            .expect("account usage owner exists");
+        assert_eq!(usage.input_uncached_tokens, 3);
+        assert_eq!(usage.input_cached_tokens, 5);
+        assert_eq!(usage.output_tokens, 7);
+        assert_eq!(usage.usage_missing_events, 1);
+        assert_eq!(usage.models.len(), 1);
+        assert!((usage.total_cost_usd.expect("fully priced") - 0.000_227_5).abs() < 1e-12);
     }
 
     #[tokio::test]
@@ -1975,6 +2019,7 @@ mod tests {
                 last_used_at_ms: Some(1_700_000_000_020),
             }],
             last_used_at_ms_counts: Vec::new(),
+            account_model_deltas: Vec::new(),
         };
         let legacy_digest = legacy_json_rollup_digest(&batch);
         let client = SqlxClient::connect(&database_url)

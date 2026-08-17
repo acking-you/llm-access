@@ -66,10 +66,11 @@ use llm_access_codex_image::{
     logging::ImageLogWriter,
 };
 use llm_access_core::store::{
-    AdminAccountGroupStore, AdminAnthropicUpstreamStore, AdminCodexAccountStore, AdminConfigStore,
-    AdminKeyStore, AdminKiroAccountStore, AdminModerationStore, AdminProxyStore,
-    AdminReviewQueueStore, CodexResetCreditStore, PublicAccessStore, PublicCommunityStore,
-    PublicStatusStore, PublicSubmissionStore, PublicUsageStore,
+    AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
+    AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
+    AdminModerationStore, AdminProxyStore, AdminReviewQueueStore, CodexResetCreditStore,
+    PublicAccessStore, PublicCommunityStore, PublicStatusStore, PublicSubmissionStore,
+    PublicUsageStore,
 };
 use moderation::ModerationGate;
 use serde::Serialize;
@@ -92,6 +93,7 @@ struct HttpState {
     admin_config_store: Arc<dyn AdminConfigStore>,
     admin_key_store: Arc<dyn AdminKeyStore>,
     admin_account_group_store: Arc<dyn AdminAccountGroupStore>,
+    admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
     admin_proxy_store: Arc<dyn AdminProxyStore>,
     admin_codex_account_store: Arc<dyn AdminCodexAccountStore>,
     admin_kiro_account_store: Arc<dyn AdminKiroAccountStore>,
@@ -245,6 +247,7 @@ pub fn router_with_simulator(
         admin_config_store: runtime.admin_config_store(),
         admin_key_store: runtime.admin_key_store(),
         admin_account_group_store: runtime.admin_account_group_store(),
+        admin_account_usage_store: runtime.admin_account_usage_store(),
         admin_proxy_store: runtime.admin_proxy_store(),
         admin_codex_account_store: runtime.admin_codex_account_store(),
         admin_kiro_account_store: runtime.admin_kiro_account_store(),
@@ -274,6 +277,14 @@ pub fn router_with_simulator(
         .route(
             "/admin/llm-gateway/config",
             get(admin::get_llm_gateway_config).post(admin::post_llm_gateway_config),
+        )
+        .route(
+            "/admin/llm-access/model-prices",
+            get(admin::list_admin_model_token_prices).post(admin::upsert_admin_model_token_price),
+        )
+        .route(
+            "/admin/llm-access/model-prices/:provider_type/:model",
+            delete(admin::delete_admin_model_token_price),
         )
         .route(
             "/admin/llm-gateway/keys",
@@ -346,6 +357,10 @@ pub fn router_with_simulator(
             get(admin::get_llm_gateway_account)
                 .patch(admin::patch_llm_gateway_account)
                 .delete(admin::delete_llm_gateway_account),
+        )
+        .route(
+            "/admin/llm-gateway/accounts/:name/usage-rollup",
+            get(admin::get_llm_gateway_account_usage),
         )
         .route(
             "/admin/llm-gateway/accounts/:name/refresh",
@@ -528,6 +543,10 @@ pub fn router_with_simulator(
             "/admin/kiro-gateway/accounts/:name",
             axum::routing::patch(admin::patch_admin_kiro_account)
                 .delete(admin::delete_admin_kiro_account),
+        )
+        .route(
+            "/admin/kiro-gateway/accounts/:name/usage-rollup",
+            get(admin::get_admin_kiro_account_usage),
         )
         .route(
             "/admin/kiro-gateway/accounts/:name/balance",

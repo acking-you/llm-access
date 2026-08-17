@@ -3,6 +3,52 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use super::*;
 
 #[test]
+fn normalize_model_token_price_preserves_three_rates() {
+    let price = normalize_upsert_model_token_price(UpsertModelTokenPriceRequest {
+        provider_type: " codex ".to_string(),
+        model: " gpt-5.6-sol ".to_string(),
+        input_price_per_million_usd: 5.0,
+        cached_input_price_per_million_usd: 0.5,
+        output_price_per_million_usd: 30.0,
+    })
+    .expect("valid model price");
+
+    assert_eq!(price.provider_type, ProviderType::Codex);
+    assert_eq!(price.model, "gpt-5.6-sol");
+    assert_eq!(price.input_price_per_million_usd, 5.0);
+    assert_eq!(price.cached_input_price_per_million_usd, 0.5);
+    assert_eq!(price.output_price_per_million_usd, 30.0);
+}
+
+#[test]
+fn normalize_model_token_price_rejects_non_finite_rates() {
+    let error = normalize_upsert_model_token_price(UpsertModelTokenPriceRequest {
+        provider_type: "kiro".to_string(),
+        model: "claude-sonnet-5".to_string(),
+        input_price_per_million_usd: f64::NAN,
+        cached_input_price_per_million_usd: 0.2,
+        output_price_per_million_usd: 10.0,
+    })
+    .expect_err("NaN price should be rejected");
+
+    assert!(error.message.contains("input_price_per_million_usd"));
+}
+
+#[test]
+fn normalize_model_token_price_rejects_whitespace_in_model_id() {
+    let error = normalize_upsert_model_token_price(UpsertModelTokenPriceRequest {
+        provider_type: "kiro".to_string(),
+        model: "claude sonnet".to_string(),
+        input_price_per_million_usd: 2.0,
+        cached_input_price_per_million_usd: 0.2,
+        output_price_per_million_usd: 10.0,
+    })
+    .expect_err("whitespace in model id should be rejected");
+
+    assert!(error.message.contains("whitespace"));
+}
+
+#[test]
 fn reset_credit_actor_fingerprint_never_contains_admin_secret() {
     let mut headers = HeaderMap::new();
     headers.insert("x-admin-token", header::HeaderValue::from_static("top-secret-admin"));

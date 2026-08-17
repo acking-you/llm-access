@@ -5,6 +5,7 @@
 use async_trait::async_trait;
 
 use super::{
+    account_usage::{AdminAccountUsageSummary, AdminModelTokenPrice, UpsertAdminModelTokenPrice},
     anthropic_upstream::{
         AdminAnthropicUpstreamChannel, AdminAnthropicUpstreamChannelPatch,
         AdminAnthropicUpstreamChannelsPage, AdminAnthropicUpstreamModelsStatusUpdate,
@@ -68,7 +69,34 @@ use super::{
         UsageRollupBatch,
     },
 };
-use crate::usage::UsageEvent;
+use crate::{provider::ProviderType, usage::UsageEvent};
+
+/// Admin queries for durable upstream-account usage and model prices.
+#[async_trait]
+pub trait AdminAccountUsageStore: Send + Sync {
+    /// Load cumulative token and current-price cost details for one account.
+    async fn get_admin_account_usage(
+        &self,
+        provider_type: ProviderType,
+        account_name: &str,
+    ) -> anyhow::Result<Option<AdminAccountUsageSummary>>;
+
+    /// List configured model prices for both provider namespaces.
+    async fn list_admin_model_token_prices(&self) -> anyhow::Result<Vec<AdminModelTokenPrice>>;
+
+    /// Create or replace one exact provider/model price row.
+    async fn upsert_admin_model_token_price(
+        &self,
+        price: UpsertAdminModelTokenPrice,
+    ) -> anyhow::Result<AdminModelTokenPrice>;
+
+    /// Delete one exact provider/model price row.
+    async fn delete_admin_model_token_price(
+        &self,
+        provider_type: ProviderType,
+        model: &str,
+    ) -> anyhow::Result<bool>;
+}
 
 /// Durable ownership and replay contract for explicit Codex reset-credit use.
 #[async_trait]

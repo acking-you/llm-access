@@ -8,6 +8,7 @@ import {
   formatPercent,
   formatTime,
   isObject,
+  listAt,
   numberValue,
   pathValue,
   text,
@@ -180,6 +181,61 @@ function AccountIdentity(props: { provider: "codex" | "kiro"; account: JsonObjec
   );
 }
 
+function formatUsd(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 12 })}`
+    : "未完整定价";
+}
+
+function AccountUsageSection(props: {
+  usage: JsonObject;
+  loading: boolean;
+  error: string | null;
+  onRefresh: () => void;
+}) {
+  const models = listAt(props.usage, "models");
+  const uncached = numberValue(props.usage.input_uncached_tokens);
+  const cached = numberValue(props.usage.input_cached_tokens);
+  const output = numberValue(props.usage.output_tokens);
+  const unpriced = numberValue(props.usage.unpriced_model_count);
+  return (
+    <section className="console-account-section console-account-usage">
+      <div className="console-section-head">
+        <div><h3>累计 Token 与美元成本</h3><small>独立持久化，不受 Usage 日志保留天数影响；金额按当前模型价格配置折算。</small></div>
+        <button type="button" className="ghost" disabled={props.loading} onClick={props.onRefresh}><RefreshCw size={14} className={props.loading ? "spin" : undefined} />刷新</button>
+      </div>
+      {props.error ? <ErrorNotice error={props.error} /> : null}
+      <div className="console-account-usage-summary">
+        <span><small>输入 Token</small><strong>{compactNumber(uncached + cached)}</strong><em>{compactNumber(uncached)} 非缓存 + {compactNumber(cached)} 缓存</em></span>
+        <span><small>输出 Token</small><strong>{compactNumber(output)}</strong><em>{compactNumber(props.usage.billable_tokens)} billable</em></span>
+        <span><small>折算成本</small><strong>{formatUsd(props.usage.total_cost_usd)}</strong><em>{unpriced > 0 ? `${unpriced} 个模型未定价，已定价部分 ${formatUsd(pathValue(props.usage, "priced_cost_usd.total_usd"))}` : "有 Token 的模型均已定价"}</em></span>
+        <span><small>Usage 缺失事件</small><strong>{compactNumber(props.usage.usage_missing_events)}</strong><em>最后使用 {formatTime(props.usage.last_used_at_ms)}</em></span>
+      </div>
+      <div className="console-table-wrap">
+        <table className="console-table console-account-usage-table">
+          <thead><tr><th>模型</th><th>非缓存输入</th><th>缓存输入</th><th>输出</th><th>当前价格（I / C / O）</th><th>成本</th></tr></thead>
+          <tbody>
+            {models.map((row) => {
+              const priced = isObject(row.price);
+              return (
+                <tr key={text(row.model)}>
+                  <td className="strong mono">{text(row.model)}</td>
+                  <td className="tabular">{compactNumber(row.input_uncached_tokens)}</td>
+                  <td className="tabular">{compactNumber(row.input_cached_tokens)}</td>
+                  <td className="tabular">{compactNumber(row.output_tokens)}</td>
+                  <td className="tabular small">{priced ? `$${numberValue(pathValue(row, "price.input_price_per_million_usd"))} / $${numberValue(pathValue(row, "price.cached_input_price_per_million_usd"))} / $${numberValue(pathValue(row, "price.output_price_per_million_usd"))}` : <Pill tone="warning">未定价</Pill>}</td>
+                  <td className="tabular strong">{formatUsd(pathValue(row, "cost.total_usd"))}</td>
+                </tr>
+              );
+            })}
+            {!props.loading && models.length === 0 ? <tr><td colSpan={6}>尚无独立累计记录；上线后的新 Usage 会写入这里。</td></tr> : null}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
 export function AccountEditor(props: AccountEditorProps) {
   const accountName = text(props.account.name);
   const [current, setCurrent] = useState(props.account);
@@ -189,12 +245,33 @@ export function AccountEditor(props: AccountEditorProps) {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [actionResult, setActionResult] = useState<JsonObject | null>(null);
+  const [usage, setUsage] = useState<JsonObject>({});
+  const [usageLoading, setUsageLoading] = useState(true);
+  const [usageError, setUsageError] = useState<string | null>(null);
 
   useEffect(() => {
     setCurrent(props.account);
     setCodex(codexDraft(props.account));
     setKiro(kiroDraft(props.account));
   }, [props.account]);
+
+  const loadUsage = async () => {
+    setUsageLoading(true);
+    setUsageError(null);
+    try {
+      setUsage(await gatewayApi.accountUsage(props.provider, accountName));
+    } catch (loadError) {
+      setUsageError(loadError instanceof Error ? loadError.message : String(loadError));
+    } finally {
+      setUsageLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadUsage();
+    // Loading is scoped to the opened account workspace.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.provider, accountName]);
 
   const updateAccount = (result: JsonObject, fallbackPatch?: JsonObject) => {
     const resultIsAccount = text(result.name, "") === accountName && ("status" in result || "disabled" in result || "cache" in result);
@@ -278,6 +355,7 @@ export function AccountEditor(props: AccountEditorProps) {
   return (
     <div className="console-account-editor">
       <AccountIdentity provider={props.provider} account={current} />
+      <AccountUsageSection usage={usage} loading={usageLoading} error={usageError} onRefresh={() => void loadUsage()} />
 
       {props.provider === "codex" ? (
         <>

@@ -11,17 +11,17 @@ use anyhow::{anyhow, Context};
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use async_trait::async_trait;
 use llm_access_core::store::{
-    AdminAccountGroupStore, AdminAnthropicUpstreamStore, AdminCodexAccountStore, AdminConfigStore,
-    AdminKeyStore, AdminKiroAccountStore, AdminKiroModelStore, AdminModerationStore,
-    AdminProxyStore, AdminReviewQueueStore, CodexResetCreditStore, ControlStore,
-    EmptyAdminAccountGroupStore, EmptyAdminAnthropicUpstreamStore, EmptyAdminCodexAccountStore,
-    EmptyAdminConfigStore, EmptyAdminKeyStore, EmptyAdminKiroAccountStore,
-    EmptyAdminKiroModelStore, EmptyAdminModerationStore, EmptyAdminProxyStore,
-    EmptyAdminReviewQueueStore, EmptyCodexResetCreditStore, EmptyProviderRouteStore,
-    EmptyPublicAccessStore, EmptyPublicCommunityStore, EmptyPublicStatusStore,
-    EmptyPublicSubmissionStore, EmptyPublicUsageStore, ProviderRouteStore, PublicAccessStore,
-    PublicCommunityStore, PublicStatusStore, PublicSubmissionStore, PublicUsageStore,
-    DEFAULT_CODEX_CLIENT_VERSION,
+    AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
+    AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
+    AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
+    CodexResetCreditStore, ControlStore, EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore,
+    EmptyAdminAnthropicUpstreamStore, EmptyAdminCodexAccountStore, EmptyAdminConfigStore,
+    EmptyAdminKeyStore, EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore,
+    EmptyAdminModerationStore, EmptyAdminProxyStore, EmptyAdminReviewQueueStore,
+    EmptyCodexResetCreditStore, EmptyProviderRouteStore, EmptyPublicAccessStore,
+    EmptyPublicCommunityStore, EmptyPublicStatusStore, EmptyPublicSubmissionStore,
+    EmptyPublicUsageStore, ProviderRouteStore, PublicAccessStore, PublicCommunityStore,
+    PublicStatusStore, PublicSubmissionStore, PublicUsageStore, DEFAULT_CODEX_CLIENT_VERSION,
 };
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use llm_access_core::store::{
@@ -73,6 +73,7 @@ pub struct LlmAccessRuntime {
     admin_config_store: Arc<dyn AdminConfigStore>,
     admin_key_store: Arc<dyn AdminKeyStore>,
     admin_account_group_store: Arc<dyn AdminAccountGroupStore>,
+    admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
     admin_proxy_store: Arc<dyn AdminProxyStore>,
     admin_codex_account_store: Arc<dyn AdminCodexAccountStore>,
     admin_kiro_account_store: Arc<dyn AdminKiroAccountStore>,
@@ -108,6 +109,7 @@ struct LlmAccessStores {
     admin_config_store: Arc<dyn AdminConfigStore>,
     admin_key_store: Arc<dyn AdminKeyStore>,
     admin_account_group_store: Arc<dyn AdminAccountGroupStore>,
+    admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
     admin_proxy_store: Arc<dyn AdminProxyStore>,
     admin_codex_account_store: Arc<dyn AdminCodexAccountStore>,
     admin_kiro_account_store: Arc<dyn AdminKiroAccountStore>,
@@ -140,6 +142,7 @@ trait RuntimeRepository:
     + AdminConfigStore
     + AdminKeyStore
     + AdminAccountGroupStore
+    + AdminAccountUsageStore
     + AdminProxyStore
     + AdminCodexAccountStore
     + AdminKiroAccountStore
@@ -166,6 +169,7 @@ impl<T> RuntimeRepository for T where
         + AdminConfigStore
         + AdminKeyStore
         + AdminAccountGroupStore
+        + AdminAccountUsageStore
         + AdminProxyStore
         + AdminCodexAccountStore
         + AdminKiroAccountStore
@@ -192,6 +196,7 @@ trait RuntimeRepository:
     + AdminConfigStore
     + AdminKeyStore
     + AdminAccountGroupStore
+    + AdminAccountUsageStore
     + AdminProxyStore
     + AdminCodexAccountStore
     + AdminKiroAccountStore
@@ -217,6 +222,7 @@ impl<T> RuntimeRepository for T where
         + AdminConfigStore
         + AdminKeyStore
         + AdminAccountGroupStore
+        + AdminAccountUsageStore
         + AdminProxyStore
         + AdminCodexAccountStore
         + AdminKiroAccountStore
@@ -279,6 +285,7 @@ impl LlmAccessRuntime {
             admin_config_store: Arc::new(EmptyAdminConfigStore),
             admin_key_store: Arc::new(EmptyAdminKeyStore),
             admin_account_group_store: Arc::new(EmptyAdminAccountGroupStore),
+            admin_account_usage_store: Arc::new(EmptyAdminAccountUsageStore),
             admin_proxy_store: Arc::new(EmptyAdminProxyStore),
             admin_codex_account_store: Arc::new(EmptyAdminCodexAccountStore),
             admin_kiro_account_store: Arc::new(EmptyAdminKiroAccountStore),
@@ -317,6 +324,7 @@ impl LlmAccessRuntime {
             admin_config_store: stores.admin_config_store,
             admin_key_store: stores.admin_key_store,
             admin_account_group_store: stores.admin_account_group_store,
+            admin_account_usage_store: stores.admin_account_usage_store,
             admin_proxy_store: stores.admin_proxy_store,
             admin_codex_account_store: stores.admin_codex_account_store,
             admin_kiro_account_store: stores.admin_kiro_account_store,
@@ -458,6 +466,7 @@ impl LlmAccessRuntime {
         #[cfg(not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")))]
         let admin_key_store: Arc<dyn AdminKeyStore> = repository.clone();
         let admin_account_group_store: Arc<dyn AdminAccountGroupStore> = repository.clone();
+        let admin_account_usage_store: Arc<dyn AdminAccountUsageStore> = repository.clone();
         let admin_proxy_store: Arc<dyn AdminProxyStore> = repository.clone();
         let admin_codex_account_store: Arc<dyn AdminCodexAccountStore> = repository.clone();
         let admin_kiro_account_store: Arc<dyn AdminKiroAccountStore> = repository.clone();
@@ -494,6 +503,7 @@ impl LlmAccessRuntime {
             admin_config_store,
             admin_key_store,
             admin_account_group_store,
+            admin_account_usage_store,
             admin_proxy_store,
             admin_codex_account_store,
             admin_kiro_account_store,
@@ -578,6 +588,11 @@ impl LlmAccessRuntime {
     /// Admin account-group store used by local admin endpoints.
     pub fn admin_account_group_store(&self) -> Arc<dyn AdminAccountGroupStore> {
         Arc::clone(&self.admin_account_group_store)
+    }
+
+    /// Durable account usage and model price administration.
+    pub fn admin_account_usage_store(&self) -> Arc<dyn AdminAccountUsageStore> {
+        Arc::clone(&self.admin_account_usage_store)
     }
 
     /// Admin proxy store used by local admin endpoints.
@@ -2649,6 +2664,7 @@ mod tests {
                 last_used_at_ms: Some(1_700_000_000_000),
             }],
             last_used_at_ms_counts: Vec::new(),
+            account_model_deltas: Vec::new(),
         };
         let newer = UsageRollupBatch {
             batch_id: "newer".to_string(),
@@ -2666,6 +2682,7 @@ mod tests {
                 last_used_at_ms: Some(1_700_000_001_000),
             }],
             last_used_at_ms_counts: Vec::new(),
+            account_model_deltas: Vec::new(),
         };
 
         pending_rollups.add_batch(&older).expect("add older");
@@ -3249,6 +3266,7 @@ mod tests {
                 last_used_at_ms: Some(1_700_000_000_000),
             }],
             last_used_at_ms_counts: Vec::new(),
+            account_model_deltas: Vec::new(),
         };
         let initial_pending_rollups = super::PendingUsageRollups::default();
         initial_pending_rollups

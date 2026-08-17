@@ -6,6 +6,7 @@
 //! splits the data model + `*Store` trait interfaces + their `Empty*`
 //! no-op impls into focused submodules, re-exported by name.
 
+mod account_usage;
 mod anthropic_upstream;
 mod codex_account;
 mod codex_reset_credit;
@@ -29,6 +30,10 @@ pub fn default_kiro_policy_fallback_model() -> String {
     DEFAULT_KIRO_POLICY_FALLBACK_MODEL.to_string()
 }
 
+pub use account_usage::{
+    AdminAccountModelUsage, AdminAccountUsageSummary, AdminModelTokenPrice, AdminUsageCost,
+    UpsertAdminModelTokenPrice,
+};
 pub use anthropic_upstream::{
     canonical_anthropic_upstream_pool_mode, cap_anthropic_cache_read_tokens,
     default_anthropic_upstream_pool_mode, normalize_anthropic_upstream_pool_mode,
@@ -74,13 +79,13 @@ pub use config::{
     UpdateAdminRuntimeConfig, KIRO_BILLABLE_MODEL_FAMILIES,
 };
 pub use empty::{
-    EmptyAdminAccountGroupStore, EmptyAdminAnthropicUpstreamStore, EmptyAdminCodexAccountStore,
-    EmptyAdminConfigStore, EmptyAdminKeyStore, EmptyAdminKiroAccountStore,
-    EmptyAdminKiroModelStore, EmptyAdminModerationStore, EmptyAdminProxyStore,
-    EmptyAdminReviewQueueStore, EmptyCodexResetCreditStore, EmptyProviderRouteStore,
-    EmptyPublicAccessStore, EmptyPublicCommunityStore, EmptyPublicStatusStore,
-    EmptyPublicSubmissionStore, EmptyPublicUsageStore, EmptyUsageAnalyticsStore,
-    NoopUsageEventSink, NoopUsageRollupBatchSink,
+    EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore,
+    EmptyAdminCodexAccountStore, EmptyAdminConfigStore, EmptyAdminKeyStore,
+    EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore, EmptyAdminModerationStore,
+    EmptyAdminProxyStore, EmptyAdminReviewQueueStore, EmptyCodexResetCreditStore,
+    EmptyProviderRouteStore, EmptyPublicAccessStore, EmptyPublicCommunityStore,
+    EmptyPublicStatusStore, EmptyPublicSubmissionStore, EmptyPublicUsageStore,
+    EmptyUsageAnalyticsStore, NoopUsageEventSink, NoopUsageRollupBatchSink,
 };
 pub use groups::{
     AdminAccountGroup, AdminAccountGroupOption, AdminAccountGroupPatch, AdminAccountGroupsPage,
@@ -138,21 +143,21 @@ pub use routes::{
     ProviderProxyConfig,
 };
 pub use traits::{
-    AdminAccountGroupStore, AdminAnthropicUpstreamStore, AdminCodexAccountStore, AdminConfigStore,
-    AdminKeyStore, AdminKiroAccountStore, AdminKiroModelStore, AdminModerationStore,
-    AdminProxyStore, AdminReviewQueueStore, CodexResetCreditStore, ControlStore,
-    ProviderRouteStore, PublicAccessStore, PublicCommunityStore, PublicStatusStore,
-    PublicSubmissionStore, PublicUsageStore, UsageAnalyticsStore, UsageEventSink,
-    UsageRollupBatchSink,
+    AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
+    AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
+    AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
+    CodexResetCreditStore, ControlStore, ProviderRouteStore, PublicAccessStore,
+    PublicCommunityStore, PublicStatusStore, PublicSubmissionStore, PublicUsageStore,
+    UsageAnalyticsStore, UsageEventSink, UsageRollupBatchSink,
 };
 pub use usage::{
-    AdminLegacyKiroProxyMigration, KeyUsageRollupDelta, KeyUsageRollupLastUsedCount,
-    KiroLatencyRankingQuery, KiroLatencyRankingRow, KiroLatencyRankingSnapshot, ProxyTrafficPoint,
-    ProxyTrafficProxySummary, ProxyTrafficQuery, ProxyTrafficSnapshot, ProxyTrafficTotals,
-    UsageChartPoint, UsageEventPage, UsageEventQuery, UsageEventSource, UsageEventStatusKind,
-    UsageEventTotals, UsageFilterOptions, UsageMetricsDimensionView, UsageMetricsQuery,
-    UsageMetricsSnapshot, UsageMetricsStatusCodeView, UsageMetricsSummary, UsageRollupApplyReport,
-    UsageRollupBatch, UsageRollupDigestMismatch,
+    AccountModelUsageRollupDelta, AdminLegacyKiroProxyMigration, KeyUsageRollupDelta,
+    KeyUsageRollupLastUsedCount, KiroLatencyRankingQuery, KiroLatencyRankingRow,
+    KiroLatencyRankingSnapshot, ProxyTrafficPoint, ProxyTrafficProxySummary, ProxyTrafficQuery,
+    ProxyTrafficSnapshot, ProxyTrafficTotals, UsageChartPoint, UsageEventPage, UsageEventQuery,
+    UsageEventSource, UsageEventStatusKind, UsageEventTotals, UsageFilterOptions,
+    UsageMetricsDimensionView, UsageMetricsQuery, UsageMetricsSnapshot, UsageMetricsStatusCodeView,
+    UsageMetricsSummary, UsageRollupApplyReport, UsageRollupBatch, UsageRollupDigestMismatch,
 };
 
 /// Default public Kiro model used after a model-level upstream policy refusal.

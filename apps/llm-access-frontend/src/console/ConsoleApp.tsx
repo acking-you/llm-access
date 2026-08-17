@@ -5,6 +5,7 @@ import {
   BrainCircuit,
   ChevronRight,
   DatabaseZap,
+  BadgeDollarSign,
   Gauge,
   KeyRound,
   Menu,
@@ -33,6 +34,7 @@ import { ModerationPage } from "./pages/ModerationPage";
 import { MonitorPage } from "./pages/MonitorPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ProxiesPage } from "./pages/ProxiesPage";
+import { PricingPage } from "./pages/PricingPage";
 import { RequestsPage } from "./pages/RequestsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { UsagePage } from "./pages/UsagePage";
@@ -56,6 +58,7 @@ type RouteId =
   | "moderation"
   | "ai-review"
   | "runtime-settings"
+  | "model-pricing"
   | "proxies";
 
 interface RouteDefinition {
@@ -86,6 +89,7 @@ const ROUTES: RouteDefinition[] = [
   { id: "moderation", path: "/console/policy/moderation", label: "审核策略", description: "封禁、关键词、白名单与分类", icon: ShieldCheck, group: "策略" },
   { id: "ai-review", path: "/console/policy/ai-review", label: "AI Reviewer", description: "模型复核、Runs、Prompts 和事件", icon: BrainCircuit, group: "策略" },
   { id: "runtime-settings", path: "/console/system/runtime", label: "运行时配置", description: "完整 llm-access 运行参数", icon: Settings2, group: "系统" },
+  { id: "model-pricing", path: "/console/system/model-pricing", label: "模型价格", description: "按模型配置 Token 美元单价", icon: BadgeDollarSign, group: "系统" },
   { id: "proxies", path: "/console/system/proxies", label: "代理与绑定", description: "代理槽位、Provider 绑定与检查", icon: Network, group: "系统" },
 ];
 
@@ -270,6 +274,7 @@ function renderRoute(route: RouteId, navigate: (route: string) => void): ReactNo
     case "moderation": return <ModerationPage />;
     case "ai-review": return <AiReviewConsole />;
     case "runtime-settings": return <SettingsPage />;
+    case "model-pricing": return <PricingPage />;
     case "proxies": return <ProxiesPage />;
     default: return <OverviewPage onNavigate={navigate} />;
   }

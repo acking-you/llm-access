@@ -29,10 +29,10 @@ use llm_access_core::{
         AdminProxyConfigPatch, AdminReviewQueueAction, AdminRuntimeConfig, NewAdminAccountGroup,
         NewAdminCodexAccount, NewAdminCodexImportJob, NewAdminCodexImportJobItem, NewAdminKey,
         NewAdminKiroAccount, NewAdminProxyConfig, UpdateAdminRuntimeConfig,
-        UpsertAdminKiroModelProfile, KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED,
-        KIRO_MODEL_PROFILE_KIND_BUILTIN_OVERRIDE, KIRO_MODEL_PROFILE_KIND_CUSTOM,
-        KIRO_PREFIX_CACHE_MODE_FORMULA, PROTOCOL_ANTHROPIC, PROTOCOL_OPENAI, PROVIDER_CODEX,
-        PROVIDER_KIRO,
+        UpsertAdminKiroModelProfile, UpsertAdminModelTokenPrice, KEY_STATUS_ACTIVE,
+        KEY_STATUS_DISABLED, KIRO_MODEL_PROFILE_KIND_BUILTIN_OVERRIDE,
+        KIRO_MODEL_PROFILE_KIND_CUSTOM, KIRO_PREFIX_CACHE_MODE_FORMULA, PROTOCOL_ANTHROPIC,
+        PROTOCOL_OPENAI, PROVIDER_CODEX, PROVIDER_KIRO,
     },
 };
 use llm_access_kiro::{
@@ -67,6 +67,8 @@ use crate::{
 };
 
 const MAX_CODEX_CLIENT_VERSION_LEN: usize = 64;
+const MAX_MODEL_PRICE_ID_LEN: usize = 255;
+const MAX_MODEL_PRICE_PER_MILLION_USD: f64 = 1_000_000.0;
 const CODEX_IMPORT_PRINCIPAL_CACHE_MAX_ENTRIES: usize = 4_096;
 const MAX_RUNTIME_CACHE_TTL_SECONDS: u64 = 86_400;
 const MIN_RUNTIME_CACHE_TTL_SECONDS: u64 = 1;
@@ -1386,6 +1388,134 @@ pub(crate) async fn post_llm_gateway_config(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct UpsertModelTokenPriceRequest {
+    provider_type: String,
+    model: String,
+    input_price_per_million_usd: f64,
+    cached_input_price_per_million_usd: f64,
+    output_price_per_million_usd: f64,
+}
+
+fn normalize_model_price_provider(value: &str) -> Result<ProviderType, AdminHttpError> {
+    ProviderType::from_storage_str(value.trim())
+        .ok_or_else(|| bad_request("provider_type must be codex or kiro"))
+}
+
+fn normalize_model_price_model(value: &str) -> Result<String, AdminHttpError> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(bad_request("model is required"));
+    }
+    if value.len() > MAX_MODEL_PRICE_ID_LEN {
+        return Err(bad_request("model exceeds 255 bytes"));
+    }
+    if value
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(bad_request("model cannot contain whitespace or control characters"));
+    }
+    Ok(value.to_string())
+}
+
+fn normalize_model_price_rate(value: f64, field: &str) -> Result<f64, AdminHttpError> {
+    if !value.is_finite() || !(0.0..=MAX_MODEL_PRICE_PER_MILLION_USD).contains(&value) {
+        return Err(bad_request(&format!(
+            "{field} must be a finite number between 0 and {MAX_MODEL_PRICE_PER_MILLION_USD}"
+        )));
+    }
+    Ok(value)
+}
+
+pub(crate) async fn list_admin_model_token_prices(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    match state
+        .admin_account_usage_store
+        .list_admin_model_token_prices()
+        .await
+    {
+        Ok(prices) => Json(serde_json::json!({ "prices": prices })).into_response(),
+        Err(_) => internal_error("Failed to list model token prices").into_response(),
+    }
+}
+
+pub(crate) async fn upsert_admin_model_token_price(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(request): Json<UpsertModelTokenPriceRequest>,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    let price = match normalize_upsert_model_token_price(request) {
+        Ok(price) => price,
+        Err(response) => return response.into_response(),
+    };
+    match state
+        .admin_account_usage_store
+        .upsert_admin_model_token_price(price)
+        .await
+    {
+        Ok(price) => Json(price).into_response(),
+        Err(_) => internal_error("Failed to update model token price").into_response(),
+    }
+}
+
+fn normalize_upsert_model_token_price(
+    request: UpsertModelTokenPriceRequest,
+) -> Result<UpsertAdminModelTokenPrice, AdminHttpError> {
+    Ok(UpsertAdminModelTokenPrice {
+        provider_type: normalize_model_price_provider(&request.provider_type)?,
+        model: normalize_model_price_model(&request.model)?,
+        input_price_per_million_usd: normalize_model_price_rate(
+            request.input_price_per_million_usd,
+            "input_price_per_million_usd",
+        )?,
+        cached_input_price_per_million_usd: normalize_model_price_rate(
+            request.cached_input_price_per_million_usd,
+            "cached_input_price_per_million_usd",
+        )?,
+        output_price_per_million_usd: normalize_model_price_rate(
+            request.output_price_per_million_usd,
+            "output_price_per_million_usd",
+        )?,
+        updated_at_ms: now_ms(),
+    })
+}
+
+pub(crate) async fn delete_admin_model_token_price(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((provider_type, model)): Path<(String, String)>,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    let provider_type = match normalize_model_price_provider(&provider_type) {
+        Ok(provider_type) => provider_type,
+        Err(response) => return response.into_response(),
+    };
+    let model = match normalize_model_price_model(&model) {
+        Ok(model) => model,
+        Err(response) => return response.into_response(),
+    };
+    match state
+        .admin_account_usage_store
+        .delete_admin_model_token_price(provider_type, &model)
+        .await
+    {
+        Ok(true) => Json(serde_json::json!({ "status": "ok" })).into_response(),
+        Ok(false) => not_found("Model token price not found").into_response(),
+        Err(_) => internal_error("Failed to delete model token price").into_response(),
+    }
+}
+
 pub(crate) async fn list_llm_gateway_keys(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -2591,6 +2721,46 @@ pub(crate) async fn get_llm_gateway_account(
         Ok(Some(account)) => Json(account).into_response(),
         Ok(None) => not_found("LLM gateway account not found").into_response(),
         Err(_) => internal_error("Failed to load llm gateway account").into_response(),
+    }
+}
+
+pub(crate) async fn get_llm_gateway_account_usage(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    get_admin_account_usage(state, headers, ProviderType::Codex, name).await
+}
+
+pub(crate) async fn get_admin_kiro_account_usage(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    get_admin_account_usage(state, headers, ProviderType::Kiro, name).await
+}
+
+async fn get_admin_account_usage(
+    state: HttpState,
+    headers: HeaderMap,
+    provider_type: ProviderType,
+    name: String,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    let name = match normalize_account_name(&name) {
+        Ok(name) => name,
+        Err(response) => return response.into_response(),
+    };
+    match state
+        .admin_account_usage_store
+        .get_admin_account_usage(provider_type, &name)
+        .await
+    {
+        Ok(Some(usage)) => Json(usage).into_response(),
+        Ok(None) => not_found("Account not found").into_response(),
+        Err(_) => internal_error("Failed to load account usage").into_response(),
     }
 }
 

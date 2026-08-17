@@ -59,24 +59,25 @@ use super::{
         ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute,
     },
     traits::{
-        AdminAccountGroupStore, AdminAnthropicUpstreamStore, AdminCodexAccountStore,
-        AdminConfigStore, AdminKeyStore, AdminKiroAccountStore, AdminKiroModelStore,
-        AdminModerationStore, AdminProxyStore, AdminReviewQueueStore, CodexResetCreditStore,
-        ProviderRouteStore, PublicAccessStore, PublicCommunityStore, PublicStatusStore,
-        PublicSubmissionStore, PublicUsageStore, UsageAnalyticsStore, UsageEventSink,
-        UsageRollupBatchSink,
+        AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
+        AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
+        AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
+        CodexResetCreditStore, ProviderRouteStore, PublicAccessStore, PublicCommunityStore,
+        PublicStatusStore, PublicSubmissionStore, PublicUsageStore, UsageAnalyticsStore,
+        UsageEventSink, UsageRollupBatchSink,
     },
     usage::{
         AdminLegacyKiroProxyMigration, ProxyTrafficQuery, ProxyTrafficSnapshot, ProxyTrafficTotals,
         UsageChartPoint, UsageEventPage, UsageEventQuery, UsageEventTotals, UsageFilterOptions,
         UsageMetricsQuery, UsageMetricsSnapshot, UsageRollupApplyReport, UsageRollupBatch,
     },
-    AdminKiroModelProfile, UpsertAdminKiroModelProfile, DEFAULT_AUTH_CACHE_TTL_SECONDS,
+    AdminAccountUsageSummary, AdminKiroModelProfile, AdminModelTokenPrice,
+    UpsertAdminKiroModelProfile, UpsertAdminModelTokenPrice, DEFAULT_AUTH_CACHE_TTL_SECONDS,
     DEFAULT_CODEX_ACCOUNT_RPM_LIMIT, DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
     DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY, DEFAULT_CODEX_STATUS_REFRESH_SECONDS,
     DEFAULT_KIRO_CHANNEL_RPM_LIMIT, KEY_STATUS_ACTIVE,
 };
-use crate::usage::UsageEvent;
+use crate::{provider::ProviderType, usage::UsageEvent};
 
 /// Empty public-access store used by isolated unit tests.
 pub struct EmptyPublicAccessStore;
@@ -86,6 +87,39 @@ pub struct EmptyProviderRouteStore;
 
 /// Unconfigured reset-credit store used until a runtime supplies persistence.
 pub struct EmptyCodexResetCreditStore;
+
+/// Empty account-usage store used by isolated unit tests.
+pub struct EmptyAdminAccountUsageStore;
+
+#[async_trait]
+impl AdminAccountUsageStore for EmptyAdminAccountUsageStore {
+    async fn get_admin_account_usage(
+        &self,
+        _provider_type: ProviderType,
+        _account_name: &str,
+    ) -> anyhow::Result<Option<AdminAccountUsageSummary>> {
+        Ok(None)
+    }
+
+    async fn list_admin_model_token_prices(&self) -> anyhow::Result<Vec<AdminModelTokenPrice>> {
+        Ok(Vec::new())
+    }
+
+    async fn upsert_admin_model_token_price(
+        &self,
+        _price: UpsertAdminModelTokenPrice,
+    ) -> anyhow::Result<AdminModelTokenPrice> {
+        anyhow::bail!("account usage store is not configured")
+    }
+
+    async fn delete_admin_model_token_price(
+        &self,
+        _provider_type: ProviderType,
+        _model: &str,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+}
 
 #[async_trait]
 impl CodexResetCreditStore for EmptyCodexResetCreditStore {

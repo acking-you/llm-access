@@ -30,6 +30,82 @@ pub struct KeyUsageRollupDelta {
     pub last_used_at_ms: Option<i64>,
 }
 
+/// Aggregated durable usage delta for one upstream account and effective model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountModelUsageRollupDelta {
+    /// Provider namespace owning the account.
+    pub provider_type: String,
+    /// Upstream account name captured at event time.
+    pub account_name: String,
+    /// Effective mapped model, falling back to the client-visible model.
+    pub model: String,
+    /// Uncached input tokens to add.
+    pub input_uncached_tokens: i64,
+    /// Cached input tokens to add.
+    pub input_cached_tokens: i64,
+    /// Output tokens to add.
+    pub output_tokens: i64,
+    /// Billable tokens to add.
+    pub billable_tokens: i64,
+    /// Count of events whose upstream token usage was unavailable.
+    pub usage_missing_events: i64,
+    /// Latest usage timestamp represented by this delta.
+    pub last_used_at_ms: Option<i64>,
+}
+
+impl AccountModelUsageRollupDelta {
+    /// Build an account/model delta when the event has an upstream account.
+    pub fn from_usage_event(event: &UsageEvent) -> Option<Self> {
+        let account_name = event.account_name.as_deref()?.trim();
+        if account_name.is_empty() {
+            return None;
+        }
+        let model = event
+            .mapped_model
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                event
+                    .model
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+            })
+            .unwrap_or("(unknown)")
+            .trim();
+        Some(Self {
+            provider_type: event.provider_type.as_storage_str().to_string(),
+            account_name: account_name.to_string(),
+            model: model.to_string(),
+            input_uncached_tokens: event.input_uncached_tokens.max(0),
+            input_cached_tokens: event.input_cached_tokens.max(0),
+            output_tokens: event.output_tokens.max(0),
+            billable_tokens: event.billable_tokens.max(0),
+            usage_missing_events: i64::from(event.usage_missing),
+            last_used_at_ms: Some(event.created_at_ms),
+        })
+    }
+
+    /// Add another delta for the same provider/account/model tuple.
+    pub fn add_assign(&mut self, other: &Self) {
+        self.input_uncached_tokens = self
+            .input_uncached_tokens
+            .saturating_add(other.input_uncached_tokens);
+        self.input_cached_tokens = self
+            .input_cached_tokens
+            .saturating_add(other.input_cached_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.billable_tokens = self.billable_tokens.saturating_add(other.billable_tokens);
+        self.usage_missing_events = self
+            .usage_missing_events
+            .saturating_add(other.usage_missing_events);
+        self.last_used_at_ms = match (self.last_used_at_ms, other.last_used_at_ms) {
+            (Some(current), Some(next)) => Some(current.max(next)),
+            (None, next) => next,
+            (current, None) => current,
+        };
+    }
+}
+
 impl KeyUsageRollupDelta {
     /// Build a single-key rollup delta from one raw usage event.
     pub fn from_usage_event(event: &UsageEvent) -> anyhow::Result<Self> {
@@ -131,6 +207,11 @@ pub struct UsageRollupBatch {
     /// exactly when an aggregated batch is replayed or applied later.
     #[serde(default)]
     pub last_used_at_ms_counts: Vec<KeyUsageRollupLastUsedCount>,
+    /// Per-upstream-account and effective-model rollup deltas. Kept separate
+    /// from per-key quota deltas so analytics retention cannot erase account
+    /// totals.
+    #[serde(default)]
+    pub account_model_deltas: Vec<AccountModelUsageRollupDelta>,
 }
 
 impl UsageRollupBatch {
@@ -143,6 +224,8 @@ impl UsageRollupBatch {
     ) -> anyhow::Result<Self> {
         let mut deltas = BTreeMap::<String, KeyUsageRollupDelta>::new();
         let mut last_used_counts = BTreeMap::<(String, i64), u64>::new();
+        let mut account_model_deltas =
+            BTreeMap::<(String, String, String), AccountModelUsageRollupDelta>::new();
         for event in events {
             let delta = KeyUsageRollupDelta::from_usage_event(event)?;
             if let Some(last_used_at_ms) = delta.last_used_at_ms {
@@ -154,6 +237,14 @@ impl UsageRollupBatch {
                 .entry(delta.key_id.clone())
                 .and_modify(|current| current.add_assign(&delta))
                 .or_insert(delta);
+            if let Some(delta) = AccountModelUsageRollupDelta::from_usage_event(event) {
+                let key =
+                    (delta.provider_type.clone(), delta.account_name.clone(), delta.model.clone());
+                account_model_deltas
+                    .entry(key)
+                    .and_modify(|current| current.add_assign(&delta))
+                    .or_insert(delta);
+            }
         }
         Ok(Self {
             batch_id,
@@ -169,12 +260,13 @@ impl UsageRollupBatch {
                     count,
                 })
                 .collect(),
+            account_model_deltas: account_model_deltas.into_values().collect(),
         })
     }
 
     /// Return true if this batch has no deltas to apply.
     pub fn is_empty(&self) -> bool {
-        self.deltas.is_empty()
+        self.deltas.is_empty() && self.account_model_deltas.is_empty()
     }
 }
 
@@ -701,6 +793,15 @@ mod tests {
         assert_eq!(batch.last_used_at_ms_counts.len(), 2);
         assert_eq!(batch.last_used_at_ms_counts[0].last_used_at_ms, 100);
         assert_eq!(batch.last_used_at_ms_counts[1].last_used_at_ms, 200);
+        assert_eq!(batch.account_model_deltas.len(), 1);
+        let account_delta = &batch.account_model_deltas[0];
+        assert_eq!(account_delta.provider_type, "kiro");
+        assert_eq!(account_delta.account_name, "acct-1");
+        assert_eq!(account_delta.model, "claude");
+        assert_eq!(account_delta.input_uncached_tokens, 20);
+        assert_eq!(account_delta.input_cached_tokens, 2);
+        assert_eq!(account_delta.output_tokens, 4);
+        assert_eq!(account_delta.last_used_at_ms, Some(200));
     }
 
     #[test]

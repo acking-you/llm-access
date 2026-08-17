@@ -313,6 +313,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "kiro_upstream_headers_timeout",
         sql: include_str!("../migrations/postgres/0060_kiro_upstream_headers_timeout.sql"),
     },
+    SqlMigration {
+        version: 61,
+        name: "account_model_usage_pricing",
+        sql: include_str!("../migrations/postgres/0061_account_model_usage_pricing.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -502,6 +507,19 @@ mod tests {
         assert!(migration.sql.contains("kiro_policy_fallback_enabled"));
         assert!(migration.sql.contains("kiro_policy_fallback_model"));
         assert!(migration.sql.contains("DEFAULT 'claude-opus-4-6'"));
+    }
+
+    #[test]
+    fn postgres_migration_61_adds_account_usage_and_model_prices() {
+        let migration = super::postgres_migrations()
+            .iter()
+            .find(|migration| migration.version == 61)
+            .expect("migration 61 registered");
+
+        assert_eq!(migration.name, "account_model_usage_pricing");
+        assert!(migration.sql.contains("llm_account_model_usage_rollups"));
+        assert!(migration.sql.contains("llm_model_token_prices"));
+        assert!(migration.sql.contains("'gpt-5.6-sol', 5.000000"));
     }
 
     #[test]

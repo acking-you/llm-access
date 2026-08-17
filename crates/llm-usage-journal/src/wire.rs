@@ -2,7 +2,10 @@
 
 use llm_access_core::{
     provider::{ProtocolFamily, ProviderType, RouteStrategy},
-    store::{KeyUsageRollupDelta, KeyUsageRollupLastUsedCount, UsageRollupBatch},
+    store::{
+        AccountModelUsageRollupDelta, KeyUsageRollupDelta, KeyUsageRollupLastUsedCount,
+        UsageRollupBatch,
+    },
     usage::{UsageEvent, UsageRetryDetails, UsageStreamDetails, UsageTiming, UsageUpstreamRequest},
 };
 use serde::{Deserialize, Serialize};
@@ -668,6 +671,31 @@ pub struct JournalRollupLastUsedCountV1 {
     pub count: u64,
 }
 
+/// One versioned upstream-account/model rollup delta.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalAccountModelRollupDeltaV1 {
+    /// Rollup delta schema version.
+    pub schema_version: u16,
+    /// Provider namespace owning the account.
+    pub provider_type: String,
+    /// Upstream account name.
+    pub account_name: String,
+    /// Effective model id.
+    pub model: String,
+    /// Uncached input tokens to add.
+    pub input_uncached_tokens: i64,
+    /// Cached input tokens to add.
+    pub input_cached_tokens: i64,
+    /// Output tokens to add.
+    pub output_tokens: i64,
+    /// Billable tokens to add.
+    pub billable_tokens: i64,
+    /// Count of events with unavailable upstream usage.
+    pub usage_missing_events: i64,
+    /// Latest usage timestamp represented by this delta.
+    pub last_used_at_ms: Option<i64>,
+}
+
 /// One versioned rollup batch stored in the control-rollup journal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JournalRollupBatchV1 {
@@ -686,6 +714,9 @@ pub struct JournalRollupBatchV1 {
     /// Per-key timestamp cardinalities for exact in-memory overlay recovery.
     #[serde(default)]
     pub last_used_at_ms_counts: Vec<JournalRollupLastUsedCountV1>,
+    /// Per-upstream-account and effective-model rollup deltas.
+    #[serde(default)]
+    pub account_model_deltas: Vec<JournalAccountModelRollupDeltaV1>,
 }
 
 /// One compressed rollup block payload before compression.
@@ -693,6 +724,22 @@ pub struct JournalRollupBatchV1 {
 pub struct JournalRollupBatchBlockV1 {
     /// Rollup batches in append order.
     pub batches: Vec<JournalRollupBatchV1>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct PreviousJournalRollupBatchV1 {
+    schema_version: u16,
+    batch_id: String,
+    source_node_id: Option<String>,
+    created_at_ms: i64,
+    source_event_count: u64,
+    deltas: Vec<JournalRollupDeltaV1>,
+    last_used_at_ms_counts: Vec<JournalRollupLastUsedCountV1>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct PreviousJournalRollupBatchBlockV1 {
+    batches: Vec<PreviousJournalRollupBatchV1>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -762,6 +809,39 @@ impl JournalRollupLastUsedCountV1 {
     }
 }
 
+impl JournalAccountModelRollupDeltaV1 {
+    /// Convert a core account/model delta into the stable journal wire shape.
+    pub fn from_rollup_delta(delta: &AccountModelUsageRollupDelta) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION_V1,
+            provider_type: delta.provider_type.clone(),
+            account_name: delta.account_name.clone(),
+            model: delta.model.clone(),
+            input_uncached_tokens: delta.input_uncached_tokens,
+            input_cached_tokens: delta.input_cached_tokens,
+            output_tokens: delta.output_tokens,
+            billable_tokens: delta.billable_tokens,
+            usage_missing_events: delta.usage_missing_events,
+            last_used_at_ms: delta.last_used_at_ms,
+        }
+    }
+
+    /// Convert the stable journal wire shape back into a core delta.
+    pub fn into_rollup_delta(self) -> AccountModelUsageRollupDelta {
+        AccountModelUsageRollupDelta {
+            provider_type: self.provider_type,
+            account_name: self.account_name,
+            model: self.model,
+            input_uncached_tokens: self.input_uncached_tokens,
+            input_cached_tokens: self.input_cached_tokens,
+            output_tokens: self.output_tokens,
+            billable_tokens: self.billable_tokens,
+            usage_missing_events: self.usage_missing_events,
+            last_used_at_ms: self.last_used_at_ms,
+        }
+    }
+}
+
 impl JournalRollupBatchV1 {
     /// Convert a core rollup batch into the stable journal wire shape.
     pub fn from_rollup_batch(batch: &UsageRollupBatch) -> Self {
@@ -780,6 +860,11 @@ impl JournalRollupBatchV1 {
                 .last_used_at_ms_counts
                 .iter()
                 .map(JournalRollupLastUsedCountV1::from_rollup_last_used_count)
+                .collect(),
+            account_model_deltas: batch
+                .account_model_deltas
+                .iter()
+                .map(JournalAccountModelRollupDeltaV1::from_rollup_delta)
                 .collect(),
         }
     }
@@ -801,6 +886,46 @@ impl JournalRollupBatchV1 {
                 .into_iter()
                 .map(JournalRollupLastUsedCountV1::into_rollup_last_used_count)
                 .collect(),
+            account_model_deltas: self
+                .account_model_deltas
+                .into_iter()
+                .map(JournalAccountModelRollupDeltaV1::into_rollup_delta)
+                .collect(),
+        }
+    }
+}
+
+impl PreviousJournalRollupBatchV1 {
+    fn from_rollup_batch(batch: &UsageRollupBatch) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION_V1,
+            batch_id: batch.batch_id.clone(),
+            source_node_id: batch.source_node_id.clone(),
+            created_at_ms: batch.created_at_ms,
+            source_event_count: batch.source_event_count,
+            deltas: batch
+                .deltas
+                .iter()
+                .map(JournalRollupDeltaV1::from_rollup_delta)
+                .collect(),
+            last_used_at_ms_counts: batch
+                .last_used_at_ms_counts
+                .iter()
+                .map(JournalRollupLastUsedCountV1::from_rollup_last_used_count)
+                .collect(),
+        }
+    }
+
+    fn into_current(self) -> JournalRollupBatchV1 {
+        JournalRollupBatchV1 {
+            schema_version: self.schema_version,
+            batch_id: self.batch_id,
+            source_node_id: self.source_node_id,
+            created_at_ms: self.created_at_ms,
+            source_event_count: self.source_event_count,
+            deltas: self.deltas,
+            last_used_at_ms_counts: self.last_used_at_ms_counts,
+            account_model_deltas: Vec::new(),
         }
     }
 }
@@ -815,6 +940,7 @@ impl LegacyJournalRollupBatchV1 {
             source_event_count: self.source_event_count,
             deltas: self.deltas,
             last_used_at_ms_counts: Vec::new(),
+            account_model_deltas: Vec::new(),
         }
     }
 }
@@ -824,6 +950,14 @@ pub fn encode_rollup_batch_v1(batch: &UsageRollupBatch) -> Result<Vec<u8>, postc
     postcard::to_allocvec(&JournalRollupBatchV1::from_rollup_batch(batch))
 }
 
+/// Encode the rollup layout used immediately before account/model deltas were
+/// appended. This is retained only to recognize already-applied batch digests.
+pub fn encode_rollup_batch_before_account_model_v1(
+    batch: &UsageRollupBatch,
+) -> Result<Vec<u8>, postcard::Error> {
+    postcard::to_allocvec(&PreviousJournalRollupBatchV1::from_rollup_batch(batch))
+}
+
 /// Decode one rollup block payload, accepting both current and legacy V1
 /// layouts.
 pub fn decode_journal_rollup_batch_block(
@@ -831,15 +965,24 @@ pub fn decode_journal_rollup_batch_block(
 ) -> Result<JournalRollupBatchBlockV1, postcard::Error> {
     match postcard::from_bytes::<JournalRollupBatchBlockV1>(bytes) {
         Ok(block) => Ok(block),
-        Err(_) => {
-            let legacy = postcard::from_bytes::<LegacyJournalRollupBatchBlockV1>(bytes)?;
-            Ok(JournalRollupBatchBlockV1 {
-                batches: legacy
+        Err(_) => match postcard::from_bytes::<PreviousJournalRollupBatchBlockV1>(bytes) {
+            Ok(previous) => Ok(JournalRollupBatchBlockV1 {
+                batches: previous
                     .batches
                     .into_iter()
-                    .map(LegacyJournalRollupBatchV1::into_current)
+                    .map(PreviousJournalRollupBatchV1::into_current)
                     .collect(),
-            })
+            }),
+            Err(_) => {
+                let legacy = postcard::from_bytes::<LegacyJournalRollupBatchBlockV1>(bytes)?;
+                Ok(JournalRollupBatchBlockV1 {
+                    batches: legacy
+                        .batches
+                        .into_iter()
+                        .map(LegacyJournalRollupBatchV1::into_current)
+                        .collect(),
+                })
+            },
         },
     }
 }
@@ -889,7 +1032,10 @@ pub fn decode_journal_usage_batch(bytes: &[u8]) -> Result<JournalUsageBatchV1, p
 mod tests {
     use llm_access_core::{
         provider::{ProtocolFamily, ProviderType},
-        store::{KeyUsageRollupDelta, KeyUsageRollupLastUsedCount, UsageRollupBatch},
+        store::{
+            AccountModelUsageRollupDelta, KeyUsageRollupDelta, KeyUsageRollupLastUsedCount,
+            UsageRollupBatch,
+        },
         usage::{
             UsageEvent, UsageRetryDetails, UsageStreamDetails, UsageTiming, UsageUpstreamRequest,
         },
@@ -898,9 +1044,10 @@ mod tests {
 
     use super::{
         decode_journal_rollup_batch_block, decode_journal_usage_batch, encode_rollup_batch_v1,
-        JournalRollupBatchV1, JournalUsageBatchV1, JournalUsageEventV1,
-        LegacyJournalUsageBatchBeforeUpstreamRequestV1, LegacyJournalUsageBatchV1,
-        LegacyJournalUsageEventBeforeUpstreamRequestV1, LegacyJournalUsageEventV1,
+        JournalRollupBatchV1, JournalRollupDeltaV1, JournalRollupLastUsedCountV1,
+        JournalUsageBatchV1, JournalUsageEventV1, LegacyJournalUsageBatchBeforeUpstreamRequestV1,
+        LegacyJournalUsageBatchV1, LegacyJournalUsageEventBeforeUpstreamRequestV1,
+        LegacyJournalUsageEventV1, PreviousJournalRollupBatchBlockV1, PreviousJournalRollupBatchV1,
     };
 
     #[test]
@@ -1139,6 +1286,17 @@ mod tests {
                     count: 1,
                 },
             ],
+            account_model_deltas: vec![AccountModelUsageRollupDelta {
+                provider_type: "codex".to_string(),
+                account_name: "codex-account".to_string(),
+                model: "gpt-5.6-sol".to_string(),
+                input_uncached_tokens: 10,
+                input_cached_tokens: 1,
+                output_tokens: 2,
+                billable_tokens: 12,
+                usage_missing_events: 0,
+                last_used_at_ms: Some(1_700_000_000_200),
+            }],
         };
 
         let bytes = encode_rollup_batch_v1(&batch).expect("encode rollup batch");
@@ -1146,6 +1304,45 @@ mod tests {
             postcard::from_bytes(&bytes).expect("decode rollup batch");
 
         assert_eq!(decoded.into_rollup_batch(), batch);
+    }
+
+    #[test]
+    fn rollup_batch_decodes_previous_v1_payload_without_account_model_deltas() {
+        let previous = PreviousJournalRollupBatchV1 {
+            schema_version: 1,
+            batch_id: "rollup-wire-previous".to_string(),
+            source_node_id: Some("node-test".to_string()),
+            created_at_ms: 1_700_000_000_000,
+            source_event_count: 1,
+            deltas: vec![JournalRollupDeltaV1 {
+                schema_version: 1,
+                key_id: "key-wire".to_string(),
+                input_uncached_tokens: 10,
+                input_cached_tokens: 1,
+                output_tokens: 2,
+                billable_tokens: 12,
+                credit_total: 0.25,
+                credit_missing_events: 0,
+                last_used_at_ms: Some(1_700_000_000_200),
+            }],
+            last_used_at_ms_counts: vec![JournalRollupLastUsedCountV1 {
+                schema_version: 1,
+                key_id: "key-wire".to_string(),
+                last_used_at_ms: 1_700_000_000_200,
+                count: 1,
+            }],
+        };
+        let bytes = postcard::to_allocvec(&PreviousJournalRollupBatchBlockV1 {
+            batches: vec![previous],
+        })
+        .expect("encode previous rollup block");
+
+        let decoded = decode_journal_rollup_batch_block(&bytes)
+            .expect("decode previous account-less rollup block");
+
+        assert_eq!(decoded.batches[0].batch_id, "rollup-wire-previous");
+        assert_eq!(decoded.batches[0].last_used_at_ms_counts.len(), 1);
+        assert!(decoded.batches[0].account_model_deltas.is_empty());
     }
 
     #[test]

@@ -1537,6 +1537,49 @@
   border-bottom: 0;
 }
 
+.console-account-usage .console-section-head > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.console-account-usage .console-section-head small {
+  color: var(--muted-foreground);
+  font-size: 10px;
+}
+
+.console-account-usage-summary {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  overflow: hidden;
+}
+
+.console-account-usage-summary > span {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 11px 13px;
+}
+
+.console-account-usage-summary > span + span { border-left: 1px solid var(--border); }
+.console-account-usage-summary small,
+.console-account-usage-summary em { color: var(--muted-foreground); font-size: 9px; font-style: normal; }
+.console-account-usage-summary strong { font-size: 16px; font-variant-numeric: tabular-nums; }
+.console-account-usage-table { min-width: 760px; }
+
+.console-pricing-form {
+  align-items: end;
+  display: grid;
+  gap: 12px;
+  grid-template-columns: 110px minmax(180px, 1fr) repeat(3, minmax(130px, 0.65fr)) auto;
+}
+
+.console-pricing-actions { display: flex; gap: 7px; }
+.console-pricing-table { min-width: 800px; }
+
 .console-section-head {
   align-items: flex-start;
   display: flex;
@@ -2843,6 +2886,10 @@
   .console-key-candidate-health > div:nth-child(n + 5) { border-top: 1px solid var(--border); }
   .console-key-toggle-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .console-account-picker-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .console-account-usage-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .console-account-usage-summary > span:nth-child(3) { border-left: 0; border-top: 1px solid var(--border); }
+  .console-account-usage-summary > span:nth-child(4) { border-top: 1px solid var(--border); }
+  .console-pricing-form { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .console-date-range { flex-basis: 100%; }
   .console-usage-filter-advanced { grid-template-columns: repeat(2, minmax(150px, 1fr)); }
 }
@@ -2892,6 +2939,10 @@
   .console-usage-live-metrics > .console-pill { align-self: center; justify-self: start; }
   .console-usage-live-metric { justify-content: center; }
   .console-account-workspace { padding: 15px; }
+  .console-account-usage-summary { grid-template-columns: 1fr; }
+  .console-account-usage-summary > span + span { border-left: 0; border-top: 1px solid var(--border); }
+  .console-pricing-form { grid-template-columns: 1fr; }
+  .console-pricing-actions { justify-content: flex-end; }
   .console-key-candidate-health { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-inline: -15px; padding-inline: 15px; }
   .console-key-candidate-health > div:nth-child(odd) { border-left: 0; }
   .console-key-candidate-health > div:nth-child(n + 3) { border-top: 1px solid var(--border); }

@@ -85,6 +85,11 @@ export const gatewayApi = {
     request<JsonObject>(`/admin/${provider === "codex" ? "llm" : "kiro"}-gateway/keys${query}`),
   accounts: (provider: "codex" | "kiro", query = "") =>
     request<JsonObject>(`/admin/${provider === "codex" ? "llm" : "kiro"}-gateway/accounts${query}`),
+  accountUsage: (provider: "codex" | "kiro", accountName: string) =>
+    request<JsonObject>(
+      `/admin/${provider === "codex" ? "llm" : "kiro"}-gateway/accounts/${encodeURIComponent(accountName)}/usage-rollup`,
+    ),
+  modelPrices: () => request<JsonObject>("/admin/llm-access/model-prices"),
   accountStatuses: (query = "") =>
     request<JsonObject>(`/admin/kiro-gateway/accounts/statuses${query}`),
   groups: (provider: "codex" | "kiro", query = "") =>
