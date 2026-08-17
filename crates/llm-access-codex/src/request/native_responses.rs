@@ -419,12 +419,14 @@ fn normalize_native_responses_lite_prefix(
 }
 /// Normalize a native `/responses` request body in place for the upstream.
 ///
-/// The strict contract validator runs first. Known compatibility-only fields
-/// are removed here before the request is forwarded to Codex upstream.
+/// The strict contract validator runs first. The public Responses string-input
+/// shorthand is expanded to the array shape required by Codex upstream, then
+/// known compatibility-only fields are removed before dispatch.
 pub fn normalize_native_responses_request(
     path: &str,
     root: &mut Map<String, Value>,
 ) -> CodexGatewayResult<()> {
+    normalize_native_responses_string_input(root);
     normalize_native_responses_text_format(root)?;
     if path == "/v1/responses" {
         remove_native_responses_upstream_unsupported_fields(root);
@@ -439,7 +441,7 @@ pub fn normalize_native_responses_request(
 /// Validate the current Codex HTTP contract and recognized compatibility
 /// fields.
 ///
-/// The HTTP Responses API is deliberately not the public OpenAI Responses API:
+/// The HTTP transport accepts the public Responses string-input shorthand, but
 /// continuation state belongs to the WebSocket request. Unknown fields are
 /// rejected locally instead of silently discarded before upstream dispatch.
 pub fn validate_native_responses_contract(
@@ -504,17 +506,35 @@ pub fn validate_native_responses_contract(
     {
         return Err(bad_request("native responses requires a non-empty string `model`"));
     }
-    if !root.get("input").is_some_and(Value::is_array) {
-        return Err(bad_request("native responses requires `input` to be an array"));
-    }
-    if root
-        .get("input")
-        .and_then(Value::as_array)
-        .is_some_and(Vec::is_empty)
-    {
-        return Err(bad_request("native responses requires a non-empty `input` array"));
+    match root.get("input") {
+        Some(Value::String(input)) if !input.trim().is_empty() => {},
+        Some(Value::Array(input)) if !input.is_empty() => {},
+        Some(Value::String(_)) | Some(Value::Array(_)) => {
+            return Err(bad_request("native responses requires non-empty `input`"));
+        },
+        _ => {
+            return Err(bad_request("native responses requires `input` to be a string or array"));
+        },
     }
     Ok(())
+}
+
+fn normalize_native_responses_string_input(root: &mut Map<String, Value>) {
+    let Some(input) = root.get_mut("input") else {
+        return;
+    };
+    let Value::String(text) = input else {
+        return;
+    };
+    let text = std::mem::take(text);
+    *input = json!([{
+        "type": "message",
+        "role": "user",
+        "content": [{
+            "type": "input_text",
+            "text": text,
+        }],
+    }]);
 }
 
 /// Validate one current Codex Responses WebSocket `response.create` frame.

@@ -421,7 +421,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_responses_requires_current_array_contract_without_synthetic_session() {
+    async fn native_responses_preserves_current_array_contract_without_synthetic_session() {
         let headers = axum::http::HeaderMap::new();
         let body = Body::from(
             r#"{"model":"gpt-5.5","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}"#,
@@ -446,6 +446,101 @@ mod tests {
         assert_eq!(upstream["stream"], json!(true));
         assert_eq!(upstream["instructions"].as_str(), Some(model_instructions("gpt-5.5")));
         assert!(upstream.get("prompt_cache_key").is_none());
+    }
+
+    #[tokio::test]
+    async fn native_responses_expands_string_input_for_standard_transport() {
+        let headers = axum::http::HeaderMap::new();
+        let body = Body::from(r#"{"model":"gpt-5.5","input":"  hello shorthand  "}"#);
+
+        let prepared = prepare_gateway_request(
+            "/v1/responses",
+            "",
+            axum::http::Method::POST,
+            &headers,
+            body,
+            1024 * 1024,
+        )
+        .await
+        .expect("Responses string input should normalize for standard transport");
+        let upstream: serde_json::Value =
+            serde_json::from_slice(&prepared.request_body).expect("upstream body json");
+
+        assert!(!prepared.use_responses_lite);
+        assert_eq!(prepared.last_message_content.as_deref(), Some("hello shorthand"));
+        assert_eq!(upstream["input"].as_array().map(Vec::len), Some(1));
+        assert_eq!(upstream["input"][0]["type"], "message");
+        assert_eq!(upstream["input"][0]["role"], "user");
+        assert_eq!(upstream["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(upstream["input"][0]["content"][0]["text"], "  hello shorthand  ");
+    }
+
+    #[tokio::test]
+    async fn native_responses_expands_string_input_before_lite_prefix() {
+        let headers = axum::http::HeaderMap::new();
+        let body = Body::from(r#"{"model":"gpt-5.6-sol","input":"hello sol shorthand"}"#);
+
+        let prepared = prepare_gateway_request(
+            "/v1/responses",
+            "",
+            axum::http::Method::POST,
+            &headers,
+            body,
+            1024 * 1024,
+        )
+        .await
+        .expect("Responses string input should normalize before the Lite prefix");
+        let upstream: serde_json::Value =
+            serde_json::from_slice(&prepared.request_body).expect("upstream body json");
+
+        assert!(prepared.use_responses_lite);
+        assert_eq!(upstream["input"][0]["type"], "additional_tools");
+        assert_eq!(upstream["input"][1]["role"], "developer");
+        assert_eq!(upstream["input"][2]["type"], "message");
+        assert_eq!(upstream["input"][2]["role"], "user");
+        assert_eq!(upstream["input"][2]["content"][0]["text"], "hello sol shorthand");
+    }
+
+    #[tokio::test]
+    async fn native_responses_compact_expands_string_input() {
+        let headers = axum::http::HeaderMap::new();
+        let body = Body::from(r#"{"model":"gpt-5.5","input":"compact shorthand"}"#);
+
+        let prepared = prepare_gateway_request(
+            "/v1/responses/compact",
+            "",
+            axum::http::Method::POST,
+            &headers,
+            body,
+            1024 * 1024,
+        )
+        .await
+        .expect("compact Responses string input should normalize");
+        let upstream: serde_json::Value =
+            serde_json::from_slice(&prepared.request_body).expect("upstream body json");
+
+        assert_eq!(upstream["input"].as_array().map(Vec::len), Some(1));
+        assert_eq!(upstream["input"][0]["type"], "message");
+        assert_eq!(upstream["input"][0]["role"], "user");
+        assert_eq!(upstream["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(upstream["input"][0]["content"][0]["text"], "compact shorthand");
+    }
+
+    #[tokio::test]
+    async fn native_responses_rejects_empty_string_input() {
+        let error = prepare_gateway_request(
+            "/v1/responses",
+            "",
+            axum::http::Method::POST,
+            &axum::http::HeaderMap::new(),
+            Body::from(r#"{"model":"gpt-5.5","input":"   "}"#),
+            1024 * 1024,
+        )
+        .await
+        .expect_err("empty Responses string input must still fail locally");
+
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert!(error.message.contains("requires non-empty `input`"));
     }
 
     #[tokio::test]
