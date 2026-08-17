@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { gatewayApi } from "../gateway-api";
+import { fetchWithLifecycle } from "../../request-lifecycle";
 import type { JsonObject } from "../model";
 import {
   compactNumber,
@@ -82,7 +83,7 @@ export function OverviewPage(props: OverviewPageProps) {
       gatewayApi.metrics("all", "all", "1h"),
       gatewayApi.cacheStats(),
       gatewayApi.journalStatus(),
-      fetch("/api/ai-review/health").then(async (response) => {
+      fetchWithLifecycle("/api/ai-review/health").then(async (response) => {
         if (!response.ok) throw new Error("AI Review unavailable");
         return (await response.json()) as JsonObject;
       }),

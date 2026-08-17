@@ -1,5 +1,6 @@
 import type { JsonObject, JsonValue } from "./model";
 import { queryString } from "./model";
+import { fetchWithLifecycle } from "../request-lifecycle";
 
 const ADMIN_TOKEN_KEY = "llm-access-console-admin-token";
 
@@ -16,9 +17,13 @@ function adminToken(): string {
   return window.sessionStorage.getItem(ADMIN_TOKEN_KEY)?.trim() ?? "";
 }
 
-async function request<T extends JsonValue>(path: string, init?: RequestInit): Promise<T> {
+async function request<T extends JsonValue>(
+  path: string,
+  init?: RequestInit,
+  options?: { trackRoute?: boolean },
+): Promise<T> {
   const token = adminToken();
-  const response = await fetch(requestUrl(path), {
+  const response = await fetchWithLifecycle(requestUrl(path), {
     ...init,
     credentials: "same-origin",
     headers: {
@@ -26,7 +31,7 @@ async function request<T extends JsonValue>(path: string, init?: RequestInit): P
       ...(token ? { "x-admin-token": token } : {}),
       ...(init?.headers ?? {}),
     },
-  });
+  }, options);
   if (!response.ok) {
     const body = await response.text();
     let message = body.trim();
@@ -72,7 +77,7 @@ export const gatewayApi = {
     else window.sessionStorage.removeItem(ADMIN_TOKEN_KEY);
   },
   getAdminToken: () => adminToken(),
-  health: () => request<JsonObject>("/healthz"),
+  health: () => request<JsonObject>("/healthz", undefined, { trackRoute: false }),
   config: () => request<JsonObject>("/admin/llm-gateway/config"),
   updateConfig: (body: JsonObject) =>
     request<JsonObject>("/admin/llm-gateway/config", json("POST", body)),

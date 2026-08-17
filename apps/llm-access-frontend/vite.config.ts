@@ -101,6 +101,8 @@ function compressJsonResponse(
 function bufferedProxy(target: string): ProxyOptions {
   return {
     target,
+    timeout: 30_000,
+    proxyTimeout: 30_000,
     selfHandleResponse: true,
     configure(proxy) {
       proxy.on("proxyRes", (proxyResponse, request, response) => {
@@ -111,7 +113,7 @@ function bufferedProxy(target: string): ProxyOptions {
           if (settled) return;
           settled = true;
           const body = Buffer.from(
-            JSON.stringify({ error: "admin proxy response interrupted" }),
+            JSON.stringify({ error: "upstream proxy response interrupted" }),
           );
           writeBufferedResponse(
             response,
@@ -146,7 +148,7 @@ function bufferedProxy(target: string): ProxyOptions {
 }
 
 const proxy = {
-  "/api/ai-review": aiReviewTarget,
+  "/api/ai-review": bufferedProxy(aiReviewTarget),
   "/admin": bufferedProxy(llmAccessAdminTarget),
   "/healthz": llmAccessTarget,
   "/version": llmAccessTarget,

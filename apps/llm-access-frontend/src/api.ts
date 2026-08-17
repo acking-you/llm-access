@@ -19,9 +19,10 @@ import type {
   ReviewRun,
   SessionGroupsPage,
 } from "./types";
+import { fetchWithLifecycle } from "./request-lifecycle";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
+  const response = await fetchWithLifecycle(path, {
     ...init,
     headers: {
       "content-type": "application/json",

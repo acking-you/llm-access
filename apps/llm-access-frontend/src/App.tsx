@@ -203,8 +203,13 @@ export function App() {
 
   // Steady poll: only lightweight home-state data by default.
   useEffect(() => {
+    let running = false;
     const id = window.setInterval(() => {
-      Promise.all([loadLoop(), loadRuns()]).catch((err) => setError(String(err)));
+      if (running) return;
+      running = true;
+      Promise.all([loadLoop(), loadRuns()])
+        .catch((err) => setError(String(err)))
+        .finally(() => void (running = false));
     }, 2500);
     return () => window.clearInterval(id);
   }, [loadLoop, loadRuns]);
@@ -212,8 +217,13 @@ export function App() {
   // Once a run is explicitly opened, keep its lightweight summaries fresh.
   useEffect(() => {
     if (!loadedRunId) return;
+    let running = false;
     const id = window.setInterval(() => {
-      loadRunItems(loadedRunId).catch((err) => setError(String(err)));
+      if (running) return;
+      running = true;
+      loadRunItems(loadedRunId)
+        .catch((err) => setError(String(err)))
+        .finally(() => void (running = false));
     }, 2500);
     return () => window.clearInterval(id);
   }, [loadRunItems, loadedRunId]);
@@ -222,11 +232,18 @@ export function App() {
   useEffect(() => {
     if (!effectiveRunId) return;
     let cancelled = false;
+    let running = false;
     const tick = async () => {
-      const next = await api.events(effectiveRunId, lastEventId.current);
-      if (cancelled || !next.length) return;
-      lastEventId.current = next[next.length - 1].id;
-      setEvents((cur) => [...cur, ...next].slice(-150));
+      if (running) return;
+      running = true;
+      try {
+        const next = await api.events(effectiveRunId, lastEventId.current);
+        if (cancelled || !next.length) return;
+        lastEventId.current = next[next.length - 1].id;
+        setEvents((cur) => [...cur, ...next].slice(-150));
+      } finally {
+        running = false;
+      }
     };
     const id = window.setInterval(() => tick().catch((err) => setError(String(err))), 1500);
     tick().catch((err) => setError(String(err)));

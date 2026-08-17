@@ -1,5 +1,5 @@
 import { CheckCircle2, Plus, ShieldX, Trash2 } from "lucide-react";
-import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../api";
 import type {
   ModerationAllowlistKeywordsPage,
@@ -54,6 +54,9 @@ export function ModerationPage() {
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<ReviewedSession | null>(null);
   const [packet, setPacket] = useState<JsonValue | null>(null);
+  const [packetLoading, setPacketLoading] = useState(false);
+  const [packetError, setPacketError] = useState<string | null>(null);
+  const packetRequestSeq = useRef(0);
   const [reviewPending, setReviewPending] = useState(false);
   const [importState, setImportState] = useState<ImportState | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: number | string; label: string } | null>(null);
@@ -115,16 +118,36 @@ export function ModerationPage() {
     { key: "description", label: "说明" },
   ];
 
-  const openSession = async (row: JsonObject) => {
+  const loadPacket = async (session: ReviewedSession) => {
+    const requestSeq = ++packetRequestSeq.current;
+    setPacket(null);
+    setPacketError(null);
+    setPacketLoading(true);
+    try {
+      const nextPacket = asJson(await api.packet(session.id));
+      if (requestSeq === packetRequestSeq.current) setPacket(nextPacket);
+    } catch (packetError) {
+      if (requestSeq === packetRequestSeq.current) {
+        setPacketError(packetError instanceof Error ? packetError.message : String(packetError));
+      }
+    } finally {
+      if (requestSeq === packetRequestSeq.current) setPacketLoading(false);
+    }
+  };
+
+  const openSession = (row: JsonObject) => {
     const session = sessions.sessions.find((item) => item.id === Number(row.id));
     if (!session) return;
     setSelected(session);
+    void loadPacket(session);
+  };
+
+  const closeSession = () => {
+    packetRequestSeq.current += 1;
+    setSelected(null);
     setPacket(null);
-    try {
-      setPacket(asJson(await api.packet(session.id)));
-    } catch (packetError) {
-      setError(packetError instanceof Error ? packetError.message : String(packetError));
-    }
+    setPacketError(null);
+    setPacketLoading(false);
   };
 
   const review = async (banned: boolean) => {
@@ -192,7 +215,7 @@ export function ModerationPage() {
         <DataTable
           rows={rows}
           columns={columns}
-          onSelect={tab === "sessions" ? (row) => void openSession(row) : undefined}
+          onSelect={tab === "sessions" ? openSession : undefined}
           rowActions={tab === "sessions" ? undefined : (row) => <button type="button" className="icon-btn danger" aria-label="删除" title="删除" onClick={() => setDeleteTarget({ id: tab === "categories" ? text(row.code) : Number(row.id), label: text(row.keyword, text(row.code)) })}><Trash2 size={15} /></button>}
         />
         {tab !== "categories" ? <Pager offset={offset} limit={50} total={total} onChange={setOffset} /> : null}
@@ -202,11 +225,18 @@ export function ModerationPage() {
         open={selected !== null}
         title={selected ? `Session #${selected.id}` : "封禁会话"}
         description={selected ? `${selected.provider} · ${selected.key_name} · ${selected.matched_keyword}` : undefined}
-        onClose={() => setSelected(null)}
+        onClose={closeSession}
         wide
         footer={selected ? <><button type="button" className="danger" disabled={reviewPending} onClick={() => void review(true)}><ShieldX size={15} />维持封禁</button><button type="button" className="primary" disabled={reviewPending} onClick={() => void review(false)}><CheckCircle2 size={15} />解除封禁</button></> : undefined}
       >
-        {selected ? <div className="console-detail-stack"><JsonInspector value={asJson(selected)} title="会话元数据" />{packet ? <JsonInspector value={packet} title="Review packet" /> : <span>正在加载 Review packet…</span>}</div> : null}
+        {selected ? (
+          <div className="console-detail-stack">
+            <JsonInspector value={asJson(selected)} title="会话元数据" />
+            {packetLoading ? <span>正在加载 Review packet…</span> : null}
+            {packetError ? <ErrorNotice error={packetError} onRetry={() => void loadPacket(selected)} /> : null}
+            {packet ? <JsonInspector value={packet} title="Review packet" /> : null}
+          </div>
+        ) : null}
       </Drawer>
 
       <ImportPolicyDialog state={importState} categories={categories.categories.map((category) => category.code)} onClose={() => setImportState(null)} onDone={() => { setImportState(null); void load(); }} />

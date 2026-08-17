@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { App as AiReviewConsole } from "../App";
+import { abortPendingRouteRequests } from "../request-lifecycle";
 import { useTheme } from "../theme";
 import { gatewayApi } from "./gateway-api";
 import { InventoryPage, type InventoryKind } from "./pages/InventoryPage";
@@ -121,6 +122,7 @@ export function ConsoleApp() {
 
   const navigate = useCallback((id: string) => {
     const next = routeDefinition(id as RouteId);
+    abortPendingRouteRequests();
     window.history.pushState({}, "", next.path);
     setRoute(next.id);
     setSidebarOpen(false);
@@ -130,9 +132,15 @@ export function ConsoleApp() {
   }, []);
 
   useEffect(() => {
-    const onPopState = () => setRoute(routeFromPath(window.location.pathname));
+    const onPopState = () => {
+      abortPendingRouteRequests();
+      setRoute(routeFromPath(window.location.pathname));
+    };
     window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
+    return () => {
+      window.removeEventListener("popstate", onPopState);
+      abortPendingRouteRequests();
+    };
   }, []);
 
   useEffect(() => {
