@@ -519,7 +519,41 @@ mod tests {
         assert_eq!(migration.name, "account_model_usage_pricing");
         assert!(migration.sql.contains("llm_account_model_usage_rollups"));
         assert!(migration.sql.contains("llm_model_token_prices"));
-        assert!(migration.sql.contains("'gpt-5.6-sol', 5.000000"));
+        let expected_codex_prices = [
+            ("gpt-5.6", "5.000000", "0.500000", "30.000000"),
+            ("gpt-5.6-sol", "5.000000", "0.500000", "30.000000"),
+            ("gpt-5.6-terra", "2.000000", "0.200000", "12.000000"),
+            ("gpt-5.6-luna", "0.200000", "0.020000", "1.200000"),
+            ("gpt-5.5", "5.000000", "0.500000", "30.000000"),
+            ("gpt-5.4", "2.500000", "0.250000", "15.000000"),
+            ("gpt-5.4-mini", "0.750000", "0.075000", "4.500000"),
+            ("gpt-5.3-codex", "1.750000", "0.175000", "14.000000"),
+            ("gpt-5.3-codex-spark", "1.750000", "0.175000", "14.000000"),
+            ("gpt-5.2", "1.750000", "0.175000", "14.000000"),
+        ];
+        for (model, input, cached_input, output) in expected_codex_prices {
+            let expected = format!("('codex', '{model}', {input}, {cached_input}, {output}, TRUE,");
+            assert!(
+                migration.sql.contains(&expected),
+                "missing or incorrect default price for Codex model {model}"
+            );
+        }
+
+        let codex_catalog = include_str!("../../llm-access-codex/codex_models.json");
+        let catalog_gpt_models = codex_catalog.lines().filter_map(|line| {
+            line.trim()
+                .strip_prefix("\"slug\": \"")
+                .and_then(|value| value.strip_suffix("\","))
+                .filter(|model| model.starts_with("gpt-"))
+        });
+        for model in catalog_gpt_models {
+            assert!(
+                migration.sql.contains(&format!("('codex', '{model}',")),
+                "missing default price for Codex catalog model {model}"
+            );
+        }
+        assert!(migration.sql.contains("('codex', 'gpt-5.3-codex',"));
+        assert!(migration.sql.contains("('codex', 'gpt-5.3-codex-spark',"));
     }
 
     #[test]
