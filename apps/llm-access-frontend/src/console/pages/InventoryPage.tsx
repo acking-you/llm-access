@@ -9,6 +9,7 @@ import {
   ErrorNotice,
   InlineNotice,
   TypedActionDialog,
+  type MultiSelectOption,
   JsonInspector,
   PageHeader,
   Pager,
@@ -495,6 +496,19 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           setError(`Key 库存已加载，但账号与账号组选项暂时不可用：${detail}`);
         }
       }
+      if (props.kind === "codex-groups" || props.kind === "kiro-groups") {
+        const provider = props.kind === "codex-groups" ? "codex" : "kiro";
+        try {
+          const accountInventory = await fetchAllAccountOptions(provider);
+          setKeyAccountOptions(accountInventory.accounts);
+          setKeyAccountSummary(accountInventory.summary);
+        } catch (optionError) {
+          setKeyAccountOptions([]);
+          setKeyAccountSummary({});
+          const detail = optionError instanceof Error ? optionError.message : String(optionError);
+          setError(`账号组已加载，但账号选项暂时不可用：${detail}`);
+        }
+      }
       if (props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "kiro-upstreams") {
         try {
           setProxyConfigs(listAt(await gatewayApi.proxyConfigs(), "proxy_configs"));
@@ -550,6 +564,21 @@ export function InventoryPage(props: { kind: InventoryKind }) {
       ...proxyConfigs.map((proxy) => ({ value: text(proxy.id), label: `${text(proxy.name)} · ${text(proxy.proxy_url)}` })),
     ],
   }), [keyAccountOptions, keyGroupOptions, proxyConfigs]);
+  const dialogFieldMultiOptions = useMemo<Record<string, MultiSelectOption[]>>(() => ({
+    account_names: keyAccountOptions
+      .map((account) => {
+        const name = text(account.name, "");
+        const disabled = Boolean(account.disabled) || text(account.status, "active") !== "active";
+        return {
+          value: name,
+          label: name,
+          description: text(account.email, text(account.plan_type, text(account.subscription_title, "暂无账号说明"))),
+          status: disabled ? "已停用" : "可用",
+          tone: disabled ? "danger" as const : "success" as const,
+        };
+      })
+      .filter((option) => option.value),
+  }), [keyAccountOptions]);
   const resetCreditRows = resetCredits ? listAt(resetCredits.details, "credits") : [];
   const mutationPath = (row: JsonObject) => `${config.basePath}/${encodeURIComponent(text(row[config.idField]))}`;
   const accountProvider = props.kind === "codex-accounts" ? "codex" : props.kind === "kiro-accounts" ? "kiro" : null;
@@ -895,6 +924,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         pending={dialogPending}
         error={dialogError}
         fieldOptions={props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "kiro-upstreams" ? dialogFieldOptions : undefined}
+        fieldMultiOptions={props.kind === "codex-groups" || props.kind === "kiro-groups" ? dialogFieldMultiOptions : undefined}
+        wide={props.kind !== "codex-groups" && props.kind !== "kiro-groups"}
         onClose={() => { if (!dialogPending) setDialog(null); }}
         onSubmit={(value) => void executeDialog(value)}
       />

@@ -1432,6 +1432,20 @@
   padding-top: 13px;
 }
 
+.console-multi-picker {
+  border-top: 0;
+  grid-column: 1 / -1;
+  padding-top: 0;
+}
+
+.console-multi-picker legend {
+  margin-bottom: 0;
+}
+
+.console-multi-picker .console-account-picker-head button { margin-left: 0; }
+.console-multi-picker .console-account-picker-head button:first-of-type { margin-left: auto; }
+.console-multi-picker .console-account-picker-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
 .console-account-picker-head {
   align-items: center;
   color: var(--muted-foreground);
@@ -1474,6 +1488,10 @@
 }
 
 .console-account-picker-list > label.disabled { opacity: 0.62; }
+.console-multi-picker .console-account-picker-list > label:has(input:checked) {
+  background: color-mix(in oklch, var(--info) 7%, var(--card));
+  border-color: color-mix(in oklch, var(--info) 38%, var(--border));
+}
 .console-account-picker-list input { min-height: 0; width: auto; }
 .console-account-picker-list label > span:nth-child(2) { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 .console-account-picker-list b,
@@ -2952,6 +2970,8 @@
   .console-account-picker-head { align-items: stretch; flex-direction: column; }
   .console-account-picker-head > label { max-width: none; }
   .console-account-picker-head button { margin-left: 0; }
+  .console-multi-picker .console-account-picker-head button:first-of-type { margin-left: 0; }
+  .console-multi-picker .console-account-picker-list { grid-template-columns: 1fr; }
   .console-mapping-row { grid-template-columns: minmax(0, 1fr) 34px; }
   .console-mapping-row > span { display: none; }
   .console-mapping-row > button { grid-column: 2; grid-row: 1 / span 2; }

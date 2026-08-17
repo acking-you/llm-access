@@ -505,6 +505,8 @@ export function TypedActionDialog(props: {
   pending?: boolean;
   error?: string | null;
   fieldOptions?: Record<string, Array<{ value: string; label: string }>>;
+  fieldMultiOptions?: Record<string, MultiSelectOption[]>;
+  wide?: boolean;
   onClose: () => void;
   onSubmit: (value: JsonValue) => void;
 }) {
@@ -527,7 +529,7 @@ export function TypedActionDialog(props: {
       title={props.title}
       description={props.description}
       onClose={props.onClose}
-      wide
+      wide={props.wide !== false}
       footer={
         <>
           <button type="button" className="ghost" onClick={props.onClose} disabled={props.pending}>
@@ -549,7 +551,7 @@ export function TypedActionDialog(props: {
         {isObject(value) && Object.keys(value).length === 0 ? (
           <InlineNotice tone="info">这个操作不需要填写参数，确认后会直接执行。</InlineNotice>
         ) : (
-          <TypedValueFields value={value} fieldOptions={props.fieldOptions} onChange={setValue} />
+          <TypedValueFields value={value} fieldOptions={props.fieldOptions} fieldMultiOptions={props.fieldMultiOptions} onChange={setValue} />
         )}
         {props.error ? <ErrorNotice error={props.error} /> : null}
       </form>
@@ -714,6 +716,80 @@ function nullableNumberField(key: string): boolean {
   ].includes(key);
 }
 
+export interface MultiSelectOption {
+  value: string;
+  label: string;
+  description?: string;
+  status?: string;
+  tone?: Tone;
+}
+
+function MultiSelectField(props: {
+  label: string;
+  options: MultiSelectOption[];
+  value: string[];
+  onChange: (value: string[]) => void;
+}) {
+  const [search, setSearch] = useState("");
+  const selected = new Set(props.value);
+  const knownValues = new Set(props.options.map((option) => option.value));
+  const options = [
+    ...props.options,
+    ...props.value
+      .filter((value) => !knownValues.has(value))
+      .map((value) => ({
+        value,
+        label: value,
+        description: "当前账号池中不存在，取消选择后将从账号组移除。",
+        status: "已失联",
+        tone: "danger" as Tone,
+      })),
+  ];
+  const query = search.trim().toLowerCase();
+  const filtered = options.filter((option) => (
+    `${option.label} ${option.value} ${option.description ?? ""}`.toLowerCase().includes(query)
+  ));
+  const visibleValues = filtered.map((option) => option.value);
+  const hasUnselectedVisible = visibleValues.some((value) => !selected.has(value));
+
+  const toggleVisible = () => {
+    if (hasUnselectedVisible) {
+      props.onChange([...new Set([...props.value, ...visibleValues])]);
+      return;
+    }
+    const visible = new Set(visibleValues);
+    props.onChange(props.value.filter((value) => !visible.has(value)));
+  };
+
+  return (
+    <fieldset className="console-typed-fieldset console-account-picker console-multi-picker">
+      <legend>{props.label}</legend>
+      <div className="console-account-picker-head">
+        <label><Search size={14} /><input value={search} placeholder="搜索账号或 Email" onChange={(event) => setSearch(event.target.value)} /></label>
+        <span>{props.value.length === 0 ? "尚未选择账号" : `已选择 ${props.value.length} 个账号`}</span>
+        {filtered.length > 0 ? <button type="button" className="ghost" onClick={toggleVisible}>{hasUnselectedVisible ? "全选当前结果" : "取消当前结果"}</button> : null}
+        {props.value.length > 0 ? <button type="button" className="ghost" onClick={() => props.onChange([])}>清空</button> : null}
+      </div>
+      <div className="console-account-picker-list">
+        {filtered.map((option) => (
+          <label key={option.value}>
+            <input
+              type="checkbox"
+              checked={selected.has(option.value)}
+              onChange={(event) => props.onChange(event.target.checked
+                ? [...props.value, option.value]
+                : props.value.filter((value) => value !== option.value))}
+            />
+            <span><b>{option.label}</b><small>{option.description || option.value}</small></span>
+            {option.status ? <Pill tone={option.tone ?? "neutral"}>{option.status}</Pill> : null}
+          </label>
+        ))}
+        {filtered.length === 0 ? <div className="console-compact-empty">没有匹配的账号。</div> : null}
+      </div>
+    </fieldset>
+  );
+}
+
 function VisualMapField(props: { label: string; value: JsonObject; onChange: (value: JsonObject) => void }) {
   const [rows, setRows] = useState<Array<[string, JsonValue]>>(() => Object.entries(props.value));
 
@@ -810,7 +886,7 @@ function StructuredJsonField(props: { label: string; value: JsonValue; onChange:
   );
 }
 
-function TypedValueFields(props: { value: JsonValue; rootKey?: string; fieldOptions?: Record<string, Array<{ value: string; label: string }>>; onChange: (value: JsonValue) => void }) {
+function TypedValueFields(props: { value: JsonValue; rootKey?: string; fieldOptions?: Record<string, Array<{ value: string; label: string }>>; fieldMultiOptions?: Record<string, MultiSelectOption[]>; onChange: (value: JsonValue) => void }) {
   const render = (value: JsonValue, path: Array<string | number>, key: string): ReactNode => {
     const set = (next: JsonValue) => props.onChange(updateNested(props.value, path, next));
     if (key === "auth_json") {
@@ -830,6 +906,10 @@ function TypedValueFields(props: { value: JsonValue; rootKey?: string; fieldOpti
       );
     }
     if (Array.isArray(value)) {
+      const multiOptions = props.fieldMultiOptions?.[key];
+      if (multiOptions && value.every((item) => typeof item === "string")) {
+        return <MultiSelectField key={path.join(".")} label={fieldLabel(key)} options={multiOptions} value={value} onChange={set} />;
+      }
       const itemTemplate = collectionItemTemplate(key, value);
       if (itemTemplate) {
         return (
@@ -900,6 +980,7 @@ export function StructuredValueEditor(props: {
   value: JsonValue;
   rootKey?: string;
   fieldOptions?: Record<string, Array<{ value: string; label: string }>>;
+  fieldMultiOptions?: Record<string, MultiSelectOption[]>;
   onChange: (value: JsonValue) => void;
 }) {
   return <div className="console-structured-editor"><TypedValueFields {...props} /></div>;
