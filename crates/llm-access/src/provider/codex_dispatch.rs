@@ -37,7 +37,7 @@ use llm_access_codex::{
 use llm_access_core::{
     moderation::normalize_moderation_text,
     store::{
-        is_terminal_codex_auth_error, AuthenticatedKey, NewModerationBannedSession,
+        is_terminal_codex_auth_error, AuthenticatedKey, ControlStore, NewModerationBannedSession,
         ProviderCodexRoute, MODERATION_UPSTREAM_POLICY_HASH_PREFIX,
     },
 };
@@ -85,7 +85,7 @@ use super::{
     CodexCompletedResponseContext, CodexPreflightFailureRecord, CodexSessionAffinity,
     CodexStreamContext, CodexStreamRecordGuard, CodexUpstreamResponseContext,
     CodexUpstreamResponseParts, LimitPermit, ProviderDispatchDeps, ProviderUsageMetadata,
-    RpmLimitRejection, StreamRecordState, MAX_PROVIDER_PROXY_BODY_BYTES,
+    RpmLimitRejection, StreamRecordState,
 };
 use crate::{
     codex_refresh,
@@ -200,31 +200,33 @@ pub async fn dispatch_codex_proxy(
 
     normalize_codex_rpm_limits(&mut routes);
 
+    let max_request_body_bytes = runtime_config.max_request_body_bytes;
     let body_read_started = Instant::now();
-    let body = match to_bytes(request.into_body(), MAX_PROVIDER_PROXY_BODY_BYTES).await {
+    if let Some(declared_len) = super::declared_http_content_length(&request_headers) {
+        if declared_len > u64::try_from(max_request_body_bytes).unwrap_or(u64::MAX) {
+            usage_meta = usage_meta.with_declared_request_body(
+                declared_len,
+                clamp_duration_ms(body_read_started.elapsed()),
+            );
+            return reject_codex_request_body_too_large(
+                control_store.as_ref(),
+                &key,
+                &gateway_path,
+                &mut usage_meta,
+            )
+            .await;
+        }
+    }
+    let body = match to_bytes(request.into_body(), max_request_body_bytes).await {
         Ok(body) => body,
         Err(_) => {
-            let message = "request body is too large";
-            capture_error_message(&mut usage_meta, message);
-            usage_meta.capture_error_class("invalid_request");
-            capture_error_body(
-                &mut usage_meta,
-                &codex_surface_error_body(&gateway_path, StatusCode::BAD_REQUEST, message),
-            );
-            record_codex_preflight_failure(CodexPreflightFailureRecord {
-                control_store: control_store.as_ref(),
-                key: &key,
-                endpoint: &gateway_path,
-                model: None,
-                status: StatusCode::BAD_REQUEST,
-                meta: &mut usage_meta,
-            })
-            .await;
-            return codex_surface_error_response(
+            return reject_codex_request_body_too_large(
+                control_store.as_ref(),
+                &key,
                 &gateway_path,
-                StatusCode::BAD_REQUEST,
-                "request body is too large",
-            );
+                &mut usage_meta,
+            )
+            .await;
         },
     };
     usage_meta =
@@ -239,7 +241,7 @@ pub async fn dispatch_codex_proxy(
         method,
         &request_headers,
         body.clone(),
-        MAX_PROVIDER_PROXY_BODY_BYTES,
+        max_request_body_bytes,
         CodexRequestPolicy {
             client_version: &runtime_config.client_version,
             responses_lite_enabled: key.codex_responses_lite_enabled,
@@ -1884,6 +1886,31 @@ fn classify_codex_upstream_outcome(
         error,
         ctx,
     }
+}
+
+async fn reject_codex_request_body_too_large(
+    control_store: &dyn ControlStore,
+    key: &AuthenticatedKey,
+    gateway_path: &str,
+    usage_meta: &mut ProviderUsageMetadata,
+) -> Response {
+    let message = "request body is too large";
+    capture_error_message(usage_meta, message);
+    usage_meta.capture_error_class("invalid_request");
+    capture_error_body(
+        usage_meta,
+        &codex_surface_error_body(gateway_path, StatusCode::BAD_REQUEST, message),
+    );
+    record_codex_preflight_failure(CodexPreflightFailureRecord {
+        control_store,
+        key,
+        endpoint: gateway_path,
+        model: None,
+        status: StatusCode::BAD_REQUEST,
+        meta: usage_meta,
+    })
+    .await;
+    codex_surface_error_response(gateway_path, StatusCode::BAD_REQUEST, message)
 }
 
 /// Collapses an outcome to a client `Response` for terminal paths that cannot

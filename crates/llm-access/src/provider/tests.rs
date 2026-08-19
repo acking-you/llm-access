@@ -9085,6 +9085,112 @@ async fn codex_models_fetches_upstream_with_runtime_client_version() {
     assert_eq!(requests[0].body["version_header"], "0.125.0");
 }
 
+#[test]
+fn declared_http_content_length_parses_positive_values() {
+    let mut headers = HeaderMap::new();
+    assert_eq!(super::declared_http_content_length(&headers), None);
+    headers.insert(header::CONTENT_LENGTH, "2048".parse().expect("header"));
+    assert_eq!(super::declared_http_content_length(&headers), Some(2048));
+    headers.insert(header::CONTENT_LENGTH, " 4096 ".parse().expect("header"));
+    assert_eq!(super::declared_http_content_length(&headers), Some(4096));
+    headers.insert(header::CONTENT_LENGTH, "nope".parse().expect("header"));
+    assert_eq!(super::declared_http_content_length(&headers), None);
+}
+
+#[test]
+fn resolve_max_request_body_bytes_keeps_configured_limit() {
+    assert_eq!(super::resolve_max_request_body_bytes(0), 1);
+    assert_eq!(super::resolve_max_request_body_bytes(1024), 1024);
+    assert_eq!(super::resolve_max_request_body_bytes(8 * 1024 * 1024), 8 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn codex_dispatch_rejects_declared_content_length_before_reading_body() {
+    let store = Arc::new(RecordingControlStore::default());
+    let config = AdminRuntimeConfig {
+        max_request_body_bytes: 1024,
+        ..AdminRuntimeConfig::default()
+    };
+    let state = super::ProviderState::new_with_config_store(
+        store.clone(),
+        static_codex_route_store(),
+        Arc::new(StaticAdminConfigStore {
+            config,
+        }),
+    );
+    let response = super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header(header::AUTHORIZATION, "Bearer codex-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, "2048")
+            .body(Body::from("x"))
+            .expect("request"),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    let body = String::from_utf8(body.to_vec()).expect("utf8 response");
+    assert!(body.contains("request body is too large"), "body: {body}");
+
+    wait_for_usage_event_count(store.as_ref(), 1).await;
+    let events = store.usage_events.lock().expect("usage events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].status_code, i64::from(StatusCode::BAD_REQUEST.as_u16()));
+    assert_eq!(events[0].error_class.as_deref(), Some("invalid_request"));
+    assert_eq!(events[0].error_message.as_deref(), Some("request body is too large"));
+    assert_eq!(events[0].request_body_bytes, Some(2048));
+    assert!(events[0].upstream_request_body_json.is_none());
+}
+
+#[tokio::test]
+async fn codex_dispatch_rejects_unread_stream_once_configured_limit_is_exceeded() {
+    let store = Arc::new(RecordingControlStore::default());
+    let config = AdminRuntimeConfig {
+        max_request_body_bytes: 1024,
+        ..AdminRuntimeConfig::default()
+    };
+    let state = super::ProviderState::new_with_config_store(
+        store.clone(),
+        static_codex_route_store(),
+        Arc::new(StaticAdminConfigStore {
+            config,
+        }),
+    );
+    let oversized = vec![b'x'; 2048];
+    let response = super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::AUTHORIZATION, "Bearer codex-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from_stream(futures_util::stream::iter([Ok::<_, std::io::Error>(
+                axum::body::Bytes::from(oversized),
+            )])))
+            .expect("request"),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    let body = String::from_utf8(body.to_vec()).expect("utf8 response");
+    assert!(body.contains("request body is too large"), "body: {body}");
+
+    wait_for_usage_event_count(store.as_ref(), 1).await;
+    let events = store.usage_events.lock().expect("usage events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].error_class.as_deref(), Some("invalid_request"));
+    assert_eq!(events[0].error_message.as_deref(), Some("request body is too large"));
+}
+
 #[tokio::test]
 async fn kiro_models_fetches_local_catalog_on_root_models_route() {
     let state = super::ProviderState::new(Arc::new(TestStore), empty_route_store());

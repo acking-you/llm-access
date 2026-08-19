@@ -24,6 +24,13 @@ interface FieldMetadata {
 }
 
 const FIELD_METADATA: Record<string, FieldMetadata> = {
+  max_request_body_bytes: {
+    label: "请求体上限（bytes）",
+    description: "Codex 在读 body 前先看 Content-Length；超限直接 400，不再缓冲整包。无 Content-Length 时按流式读取同样截断。",
+    min: 1024,
+    max: 256 * 1024 * 1024,
+    step: 1024,
+  },
   kiro_upstream_headers_timeout_ms: {
     label: "上游响应头超时（ms）",
     description: "仅限制等待 Kiro HTTP headers；headers 到达后的流式输出不受影响。",

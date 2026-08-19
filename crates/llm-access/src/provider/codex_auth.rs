@@ -107,6 +107,9 @@ pub async fn load_codex_dispatch_runtime_config(
             account_attempt_limit: resolve_codex_account_attempt_limit(
                 config.account_failure_retry_limit,
             ),
+            max_request_body_bytes: super::resolve_max_request_body_bytes(
+                config.max_request_body_bytes,
+            ),
             affinity: CodexAffinityRuntimeConfig::from_admin_config(&config),
         }),
         Err(_) => {

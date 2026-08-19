@@ -157,6 +157,12 @@ impl ProviderUsageMetadata {
         self
     }
 
+    pub(super) fn with_declared_request_body(mut self, declared_len: u64, read_ms: i64) -> Self {
+        self.request_body_bytes = Some(i64::try_from(declared_len).unwrap_or(i64::MAX));
+        self.request_body_read_ms = Some(read_ms);
+        self
+    }
+
     pub(super) fn mark_pre_handler_done(&mut self, parse_ms: i64) {
         self.request_json_parse_ms = Some(parse_ms);
         self.pre_handler_ms = Some(self.elapsed_ms());

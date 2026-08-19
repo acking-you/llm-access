@@ -48,7 +48,7 @@ use async_trait::async_trait;
 use axum::http::Method;
 use axum::{
     body::{Body, Bytes},
-    http::{Request, StatusCode},
+    http::{header, HeaderMap, Request, StatusCode},
     response::Response,
 };
 pub(crate) use client::anthropic_upstream_client;
@@ -155,7 +155,21 @@ const MAX_PROVIDER_CLIENT_POOL_MAX_IDLE_PER_HOST: usize = 16;
 struct CodexDispatchRuntimeConfig {
     client_version: String,
     account_attempt_limit: usize,
+    max_request_body_bytes: usize,
     affinity: CodexAffinityRuntimeConfig,
+}
+
+fn declared_http_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse().ok())
+}
+
+fn resolve_max_request_body_bytes(configured: u64) -> usize {
+    usize::try_from(configured).unwrap_or(usize::MAX).max(1)
 }
 
 #[derive(Clone)]
