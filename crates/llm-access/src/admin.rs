@@ -1213,15 +1213,13 @@ pub(crate) async fn patch_admin_kiro_model(
         },
         None => current.target_model_id.clone(),
     };
-    let system_prompt = if request.clear_system_prompt {
-        None
-    } else if request.system_prompt.is_some() {
-        match normalize_admin_kiro_system_prompt(request.system_prompt) {
-            Ok(value) => value,
-            Err(err) => return err.into_response(),
-        }
-    } else {
-        current.system_prompt.clone()
+    let system_prompt = match next_admin_kiro_system_prompt(
+        current.system_prompt.clone(),
+        request.system_prompt,
+        request.clear_system_prompt,
+    ) {
+        Ok(value) => value,
+        Err(err) => return err.into_response(),
     };
     let enabled = request.enabled.unwrap_or(current.enabled);
     let subtract_system_prompt_tokens = request
@@ -1375,6 +1373,20 @@ fn normalize_admin_kiro_system_prompt(
         return Err(bad_request("Kiro model system prompt exceeds 1 MiB"));
     }
     Ok(value)
+}
+
+fn next_admin_kiro_system_prompt(
+    current: Option<String>,
+    requested: Option<String>,
+    clear: bool,
+) -> Result<Option<String>, AdminHttpError> {
+    if clear {
+        return Ok(None);
+    }
+    if requested.as_ref().is_some_and(|prompt| !prompt.is_empty()) {
+        return normalize_admin_kiro_system_prompt(requested);
+    }
+    Ok(current)
 }
 
 fn default_true() -> bool {

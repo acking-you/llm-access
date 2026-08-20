@@ -49,6 +49,27 @@ fn normalize_model_token_price_rejects_whitespace_in_model_id() {
 }
 
 #[test]
+fn next_admin_kiro_system_prompt_keeps_current_when_blank() {
+    let current = Some("keep me".to_string());
+    assert_eq!(next_admin_kiro_system_prompt(current.clone(), None, false).expect("omit"), current);
+    assert_eq!(
+        next_admin_kiro_system_prompt(current.clone(), Some(String::new()), false)
+            .expect("empty string"),
+        current
+    );
+    assert_eq!(
+        next_admin_kiro_system_prompt(current.clone(), Some("  new prompt  ".to_string()), false)
+            .expect("replacement")
+            .as_deref(),
+        Some("  new prompt  ")
+    );
+    assert_eq!(
+        next_admin_kiro_system_prompt(current, Some("ignore me".to_string()), true).expect("clear"),
+        None
+    );
+}
+
+#[test]
 fn reset_credit_actor_fingerprint_never_contains_admin_secret() {
     let mut headers = HeaderMap::new();
     headers.insert("x-admin-token", header::HeaderValue::from_static("top-secret-admin"));

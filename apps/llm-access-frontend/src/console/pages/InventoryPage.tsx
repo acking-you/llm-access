@@ -329,6 +329,21 @@ function configsPlaceholderGroups(): Column[] {
   ];
 }
 
+function sanitizeMutationBody(path: string, method: "POST" | "PATCH", body: JsonValue): JsonValue {
+  if (method !== "PATCH" || !path.includes("/admin/kiro-gateway/models/") || !isObject(body)) {
+    return body;
+  }
+  if (body.clear_system_prompt === true) {
+    return body;
+  }
+  if (typeof body.system_prompt === "string" && body.system_prompt.trim() === "") {
+    const rest = { ...body };
+    delete rest.system_prompt;
+    return rest;
+  }
+  return body;
+}
+
 function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
   if (kind === "codex-keys" || kind === "kiro-keys") {
     return {
@@ -374,7 +389,15 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
     return { name: row.name ?? "", account_names: row.account_names ?? [] };
   }
   if (kind === "kiro-models") {
-    return { display_name: row.display_name ?? "", target_model_id: row.target_model_id ?? "", system_prompt: "", clear_system_prompt: false, subtract_system_prompt_tokens: row.subtract_system_prompt_tokens ?? false, system_prompt_token_offset: numberValue(row.system_prompt_token_offset, 5000), enabled: row.enabled ?? true };
+    return {
+      display_name: row.display_name ?? "",
+      target_model_id: row.target_model_id ?? "",
+      system_prompt: typeof row.system_prompt === "string" ? row.system_prompt : "",
+      clear_system_prompt: false,
+      subtract_system_prompt_tokens: row.subtract_system_prompt_tokens ?? false,
+      system_prompt_token_offset: numberValue(row.system_prompt_token_offset, 5000),
+      enabled: row.enabled ?? true,
+    };
   }
   if (kind === "kiro-upstreams") {
     return {
@@ -594,12 +617,35 @@ export function InventoryPage(props: { kind: InventoryKind }) {
     [config.columns, keyAccountOptions, keyGroupOptions, props.kind],
   );
 
+  const openPatchDialog = async (row: JsonObject) => {
+    let templateRow = row;
+    if (props.kind === "kiro-models") {
+      setError(null);
+      try {
+        templateRow = await gatewayApi.model(text(row.model_id));
+      } catch (loadError) {
+        setError(loadError instanceof Error ? loadError.message : String(loadError));
+        return;
+      }
+    }
+    setDialog({
+      title: `配置 ${text(row[config.idField])}`,
+      description: props.kind === "kiro-models"
+        ? "已回填当前服务端配置。System Prompt 留空且不勾选清空时，会保留现有内容。"
+        : "当前服务端配置已经逐项回填，直接修改需要调整的字段。",
+      path: mutationPath(row),
+      method: "PATCH",
+      template: patchTemplate(props.kind, templateRow),
+    });
+  };
+
   const executeDialog = async (body: JsonValue) => {
     if (!dialog) return;
     setDialogPending(true);
     setDialogError(null);
     try {
-      const result = await gatewayApi.mutate(dialog.path, dialog.method, body);
+      const payload = sanitizeMutationBody(dialog.path, dialog.method, body);
+      const result = await gatewayApi.mutate(dialog.path, dialog.method, payload);
       setDialog(null);
       setMutationResult(result);
       await load();
@@ -698,7 +744,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         </button>
       ))}
       {config.patchable && props.kind !== "codex-accounts" && props.kind !== "kiro-accounts" ? (
-        <button type="button" className="icon-btn ghost" title="配置" aria-label="配置" onClick={() => keyProvider ? setSelected(row) : setDialog({ title: `配置 ${text(row[config.idField])}`, description: "当前服务端配置已经逐项回填，直接修改需要调整的字段。", path: mutationPath(row), method: "PATCH", template: patchTemplate(props.kind, row) })}>
+        <button type="button" className="icon-btn ghost" title="配置" aria-label="配置" onClick={() => keyProvider ? setSelected(row) : void openPatchDialog(row)}>
           <Pencil size={15} />
         </button>
       ) : null}

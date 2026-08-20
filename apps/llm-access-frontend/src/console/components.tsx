@@ -1073,7 +1073,7 @@ function TypedValueFields(props: { value: JsonValue; initialValue?: JsonValue; r
       <label className={`console-form-field ${multiline ? "wide" : ""}`} key={path.join(".")}>
         <span>{fieldLabel(key)}</span>
         {multiline ? <textarea className="console-code-editor compact" value={text(value, "")} onChange={(event) => set(event.target.value)} /> : <input type="text" value={text(value, "")} onChange={(event) => set(event.target.value === "" && value === null ? null : event.target.value)} />}
-        {value === null ? <small>留空表示不设置。</small> : null}
+        {key === "system_prompt" ? <small>留空且不勾选「清空 System Prompt」时，会保留现有内容。</small> : value === null ? <small>留空表示不设置。</small> : null}
       </label>
     );
   };
