@@ -50,6 +50,7 @@ tokio-rustls = "0.26"
 tokio-tungstenite = { version = "0.28", features = ["proxy", "rustls-tls-native-roots"] }
 tower-http = { workspace = true }
 tracing = { workspace = true }
+tungstenite = { version = "0.27", features = ["deflate"] }
 url = "2.5"
 uuid = { version = "1.18", features = ["v4"] }
 

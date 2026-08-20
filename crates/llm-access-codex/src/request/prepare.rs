@@ -13,7 +13,7 @@ use axum::{
     http::{header, Method},
 };
 use http::HeaderMap;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::{
     chat_completions::adapt_openai_chat_completions_request,
@@ -422,7 +422,34 @@ pub fn prepare_responses_websocket_request(
     validate_native_responses_request("/v1/responses", root)?;
     validate_responses_media_urls(root)?;
     validate_responses_context_window(root, Some(trusted_model_profile))?;
+    set_responses_websocket_lite_metadata(root, use_responses_lite)?;
     Ok(use_responses_lite)
+}
+
+const RESPONSES_LITE_WEBSOCKET_METADATA_KEY: &str =
+    "ws_request_header_x_openai_internal_codex_responses_lite";
+
+fn set_responses_websocket_lite_metadata(
+    root: &mut Map<String, Value>,
+    use_responses_lite: bool,
+) -> CodexGatewayResult<()> {
+    if !use_responses_lite && !root.contains_key("client_metadata") {
+        return Ok(());
+    }
+    let client_metadata = root
+        .entry("client_metadata".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| bad_request("responses client_metadata must be an object"))?;
+    if use_responses_lite {
+        client_metadata.insert(
+            RESPONSES_LITE_WEBSOCKET_METADATA_KEY.to_string(),
+            Value::String("true".to_string()),
+        );
+    } else {
+        client_metadata.remove(RESPONSES_LITE_WEBSOCKET_METADATA_KEY);
+    }
+    Ok(())
 }
 
 fn is_responses_prompt_path(gateway_path: &str) -> bool {

@@ -671,7 +671,15 @@ pub fn validate_responses_media_urls(root: &Map<String, Value>) -> CodexGatewayR
     visit(&Value::Object(root.clone()), "$")
 }
 
-/// Apply the byte-based context estimate used by current Codex before routing.
+/// Apply the byte-based absolute context ceiling used by current Codex before
+/// routing.
+///
+/// `context_window` is the model's default client-side compaction window, while
+/// `max_context_window` is the largest supported explicit override. The gateway
+/// cannot observe a client's local override, so rejecting against the default
+/// would incorrectly block valid long-context requests before they reach the
+/// upstream. Keep the default in the public catalog, but enforce the absolute
+/// maximum here.
 pub fn validate_responses_context_window(
     root: &Map<String, Value>,
     profile: Option<&CodexModelTransportProfile>,
@@ -679,7 +687,7 @@ pub fn validate_responses_context_window(
     let Some(profile) = profile else {
         return Ok(());
     };
-    let Some(context_window) = profile.context_window else {
+    let Some(context_window) = profile.max_context_window.or(profile.context_window) else {
         return Ok(());
     };
     let context_window =
@@ -858,4 +866,39 @@ fn retain_native_compact_fields(root: &mut Map<String, Value>) {
                 | "stream_options"
         )
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_context_validation_uses_the_model_maximum_override() {
+        let profile = codex_model_transport_profile("gpt-5.6-sol")
+            .expect("bundled catalog should parse")
+            .expect("GPT-5.6 Sol profile should exist");
+        assert_eq!(profile.context_window, Some(272_000));
+        assert_eq!(profile.max_context_window, Some(872_000));
+
+        let accepted = json!({
+            "model": "gpt-5.6-sol",
+            "input": "x".repeat(1_200_000),
+        });
+        validate_responses_context_window(
+            accepted.as_object().expect("request object"),
+            Some(profile),
+        )
+        .expect("roughly 300k tokens should be below the maximum override");
+
+        let rejected = json!({
+            "model": "gpt-5.6-sol",
+            "input": "x".repeat(3_400_000),
+        });
+        let error = validate_responses_context_window(
+            rejected.as_object().expect("request object"),
+            Some(profile),
+        )
+        .expect_err("roughly 850k tokens should exceed the effective maximum");
+        assert!(error.message.contains("828400-token context window"));
+    }
 }

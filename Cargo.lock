@@ -2299,6 +2299,7 @@ dependencies = [
  "tower",
  "tower-http 0.5.2",
  "tracing",
+ "tungstenite 0.27.0",
  "url",
  "uuid",
 ]
@@ -4649,6 +4650,7 @@ source = "git+https://github.com/openai-oss-forks/tungstenite-rs?rev=4fffad30fe3
 dependencies = [
  "bytes",
  "data-encoding",
+ "flate2",
  "headers",
  "http",
  "httparse",

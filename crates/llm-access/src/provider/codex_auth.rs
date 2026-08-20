@@ -237,12 +237,12 @@ pub(super) fn codex_websocket_upstream_headers(
     );
     insert("version", codex_client_version.to_string());
     if responses_protocol {
-        if let Some(value) = prepared.and_then(codex_routing_hint) {
+        if let Some(value) = prepared
+            .and_then(codex_routing_hint)
+            .or_else(|| header_value(request_headers, "x-codex-routing-hint"))
+        {
             insert("x-codex-routing-hint", value);
         }
-    }
-    if responses_protocol && prepared.is_some_and(|request| request.use_responses_lite) {
-        insert("x-openai-internal-codex-responses-lite", "true".to_string());
     }
     let session_headers = resolve_codex_upstream_session_headers(request_headers, prepared);
     if let Some(value) = session_headers.session_id {
@@ -709,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn websocket_headers_include_lite_identity_from_prepared_request() {
+    fn websocket_headers_use_per_request_lite_metadata_and_prepared_routing_hint() {
         let headers = HeaderMap::new();
         let prepared =
             llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
@@ -740,17 +740,40 @@ mod tests {
         let upstream =
             codex_websocket_upstream_headers(&headers, &auth, "0.146.0", true, Some(&prepared));
 
-        assert_eq!(
-            upstream
-                .get("x-openai-internal-codex-responses-lite")
-                .and_then(|value| value.to_str().ok()),
-            Some("true")
-        );
+        assert!(upstream
+            .get("x-openai-internal-codex-responses-lite")
+            .is_none());
         assert_eq!(
             upstream
                 .get("x-codex-routing-hint")
                 .and_then(|value| value.to_str().ok()),
             Some("model=gpt-5.6-terra;tier=priority")
+        );
+    }
+
+    #[test]
+    fn websocket_preconnect_preserves_the_clients_routing_hint() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-codex-routing-hint",
+            "model=gpt-5.6-sol;tier=priority"
+                .parse()
+                .expect("routing hint"),
+        );
+        let auth = CodexAuthSnapshot {
+            access_token: "token".to_string(),
+            account_id: Some("account".to_string()),
+            installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
+            is_fedramp_account: false,
+        };
+
+        let upstream = codex_websocket_upstream_headers(&headers, &auth, "0.146.0", true, None);
+
+        assert_eq!(
+            upstream
+                .get("x-codex-routing-hint")
+                .and_then(|value| value.to_str().ok()),
+            Some("model=gpt-5.6-sol;tier=priority")
         );
     }
 }

@@ -16,7 +16,7 @@ use crate::{
 const GATEWAY_MODELS_OWNER: &str = "static-flow";
 const DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT: u64 = 95;
 // Pinned from openai/codex main at
-// 85fc4def358b7df21883e72ae8dda43a0f572f32.
+// 4f38432d8709bb5f46eca72e9f372cbe2967fefc.
 const BUNDLED_CODEX_MODELS_JSON: &str = include_str!("../codex_models.json");
 static DEFAULT_PUBLIC_MODEL_CATALOG: LazyLock<Result<Value, String>> = LazyLock::new(|| {
     let catalog = serde_json::from_str(BUNDLED_CODEX_MODELS_JSON).map_err(|err| err.to_string())?;
@@ -737,6 +737,8 @@ mod tests {
             assert!(profile.base_instructions.starts_with("You are Codex"));
             assert!(!profile.base_instructions.contains(PERSONALITY_PLACEHOLDER));
             assert_eq!(profile.effective_context_window_percent, 95);
+            assert_eq!(profile.context_window, Some(272_000));
+            assert_eq!(profile.max_context_window, Some(872_000));
         }
     }
 

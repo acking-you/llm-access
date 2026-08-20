@@ -10,7 +10,7 @@ use anyhow::{anyhow, Context};
 use axum::{
     body::Bytes,
     extract::ws::{Message as DownstreamMessage, WebSocket, WebSocketUpgrade},
-    http::{HeaderMap, Method, StatusCode, Uri},
+    http::{header, HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -34,14 +34,15 @@ use tokio::{
 };
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::{
-    client_async_tls_with_config,
-    proxy::connect_via_proxy,
-    tungstenite::{
-        client::IntoClientRequest,
-        protocol::{Message as UpstreamMessage, WebSocketConfig},
-        proxy::ProxyConfig,
-    },
-    Connector, MaybeTlsStream, WebSocketStream,
+    client_async_tls_with_config, proxy::connect_via_proxy, Connector, MaybeTlsStream,
+    WebSocketStream,
+};
+use tungstenite::{
+    client::IntoClientRequest,
+    extensions::{compression::deflate::DeflateConfig, ExtensionsConfig},
+    protocol::{Message as UpstreamMessage, WebSocketConfig},
+    proxy::ProxyConfig,
+    Error as WebSocketError,
 };
 
 use super::{
@@ -84,6 +85,34 @@ trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T> AsyncIo for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 type BoxIo = Box<dyn AsyncIo>;
 type UpstreamSocket = WebSocketStream<MaybeTlsStream<BoxIo>>;
+
+struct ConnectedUpstream {
+    socket: UpstreamSocket,
+    response_headers: HeaderMap,
+}
+
+#[derive(Debug)]
+struct UpstreamConnectFailure {
+    status: Option<StatusCode>,
+    headers: HeaderMap,
+    body: Option<Vec<u8>>,
+    message: String,
+}
+
+impl UpstreamConnectFailure {
+    fn transport(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            headers: HeaderMap::new(),
+            body: None,
+            message: message.into(),
+        }
+    }
+
+    fn is_auth_failure(&self) -> bool {
+        matches!(self.status, Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN))
+    }
+}
 
 struct PendingWebsocketUsage {
     prepared: PreparedGatewayRequest,
@@ -138,6 +167,11 @@ pub async fn codex_websocket_entry(
                 .into_response();
         },
     };
+    let runtime_config =
+        match load_codex_dispatch_runtime_config(state.admin_config_store.as_ref()).await {
+            Ok(config) => config,
+            Err(response) => return response,
+        };
     let key_permit = match try_acquire_key_permit(
         &state.request_limiter,
         &key,
@@ -152,12 +186,30 @@ pub async fn codex_websocket_entry(
     };
     let limit_ids_by_account = HashMap::new();
     let failed_accounts = HashSet::new();
+    let preferred_account = if upstream_path == "/v1/responses" {
+        let handshake_session = resolve_codex_session(&headers);
+        build_codex_affinity_id(
+            &key.key_id,
+            handshake_session
+                .as_ref()
+                .map(|session| session.id.as_str()),
+            handshake_session.as_ref().map(|session| session.source),
+        )
+        .as_ref()
+        .and_then(|affinity_id| {
+            state
+                .codex_session_affinity
+                .lookup(affinity_id, &runtime_config.affinity)
+        })
+    } else {
+        None
+    };
     let (route, account_permit, _) = match select_codex_route_with_account_permit(
         &state.request_limiter,
         &state.codex_account_cooldowns,
         &routes,
         &failed_accounts,
-        None,
+        preferred_account.as_deref(),
         None,
         CodexRouteSelectionContext {
             endpoint: &upstream_path,
@@ -186,11 +238,6 @@ pub async fn codex_websocket_entry(
                     .into_response();
             },
         };
-    let runtime_config =
-        match load_codex_dispatch_runtime_config(state.admin_config_store.as_ref()).await {
-            Ok(config) => config,
-            Err(response) => return response,
-        };
     let query = uri
         .query()
         .map(|value| format!("?{value}"))
@@ -206,25 +253,31 @@ pub async fn codex_websocket_entry(
         },
     };
     let responses_protocol = upstream_path == "/v1/responses";
-    let upstream = if responses_protocol {
-        None
-    } else {
-        let upstream_headers = codex_websocket_upstream_headers(
-            &headers,
-            &auth,
-            &runtime_config.client_version,
-            responses_protocol,
-            None,
-        );
-        match connect_upstream(&upstream_url, upstream_headers, route.proxy.as_ref()).await {
-            Ok(upstream) => Some(upstream),
-            Err(err) => {
-                tracing::warn!(account = %route.account_name, error = %err, "codex websocket upstream handshake failed");
-                return (StatusCode::BAD_GATEWAY, "codex websocket upstream handshake failed")
-                    .into_response();
-            },
-        }
+    let (upstream, auth) = match connect_upstream_with_auth_recovery(
+        &upstream_url,
+        &headers,
+        &route,
+        route_store.as_ref(),
+        &runtime_config.client_version,
+        responses_protocol,
+        None,
+        auth,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(failure) => {
+            tracing::warn!(
+                account = %route.account_name,
+                status = failure.status.map(|status| status.as_u16()),
+                error = %failure.message,
+                "codex websocket upstream handshake failed"
+            );
+            return upstream_connect_failure_response(failure);
+        },
     };
+    let upstream_response_headers = upstream.response_headers;
+    let upstream = upstream.socket;
 
     let rpm_limiter = Arc::clone(&state.rpm_limiter);
     let activity = Arc::clone(&state.request_activity);
@@ -237,7 +290,8 @@ pub async fn codex_websocket_entry(
     let cpa_caller_credential = secret;
     let usage_headers = headers;
     let usage_uri = uri;
-    ws.max_message_size(MAX_WEBSOCKET_MESSAGE_BYTES)
+    let mut response = ws
+        .max_message_size(MAX_WEBSOCKET_MESSAGE_BYTES)
         .max_frame_size(MAX_WEBSOCKET_MESSAGE_BYTES)
         .on_upgrade(move |downstream| async move {
             let _activity_guard = activity.start(&key.key_id);
@@ -267,7 +321,9 @@ pub async fn codex_websocket_entry(
                 account_permit,
             )
             .await;
-        })
+        });
+    copy_upstream_websocket_headers(response.headers_mut(), &upstream_response_headers, false);
+    response
 }
 
 fn normalized_websocket_path(path: &str) -> Option<String> {
@@ -314,39 +370,172 @@ async fn connect_upstream(
     url: &str,
     headers: HeaderMap,
     proxy: Option<&ProviderProxyConfig>,
-) -> anyhow::Result<UpstreamSocket> {
-    let mut request = url
-        .into_client_request()
-        .context("build websocket handshake request")?;
+) -> Result<ConnectedUpstream, UpstreamConnectFailure> {
+    let mut request = url.into_client_request().map_err(|err| {
+        UpstreamConnectFailure::transport(format!("build websocket handshake request: {err}"))
+    })?;
     request.headers_mut().extend(headers);
-    let target = url::Url::parse(url).context("parse websocket target")?;
+    let target = url::Url::parse(url).map_err(|err| {
+        UpstreamConnectFailure::transport(format!("parse websocket target: {err}"))
+    })?;
     let host = target
         .host_str()
-        .ok_or_else(|| anyhow!("websocket target has no host"))?;
+        .ok_or_else(|| UpstreamConnectFailure::transport("websocket target has no host"))?;
     let port = target
         .port_or_known_default()
-        .ok_or_else(|| anyhow!("websocket target has no port"))?;
-    let tls_config = native_tls_config()?;
+        .ok_or_else(|| UpstreamConnectFailure::transport("websocket target has no port"))?;
+    let tls_config = native_tls_config().map_err(|err| {
+        UpstreamConnectFailure::transport(format!("configure websocket TLS: {err:#}"))
+    })?;
 
     let stream: BoxIo = match proxy {
-        None => Box::new(connect_tcp(host, port).await?),
-        Some(proxy) => connect_proxy(proxy, host, port, Arc::clone(&tls_config)).await?,
+        None => Box::new(connect_tcp(host, port).await.map_err(|err| {
+            UpstreamConnectFailure::transport(format!("connect websocket target: {err:#}"))
+        })?),
+        Some(proxy) => connect_proxy(proxy, host, port, Arc::clone(&tls_config))
+            .await
+            .map_err(|err| {
+                UpstreamConnectFailure::transport(format!(
+                    "connect websocket target through proxy: {err:#}"
+                ))
+            })?,
     };
-    let mut config = WebSocketConfig::default();
-    config.max_message_size = Some(MAX_WEBSOCKET_MESSAGE_BYTES);
-    config.max_frame_size = Some(MAX_WEBSOCKET_MESSAGE_BYTES);
-    let (socket, _) = tokio::time::timeout(
+    let result = tokio::time::timeout(
         CONNECT_TIMEOUT,
         client_async_tls_with_config(
             request,
             stream,
-            Some(config),
+            Some(upstream_websocket_config()),
             Some(Connector::Rustls(tls_config)),
         ),
     )
     .await
-    .map_err(|_| anyhow!("websocket handshake timed out"))??;
-    Ok(socket)
+    .map_err(|_| UpstreamConnectFailure::transport("websocket handshake timed out"))?;
+    match result {
+        Ok((socket, response)) => Ok(ConnectedUpstream {
+            socket,
+            response_headers: response.headers().clone(),
+        }),
+        Err(WebSocketError::Http(response)) => {
+            let (parts, body) = (*response).into_parts();
+            Err(UpstreamConnectFailure {
+                status: Some(parts.status),
+                headers: parts.headers,
+                body,
+                message: format!("websocket handshake returned {}", parts.status),
+            })
+        },
+        Err(err) => {
+            Err(UpstreamConnectFailure::transport(format!("websocket handshake failed: {err}")))
+        },
+    }
+}
+
+fn upstream_websocket_config() -> WebSocketConfig {
+    let mut extensions = ExtensionsConfig::default();
+    extensions.permessage_deflate = Some(DeflateConfig::default());
+
+    let mut config = WebSocketConfig::default();
+    config.max_message_size = Some(MAX_WEBSOCKET_MESSAGE_BYTES);
+    config.max_frame_size = Some(MAX_WEBSOCKET_MESSAGE_BYTES);
+    config.extensions = extensions;
+    config
+}
+
+#[allow(clippy::too_many_arguments, reason = "upstream auth is route-scoped")]
+async fn connect_upstream_with_auth_recovery(
+    url: &str,
+    request_headers: &HeaderMap,
+    route: &ProviderCodexRoute,
+    route_store: &dyn ProviderRouteStore,
+    client_version: &str,
+    responses_protocol: bool,
+    prepared: Option<&PreparedGatewayRequest>,
+    mut auth: CodexAuthSnapshot,
+) -> Result<(ConnectedUpstream, CodexAuthSnapshot), UpstreamConnectFailure> {
+    let upstream_headers = codex_websocket_upstream_headers(
+        request_headers,
+        &auth,
+        client_version,
+        responses_protocol,
+        prepared,
+    );
+    let first_failure = match connect_upstream(url, upstream_headers, route.proxy.as_ref()).await {
+        Ok(upstream) => return Ok((upstream, auth)),
+        Err(failure) if failure.is_auth_failure() => failure,
+        Err(failure) => return Err(failure),
+    };
+
+    let refreshed = match codex_refresh::ensure_context_for_route(route, route_store, true).await {
+        Ok(context) => context,
+        Err(_) => return Err(first_failure),
+    };
+    auth = CodexAuthSnapshot {
+        access_token: refreshed.access_token,
+        account_id: refreshed.account_id,
+        installation_id: route.installation_id.clone(),
+        is_fedramp_account: refreshed.is_fedramp_account,
+    };
+    let upstream_headers = codex_websocket_upstream_headers(
+        request_headers,
+        &auth,
+        client_version,
+        responses_protocol,
+        prepared,
+    );
+    let result = connect_upstream(url, upstream_headers, route.proxy.as_ref()).await;
+    if let Err(failure) = &result {
+        if failure.is_auth_failure() {
+            if let Some(status) = failure.status {
+                let body = failure
+                    .body
+                    .as_deref()
+                    .unwrap_or(failure.message.as_bytes());
+                codex_refresh::persist_terminal_request_auth_error(
+                    route,
+                    route_store,
+                    &auth.access_token,
+                    status,
+                    body,
+                )
+                .await;
+            }
+        }
+    }
+    result.map(|upstream| (upstream, auth))
+}
+
+fn upstream_connect_failure_response(failure: UpstreamConnectFailure) -> Response {
+    let status = failure.status.unwrap_or(StatusCode::BAD_GATEWAY);
+    let body = failure
+        .body
+        .filter(|body| !body.is_empty())
+        .map(Bytes::from)
+        .unwrap_or_else(|| Bytes::from(failure.message));
+    let mut response = (status, body).into_response();
+    copy_upstream_websocket_headers(response.headers_mut(), &failure.headers, true);
+    response
+}
+
+fn copy_upstream_websocket_headers(
+    target: &mut HeaderMap,
+    source: &HeaderMap,
+    include_content_type: bool,
+) {
+    for (name, value) in source {
+        let lower = name.as_str().to_ascii_lowercase();
+        if include_content_type && lower == header::CONTENT_TYPE.as_str() {
+            target.insert(name.clone(), value.clone());
+            continue;
+        }
+        if is_forwardable_upstream_websocket_header(&lower) {
+            target.append(name.clone(), value.clone());
+        }
+    }
+}
+
+fn is_forwardable_upstream_websocket_header(lower: &str) -> bool {
+    lower.starts_with("x-") || matches!(lower, "openai-model" | "retry-after" | "www-authenticate")
 }
 
 async fn connect_proxy(
@@ -423,7 +612,7 @@ fn native_tls_config() -> anyhow::Result<Arc<ClientConfig>> {
 #[allow(clippy::too_many_arguments, reason = "relay owns all connection-scoped guards")]
 async fn relay_websocket(
     mut downstream: WebSocket,
-    upstream: Option<UpstreamSocket>,
+    upstream: UpstreamSocket,
     upstream_url: String,
     mut auth: CodexAuthSnapshot,
     responses_protocol: bool,
@@ -449,11 +638,10 @@ async fn relay_websocket(
     let mut response_in_flight = false;
     let mut pending_usage = None::<PendingWebsocketUsage>;
     let mut websocket_session_id = None::<String>;
-    let mut websocket_use_responses_lite = None::<bool>;
     let websocket_execution_session_id = uuid::Uuid::new_v4().to_string();
-    let upstream = match upstream {
-        Some(upstream) => upstream,
-        None => loop {
+    let mut preconnected_upstream = Some(upstream);
+    let upstream = if responses_protocol {
+        loop {
             let Some(message) = downstream.recv().await else {
                 return;
             };
@@ -521,6 +709,7 @@ async fn relay_websocket(
                         websocket_affinity_id.as_ref().and_then(|affinity_id| {
                             codex_session_affinity.lookup(affinity_id, &affinity_config)
                         });
+                    let mut route_changed = false;
                     if preferred_account
                         .as_deref()
                         .is_some_and(|account_name| account_name != route.account_name)
@@ -595,6 +784,7 @@ async fn relay_websocket(
                             },
                         };
                         _account_permit = selected_permit;
+                        route_changed = true;
                     }
                     if let Err(error) = force_account_installation_id(
                         &mut prepared,
@@ -648,31 +838,41 @@ async fn relay_websocket(
                             continue;
                         },
                     };
-                    let upstream_headers = codex_websocket_upstream_headers(
-                        &usage_headers,
-                        &auth,
-                        &client_version,
-                        true,
-                        Some(&prepared),
-                    );
-                    let mut connected = match connect_upstream(
-                        &upstream_url,
-                        upstream_headers,
-                        route.proxy.as_ref(),
-                    )
-                    .await
-                    {
-                        Ok(upstream) => upstream,
-                        Err(err) => {
-                            tracing::warn!(account = %route.account_name, error = %err, "codex websocket upstream handshake failed");
-                            let _ = downstream
-                                .send(local_error_message(
-                                    "codex websocket upstream handshake failed",
-                                    "bad_gateway",
-                                ))
-                                .await;
-                            return;
-                        },
+                    let mut connected = if route_changed {
+                        drop(preconnected_upstream.take());
+                        match connect_upstream_with_auth_recovery(
+                            &upstream_url,
+                            &usage_headers,
+                            &route,
+                            route_store.as_ref(),
+                            &client_version,
+                            true,
+                            Some(&prepared),
+                            auth,
+                        )
+                        .await
+                        {
+                            Ok((upstream, refreshed_auth)) => {
+                                auth = refreshed_auth;
+                                upstream.socket
+                            },
+                            Err(failure) => {
+                                tracing::warn!(
+                                    account = %route.account_name,
+                                    status = failure.status.map(|status| status.as_u16()),
+                                    error = %failure.message,
+                                    "codex websocket upstream handshake failed after route change"
+                                );
+                                let _ = downstream
+                                    .send(local_upstream_connect_error_message(&failure))
+                                    .await;
+                                return;
+                            },
+                        }
+                    } else {
+                        preconnected_upstream
+                            .take()
+                            .expect("responses websocket should retain its preconnected upstream")
                     };
                     let upstream_text =
                         String::from_utf8_lossy(&prepared.request_body).into_owned();
@@ -694,7 +894,6 @@ async fn relay_websocket(
                         .resolved_session_id
                         .clone()
                         .or_else(|| prepared.upstream_session_id.clone());
-                    websocket_use_responses_lite = Some(prepared.use_responses_lite);
                     reservation.commit();
                     response_in_flight = true;
                     pending_usage = Some(PendingWebsocketUsage {
@@ -727,7 +926,11 @@ async fn relay_websocket(
                 DownstreamMessage::Pong(_) => {},
                 DownstreamMessage::Close(_) => return,
             }
-        },
+        }
+    } else {
+        preconnected_upstream
+            .take()
+            .expect("non-responses websocket should retain its preconnected upstream")
     };
     let (mut downstream_tx, mut downstream_rx) = downstream.split();
     let (mut upstream_tx, mut upstream_rx) = upstream.split();
@@ -803,21 +1006,6 @@ async fn relay_websocket(
                                 &usage_headers,
                                 use_responses_lite,
                             );
-                            if websocket_use_responses_lite
-                                .is_some_and(|current| current != prepared.use_responses_lite)
-                            {
-                                if send_local_error(
-                                    &mut downstream_tx,
-                                    "Responses Lite transport cannot change within a websocket session",
-                                    "invalid_websocket_request",
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    break;
-                                }
-                                continue;
-                            }
                             if let Some(session_id) = websocket_session_id.as_deref() {
                                 if let Err(message) = pin_websocket_session(&mut prepared, session_id) {
                                     if send_local_error(
@@ -1274,6 +1462,36 @@ fn local_error_message(message: &str, code: &str) -> DownstreamMessage {
     )
 }
 
+fn local_upstream_connect_error_message(failure: &UpstreamConnectFailure) -> DownstreamMessage {
+    let headers = failure
+        .headers
+        .iter()
+        .filter(|(name, _)| {
+            is_forwardable_upstream_websocket_header(&name.as_str().to_ascii_lowercase())
+        })
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_string(), Value::String(value.to_string())))
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let mut event = json!({
+        "type": "error",
+        "error": {
+            "code": "upstream_websocket_handshake_failed",
+            "message": failure.message,
+        },
+    });
+    if let Some(status) = failure.status {
+        event["status"] = Value::from(status.as_u16());
+    }
+    if !headers.is_empty() {
+        event["headers"] = Value::Object(headers);
+    }
+    DownstreamMessage::Text(event.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1293,6 +1511,139 @@ mod tests {
             normalized_websocket_path("/v1/live/call-1").as_deref(),
             Some("/v1/live/call-1")
         );
+    }
+
+    #[test]
+    fn upstream_websocket_enables_permessage_deflate() {
+        let config = upstream_websocket_config();
+        assert!(config.extensions.permessage_deflate.is_some());
+    }
+
+    #[tokio::test]
+    async fn upstream_connect_offers_deflate_and_captures_terminal_http_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind websocket test server");
+        let address = listener.local_addr().expect("websocket test address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept websocket client");
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).await.expect("read handshake");
+                assert!(read > 0, "websocket handshake ended before its headers");
+                request.extend_from_slice(&buffer[..read]);
+            }
+
+            let body = br#"{"error":"session ended"}"#;
+            let response = format!(
+                "HTTP/1.1 410 Gone\r\ncontent-type: application/json\r\nx-request-id: \
+                 request-1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response headers");
+            stream.write_all(body).await.expect("write response body");
+            String::from_utf8(request).expect("handshake should be UTF-8")
+        });
+
+        let failure = match connect_upstream(
+            &format!("ws://{address}/v1/live/call-1"),
+            HeaderMap::new(),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("410 handshake must fail"),
+            Err(failure) => failure,
+        };
+        let request = server.await.expect("websocket test server task");
+
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("sec-websocket-extensions: permessage-deflate"));
+        assert_eq!(failure.status, Some(StatusCode::GONE));
+        assert_eq!(failure.body.as_deref(), Some(br#"{"error":"session ended"}"#.as_slice()));
+        assert_eq!(failure.headers["x-request-id"], "request-1");
+    }
+
+    #[test]
+    fn successful_handshake_forwards_current_codex_response_metadata() {
+        let mut source = HeaderMap::new();
+        source.insert("x-codex-turn-state", "turn-state".parse().expect("turn state"));
+        source.insert("x-reasoning-included", "true".parse().expect("reasoning included"));
+        source.insert("openai-model", "gpt-5.6-sol".parse().expect("model"));
+        source.insert(header::CONTENT_TYPE, "application/json".parse().expect("content type"));
+        source.insert(
+            header::SEC_WEBSOCKET_ACCEPT,
+            "upstream-accept".parse().expect("websocket accept"),
+        );
+        let mut target = HeaderMap::new();
+
+        copy_upstream_websocket_headers(&mut target, &source, false);
+
+        assert_eq!(target["x-codex-turn-state"], "turn-state");
+        assert_eq!(target["x-reasoning-included"], "true");
+        assert_eq!(target["openai-model"], "gpt-5.6-sol");
+        assert!(!target.contains_key(header::CONTENT_TYPE));
+        assert!(!target.contains_key(header::SEC_WEBSOCKET_ACCEPT));
+    }
+
+    #[test]
+    fn realtime_terminal_handshake_status_and_diagnostics_are_preserved() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", "request-1".parse().expect("request id"));
+        headers.insert(header::CONTENT_TYPE, "application/json".parse().expect("content type"));
+        headers.insert(
+            header::SEC_WEBSOCKET_ACCEPT,
+            "upstream-accept".parse().expect("websocket accept"),
+        );
+        headers.insert(header::SET_COOKIE, "private=value".parse().expect("set-cookie"));
+        let response = upstream_connect_failure_response(UpstreamConnectFailure {
+            status: Some(StatusCode::GONE),
+            headers,
+            body: Some(br#"{"error":"session ended"}"#.to_vec()),
+            message: "websocket handshake returned 410 Gone".to_string(),
+        });
+
+        assert_eq!(response.status(), StatusCode::GONE);
+        assert_eq!(response.headers()["x-request-id"], "request-1");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert!(!response
+            .headers()
+            .contains_key(header::SEC_WEBSOCKET_ACCEPT));
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
+
+    #[test]
+    fn routed_reconnect_error_keeps_the_upstream_status_envelope() {
+        let failure = UpstreamConnectFailure {
+            status: Some(StatusCode::UPGRADE_REQUIRED),
+            headers: HeaderMap::from_iter([
+                (
+                    "x-request-id".parse().expect("header name"),
+                    "request-1".parse().expect("header value"),
+                ),
+                (header::SET_COOKIE, "private=value".parse().expect("set-cookie")),
+            ]),
+            body: None,
+            message: "websocket handshake returned 426 Upgrade Required".to_string(),
+        };
+        let DownstreamMessage::Text(message) = local_upstream_connect_error_message(&failure)
+        else {
+            panic!("expected a text websocket error");
+        };
+        let value: Value = serde_json::from_str(&message).expect("wrapped error JSON");
+
+        assert_eq!(value["type"], "error");
+        assert_eq!(value["status"], 426);
+        assert_eq!(value["error"]["code"], "upstream_websocket_handshake_failed");
+        assert_eq!(value["headers"]["x-request-id"], "request-1");
+        assert!(value["headers"].get("set-cookie").is_none());
     }
 
     #[test]
@@ -1322,7 +1673,11 @@ mod tests {
                     "type": "message",
                     "role": "user",
                     "content": [{"type": "input_text", "text": "hello"}]
-                }]
+                }],
+                "client_metadata": {
+                    "source": "test",
+                    "ws_request_header_x_openai_internal_codex_responses_lite": "true"
+                }
             })
             .to_string();
 
@@ -1339,16 +1694,53 @@ mod tests {
             assert_eq!(enabled["input"][0]["type"], "additional_tools");
             assert_eq!(enabled["input"][1]["content"][0]["text"], expected_instructions);
             assert!(enabled.get("instructions").is_none());
+            assert_eq!(
+                enabled["client_metadata"]
+                    ["ws_request_header_x_openai_internal_codex_responses_lite"],
+                "true"
+            );
+            assert_eq!(enabled["client_metadata"]["source"], "test");
 
             let (disabled, use_responses_lite) =
                 validate_client_frame(&frame, true, "0.146.0", false)
                     .expect("disabled websocket Lite request");
             assert!(!use_responses_lite, "model={model}");
             assert!(disabled.get("instructions").is_some());
+            assert!(disabled["client_metadata"]
+                .get("ws_request_header_x_openai_internal_codex_responses_lite")
+                .is_none());
+            assert_eq!(disabled["client_metadata"]["source"], "test");
             assert!(disabled["input"]
                 .as_array()
                 .is_some_and(|input| input.iter().all(|item| item["type"] != "additional_tools")));
         }
+    }
+
+    #[test]
+    fn responses_websocket_lite_mode_can_change_per_request() {
+        let frame = |model: &str| {
+            json!({
+                "type": "response.create",
+                "model": model,
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "hello"}]
+                }]
+            })
+            .to_string()
+        };
+
+        let (_, first_standard) = validate_client_frame(&frame("gpt-5.5"), true, "0.146.0", true)
+            .expect("first standard request");
+        let (_, lite) = validate_client_frame(&frame("gpt-5.6-sol"), true, "0.146.0", true)
+            .expect("Lite request");
+        let (_, second_standard) = validate_client_frame(&frame("gpt-5.5"), true, "0.146.0", true)
+            .expect("second standard request");
+
+        assert!(!first_standard);
+        assert!(lite);
+        assert!(!second_standard);
     }
 
     #[test]
