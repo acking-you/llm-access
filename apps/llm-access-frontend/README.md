@@ -1,8 +1,23 @@
 # llm-access frontend
 
-Standalone operations console for the llm-access control plane. It replaces the
-LLM-related pages in StaticFlow Admin and keeps the existing AI Reviewer UI as a
-first-class workspace inside the same application.
+This is the live llm-access operations console. Operators create and edit Codex
+and Kiro keys here, not in StaticFlow's Yew `/admin/llm-gateway*` or
+`/admin/kiro-gateway*` pages. Those StaticFlow routes are handoff pages into
+this app unless the parent was built with `STATICFLOW_ENABLE_LEGACY_LLM_ADMIN=1`.
+
+| Operator task | Console path | Source |
+|---|---|---|
+| Create / list Kiro keys | `/console/kiro/keys` | `src/console/pages/InventoryPage.tsx` (`kiro-keys`) |
+| Create / list Codex keys | `/console/codex/keys` | `src/console/pages/InventoryPage.tsx` (`codex-keys`) |
+| Edit an existing key | same pages, key workspace | `src/console/key-editor.tsx` |
+| Create-key form widgets | dialog on those pages | `TypedActionDialog` / `TypedValueFields` in `src/console/components.tsx` |
+
+Numeric create/patch fields such as `quota_billable_limit` must stay JSON
+numbers. The typed dialog keeps number inputs for those fields and coerces
+numeric strings on submit so Axum does not see `"100000000"` for a `u64`.
+
+The console also keeps the AI Reviewer UI as a first-class workspace in the
+same application.
 
 ## Local development
 

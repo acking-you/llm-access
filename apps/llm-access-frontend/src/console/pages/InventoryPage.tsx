@@ -1,3 +1,5 @@
+// Live Codex/Kiro inventory and create-key UI. StaticFlow Yew
+// `/admin/{llm,kiro}-gateway*` pages are handoff-only by default.
 import { Activity, ArrowLeft, ListChecks, Pencil, Plus, RefreshCw, RotateCcw, ScanSearch, Trash2, Upload } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import {

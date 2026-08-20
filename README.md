@@ -5,7 +5,11 @@ Codex, Kiro, Anthropic-pool, image, moderation, persistence, migration, usage
 journal, and AI-review implementations.
 
 The public StaticFlow repository consumes this repository as the
-`deps/llm-access` submodule. Build this workspace directly:
+`deps/llm-access` submodule. Build this workspace directly.
+
+The live operator console (Codex/Kiro keys, accounts, usage, moderation) is
+`apps/llm-access-frontend`, not StaticFlow's Yew admin. See that app's README
+and this repository's `AGENTS.md`.
 
 ```bash
 export CARGO_TARGET_DIR=/mnt/wsl/data4tb/static-flow-data/cargo-target/llm-access

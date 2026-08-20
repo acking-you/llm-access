@@ -29,6 +29,27 @@ Current ownership boundary:
   coordinated consumer change. For a contract change, update and verify both
   repositories rather than adding a compatibility shim in either one.
 
+## Live Administration Console (Hard Rule)
+
+Operators create and edit Codex/Kiro keys in `apps/llm-access-frontend`, not in
+StaticFlow's Yew admin.
+
+- Kiro keys: `/console/kiro/keys` → `InventoryPage` kind `kiro-keys`
+  (`apps/llm-access-frontend/src/console/pages/InventoryPage.tsx`). Create uses
+  `TypedActionDialog` / `TypedValueFields` in
+  `apps/llm-access-frontend/src/console/components.tsx`. Existing-key edits use
+  `apps/llm-access-frontend/src/console/key-editor.tsx`.
+- Codex keys: `/console/codex/keys`, same InventoryPage + dialog + key-editor
+  path.
+- Local preview: `127.0.0.1:19191` (`pnpm --dir apps/llm-access-frontend
+  preview`). The Vite `/admin` proxy targets StaticFlow `:39180` by default.
+
+A StaticFlow `/admin/kiro-gateway/keys` or `/admin/llm-gateway/keys` URL is a
+handoff into this console unless the parent frontend was built with
+`STATICFLOW_ENABLE_LEGACY_LLM_ADMIN=1`. Do not start a key-create or key-edit
+bug by editing `crates/frontend/src/pages/admin_kiro_gateway*.rs` or
+`admin_llm_gateway*.rs`.
+
 ## Implementation Principles
 
 - Trace the real request path, provider boundary, persistence path, and runtime
