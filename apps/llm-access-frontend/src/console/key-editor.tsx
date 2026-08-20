@@ -10,7 +10,7 @@ import {
 } from "./components";
 import { gatewayApi } from "./gateway-api";
 import type { JsonObject, JsonValue } from "./model";
-import { asArray, asObject, boolValue, compactNumber, formatTime, isObject, numberValue, text } from "./model";
+import { asArray, asObject, boolValue, compactNumber, formatTime, isEmptyObject, isObject, numberValue, sparsePatch, text } from "./model";
 
 interface KeyEditorProps {
   provider: "codex" | "kiro";
@@ -117,6 +117,54 @@ function draftFromKey(keyItem: JsonObject): KeyDraft {
     cachePolicy: jsonObject(keyItem.effective_kiro_cache_policy_json ?? keyItem.kiro_cache_policy_override_json),
     billableMultiplierOverrideEnabled: !usesGlobalMultipliers,
     billableMultipliers: jsonObject(keyItem.effective_kiro_billable_model_multipliers_json ?? keyItem.kiro_billable_model_multipliers_override_json),
+  };
+}
+
+function keyMutationBody(provider: "codex" | "kiro", draft: KeyDraft): JsonObject {
+  const quotaLimit = parseOptionalInteger(draft.quota, "Billable 额度");
+  if (quotaLimit === null) throw new Error("Billable 额度不能为空。");
+  const requestMax = provider === "codex" ? parseOptionalInteger(draft.requestMax, "最大并发") : null;
+  const requestMin = provider === "codex" ? parseOptionalInteger(draft.requestMin, "最小起步间隔") : null;
+  return {
+    name: draft.name.trim(),
+    status: draft.status,
+    quota_billable_limit: quotaLimit,
+    route_strategy: draft.routeStrategy,
+    account_group_id: draft.accountGroupId || null,
+    fixed_account_name: draft.fixedAccountName || null,
+    auto_account_names: draft.autoAccountNames,
+    model_name_map: draft.modelNameMap,
+    moderation_enabled: draft.moderationEnabled,
+    ...(provider === "codex" ? {
+      public_visible: draft.publicVisible,
+      request_max_concurrency: requestMax,
+      request_min_start_interval_ms: requestMin,
+      request_max_concurrency_unlimited: requestMax === null,
+      request_min_start_interval_ms_unlimited: requestMin === null,
+      codex_fast_enabled: draft.codexFastEnabled,
+      codex_responses_lite_enabled: draft.codexResponsesLiteEnabled,
+      codex_full_request_logging_enabled: draft.codexFullRequestLoggingEnabled,
+      codex_strict_session_rejection_enabled: draft.codexStrictSessionRejectionEnabled,
+      codex_image_generation_enabled: draft.codexImageGenerationEnabled,
+      codex_image_standalone_generation_enabled: draft.codexImageStandaloneGenerationEnabled,
+      codex_image_direct_generation_enabled: draft.codexImageDirectGenerationEnabled,
+    } : {
+      preferred_pool_strategy: draft.preferredPoolStrategy,
+      kiro_request_validation_enabled: draft.kiroRequestValidationEnabled,
+      kiro_cache_estimation_enabled: draft.kiroCacheEstimationEnabled,
+      kiro_zero_cache_debug_enabled: draft.kiroZeroCacheDebugEnabled,
+      kiro_full_request_logging_enabled: draft.kiroFullRequestLoggingEnabled,
+      kiro_policy_fallback_enabled: draft.kiroPolicyFallbackEnabled,
+      kiro_policy_fallback_model: draft.kiroPolicyFallbackModel || null,
+      kiro_remote_media_resolution_enabled: draft.kiroRemoteMediaResolutionEnabled,
+      kiro_latency_routing_enabled: draft.kiroLatencyRoutingEnabled,
+      kiro_thinking_guard_enabled: draft.kiroThinkingGuardEnabled,
+      kiro_anthropic_upstream_pool_mode: draft.anthropicPoolMode,
+      kiro_model_group_preferences: draft.modelGroupPreferences,
+      kiro_model_channel_preferences: draft.modelChannelPreferences,
+      kiro_cache_policy_override_json: draft.cachePolicyOverrideEnabled ? JSON.stringify(draft.cachePolicy) : null,
+      kiro_billable_model_multipliers_override_json: draft.billableMultiplierOverrideEnabled ? JSON.stringify(draft.billableMultipliers) : null,
+    }),
   };
 }
 
@@ -297,51 +345,13 @@ export function KeyEditor(props: KeyEditorProps) {
     setError(null);
     setSuccess(null);
     try {
-      const quotaLimit = parseOptionalInteger(draft.quota, "Billable 额度");
-      if (quotaLimit === null) throw new Error("Billable 额度不能为空。");
-      const requestMax = props.provider === "codex" ? parseOptionalInteger(draft.requestMax, "最大并发") : null;
-      const requestMin = props.provider === "codex" ? parseOptionalInteger(draft.requestMin, "最小起步间隔") : null;
-      const body: JsonObject = {
-        name: draft.name.trim(),
-        status: draft.status,
-        quota_billable_limit: quotaLimit,
-        route_strategy: draft.routeStrategy,
-        account_group_id: draft.accountGroupId || null,
-        fixed_account_name: draft.fixedAccountName || null,
-        auto_account_names: draft.autoAccountNames,
-        model_name_map: draft.modelNameMap,
-        moderation_enabled: draft.moderationEnabled,
-        ...(props.provider === "codex" ? {
-          public_visible: draft.publicVisible,
-          request_max_concurrency: requestMax,
-          request_min_start_interval_ms: requestMin,
-          request_max_concurrency_unlimited: requestMax === null,
-          request_min_start_interval_ms_unlimited: requestMin === null,
-          codex_fast_enabled: draft.codexFastEnabled,
-          codex_responses_lite_enabled: draft.codexResponsesLiteEnabled,
-          codex_full_request_logging_enabled: draft.codexFullRequestLoggingEnabled,
-          codex_strict_session_rejection_enabled: draft.codexStrictSessionRejectionEnabled,
-          codex_image_generation_enabled: draft.codexImageGenerationEnabled,
-          codex_image_standalone_generation_enabled: draft.codexImageStandaloneGenerationEnabled,
-          codex_image_direct_generation_enabled: draft.codexImageDirectGenerationEnabled,
-        } : {
-          preferred_pool_strategy: draft.preferredPoolStrategy,
-          kiro_request_validation_enabled: draft.kiroRequestValidationEnabled,
-          kiro_cache_estimation_enabled: draft.kiroCacheEstimationEnabled,
-          kiro_zero_cache_debug_enabled: draft.kiroZeroCacheDebugEnabled,
-          kiro_full_request_logging_enabled: draft.kiroFullRequestLoggingEnabled,
-          kiro_policy_fallback_enabled: draft.kiroPolicyFallbackEnabled,
-          kiro_policy_fallback_model: draft.kiroPolicyFallbackModel || null,
-          kiro_remote_media_resolution_enabled: draft.kiroRemoteMediaResolutionEnabled,
-          kiro_latency_routing_enabled: draft.kiroLatencyRoutingEnabled,
-          kiro_thinking_guard_enabled: draft.kiroThinkingGuardEnabled,
-          kiro_anthropic_upstream_pool_mode: draft.anthropicPoolMode,
-          kiro_model_group_preferences: draft.modelGroupPreferences,
-          kiro_model_channel_preferences: draft.modelChannelPreferences,
-          kiro_cache_policy_override_json: draft.cachePolicyOverrideEnabled ? JSON.stringify(draft.cachePolicy) : null,
-          kiro_billable_model_multipliers_override_json: draft.billableMultiplierOverrideEnabled ? JSON.stringify(draft.billableMultipliers) : null,
-        }),
-      };
+      const baseline = keyMutationBody(props.provider, draftFromKey(current));
+      const next = keyMutationBody(props.provider, draft);
+      const body = sparsePatch(next, baseline);
+      if (isEmptyObject(body)) {
+        setSuccess("没有修改任何字段，未向服务端提交。");
+        return;
+      }
       setSaving(true);
       const root = props.provider === "codex" ? "llm" : "kiro";
       const result = await gatewayApi.mutate(`/admin/${root}-gateway/keys/${encodeURIComponent(text(current.id))}`, "PATCH", body);

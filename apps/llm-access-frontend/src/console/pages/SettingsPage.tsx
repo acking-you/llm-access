@@ -11,7 +11,7 @@ import {
 } from "../components";
 import { gatewayApi } from "../gateway-api";
 import type { JsonObject, JsonValue } from "../model";
-import { isObject, text } from "../model";
+import { isEmptyObject, isObject, sparsePatch, text } from "../model";
 
 type SectionKey = "core" | "codex" | "kiro" | "usage";
 
@@ -138,7 +138,12 @@ export function SettingsPage() {
     setError(null);
     setSaved(false);
     try {
-      applySource(await gatewayApi.updateConfig(structuredClone(draft)));
+      const patch = sparsePatch(draft, source);
+      if (isEmptyObject(patch)) {
+        applySource(source);
+        return;
+      }
+      applySource(await gatewayApi.updateConfig(patch));
       setSaved(true);
       window.setTimeout(() => setSaved(false), 2_000);
     } catch (saveError) {
@@ -155,7 +160,7 @@ export function SettingsPage() {
       <PageHeader
         eyebrow="RUNTIME CONFIG"
         title="运行时配置"
-        description="覆盖 StaticFlow Admin 中全部 llm-access 运行参数；保存时提交完整、类型保持不变的配置快照。"
+        description="覆盖 StaticFlow Admin 中全部 llm-access 运行参数。保存时只提交改过的字段，未改动的配置保持原值。"
         meta={<Pill tone={dirty ? "warning" : "success"}>{dirty ? "unsaved changes" : "in sync"}</Pill>}
         actions={
           <>
@@ -211,7 +216,7 @@ export function SettingsPage() {
 
       <div className="console-sticky-save">
         <span>{dirty ? "存在尚未保存的运行时修改" : `已加载 ${Object.keys(draft).length} 个配置字段`}</span>
-        <button type="submit" className="primary" disabled={!dirty || saving}><Save size={15} />保存全部</button>
+        <button type="submit" className="primary" disabled={!dirty || saving}><Save size={15} />保存更改</button>
       </div>
     </form>
   );

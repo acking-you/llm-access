@@ -31,6 +31,7 @@ import {
   formatDuration,
   formatPercent,
   formatTime,
+  isEmptyObject,
   isObject,
   listAt,
   numberValue,
@@ -329,21 +330,6 @@ function configsPlaceholderGroups(): Column[] {
   ];
 }
 
-function sanitizeMutationBody(path: string, method: "POST" | "PATCH", body: JsonValue): JsonValue {
-  if (method !== "PATCH" || !path.includes("/admin/kiro-gateway/models/") || !isObject(body)) {
-    return body;
-  }
-  if (body.clear_system_prompt === true) {
-    return body;
-  }
-  if (typeof body.system_prompt === "string" && body.system_prompt.trim() === "") {
-    const rest = { ...body };
-    delete rest.system_prompt;
-    return rest;
-  }
-  return body;
-}
-
 function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
   if (kind === "codex-keys" || kind === "kiro-keys") {
     return {
@@ -423,6 +409,7 @@ interface DialogState {
   path: string;
   method: "POST" | "PATCH";
   template: JsonValue;
+  sparse?: boolean;
 }
 
 async function fetchAllAccountOptions(provider: "codex" | "kiro"): Promise<{ accounts: JsonObject[]; summary: JsonObject }> {
@@ -630,22 +617,24 @@ export function InventoryPage(props: { kind: InventoryKind }) {
     }
     setDialog({
       title: `配置 ${text(row[config.idField])}`,
-      description: props.kind === "kiro-models"
-        ? "已回填当前服务端配置。System Prompt 留空且不勾选清空时，会保留现有内容。"
-        : "当前服务端配置已经逐项回填，直接修改需要调整的字段。",
+      description: "只提交你改过的字段。留空的密钥 / System Prompt 不会覆盖现有内容。",
       path: mutationPath(row),
       method: "PATCH",
       template: patchTemplate(props.kind, templateRow),
+      sparse: true,
     });
   };
 
   const executeDialog = async (body: JsonValue) => {
     if (!dialog) return;
+    if (dialog.sparse && isEmptyObject(body)) {
+      setDialogError("没有修改任何字段，未向服务端提交。");
+      return;
+    }
     setDialogPending(true);
     setDialogError(null);
     try {
-      const payload = sanitizeMutationBody(dialog.path, dialog.method, body);
-      const result = await gatewayApi.mutate(dialog.path, dialog.method, payload);
+      const result = await gatewayApi.mutate(dialog.path, dialog.method, body);
       setDialog(null);
       setMutationResult(result);
       await load();
@@ -975,6 +964,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         fieldOptions={props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "kiro-upstreams" ? dialogFieldOptions : undefined}
         fieldMultiOptions={props.kind === "codex-groups" || props.kind === "kiro-groups" ? dialogFieldMultiOptions : undefined}
         wide={props.kind !== "codex-groups" && props.kind !== "kiro-groups"}
+        sparse={dialog?.sparse === true}
         onClose={() => { if (!dialogPending) setDialog(null); }}
         onSubmit={(value) => void executeDialog(value)}
       />

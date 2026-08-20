@@ -7,10 +7,12 @@ import {
   compactNumber,
   formatPercent,
   formatTime,
+  isEmptyObject,
   isObject,
   listAt,
   numberValue,
   pathValue,
+  sparsePatch,
   text,
 } from "./model";
 import { ErrorNotice, InlineNotice, JsonInspector, KeyValueGrid, Pill, ProgressBar } from "./components";
@@ -107,6 +109,39 @@ function proxyPatch(choice: string): { proxy_mode: string; proxy_config_id?: str
   if (choice === "direct") return { proxy_mode: "none" };
   if (choice.startsWith("fixed:")) return { proxy_mode: "fixed", proxy_config_id: choice.slice(6) };
   return { proxy_mode: "inherit" };
+}
+
+function codexMutationBody(codex: CodexDraft): JsonObject {
+  const requestMax = parseInteger(codex.requestMax, "并发上限", { optional: true, min: 1, max: 1024 });
+  const requestRpm = parseInteger(codex.requestRpm, "RPM", { min: 1 });
+  const requestMin = parseInteger(codex.requestMin, "最小起步间隔", { optional: true });
+  const imageConcurrency = parseInteger(codex.imageConcurrency, "生图并发", { min: 1, max: 1024 });
+  const threshold = parseInteger(codex.autoResetThreshold, "自动 Reset 阈值", { min: 1, max: 100 });
+  return {
+    route_weight_tier: codex.routeTier,
+    ...proxyPatch(codex.proxy),
+    request_max_concurrency: requestMax,
+    request_rpm_limit: requestRpm,
+    request_min_start_interval_ms: requestMin,
+    request_max_concurrency_unlimited: requestMax === null,
+    request_min_start_interval_ms_unlimited: requestMin === null,
+    codex_image_generation_enabled: codex.imageEnabled,
+    codex_image_generation_max_concurrency: imageConcurrency,
+    auto_reset_rate_limit_enabled: codex.autoResetEnabled,
+    auto_reset_rate_limit_threshold_percent: threshold,
+  };
+}
+
+function kiroMutationBody(kiro: KiroDraft): JsonObject {
+  return {
+    kiro_channel_max_concurrency: parseInteger(kiro.requestMax, "最大并发", { min: 1, max: 1024 }),
+    kiro_channel_rpm_limit: parseInteger(kiro.requestRpm, "RPM", { min: 1 }),
+    kiro_channel_min_start_interval_ms: parseInteger(kiro.requestMin, "最小起步间隔", { min: 0 }),
+    minimum_remaining_credits_before_block: parseNumber(kiro.creditFloor, "最低剩余 Credits"),
+    manual_usage_limit: parseNumber(kiro.manualUsageLimit, "手工 Usage 上限", true),
+    pool_strategy: kiro.poolStrategy,
+    ...proxyPatch(kiro.proxy),
+  };
 }
 
 function ProxySelect(props: {
@@ -306,24 +341,11 @@ export function AccountEditor(props: AccountEditorProps) {
   const saveCodex = async (event: FormEvent) => {
     event.preventDefault();
     try {
-      const requestMax = parseInteger(codex.requestMax, "并发上限", { optional: true, min: 1, max: 1024 });
-      const requestRpm = parseInteger(codex.requestRpm, "RPM", { min: 1 });
-      const requestMin = parseInteger(codex.requestMin, "最小起步间隔", { optional: true });
-      const imageConcurrency = parseInteger(codex.imageConcurrency, "生图并发", { min: 1, max: 1024 });
-      const threshold = parseInteger(codex.autoResetThreshold, "自动 Reset 阈值", { min: 1, max: 100 });
-      const body: JsonObject = {
-        route_weight_tier: codex.routeTier,
-        ...proxyPatch(codex.proxy),
-        request_max_concurrency: requestMax,
-        request_rpm_limit: requestRpm,
-        request_min_start_interval_ms: requestMin,
-        request_max_concurrency_unlimited: requestMax === null,
-        request_min_start_interval_ms_unlimited: requestMin === null,
-        codex_image_generation_enabled: codex.imageEnabled,
-        codex_image_generation_max_concurrency: imageConcurrency,
-        auto_reset_rate_limit_enabled: codex.autoResetEnabled,
-        auto_reset_rate_limit_threshold_percent: threshold,
-      };
+      const body = sparsePatch(codexMutationBody(codex), codexMutationBody(codexDraft(current)));
+      if (isEmptyObject(body)) {
+        setSuccess("没有修改任何字段，未向服务端提交。");
+        return;
+      }
       await mutate("保存 Codex 账号设置", `/admin/llm-gateway/accounts/${encodeURIComponent(accountName)}`, "PATCH", body, body);
     } catch (validationError) {
       setError(validationError instanceof Error ? validationError.message : String(validationError));
@@ -333,15 +355,11 @@ export function AccountEditor(props: AccountEditorProps) {
   const saveKiro = async (event: FormEvent) => {
     event.preventDefault();
     try {
-      const body: JsonObject = {
-        kiro_channel_max_concurrency: parseInteger(kiro.requestMax, "最大并发", { min: 1, max: 1024 }),
-        kiro_channel_rpm_limit: parseInteger(kiro.requestRpm, "RPM", { min: 1 }),
-        kiro_channel_min_start_interval_ms: parseInteger(kiro.requestMin, "最小起步间隔", { min: 0 }),
-        minimum_remaining_credits_before_block: parseNumber(kiro.creditFloor, "最低剩余 Credits"),
-        manual_usage_limit: parseNumber(kiro.manualUsageLimit, "手工 Usage 上限", true),
-        pool_strategy: kiro.poolStrategy,
-        ...proxyPatch(kiro.proxy),
-      };
+      const body = sparsePatch(kiroMutationBody(kiro), kiroMutationBody(kiroDraft(current)));
+      if (isEmptyObject(body)) {
+        setSuccess("没有修改任何字段，未向服务端提交。");
+        return;
+      }
       await mutate("保存 Kiro 账号设置", `/admin/kiro-gateway/accounts/${encodeURIComponent(accountName)}`, "PATCH", body, body);
     } catch (validationError) {
       setError(validationError instanceof Error ? validationError.message : String(validationError));

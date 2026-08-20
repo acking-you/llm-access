@@ -140,3 +140,49 @@ export function queryString(values: Record<string, string | number | boolean | n
   const encoded = query.toString();
   return encoded ? `?${encoded}` : "";
 }
+
+function isBlankSecretValue(value: JsonValue | undefined): boolean {
+  return value === undefined || value === null || value === "";
+}
+
+export function isWriteOnlySecretKey(key: string): boolean {
+  return /(?:^|_)(api_key|password|secret|token)$/i.test(key);
+}
+
+export function jsonEqual(left: JsonValue | undefined, right: JsonValue | undefined): boolean {
+  if (Object.is(left, right)) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    return left.every((item, index) => jsonEqual(item, right[index]));
+  }
+  if (isObject(left) && isObject(right)) {
+    const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
+    for (const key of keys) {
+      if (!jsonEqual(left[key], right[key])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function sparsePatch(current: JsonValue, initial?: JsonValue): JsonObject {
+  if (!isObject(current)) return {};
+  const original = isObject(initial) ? initial : {};
+  const patch: JsonObject = {};
+  Object.entries(current).forEach(([key, value]) => {
+    const previous = original[key];
+    if (isWriteOnlySecretKey(key) && isBlankSecretValue(value) && isBlankSecretValue(previous)) {
+      return;
+    }
+    if (key.startsWith("clear_") && value === false && previous !== true) {
+      return;
+    }
+    if (jsonEqual(value, previous)) return;
+    patch[key] = value;
+  });
+  return patch;
+}
+
+export function isEmptyObject(value: JsonValue): boolean {
+  return isObject(value) && Object.keys(value).length === 0;
+}

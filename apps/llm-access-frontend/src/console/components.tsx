@@ -30,7 +30,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import type { JsonObject, JsonValue, Tone } from "./model";
-import { compactNumber, formatDuration, isObject, pathValue, stableId, statusTone, text } from "./model";
+import { compactNumber, formatDuration, isEmptyObject, isObject, isWriteOnlySecretKey, pathValue, sparsePatch, stableId, statusTone, text } from "./model";
 
 export interface PageHeaderProps {
   eyebrow: string;
@@ -521,6 +521,7 @@ export function TypedActionDialog(props: {
   fieldOptions?: Record<string, Array<{ value: string; label: string }>>;
   fieldMultiOptions?: Record<string, MultiSelectOption[]>;
   wide?: boolean;
+  sparse?: boolean;
   onClose: () => void;
   onSubmit: (value: JsonValue) => void;
 }) {
@@ -532,10 +533,17 @@ export function TypedActionDialog(props: {
     setValue(structuredClone(props.initialValue ?? {}));
   }, [props.open, props.initialValue]);
 
+  const submitValue = (): JsonValue => {
+    const coerced = coerceNumericJson(value, props.initialValue);
+    return props.sparse ? sparsePatch(coerced, props.initialValue) : coerced;
+  };
+
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    props.onSubmit(coerceNumericJson(value, props.initialValue));
+    props.onSubmit(submitValue());
   };
+
+  const unchanged = props.sparse === true && isEmptyObject(submitValue());
 
   return (
     <Drawer
@@ -553,7 +561,7 @@ export function TypedActionDialog(props: {
             type="submit"
             form={id}
             className={props.destructive ? "danger" : "primary"}
-            disabled={props.pending}
+            disabled={props.pending || unchanged}
           >
             {props.pending ? <LoaderCircle size={15} className="spin" /> : null}
             {props.submitLabel ?? "确认"}
@@ -567,6 +575,7 @@ export function TypedActionDialog(props: {
         ) : (
           <TypedValueFields value={value} initialValue={props.initialValue} fieldOptions={props.fieldOptions} fieldMultiOptions={props.fieldMultiOptions} onChange={setValue} />
         )}
+        {unchanged ? <InlineNotice tone="info">没有修改任何字段，不会向服务端提交。</InlineNotice> : null}
         {props.error ? <ErrorNotice error={props.error} /> : null}
       </form>
     </Drawer>
@@ -1073,7 +1082,7 @@ function TypedValueFields(props: { value: JsonValue; initialValue?: JsonValue; r
       <label className={`console-form-field ${multiline ? "wide" : ""}`} key={path.join(".")}>
         <span>{fieldLabel(key)}</span>
         {multiline ? <textarea className="console-code-editor compact" value={text(value, "")} onChange={(event) => set(event.target.value)} /> : <input type="text" value={text(value, "")} onChange={(event) => set(event.target.value === "" && value === null ? null : event.target.value)} />}
-        {key === "system_prompt" ? <small>留空且不勾选「清空 System Prompt」时，会保留现有内容。</small> : value === null ? <small>留空表示不设置。</small> : null}
+        {key === "system_prompt" ? <small>留空且不勾选「清空 System Prompt」时，会保留现有内容。</small> : isWriteOnlySecretKey(key) ? <small>留空表示不修改已保存的值。</small> : value === null ? <small>留空表示不设置。</small> : null}
       </label>
     );
   };
