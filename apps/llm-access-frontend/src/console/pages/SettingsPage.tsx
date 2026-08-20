@@ -182,11 +182,12 @@ export function SettingsPage() {
                     <option value="false">Disabled</option>
                   </select>
                 ) : isObject(value) || Array.isArray(value) ? (
-                  <StructuredValueEditor rootKey={key} value={value} onChange={(next) => setDraft((current) => ({ ...current, [key]: next }))} />
+                  <StructuredValueEditor rootKey={key} value={value} initialValue={source[key]} onChange={(next) => setDraft((current) => ({ ...current, [key]: next }))} />
                 ) : parsedJsonString(key, value) !== null ? (
                   <StructuredValueEditor
                     rootKey={key}
                     value={parsedJsonString(key, value) as JsonValue}
+                    initialValue={parsedJsonString(key, source[key]) ?? undefined}
                     onChange={(next) => setDraft((current) => ({ ...current, [key]: JSON.stringify(next) }))}
                   />
                 ) : isLongField(key, value) ? (

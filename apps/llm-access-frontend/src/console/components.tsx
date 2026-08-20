@@ -520,7 +520,7 @@ export function TypedActionDialog(props: {
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    props.onSubmit(value);
+    props.onSubmit(coerceNumericJson(value, props.initialValue));
   };
 
   return (
@@ -551,7 +551,7 @@ export function TypedActionDialog(props: {
         {isObject(value) && Object.keys(value).length === 0 ? (
           <InlineNotice tone="info">这个操作不需要填写参数，确认后会直接执行。</InlineNotice>
         ) : (
-          <TypedValueFields value={value} fieldOptions={props.fieldOptions} fieldMultiOptions={props.fieldMultiOptions} onChange={setValue} />
+          <TypedValueFields value={value} initialValue={props.initialValue} fieldOptions={props.fieldOptions} fieldMultiOptions={props.fieldMultiOptions} onChange={setValue} />
         )}
         {props.error ? <ErrorNotice error={props.error} /> : null}
       </form>
@@ -714,6 +714,85 @@ function nullableNumberField(key: string): boolean {
     "manual_usage_limit",
     "last_imported_at",
   ].includes(key);
+}
+
+const NUMBER_FIELD_KEYS = new Set([
+  "quota_billable_limit",
+  "requested_quota_billable_limit",
+  "request_rpm_limit",
+  "weight",
+  "max_concurrency",
+  "rpm_limit",
+  "min_start_interval_ms",
+  "kiro_channel_max_concurrency",
+  "kiro_channel_rpm_limit",
+  "kiro_channel_min_start_interval_ms",
+  "minimum_remaining_credits_before_block",
+  "min_context_tokens",
+  "max_cache_hit_rate_basis_points",
+  "target_input_tokens",
+  "credit_start",
+  "credit_end",
+  "cache_ratio_start",
+  "cache_ratio_end",
+  "high_credit_diagnostic_threshold",
+  "anthropic_cache_creation_input_ratio",
+  "minimum_cache_hit_rate",
+  "ratio",
+  "max_input_growth_multiplier",
+]);
+
+function numberField(key: string): boolean {
+  return NUMBER_FIELD_KEYS.has(key) || nullableNumberField(key);
+}
+
+function valueAtPath(root: JsonValue | undefined, path: Array<string | number>): JsonValue | undefined {
+  let current: JsonValue | undefined = root;
+  for (const segment of path) {
+    if (current === undefined || current === null) return undefined;
+    if (Array.isArray(current)) {
+      current = current[Number(segment)];
+      continue;
+    }
+    if (isObject(current)) {
+      current = current[String(segment)];
+      continue;
+    }
+    return undefined;
+  }
+  return current;
+}
+
+function isNumericLeaf(key: string, value: JsonValue, initial: JsonValue | undefined): boolean {
+  return typeof value === "number"
+    || typeof initial === "number"
+    || numberField(key);
+}
+
+function parseNumberInput(raw: string): JsonValue {
+  if (raw === "") return null;
+  const numeric = Number(raw);
+  return Number.isFinite(numeric) ? numeric : raw;
+}
+
+function coerceNumericJson(value: JsonValue, initial?: JsonValue, key = ""): JsonValue {
+  if (Array.isArray(value)) {
+    const initialItems = Array.isArray(initial) ? initial : [];
+    return value.map((item, index) => coerceNumericJson(item, initialItems[index] ?? initialItems[0], key));
+  }
+  if (isObject(value)) {
+    const initialObject = isObject(initial) ? initial : {};
+    const next: JsonObject = {};
+    Object.entries(value).forEach(([childKey, child]) => {
+      next[childKey] = coerceNumericJson(child, initialObject[childKey], childKey);
+    });
+    return next;
+  }
+  if (typeof value !== "string" || !isNumericLeaf(key, value, initial)) return value;
+  const trimmed = value.trim();
+  if (!trimmed) return nullableNumberField(key) ? null : value;
+  const numeric = Number(trimmed);
+  return Number.isFinite(numeric) ? numeric : value;
 }
 
 export interface MultiSelectOption {
@@ -886,9 +965,10 @@ function StructuredJsonField(props: { label: string; value: JsonValue; onChange:
   );
 }
 
-function TypedValueFields(props: { value: JsonValue; rootKey?: string; fieldOptions?: Record<string, Array<{ value: string; label: string }>>; fieldMultiOptions?: Record<string, MultiSelectOption[]>; onChange: (value: JsonValue) => void }) {
+function TypedValueFields(props: { value: JsonValue; initialValue?: JsonValue; rootKey?: string; fieldOptions?: Record<string, Array<{ value: string; label: string }>>; fieldMultiOptions?: Record<string, MultiSelectOption[]>; onChange: (value: JsonValue) => void }) {
   const render = (value: JsonValue, path: Array<string | number>, key: string): ReactNode => {
     const set = (next: JsonValue) => props.onChange(updateNested(props.value, path, next));
+    const initial = valueAtPath(props.initialValue, path);
     if (key === "auth_json") {
       return <StructuredJsonField key={path.join(".")} label="完整 auth.json" value={value} onChange={set} />;
     }
@@ -961,8 +1041,15 @@ function TypedValueFields(props: { value: JsonValue; rootKey?: string; fieldOpti
     if (options) {
       return <label className="console-form-field" key={path.join(".")}><span>{fieldLabel(key)}</span><select value={text(value, "")} onChange={(event) => set(event.target.value)}>{options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>;
     }
-    if (typeof value === "number" || (value === null && nullableNumberField(key))) {
-      return <label className="console-form-field" key={path.join(".")}><span>{fieldLabel(key)}</span><input type="number" value={typeof value === "number" ? value : ""} onChange={(event) => set(event.target.value === "" ? null : Number(event.target.value))} />{value === null ? <small>留空表示不设置。</small> : null}</label>;
+    if (isNumericLeaf(key, value, initial)) {
+      const display = typeof value === "number" || typeof value === "string" ? value : "";
+      return (
+        <label className="console-form-field" key={path.join(".")}>
+          <span>{fieldLabel(key)}</span>
+          <input type="number" value={display} onChange={(event) => set(parseNumberInput(event.target.value))} />
+          {value === null ? <small>留空表示不设置。</small> : null}
+        </label>
+      );
     }
     const multiline = key.endsWith("_json") || key.includes("message") || key.includes("prompt") || key === "admin_note";
     return (
@@ -978,6 +1065,7 @@ function TypedValueFields(props: { value: JsonValue; rootKey?: string; fieldOpti
 
 export function StructuredValueEditor(props: {
   value: JsonValue;
+  initialValue?: JsonValue;
   rootKey?: string;
   fieldOptions?: Record<string, Array<{ value: string; label: string }>>;
   fieldMultiOptions?: Record<string, MultiSelectOption[]>;
