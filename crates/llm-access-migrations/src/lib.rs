@@ -318,6 +318,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "account_model_usage_pricing",
         sql: include_str!("../migrations/postgres/0061_account_model_usage_pricing.sql"),
     },
+    SqlMigration {
+        version: 62,
+        name: "kiro_model_system_prompt_token_offset",
+        sql: include_str!("../migrations/postgres/0062_kiro_model_system_prompt_token_offset.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

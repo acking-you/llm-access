@@ -566,6 +566,7 @@ struct KiroCacheContext {
     conversation_id: String,
     cache_kmodels: BTreeMap<String, f64>,
     billable_model_multipliers: BTreeMap<String, f64>,
+    system_prompt_token_offset: llm_access_core::store::KiroSystemPromptTokenOffset,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

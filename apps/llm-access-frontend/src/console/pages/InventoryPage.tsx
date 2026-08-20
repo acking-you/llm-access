@@ -288,9 +288,10 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       { key: "enabled", label: "状态", render: (row) => <Pill tone={row.enabled ? "success" : "danger"}>{row.enabled ? "enabled" : "disabled"}</Pill> },
       { key: "builtin", label: "来源", render: (row) => <Pill tone={row.builtin ? "neutral" : "info"}>{row.builtin ? "builtin" : "custom"}</Pill> },
       { key: "system_prompt_bytes", label: "Prompt", render: (row) => `${compactNumber(row.system_prompt_bytes)} B` },
+      { key: "subtract_system_prompt_tokens", label: "减去 Prompt tokens", render: (row) => <Pill tone={row.subtract_system_prompt_tokens ? "success" : "neutral"}>{row.subtract_system_prompt_tokens ? `-${compactNumber(row.system_prompt_token_offset)}` : "off"}</Pill> },
       timeColumn,
     ],
-    create: { label: "创建模型", path: "/admin/kiro-gateway/models", description: "自定义模型必须指向一个内置目标模型。", template: { model_id: "", display_name: "", target_model_id: "claude-sonnet-4-6", system_prompt: null, enabled: true } },
+    create: { label: "创建模型", path: "/admin/kiro-gateway/models", description: "自定义模型必须指向一个内置目标模型。", template: { model_id: "", display_name: "", target_model_id: "claude-sonnet-4-6", system_prompt: null, subtract_system_prompt_tokens: false, system_prompt_token_offset: 5000, enabled: true } },
   },
   "kiro-upstreams": {
     eyebrow: "ANTHROPIC DIRECT",
@@ -373,7 +374,7 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
     return { name: row.name ?? "", account_names: row.account_names ?? [] };
   }
   if (kind === "kiro-models") {
-    return { display_name: row.display_name ?? "", target_model_id: row.target_model_id ?? "", system_prompt: "", clear_system_prompt: false, enabled: row.enabled ?? true };
+    return { display_name: row.display_name ?? "", target_model_id: row.target_model_id ?? "", system_prompt: "", clear_system_prompt: false, subtract_system_prompt_tokens: row.subtract_system_prompt_tokens ?? false, system_prompt_token_offset: numberValue(row.system_prompt_token_offset, 5000), enabled: row.enabled ?? true };
   }
   if (kind === "kiro-upstreams") {
     return {

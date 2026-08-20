@@ -103,8 +103,9 @@ pub use kiro_account::{
     ADMIN_KIRO_ACCOUNT_ISSUE_DISABLED, ADMIN_KIRO_ACCOUNT_ISSUE_ERROR,
 };
 pub use kiro_model_profile::{
-    AdminKiroModelProfile, UpsertAdminKiroModelProfile, KIRO_MODEL_PROFILE_KIND_BUILTIN_OVERRIDE,
-    KIRO_MODEL_PROFILE_KIND_CUSTOM,
+    AdminKiroModelProfile, KiroSystemPromptTokenOffset, UpsertAdminKiroModelProfile,
+    DEFAULT_KIRO_SYSTEM_PROMPT_TOKEN_OFFSET, KIRO_MODEL_PROFILE_KIND_BUILTIN_OVERRIDE,
+    KIRO_MODEL_PROFILE_KIND_CUSTOM, MIN_KIRO_INPUT_TOKENS_AFTER_SYSTEM_PROMPT_OFFSET,
 };
 pub use kiro_model_routing::{
     kiro_model_channel_preference, kiro_model_group_preference,

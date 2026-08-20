@@ -103,6 +103,7 @@ pub struct StreamContext {
     code_reference_count: usize,
     upstream_failure: Option<KiroRuntimeFailure>,
     hidden_thinking_enabled: bool,
+    system_prompt_token_offset: llm_access_core::store::KiroSystemPromptTokenOffset,
 }
 
 impl StreamContext {
@@ -156,6 +157,8 @@ impl StreamContext {
             code_reference_count: 0,
             upstream_failure: None,
             hidden_thinking_enabled: false,
+            system_prompt_token_offset:
+                llm_access_core::store::KiroSystemPromptTokenOffset::default(),
         }
     }
 
@@ -183,6 +186,18 @@ impl StreamContext {
         self
     }
 
+    pub fn with_system_prompt_token_offset(
+        mut self,
+        offset: llm_access_core::store::KiroSystemPromptTokenOffset,
+    ) -> Self {
+        self.system_prompt_token_offset = offset;
+        self
+    }
+
+    fn reported_input_tokens(&self, counted: i32) -> i32 {
+        self.system_prompt_token_offset.apply_i32(counted)
+    }
+
     fn structured_output_mode(&self) -> bool {
         self.structured_output_tool_name.is_some() && !self.thinking_enabled
     }
@@ -202,7 +217,7 @@ impl StreamContext {
     pub fn final_usage(&self) -> (i32, i32) {
         if let Some(usage) = self.upstream_token_usage.filter(|usage| usage.observed()) {
             return (
-                clamp_token_count(usage.total_input_tokens()),
+                self.reported_input_tokens(clamp_token_count(usage.total_input_tokens())),
                 clamp_token_count(usage.output_tokens),
             );
         }
@@ -211,7 +226,7 @@ impl StreamContext {
             self.context_input_tokens,
             self.context_usage_min_request_tokens,
         );
-        (input_tokens, self.output_tokens.max(1))
+        (self.reported_input_tokens(input_tokens), self.output_tokens.max(1))
     }
 
     pub fn request_input_tokens(&self) -> i32 {
@@ -360,7 +375,7 @@ impl StreamContext {
                 "stop_details":null,
                 "stop_reason":null,
                 "stop_sequence":null,
-                "usage": anthropic_usage_json(self.input_tokens, 1, 0)
+                "usage": anthropic_usage_json(self.reported_input_tokens(self.input_tokens), 1, 0)
             }
         })
     }
@@ -990,6 +1005,14 @@ impl BufferedStreamContext {
 
     pub fn with_context_usage_min_request_tokens(mut self, threshold: u64) -> Self {
         self.inner = self.inner.with_context_usage_min_request_tokens(threshold);
+        self
+    }
+
+    pub fn with_system_prompt_token_offset(
+        mut self,
+        offset: llm_access_core::store::KiroSystemPromptTokenOffset,
+    ) -> Self {
+        self.inner = self.inner.with_system_prompt_token_offset(offset);
         self
     }
 

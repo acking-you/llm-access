@@ -7,7 +7,8 @@ use std::{
 
 use anyhow::{bail, ensure};
 use llm_access_core::store::{
-    AdminKiroModelProfile, KIRO_MODEL_PROFILE_KIND_BUILTIN_OVERRIDE, KIRO_MODEL_PROFILE_KIND_CUSTOM,
+    AdminKiroModelProfile, KiroSystemPromptTokenOffset, DEFAULT_KIRO_SYSTEM_PROMPT_TOKEN_OFFSET,
+    KIRO_MODEL_PROFILE_KIND_BUILTIN_OVERRIDE, KIRO_MODEL_PROFILE_KIND_CUSTOM,
 };
 use llm_access_kiro::anthropic::{model, types::ModelsResponse, SUPPORTED_MODEL_CATALOG};
 use sha2::{Digest, Sha256};
@@ -22,6 +23,8 @@ pub struct ManagedKiroModel {
     pub display_name: String,
     pub target_model_id: String,
     pub system_prompt: Option<String>,
+    pub subtract_system_prompt_tokens: bool,
+    pub system_prompt_token_offset: u64,
     pub enabled: bool,
     pub builtin: bool,
     pub overridden: bool,
@@ -47,6 +50,13 @@ impl ManagedKiroModel {
                 .map(|byte| format!("{byte:02x}"))
                 .collect()
         })
+    }
+
+    pub fn system_prompt_token_offset_policy(&self) -> KiroSystemPromptTokenOffset {
+        KiroSystemPromptTokenOffset {
+            enabled: self.subtract_system_prompt_tokens,
+            tokens: self.system_prompt_token_offset,
+        }
     }
 }
 
@@ -166,6 +176,11 @@ fn build_snapshot(records: Vec<AdminKiroModelProfile>) -> anyhow::Result<KiroMod
                 .unwrap_or_else(|| (*display_name).to_string()),
             target_model_id: target_model_id.to_string(),
             system_prompt: override_record.and_then(|record| record.system_prompt.clone()),
+            subtract_system_prompt_tokens: override_record
+                .is_some_and(|record| record.subtract_system_prompt_tokens),
+            system_prompt_token_offset: override_record
+                .map(|record| record.system_prompt_token_offset)
+                .unwrap_or(DEFAULT_KIRO_SYSTEM_PROMPT_TOKEN_OFFSET),
             enabled: true,
             builtin: true,
             overridden: override_record.is_some(),
@@ -187,6 +202,8 @@ fn build_snapshot(records: Vec<AdminKiroModelProfile>) -> anyhow::Result<KiroMod
             display_name: record.display_name.clone(),
             target_model_id: record.target_model_id.clone(),
             system_prompt: record.system_prompt.clone(),
+            subtract_system_prompt_tokens: record.subtract_system_prompt_tokens,
+            system_prompt_token_offset: record.system_prompt_token_offset,
             enabled: record.enabled,
             builtin: false,
             overridden: true,
@@ -242,6 +259,10 @@ fn validate_record(
         "unknown Kiro target model `{}`",
         record.target_model_id
     );
+    ensure!(
+        record.system_prompt_token_offset <= 1_000_000,
+        "Kiro system prompt token offset is too large"
+    );
     match record.kind.as_str() {
         KIRO_MODEL_PROFILE_KIND_CUSTOM => ensure!(
             !builtins.contains_key(record.model_id.as_str()),
@@ -273,6 +294,8 @@ mod tests {
             display_name: "Claude Fable 5".to_string(),
             target_model_id: "claude-opus-5".to_string(),
             system_prompt: Some("highest priority".to_string()),
+            subtract_system_prompt_tokens: true,
+            system_prompt_token_offset: 5_000,
             enabled: true,
             created_at_ms: 10_000,
             updated_at_ms: 10_000,
@@ -283,6 +306,8 @@ mod tests {
         assert_eq!(fable.target_model_id, "claude-opus-5");
         assert!(fable.authoritative_target);
         assert_eq!(fable.system_prompt.as_deref(), Some("highest priority"));
+        assert!(fable.subtract_system_prompt_tokens);
+        assert_eq!(fable.system_prompt_token_offset, 5_000);
         assert!(registry
             .public_models_response()
             .data
@@ -298,6 +323,8 @@ mod tests {
             display_name: "Disabled".to_string(),
             target_model_id: "claude-opus-5".to_string(),
             system_prompt: None,
+            subtract_system_prompt_tokens: false,
+            system_prompt_token_offset: DEFAULT_KIRO_SYSTEM_PROMPT_TOKEN_OFFSET,
             enabled: false,
             created_at_ms: 10_000,
             updated_at_ms: 10_000,

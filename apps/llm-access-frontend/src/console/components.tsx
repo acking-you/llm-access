@@ -658,6 +658,8 @@ function fieldLabel(key: string): string {
     target_model_id: "目标 Model ID",
     system_prompt: "System Prompt",
     clear_system_prompt: "清空 System Prompt",
+    subtract_system_prompt_tokens: "预先减去预制 System Prompt tokens",
+    system_prompt_token_offset: "预制 System Prompt token 量",
     small_input_high_credit_boost: "小输入高 Credits 加权",
     target_input_tokens: "目标输入 Token",
     credit_start: "Credits 起点",
@@ -754,6 +756,7 @@ const NUMBER_FIELD_KEYS = new Set([
   "minimum_cache_hit_rate",
   "ratio",
   "max_input_growth_multiplier",
+  "system_prompt_token_offset",
 ]);
 
 function numberField(key: string): boolean {

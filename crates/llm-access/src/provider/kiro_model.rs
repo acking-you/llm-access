@@ -190,6 +190,7 @@ pub fn build_kiro_cache_context(
         billable_model_multipliers: parse_kiro_billable_model_multipliers_json(
             &route.billable_model_multipliers_json,
         )?,
+        system_prompt_token_offset: llm_access_core::store::KiroSystemPromptTokenOffset::default(),
     })
 }
 fn parse_kiro_cache_kmodels_json(value: &str) -> anyhow::Result<BTreeMap<String, f64>> {

@@ -9,7 +9,8 @@ use llm_access_core::store::{
 use super::{PgRow, PostgresControlRepository};
 
 const PROFILE_COLUMNS: &str = "model_id, kind, display_name, target_model_id, system_prompt, \
-                               enabled, created_at_ms, updated_at_ms";
+                               enabled, subtract_system_prompt_tokens, \
+                               system_prompt_token_offset, created_at_ms, updated_at_ms";
 
 fn profile_from_row(row: &PgRow) -> AdminKiroModelProfile {
     AdminKiroModelProfile {
@@ -19,8 +20,10 @@ fn profile_from_row(row: &PgRow) -> AdminKiroModelProfile {
         target_model_id: row.get(3),
         system_prompt: row.get(4),
         enabled: row.get(5),
-        created_at_ms: row.get(6),
-        updated_at_ms: row.get(7),
+        subtract_system_prompt_tokens: row.get(6),
+        system_prompt_token_offset: row.get::<_, i64>(7).max(0) as u64,
+        created_at_ms: row.get(8),
+        updated_at_ms: row.get(9),
     }
 }
 
@@ -50,14 +53,17 @@ impl AdminKiroModelStore for PostgresControlRepository {
                 &format!(
                     "INSERT INTO llm_kiro_model_profiles (
                          model_id, kind, display_name, target_model_id, system_prompt, enabled,
+                         subtract_system_prompt_tokens, system_prompt_token_offset,
                          created_at_ms, updated_at_ms
-                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                      ON CONFLICT (model_id) DO UPDATE SET
                          kind = EXCLUDED.kind,
                          display_name = EXCLUDED.display_name,
                          target_model_id = EXCLUDED.target_model_id,
                          system_prompt = EXCLUDED.system_prompt,
                          enabled = EXCLUDED.enabled,
+                         subtract_system_prompt_tokens = EXCLUDED.subtract_system_prompt_tokens,
+                         system_prompt_token_offset = EXCLUDED.system_prompt_token_offset,
                          updated_at_ms = EXCLUDED.updated_at_ms
                      RETURNING {PROFILE_COLUMNS}"
                 ),
@@ -68,6 +74,8 @@ impl AdminKiroModelStore for PostgresControlRepository {
                     &profile.target_model_id,
                     &profile.system_prompt,
                     &profile.enabled,
+                    &profile.subtract_system_prompt_tokens,
+                    &(profile.system_prompt_token_offset as i64),
                     &profile.created_at_ms,
                     &profile.updated_at_ms,
                 ],

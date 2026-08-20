@@ -286,6 +286,11 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
     }
     let mut cache_ctx = build_kiro_cache_context(route, &conversation_state, cache_simulator)
         .map_err(|err| format!("Kiro cache configuration is invalid: {err}"))?;
+    cache_ctx.system_prompt_token_offset = plan
+        .model_registry
+        .resolve(&plan.configured_model)
+        .map(|model| model.system_prompt_token_offset_policy())
+        .unwrap_or_default();
     if matches!(conversion.session_tracking.source, SessionIdSource::GeneratedFallback(_)) {
         if let Some(recovered) = cache_simulator.recover_conversation_id_from_runtime_projection(
             &cache_ctx.projection,
@@ -1017,7 +1022,13 @@ pub async fn dispatch_kiro_proxy(
         }
         let mut cache_ctx =
             match build_kiro_cache_context(&route, &conversation_state, &kiro_cache_simulator) {
-                Ok(context) => context,
+                Ok(mut context) => {
+                    context.system_prompt_token_offset = managed_model
+                        .as_ref()
+                        .map(|model| model.system_prompt_token_offset_policy())
+                        .unwrap_or_default();
+                    context
+                },
                 Err(err) => {
                     return kiro_json_error(
                         StatusCode::INTERNAL_SERVER_ERROR,

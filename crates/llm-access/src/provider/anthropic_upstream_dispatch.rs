@@ -1689,6 +1689,8 @@ data: [DONE]
                 display_name: "Claude Fable 5".to_string(),
                 target_model_id: "claude-opus-5".to_string(),
                 system_prompt: Some("managed instruction".to_string()),
+                subtract_system_prompt_tokens: false,
+                system_prompt_token_offset: 5_000,
                 enabled: true,
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,

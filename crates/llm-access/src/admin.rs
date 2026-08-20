@@ -29,10 +29,11 @@ use llm_access_core::{
         AdminProxyConfigPatch, AdminReviewQueueAction, AdminRuntimeConfig, NewAdminAccountGroup,
         NewAdminCodexAccount, NewAdminCodexImportJob, NewAdminCodexImportJobItem, NewAdminKey,
         NewAdminKiroAccount, NewAdminProxyConfig, UpdateAdminRuntimeConfig,
-        UpsertAdminKiroModelProfile, UpsertAdminModelTokenPrice, KEY_STATUS_ACTIVE,
-        KEY_STATUS_DISABLED, KIRO_MODEL_PROFILE_KIND_BUILTIN_OVERRIDE,
-        KIRO_MODEL_PROFILE_KIND_CUSTOM, KIRO_PREFIX_CACHE_MODE_FORMULA, PROTOCOL_ANTHROPIC,
-        PROTOCOL_OPENAI, PROVIDER_CODEX, PROVIDER_KIRO,
+        UpsertAdminKiroModelProfile, UpsertAdminModelTokenPrice,
+        DEFAULT_KIRO_SYSTEM_PROMPT_TOKEN_OFFSET, KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED,
+        KIRO_MODEL_PROFILE_KIND_BUILTIN_OVERRIDE, KIRO_MODEL_PROFILE_KIND_CUSTOM,
+        KIRO_PREFIX_CACHE_MODE_FORMULA, PROTOCOL_ANTHROPIC, PROTOCOL_OPENAI, PROVIDER_CODEX,
+        PROVIDER_KIRO,
     },
 };
 use llm_access_kiro::{
@@ -172,6 +173,8 @@ struct AdminKiroModelSummary {
     overridden: bool,
     system_prompt_bytes: usize,
     system_prompt_sha256: Option<String>,
+    subtract_system_prompt_tokens: bool,
+    system_prompt_token_offset: u64,
     created_at_ms: i64,
     updated_at_ms: i64,
 }
@@ -190,6 +193,10 @@ pub(crate) struct CreateAdminKiroModelRequest {
     target_model_id: String,
     #[serde(default)]
     system_prompt: Option<String>,
+    #[serde(default)]
+    subtract_system_prompt_tokens: bool,
+    #[serde(default = "default_kiro_system_prompt_token_offset")]
+    system_prompt_token_offset: u64,
     #[serde(default = "default_true")]
     enabled: bool,
 }
@@ -204,6 +211,10 @@ pub(crate) struct PatchAdminKiroModelRequest {
     system_prompt: Option<String>,
     #[serde(default)]
     clear_system_prompt: bool,
+    #[serde(default)]
+    subtract_system_prompt_tokens: Option<bool>,
+    #[serde(default)]
+    system_prompt_token_offset: Option<u64>,
     #[serde(default)]
     enabled: Option<bool>,
 }
@@ -1141,6 +1152,11 @@ pub(crate) async fn create_admin_kiro_model(
         Ok(value) => value,
         Err(err) => return err.into_response(),
     };
+    let system_prompt_token_offset =
+        match normalize_admin_kiro_system_prompt_token_offset(request.system_prompt_token_offset) {
+            Ok(value) => value,
+            Err(err) => return err.into_response(),
+        };
     let now = now_ms();
     let profile = match state
         .admin_kiro_model_store
@@ -1151,6 +1167,8 @@ pub(crate) async fn create_admin_kiro_model(
             target_model_id,
             system_prompt,
             enabled: request.enabled,
+            subtract_system_prompt_tokens: request.subtract_system_prompt_tokens,
+            system_prompt_token_offset,
             created_at_ms: now,
             updated_at_ms: now,
         })
@@ -1206,6 +1224,16 @@ pub(crate) async fn patch_admin_kiro_model(
         current.system_prompt.clone()
     };
     let enabled = request.enabled.unwrap_or(current.enabled);
+    let subtract_system_prompt_tokens = request
+        .subtract_system_prompt_tokens
+        .unwrap_or(current.subtract_system_prompt_tokens);
+    let system_prompt_token_offset = match request.system_prompt_token_offset {
+        Some(value) => match normalize_admin_kiro_system_prompt_token_offset(value) {
+            Ok(value) => value,
+            Err(err) => return err.into_response(),
+        },
+        None => current.system_prompt_token_offset,
+    };
     if current.builtin && !enabled {
         return bad_request("Built-in Kiro models cannot be disabled").into_response();
     }
@@ -1222,6 +1250,8 @@ pub(crate) async fn patch_admin_kiro_model(
             target_model_id,
             system_prompt,
             enabled,
+            subtract_system_prompt_tokens,
+            system_prompt_token_offset,
             created_at_ms: current.created_at_ms,
             updated_at_ms: now_ms(),
         })
@@ -1285,6 +1315,8 @@ fn admin_kiro_model_summary(model: crate::kiro_models::ManagedKiroModel) -> Admi
         overridden: model.overridden,
         system_prompt_bytes,
         system_prompt_sha256,
+        subtract_system_prompt_tokens: model.subtract_system_prompt_tokens,
+        system_prompt_token_offset: model.system_prompt_token_offset,
         created_at_ms: model.created_at_ms,
         updated_at_ms: model.updated_at_ms,
     }
@@ -1347,6 +1379,17 @@ fn normalize_admin_kiro_system_prompt(
 
 fn default_true() -> bool {
     true
+}
+
+fn default_kiro_system_prompt_token_offset() -> u64 {
+    DEFAULT_KIRO_SYSTEM_PROMPT_TOKEN_OFFSET
+}
+
+fn normalize_admin_kiro_system_prompt_token_offset(value: u64) -> Result<u64, AdminHttpError> {
+    if value > 1_000_000 {
+        return Err(bad_request("Kiro system prompt token offset is too large"));
+    }
+    Ok(value)
 }
 
 pub(crate) async fn get_llm_gateway_config(

@@ -35,16 +35,21 @@ pub(crate) async fn count_tokens(
                 .into_response();
         }
         if model.authoritative_target {
-            payload.model = model.target_model_id;
+            payload.model.clone_from(&model.target_model_id);
         }
-        if let Some(prompt) = model.system_prompt {
+        if let Some(prompt) = model.system_prompt.as_deref() {
             payload
                 .system
                 .get_or_insert_with(Vec::new)
                 .push(SystemMessage {
-                    text: prompt,
+                    text: prompt.to_string(),
                 });
         }
+        let mut counted = count_tokens_response(payload);
+        counted.input_tokens = model
+            .system_prompt_token_offset_policy()
+            .apply_i32(counted.input_tokens);
+        return Json(counted).into_response();
     }
     Json(count_tokens_response(payload)).into_response()
 }

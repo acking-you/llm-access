@@ -692,6 +692,7 @@ pub async fn stream_kiro_upstream_response(
         } = ctx;
         let stream_model = model.clone();
         let context_usage_min_request_tokens = route.context_usage_min_request_tokens;
+        let system_prompt_token_offset = cache_ctx.system_prompt_token_offset;
         let mut guard = KiroStreamRecordGuard {
             control_store,
             key,
@@ -709,7 +710,8 @@ pub async fn stream_kiro_upstream_response(
                 tool_name_map,
                 structured_output_tool_name,
             )
-            .with_context_usage_min_request_tokens(context_usage_min_request_tokens),
+            .with_context_usage_min_request_tokens(context_usage_min_request_tokens)
+            .with_system_prompt_token_offset(system_prompt_token_offset),
             state: StreamRecordState::Pending,
             record_committed: false,
         };
@@ -928,6 +930,8 @@ pub async fn stream_kiro_upstream_response(
                                     },
                                 };
                                 guard.model = fallback.model.clone();
+                                let system_prompt_token_offset =
+                                    fallback.cache_ctx.system_prompt_token_offset;
                                 guard.cache_ctx = fallback.cache_ctx;
                                 guard.stream_ctx = StreamContext::new_with_thinking_visibility(
                                     &fallback.model,
@@ -939,7 +943,8 @@ pub async fn stream_kiro_upstream_response(
                                 )
                                 .with_context_usage_min_request_tokens(
                                     context_usage_min_request_tokens,
-                                );
+                                )
+                                .with_system_prompt_token_offset(system_prompt_token_offset);
                                 retry_request_body = fallback.upstream_request_body.to_vec();
                                 empty_response_retry_enabled =
                                     fallback.empty_response_retry_enabled;
@@ -1604,7 +1609,8 @@ pub async fn non_stream_kiro_response(
         ctx.tool_name_map,
         ctx.structured_output_tool_name.clone(),
     )
-    .with_context_usage_min_request_tokens(ctx.route.context_usage_min_request_tokens);
+    .with_context_usage_min_request_tokens(ctx.route.context_usage_min_request_tokens)
+    .with_system_prompt_token_offset(ctx.cache_ctx.system_prompt_token_offset);
     for event in &events {
         let _ = stream_ctx.process_kiro_event(event);
     }

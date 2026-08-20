@@ -83,16 +83,19 @@ pub fn build_kiro_usage_summary(
                 .saturating_add(upstream.cache_write_input_tokens),
         );
         let real_cached = clamp_u64_to_i32(upstream.cache_read_input_tokens);
+        let (adjusted_uncached, adjusted_cached) = cache_ctx
+            .system_prompt_token_offset
+            .apply_split(real_uncached, real_cached);
         let (uncached, cached) = if usage.cache_estimation_enabled {
             apply_minimum_cache_hit_rate(
                 &cache_ctx.policy,
                 get_context_window_size(model),
-                real_uncached,
-                real_cached,
+                adjusted_uncached,
+                adjusted_cached,
                 usage.credit_usage,
             )
         } else {
-            (real_uncached, real_cached)
+            (adjusted_uncached, adjusted_cached)
         };
         return KiroUsageSummary {
             input_uncached_tokens: uncached,
@@ -114,6 +117,9 @@ pub fn build_kiro_usage_summary(
         usage.context_input_tokens,
         usage.context_usage_min_request_tokens,
     );
+    let resolved_input_tokens = cache_ctx
+        .system_prompt_token_offset
+        .apply_i32(resolved_input_tokens);
     if !usage.cache_estimation_enabled {
         return KiroUsageSummary {
             input_uncached_tokens: resolved_input_tokens,
