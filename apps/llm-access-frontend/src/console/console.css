@@ -2,9 +2,14 @@
   --console-header-height: 48px;
   --console-sidebar-width: 224px;
   --console-sidebar-collapsed: 58px;
+  --console-overlay-left: var(--console-sidebar-width);
   --chart-1: oklch(0.62 0.19 253);
   --chart-2: oklch(0.68 0.15 164);
   --chart-3: oklch(0.72 0.16 74);
+}
+
+html.console-sidebar-collapsed {
+  --console-overlay-left: var(--console-sidebar-collapsed);
 }
 
 .llm-console {
@@ -2693,9 +2698,10 @@
   display: flex;
   inset: 0;
   justify-content: center;
+  left: var(--console-overlay-left);
   padding: 24px;
   position: fixed;
-  z-index: 100;
+  z-index: 120;
 }
 
 .console-overlay.center,
@@ -2721,7 +2727,20 @@
   width: min(720px, 100%);
 }
 
-.console-drawer.wide { width: min(1180px, 100%); }
+.console-drawer.wide { width: min(1180px, calc(100vw - var(--console-overlay-left) - 48px), 100%); }
+
+.llm-console .scrim,
+.llm-console .sheet {
+  left: var(--console-overlay-left);
+}
+
+.llm-console .drawer {
+  top: var(--console-header-height);
+}
+
+.llm-console .toasts {
+  left: var(--console-overlay-left);
+}
 
 .console-drawer-head {
   align-items: flex-start;
@@ -2935,6 +2954,8 @@
   .console-main,
   .sidebar-collapsed .console-main { margin-left: 0; }
   .console-mobile-scrim { background: rgb(0 0 0 / 0.35); inset: var(--console-header-height) 0 0; position: fixed; z-index: 70; }
+  :root,
+  html.console-sidebar-collapsed { --console-overlay-left: 0px; }
   .console-dashboard-grid { grid-template-columns: 1fr; }
   .console-stat-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .console-stat + .console-stat { border-left: 0; }

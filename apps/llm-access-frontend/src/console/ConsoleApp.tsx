@@ -22,7 +22,8 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import { App as AiReviewConsole } from "../App";
 import { abortPendingRouteRequests } from "../request-lifecycle";
 import { useTheme } from "../theme";
@@ -166,6 +167,11 @@ export function ConsoleApp() {
     localStorage.setItem("llm-access-sidebar", sidebarCollapsed ? "collapsed" : "expanded");
   }, [sidebarCollapsed]);
 
+  useLayoutEffect(() => {
+    document.documentElement.classList.toggle("console-sidebar-collapsed", sidebarCollapsed);
+    return () => document.documentElement.classList.remove("console-sidebar-collapsed");
+  }, [sidebarCollapsed]);
+
   useEffect(() => {
     let cancelled = false;
     const check = () => gatewayApi.health().then(() => !cancelled && setHealthy(true)).catch(() => !cancelled && setHealthy(false));
@@ -232,31 +238,37 @@ export function ConsoleApp() {
         </main>
       </div>
 
-      {searchOpen ? (
-        <div className="console-command-overlay" onMouseDown={() => setSearchOpen(false)}>
-          <div className="console-command" role="dialog" aria-modal="true" aria-label="快速跳转" onMouseDown={(event) => event.stopPropagation()}>
-            <label><Search size={18} /><input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索页面、资源或操作…" /><kbd>esc</kbd></label>
-            <div className="console-command-results">
-              {filteredRoutes.map((item) => {
-                const Icon = item.icon;
-                return <button key={item.id} type="button" onClick={() => navigate(item.id)}><span className="console-command-icon"><Icon size={17} /></span><span><strong>{item.label}</strong><small>{item.description}</small></span><em>{item.group}</em></button>;
-              })}
-              {filteredRoutes.length === 0 ? <div className="console-command-empty">没有匹配页面</div> : null}
-            </div>
-          </div>
-        </div>
-      ) : null}
+      {searchOpen
+        ? createPortal(
+            <div className="console-command-overlay" onMouseDown={() => setSearchOpen(false)}>
+              <div className="console-command" role="dialog" aria-modal="true" aria-label="快速跳转" onMouseDown={(event) => event.stopPropagation()}>
+                <label><Search size={18} /><input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索页面、资源或操作…" /><kbd>esc</kbd></label>
+                <div className="console-command-results">
+                  {filteredRoutes.map((item) => {
+                    const Icon = item.icon;
+                    return <button key={item.id} type="button" onClick={() => navigate(item.id)}><span className="console-command-icon"><Icon size={17} /></span><span><strong>{item.label}</strong><small>{item.description}</small></span><em>{item.group}</em></button>;
+                  })}
+                  {filteredRoutes.length === 0 ? <div className="console-command-empty">没有匹配页面</div> : null}
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
 
-      {connectionOpen ? (
-        <div className="console-command-overlay" onMouseDown={() => setConnectionOpen(false)}>
-          <div className="console-connection" role="dialog" aria-modal="true" onMouseDown={(event) => event.stopPropagation()}>
-            <div className="console-connection-head"><span><Network size={18} />连接设置</span><button type="button" className="icon-btn ghost" onClick={() => setConnectionOpen(false)}><X size={16} /></button></div>
-            <p>默认通过 llm-access-frontend 的同源代理访问本机管理面。只有部署为直连模式时才需要临时 Admin Token。</p>
-            <label className="console-field"><span>Session-only Admin Token（完整值）</span><input type="text" value={adminToken} onChange={(event) => setAdminToken(event.target.value)} placeholder="留空使用本机访问策略" /></label>
-            <div className="console-connection-actions"><button type="button" className="ghost" onClick={() => { gatewayApi.setAdminToken(""); setAdminToken(""); }}>清除</button><button type="button" className="primary" onClick={() => { gatewayApi.setAdminToken(adminToken); setConnectionOpen(false); }}>保存到 Session</button></div>
-          </div>
-        </div>
-      ) : null}
+      {connectionOpen
+        ? createPortal(
+            <div className="console-command-overlay" onMouseDown={() => setConnectionOpen(false)}>
+              <div className="console-connection" role="dialog" aria-modal="true" onMouseDown={(event) => event.stopPropagation()}>
+                <div className="console-connection-head"><span><Network size={18} />连接设置</span><button type="button" className="icon-btn ghost" onClick={() => setConnectionOpen(false)}><X size={16} /></button></div>
+                <p>默认通过 llm-access-frontend 的同源代理访问本机管理面。只有部署为直连模式时才需要临时 Admin Token。</p>
+                <label className="console-field"><span>Session-only Admin Token（完整值）</span><input type="text" value={adminToken} onChange={(event) => setAdminToken(event.target.value)} placeholder="留空使用本机访问策略" /></label>
+                <div className="console-connection-actions"><button type="button" className="ghost" onClick={() => { gatewayApi.setAdminToken(""); setAdminToken(""); }}>清除</button><button type="button" className="primary" onClick={() => { gatewayApi.setAdminToken(adminToken); setConnectionOpen(false); }}>保存到 Session</button></div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }

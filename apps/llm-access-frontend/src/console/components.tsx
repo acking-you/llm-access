@@ -28,6 +28,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import type { JsonObject, JsonValue, Tone } from "./model";
 import { compactNumber, formatDuration, isObject, pathValue, stableId, statusTone, text } from "./model";
 
@@ -330,6 +331,19 @@ export function Pager(props: {
   );
 }
 
+function PortalOverlay(props: {
+  className?: string;
+  onMouseDown: () => void;
+  children: ReactNode;
+}) {
+  return createPortal(
+    <div className={props.className ?? "console-overlay"} role="presentation" onMouseDown={props.onMouseDown}>
+      {props.children}
+    </div>,
+    document.body,
+  );
+}
+
 export function Drawer(props: {
   open: boolean;
   title: string;
@@ -350,7 +364,7 @@ export function Drawer(props: {
 
   if (!props.open) return null;
   return (
-    <div className="console-overlay" role="presentation" onMouseDown={props.onClose}>
+    <PortalOverlay onMouseDown={props.onClose}>
       <aside
         className={`console-drawer ${props.wide ? "wide" : ""}`}
         role="dialog"
@@ -370,7 +384,7 @@ export function Drawer(props: {
         <div className="console-drawer-body">{props.children}</div>
         {props.footer ? <div className="console-drawer-foot">{props.footer}</div> : null}
       </aside>
-    </div>
+    </PortalOverlay>
   );
 }
 
@@ -1086,7 +1100,7 @@ export function ConfirmDialog(props: {
 }) {
   if (!props.open) return null;
   return (
-    <div className="console-overlay center" role="presentation" onMouseDown={props.onClose}>
+    <PortalOverlay className="console-overlay center" onMouseDown={props.onClose}>
       <div className="console-confirm" role="alertdialog" aria-modal="true" onMouseDown={(event) => event.stopPropagation()}>
         <div className="console-confirm-icon">
           <AlertTriangle size={20} />
@@ -1103,7 +1117,7 @@ export function ConfirmDialog(props: {
           </button>
         </div>
       </div>
-    </div>
+    </PortalOverlay>
   );
 }
 
