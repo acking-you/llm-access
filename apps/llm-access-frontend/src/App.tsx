@@ -42,7 +42,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { api } from "./api";
 import { useTheme } from "./theme";
-import type { Theme } from "./theme";
+import type { Theme, ThemeOrigin } from "./theme";
 import type {
   ExtractedKeyword,
   KeywordCandidate,
@@ -619,16 +619,16 @@ function CommandBar({
   );
 }
 
-function ThemeToggle({ theme, setTheme }: { theme: Theme; setTheme: (t: Theme) => void }) {
+function ThemeToggle({ theme, setTheme }: { theme: Theme; setTheme: (t: Theme, origin?: ThemeOrigin) => void }) {
   return (
     <div className="seg" role="group" aria-label="Theme">
-      <button className={theme === "system" ? "on" : ""} onClick={() => setTheme("system")} title="System theme">
+      <button className={theme === "system" ? "on" : ""} onClick={(event) => setTheme("system", event)} title="System theme">
         <Monitor size={14} />
       </button>
-      <button className={theme === "light" ? "on" : ""} onClick={() => setTheme("light")} title="Light theme">
+      <button className={theme === "light" ? "on" : ""} onClick={(event) => setTheme("light", event)} title="Light theme">
         <Sun size={14} />
       </button>
-      <button className={theme === "dark" ? "on" : ""} onClick={() => setTheme("dark")} title="Dark theme">
+      <button className={theme === "dark" ? "on" : ""} onClick={(event) => setTheme("dark", event)} title="Dark theme">
         <Moon size={14} />
       </button>
     </div>

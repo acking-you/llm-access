@@ -64,6 +64,14 @@ html.console-sidebar-collapsed {
   filter: invert(1);
 }
 
+.theme-ripple-clone.light .console-brand-mark {
+  filter: none;
+}
+
+.theme-ripple-clone.dark .console-brand-mark {
+  filter: invert(1);
+}
+
 .console-brand > span:last-child {
   align-items: baseline;
   display: flex;
@@ -120,10 +128,10 @@ html.console-sidebar-collapsed {
   inset: 0;
   opacity: 0;
   position: absolute;
-  transform: rotate(-55deg) scale(0.55);
+  transform: rotate(-16deg) scale(0.88);
   transition:
-    opacity 180ms var(--ease),
-    transform 300ms var(--ease);
+    opacity 280ms var(--theme-ease, var(--ease)),
+    transform 520ms var(--theme-ease, var(--ease));
 }
 
 .console-theme-icon svg.active {

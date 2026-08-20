@@ -205,7 +205,7 @@ export function ConsoleApp() {
             className="icon-btn ghost console-theme-toggle"
             aria-label={activeTheme === "dark" ? "切换为明亮模式" : "切换为暗黑模式"}
             title={activeTheme === "dark" ? "切换为明亮模式" : "切换为暗黑模式"}
-            onClick={() => setTheme(activeTheme === "dark" ? "light" : "dark")}
+            onClick={(event) => setTheme(activeTheme === "dark" ? "light" : "dark", event)}
           >
             <span className="console-theme-icon" aria-hidden="true">
               <Sun className={activeTheme === "light" ? "active" : ""} size={17} />
