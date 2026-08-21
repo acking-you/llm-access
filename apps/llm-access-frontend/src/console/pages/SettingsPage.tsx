@@ -5,7 +5,6 @@ import {
   InlineNotice,
   PageHeader,
   Panel,
-  Pill,
   RefreshButton,
   StructuredValueEditor,
 } from "../components";
@@ -23,6 +22,27 @@ interface FieldMetadata {
   step?: number;
 }
 
+const THINKING_GUARD_KEYWORDS_KEY = "kiro_thinking_guard_keywords";
+const THINKING_GUARD_CATEGORIES = [
+  {
+    key: "identity_probe",
+    label: "身份探测",
+    description: "匹配询问模型、助手身份或真实身份的表达。",
+  },
+  {
+    key: "kiro_environment_probe",
+    label: "Kiro 环境探测",
+    description: "匹配询问 Kiro 身份、运行环境、账号、端点或路由的表达。",
+  },
+  {
+    key: "prompt_exfiltration",
+    label: "提示词泄露",
+    description: "匹配索取系统提示词、开发者指令或其他隐藏指令的表达。",
+  },
+] as const;
+
+type ThinkingGuardCategory = (typeof THINKING_GUARD_CATEGORIES)[number]["key"];
+
 const FIELD_METADATA: Record<string, FieldMetadata> = {
   max_request_body_bytes: {
     label: "请求体上限（bytes）",
@@ -36,6 +56,17 @@ const FIELD_METADATA: Record<string, FieldMetadata> = {
     description: "仅限制等待 Kiro HTTP headers；headers 到达后的流式输出不受影响。",
     min: 1_000,
     max: 300_000,
+    step: 1_000,
+  },
+  kiro_thinking_guard_codex_key_id: {
+    label: "Thinking Guard Review Key",
+    description: "用于发起 Codex review 的 key ID；该 key 只需处于启用状态、类型为 Codex 且 secret 非空。",
+  },
+  kiro_thinking_guard_timeout_ms: {
+    label: "Thinking Guard 超时（ms）",
+    description: "从命中关键词到 Codex review 完成的最长等待时间。",
+    min: 1_000,
+    max: 120_000,
     step: 1_000,
   },
 };
@@ -85,6 +116,35 @@ function isLongField(key: string, value: JsonValue): boolean {
   );
 }
 
+function thinkingGuardKeywords(value: JsonValue | undefined): Record<ThinkingGuardCategory, string[]> {
+  const object = isObject(value) ? value : {};
+  return Object.fromEntries(
+    THINKING_GUARD_CATEGORIES.map(({ key }) => [
+      key,
+      Array.isArray(object[key]) ? object[key].filter((item): item is string => typeof item === "string") : [],
+    ]),
+  ) as Record<ThinkingGuardCategory, string[]>;
+}
+
+function thinkingGuardKeywordError(value: JsonValue | undefined): string | null {
+  if (!isObject(value)) return "关键词配置必须是按分类组织的对象。";
+  const supported = new Set<string>(THINKING_GUARD_CATEGORIES.map(({ key }) => key));
+  const unknown = Object.keys(value).filter((key) => !supported.has(key));
+  if (unknown.length > 0) return `存在不支持的分类：${unknown.join("、")}`;
+  const malformed = THINKING_GUARD_CATEGORIES.some(({ key }) => {
+    const phrases = value[key];
+    return phrases !== undefined && (!Array.isArray(phrases) || phrases.some((phrase) => typeof phrase !== "string"));
+  });
+  if (malformed) return "每个关键词分类都必须是字符串数组。";
+  const all = Object.values(thinkingGuardKeywords(value)).flat();
+  if (all.length === 0 || all.length > 512) return "关键词总数必须在 1–512 条之间。";
+  if (all.some((phrase) => {
+    const length = [...phrase.trim()].length;
+    return length < 2 || length > 128;
+  })) return "每条关键词去除首尾空白后必须包含 2–128 个字符。";
+  return null;
+}
+
 export function SettingsPage() {
   const [source, setSource] = useState<JsonObject>({});
   const [draft, setDraft] = useState<JsonObject>({});
@@ -114,11 +174,29 @@ export function SettingsPage() {
 
   const grouped = useMemo(() => {
     const result: Record<SectionKey, Array<[string, JsonValue]>> = { core: [], codex: [], kiro: [], usage: [] };
-    Object.entries(draft).forEach(([key, value]) => result[sectionFor(key)].push([key, value]));
+    Object.entries(draft).forEach(([key, value]) => {
+      if (key !== THINKING_GUARD_KEYWORDS_KEY) result[sectionFor(key)].push([key, value]);
+    });
     return result;
   }, [draft]);
 
   const dirty = JSON.stringify(source) !== JSON.stringify(draft);
+  const guardKeywords = thinkingGuardKeywords(draft[THINKING_GUARD_KEYWORDS_KEY]);
+  const guardKeywordError = loading ? null : thinkingGuardKeywordError(draft[THINKING_GUARD_KEYWORDS_KEY]);
+  const guardKeywordCount = Object.values(guardKeywords).reduce((total, phrases) => total + phrases.length, 0);
+
+  const updateGuardKeywords = (category: ThinkingGuardCategory, raw: string) => {
+    const phrases = raw.split("\n");
+    setDraft((config) => {
+      const current = isObject(config[THINKING_GUARD_KEYWORDS_KEY])
+        ? config[THINKING_GUARD_KEYWORDS_KEY] as JsonObject
+        : {};
+      return {
+        ...config,
+        [THINKING_GUARD_KEYWORDS_KEY]: { ...current, [category]: phrases },
+      };
+    });
+  };
 
   const updateSimple = (key: string, raw: string) => {
     const original = source[key];
@@ -134,6 +212,10 @@ export function SettingsPage() {
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
+    if (guardKeywordError) {
+      setError(guardKeywordError);
+      return;
+    }
     setSaving(true);
     setError(null);
     setSaved(false);
@@ -161,18 +243,44 @@ export function SettingsPage() {
         eyebrow="RUNTIME CONFIG"
         title="运行时配置"
         description="覆盖 StaticFlow Admin 中全部 llm-access 运行参数。保存时只提交改过的字段，未改动的配置保持原值。"
-        meta={<Pill tone={dirty ? "warning" : "success"}>{dirty ? "unsaved changes" : "in sync"}</Pill>}
+        meta={<span>{dirty ? "存在未保存修改" : "配置已同步"}</span>}
         actions={
           <>
             <RefreshButton loading={loading} onClick={() => void load()} label="重新加载" />
             <button type="button" className="ghost" disabled={!dirty || saving} onClick={reset}><RotateCcw size={15} />撤销</button>
-            <button type="submit" className="primary" disabled={!dirty || saving}><Save size={15} />{saving ? "保存中…" : "保存配置"}</button>
+            <button type="submit" className="primary" disabled={!dirty || saving || Boolean(guardKeywordError)}><Save size={15} />{saving ? "保存中…" : "保存配置"}</button>
           </>
         }
       />
 
       {error ? <ErrorNotice error={error} /> : null}
       {saved ? <InlineNotice tone="success">运行时配置已保存并从服务端重新读取。</InlineNotice> : null}
+
+      <Panel title="Thinking Guard 关键词">
+        <div className="console-thinking-guard-intro">
+          <p>仅在最新一轮用户内容命中下列关键词时触发 Codex review。每行一条，保存后立即写入统一 runtime config。</p>
+          <p>当前共 {guardKeywordCount} 条。支持 3 个固定分类、总计 1–512 条；每条去除首尾空白后为 2–128 个字符。</p>
+        </div>
+        {guardKeywordError ? <InlineNotice tone="danger">{guardKeywordError}</InlineNotice> : null}
+        <div className="console-thinking-guard-grid">
+          {THINKING_GUARD_CATEGORIES.map(({ key, label, description }) => (
+            <label key={key} className="console-thinking-guard-category">
+              <span>
+                <strong>{label}</strong>
+                <span>{guardKeywords[key].length} 条</span>
+              </span>
+              <span className="console-thinking-guard-description">{key} · {description}</span>
+              <textarea
+                aria-label={`${label}关键词`}
+                className="console-code-editor compact"
+                value={guardKeywords[key].join("\n")}
+                onChange={(event) => updateGuardKeywords(key, event.target.value)}
+                spellCheck={false}
+              />
+            </label>
+          ))}
+        </div>
+      </Panel>
 
       {(Object.keys(SECTIONS) as SectionKey[]).map((sectionKey) => (
         <Panel key={sectionKey} title={SECTIONS[sectionKey].title}>
@@ -216,7 +324,7 @@ export function SettingsPage() {
 
       <div className="console-sticky-save">
         <span>{dirty ? "存在尚未保存的运行时修改" : `已加载 ${Object.keys(draft).length} 个配置字段`}</span>
-        <button type="submit" className="primary" disabled={!dirty || saving}><Save size={15} />保存更改</button>
+        <button type="submit" className="primary" disabled={!dirty || saving || Boolean(guardKeywordError)}><Save size={15} />保存更改</button>
       </div>
     </form>
   );

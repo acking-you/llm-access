@@ -513,24 +513,22 @@ async fn review_request(
 }
 
 fn validate_review_key(key: &AdminKey) -> Result<(), ReviewFailure> {
-    let valid = key.status == KEY_STATUS_ACTIVE
-        && key.provider_type == PROVIDER_CODEX
-        && !key.public_visible
-        && !key.moderation_enabled
-        && !key.codex_responses_lite_enabled
-        && !key.codex_full_request_logging_enabled
-        && !key.codex_strict_session_rejection_enabled
-        && !key.secret.trim().is_empty();
+    // The key's route toggles remain ordinary operator-controlled behavior for
+    // the nested request. Only reject a key that cannot authenticate a Codex route.
+    let valid = review_key_fields_are_usable(&key.status, &key.provider_type, &key.secret);
     if valid {
         Ok(())
     } else {
         Err(ReviewFailure {
             kind: "review_key_invalid",
-            message: "dedicated Codex review key is disabled, public, or has unsafe route settings"
-                .to_string(),
+            message: "dedicated review key must be an active Codex key with a secret".to_string(),
             should_record_synthetic_usage: true,
         })
     }
+}
+
+fn review_key_fields_are_usable(status: &str, provider_type: &str, secret: &str) -> bool {
+    status == KEY_STATUS_ACTIVE && provider_type == PROVIDER_CODEX && !secret.trim().is_empty()
 }
 
 fn bounded_review_text(text: &str) -> String {
@@ -940,6 +938,14 @@ mod tests {
             "messages": messages
         }))
         .expect("messages request")
+    }
+
+    #[test]
+    fn review_key_usability_only_requires_an_active_codex_key_with_a_secret() {
+        assert!(review_key_fields_are_usable(KEY_STATUS_ACTIVE, PROVIDER_CODEX, "secret"));
+        assert!(!review_key_fields_are_usable("disabled", PROVIDER_CODEX, "secret"));
+        assert!(!review_key_fields_are_usable(KEY_STATUS_ACTIVE, "kiro", "secret"));
+        assert!(!review_key_fields_are_usable(KEY_STATUS_ACTIVE, PROVIDER_CODEX, "  "));
     }
 
     #[test]

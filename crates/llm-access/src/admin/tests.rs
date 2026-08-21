@@ -973,6 +973,36 @@ fn runtime_config_update_accepts_thinking_guard_config() {
 }
 
 #[test]
+fn runtime_config_update_rejects_unknown_thinking_guard_keyword_category() {
+    let mut keywords = BTreeMap::new();
+    keywords.insert("unknown_probe".to_string(), vec!["secret phrase".to_string()]);
+    let err =
+        apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
+            kiro_thinking_guard_keywords: Some(keywords),
+            ..UpdateAdminRuntimeConfig::default()
+        })
+        .expect_err("unknown thinking guard category should be rejected");
+
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(err.message.contains("unsupported category"));
+}
+
+#[test]
+fn runtime_config_update_rejects_invalid_thinking_guard_keyword_phrase() {
+    let mut keywords = BTreeMap::new();
+    keywords.insert("identity_probe".to_string(), vec!["x".to_string()]);
+    let err =
+        apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
+            kiro_thinking_guard_keywords: Some(keywords),
+            ..UpdateAdminRuntimeConfig::default()
+        })
+        .expect_err("one-character thinking guard phrase should be rejected");
+
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(err.message.contains("between 2 and 128 characters"));
+}
+
+#[test]
 fn runtime_config_update_rejects_invalid_thinking_guard_timeout() {
     let err =
         apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
