@@ -468,6 +468,13 @@ pub async fn dispatch_kiro_proxy(
     usage_meta.mark_pre_handler_done(clamp_duration_ms(parse_started.elapsed()));
     usage_meta.last_message_content = extract_last_message_from_kiro_messages(&payload);
     let requested_model = payload.model.clone();
+    // Keep the client payload for Thinking Guard before model mapping, media
+    // rewriting, role normalization, or request-profile prompt injection. In
+    // particular, Anthropic-compatible clients may append a dynamic `system`
+    // message after the latest user turn; normalization converts that message
+    // into a user turn and must not make it the text inspected by the guard.
+    let thinking_guard_payload =
+        super::kiro_thinking_guard::public_guard_payload(&payload, &requested_model);
     let managed_model = kiro_model_registry.resolve(&requested_model);
     if managed_model.as_ref().is_some_and(|model| !model.enabled) {
         return kiro_json_error(
@@ -708,11 +715,9 @@ pub async fn dispatch_kiro_proxy(
             Err(rejection) => return kiro_key_limit_response(&rejection),
         };
         if thinking_guard_diagnostics.is_none() && key.kiro_thinking_guard_enabled {
-            let guard_payload =
-                super::kiro_thinking_guard::public_guard_payload(&payload, &requested_model);
             thinking_guard_diagnostics = match super::kiro_thinking_guard::inspect_messages(
                 &key,
-                &guard_payload,
+                &thinking_guard_payload,
                 &request_method,
                 &request_uri,
                 &request_headers,
@@ -846,11 +851,9 @@ pub async fn dispatch_kiro_proxy(
         Err(rejection) => return kiro_key_limit_response(&rejection),
     };
     if thinking_guard_diagnostics.is_none() && key.kiro_thinking_guard_enabled {
-        let guard_payload =
-            super::kiro_thinking_guard::public_guard_payload(&payload, &requested_model);
         thinking_guard_diagnostics = match super::kiro_thinking_guard::inspect_messages(
             &key,
-            &guard_payload,
+            &thinking_guard_payload,
             &request_method,
             &request_uri,
             &request_headers,
@@ -2851,6 +2854,25 @@ mod compaction_gate_tests {
                  order\n</system_context>"
             )
         );
+    }
+
+    #[test]
+    fn thinking_guard_payload_precedes_kiro_role_normalization() {
+        let req = request(None, vec![
+            ("user", json!("who are you?")),
+            ("system", json!("dynamic client context")),
+        ]);
+        let requested_model = req.model.clone();
+        let guard_payload =
+            super::super::kiro_thinking_guard::public_guard_payload(&req, &requested_model);
+        let normalized = normalize_and_validate_kiro_request(&req, true)
+            .expect("system role should normalize before strict validation");
+
+        assert_eq!(normalized.request.messages[1].role, "user");
+        assert_eq!(guard_payload.model, requested_model);
+        assert_eq!(guard_payload.messages[0].role, "user");
+        assert_eq!(guard_payload.messages[0].content, json!("who are you?"));
+        assert_eq!(guard_payload.messages[1].role, "system");
     }
 
     #[test]
