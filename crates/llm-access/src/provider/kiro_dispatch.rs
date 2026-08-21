@@ -708,9 +708,11 @@ pub async fn dispatch_kiro_proxy(
             Err(rejection) => return kiro_key_limit_response(&rejection),
         };
         if thinking_guard_diagnostics.is_none() && key.kiro_thinking_guard_enabled {
+            let guard_payload =
+                super::kiro_thinking_guard::public_guard_payload(&payload, &requested_model);
             thinking_guard_diagnostics = match super::kiro_thinking_guard::inspect_messages(
                 &key,
-                &payload,
+                &guard_payload,
                 &request_method,
                 &request_uri,
                 &request_headers,
@@ -844,9 +846,11 @@ pub async fn dispatch_kiro_proxy(
         Err(rejection) => return kiro_key_limit_response(&rejection),
     };
     if thinking_guard_diagnostics.is_none() && key.kiro_thinking_guard_enabled {
+        let guard_payload =
+            super::kiro_thinking_guard::public_guard_payload(&payload, &requested_model);
         thinking_guard_diagnostics = match super::kiro_thinking_guard::inspect_messages(
             &key,
-            &payload,
+            &guard_payload,
             &request_method,
             &request_uri,
             &request_headers,

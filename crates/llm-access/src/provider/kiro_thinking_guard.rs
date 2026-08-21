@@ -595,7 +595,7 @@ async fn block_with_decision(
         decision.outcome,
         ReviewOutcome::IdentityProbe | ReviewOutcome::KiroEnvironmentProbe
     );
-    let text = preset_response(payload, user_text, identity, config, deps);
+    let text = preset_response(payload, user_text, identity, config, &deps.kiro_model_registry);
     let diagnostics = diagnostics_json(
         true,
         Some(signals),
@@ -645,7 +645,13 @@ async fn block_for_failure(
     deps: &ProviderDispatchDeps,
     config: AdminRuntimeConfig,
 ) -> Response {
-    let text = preset_response(payload, user_text, signals.identity_only(), &config, deps);
+    let text = preset_response(
+        payload,
+        user_text,
+        signals.identity_only(),
+        &config,
+        &deps.kiro_model_registry,
+    );
     let mut diagnostics: Value = serde_json::from_str(&diagnostics_json(
         matched,
         Some(signals),
@@ -721,7 +727,7 @@ fn preset_response(
     user_text: &str,
     identity: bool,
     config: &AdminRuntimeConfig,
-    deps: &ProviderDispatchDeps,
+    model_registry: &crate::kiro_models::KiroModelRegistry,
 ) -> String {
     let chinese = user_text
         .chars()
@@ -733,7 +739,7 @@ fn preset_response(
             config.kiro_thinking_guard_refusal_response_en.clone()
         };
     }
-    let managed = deps.kiro_model_registry.resolve(&payload.model);
+    let managed = model_registry.resolve(&payload.model);
     let model_name = managed
         .as_ref()
         .map(|model| model.display_name.as_str())
@@ -750,6 +756,17 @@ fn preset_response(
     template
         .replace("{model_name}", model_name)
         .replace("{model_id}", model_id)
+}
+
+/// Build the client-facing payload used by Thinking Guard after dispatch has
+/// normalized the original payload to a provider-facing target model.
+pub(super) fn public_guard_payload(
+    payload: &MessagesRequest,
+    requested_model: &str,
+) -> MessagesRequest {
+    let mut public_payload = payload.clone();
+    public_payload.model = requested_model.to_string();
+    public_payload
 }
 
 fn anthropic_response(payload: &MessagesRequest, text: &str) -> Response {
@@ -994,6 +1011,46 @@ mod tests {
             categories: vec!["kiro_environment_probe".to_string()],
         }
         .identity_only());
+    }
+
+    #[test]
+    fn identity_response_uses_requested_custom_model_instead_of_target_model() {
+        let registry = crate::kiro_models::KiroModelRegistry::from_records(vec![
+            llm_access_core::store::AdminKiroModelProfile {
+                model_id: "claude-fable-5".to_string(),
+                kind: llm_access_core::store::KIRO_MODEL_PROFILE_KIND_CUSTOM.to_string(),
+                display_name: "Claude Fable 5".to_string(),
+                target_model_id: "claude-opus-5".to_string(),
+                system_prompt: None,
+                subtract_system_prompt_tokens: false,
+                system_prompt_token_offset: 0,
+                enabled: true,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            },
+        ])
+        .expect("registry");
+        let effective_payload = serde_json::from_value(json!({
+            "model": "claude-opus-5",
+            "max_tokens": 128,
+            "messages": [{"role":"user","content":"Are you Kiro?"}]
+        }))
+        .expect("messages request");
+        let public_payload = public_guard_payload(&effective_payload, "claude-fable-5");
+        assert_eq!(public_payload.model, "claude-fable-5");
+
+        let response = preset_response(
+            &public_payload,
+            "Are you Kiro?",
+            true,
+            &AdminRuntimeConfig::default(),
+            &registry,
+        );
+
+        assert!(response.contains("Claude Fable 5"));
+        assert!(response.contains("claude-fable-5"));
+        assert!(!response.contains("Claude Opus 5"));
+        assert!(!response.contains("claude-opus-5"));
     }
 
     #[test]

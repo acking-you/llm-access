@@ -837,9 +837,11 @@ async fn dispatch_one_route(
         Err(rejection) => return Ok(kiro_key_limit_response(&rejection)),
     };
     if thinking_guard_diagnostics.is_none() && context.key.kiro_thinking_guard_enabled {
+        let guard_payload =
+            super::kiro_thinking_guard::public_guard_payload(&preflight.request, context.model);
         *thinking_guard_diagnostics = match super::kiro_thinking_guard::inspect_messages(
             context.key,
-            &preflight.request,
+            &guard_payload,
             context.request_method,
             context.request_uri,
             context.request_headers,
