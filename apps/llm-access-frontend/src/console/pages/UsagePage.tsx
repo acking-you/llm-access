@@ -60,6 +60,13 @@ interface RequestStreamSignal {
   bodySeen: boolean;
 }
 
+interface ModelPresentation {
+  requested: string;
+  effective: string;
+  profile: string;
+  mapped: boolean;
+}
+
 const PAGE_SIZE = 10;
 const PAYLOAD_PREVIEW_CHARACTERS = 16_000;
 
@@ -349,6 +356,22 @@ function parseDiagnostics(value: unknown): JsonObject {
   }
 }
 
+function modelPresentation(row: JsonObject): ModelPresentation {
+  const diagnostics = parseDiagnostics(row.routing_diagnostics_json);
+  const storedModel = text(row.model, "");
+  const requested = text(diagnostics.requested_model, storedModel);
+  const effective = text(
+    diagnostics.effective_model,
+    text(row.mapped_model, requested !== storedModel ? storedModel : ""),
+  );
+  return {
+    requested,
+    effective,
+    profile: text(diagnostics.model_profile, ""),
+    mapped: Boolean(requested && effective && requested !== effective),
+  };
+}
+
 function requestStreamSignal(row: JsonObject): RequestStreamSignal {
   let bodySeen = false;
   for (const candidate of [row.client_request_body_json, row.full_request_json]) {
@@ -587,6 +610,7 @@ function DetailSection(props: { title: string; children: ReactNode }) {
 
 function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () => void }) {
   const detail = props.detail;
+  const model = modelPresentation(detail);
   const status = numberValue(detail.status_code);
   const badges = rowBadges(detail);
   if (props.loading) {
@@ -595,7 +619,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
         <header className="console-usage-detail-head">
           <div>
             <span className="console-eyebrow">REQUEST INSPECTOR</span>
-            <h2>{text(detail.key_name)} · {text(detail.model)}</h2>
+            <h2>{text(detail.key_name)} · {model.requested || "—"}</h2>
             <p className="mono">{text(detail.id)}</p>
           </div>
           <button type="button" className="icon-btn ghost" aria-label="关闭详情" title="关闭详情" onClick={props.onClose}><X size={16} /></button>
@@ -617,7 +641,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       <header className="console-usage-detail-head">
         <div>
           <span className="console-eyebrow">REQUEST INSPECTOR</span>
-          <h2>{text(detail.key_name)} · {text(detail.model)}</h2>
+          <h2>{text(detail.key_name)} · {model.requested || "—"}</h2>
           <p className="mono">{text(detail.request_method)} {text(detail.request_url)}</p>
         </div>
         <button type="button" className="icon-btn ghost" aria-label="关闭详情" title="关闭详情" onClick={props.onClose}><X size={16} /></button>
@@ -632,7 +656,9 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           { label: "时间", value: formatTime(detail.created_at) },
           { label: "Key", value: `${text(detail.key_name)} · ${text(detail.key_id)}` },
           { label: "账号", value: text(detail.account_name) },
-          { label: "模型", value: text(detail.model) },
+          { label: "请求模型", value: model.requested || "—" },
+          { label: "映射模型", value: model.effective || model.requested || "—" },
+          { label: "模型配置", value: model.profile || "—" },
           { label: "Endpoint", value: text(detail.endpoint) },
           { label: "客户端", value: `${text(detail.client_ip)} · ${text(detail.ip_region)}` },
           { label: "状态", value: status ? `HTTP ${status}` : "—", tone: status >= 200 && status < 300 ? "success" : "danger" },
@@ -899,6 +925,7 @@ export function UsagePage() {
               <tbody>
                 {events.map((row, index) => {
                   const badges = rowBadges(row);
+                  const model = modelPresentation(row);
                   const selectedRow = text(selected?.id, "") === text(row.id, "");
                   const errorSummary = text(row.error_message, text(row.error_class, ""));
                   const tps = numberValue(row.latency_ms) > 0 && numberValue(row.output_tokens) > 0 ? numberValue(row.output_tokens) / (numberValue(row.latency_ms) / 1_000) : 0;
@@ -907,7 +934,7 @@ export function UsagePage() {
                     <tr key={text(row.id, String(index))} className={`clickable ${selectedRow ? "selected" : ""}`} tabIndex={0} onClick={() => void openDetail(row)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void openDetail(row); } }}>
                       <td data-label="时间 / ID"><strong className="usage-time">{formatTime(row.created_at)}</strong><span className="mono usage-id" title={text(row.id)}>{text(row.id)}</span></td>
                       <td data-label="Key / 账号"><strong title={text(row.key_id)}>{text(row.key_name)}</strong><span title={text(row.account_name)}>{text(row.account_name)}</span></td>
-                      <td data-label="模型"><strong className="mono" title={text(row.model)}>{text(row.model)}</strong><span>{text(row.endpoint)}</span></td>
+                      <td data-label="模型"><strong className="mono" title={model.requested}>{model.requested || "—"}</strong><span title={model.mapped ? model.effective : undefined}>{model.mapped ? `→ ${model.effective} · ` : ""}{text(row.endpoint)}</span></td>
                       <td data-label="状态与特殊标记"><div className="console-usage-badges">{badges.map((badge, badgeIndex) => <Pill key={`${badge.label}-${badgeIndex}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>{errorSummary ? <span className="usage-error-summary" title={errorSummary}>{errorSummary}</span> : null}</td>
                       <td data-label="请求形态 / 结束"><div className="usage-stream-state"><Pill tone={stream.shapeTone}>{stream.shape}</Pill><Pill tone={stream.outcomeTone}>{stream.outcome}</Pill></div><span title={stream.evidence}>{stream.evidence}</span></td>
                       <td data-label="延迟"><div className="usage-latencies"><LatencyValue value={row.latency_ms} kind="total" label="整体" /><LatencyValue value={row.first_sse_write_ms} kind="first" label="首字" /><LatencyValue value={row.stream_finish_ms} kind="total" label="完成" /></div>{tps > 0 ? <span>{tps.toFixed(1)} t/s</span> : null}</td>
