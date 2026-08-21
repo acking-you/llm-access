@@ -63,6 +63,9 @@ const fn default_codex_image_generation_max_concurrency() -> u64 {
 }
 
 /// Shared Valkey configuration for the request-path cache layer.
+///
+/// Optional read-through cache in front of the official Postgres control
+/// store. Not a proxy port: custom `CodexControlStore` hosts omit this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestCacheConfig {
     /// Redis or Valkey connection URL.

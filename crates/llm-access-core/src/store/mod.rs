@@ -3,8 +3,8 @@
 //! ## Module map
 //!
 //! `store/` keeps the shared default consts in this `mod.rs` facade and
-//! splits the data model + `*Store` trait interfaces + their `Empty*`
-//! no-op impls into focused submodules, re-exported by name.
+//! splits the data model + fat `*Store` traits + narrow embeddable ports +
+//! their `Empty*` no-op impls into focused submodules, re-exported by name.
 
 mod account_usage;
 mod anthropic_upstream;
@@ -19,6 +19,7 @@ mod kiro_account;
 mod kiro_model_profile;
 mod kiro_model_routing;
 mod moderation;
+mod ports;
 mod proxy;
 mod public;
 mod routes;
@@ -82,10 +83,10 @@ pub use empty::{
     EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore,
     EmptyAdminCodexAccountStore, EmptyAdminConfigStore, EmptyAdminKeyStore,
     EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore, EmptyAdminModerationStore,
-    EmptyAdminProxyStore, EmptyAdminReviewQueueStore, EmptyCodexResetCreditStore,
-    EmptyProviderRouteStore, EmptyPublicAccessStore, EmptyPublicCommunityStore,
-    EmptyPublicStatusStore, EmptyPublicSubmissionStore, EmptyPublicUsageStore,
-    EmptyUsageAnalyticsStore, NoopUsageEventSink, NoopUsageRollupBatchSink,
+    EmptyAdminProxyStore, EmptyAdminReviewQueueStore, EmptyCodexControlStore,
+    EmptyCodexResetCreditStore, EmptyProviderRouteStore, EmptyPublicAccessStore,
+    EmptyPublicCommunityStore, EmptyPublicStatusStore, EmptyPublicSubmissionStore,
+    EmptyPublicUsageStore, EmptyUsageAnalyticsStore, NoopUsageEventSink, NoopUsageRollupBatchSink,
 };
 pub use groups::{
     AdminAccountGroup, AdminAccountGroupOption, AdminAccountGroupPatch, AdminAccountGroupsPage,
@@ -124,6 +125,9 @@ pub use moderation::{
     MODERATION_KEYWORD_SOURCE_JSON, MODERATION_KEYWORD_SOURCE_TXT,
     MODERATION_SESSION_STATUS_BANNED, MODERATION_SESSION_STATUS_UNBANNED,
     MODERATION_UPSTREAM_POLICY_HASH_PREFIX,
+};
+pub use ports::{
+    Authenticator, CodexControlStore, CodexRouteSource, KiroRouteSource, UsageRollupStore,
 };
 pub use proxy::{
     default_proxy_bindings, AdminProxyBinding, AdminProxyConfig, AdminProxyConfigPatch,

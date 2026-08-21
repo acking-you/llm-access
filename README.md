@@ -7,6 +7,9 @@ journal, and AI-review implementations.
 The public StaticFlow repository consumes this repository as the
 `deps/llm-access` submodule. Build this workspace directly.
 
+Crate layering, embeddable Codex control ports, and the optional Valkey
+request-path cache are documented in `docs/library-layers.md`.
+
 The live operator console (Codex/Kiro keys, accounts, usage, moderation) is
 `apps/llm-access-frontend`, not StaticFlow's Yew admin. See that app's README
 and this repository's `AGENTS.md`.

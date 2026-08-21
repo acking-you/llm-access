@@ -1,6 +1,10 @@
-//! Storage trait contracts: every `*Store` trait plus the `UsageEventSink`,
-//! defining the read/write surface that backends (Postgres/DuckDB) implement
-//! and that provider runtimes consume.
+//! Storage trait contracts: every fat `*Store` trait plus the `UsageEventSink`.
+//!
+//! Embeddable Codex-only hosts should prefer the narrow ports in
+//! [`super::ports`] (`Authenticator`, `UsageRollupStore`, `CodexRouteSource`).
+//! These fat traits remain the product-host surface. Request-path Valkey/Redis
+//! caching is an optional adapter inside the official Postgres store, not a
+//! method on these traits.
 
 use async_trait::async_trait;
 
@@ -115,6 +119,9 @@ pub trait CodexResetCreditStore: Send + Sync {
 }
 
 /// Control-plane queries used by request handlers.
+///
+/// Product hosts implement this fat trait. Codex-only stores implement
+/// [`super::Authenticator`] and [`super::UsageRollupStore`] instead.
 #[async_trait]
 pub trait ControlStore: Send + Sync {
     /// Authenticate a bearer secret by hashing it and loading the key state.
@@ -180,6 +187,9 @@ pub trait AdminKiroModelStore: Send + Sync {
 }
 
 /// Provider route/account resolution used by data-plane dispatch.
+///
+/// Product hosts implement this fat Codex+Kiro trait. Codex-only stores
+/// implement [`super::CodexRouteSource`] instead.
 #[async_trait]
 pub trait ProviderRouteStore: Send + Sync {
     /// Resolve the Codex account to use for an authenticated key.

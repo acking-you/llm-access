@@ -43,6 +43,7 @@ use super::{
         ModerationRuntimeSnapshot, NewModerationAllowlistKeyword, NewModerationBannedSession,
         NewModerationCategory, NewModerationKeyword,
     },
+    ports::{Authenticator, CodexRouteSource, UsageRollupStore},
     proxy::{
         default_proxy_binding, default_proxy_bindings, AdminProxyBinding, AdminProxyConfig,
         AdminProxyConfigPatch, AdminProxyTrafficSnapshot, NewAdminProxyConfig,
@@ -84,6 +85,12 @@ pub struct EmptyPublicAccessStore;
 
 /// Empty provider route store used by isolated unit tests.
 pub struct EmptyProviderRouteStore;
+
+/// Codex-only control store used by embeddable hosts and isolated tests.
+///
+/// Implements the narrow Codex ports without Kiro, admin, Valkey, or DuckDB.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct EmptyCodexControlStore;
 
 /// Unconfigured reset-credit store used until a runtime supplies persistence.
 pub struct EmptyCodexResetCreditStore;
@@ -318,6 +325,44 @@ impl ProviderRouteStore for EmptyProviderRouteStore {
         _error_message: &str,
         _checked_at_ms: i64,
     ) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Authenticator for EmptyCodexControlStore {
+    async fn authenticate_bearer_secret(
+        &self,
+        _secret: &str,
+    ) -> anyhow::Result<Option<AuthenticatedKey>> {
+        Ok(None)
+    }
+}
+
+#[async_trait]
+impl UsageRollupStore for EmptyCodexControlStore {
+    async fn apply_usage_rollup(&self, _event: &UsageEvent) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl CodexRouteSource for EmptyCodexControlStore {
+    async fn resolve_codex_route(
+        &self,
+        _key: &AuthenticatedKey,
+    ) -> anyhow::Result<Option<ProviderCodexRoute>> {
+        Ok(None)
+    }
+
+    async fn resolve_codex_account_route(
+        &self,
+        _account_name: &str,
+    ) -> anyhow::Result<Option<ProviderCodexRoute>> {
+        Ok(None)
+    }
+
+    async fn save_codex_auth_update(&self, _update: ProviderCodexAuthUpdate) -> anyhow::Result<()> {
         Ok(())
     }
 }
