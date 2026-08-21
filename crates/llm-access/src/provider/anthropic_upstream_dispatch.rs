@@ -27,7 +27,7 @@ use llm_access_core::{
     },
     usage::UsageEvent,
 };
-use llm_access_kiro::anthropic::preflight::PreprocessedMessagesRequest;
+use llm_access_kiro::anthropic::{preflight::PreprocessedMessagesRequest, types::MessagesRequest};
 
 use super::{
     anthropic_upstream_diagnostics::{
@@ -99,6 +99,7 @@ struct DirectAnthropicDispatchContext<'a> {
     authoritative_target: bool,
     model_profile: Option<&'a str>,
     model_profile_prompt_sha256: Option<&'a str>,
+    guard_request: &'a MessagesRequest,
     request_method: &'a Method,
     request_uri: &'a Uri,
     request_headers: &'a HeaderMap,
@@ -405,6 +406,7 @@ async fn dispatch_anthropic_upstream_routes(
         authoritative_target,
         model_profile,
         model_profile_prompt_sha256,
+        guard_request,
         preflight,
     } = prepared;
     if let Some(response) = enforce_direct_anthropic_moderation(
@@ -444,6 +446,7 @@ async fn dispatch_anthropic_upstream_routes(
         authoritative_target,
         model_profile: model_profile.as_deref(),
         model_profile_prompt_sha256: model_profile_prompt_sha256.as_deref(),
+        guard_request: &guard_request,
         request_method: &replay.method,
         request_uri: &replay.uri,
         request_headers: &replay.headers,
@@ -837,11 +840,9 @@ async fn dispatch_one_route(
         Err(rejection) => return Ok(kiro_key_limit_response(&rejection)),
     };
     if thinking_guard_diagnostics.is_none() && context.key.kiro_thinking_guard_enabled {
-        let guard_payload =
-            super::kiro_thinking_guard::public_guard_payload(&preflight.request, context.model);
         *thinking_guard_diagnostics = match super::kiro_thinking_guard::inspect_messages(
             context.key,
-            &guard_payload,
+            context.guard_request,
             context.request_method,
             context.request_uri,
             context.request_headers,
@@ -1680,6 +1681,26 @@ data: [DONE]
             assert_eq!(route_payload.model, model);
             assert!(mapped_model.is_none());
         }
+    }
+
+    #[test]
+    fn direct_guard_keeps_original_user_turn_before_preflight_role_normalization() {
+        let payload = serde_json::json!({
+            "model": "claude-fable-5",
+            "max_tokens": 128,
+            "messages": [
+                {"role": "user", "content": "who are you?"},
+                {"role": "system", "content": "dynamic client context"}
+            ]
+        });
+
+        let prepared = prepare_test_direct_payload(payload.to_string().as_bytes());
+
+        assert_eq!(prepared.guard_request.model, "claude-fable-5");
+        assert_eq!(prepared.guard_request.messages.len(), 2);
+        assert_eq!(prepared.guard_request.messages[0].role, "user");
+        assert_eq!(prepared.guard_request.messages[0].content, serde_json::json!("who are you?"));
+        assert_eq!(prepared.guard_request.messages[1].role, "system");
     }
 
     #[test]

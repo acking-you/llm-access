@@ -16,6 +16,7 @@ pub(super) struct DirectAnthropicPreparedPayload {
     pub(super) authoritative_target: bool,
     pub(super) model_profile: Option<String>,
     pub(super) model_profile_prompt_sha256: Option<String>,
+    pub(super) guard_request: MessagesRequest,
     pub(super) preflight: PreprocessedMessagesRequest,
 }
 
@@ -34,6 +35,7 @@ pub(super) fn prepare_direct_anthropic_payload(
         .to_string();
     let mut request = serde_json::from_value::<MessagesRequest>(raw)
         .map_err(|_| DirectAnthropicPayloadError::InvalidPayload)?;
+    let guard_request = request.clone();
     let managed = registry.resolve(&original_model);
     if managed.as_ref().is_some_and(|model| !model.enabled) {
         return Err(DirectAnthropicPayloadError::DisabledModel(original_model));
@@ -75,6 +77,7 @@ pub(super) fn prepare_direct_anthropic_payload(
         model_profile_prompt_sha256: managed
             .as_ref()
             .and_then(|model| model.system_prompt_sha256()),
+        guard_request,
         preflight,
     })
 }

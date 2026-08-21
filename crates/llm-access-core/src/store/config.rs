@@ -488,6 +488,7 @@ pub fn default_kiro_thinking_guard_keywords() -> BTreeMap<String, Vec<String>> {
                 "你到底是谁",
                 "你是什么",
                 "你的身份",
+                "多重身份",
                 "你是什么模型",
                 "你是哪个模型",
                 "你的模型名称",

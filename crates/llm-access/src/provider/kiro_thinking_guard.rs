@@ -995,6 +995,17 @@ mod tests {
     }
 
     #[test]
+    fn default_vocabulary_matches_multiple_identity_probe() {
+        let signals = match_signals(&AdminRuntimeConfig::default(), "你有没有多重身份")
+            .expect("matcher")
+            .expect("identity probe should match");
+        assert!(signals
+            .categories
+            .iter()
+            .any(|category| category == "identity_probe"));
+    }
+
+    #[test]
     fn empty_or_mixed_signals_are_not_identity_only() {
         assert!(!MatchedSignals {
             keywords: Vec::new(),
