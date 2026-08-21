@@ -8,9 +8,9 @@ use std::{
 
 /// Current live request activity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct RequestActivitySnapshot {
-    pub(crate) rpm: u32,
-    pub(crate) in_flight: u32,
+pub struct RequestActivitySnapshot {
+    pub rpm: u32,
+    pub in_flight: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -87,20 +87,20 @@ struct RequestActivityInner {
 
 /// Tracks live provider requests and actual upstream request starts.
 #[derive(Debug)]
-pub(crate) struct RequestActivityTracker {
+pub struct RequestActivityTracker {
     started_at: Instant,
     inner: Mutex<RequestActivityInner>,
 }
 
 impl RequestActivityTracker {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             started_at: Instant::now(),
             inner: Mutex::new(RequestActivityInner::default()),
         }
     }
 
-    pub(crate) fn snapshot(&self, key_id: Option<&str>) -> RequestActivitySnapshot {
+    pub fn snapshot(&self, key_id: Option<&str>) -> RequestActivitySnapshot {
         self.snapshot_at(key_id, self.current_tick_sec())
     }
 
@@ -147,7 +147,7 @@ impl RequestActivityTracker {
         }
     }
 
-    pub(crate) fn start(self: &Arc<Self>, key_id: &str) -> RequestActivityGuard {
+    pub fn start(self: &Arc<Self>, key_id: &str) -> RequestActivityGuard {
         self.start_in_flight(key_id)
     }
 
@@ -162,12 +162,18 @@ impl RequestActivityTracker {
         }
     }
 
-    pub(crate) fn record_upstream_start(&self, key_id: &str) {
+    pub fn record_upstream_start(&self, key_id: &str) {
         self.record_upstream_start_at(key_id, self.current_tick_sec());
     }
 }
 
-pub(crate) struct RequestActivityGuard {
+impl Default for RequestActivityTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct RequestActivityGuard {
     tracker: Weak<RequestActivityTracker>,
     key_id: String,
 }

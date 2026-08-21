@@ -7,7 +7,7 @@ use llm_access_kiro::{
 };
 
 #[derive(Clone, Copy)]
-pub(crate) enum KiroAwsService {
+pub enum KiroAwsService {
     Runtime,
     ControlPlane,
     CodeWhispererRuntime,
@@ -23,7 +23,7 @@ impl KiroAwsService {
     }
 }
 
-pub(crate) struct KiroHeaderConfig<'a> {
+pub struct KiroHeaderConfig<'a> {
     pub upstream_host: &'a str,
     pub access_token: &'a str,
     pub service: KiroAwsService,
@@ -41,7 +41,7 @@ struct KiroUserAgents {
     user_agent: String,
 }
 
-pub(crate) fn add_kiro_headers(
+pub fn add_kiro_headers(
     mut request: reqwest::RequestBuilder,
     auth: &KiroAuthRecord,
     config: KiroHeaderConfig<'_>,

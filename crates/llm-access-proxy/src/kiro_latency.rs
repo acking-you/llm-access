@@ -26,22 +26,22 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const BAND_FRACTION: f64 = 0.15;
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct KiroLatencyDimensionStat {
-    pub(crate) key: String,
-    pub(crate) samples: u64,
-    pub(crate) avg_first_token_ms: f64,
+pub struct KiroLatencyDimensionStat {
+    pub key: String,
+    pub samples: u64,
+    pub avg_first_token_ms: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct KiroLatencyRoutingSnapshot {
-    pub(crate) generated_at_ms: i64,
-    pub(crate) global_avg_first_token_ms: f64,
-    pub(crate) accounts: Vec<KiroLatencyDimensionStat>,
-    pub(crate) proxies: Vec<KiroLatencyDimensionStat>,
+pub struct KiroLatencyRoutingSnapshot {
+    pub generated_at_ms: i64,
+    pub global_avg_first_token_ms: f64,
+    pub accounts: Vec<KiroLatencyDimensionStat>,
+    pub proxies: Vec<KiroLatencyDimensionStat>,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct KiroLatencyRanker {
+pub struct KiroLatencyRanker {
     snapshot: RwLock<Option<Arc<PreparedKiroLatencySnapshot>>>,
 }
 
@@ -54,12 +54,12 @@ struct PreparedKiroLatencySnapshot {
 }
 
 impl KiroLatencyRanker {
-    pub(crate) fn replace_snapshot(&self, snapshot: KiroLatencyRoutingSnapshot) {
+    pub fn replace_snapshot(&self, snapshot: KiroLatencyRoutingSnapshot) {
         let prepared = PreparedKiroLatencySnapshot::from_snapshot(snapshot);
         *self.snapshot.write().expect("kiro latency snapshot lock") = Some(Arc::new(prepared));
     }
 
-    pub(crate) fn replace_ranking_snapshot(&self, snapshot: KiroLatencyRankingSnapshot) {
+    pub fn replace_ranking_snapshot(&self, snapshot: KiroLatencyRankingSnapshot) {
         if let Some(snapshot) = KiroLatencyRoutingSnapshot::from_ranking_snapshot(snapshot) {
             self.replace_snapshot(snapshot);
         }
@@ -73,7 +73,7 @@ impl KiroLatencyRanker {
     /// an arbitrary bucket boundary. Returns `None` under the same guards as
     /// the raw score: latency routing disabled, or no usable (fresh,
     /// finite) snapshot.
-    pub(crate) fn route_score_band(&self, route: &ProviderKiroRoute, now_ms: i64) -> Option<i64> {
+    pub fn route_score_band(&self, route: &ProviderKiroRoute, now_ms: i64) -> Option<i64> {
         if !route.latency_routing_enabled {
             return None;
         }
@@ -189,7 +189,7 @@ fn smoothed_latency_ms(stat: &KiroLatencyDimensionStat, global_avg_ms: f64) -> f
         / (samples + SMOOTHING_SAMPLES)
 }
 
-pub(crate) fn spawn_kiro_latency_refresher(
+pub fn spawn_kiro_latency_refresher(
     config_store: Arc<dyn AdminConfigStore>,
     ranker: Arc<KiroLatencyRanker>,
 ) {

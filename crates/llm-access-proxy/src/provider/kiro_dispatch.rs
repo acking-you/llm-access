@@ -2071,7 +2071,7 @@ async fn record_same_account_retry_and_sleep(
     true
 }
 
-pub(crate) async fn call_kiro_generate_for_route(
+pub async fn call_kiro_generate_for_route(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
     rpm_limiter: &RpmLimiter,

@@ -58,7 +58,7 @@ impl ProviderState {
         )
     }
 
-    pub(crate) fn new_with_config_store_and_activity(
+    pub fn new_with_config_store_and_activity(
         control_store: Arc<dyn ControlStore>,
         route_store: Arc<dyn ProviderRouteStore>,
         admin_config_store: Arc<dyn AdminConfigStore>,
@@ -75,7 +75,7 @@ impl ProviderState {
         )
     }
 
-    pub(crate) fn new_with_config_store_activity_and_latency(
+    pub fn new_with_config_store_activity_and_latency(
         control_store: Arc<dyn ControlStore>,
         route_store: Arc<dyn ProviderRouteStore>,
         admin_config_store: Arc<dyn AdminConfigStore>,
@@ -148,39 +148,39 @@ impl ProviderState {
         self.moderation_gate = moderation_gate;
     }
 
-    pub(crate) fn set_kiro_model_registry(
+    pub fn set_kiro_model_registry(
         &mut self,
         registry: Arc<crate::kiro_models::KiroModelRegistry>,
     ) {
         self.kiro_model_registry = registry;
     }
 
-    pub(crate) fn set_admin_key_store(&mut self, store: Arc<dyn AdminKeyStore>) {
+    pub fn set_admin_key_store(&mut self, store: Arc<dyn AdminKeyStore>) {
         self.admin_key_store = store;
     }
 
-    pub(crate) fn route_store(&self) -> Arc<dyn ProviderRouteStore> {
+    pub fn route_store(&self) -> Arc<dyn ProviderRouteStore> {
         Arc::clone(&self.route_store)
     }
 
-    pub(crate) fn rpm_limiter(&self) -> Arc<RpmLimiter> {
+    pub fn rpm_limiter(&self) -> Arc<RpmLimiter> {
         Arc::clone(&self.rpm_limiter)
     }
 
     /// Shared Kiro cache simulator, exposed so the serve loop can snapshot it
     /// to Valkey and restore it on startup.
-    pub(crate) fn kiro_cache_simulator(&self) -> Arc<KiroCacheSimulator> {
+    pub fn kiro_cache_simulator(&self) -> Arc<KiroCacheSimulator> {
         Arc::clone(&self.kiro_cache_simulator)
     }
 
-    pub(crate) async fn authenticate_bearer_secret(
+    pub async fn authenticate_bearer_secret(
         &self,
         secret: &str,
     ) -> anyhow::Result<Option<AuthenticatedKey>> {
         self.control_store.authenticate_bearer_secret(secret).await
     }
 
-    pub(crate) async fn dispatch_admin_probe_with_proxy(
+    pub async fn dispatch_admin_probe_with_proxy(
         &self,
         key: AuthenticatedKey,
         request: Request<Body>,
@@ -206,10 +206,7 @@ impl ProviderState {
         self.dispatcher.dispatch(key, request, deps).await
     }
 
-    pub(crate) fn kiro_cache_stats(
-        &self,
-        config: KiroCacheSimulationConfig,
-    ) -> KiroCacheRuntimeStats {
+    pub fn kiro_cache_stats(&self, config: KiroCacheSimulationConfig) -> KiroCacheRuntimeStats {
         self.kiro_cache_simulator
             .snapshot_stats(config, Instant::now())
     }

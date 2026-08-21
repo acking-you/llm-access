@@ -22,7 +22,7 @@ static REFRESH_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone)]
-pub(crate) struct CodexCallContext {
+pub struct CodexCallContext {
     pub access_token: String,
     pub account_id: Option<String>,
     pub is_fedramp_account: bool,
@@ -50,7 +50,7 @@ struct RefreshResponse {
     id_token: Option<String>,
 }
 
-pub(crate) async fn ensure_context_for_route(
+pub async fn ensure_context_for_route(
     route: &ProviderCodexRoute,
     store: &dyn ProviderRouteStore,
     force_refresh: bool,
@@ -112,7 +112,7 @@ pub(crate) async fn ensure_context_for_route(
     Ok(next_parts.into_context())
 }
 
-pub(crate) async fn refresh_auth_json_for_route(
+pub async fn refresh_auth_json_for_route(
     route: &ProviderCodexRoute,
 ) -> anyhow::Result<ProviderCodexAuthUpdate> {
     let current = parse_auth_parts_allow_missing_access(&route.auth_json)?;
@@ -129,7 +129,7 @@ pub(crate) async fn refresh_auth_json_for_route(
     })
 }
 
-pub(crate) async fn current_unexpired_context_for_route(
+pub async fn current_unexpired_context_for_route(
     route: &ProviderCodexRoute,
     store: &dyn ProviderRouteStore,
 ) -> anyhow::Result<Option<CodexCallContext>> {
@@ -146,7 +146,7 @@ pub(crate) async fn current_unexpired_context_for_route(
     Ok(Some(latest.into_context()))
 }
 
-pub(crate) async fn disable_auto_refresh_for_route(
+pub async fn disable_auto_refresh_for_route(
     route: &ProviderCodexRoute,
     store: &dyn ProviderRouteStore,
 ) -> anyhow::Result<()> {
@@ -180,7 +180,7 @@ async fn persist_codex_refresh_error(
     .await;
 }
 
-pub(crate) async fn persist_terminal_request_auth_error(
+pub async fn persist_terminal_request_auth_error(
     route: &ProviderCodexRoute,
     store: &dyn ProviderRouteStore,
     rejected_access_token: &str,
@@ -228,7 +228,7 @@ pub(crate) async fn persist_terminal_request_auth_error(
     .await;
 }
 
-pub(crate) async fn disable_route_after_confirmed_terminal_auth_failure(
+pub async fn disable_route_after_confirmed_terminal_auth_failure(
     route: &ProviderCodexRoute,
     store: &dyn ProviderRouteStore,
     error_message: String,
@@ -453,7 +453,7 @@ fn refreshed_auth_json(
     serde_json::to_string(&value).context("serialize refreshed codex auth")
 }
 
-pub(crate) fn access_token_is_expired(token: &str) -> bool {
+pub fn access_token_is_expired(token: &str) -> bool {
     let Some(expires_at) = access_token_expiry(token) else {
         return false;
     };
@@ -468,7 +468,7 @@ fn access_token_expiry(token: &str) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(exp, 0)
 }
 
-pub(crate) fn id_token_is_fedramp_account(id_token: &str) -> bool {
+pub fn id_token_is_fedramp_account(id_token: &str) -> bool {
     let Some(payload_b64) = id_token.split('.').nth(1) else {
         return false;
     };
@@ -495,9 +495,7 @@ fn optional_string(value: &Value, fields: &[&str]) -> Option<String> {
         .map(ToString::to_string)
 }
 
-pub(crate) fn provider_client(
-    proxy: Option<&ProviderProxyConfig>,
-) -> anyhow::Result<reqwest::Client> {
+pub fn provider_client(proxy: Option<&ProviderProxyConfig>) -> anyhow::Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder();
     if let Some(proxy_config) = proxy {
         let mut proxy = reqwest::Proxy::all(&proxy_config.proxy_url)?;

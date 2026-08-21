@@ -21,7 +21,7 @@ const DEFAULT_GEOIP_FALLBACK_API_URL: &str = "https://ipwho.is/{ip}";
 
 /// Shared GeoIP resolver used by data-plane request accounting.
 #[derive(Clone)]
-pub(crate) struct GeoIpResolver {
+pub struct GeoIpResolver {
     mode: Arc<GeoIpResolverMode>,
 }
 
@@ -39,7 +39,6 @@ struct GeoIpResolverInner {
 enum GeoIpResolverMode {
     Real(Box<GeoIpResolverInner>),
     Disabled,
-    #[cfg(test)]
     Fixed(String),
 }
 
@@ -52,7 +51,7 @@ struct GeoRegion {
 
 impl GeoIpResolver {
     /// Build the resolver from process environment.
-    pub(crate) fn from_env() -> Result<Self> {
+    pub fn from_env() -> Result<Self> {
         let db_path = env::var("GEOIP_DB_PATH")
             .ok()
             .map(|value| value.trim().to_string())
@@ -107,21 +106,21 @@ impl GeoIpResolver {
     }
 
     /// Build a resolver that always returns `Unknown`.
-    pub(crate) fn disabled() -> Self {
+    pub fn disabled() -> Self {
         Self {
             mode: Arc::new(GeoIpResolverMode::Disabled),
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn fixed_for_tests(region: &str) -> Self {
+    /// Build a resolver that always returns `region` (host/product tests).
+    pub fn fixed_for_tests(region: &str) -> Self {
         Self {
             mode: Arc::new(GeoIpResolverMode::Fixed(region.to_string())),
         }
     }
 
     /// Try to initialize the local MMDB reader without making startup fatal.
-    pub(crate) async fn warmup(&self) {
+    pub async fn warmup(&self) {
         let GeoIpResolverMode::Real(inner) = self.mode.as_ref() else {
             return;
         };
@@ -131,11 +130,10 @@ impl GeoIpResolver {
     }
 
     /// Resolve a client IP into a stable region string for usage records.
-    pub(crate) async fn resolve_region(&self, ip: &str) -> String {
+    pub async fn resolve_region(&self, ip: &str) -> String {
         match self.mode.as_ref() {
             GeoIpResolverMode::Real(inner) => inner.resolve_region(ip).await,
             GeoIpResolverMode::Disabled => "Unknown".to_string(),
-            #[cfg(test)]
             GeoIpResolverMode::Fixed(region) => region.clone(),
         }
     }

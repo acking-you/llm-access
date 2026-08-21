@@ -4639,6 +4639,7 @@ dependencies = [
  "llm-access-codex-image",
  "llm-access-core",
  "llm-access-kiro",
+ "llm-access-proxy",
  "llm-access-store",
  "llm-access-support",
  "llm-usage-journal",
@@ -4801,6 +4802,45 @@ dependencies = [
  "anyhow",
  "sqlx-core",
  "sqlx-postgres",
+]
+
+[[package]]
+name = "llm-access-proxy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "eventsource-stream",
+ "flate2",
+ "futures-util",
+ "httpdate",
+ "llm-access-anthropic-pool",
+ "llm-access-codex",
+ "llm-access-core",
+ "llm-access-kiro",
+ "lru",
+ "maxminddb",
+ "rand 0.9.5",
+ "reqwest 0.13.4",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.28.0",
+ "tower",
+ "tracing",
+ "tungstenite 0.27.0",
+ "url",
+ "uuid",
 ]
 
 [[package]]

@@ -25,11 +25,23 @@ Stable DTOs for a custom Codex store: `AuthenticatedKey`, `ProviderCodexRoute`,
 | Crate | Role | Codex-only host |
 |---|---|---|
 | `llm-access-core` | DTOs + fat product traits + narrow ports | required |
-| `llm-access-codex` | request/response rewrite | required once the proxy crate exists |
-| `llm-access-kiro` | Kiro protocol | omit |
+| `llm-access-codex` | request/response rewrite | pulled by `llm-access-proxy` |
+| `llm-access-proxy` | embeddable Axum reverse proxy + `ProxyStack` | required |
+| `llm-access-kiro` | Kiro protocol | currently still linked through `llm-access-proxy`; do not call Kiro routes |
 | `llm-access-store` | official Postgres + optional Valkey + DuckDB | omit; implement ports yourself |
 | `llm-usage-journal` | local usage WAL | omit; implement `UsageEventSink` |
 | `llm-access` | product HTTP shell, admin, cluster | omit |
+
+Embed Codex only:
+
+```rust
+let app = llm_access_proxy::ProxyStack::builder()
+    .store_with_usage(my_store, my_usage_sink)
+    .build()?
+    .into_router();
+```
+
+See `crates/llm-access-proxy/examples/codex_only_custom_store.rs`.
 
 ## Narrow control ports
 

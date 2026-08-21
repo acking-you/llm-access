@@ -120,14 +120,14 @@ use sha2::{Digest, Sha256};
 
 /// Provider label recorded for Kiro-surface bans (native and direct Anthropic
 /// upstream dispatch).
-pub(crate) const MODERATION_PROVIDER_KIRO: &str = "kiro";
+pub const MODERATION_PROVIDER_KIRO: &str = "kiro";
 /// Provider label recorded for Codex-surface bans.
-pub(crate) const MODERATION_PROVIDER_CODEX: &str = "codex";
+pub const MODERATION_PROVIDER_CODEX: &str = "codex";
 
 /// Client-facing rejection message for moderated sessions.
-pub(crate) const MODERATION_BLOCKED_MESSAGE: &str = "This session has been blocked by the gateway \
-                                                     content policy. Contact the administrator if \
-                                                     you believe this is a mistake.";
+pub const MODERATION_BLOCKED_MESSAGE: &str = "This session has been blocked by the gateway \
+                                              content policy. Contact the administrator if you \
+                                              believe this is a mistake.";
 
 const MODERATION_REFRESH_INTERVAL_ENV: &str = "LLM_ACCESS_MODERATION_REFRESH_SECONDS";
 const DEFAULT_MODERATION_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
@@ -137,7 +137,7 @@ const REDACTED_HEADER_NAMES: [&str; 5] =
     ["authorization", "proxy-authorization", "x-api-key", "x-admin-token", "cookie"];
 
 /// Hot-path decision for one request before any keyword scan runs.
-pub(crate) enum ModerationPrecheck {
+pub enum ModerationPrecheck {
     /// Session key is already banned: reject without scanning or writing.
     Blocked { review_id: String },
     /// The gate has no keywords / no loaded snapshot yet: skip scanning.
@@ -146,7 +146,7 @@ pub(crate) enum ModerationPrecheck {
     Scan(ModerationScanPlan),
 }
 
-pub(crate) struct ModerationScanPlan {
+pub struct ModerationScanPlan {
     matcher: Arc<ModerationMatcher>,
     keyword_set_hash: String,
     suppressed_hit_keys: Option<Arc<HashSet<String>>>,
@@ -166,7 +166,7 @@ struct ModerationGateState {
 
 /// Runtime counters and cache sizes surfaced on the admin overview.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct ModerationGateStats {
+pub struct ModerationGateStats {
     pub loaded: bool,
     pub loaded_at_ms: Option<i64>,
     pub keyword_count: usize,
@@ -306,13 +306,13 @@ impl ModerationGate {
     /// keywords and no banned sessions, or not loaded yet — in which case the
     /// hot path can skip all moderation work (session-key derivation, text
     /// extraction, and scanning) entirely.
-    pub(crate) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         let state = self.state.read().expect("moderation gate lock poisoned");
         state.loaded && (state.matcher.is_some() || !state.banned.is_empty())
     }
 
     /// Classify one request before scanning.
-    pub(crate) fn precheck(&self, session_key: Option<&str>) -> ModerationPrecheck {
+    pub fn precheck(&self, session_key: Option<&str>) -> ModerationPrecheck {
         let state = self.state.read().expect("moderation gate lock poisoned");
         if !state.loaded {
             return ModerationPrecheck::Skip;
@@ -337,20 +337,20 @@ impl ModerationGate {
     }
 
     /// Count one rejected request (new ban or repeat block).
-    pub(crate) fn note_blocked_request(&self) {
+    pub fn note_blocked_request(&self) {
         self.blocked_requests_total.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Whether this gate is backed by a store that should accept new ban
     /// captures. Disabled gates deliberately stay inert even if callers pass
     /// synthetic upstream-policy bans to the shared helper.
-    pub(crate) fn recording_enabled(&self) -> bool {
+    pub fn recording_enabled(&self) -> bool {
         self.recording_enabled
     }
 
     /// Ban a session in memory and persist the capture exactly once. Repeat
     /// calls for an already-banned session key never reach the store.
-    pub(crate) fn ban_session(&self, record: NewModerationBannedSession) {
+    pub fn ban_session(&self, record: NewModerationBannedSession) {
         if !self.recording_enabled {
             return;
         }
@@ -391,7 +391,7 @@ impl ModerationGate {
     }
 
     /// Runtime stats for the admin overview.
-    pub(crate) fn stats(&self) -> ModerationGateStats {
+    pub fn stats(&self) -> ModerationGateStats {
         let state = self.state.read().expect("moderation gate lock poisoned");
         ModerationGateStats {
             loaded: state.loaded,
@@ -419,7 +419,7 @@ impl ModerationGateState {
 }
 
 /// Outcome of the moderation gate for one request.
-pub(crate) enum ModerationDecision {
+pub enum ModerationDecision {
     /// Allow the request to proceed to upstream dispatch.
     Allow,
     /// Reject the request: the session is banned, either already or by a
@@ -428,13 +428,13 @@ pub(crate) enum ModerationDecision {
     Block { review_id: String },
 }
 
-pub(crate) fn moderation_blocked_message(review_id: &str) -> String {
+pub fn moderation_blocked_message(review_id: &str) -> String {
     format!("{MODERATION_BLOCKED_MESSAGE} Moderation review id: {review_id}.")
 }
 
 /// Reject a session that was already banned, independently of whether the
 /// selected route enables new keyword scans.
-pub(crate) fn enforce_existing_moderation_ban(
+pub fn enforce_existing_moderation_ban(
     gate: &ModerationGate,
     provider: &str,
     key_id: &str,
@@ -463,7 +463,7 @@ pub(crate) fn enforce_existing_moderation_ban(
 
 /// Immutable request facts the gate needs to classify a request and, on a
 /// keyword hit, build the ban capture.
-pub(crate) struct ModerationRequest<'a> {
+pub struct ModerationRequest<'a> {
     /// Provider family label ([`MODERATION_PROVIDER_KIRO`] / `_CODEX`).
     pub provider: &'a str,
     pub key: &'a AuthenticatedKey,
@@ -484,7 +484,7 @@ pub(crate) struct ModerationRequest<'a> {
 /// is not already banned), so the caller pays the extraction cost only when it
 /// can change the outcome. Returns [`ModerationDecision::Block`] when the
 /// request must be rejected.
-pub(crate) fn enforce_moderation(
+pub fn enforce_moderation(
     gate: &ModerationGate,
     request: ModerationRequest<'_>,
     extract_text: impl FnOnce() -> String,
@@ -591,7 +591,7 @@ fn enforce_moderation_scoped(
 /// Keep this switch outside [`ModerationGate`]. The gate owns one global
 /// in-memory keyword/session snapshot, while the enablement bit belongs to the
 /// key route chosen for this request.
-pub(crate) fn enforce_key_moderation(
+pub fn enforce_key_moderation(
     moderation_enabled: bool,
     gate: &ModerationGate,
     request: ModerationRequest<'_>,
@@ -607,7 +607,7 @@ pub(crate) fn enforce_key_moderation(
 /// exact request body that will be sent upstream. Harness instructions and tool
 /// declarations stay outside this scan so defensive policy prose cannot block
 /// an otherwise harmless request.
-pub(crate) fn enforce_key_codex_dynamic_cyber_moderation(
+pub fn enforce_key_codex_dynamic_cyber_moderation(
     moderation_enabled: bool,
     gate: &ModerationGate,
     request: ModerationRequest<'_>,
@@ -620,16 +620,16 @@ pub(crate) fn enforce_key_codex_dynamic_cyber_moderation(
 }
 
 /// Compose the runtime ban key.
-pub(crate) fn moderation_session_key(provider: &str, key_id: &str, session_id: &str) -> String {
+pub fn moderation_session_key(provider: &str, key_id: &str, session_id: &str) -> String {
     format!("{provider}:{key_id}:{session_id}")
 }
 
 #[cfg(test)]
-pub(crate) fn moderation_keyword_set_hash(keywords: &[ModerationKeyword]) -> String {
+pub fn moderation_keyword_set_hash(keywords: &[ModerationKeyword]) -> String {
     moderation_policy_set_hash(keywords, &[])
 }
 
-pub(crate) fn moderation_policy_set_hash(
+pub fn moderation_policy_set_hash(
     keywords: &[ModerationKeyword],
     allowlist_keywords: &[ModerationAllowlistKeyword],
 ) -> String {
@@ -662,14 +662,14 @@ pub(crate) fn moderation_policy_set_hash(
     finish_sha256_hex(hasher)
 }
 
-pub(crate) fn moderation_match_prefix_sha256(normalized_text: &str, match_start: usize) -> String {
+pub fn moderation_match_prefix_sha256(normalized_text: &str, match_start: usize) -> String {
     let end = match_start.min(normalized_text.len());
     let mut hasher = Sha256::new();
     hasher.update(&normalized_text.as_bytes()[..end]);
     finish_sha256_hex(hasher)
 }
 
-pub(crate) fn moderation_hit_key(
+pub fn moderation_hit_key(
     session_key: &str,
     normalized_text: &str,
     hit: &ModerationMatch,
@@ -687,7 +687,7 @@ pub(crate) fn moderation_hit_key(
 /// the hash of the preceding content — so the same reviewed hit stays
 /// suppressed only while its preceding context is byte-identical, and distinct
 /// keywords at the same offset get distinct keys.
-pub(crate) fn moderation_hit_key_parts(
+pub fn moderation_hit_key_parts(
     session_key: &str,
     normalized_text: &str,
     keyword: &str,
@@ -709,7 +709,7 @@ pub(crate) fn moderation_hit_key_parts(
 
 /// Derive a stable content-scoped ban key for requests without any session id
 /// so identical retries are deduplicated in memory and by the store conflict.
-pub(crate) fn derived_moderation_session_key(provider: &str, key_id: &str, body: &[u8]) -> String {
+pub fn derived_moderation_session_key(provider: &str, key_id: &str, body: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(body);
     let digest = hasher.finalize();
@@ -730,7 +730,7 @@ fn finish_sha256_hex(hasher: Sha256) -> String {
 }
 
 /// Serialize request headers to a JSON object with sensitive values redacted.
-pub(crate) fn redacted_headers_json(headers: &HeaderMap) -> String {
+pub fn redacted_headers_json(headers: &HeaderMap) -> String {
     let mut map = serde_json::Map::new();
     for name in headers.keys() {
         let key = name.as_str().to_ascii_lowercase();
@@ -761,28 +761,28 @@ pub(crate) fn redacted_headers_json(headers: &HeaderMap) -> String {
 /// Capture the request body verbatim for review. The column is `TEXT`, so the
 /// exact wire bytes are preserved (invalid UTF-8 is lossily replaced) rather
 /// than reparsed and re-serialized through JSONB.
-pub(crate) fn moderation_body_text(body: &[u8]) -> String {
+pub fn moderation_body_text(body: &[u8]) -> String {
     String::from_utf8_lossy(body).into_owned()
 }
 
 /// Collect untrusted request text for a parsed Anthropic messages request.
 /// Returns raw (un-normalized) text; the moderation matcher normalizes it
 /// through its keyword-seeded analyzer inside [`enforce_moderation`].
-pub(crate) fn moderation_text_for_kiro(payload: &MessagesRequest) -> String {
+pub fn moderation_text_for_kiro(payload: &MessagesRequest) -> String {
     extract_moderation_text(&serde_json::json!({ "messages": &payload.messages }))
 }
 
 /// Collect untrusted request text from a raw JSON request body (Codex
 /// surface). Returns raw (un-normalized) text; the matcher normalizes it inside
 /// [`enforce_moderation`]. `None` when the body is not JSON.
-pub(crate) fn moderation_text_for_json_body(body: &[u8]) -> Option<String> {
+pub fn moderation_text_for_json_body(body: &[u8]) -> Option<String> {
     let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
     Some(extract_moderation_text(&value))
 }
 
 /// Collect dynamic tool-call candidates from the normalized Codex body that is
 /// about to be sent upstream. `None` when the prepared body is not JSON.
-pub(crate) fn moderation_text_for_codex_dynamic_body(body: &[u8]) -> Option<String> {
+pub fn moderation_text_for_codex_dynamic_body(body: &[u8]) -> Option<String> {
     let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
     Some(extract_codex_dynamic_moderation_text(&value))
 }

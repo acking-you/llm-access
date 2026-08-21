@@ -31,6 +31,7 @@ llm-access-codex-image = { path = "../llm-access-codex-image" }
 llm-access-anthropic-pool = { path = "../llm-access-anthropic-pool" }
 llm-access-core = { path = "../llm-access-core" }
 llm-access-kiro = { path = "../llm-access-kiro" }
+llm-access-proxy = { path = "../llm-access-proxy" }
 llm-access-store = { path = "../llm-access-store" }
 llm-access-support = { path = "../llm-access-support" }
 llm-usage-journal = { path = "../llm-usage-journal" }

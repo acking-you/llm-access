@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/llm-access",
     "crates/llm-access-ai-review",
+    "crates/llm-access-proxy",
     "crates/llm-access-anthropic-pool",
     "crates/llm-access-codex",
     "crates/llm-access-codex-image",

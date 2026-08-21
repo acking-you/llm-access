@@ -66,12 +66,12 @@ impl std::fmt::Display for TerminalRefreshAuthError {
 impl std::error::Error for TerminalRefreshAuthError {}
 
 #[derive(Debug, Clone)]
-pub(crate) struct KiroCallContext {
+pub struct KiroCallContext {
     pub auth: KiroAuthRecord,
     pub access_token: String,
 }
 
-pub(crate) async fn ensure_context_for_route(
+pub async fn ensure_context_for_route(
     route: &ProviderKiroRoute,
     store: &dyn ProviderRouteStore,
     force_refresh: bool,
@@ -85,7 +85,7 @@ pub(crate) async fn ensure_context_for_route(
     .await
 }
 
-pub(crate) async fn ensure_context_for_route_requiring_profile(
+pub async fn ensure_context_for_route_requiring_profile(
     route: &ProviderKiroRoute,
     store: &dyn ProviderRouteStore,
     force_refresh: bool,
@@ -464,7 +464,7 @@ struct ListAvailableProfile {
     arn: Option<String>,
 }
 
-pub(crate) async fn fetch_usage_limits_for_route(
+pub async fn fetch_usage_limits_for_route(
     route: &ProviderKiroRoute,
     store: &dyn ProviderRouteStore,
     force_refresh: bool,
@@ -514,21 +514,21 @@ pub(crate) async fn fetch_usage_limits_for_route(
     response.json().await.context("parse kiro usage limits")
 }
 
-pub(crate) fn runtime_upstream_base_url(region: &str) -> String {
+pub fn runtime_upstream_base_url(region: &str) -> String {
     configured_upstream_base_url(
         KIRO_RUNTIME_UPSTREAM_BASE_URL_ENV,
         format!("https://runtime.{region}.kiro.dev"),
     )
 }
 
-pub(crate) fn management_upstream_base_url(region: &str) -> String {
+pub fn management_upstream_base_url(region: &str) -> String {
     configured_upstream_base_url(
         KIRO_MANAGEMENT_UPSTREAM_BASE_URL_ENV,
         format!("https://management.{region}.kiro.dev"),
     )
 }
 
-pub(crate) fn upstream_host_header(upstream_url: &str) -> anyhow::Result<String> {
+pub fn upstream_host_header(upstream_url: &str) -> anyhow::Result<String> {
     let parsed = reqwest::Url::parse(upstream_url)
         .with_context(|| format!("parse kiro upstream url: {upstream_url}"))?;
     let host = parsed

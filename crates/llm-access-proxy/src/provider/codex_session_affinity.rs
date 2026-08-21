@@ -16,7 +16,7 @@ use llm_access_core::store::{
 use lru::LruCache;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CodexAffinityRuntimeConfig {
+pub struct CodexAffinityRuntimeConfig {
     pub session_enabled: bool,
     pub max_entries: usize,
     pub session_ttl: Duration,
@@ -37,7 +37,7 @@ impl Default for CodexAffinityRuntimeConfig {
 }
 
 impl CodexAffinityRuntimeConfig {
-    pub(crate) fn from_admin_config(config: &AdminRuntimeConfig) -> Self {
+    pub fn from_admin_config(config: &AdminRuntimeConfig) -> Self {
         Self {
             session_enabled: config.codex_session_affinity_enabled,
             max_entries: usize::try_from(config.codex_session_affinity_max_entries)
@@ -65,13 +65,13 @@ impl CodexAffinityRuntimeConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CodexAffinitySource {
+pub enum CodexAffinitySource {
     Explicit,
     Derived,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CodexAffinityId {
+pub struct CodexAffinityId {
     pub key: String,
     pub source: CodexAffinitySource,
 }
@@ -88,7 +88,7 @@ struct CodexSessionAffinityInner {
     entries: LruCache<String, CodexAffinityEntry>,
 }
 
-pub(crate) struct CodexSessionAffinity {
+pub struct CodexSessionAffinity {
     inner: Mutex<CodexSessionAffinityInner>,
 }
 
@@ -109,7 +109,7 @@ impl CodexSessionAffinity {
         }
     }
 
-    pub(crate) fn lookup(
+    pub fn lookup(
         &self,
         affinity_id: &CodexAffinityId,
         config: &CodexAffinityRuntimeConfig,
@@ -128,7 +128,7 @@ impl CodexSessionAffinity {
         Some(entry.account_name.clone())
     }
 
-    pub(crate) fn remember(
+    pub fn remember(
         &self,
         affinity_id: &CodexAffinityId,
         account_name: &str,
@@ -147,7 +147,7 @@ impl CodexSessionAffinity {
             });
     }
 
-    pub(crate) fn account_session_counts(
+    pub fn account_session_counts(
         &self,
         config: &CodexAffinityRuntimeConfig,
     ) -> HashMap<String, usize> {
@@ -185,7 +185,7 @@ impl CodexSessionAffinity {
     }
 }
 
-pub(crate) fn build_codex_affinity_id(
+pub fn build_codex_affinity_id(
     key_id: &str,
     session_id: Option<&str>,
     session_source: Option<CodexResolvedSessionSource>,

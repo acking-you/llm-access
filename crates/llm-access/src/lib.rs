@@ -1,31 +1,25 @@
 //! Standalone HTTP service shell for LLM access.
 
-mod activity;
 mod admin;
 /// Process allocator tuning.
 pub mod allocator;
 mod anthropic_upstream_probe;
 pub mod cluster;
-mod codex_refresh;
 mod codex_reset_credit;
 mod codex_status;
 /// Command-line and environment configuration.
 pub mod config;
 mod email;
-mod geoip;
 /// Local Kiro endpoints.
 pub mod kiro;
 mod kiro_cache_snapshot;
-mod kiro_headers;
-mod kiro_latency;
-mod kiro_models;
-mod kiro_refresh;
 mod kiro_status;
-/// Keyword moderation gate.
-pub mod moderation;
 mod process_memory;
-/// Provider request entrypoints.
-pub mod provider;
+
+pub use llm_access_proxy::provider;
+pub(crate) use llm_access_proxy::{
+    activity, codex_refresh, geoip, kiro_latency, kiro_models, kiro_refresh, moderation,
+};
 mod public;
 mod refresh_scheduler;
 mod request_context;
@@ -76,12 +70,6 @@ use moderation::ModerationGate;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 use tower_http::cors::{Any, CorsLayer};
-
-#[cfg(test)]
-pub(crate) static CODEX_UPSTREAM_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
-pub(crate) static KIRO_UPSTREAM_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone)]
 struct HttpState {

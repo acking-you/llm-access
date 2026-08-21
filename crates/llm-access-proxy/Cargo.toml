@@ -1,0 +1,47 @@
+[package]
+name = "llm-access-proxy"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Embeddable Codex/Kiro reverse-proxy runtimes for llm-access"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+async-stream = "0.3"
+async-trait = { workspace = true }
+axum = { workspace = true, features = ["ws"] }
+base64 = "0.22"
+bytes = { workspace = true }
+chrono = { workspace = true }
+eventsource-stream = "0.2"
+flate2 = "1.1"
+futures-util = "0.3"
+httpdate = "1"
+llm-access-anthropic-pool = { path = "../llm-access-anthropic-pool" }
+llm-access-codex = { path = "../llm-access-codex" }
+llm-access-core = { path = "../llm-access-core" }
+llm-access-kiro = { path = "../llm-access-kiro" }
+lru = { workspace = true }
+maxminddb = "0.30"
+rand = "0.9"
+reqwest = { workspace = true, features = ["stream"] }
+rustls = "0.23"
+rustls-native-certs = "0.8"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = "0.26"
+tokio-tungstenite = { version = "0.28", features = ["proxy", "rustls-tls-native-roots"] }
+tracing = { workspace = true }
+tungstenite = { version = "0.27", features = ["deflate"] }
+url = "2.5"
+uuid = { version = "1.24", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }

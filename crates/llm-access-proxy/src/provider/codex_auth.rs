@@ -82,16 +82,16 @@ pub fn codex_protocol_family_for_endpoint(endpoint: &str) -> ProtocolFamily {
         ProtocolFamily::OpenAi
     }
 }
-pub(crate) fn codex_upstream_base_url() -> String {
+pub fn codex_upstream_base_url() -> String {
     llm_access_codex::request::codex_upstream_base_url_from_env()
 }
-pub(crate) fn compute_codex_upstream_url(base: &str, path: &str) -> String {
+pub fn compute_codex_upstream_url(base: &str, path: &str) -> String {
     llm_access_codex::request::compute_codex_upstream_url(base, path)
 }
 pub fn normalize_codex_client_version(raw: &str) -> Option<String> {
     llm_access_codex::request::normalize_codex_client_version(raw)
 }
-pub(crate) fn resolve_codex_client_version(raw: Option<&str>) -> String {
+pub fn resolve_codex_client_version(raw: Option<&str>) -> String {
     raw.and_then(normalize_codex_client_version)
         .unwrap_or_else(|| llm_access_core::store::DEFAULT_CODEX_CLIENT_VERSION.to_string())
 }

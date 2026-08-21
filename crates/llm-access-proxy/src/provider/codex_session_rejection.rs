@@ -10,7 +10,7 @@ use super::{
 };
 
 #[derive(Debug, Clone)]
-pub(crate) struct CodexSessionRejectionEntry {
+pub struct CodexSessionRejectionEntry {
     pub error_class: CodexUpstreamErrorClass,
     pub message: String,
     pub account_name: String,
@@ -23,7 +23,7 @@ struct CodexSessionRejectionInner {
     entries: LruCache<String, CodexSessionRejectionEntry>,
 }
 
-pub(crate) struct CodexSessionRejection {
+pub struct CodexSessionRejection {
     inner: Mutex<CodexSessionRejectionInner>,
 }
 
@@ -44,7 +44,7 @@ impl CodexSessionRejection {
         }
     }
 
-    pub(crate) fn lookup(
+    pub fn lookup(
         &self,
         affinity_id: &CodexAffinityId,
         config: &CodexAffinityRuntimeConfig,
@@ -61,7 +61,7 @@ impl CodexSessionRejection {
         Some(entry.clone())
     }
 
-    pub(crate) fn remember(
+    pub fn remember(
         &self,
         affinity_id: &CodexAffinityId,
         error_class: CodexUpstreamErrorClass,

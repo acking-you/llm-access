@@ -21,7 +21,7 @@ pub(super) enum KiroRouteFailureKind {
 }
 
 #[derive(Debug)]
-pub(crate) struct KiroRouteFailure {
+pub struct KiroRouteFailure {
     pub(super) status: StatusCode,
     pub(super) body: Bytes,
     pub(super) kind: KiroRouteFailureKind,
@@ -65,11 +65,11 @@ impl KiroRouteFailure {
         self
     }
 
-    pub(crate) fn body_text(&self) -> String {
+    pub fn body_text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
-    pub(crate) fn status(&self) -> StatusCode {
+    pub fn status(&self) -> StatusCode {
         self.status
     }
 

@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{activity::RequestActivityTracker, codex_refresh};
 
-pub(crate) async fn codex_openai_models_response(
+pub async fn codex_openai_models_response(
     route: ProviderCodexRoute,
     route_store: Arc<dyn ProviderRouteStore>,
     request_headers: &HeaderMap,
@@ -65,7 +65,7 @@ pub(crate) async fn codex_openai_models_response(
         "failed to build codex models response",
     )
 }
-pub(crate) async fn codex_public_model_catalog_response(
+pub async fn codex_public_model_catalog_response(
     route: ProviderCodexRoute,
     route_store: Arc<dyn ProviderRouteStore>,
     request_headers: &HeaderMap,
@@ -102,7 +102,7 @@ pub(crate) async fn codex_public_model_catalog_response(
         "failed to build codex model catalog response",
     )
 }
-pub(crate) fn default_codex_public_model_catalog_response(client_version: &str) -> Response {
+pub fn default_codex_public_model_catalog_response(client_version: &str) -> Response {
     let body = match llm_access_codex::models::default_public_model_catalog_json_for_client_version(
         client_version,
     ) {

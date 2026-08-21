@@ -207,7 +207,7 @@ pub fn parse_kiro_billable_model_multipliers_json(
 ) -> anyhow::Result<BTreeMap<String, f64>> {
     llm_access_core::store::parse_kiro_billable_model_multipliers_with_defaults(value)
 }
-pub(crate) fn decode_kiro_events_from_bytes(bytes: &[u8]) -> Result<Vec<Event>, String> {
+pub fn decode_kiro_events_from_bytes(bytes: &[u8]) -> Result<Vec<Event>, String> {
     let mut decoder = EventStreamDecoder::new();
     let _ = decoder.feed(bytes);
     let mut events = Vec::new();

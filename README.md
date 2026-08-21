@@ -10,6 +10,10 @@ The public StaticFlow repository consumes this repository as the
 Crate layering, embeddable Codex control ports, and the optional Valkey
 request-path cache are documented in `docs/library-layers.md`.
 
+Codex-only hosts path-depend on `llm-access-proxy` and implement
+`Authenticator` + `CodexRouteSource` + `UsageRollupStore`. See
+`crates/llm-access-proxy/examples/codex_only_custom_store.rs`.
+
 The live operator console (Codex/Kiro keys, accounts, usage, moderation) is
 `apps/llm-access-frontend`, not StaticFlow's Yew admin. See that app's README
 and this repository's `AGENTS.md`.

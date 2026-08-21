@@ -13,7 +13,7 @@ use super::errors::extract_error_message_from_json_value;
 const ACTIVE_LIMIT_HEADER: &str = "x-codex-active-limit";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CodexUpstreamErrorClass {
+pub enum CodexUpstreamErrorClass {
     ContextWindowExceeded,
     QuotaExceeded,
     UsageNotIncluded,
@@ -29,7 +29,7 @@ pub(crate) enum CodexUpstreamErrorClass {
 }
 
 impl CodexUpstreamErrorClass {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::ContextWindowExceeded => "context_window_exceeded",
             Self::QuotaExceeded => "quota_exceeded",
@@ -46,7 +46,7 @@ impl CodexUpstreamErrorClass {
         }
     }
 
-    pub(crate) fn surface_error_code(self) -> Option<&'static str> {
+    pub fn surface_error_code(self) -> Option<&'static str> {
         match self {
             Self::ServerOverloaded => Some("server_is_overloaded"),
             Self::CyberPolicy => Some("cyber_policy"),
@@ -57,7 +57,7 @@ impl CodexUpstreamErrorClass {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct CodexClassifiedUpstreamError {
+pub struct CodexClassifiedUpstreamError {
     pub class: CodexUpstreamErrorClass,
     pub status: StatusCode,
     pub message: String,
@@ -73,14 +73,14 @@ pub(crate) struct CodexClassifiedUpstreamError {
 }
 
 impl CodexClassifiedUpstreamError {
-    pub(crate) fn surface_error_code(&self) -> Option<&str> {
+    pub fn surface_error_code(&self) -> Option<&str> {
         self.machine_code
             .as_deref()
             .or_else(|| self.class.surface_error_code())
     }
 }
 
-pub(crate) fn classify_codex_upstream_failure(
+pub fn classify_codex_upstream_failure(
     status: StatusCode,
     headers: &HeaderMap,
     bytes: Bytes,
@@ -148,7 +148,7 @@ pub(crate) fn classify_codex_upstream_failure(
     }
 }
 
-pub(crate) fn classify_codex_success_error_body(
+pub fn classify_codex_success_error_body(
     status: StatusCode,
     headers: &HeaderMap,
     bytes: &Bytes,
@@ -164,7 +164,7 @@ pub(crate) fn classify_codex_success_error_body(
         .then(|| classify_codex_upstream_failure(status, headers, bytes.clone()))
 }
 
-pub(crate) fn classify_codex_sse_event_failure(
+pub fn classify_codex_sse_event_failure(
     status: StatusCode,
     headers: &HeaderMap,
     event_type: Option<&str>,

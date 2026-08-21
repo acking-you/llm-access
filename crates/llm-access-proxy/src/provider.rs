@@ -51,22 +51,22 @@ use axum::{
     http::{header, HeaderMap, Request, StatusCode},
     response::Response,
 };
-pub(crate) use client::anthropic_upstream_client;
+pub use client::anthropic_upstream_client;
 use client::{
     build_anthropic_upstream_client, build_provider_client, provider_client_cache_capacity,
     provider_client_pool_idle_timeout, provider_client_pool_max_idle_per_host,
 };
-pub(crate) use codex_auth::{
+pub use codex_auth::{
     codex_upstream_base_url, compute_codex_upstream_url, resolve_codex_client_version,
 };
 #[cfg(test)]
 use codex_auth::{header_value, normalized_codex_gateway_path};
-pub(crate) use codex_models::{
+pub use codex_models::{
     codex_public_model_catalog_response, default_codex_public_model_catalog_response,
 };
 #[cfg(test)]
 use codex_session_affinity::CodexAffinitySource;
-pub(crate) use codex_session_affinity::{
+pub use codex_session_affinity::{
     build_codex_affinity_id, CodexAffinityId, CodexAffinityRuntimeConfig, CodexSessionAffinity,
 };
 use codex_session_rejection::CodexSessionRejection;
@@ -79,12 +79,12 @@ use errors::{
     kiro_text_is_content_length_exceeded, randomized_same_account_retry_delay,
     transient_invalid_model_cooldown, SameAccountRetryReason,
 };
-pub(crate) use kiro_dispatch::call_kiro_generate_for_route;
+pub use kiro_dispatch::call_kiro_generate_for_route;
 #[cfg(test)]
 use kiro_dispatch::{account_names_for_kiro_routing_identity, call_kiro_mcp_for_route};
 #[cfg(test)]
 use kiro_media::{resolve_kiro_remote_media_sources_with_fetcher, strip_kiro_remote_media_sources};
-pub(crate) use kiro_model::decode_kiro_events_from_bytes;
+pub use kiro_model::decode_kiro_events_from_bytes;
 #[cfg(test)]
 use kiro_model::{build_kiro_cache_context, override_kiro_thinking_from_model_name};
 #[cfg(test)]
@@ -98,7 +98,7 @@ use llm_access_codex::{
     response::SseUsageCollector,
     types::{PreparedGatewayRequest, UsageBreakdown},
 };
-pub(crate) use llm_access_core::rpm_limiter::{RpmLimitRejection, RpmLimiter, RpmReservation};
+pub use llm_access_core::rpm_limiter::{RpmLimitRejection, RpmLimiter, RpmReservation};
 use llm_access_core::{
     store::{
         AdminConfigStore, AdminKeyStore, AuthenticatedKey, ControlStore, ProviderCodexRoute,
