@@ -108,7 +108,7 @@ pub fn randomized_same_account_retry_delay(reason: SameAccountRetryReason) -> Du
             (EMPTY_STREAM_RETRY_MIN_DELAY_MS, EMPTY_STREAM_RETRY_MAX_DELAY_MS)
         },
     };
-    Duration::from_millis(rand::thread_rng().gen_range(min_ms..=max_ms))
+    Duration::from_millis(rand::rng().random_range(min_ms..=max_ms))
 }
 pub fn same_account_retry_delay(
     reason: SameAccountRetryReason,

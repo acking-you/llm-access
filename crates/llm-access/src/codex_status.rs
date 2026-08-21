@@ -2295,7 +2295,7 @@ fn codex_user_agent(client_version: &str) -> String {
 fn next_codex_refresh_delay(config: &AdminRuntimeConfig) -> Duration {
     let min = config.codex_status_refresh_min_interval_seconds;
     let max = config.codex_status_refresh_max_interval_seconds.max(min);
-    let seconds = rand::thread_rng().gen_range(min..=max);
+    let seconds = rand::rng().random_range(min..=max);
     Duration::from_secs(seconds)
 }
 

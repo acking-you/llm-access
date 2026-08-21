@@ -710,10 +710,10 @@ fn aggregate_account_model_usage_rollup_deltas(
     deltas.into_values().collect()
 }
 
-fn account_model_usage_upsert_builder<'a>(
-    deltas: &'a [AccountModelUsageRollupDelta],
+fn account_model_usage_upsert_builder(
+    deltas: &[AccountModelUsageRollupDelta],
     updated_at_ms: i64,
-) -> QueryBuilder<'a, Postgres> {
+) -> QueryBuilder<Postgres> {
     let mut builder = QueryBuilder::<Postgres>::new(
         "INSERT INTO llm_account_model_usage_rollups (
             provider_type,

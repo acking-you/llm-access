@@ -64,11 +64,7 @@ pub(crate) async fn request_context_middleware(mut request: Request, next: Next)
 
     let mut response = next.run(request).instrument(span.clone()).await;
 
-    set_response_header(
-        response.headers_mut(),
-        REQUEST_ID_HEADER,
-        request_id.as_str(),
-    );
+    set_response_header(response.headers_mut(), REQUEST_ID_HEADER, request_id.as_str());
     set_response_header(response.headers_mut(), TRACE_ID_HEADER, trace_id.as_str());
 
     tracing::info!(

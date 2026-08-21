@@ -11,7 +11,7 @@
 use std::sync::{Arc, Mutex};
 
 use llm_access_core::moderation::normalize_moderation_text;
-use rig_core::{completion::ToolDefinition, tool::Tool};
+use rig::tool::{Tool, ToolContext};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -228,18 +228,22 @@ impl Tool for UnbanSessionTool {
     type Args = ReviewToolArgs;
     type Output = ToolReviewOutput;
 
-    async fn definition(&self, _prompt: String) -> ToolDefinition {
-        ToolDefinition {
-            name: Self::NAME.to_string(),
-            description: "Mark only the current exact moderation hit as a false positive. The \
-                          session is released only when no other active hit remains; the keyword \
-                          and future or moved occurrences are not whitelisted."
-                .to_string(),
-            parameters: review_tool_parameters(false),
-        }
+    fn description(&self) -> String {
+        "Mark only the current exact moderation hit as a false positive. The session is released \
+         only when no other active hit remains; the keyword and future or moved occurrences are \
+         not whitelisted."
+            .to_string()
     }
 
-    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+    fn parameters(&self) -> serde_json::Value {
+        review_tool_parameters(false)
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
         self.state.apply(args, ReviewDecisionKind::Unban).await
     }
 }
@@ -265,17 +269,21 @@ impl Tool for KeepBannedSessionTool {
     type Args = ReviewToolArgs;
     type Output = ToolReviewOutput;
 
-    async fn definition(&self, _prompt: String) -> ToolDefinition {
-        ToolDefinition {
-            name: Self::NAME.to_string(),
-            description: "Keep the current moderation hit banned and store precise keyword \
-                          candidates for manual import."
-                .to_string(),
-            parameters: review_tool_parameters(true),
-        }
+    fn description(&self) -> String {
+        "Keep the current moderation hit banned and store precise keyword candidates for manual \
+         import."
+            .to_string()
     }
 
-    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+    fn parameters(&self) -> serde_json::Value {
+        review_tool_parameters(true)
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
         self.state.apply(args, ReviewDecisionKind::KeepBanned).await
     }
 }

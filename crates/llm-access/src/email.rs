@@ -13,8 +13,11 @@ pub(crate) struct EmailNotifier {
 
 impl EmailNotifier {
     pub(crate) fn from_env() -> Result<Option<Self>> {
-        llm_access_support::email::EmailNotifier::from_env()
-            .map(|notifier| notifier.map(|inner| Self { inner }))
+        llm_access_support::email::EmailNotifier::from_env().map(|notifier| {
+            notifier.map(|inner| Self {
+                inner,
+            })
+        })
     }
 
     pub(crate) async fn send_user_llm_token_issued_notification(
@@ -140,11 +143,8 @@ fn build_llm_access_url(frontend_page_url: &str) -> Result<String> {
     let mut url = Url::parse(frontend_page_url)?;
     let path = url.path();
     let has_static_flow_prefix = path == "/static_flow" || path.starts_with("/static_flow/");
-    let target_path = if has_static_flow_prefix {
-        "/static_flow/llm-access"
-    } else {
-        "/llm-access"
-    };
+    let target_path =
+        if has_static_flow_prefix { "/static_flow/llm-access" } else { "/llm-access" };
     url.set_path(target_path);
     url.set_query(None);
     url.set_fragment(None);
@@ -154,7 +154,7 @@ fn build_llm_access_url(frontend_page_url: &str) -> Result<String> {
 fn validate_frontend_url(raw: &str) -> Result<()> {
     let parsed = Url::parse(raw)?;
     match parsed.scheme() {
-        "http" | "https" => {}
+        "http" | "https" => {},
         _ => anyhow::bail!("frontend page URL must use http or https"),
     }
     if parsed.host_str().is_none() {

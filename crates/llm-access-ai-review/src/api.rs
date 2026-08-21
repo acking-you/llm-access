@@ -94,38 +94,38 @@ fn router(state: AppState) -> Router {
         .route("/api/ai-review/health", get(health))
         .route("/api/ai-review/model-profiles", get(list_model_profiles).post(create_model_profile))
         .route(
-            "/api/ai-review/model-profiles/:id",
+            "/api/ai-review/model-profiles/{id}",
             patch(patch_model_profile).delete(delete_model_profile),
         )
         .route("/api/ai-review/model-profiles/probe-models", post(probe_provider_models))
-        .route("/api/ai-review/model-profiles/:id/test", post(test_model_profile))
-        .route("/api/ai-review/model-profiles/:id/models", get(list_provider_models))
+        .route("/api/ai-review/model-profiles/{id}/test", post(test_model_profile))
+        .route("/api/ai-review/model-profiles/{id}/models", get(list_provider_models))
         .route("/api/ai-review/prompts", get(list_prompts))
-        .route("/api/ai-review/prompts/:slot", patch(patch_prompt))
+        .route("/api/ai-review/prompts/{slot}", patch(patch_prompt))
         .route(
             "/api/ai-review/moderation/keywords",
             get(list_moderation_keywords).post(import_moderation_keywords),
         )
-        .route("/api/ai-review/moderation/keywords/:id", delete(delete_moderation_keyword))
+        .route("/api/ai-review/moderation/keywords/{id}", delete(delete_moderation_keyword))
         .route(
             "/api/ai-review/moderation/allowlist",
             get(list_moderation_allowlist_keywords).post(import_moderation_allowlist_keywords),
         )
         .route(
-            "/api/ai-review/moderation/allowlist/:id",
+            "/api/ai-review/moderation/allowlist/{id}",
             delete(delete_moderation_allowlist_keyword),
         )
         .route(
             "/api/ai-review/moderation/categories",
             get(list_moderation_categories).post(add_moderation_categories),
         )
-        .route("/api/ai-review/moderation/categories/:code", delete(delete_moderation_category))
+        .route("/api/ai-review/moderation/categories/{code}", delete(delete_moderation_category))
         .route(
-            "/api/ai-review/moderation/sessions/:id/review",
+            "/api/ai-review/moderation/sessions/{id}/review",
             get(latest_session_review).post(review_moderation_session),
         )
         .route(
-            "/api/ai-review/moderation/sessions/:id/review-summary",
+            "/api/ai-review/moderation/sessions/{id}/review-summary",
             get(latest_session_review_summary),
         )
         .route("/api/ai-review/moderation/extract-keywords", post(extract_moderation_keywords))
@@ -134,17 +134,17 @@ fn router(state: AppState) -> Router {
         .route("/api/ai-review/loop/stop", post(stop_loop))
         .route("/api/ai-review/loop/run-once", post(run_loop_once))
         .route("/api/ai-review/runs", get(list_runs).post(start_run))
-        .route("/api/ai-review/runs/:id", get(get_run))
-        .route("/api/ai-review/runs/:id/items", get(list_run_items))
-        .route("/api/ai-review/runs/:id/cancel", post(cancel_run))
-        .route("/api/ai-review/runs/:id/events", get(list_events))
-        .route("/api/ai-review/items/:id", get(get_item_detail))
-        .route("/api/ai-review/items/:id/rollback", post(rollback_item))
-        .route("/api/ai-review/items/:id/import-keywords", post(import_item_keywords))
+        .route("/api/ai-review/runs/{id}", get(get_run))
+        .route("/api/ai-review/runs/{id}/items", get(list_run_items))
+        .route("/api/ai-review/runs/{id}/cancel", post(cancel_run))
+        .route("/api/ai-review/runs/{id}/events", get(list_events))
+        .route("/api/ai-review/items/{id}", get(get_item_detail))
+        .route("/api/ai-review/items/{id}/rollback", post(rollback_item))
+        .route("/api/ai-review/items/{id}/import-keywords", post(import_item_keywords))
         .route("/api/ai-review/banned-sessions", get(list_banned_sessions))
-        .route("/api/ai-review/banned-sessions/:id/packet", get(get_banned_session_packet))
+        .route("/api/ai-review/banned-sessions/{id}/packet", get(get_banned_session_packet))
         .route("/api/ai-review/session-groups", get(list_session_groups))
-        .route("/api/ai-review/session-groups/:group_key/review", post(review_content_group))
+        .route("/api/ai-review/session-groups/{group_key}/review", post(review_content_group))
         .with_state(state)
 }
 

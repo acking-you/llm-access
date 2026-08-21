@@ -34,7 +34,7 @@ const KIRO_ANTHROPIC_ROUTE: ProviderRouteRequirement = ProviderRouteRequirement 
 pub const PUBLIC_PROVIDER_ROUTES: &[RouteSpec] = &[
     RouteSpec {
         method: "ANY",
-        path: "/api/llm-gateway/v1/*path",
+        path: "/api/llm-gateway/v1/{*path}",
     },
     RouteSpec {
         method: "GET",
@@ -58,7 +58,7 @@ pub const PUBLIC_PROVIDER_ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "GET",
-        path: "/api/llm-gateway/support-assets/:file_name",
+        path: "/api/llm-gateway/support-assets/{file_name}",
     },
     RouteSpec {
         method: "GET",
@@ -130,11 +130,11 @@ pub const ADMIN_ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "PATCH|DELETE",
-        path: "/admin/llm-gateway/proxy-configs/:proxy_id",
+        path: "/admin/llm-gateway/proxy-configs/{proxy_id}",
     },
     RouteSpec {
         method: "POST",
-        path: "/admin/llm-gateway/proxy-configs/:proxy_id/check/:provider_type",
+        path: "/admin/llm-gateway/proxy-configs/{proxy_id}/check/{provider_type}",
     },
     RouteSpec {
         method: "GET",
@@ -142,7 +142,7 @@ pub const ADMIN_ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "POST",
-        path: "/admin/llm-gateway/proxy-bindings/:provider_type",
+        path: "/admin/llm-gateway/proxy-bindings/{provider_type}",
     },
     RouteSpec {
         method: "GET|POST",
@@ -150,7 +150,7 @@ pub const ADMIN_ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "PATCH|DELETE",
-        path: "/admin/llm-gateway/account-groups/:group_id",
+        path: "/admin/llm-gateway/account-groups/{group_id}",
     },
     RouteSpec {
         method: "GET|POST",
@@ -158,7 +158,7 @@ pub const ADMIN_ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "PATCH|DELETE",
-        path: "/admin/llm-gateway/keys/:key_id",
+        path: "/admin/llm-gateway/keys/{key_id}",
     },
     RouteSpec {
         method: "GET",
@@ -166,7 +166,7 @@ pub const ADMIN_ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "GET",
-        path: "/admin/llm-gateway/usage/:event_id",
+        path: "/admin/llm-gateway/usage/{event_id}",
     },
     RouteSpec {
         method: "GET",
@@ -174,11 +174,11 @@ pub const ADMIN_ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "POST",
-        path: "/admin/llm-gateway/token-requests/:request_id/approve-and-issue",
+        path: "/admin/llm-gateway/token-requests/{request_id}/approve-and-issue",
     },
     RouteSpec {
         method: "POST",
-        path: "/admin/llm-gateway/token-requests/:request_id/reject",
+        path: "/admin/llm-gateway/token-requests/{request_id}/reject",
     },
     RouteSpec {
         method: "GET",
@@ -186,11 +186,11 @@ pub const ADMIN_ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "POST",
-        path: "/admin/llm-gateway/account-contribution-requests/:request_id/approve-and-issue",
+        path: "/admin/llm-gateway/account-contribution-requests/{request_id}/approve-and-issue",
     },
     RouteSpec {
         method: "POST",
-        path: "/admin/llm-gateway/account-contribution-requests/:request_id/reject",
+        path: "/admin/llm-gateway/account-contribution-requests/{request_id}/reject",
     },
     RouteSpec {
         method: "GET",
@@ -198,11 +198,11 @@ pub const ADMIN_ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "POST",
-        path: "/admin/llm-gateway/sponsor-requests/:request_id/approve",
+        path: "/admin/llm-gateway/sponsor-requests/{request_id}/approve",
     },
     RouteSpec {
         method: "DELETE",
-        path: "/admin/llm-gateway/sponsor-requests/:request_id",
+        path: "/admin/llm-gateway/sponsor-requests/{request_id}",
     },
     RouteSpec {
         method: "GET|POST",
@@ -214,27 +214,27 @@ pub const ADMIN_ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "GET",
-        path: "/admin/llm-gateway/accounts/import-jobs/:job_id",
+        path: "/admin/llm-gateway/accounts/import-jobs/{job_id}",
     },
     RouteSpec {
         method: "PATCH|DELETE",
-        path: "/admin/llm-gateway/accounts/:name",
+        path: "/admin/llm-gateway/accounts/{name}",
     },
     RouteSpec {
         method: "POST",
-        path: "/admin/llm-gateway/accounts/:name/refresh",
+        path: "/admin/llm-gateway/accounts/{name}/refresh",
     },
     RouteSpec {
         method: "POST",
-        path: "/admin/llm-gateway/accounts/:name/refresh-auth",
+        path: "/admin/llm-gateway/accounts/{name}/refresh-auth",
     },
     RouteSpec {
         method: "POST",
-        path: "/admin/llm-gateway/accounts/:name/refresh-usage",
+        path: "/admin/llm-gateway/accounts/{name}/refresh-usage",
     },
     RouteSpec {
         method: "POST",
-        path: "/admin/llm-gateway/accounts/:name/probe-models",
+        path: "/admin/llm-gateway/accounts/{name}/probe-models",
     },
     RouteSpec {
         method: "GET",
@@ -246,7 +246,7 @@ pub const ADMIN_ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "PATCH|DELETE",
-        path: "/admin/kiro-gateway/account-groups/:group_id",
+        path: "/admin/kiro-gateway/account-groups/{group_id}",
     },
     RouteSpec {
         method: "GET|POST",
@@ -254,7 +254,7 @@ pub const ADMIN_ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "PATCH|DELETE",
-        path: "/admin/kiro-gateway/keys/:key_id",
+        path: "/admin/kiro-gateway/keys/{key_id}",
     },
     RouteSpec {
         method: "GET",
@@ -262,7 +262,7 @@ pub const ADMIN_ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "GET",
-        path: "/admin/kiro-gateway/usage/:event_id",
+        path: "/admin/kiro-gateway/usage/{event_id}",
     },
     RouteSpec {
         method: "GET",
@@ -282,15 +282,15 @@ pub const ADMIN_ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "PATCH|DELETE",
-        path: "/admin/kiro-gateway/accounts/:name",
+        path: "/admin/kiro-gateway/accounts/{name}",
     },
     RouteSpec {
         method: "GET|POST",
-        path: "/admin/kiro-gateway/accounts/:name/balance",
+        path: "/admin/kiro-gateway/accounts/{name}/balance",
     },
     RouteSpec {
         method: "POST",
-        path: "/admin/kiro-gateway/accounts/:name/probe-model",
+        path: "/admin/kiro-gateway/accounts/{name}/probe-model",
     },
 ];
 
@@ -357,7 +357,7 @@ mod tests {
             .iter()
             .map(|route| route.path)
             .collect::<Vec<_>>();
-        assert!(paths.contains(&"/api/llm-gateway/v1/*path"));
+        assert!(paths.contains(&"/api/llm-gateway/v1/{*path}"));
         assert!(paths.contains(&"/v1/messages"));
         assert!(paths.contains(&"/api/kiro-gateway/v1/messages"));
         assert!(paths.contains(&"/api/kiro-gateway/cc/v1/messages"));
@@ -372,16 +372,16 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(paths.contains(&"/admin/llm-gateway/keys"));
         assert!(paths.contains(&"/admin/llm-gateway/accounts/import-jobs"));
-        assert!(paths.contains(&"/admin/llm-gateway/accounts/import-jobs/:job_id"));
-        assert!(paths.contains(&"/admin/llm-gateway/accounts/:name/refresh"));
-        assert!(paths.contains(&"/admin/llm-gateway/accounts/:name/refresh-auth"));
-        assert!(paths.contains(&"/admin/llm-gateway/accounts/:name/refresh-usage"));
-        assert!(paths.contains(&"/admin/llm-gateway/accounts/:name/probe-models"));
+        assert!(paths.contains(&"/admin/llm-gateway/accounts/import-jobs/{job_id}"));
+        assert!(paths.contains(&"/admin/llm-gateway/accounts/{name}/refresh"));
+        assert!(paths.contains(&"/admin/llm-gateway/accounts/{name}/refresh-auth"));
+        assert!(paths.contains(&"/admin/llm-gateway/accounts/{name}/refresh-usage"));
+        assert!(paths.contains(&"/admin/llm-gateway/accounts/{name}/probe-models"));
         assert!(paths.contains(&"/admin/llm-access/usage-journal/status"));
-        assert!(paths.contains(&"/admin/kiro-gateway/keys/:key_id"));
+        assert!(paths.contains(&"/admin/kiro-gateway/keys/{key_id}"));
         assert!(paths.contains(&"/admin/kiro-gateway/accounts/import-auth"));
-        assert!(paths.contains(&"/admin/kiro-gateway/accounts/:name/balance"));
-        assert!(paths.contains(&"/admin/kiro-gateway/accounts/:name/probe-model"));
+        assert!(paths.contains(&"/admin/kiro-gateway/accounts/{name}/balance"));
+        assert!(paths.contains(&"/admin/kiro-gateway/accounts/{name}/probe-model"));
     }
 
     #[test]

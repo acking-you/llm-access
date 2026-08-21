@@ -5,7 +5,11 @@ use std::{collections::HashMap, time::Duration};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx_core::{query::query, query_scalar::query_scalar, row::Row};
+use sqlx_core::{query::query, query_scalar::query_scalar, row::Row, sql_str::AssertSqlSafe};
+
+fn safe_sql(sql: impl Into<String>) -> AssertSqlSafe<String> {
+    AssertSqlSafe(sql.into())
+}
 use sqlx_postgres::{PgPool, PgPoolOptions, PgRow};
 
 use crate::{
@@ -828,12 +832,12 @@ impl AiReviewStore {
 
     /// List recent review runs.
     pub async fn list_runs(&self, limit: usize) -> anyhow::Result<Vec<ReviewRun>> {
-        let rows = query(&format!(
+        let rows = query(safe_sql(format!(
             "SELECT {} FROM llm_moderation_ai_review_runs
              ORDER BY created_at_ms DESC, id DESC
              LIMIT $1",
             RUN_COLUMNS
-        ))
+        )))
         .bind(limit.min(i64::MAX as usize) as i64)
         .fetch_all(&self.pool)
         .await
@@ -843,10 +847,10 @@ impl AiReviewStore {
 
     /// Load one run.
     pub async fn get_run(&self, id: &str) -> anyhow::Result<Option<ReviewRun>> {
-        let rows = query(&format!(
+        let rows = query(safe_sql(format!(
             "SELECT {} FROM llm_moderation_ai_review_runs WHERE id = $1::uuid",
             RUN_COLUMNS
-        ))
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await
@@ -902,7 +906,7 @@ impl AiReviewStore {
              SET {column} = {column} + $2, updated_at_ms = $3
              WHERE id = $1::uuid"
         );
-        query(&sql)
+        query(safe_sql(sql))
             .bind(id)
             .bind(counter.amount())
             .bind(now_ms())
@@ -1088,10 +1092,10 @@ impl AiReviewStore {
 
     /// Load one review item.
     pub async fn get_item(&self, id: &str) -> anyhow::Result<Option<ReviewItem>> {
-        let row = query(&format!(
+        let row = query(safe_sql(format!(
             "SELECT {} FROM llm_moderation_ai_review_items WHERE id = $1::uuid",
             ITEM_COLUMNS
-        ))
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await
@@ -1101,10 +1105,10 @@ impl AiReviewStore {
 
     /// Load one review item summary without the heavy payload columns.
     pub async fn get_item_summary(&self, id: &str) -> anyhow::Result<Option<ReviewItemSummary>> {
-        let row = query(&format!(
+        let row = query(safe_sql(format!(
             "SELECT {} FROM llm_moderation_ai_review_items WHERE id = $1::uuid",
             ITEM_SUMMARY_COLUMNS
-        ))
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await
@@ -1114,12 +1118,12 @@ impl AiReviewStore {
 
     /// List items for one run.
     pub async fn list_items(&self, run_id: &str) -> anyhow::Result<Vec<ReviewItem>> {
-        let rows = query(&format!(
+        let rows = query(safe_sql(format!(
             "SELECT {} FROM llm_moderation_ai_review_items
              WHERE run_id = $1::uuid
              ORDER BY created_at_ms ASC, id ASC",
             ITEM_COLUMNS
-        ))
+        )))
         .bind(run_id)
         .fetch_all(&self.pool)
         .await
@@ -1132,12 +1136,12 @@ impl AiReviewStore {
         &self,
         run_id: &str,
     ) -> anyhow::Result<Vec<ReviewItemSummary>> {
-        let rows = query(&format!(
+        let rows = query(safe_sql(format!(
             "SELECT {} FROM llm_moderation_ai_review_items
              WHERE run_id = $1::uuid
              ORDER BY created_at_ms ASC, id ASC",
             ITEM_SUMMARY_COLUMNS
-        ))
+        )))
         .bind(run_id)
         .fetch_all(&self.pool)
         .await
@@ -1394,7 +1398,7 @@ impl AiReviewStore {
                {review_clause}"
         );
 
-        let total: i64 = query_scalar(&format!("SELECT count(*) {from_where}"))
+        let total: i64 = query_scalar(safe_sql(format!("SELECT count(*) {from_where}")))
             .bind(status)
             .bind(search.trim())
             .bind(&pattern)
@@ -1403,7 +1407,7 @@ impl AiReviewStore {
             .await
             .context("count banned sessions with review")?;
 
-        let rows = query(&format!(
+        let rows = query(safe_sql(format!(
             "SELECT s.id, s.hit_key, s.session_key, s.provider, s.key_name, s.session_id,
                     s.matched_keyword, s.matched_categories::text AS matched_categories_text,
                     s.content_group_key, s.status, s.banned_at_ms, s.reviewed_at_ms, s.review_note,
@@ -1416,7 +1420,7 @@ impl AiReviewStore {
              {from_where}
              ORDER BY s.banned_at_ms {dir}, s.id {dir}
              LIMIT $5 OFFSET $6"
-        ))
+        )))
         .bind(status)
         .bind(search.trim())
         .bind(&pattern)
@@ -1496,17 +1500,18 @@ impl AiReviewStore {
              {review_having}"
         );
 
-        let total: i64 = query_scalar(&format!("SELECT count(*) FROM (SELECT 1 {from_where}) g"))
-            .bind(status)
-            .bind(search.trim())
-            .bind(&pattern)
-            .fetch_one(&self.pool)
-            .await
-            .context("count session groups")?;
+        let total: i64 =
+            query_scalar(safe_sql(format!("SELECT count(*) FROM (SELECT 1 {from_where}) g")))
+                .bind(status)
+                .bind(search.trim())
+                .bind(&pattern)
+                .fetch_one(&self.pool)
+                .await
+                .context("count session groups")?;
 
         // Representative fields come from the most-recently-banned member via a
         // correlated pick on max(banned_at_ms).
-        let rows = query(&format!(
+        let rows = query(safe_sql(format!(
             "SELECT
                  max(m.content_group_key) FILTER (WHERE m.content_group_key <> '') AS \
              content_group_key,
@@ -1530,7 +1535,7 @@ impl AiReviewStore {
              {from_where}
              ORDER BY latest_banned_at_ms {dir}, m.group_key {dir}
              LIMIT $4 OFFSET $5"
-        ))
+        )))
         .bind(status)
         .bind(search.trim())
         .bind(&pattern)
@@ -1552,12 +1557,12 @@ impl AiReviewStore {
         &self,
         banned_session_id: i64,
     ) -> anyhow::Result<Option<ReviewItem>> {
-        let row = query(&format!(
+        let row = query(safe_sql(format!(
             "SELECT {ITEM_COLUMNS} FROM llm_moderation_ai_review_items
              WHERE banned_session_id = $1
              ORDER BY updated_at_ms DESC, id DESC
              LIMIT 1"
-        ))
+        )))
         .bind(banned_session_id)
         .fetch_optional(&self.pool)
         .await
@@ -1570,12 +1575,12 @@ impl AiReviewStore {
         &self,
         banned_session_id: i64,
     ) -> anyhow::Result<Option<ReviewItemSummary>> {
-        let row = query(&format!(
+        let row = query(safe_sql(format!(
             "SELECT {ITEM_SUMMARY_COLUMNS} FROM llm_moderation_ai_review_items
              WHERE banned_session_id = $1
              ORDER BY updated_at_ms DESC, id DESC
              LIMIT 1"
-        ))
+        )))
         .bind(banned_session_id)
         .fetch_optional(&self.pool)
         .await

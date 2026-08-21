@@ -1073,7 +1073,7 @@ async fn relay_websocket(
                             reservation.commit();
                             response_in_flight = true;
                             pending_usage = Some(PendingWebsocketUsage { prepared, meta });
-                        } else if upstream_tx.send(UpstreamMessage::Text(text.into())).await.is_err() {
+                        } else if upstream_tx.send(UpstreamMessage::Text(text.as_str().into())).await.is_err() {
                             break;
                         }
                     },
@@ -1083,12 +1083,12 @@ async fn relay_websocket(
                         }
                     },
                     DownstreamMessage::Ping(payload) => {
-                        if upstream_tx.send(UpstreamMessage::Ping(payload.into())).await.is_err() {
+                        if upstream_tx.send(UpstreamMessage::Ping(payload)).await.is_err() {
                             break;
                         }
                     },
                     DownstreamMessage::Pong(payload) => {
-                        if upstream_tx.send(UpstreamMessage::Pong(payload.into())).await.is_err() {
+                        if upstream_tx.send(UpstreamMessage::Pong(payload)).await.is_err() {
                             break;
                         }
                     },
@@ -1141,7 +1141,7 @@ async fn relay_websocket(
                         if terminal.is_some() {
                             response_in_flight = false;
                         }
-                        if downstream_tx.send(DownstreamMessage::Text(outbound_text)).await.is_err() {
+                        if downstream_tx.send(DownstreamMessage::Text(outbound_text.into())).await.is_err() {
                             break;
                         }
                         if let (Some(event_type), Some(mut pending)) = (terminal, pending_usage.take()) {
@@ -1190,17 +1190,17 @@ async fn relay_websocket(
                         }
                     },
                     UpstreamMessage::Binary(payload) => {
-                        if downstream_tx.send(DownstreamMessage::Binary(payload.to_vec())).await.is_err() {
+                        if downstream_tx.send(DownstreamMessage::Binary(payload.as_ref().to_vec().into())).await.is_err() {
                             break;
                         }
                     },
                     UpstreamMessage::Ping(payload) => {
-                        if downstream_tx.send(DownstreamMessage::Ping(payload.to_vec())).await.is_err() {
+                        if downstream_tx.send(DownstreamMessage::Ping(payload.as_ref().to_vec().into())).await.is_err() {
                             break;
                         }
                     },
                     UpstreamMessage::Pong(payload) => {
-                        if downstream_tx.send(DownstreamMessage::Pong(payload.to_vec())).await.is_err() {
+                        if downstream_tx.send(DownstreamMessage::Pong(payload.as_ref().to_vec().into())).await.is_err() {
                             break;
                         }
                     },
@@ -1455,7 +1455,8 @@ fn local_error_message(message: &str, code: &str) -> DownstreamMessage {
                 "code": code,
             }
         })
-        .to_string(),
+        .to_string()
+        .into(),
     )
 }
 
@@ -1486,7 +1487,7 @@ fn local_upstream_connect_error_message(failure: &UpstreamConnectFailure) -> Dow
     if !headers.is_empty() {
         event["headers"] = Value::Object(headers);
     }
-    DownstreamMessage::Text(event.to_string())
+    DownstreamMessage::Text(event.to_string().into())
 }
 
 #[cfg(test)]

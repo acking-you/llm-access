@@ -216,11 +216,11 @@ pub(crate) async fn submit_public_account_contribution_request(
         .public_account_contribution_name_exists(&request.account_name)
         .await
     {
-        Ok(false) => {}
+        Ok(false) => {},
         Ok(true) => {
             return conflict("account_name already exists or is already pending review")
                 .into_response()
-        }
+        },
         Err(_) => return internal_error("public submission store error").into_response(),
     }
     match state
@@ -259,7 +259,7 @@ pub(crate) async fn submit_public_account_contribution_batch_request(
             Ok(None) => return bad_request("contributor_message is required").into_response(),
             Err(err) => {
                 return bad_request(&format!("invalid contributor_message: {err}")).into_response()
-            }
+            },
         };
     let default_github_id = match normalize_optional_github_id_input(request.github_id) {
         Ok(value) => value,
@@ -270,7 +270,7 @@ pub(crate) async fn submit_public_account_contribution_batch_request(
             Ok(value) => value,
             Err(err) => {
                 return bad_request(&format!("invalid frontend_page_url: {err}")).into_response()
-            }
+            },
         };
     let submit_context =
         match submit_context(&headers, &state.public_submit_guard, &state.geoip).await {
@@ -297,7 +297,7 @@ pub(crate) async fn submit_public_account_contribution_batch_request(
                     error_message: Some(err),
                 });
                 continue;
-            }
+            },
         };
 
         let auth = match normalize_batch_account_contribution_auth(item.auth_json, item.tokens) {
@@ -312,7 +312,7 @@ pub(crate) async fn submit_public_account_contribution_batch_request(
                     error_message: Some(err),
                 });
                 continue;
-            }
+            },
         };
 
         let requester_email = match item.requester_email {
@@ -328,7 +328,7 @@ pub(crate) async fn submit_public_account_contribution_batch_request(
                         error_message: Some(format!("invalid requester_email: {err}")),
                     });
                     continue;
-                }
+                },
             },
             None => default_requester_email.clone(),
         };
@@ -345,7 +345,7 @@ pub(crate) async fn submit_public_account_contribution_batch_request(
                         error_message: Some("contributor_message is required".to_string()),
                     });
                     continue;
-                }
+                },
                 Err(err) => {
                     invalid_count += 1;
                     results.push(SubmitLlmGatewayAccountContributionBatchItemResponse {
@@ -356,7 +356,7 @@ pub(crate) async fn submit_public_account_contribution_batch_request(
                         error_message: Some(format!("invalid contributor_message: {err}")),
                     });
                     continue;
-                }
+                },
             },
             None => default_contributor_message.clone(),
         };
@@ -373,7 +373,7 @@ pub(crate) async fn submit_public_account_contribution_batch_request(
                         error_message: Some(format!("invalid github_id: {err}")),
                     });
                     continue;
-                }
+                },
             },
             None => default_github_id.clone(),
         };
@@ -390,7 +390,7 @@ pub(crate) async fn submit_public_account_contribution_batch_request(
                         error_message: Some(format!("invalid frontend_page_url: {err}")),
                     });
                     continue;
-                }
+                },
             },
             None => default_frontend_page_url.clone(),
         };
@@ -412,7 +412,7 @@ pub(crate) async fn submit_public_account_contribution_batch_request(
             .public_account_contribution_name_exists(&account_name)
             .await
         {
-            Ok(false) => {}
+            Ok(false) => {},
             Ok(true) => {
                 conflict_count += 1;
                 results.push(SubmitLlmGatewayAccountContributionBatchItemResponse {
@@ -425,7 +425,7 @@ pub(crate) async fn submit_public_account_contribution_batch_request(
                     ),
                 });
                 continue;
-            }
+            },
             Err(_) => return internal_error("public submission store error").into_response(),
         }
 
@@ -461,7 +461,7 @@ pub(crate) async fn submit_public_account_contribution_batch_request(
                     request_id: Some(request_id),
                     error_message: None,
                 });
-            }
+            },
             Err(_) => return internal_error("public submission store error").into_response(),
         }
     }
@@ -507,11 +507,9 @@ pub(crate) async fn submit_public_sponsor_request(
                         false,
                         Some("email notifier is not configured".to_string()),
                     ),
-                    Err(err) => (
-                        PUBLIC_SPONSOR_REQUEST_STATUS_SUBMITTED,
-                        false,
-                        Some(err.to_string()),
-                    ),
+                    Err(err) => {
+                        (PUBLIC_SPONSOR_REQUEST_STATUS_SUBMITTED, false, Some(err.to_string()))
+                    },
                 };
             let sent_at_ms = payment_email_sent.then(now_ms);
             if state
@@ -528,7 +526,7 @@ pub(crate) async fn submit_public_sponsor_request(
                 payment_email_sent,
             })
             .into_response()
-        }
+        },
         Err(_) => internal_error("public submission store error").into_response(),
     }
 }
@@ -719,7 +717,7 @@ fn normalize_requester_email_input(value: Option<String>) -> anyhow::Result<Opti
                 anyhow::bail!("`requester_email` must be <= 254 chars");
             }
             Ok(Some(llm_access_support::email::normalize_email(raw)?))
-        }
+        },
         None => Ok(None),
     }
 }
@@ -731,7 +729,7 @@ fn normalize_contributor_message_input(value: Option<String>) -> anyhow::Result<
                 anyhow::bail!("contributor_message is too long");
             }
             Ok(Some(raw))
-        }
+        },
         None => Ok(None),
     }
 }
@@ -744,14 +742,14 @@ fn normalize_frontend_page_url_input(value: Option<String>) -> anyhow::Result<Op
             }
             let parsed = Url::parse(&raw).map_err(|err| anyhow::anyhow!("invalid URL: {err}"))?;
             match parsed.scheme() {
-                "http" | "https" => {}
+                "http" | "https" => {},
                 _ => anyhow::bail!("`frontend_page_url` must use http or https"),
             }
             if parsed.host_str().is_none() {
                 anyhow::bail!("`frontend_page_url` must include a host");
             }
             Ok(Some(raw))
-        }
+        },
         None => Ok(None),
     }
 }
@@ -803,11 +801,9 @@ fn validate_account_name(name: &str) -> Result<String, String> {
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
     {
-        return Err(
-            "account name must contain only ASCII letters, digits, hyphens, or \
+        return Err("account name must contain only ASCII letters, digits, hyphens, or \
                     underscores"
-                .to_string(),
-        );
+            .to_string());
     }
     Ok(trimmed.to_string())
 }

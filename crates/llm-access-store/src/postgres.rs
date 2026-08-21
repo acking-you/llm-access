@@ -20,7 +20,7 @@ use llm_access_core::{
 use sha2::{Digest, Sha256};
 use sqlx_core::{
     arguments::Arguments, column::ColumnIndex, decode::Decode, encode::Encode, query::query_with,
-    row::Row as SqlxRowTrait, types::Type,
+    row::Row as SqlxRowTrait, sql_str::AssertSqlSafe, types::Type,
 };
 use sqlx_postgres::{PgArguments, PgPool, PgPoolOptions, PgRow as SqlxPgRow, Postgres};
 use tokio::sync::{Mutex, RwLock};
@@ -233,7 +233,7 @@ impl SqlxClient {
         params: &[&(dyn SqlxBindParam + Sync)],
     ) -> anyhow::Result<Option<PgRow>> {
         let args = build_pg_arguments(params)?;
-        Ok(query_with(sql, args)
+        Ok(query_with(AssertSqlSafe(sql.to_owned()), args)
             .fetch_optional(&self.pool)
             .await
             .context("query optional sqlx postgres row")?
@@ -246,7 +246,7 @@ impl SqlxClient {
         params: &[&(dyn SqlxBindParam + Sync)],
     ) -> anyhow::Result<PgRow> {
         let args = build_pg_arguments(params)?;
-        let row = query_with(sql, args)
+        let row = query_with(AssertSqlSafe(sql.to_owned()), args)
             .fetch_one(&self.pool)
             .await
             .context("query one sqlx postgres row")?;
@@ -259,7 +259,7 @@ impl SqlxClient {
         params: &[&(dyn SqlxBindParam + Sync)],
     ) -> anyhow::Result<Vec<PgRow>> {
         let args = build_pg_arguments(params)?;
-        let rows = query_with(sql, args)
+        let rows = query_with(AssertSqlSafe(sql.to_owned()), args)
             .fetch_all(&self.pool)
             .await
             .context("query many sqlx postgres rows")?;
@@ -272,7 +272,7 @@ impl SqlxClient {
         params: &[&(dyn SqlxBindParam + Sync)],
     ) -> anyhow::Result<u64> {
         let args = build_pg_arguments(params)?;
-        let result = query_with(sql, args)
+        let result = query_with(AssertSqlSafe(sql.to_owned()), args)
             .execute(&self.pool)
             .await
             .context("execute sqlx postgres statement")?;
@@ -281,7 +281,7 @@ impl SqlxClient {
 
     #[cfg(test)]
     async fn batch_execute(&self, sql: &str) -> anyhow::Result<()> {
-        sqlx_core::raw_sql::raw_sql(sql)
+        sqlx_core::raw_sql::raw_sql(AssertSqlSafe(sql.to_owned()))
             .execute(&self.pool)
             .await
             .context("execute raw sqlx postgres statement")?;
@@ -320,7 +320,7 @@ impl<'a> SqlxTransaction<'a> {
         let tx = guard
             .as_mut()
             .context("sqlx postgres transaction is already finished")?;
-        Ok(query_with(sql, args)
+        Ok(query_with(AssertSqlSafe(sql.to_owned()), args)
             .fetch_optional(&mut **tx)
             .await
             .context("query optional sqlx postgres transaction row")?
@@ -337,7 +337,7 @@ impl<'a> SqlxTransaction<'a> {
         let tx = guard
             .as_mut()
             .context("sqlx postgres transaction is already finished")?;
-        let result = query_with(sql, args)
+        let result = query_with(AssertSqlSafe(sql.to_owned()), args)
             .execute(&mut **tx)
             .await
             .context("execute sqlx postgres transaction statement")?;

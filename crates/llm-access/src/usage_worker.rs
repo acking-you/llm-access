@@ -196,9 +196,9 @@ fn primary_worker_router(worker: &UsageWorker) -> Router {
     };
     Router::new()
         .route("/admin/llm-gateway/usage", get(list_llm_usage_events))
-        .route("/admin/llm-gateway/usage/:event_id", get(get_llm_usage_event))
+        .route("/admin/llm-gateway/usage/{event_id}", get(get_llm_usage_event))
         .route("/admin/kiro-gateway/usage", get(list_kiro_usage_events))
-        .route("/admin/kiro-gateway/usage/:event_id", get(get_kiro_usage_event))
+        .route("/admin/kiro-gateway/usage/{event_id}", get(get_kiro_usage_event))
         .route("/admin/llm-access/usage/chart", get(usage_chart_points))
         .route("/admin/llm-gateway/usage/filter-options", get(usage_filter_options))
         .route("/admin/llm-gateway/usage/metrics", get(usage_metrics_snapshot))
@@ -218,9 +218,9 @@ fn primary_worker_router(worker: &UsageWorker) -> Router {
 fn edge_worker_router(worker: &EdgeUsageWorker) -> Router {
     Router::new()
         .route("/admin/llm-gateway/usage", get(edge_proxy_usage_query))
-        .route("/admin/llm-gateway/usage/:event_id", get(edge_proxy_usage_query))
+        .route("/admin/llm-gateway/usage/{event_id}", get(edge_proxy_usage_query))
         .route("/admin/kiro-gateway/usage", get(edge_proxy_usage_query))
-        .route("/admin/kiro-gateway/usage/:event_id", get(edge_proxy_usage_query))
+        .route("/admin/kiro-gateway/usage/{event_id}", get(edge_proxy_usage_query))
         .route("/admin/llm-access/usage/chart", get(edge_proxy_usage_query))
         .route("/admin/llm-gateway/usage/filter-options", get(edge_proxy_usage_query))
         .route("/admin/llm-gateway/usage/metrics", get(edge_proxy_usage_query))

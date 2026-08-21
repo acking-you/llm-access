@@ -216,7 +216,7 @@ fn next_kiro_refresh_delay(config: &AdminRuntimeConfig) -> Duration {
     let seconds = if min_seconds == max_seconds {
         min_seconds
     } else {
-        rand::thread_rng().gen_range(min_seconds..=max_seconds)
+        rand::rng().random_range(min_seconds..=max_seconds)
     };
     Duration::from_secs(seconds)
 }

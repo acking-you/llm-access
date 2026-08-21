@@ -29,10 +29,10 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use rig_core::{
+use rig::{
     agent::AgentBuilder,
-    client::CompletionClient,
-    completion::{CompletionModel, Prompt},
+    client::AgentClientExt,
+    completion::Prompt,
     message::ToolChoice,
     providers::{anthropic, openai},
 };
@@ -82,16 +82,13 @@ pub(super) async fn review_anthropic(
 
 /// Drive the two-tool review agent to a decision. See the module docs for the
 /// Required / `max_turns(2)` / salvage contract this function embodies.
-async fn run_review_agent<M>(
-    builder: AgentBuilder<M>,
+async fn run_review_agent(
+    builder: AgentBuilder,
     profile: &ModelProfile,
     prompt: &str,
     context: ReviewToolContext,
     provider_label: &str,
-) -> anyhow::Result<ModelReviewCompletion>
-where
-    M: CompletionModel + 'static,
-{
+) -> anyhow::Result<ModelReviewCompletion> {
     let system_prompt = context.system_prompt.clone();
     let tool_state = ReviewToolState::new(context);
     let mut agent = builder
@@ -209,16 +206,13 @@ pub(super) async fn complete_anthropic(
 }
 
 /// Shared timeout-bounded completion driver.
-async fn run_completion<M>(
-    builder: AgentBuilder<M>,
+async fn run_completion(
+    builder: AgentBuilder,
     profile: &ModelProfile,
     system_prompt: &str,
     user_prompt: &str,
     provider_label: &str,
-) -> anyhow::Result<String>
-where
-    M: CompletionModel + 'static,
-{
+) -> anyhow::Result<String> {
     let mut agent = builder.preamble(system_prompt);
     if let Some(temperature) = profile.temperature {
         agent = agent.temperature(temperature);

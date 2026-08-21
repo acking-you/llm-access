@@ -18,9 +18,9 @@ anyhow = { workspace = true }
 async-stream = "0.3"
 async-trait = { workspace = true }
 axum = { workspace = true, features = ["ws"] }
-base64 = "0.22.1"
+base64 = "0.22"
 better_mimalloc_rs = { workspace = true }
-better_mimalloc_sys = { version = "0.1.1", default-features = false, features = ["extended"] }
+better_mimalloc_sys = { version = "0.1.2", default-features = false, features = ["extended"] }
 chrono = { workspace = true }
 eventsource-stream = "0.2"
 flate2 = "1.1"
@@ -35,11 +35,11 @@ llm-access-store = { path = "../llm-access-store" }
 llm-access-support = { path = "../llm-access-support" }
 llm-usage-journal = { path = "../llm-usage-journal" }
 lru = { workspace = true }
-maxminddb = "0.27"
-rand = "0.8"
+maxminddb = "0.30"
+rand = "0.9"
 reqwest = { workspace = true, features = ["stream"] }
 redis = { workspace = true }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
 rustls = "0.23"
 rustls-native-certs = "0.8"
 serde = { workspace = true }
@@ -52,7 +52,7 @@ tower-http = { workspace = true }
 tracing = { workspace = true }
 tungstenite = { version = "0.27", features = ["deflate"] }
 url = "2.5"
-uuid = { version = "1.18", features = ["v4"] }
+uuid = { version = "1.24", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"

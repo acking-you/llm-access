@@ -283,7 +283,7 @@ pub fn router_with_simulator(
             get(admin::list_admin_model_token_prices).post(admin::upsert_admin_model_token_price),
         )
         .route(
-            "/admin/llm-access/model-prices/:provider_type/:model",
+            "/admin/llm-access/model-prices/{provider_type}/{model}",
             delete(admin::delete_admin_model_token_price),
         )
         .route(
@@ -291,7 +291,7 @@ pub fn router_with_simulator(
             get(admin::list_llm_gateway_keys).post(admin::create_llm_gateway_key),
         )
         .route(
-            "/admin/llm-gateway/keys/:key_id",
+            "/admin/llm-gateway/keys/{key_id}",
             axum::routing::patch(admin::patch_llm_gateway_key)
                 .delete(admin::delete_llm_gateway_key),
         )
@@ -305,7 +305,7 @@ pub fn router_with_simulator(
             get(admin::list_llm_gateway_account_group_options),
         )
         .route(
-            "/admin/llm-gateway/account-groups/:group_id",
+            "/admin/llm-gateway/account-groups/{group_id}",
             axum::routing::patch(admin::patch_llm_gateway_account_group)
                 .delete(admin::delete_llm_gateway_account_group),
         )
@@ -314,20 +314,20 @@ pub fn router_with_simulator(
             get(admin::list_llm_gateway_proxy_configs).post(admin::create_llm_gateway_proxy_config),
         )
         .route(
-            "/admin/llm-gateway/proxy-configs/:proxy_id",
+            "/admin/llm-gateway/proxy-configs/{proxy_id}",
             axum::routing::patch(admin::patch_llm_gateway_proxy_config)
                 .delete(admin::delete_llm_gateway_proxy_config),
         )
         .route(
-            "/admin/llm-gateway/proxy-configs/:proxy_id/check/:provider_type",
+            "/admin/llm-gateway/proxy-configs/{proxy_id}/check/{provider_type}",
             post(admin::check_llm_gateway_proxy_config),
         )
         .route(
-            "/admin/llm-gateway/proxy-configs/:proxy_id/traffic-refresh",
+            "/admin/llm-gateway/proxy-configs/{proxy_id}/traffic-refresh",
             post(admin::refresh_llm_gateway_proxy_traffic),
         )
         .route(
-            "/admin/llm-gateway/proxy-configs/:proxy_id/override",
+            "/admin/llm-gateway/proxy-configs/{proxy_id}/override",
             delete(admin::reset_llm_gateway_proxy_config_override),
         )
         .route(
@@ -336,7 +336,7 @@ pub fn router_with_simulator(
         )
         .route("/admin/llm-gateway/proxy-bindings", get(admin::list_llm_gateway_proxy_bindings))
         .route(
-            "/admin/llm-gateway/proxy-bindings/:provider_type",
+            "/admin/llm-gateway/proxy-bindings/{provider_type}",
             post(admin::update_llm_gateway_proxy_binding),
         )
         .route(
@@ -349,41 +349,41 @@ pub fn router_with_simulator(
                 .post(admin::create_llm_gateway_account_import_job),
         )
         .route(
-            "/admin/llm-gateway/accounts/import-jobs/:job_id",
+            "/admin/llm-gateway/accounts/import-jobs/{job_id}",
             get(admin::get_llm_gateway_account_import_job),
         )
         .route(
-            "/admin/llm-gateway/accounts/:name",
+            "/admin/llm-gateway/accounts/{name}",
             get(admin::get_llm_gateway_account)
                 .patch(admin::patch_llm_gateway_account)
                 .delete(admin::delete_llm_gateway_account),
         )
         .route(
-            "/admin/llm-gateway/accounts/:name/usage-rollup",
+            "/admin/llm-gateway/accounts/{name}/usage-rollup",
             get(admin::get_llm_gateway_account_usage),
         )
         .route(
-            "/admin/llm-gateway/accounts/:name/refresh",
+            "/admin/llm-gateway/accounts/{name}/refresh",
             post(admin::refresh_llm_gateway_account),
         )
         .route(
-            "/admin/llm-gateway/accounts/:name/refresh-auth",
+            "/admin/llm-gateway/accounts/{name}/refresh-auth",
             post(admin::refresh_llm_gateway_account_auth),
         )
         .route(
-            "/admin/llm-gateway/accounts/:name/refresh-usage",
+            "/admin/llm-gateway/accounts/{name}/refresh-usage",
             post(admin::refresh_llm_gateway_account_usage),
         )
         .route(
-            "/admin/llm-gateway/accounts/:name/rate-limit-reset-credits",
+            "/admin/llm-gateway/accounts/{name}/rate-limit-reset-credits",
             get(admin::get_llm_gateway_account_rate_limit_reset_credits),
         )
         .route(
-            "/admin/llm-gateway/accounts/:name/rate-limit-reset-credits/consume",
+            "/admin/llm-gateway/accounts/{name}/rate-limit-reset-credits/consume",
             post(admin::consume_llm_gateway_account_rate_limit_reset_credit),
         )
         .route(
-            "/admin/llm-gateway/accounts/:name/probe-models",
+            "/admin/llm-gateway/accounts/{name}/probe-models",
             post(admin::probe_llm_gateway_account_models),
         )
         .route("/admin/llm-gateway/usage", get(admin::list_llm_gateway_usage_events))
@@ -393,18 +393,18 @@ pub fn router_with_simulator(
         )
         .route("/admin/llm-gateway/usage/metrics", get(admin::get_llm_gateway_usage_metrics))
         .route("/admin/llm-gateway/usage/proxy-traffic", get(admin::get_llm_gateway_proxy_traffic))
-        .route("/admin/llm-gateway/usage/:event_id", get(admin::get_llm_gateway_usage_event))
+        .route("/admin/llm-gateway/usage/{event_id}", get(admin::get_llm_gateway_usage_event))
         .route("/admin/llm-access/usage-journal/status", get(admin::get_usage_journal_status))
         .route("/admin/llm-gateway/usage-journal/status", get(admin::get_usage_journal_status))
         .route("/admin/llm-access/usage-journal/preview", get(admin::get_usage_journal_preview))
         .route("/admin/llm-gateway/usage-journal/preview", get(admin::get_usage_journal_preview))
         .route("/admin/llm-gateway/token-requests", get(admin::list_llm_gateway_token_requests))
         .route(
-            "/admin/llm-gateway/token-requests/:request_id/approve-and-issue",
+            "/admin/llm-gateway/token-requests/{request_id}/approve-and-issue",
             post(admin::approve_and_issue_llm_gateway_token_request),
         )
         .route(
-            "/admin/llm-gateway/token-requests/:request_id/reject",
+            "/admin/llm-gateway/token-requests/{request_id}/reject",
             post(admin::reject_llm_gateway_token_request),
         )
         .route(
@@ -412,24 +412,24 @@ pub fn router_with_simulator(
             get(admin::list_llm_gateway_account_contribution_requests),
         )
         .route(
-            "/admin/llm-gateway/account-contribution-requests/:request_id/approve-and-issue",
+            "/admin/llm-gateway/account-contribution-requests/{request_id}/approve-and-issue",
             post(admin::approve_and_issue_llm_gateway_account_contribution_request),
         )
         .route(
-            "/admin/llm-gateway/account-contribution-requests/:request_id/validate",
+            "/admin/llm-gateway/account-contribution-requests/{request_id}/validate",
             post(admin::validate_llm_gateway_account_contribution_request),
         )
         .route(
-            "/admin/llm-gateway/account-contribution-requests/:request_id/reject",
+            "/admin/llm-gateway/account-contribution-requests/{request_id}/reject",
             post(admin::reject_llm_gateway_account_contribution_request),
         )
         .route("/admin/llm-gateway/sponsor-requests", get(admin::list_llm_gateway_sponsor_requests))
         .route(
-            "/admin/llm-gateway/sponsor-requests/:request_id/approve",
+            "/admin/llm-gateway/sponsor-requests/{request_id}/approve",
             post(admin::approve_llm_gateway_sponsor_request),
         )
         .route(
-            "/admin/llm-gateway/sponsor-requests/:request_id",
+            "/admin/llm-gateway/sponsor-requests/{request_id}",
             axum::routing::delete(admin::delete_llm_gateway_sponsor_request),
         )
         .route(
@@ -441,7 +441,7 @@ pub fn router_with_simulator(
             get(admin::list_admin_kiro_account_group_options),
         )
         .route(
-            "/admin/kiro-gateway/account-groups/:group_id",
+            "/admin/kiro-gateway/account-groups/{group_id}",
             axum::routing::patch(admin::patch_admin_kiro_account_group)
                 .delete(admin::delete_admin_kiro_account_group),
         )
@@ -450,7 +450,7 @@ pub fn router_with_simulator(
             get(admin::list_admin_kiro_keys).post(admin::create_admin_kiro_key),
         )
         .route(
-            "/admin/kiro-gateway/keys/:key_id",
+            "/admin/kiro-gateway/keys/{key_id}",
             axum::routing::patch(admin::patch_admin_kiro_key).delete(admin::delete_admin_kiro_key),
         )
         .route(
@@ -458,13 +458,13 @@ pub fn router_with_simulator(
             get(admin::list_admin_kiro_models).post(admin::create_admin_kiro_model),
         )
         .route(
-            "/admin/kiro-gateway/models/:model_id",
+            "/admin/kiro-gateway/models/{model_id}",
             get(admin::get_admin_kiro_model)
                 .patch(admin::patch_admin_kiro_model)
                 .delete(admin::delete_admin_kiro_model),
         )
         .route("/admin/kiro-gateway/usage", get(admin::list_admin_kiro_usage_events))
-        .route("/admin/kiro-gateway/usage/:event_id", get(admin::get_admin_kiro_usage_event))
+        .route("/admin/kiro-gateway/usage/{event_id}", get(admin::get_admin_kiro_usage_event))
         .route(
             "/admin/kiro-gateway/accounts/statuses",
             get(admin::list_admin_kiro_account_statuses),
@@ -476,16 +476,16 @@ pub fn router_with_simulator(
                 .post(admin::create_admin_anthropic_upstream_channel),
         )
         .route(
-            "/admin/kiro-gateway/anthropic-upstreams/:name",
+            "/admin/kiro-gateway/anthropic-upstreams/{name}",
             axum::routing::patch(admin::patch_admin_anthropic_upstream_channel)
                 .delete(admin::delete_admin_anthropic_upstream_channel),
         )
         .route(
-            "/admin/kiro-gateway/anthropic-upstreams/:name/refresh-models",
+            "/admin/kiro-gateway/anthropic-upstreams/{name}/refresh-models",
             post(admin::refresh_admin_anthropic_upstream_models),
         )
         .route(
-            "/admin/kiro-gateway/anthropic-upstreams/:name/test",
+            "/admin/kiro-gateway/anthropic-upstreams/{name}/test",
             post(admin::test_admin_anthropic_upstream_model),
         )
         .route(
@@ -494,7 +494,7 @@ pub fn router_with_simulator(
                 .post(admin::add_admin_moderation_categories),
         )
         .route(
-            "/admin/llm-gateway/moderation/categories/:code",
+            "/admin/llm-gateway/moderation/categories/{code}",
             delete(admin::delete_admin_moderation_category),
         )
         .route(
@@ -502,7 +502,7 @@ pub fn router_with_simulator(
             get(admin::list_admin_moderation_keywords).post(admin::add_admin_moderation_keywords),
         )
         .route(
-            "/admin/llm-gateway/moderation/keywords/:id",
+            "/admin/llm-gateway/moderation/keywords/{id}",
             delete(admin::delete_admin_moderation_keyword),
         )
         .route(
@@ -511,7 +511,7 @@ pub fn router_with_simulator(
                 .post(admin::add_admin_moderation_allowlist_keywords),
         )
         .route(
-            "/admin/llm-gateway/moderation/allowlist/:id",
+            "/admin/llm-gateway/moderation/allowlist/{id}",
             delete(admin::delete_admin_moderation_allowlist_keyword),
         )
         .route(
@@ -519,11 +519,11 @@ pub fn router_with_simulator(
             get(admin::list_admin_moderation_banned_sessions),
         )
         .route(
-            "/admin/llm-gateway/moderation/banned-sessions/:id",
+            "/admin/llm-gateway/moderation/banned-sessions/{id}",
             get(admin::get_admin_moderation_banned_session),
         )
         .route(
-            "/admin/llm-gateway/moderation/banned-sessions/:id/review",
+            "/admin/llm-gateway/moderation/banned-sessions/{id}/review",
             post(admin::review_admin_moderation_banned_session),
         )
         .route(
@@ -540,21 +540,21 @@ pub fn router_with_simulator(
         )
         .route("/admin/kiro-gateway/accounts/import-local", post(admin::import_admin_kiro_account))
         .route(
-            "/admin/kiro-gateway/accounts/:name",
+            "/admin/kiro-gateway/accounts/{name}",
             axum::routing::patch(admin::patch_admin_kiro_account)
                 .delete(admin::delete_admin_kiro_account),
         )
         .route(
-            "/admin/kiro-gateway/accounts/:name/usage-rollup",
+            "/admin/kiro-gateway/accounts/{name}/usage-rollup",
             get(admin::get_admin_kiro_account_usage),
         )
         .route(
-            "/admin/kiro-gateway/accounts/:name/balance",
+            "/admin/kiro-gateway/accounts/{name}/balance",
             get(admin::get_admin_kiro_account_balance)
                 .post(admin::refresh_admin_kiro_account_balance),
         )
         .route(
-            "/admin/kiro-gateway/accounts/:name/probe-model",
+            "/admin/kiro-gateway/accounts/{name}/probe-model",
             post(admin::probe_admin_kiro_account_model),
         )
         .route("/api/llm-gateway/access", get(public::get_llm_gateway_access))
@@ -588,7 +588,7 @@ pub fn router_with_simulator(
             post(submission::submit_public_sponsor_request),
         )
         .route(
-            "/api/llm-gateway/support-assets/:file_name",
+            "/api/llm-gateway/support-assets/{file_name}",
             get(public::get_llm_gateway_support_asset),
         )
         .route("/api/kiro-gateway/access", get(public::get_kiro_gateway_access))
@@ -601,9 +601,9 @@ pub fn router_with_simulator(
         .route("/v1/realtime/calls", post(provider_entry_handler))
         .route("/v1/realtime", get(codex_websocket_handler))
         .route("/v1/live", post(provider_entry_handler).get(codex_websocket_handler))
-        .route("/v1/live/:call_id", get(codex_websocket_handler))
+        .route("/v1/live/{call_id}", get(codex_websocket_handler))
         .route("/v1/files", post(provider_entry_handler))
-        .route("/v1/files/:file_id/uploaded", post(provider_entry_handler))
+        .route("/v1/files/{file_id}/uploaded", post(provider_entry_handler))
         .route("/v1/images/generations", any(codex_image_handler))
         .route("/v1/images/edits", any(codex_image_handler))
         .route("/v1/messages", post(provider_entry_handler))
@@ -660,16 +660,16 @@ pub fn router_with_simulator(
         .route("/api/codex-gateway/live", post(provider_entry_handler).get(codex_websocket_handler))
         .route("/api/llm-access/v1/live", post(provider_entry_handler).get(codex_websocket_handler))
         .route("/api/llm-access/live", post(provider_entry_handler).get(codex_websocket_handler))
-        .route("/api/llm-gateway/v1/live/:call_id", get(codex_websocket_handler))
-        .route("/api/llm-gateway/live/:call_id", get(codex_websocket_handler))
-        .route("/api/codex-gateway/v1/live/:call_id", get(codex_websocket_handler))
-        .route("/api/codex-gateway/live/:call_id", get(codex_websocket_handler))
-        .route("/api/llm-access/v1/live/:call_id", get(codex_websocket_handler))
-        .route("/api/llm-access/live/:call_id", get(codex_websocket_handler))
-        .route("/api/llm-gateway/*path", any(provider_entry_handler))
-        .route("/api/kiro-gateway/*path", any(provider_entry_handler))
-        .route("/api/codex-gateway/*path", any(provider_entry_handler))
-        .route("/api/llm-access/*path", any(provider_entry_handler))
+        .route("/api/llm-gateway/v1/live/{call_id}", get(codex_websocket_handler))
+        .route("/api/llm-gateway/live/{call_id}", get(codex_websocket_handler))
+        .route("/api/codex-gateway/v1/live/{call_id}", get(codex_websocket_handler))
+        .route("/api/codex-gateway/live/{call_id}", get(codex_websocket_handler))
+        .route("/api/llm-access/v1/live/{call_id}", get(codex_websocket_handler))
+        .route("/api/llm-access/live/{call_id}", get(codex_websocket_handler))
+        .route("/api/llm-gateway/{*path}", any(provider_entry_handler))
+        .route("/api/kiro-gateway/{*path}", any(provider_entry_handler))
+        .route("/api/codex-gateway/{*path}", any(provider_entry_handler))
+        .route("/api/llm-access/{*path}", any(provider_entry_handler))
         .layer(middleware::from_fn(request_context::request_context_middleware))
         .layer(cors_layer())
         .with_state(state);
