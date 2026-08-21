@@ -48,6 +48,10 @@ missing_docs = "deny"
 
 [workspace.lints.clippy]
 allow_attributes_without_reason = "deny"
+# Request-path helpers return axum `Response` as the error type. Boxing every
+# `Result<_, Response>` would change the HTTP boundary without improving
+# behavior; keep the existing signatures after the nightly upgrade.
+result_large_err = "allow"
 dbg_macro = "deny"
 empty_docs = "deny"
 tabs_in_doc_comments = "deny"

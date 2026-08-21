@@ -106,11 +106,9 @@ impl ConversationAnchorIndex {
         // released before the conditional `pop` mutation. `saturating_duration_since`
         // avoids a panic if `now` precedes `last_touched_at` under monotonic
         // clock drift / virtualized test clocks.
-        let (expired, token_counts) = match cache.peek(anchor) {
-            Some(entry) => {
-                (now.saturating_duration_since(entry.last_touched_at) > ttl, entry.token_counts)
-            },
-            None => return None,
+        let (expired, token_counts) = {
+            let entry = cache.peek(anchor)?;
+            (now.saturating_duration_since(entry.last_touched_at) > ttl, entry.token_counts)
         };
         if expired {
             cache.pop(anchor);

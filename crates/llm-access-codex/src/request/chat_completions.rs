@@ -93,10 +93,9 @@ fn map_openai_user_content_item_to_responses_item(item: &Value) -> Option<Value>
             mapped.insert("type".to_string(), Value::String("input_image".to_string()));
             if let Some(image_url) = obj.get("image_url").cloned() {
                 mapped.insert("image_url".to_string(), image_url);
-            } else if let Some(file_id) = obj.get("file_id").cloned() {
-                mapped.insert("file_id".to_string(), file_id);
             } else {
-                return None;
+                let file_id = obj.get("file_id").cloned()?;
+                mapped.insert("file_id".to_string(), file_id);
             }
             Some(Value::Object(mapped))
         },
@@ -189,10 +188,9 @@ fn map_tool_result_content_item_to_responses_output_item(item: &Value) -> Option
             mapped.insert("type".to_string(), Value::String("input_image".to_string()));
             if let Some(image_url) = obj.get("image_url").cloned() {
                 mapped.insert("image_url".to_string(), image_url);
-            } else if let Some(file_id) = obj.get("file_id").cloned() {
-                mapped.insert("file_id".to_string(), file_id);
             } else {
-                return None;
+                let file_id = obj.get("file_id").cloned()?;
+                mapped.insert("file_id".to_string(), file_id);
             }
             Some(Value::Object(mapped))
         },

@@ -2034,9 +2034,13 @@ pub(super) fn strip_kiro_reasoning_content(request_body: &mut Vec<u8>) -> bool {
                 }
                 removed
             },
-            serde_json::Value::Array(items) => items
-                .iter_mut()
-                .fold(false, |removed, item| strip(item) || removed),
+            serde_json::Value::Array(items) => {
+                let mut removed = false;
+                for item in items {
+                    removed |= strip(item);
+                }
+                removed
+            },
             _ => false,
         }
     }

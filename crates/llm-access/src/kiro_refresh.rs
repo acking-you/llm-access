@@ -354,7 +354,7 @@ async fn fetch_profile_candidates_for_region(
             .json()
             .await
             .with_context(|| format!("parse kiro ListAvailableProfiles response for {region}"))?;
-        profiles.extend(payload.profiles.into_iter());
+        profiles.extend(payload.profiles);
         if let Some(token) = payload
             .next_token
             .as_deref()

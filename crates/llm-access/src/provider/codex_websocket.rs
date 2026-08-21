@@ -852,10 +852,7 @@ async fn relay_websocket(
                         )
                         .await
                         {
-                            Ok((upstream, refreshed_auth)) => {
-                                auth = refreshed_auth;
-                                upstream.socket
-                            },
+                            Ok((upstream, _)) => upstream.socket,
                             Err(failure) => {
                                 tracing::warn!(
                                     account = %route.account_name,

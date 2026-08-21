@@ -250,12 +250,11 @@ fn normalize_codex_input_message_roles_value(value: &mut Value) {
                 normalize_codex_input_message_roles_value(item);
             }
         },
-        Value::Object(obj) => {
+        Value::Object(obj)
             if obj.get("type").and_then(Value::as_str) == Some("message")
-                && obj.get("role").and_then(Value::as_str) == Some("system")
-            {
-                obj.insert("role".to_string(), Value::String("developer".to_string()));
-            }
+                && obj.get("role").and_then(Value::as_str) == Some("system") =>
+        {
+            obj.insert("role".to_string(), Value::String("developer".to_string()));
         },
         _ => {},
     }

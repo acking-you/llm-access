@@ -57,12 +57,20 @@ jobs:
         if: needs.changes.outputs.mode != 'none'
         uses: actions/checkout@v4
 
+      - name: Read pinned Rust toolchain
+        if: needs.changes.outputs.mode != 'none'
+        id: rust-toolchain
+        run: |
+          channel="$(scripts/ci_rust_toolchain_channel.sh)"
+          echo "Pinned Rust toolchain: $channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
       - name: Setup Rust
         if: needs.changes.outputs.mode != 'none'
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2025-10-28
-          components: clippy
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          components: clippy, rustfmt
 
       - name: Install native build tools
         if: needs.changes.outputs.mode != 'none'

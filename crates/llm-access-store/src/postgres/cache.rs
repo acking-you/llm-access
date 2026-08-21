@@ -678,7 +678,7 @@ impl PostgresControlRepository {
         };
         let mut views_by_name = BTreeMap::new();
         let mut missing = Vec::new();
-        for (account_name, cached) in account_names.iter().cloned().zip(cached_values.into_iter()) {
+        for (account_name, cached) in account_names.iter().cloned().zip(cached_values) {
             if let Some(view) = cached.filter(|view| view.generation == generation) {
                 views_by_name.insert(account_name, view);
             } else {
@@ -844,7 +844,7 @@ impl PostgresControlRepository {
         };
         let mut views_by_name = BTreeMap::new();
         let mut missing = Vec::new();
-        for (account_name, cached) in account_names.iter().cloned().zip(cached_values.into_iter()) {
+        for (account_name, cached) in account_names.iter().cloned().zip(cached_values) {
             if let Some(view) = cached.filter(|view| view.generation == generation) {
                 views_by_name.insert(account_name, view);
             } else {

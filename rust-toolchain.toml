@@ -1,4 +1,5 @@
+# Dated nightly pin so local builds, rustfmt, and CI stay aligned.
 [toolchain]
-channel = "nightly-2025-10-28"
+channel = "nightly-2026-08-21"
 profile = "minimal"
 components = ["rustfmt", "clippy", "rust-src"]
