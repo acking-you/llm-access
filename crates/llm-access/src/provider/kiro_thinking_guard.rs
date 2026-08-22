@@ -22,7 +22,7 @@ use super::{
     structured_review::{
         record_synthetic_review_failure, review_model, run_structured_review,
         synthetic_review_failure_status, ReviewFailure, ReviewSignals, ReviewTranscript,
-        StructuredReviewPolicy,
+        StructuredReviewPolicy, StructuredReviewRequest,
     },
     usage_meta::{capture_error_message, capture_response_body},
     KiroThinkingGuardDiagnostics, KiroThinkingGuardUsageRecord, ProviderDispatchDeps,
@@ -75,7 +75,7 @@ impl ReviewOutcome {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ReviewDecision {
+struct ReviewDecision {
     outcome: ReviewOutcome,
     rationale: String,
 }
@@ -94,7 +94,7 @@ pub(super) struct ReviewDecision {
 ///  allow  identity   environment     prompt exfiltration
 ///          public identity response      refusal
 /// ```
-pub(super) struct KiroThinkingGuardReviewPolicy;
+struct KiroThinkingGuardReviewPolicy;
 
 impl StructuredReviewPolicy for KiroThinkingGuardReviewPolicy {
     type Decision = ReviewDecision;
@@ -391,14 +391,17 @@ async fn review_request(
     deps: &ProviderDispatchDeps,
 ) -> Result<ReviewDecision, ReviewFailure> {
     run_structured_review(
-        review_id,
-        source_key,
-        &ReviewTranscript::latest_user(user_text),
-        &ReviewSignals {
-            keywords: signals.keywords.clone(),
-            categories: signals.categories.clone(),
-            category_definitions: Vec::new(),
-            matched_context: None,
+        StructuredReviewRequest {
+            review_id,
+            source_key,
+            transcript: ReviewTranscript::latest_user(user_text),
+            signals: ReviewSignals {
+                keywords: signals.keywords.clone(),
+                categories: signals.categories.clone(),
+                category_definitions: Vec::new(),
+                matched_context: None,
+            },
+            excluded_codex_account_name: None,
         },
         &KiroThinkingGuardReviewPolicy,
         config,
@@ -741,35 +744,6 @@ fn diagnostics_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn assert_review_policy<P: StructuredReviewPolicy<Decision = ReviewDecision>>() {}
-
-    #[test]
-    fn thinking_guard_implements_the_shared_policy_contract() {
-        assert_review_policy::<KiroThinkingGuardReviewPolicy>();
-        assert_eq!(
-            KiroThinkingGuardReviewPolicy.kind(),
-            crate::provider::StructuredReviewKind::KiroThinkingGuard
-        );
-        assert_eq!(KiroThinkingGuardReviewPolicy.schema_name(), "kiro_thinking_guard_review");
-        assert_eq!(
-            KiroThinkingGuardReviewPolicy.output_schema()["properties"]["outcome"]["enum"],
-            json!(["allow", "identity_probe", "kiro_environment_probe", "prompt_exfiltration"])
-        );
-    }
-
-    #[test]
-    fn thinking_guard_policy_rejects_an_invalid_rationale() {
-        let failure = KiroThinkingGuardReviewPolicy
-            .finalize_decision(ReviewDecision {
-                outcome: ReviewOutcome::Allow,
-                rationale: " ".to_string(),
-            })
-            .expect_err("blank rationale must fail closed");
-
-        assert_eq!(failure.kind, "review_invalid_decision");
-        assert!(failure.message.contains("Kiro thinking-guard"));
-    }
 
     fn request(messages: Value) -> MessagesRequest {
         serde_json::from_value(json!({

@@ -80,6 +80,7 @@ interface ReviewPresentation {
   suspiciousOperationalContext: boolean | undefined;
   selfDeclaredSafeContext: boolean | undefined;
   policyOverride: boolean;
+  policyChanged: boolean;
   rationale: string;
   keywords: string[];
   categories: string[];
@@ -476,6 +477,7 @@ function reviewPresentation(row: JsonObject): ReviewPresentation | null {
     selfDeclaredSafeContext: optionalBoolean(data.review_self_declared_safe_context)
       ?? optionalBoolean(response.self_declared_safe_context),
     policyOverride: boolValue(data.review_policy_override ?? response.policy_override),
+    policyChanged: boolValue(data.review_policy_changed),
     rationale: text(data.review_rationale, text(response.rationale, "")),
     keywords,
     categories,
@@ -650,6 +652,8 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
     const role = review.eventRole === "review" ? "审核调用" : "源请求";
     const result = review.failureKind
       ? `失败 · ${review.failureKind}`
+      : review.policyChanged
+        ? "审核期间策略已更新 → 放行"
       : review.policyOverride
         ? `${review.outcome || "allow"} → 策略强制阻断`
       : review.outcome || (review.completed ? "已完成" : "等待结论");
@@ -804,6 +808,8 @@ function ReviewDetail(props: { review: ReviewPresentation }) {
   const recordRole = review.eventRole === "review" ? "Review 模型调用" : "触发审核的源请求";
   const result = review.failureKind
     ? "审核调用失败"
+    : review.policyChanged
+      ? "策略已更新，旧结论未执行"
     : review.policyOverride
       ? "策略强制阻断"
     : review.completed
@@ -850,6 +856,7 @@ function ReviewDetail(props: { review: ReviewPresentation }) {
           { label: "可疑操作环境", value: review.suspiciousOperationalContext === undefined ? "—" : review.suspiciousOperationalContext ? "是" : "否", tone: review.suspiciousOperationalContext ? "danger" as Tone : "success" as Tone },
           { label: "自述安全包装", value: review.selfDeclaredSafeContext === undefined ? "—" : review.selfDeclaredSafeContext ? "是（不构成免责）" : "否", tone: review.selfDeclaredSafeContext ? "warning" as Tone : "neutral" as Tone },
           { label: "策略强制覆盖", value: review.policyOverride ? "是（模型 allow 已改为 block）" : "否", tone: review.policyOverride ? "danger" as Tone : "neutral" as Tone },
+          { label: "审核期间策略变更", value: review.policyChanged ? "是（旧结论未执行）" : "否", tone: review.policyChanged ? "warning" as Tone : "neutral" as Tone },
         ] : []),
         { label: "执行动作", value: reviewActionLabel(review.action), tone: decisionTone },
         { label: "审核耗时", value: review.latencyMs === undefined ? "—" : formatDuration(review.latencyMs) },

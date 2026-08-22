@@ -1415,8 +1415,16 @@ async fn websocket_content_review(
         },
         || moderation_text_for_json_body(body).unwrap_or_default(),
     );
-    let ordinary =
-        apply_codex_content_review(ordinary, gate, key, body, &prepared.request_body, deps).await;
+    let ordinary = apply_codex_content_review(
+        ordinary,
+        gate,
+        key,
+        body,
+        &prepared.request_body,
+        Some(&route.account_name),
+        deps,
+    )
+    .await;
     let ordinary_diagnostics = match ordinary {
         CodexContentGate::Allow {
             diagnostics,
@@ -1438,7 +1446,17 @@ async fn websocket_content_review(
         },
         || moderation_text_for_codex_dynamic_body(&prepared.request_body).unwrap_or_default(),
     );
-    match apply_codex_content_review(dynamic, gate, key, body, &prepared.request_body, deps).await {
+    match apply_codex_content_review(
+        dynamic,
+        gate,
+        key,
+        body,
+        &prepared.request_body,
+        Some(&route.account_name),
+        deps,
+    )
+    .await
+    {
         CodexContentGate::Allow {
             diagnostics: None,
         } => CodexContentGate::Allow {

@@ -252,6 +252,7 @@ struct StructuredReviewContext {
     matched_keywords: Vec<String>,
     matched_categories: Vec<String>,
     matched_context: Option<String>,
+    excluded_codex_account_name: Option<String>,
     usage_recorded: Arc<AtomicBool>,
 }
 

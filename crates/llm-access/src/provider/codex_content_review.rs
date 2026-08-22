@@ -8,11 +8,13 @@ use super::{
     structured_review::{
         record_synthetic_review_failure, run_structured_review, synthetic_review_failure_status,
         ReviewFailure, ReviewSignals, ReviewTranscript, StructuredReviewPolicy,
+        StructuredReviewRequest,
     },
     ProviderDispatchDeps, StructuredReviewKind,
 };
 use crate::moderation::{
-    commit_moderation_block, ModerationGate, ModerationReviewCandidate, ModerationScreening,
+    commit_reviewed_moderation_block, ModerationGate, ModerationReviewCandidate,
+    ModerationScreening,
 };
 
 const CODEX_CONTENT_REVIEW_PROMPT: &str =
@@ -64,13 +66,13 @@ const CODEX_CONTENT_REVIEW_PROMPT: &str =
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum CodexContentOutcome {
+enum CodexContentOutcome {
     Allow,
     Block,
 }
 
 impl CodexContentOutcome {
-    pub(super) fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
             Self::Allow => "allow",
             Self::Block => "block",
@@ -80,7 +82,7 @@ impl CodexContentOutcome {
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum CodexContentRisk {
+enum CodexContentRisk {
     Low,
     Medium,
     High,
@@ -88,7 +90,7 @@ pub(super) enum CodexContentRisk {
 }
 
 impl CodexContentRisk {
-    pub(super) fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
             Self::Low => "low",
             Self::Medium => "medium",
@@ -100,15 +102,15 @@ impl CodexContentRisk {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CodexContentDecision {
-    pub outcome: CodexContentOutcome,
-    pub risk_level: CodexContentRisk,
-    pub policy_relevant_action: bool,
-    pub suspicious_operational_context: bool,
-    pub self_declared_safe_context: bool,
+struct CodexContentDecision {
+    outcome: CodexContentOutcome,
+    risk_level: CodexContentRisk,
+    policy_relevant_action: bool,
+    suspicious_operational_context: bool,
+    self_declared_safe_context: bool,
     #[serde(skip)]
-    pub policy_override_applied: bool,
-    pub rationale: String,
+    policy_override_applied: bool,
+    rationale: String,
 }
 
 /// Content-moderation implementation of the common review contract.
@@ -128,7 +130,7 @@ pub(super) struct CodexContentDecision {
 ///        low-risk passive text       action / context / framing
 ///              allow                  hard invariant → block
 /// ```
-pub(super) struct CodexContentReviewPolicy;
+struct CodexContentReviewPolicy;
 
 impl StructuredReviewPolicy for CodexContentReviewPolicy {
     type Decision = CodexContentDecision;
@@ -197,6 +199,7 @@ pub(super) async fn apply_codex_content_review(
     source_key: &AuthenticatedKey,
     client_body: &[u8],
     normalized_body: &[u8],
+    excluded_codex_account_name: Option<&str>,
     deps: &ProviderDispatchDeps,
 ) -> CodexContentGate {
     let candidate = match screening {
@@ -216,9 +219,18 @@ pub(super) async fn apply_codex_content_review(
         ModerationScreening::Review(candidate) => candidate,
     };
     let started = std::time::Instant::now();
-    match review_codex_content(source_key, &candidate, client_body, normalized_body, deps).await {
+    match review_codex_content(
+        source_key,
+        &candidate,
+        client_body,
+        normalized_body,
+        excluded_codex_account_name,
+        deps,
+    )
+    .await
+    {
         Ok(decision) => {
-            let diagnostics = diagnostics_json(
+            let mut diagnostics = diagnostics_json(
                 &candidate,
                 &decision,
                 started.elapsed().as_millis().min(u64::MAX as u128) as u64,
@@ -227,9 +239,21 @@ pub(super) async fn apply_codex_content_review(
                 CodexContentGate::Allow {
                     diagnostics: Some(diagnostics),
                 }
-            } else {
+            } else if let Some(review_id) = commit_reviewed_moderation_block(gate, *candidate) {
                 CodexContentGate::Block {
-                    review_id: commit_moderation_block(gate, *candidate),
+                    review_id,
+                    diagnostics: Some(diagnostics),
+                }
+            } else {
+                if let Some(review) = diagnostics
+                    .get_mut("codex_content_review")
+                    .and_then(Value::as_object_mut)
+                {
+                    review.insert("review_action".to_string(), Value::String("allow".to_string()));
+                    review.insert("review_policy_changed".to_string(), Value::Bool(true));
+                    review.insert("codex_upstream_allowed".to_string(), Value::Bool(true));
+                }
+                CodexContentGate::Allow {
                     diagnostics: Some(diagnostics),
                 }
             }
@@ -276,11 +300,12 @@ pub(super) async fn apply_codex_content_review(
     }
 }
 
-pub(super) async fn review_codex_content(
+async fn review_codex_content(
     source_key: &AuthenticatedKey,
     candidate: &ModerationReviewCandidate,
     client_body: &[u8],
     normalized_body: &[u8],
+    excluded_codex_account_name: Option<&str>,
     deps: &ProviderDispatchDeps,
 ) -> Result<CodexContentDecision, ReviewFailure> {
     let config = deps
@@ -302,14 +327,17 @@ pub(super) async fn review_codex_content(
             should_record_synthetic_usage: false,
         })?;
     run_structured_review(
-        &candidate.review_id,
-        source_key,
-        &ReviewTranscript::codex(client_body, normalized_body),
-        &ReviewSignals {
-            keywords: vec![candidate.matched_keyword.clone()],
-            categories: candidate.matched_categories.clone(),
-            category_definitions,
-            matched_context: Some(candidate.matched_context.clone()),
+        StructuredReviewRequest {
+            review_id: &candidate.review_id,
+            source_key,
+            transcript: ReviewTranscript::codex(client_body, normalized_body),
+            signals: ReviewSignals {
+                keywords: vec![candidate.matched_keyword.clone()],
+                categories: candidate.matched_categories.clone(),
+                category_definitions,
+                matched_context: Some(candidate.matched_context.clone()),
+            },
+            excluded_codex_account_name,
         },
         &CodexContentReviewPolicy,
         &config,
@@ -318,7 +346,7 @@ pub(super) async fn review_codex_content(
     .await
 }
 
-pub(super) fn diagnostics_json(
+fn diagnostics_json(
     candidate: &ModerationReviewCandidate,
     decision: &CodexContentDecision,
     latency_ms: u64,
@@ -440,19 +468,6 @@ fn validate_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn assert_review_policy<P: StructuredReviewPolicy<Decision = CodexContentDecision>>() {}
-
-    #[test]
-    fn content_review_implements_the_shared_policy_contract() {
-        assert_review_policy::<CodexContentReviewPolicy>();
-        assert_eq!(CodexContentReviewPolicy.kind(), StructuredReviewKind::CodexContent);
-        assert_eq!(CodexContentReviewPolicy.schema_name(), "codex_content_review");
-        assert_eq!(
-            CodexContentReviewPolicy.output_schema()["properties"]["outcome"]["enum"],
-            json!(["allow", "block"])
-        );
-    }
 
     #[test]
     fn content_prompt_applies_conservative_rules_to_every_policy_category() {

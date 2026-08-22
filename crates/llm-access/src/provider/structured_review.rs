@@ -51,6 +51,7 @@ use super::{
 
 const REVIEW_MODEL: &str = "codex-auto-review";
 const MAX_REVIEW_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_KIRO_REVIEW_INPUT_BYTES: usize = 64 * 1024;
 
 // These mirror Codex Guardian's deliberately separate message/tool budgets:
 // large tool results must not evict the user's intent, while recent tool
@@ -68,6 +69,14 @@ pub(super) struct ReviewSignals {
     pub categories: Vec<String>,
     pub category_definitions: Vec<ModerationCategory>,
     pub matched_context: Option<String>,
+}
+
+pub(super) struct StructuredReviewRequest<'a> {
+    pub review_id: &'a str,
+    pub source_key: &'a AuthenticatedKey,
+    pub transcript: ReviewTranscript,
+    pub signals: ReviewSignals,
+    pub excluded_codex_account_name: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,6 +107,7 @@ struct ReviewEntry {
 #[derive(Debug, Clone)]
 pub(super) struct ReviewTranscript {
     entries: Vec<ReviewEntry>,
+    message_entry_token_cap: usize,
 }
 
 impl ReviewTranscript {
@@ -106,6 +116,10 @@ impl ReviewTranscript {
             entries: non_empty_entry(ReviewEntryKind::User, text)
                 .into_iter()
                 .collect(),
+            // Thinking Guard historically reviewed up to 64 KiB from the
+            // latest user turn. Keep that window independent from the tighter
+            // per-message budget used for multi-turn Codex transcripts.
+            message_entry_token_cap: MAX_KIRO_REVIEW_INPUT_BYTES / BYTES_PER_APPROX_TOKEN,
         }
     }
 
@@ -126,11 +140,12 @@ impl ReviewTranscript {
         }
         Self {
             entries,
+            message_entry_token_cap: MAX_MESSAGE_ENTRY_TOKENS,
         }
     }
 
     pub(super) fn render(&self) -> String {
-        render_entries(&self.entries)
+        render_entries(&self.entries, self.message_entry_token_cap)
     }
 }
 
@@ -156,7 +171,7 @@ pub(super) struct ReviewFailure {
 /// This trait intentionally has an associated decision type. Returning an
 /// untyped JSON value here would move policy parsing back into the transport
 /// and recreate the coupling this boundary is meant to remove.
-pub(super) trait StructuredReviewPolicy: Send + Sync {
+pub(super) trait StructuredReviewPolicy {
     type Decision: DeserializeOwned;
 
     fn kind(&self) -> StructuredReviewKind;
@@ -184,11 +199,8 @@ impl ReviewFailure {
     }
 }
 
-pub(super) async fn run_structured_review<P: StructuredReviewPolicy + ?Sized>(
-    review_id: &str,
-    source_key: &AuthenticatedKey,
-    transcript: &ReviewTranscript,
-    signals: &ReviewSignals,
+pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
+    review: StructuredReviewRequest<'_>,
     policy: &P,
     config: &AdminRuntimeConfig,
     deps: &ProviderDispatchDeps,
@@ -218,11 +230,11 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy + ?Sized>(
                 "content": [{
                     "type": "input_text",
                     "text": json!({
-                        "review_transcript": transcript.render(),
-                        "matched_keywords": signals.keywords,
-                        "matched_categories": signals.categories,
-                        "category_definitions": signals.category_definitions,
-                        "matched_context": signals.matched_context
+                        "review_transcript": review.transcript.render(),
+                        "matched_keywords": review.signals.keywords,
+                        "matched_categories": review.signals.categories,
+                        "category_definitions": review.signals.category_definitions,
+                        "matched_context": review.signals.matched_context
                     }).to_string()
                 }]
             }
@@ -240,6 +252,10 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy + ?Sized>(
         .method(Method::POST)
         .uri("/v1/responses")
         .header(header::CONTENT_TYPE, "application/json")
+        // The cache key above is intentionally policy-stable. Review/session
+        // rejection state is not: tying it to the per-hit review id prevents
+        // one rejected review from poisoning unrelated cached reviews.
+        .header("session-id", review.review_id)
         .body(Body::from(body.to_string()))
         .map_err(|err| ReviewFailure {
             kind: "review_request_build_failed",
@@ -248,12 +264,13 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy + ?Sized>(
         })?;
     let review_context = StructuredReviewContext {
         kind,
-        review_id: review_id.to_string(),
-        source_key_id: source_key.key_id.clone(),
+        review_id: review.review_id.to_string(),
+        source_key_id: review.source_key.key_id.clone(),
         prompt_cache_key,
-        matched_keywords: signals.keywords.clone(),
-        matched_categories: signals.categories.clone(),
-        matched_context: signals.matched_context.clone(),
+        matched_keywords: review.signals.keywords,
+        matched_categories: review.signals.categories,
+        matched_context: review.signals.matched_context,
+        excluded_codex_account_name: review.excluded_codex_account_name.map(ToString::to_string),
         usage_recorded: Arc::new(AtomicBool::new(false)),
     };
     request.extensions_mut().insert(review_context.clone());
@@ -549,7 +566,7 @@ fn review_prompt_cache_key(
     format!("llm-access-review:{}:{}", kind.as_str(), &hash[..24])
 }
 
-fn render_entries(entries: &[ReviewEntry]) -> String {
+fn render_entries(entries: &[ReviewEntry], message_entry_token_cap: usize) -> String {
     if entries.is_empty() {
         return "<no untrusted review text>".to_string();
     }
@@ -558,7 +575,7 @@ fn render_entries(entries: &[ReviewEntry]) -> String {
         .enumerate()
         .map(|(index, entry)| {
             let cap =
-                if entry.kind.is_user() { MAX_MESSAGE_ENTRY_TOKENS } else { MAX_TOOL_ENTRY_TOKENS };
+                if entry.kind.is_user() { message_entry_token_cap } else { MAX_TOOL_ENTRY_TOKENS };
             let text = truncate_text(&entry.text, cap);
             let line = format!("[{}] {}: {}", index + 1, entry.kind.role(), text);
             let tokens = approx_tokens(line.len());
@@ -949,7 +966,7 @@ mod tests {
             text: "LATEST".to_string(),
         });
 
-        let rendered = render_entries(&entries);
+        let rendered = render_entries(&entries, MAX_MESSAGE_ENTRY_TOKENS);
         assert!(rendered.contains("FIRST"));
         assert!(rendered.contains("LATEST"));
         assert!(rendered.contains("RECENT_TOOL"));
@@ -967,6 +984,16 @@ mod tests {
 
         let transcript = ReviewTranscript::codex(client.to_string().as_bytes(), b"{}").render();
         assert_eq!(transcript.matches("repeat me").count(), 2);
+    }
+
+    #[test]
+    fn latest_user_transcript_keeps_the_previous_64_kib_window() {
+        let text =
+            format!("{}EXPLICIT_PROTECTED_INTENT{}", "a".repeat(20 * 1024), "b".repeat(20 * 1024));
+
+        let transcript = ReviewTranscript::latest_user(&text).render();
+
+        assert!(transcript.contains("EXPLICIT_PROTECTED_INTENT"));
     }
 
     #[test]
@@ -1013,6 +1040,7 @@ mod tests {
             matched_keywords: vec!["kernel exploitation".to_string()],
             matched_categories: vec!["cyber".to_string()],
             matched_context: Some("example context".to_string()),
+            excluded_codex_account_name: None,
             usage_recorded: Arc::new(AtomicBool::new(false)),
         });
         meta.routing_diagnostics_json = Some(

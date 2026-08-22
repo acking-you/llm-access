@@ -163,6 +163,22 @@ pub async fn dispatch_codex_proxy(
                 .into_response()
         },
     };
+    if let Some(held_account) = structured_review_context
+        .as_ref()
+        .and_then(|context| context.excluded_codex_account_name.as_deref())
+    {
+        // A source WebSocket owns its account permit for the connection's
+        // lifetime. A nested reviewer must use another eligible account;
+        // otherwise a max-concurrency=1 route waits on its own permit forever.
+        routes.retain(|route| route.account_name != held_account);
+        if routes.is_empty() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no independent Codex account is available for structured review",
+            )
+                .into_response();
+        }
+    }
     let Some(gateway_path) = normalized_codex_gateway_path(request.uri().path()) else {
         return (StatusCode::NOT_FOUND, "unsupported codex gateway endpoint").into_response();
     };
@@ -310,6 +326,13 @@ pub async fn dispatch_codex_proxy(
             "failed to derive CPA upstream session identity",
         );
     }
+    if let Some(context) = structured_review_context.as_ref() {
+        // CPA normally promotes prompt_cache_key to the upstream session id.
+        // Reviews deliberately split those identities: cache prefixes remain
+        // policy-stable, while upstream and local rejection state stay scoped
+        // to the individual review hit.
+        prepared.upstream_session_id = Some(context.review_id.clone());
+    }
     usage_meta.last_message_content = prepared.last_message_content.clone();
     if key.codex_full_request_logging_enabled {
         capture_codex_dispatch_request_json(&mut usage_meta, &body, &prepared);
@@ -401,6 +424,7 @@ pub async fn dispatch_codex_proxy(
             &key,
             &body,
             &prepared.request_body,
+            None,
             &review_deps,
         )
         .await
@@ -429,12 +453,21 @@ pub async fn dispatch_codex_proxy(
                 message,
                 diagnostics,
             } => {
-                tracing::warn!(review_id, failure_kind = kind, error = %message, diagnostics = %diagnostics, "Codex content review failed closed");
-                return codex_surface_error_response(
+                return reject_codex_content_review_failure(
+                    control_store.as_ref(),
+                    &key,
+                    &prepared,
                     &gateway_path,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &format!("Content review is temporarily unavailable. Review id: {review_id}."),
-                );
+                    &body,
+                    &mut usage_meta,
+                    CodexReviewFailureRejection {
+                        review_id: &review_id,
+                        kind,
+                        message: &message,
+                        diagnostics,
+                    },
+                )
+                .await;
             },
         }
 
@@ -459,6 +492,7 @@ pub async fn dispatch_codex_proxy(
             &key,
             &body,
             &prepared.request_body,
+            None,
             &review_deps,
         )
         .await
@@ -490,12 +524,21 @@ pub async fn dispatch_codex_proxy(
                 message,
                 diagnostics,
             } => {
-                tracing::warn!(review_id, failure_kind = kind, error = %message, diagnostics = %diagnostics, "Codex dynamic content review failed closed");
-                return codex_surface_error_response(
+                return reject_codex_content_review_failure(
+                    control_store.as_ref(),
+                    &key,
+                    &prepared,
                     &gateway_path,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &format!("Content review is temporarily unavailable. Review id: {review_id}."),
-                );
+                    &body,
+                    &mut usage_meta,
+                    CodexReviewFailureRejection {
+                        review_id: &review_id,
+                        kind,
+                        message: &message,
+                        diagnostics,
+                    },
+                )
+                .await;
             },
         }
     }
@@ -1782,6 +1825,54 @@ async fn record_codex_local_rejection_usage(
         meta,
     })
     .await;
+}
+
+struct CodexReviewFailureRejection<'a> {
+    review_id: &'a str,
+    kind: &'a str,
+    message: &'a str,
+    diagnostics: Value,
+}
+
+async fn reject_codex_content_review_failure(
+    control_store: &dyn ControlStore,
+    key: &AuthenticatedKey,
+    prepared: &llm_access_codex::types::PreparedGatewayRequest,
+    endpoint: &str,
+    body: &Bytes,
+    meta: &mut ProviderUsageMetadata,
+    failure: CodexReviewFailureRejection<'_>,
+) -> Response {
+    tracing::warn!(
+        review_id = failure.review_id,
+        failure_kind = failure.kind,
+        error = failure.message,
+        diagnostics = %failure.diagnostics,
+        "Codex content review failed closed"
+    );
+    let public_message =
+        format!("Content review is temporarily unavailable. Review id: {}.", failure.review_id);
+    meta.routing_diagnostics_json = Some(failure.diagnostics.to_string());
+    capture_client_request_body_json(meta, body);
+    capture_error_message(meta, failure.message);
+    meta.capture_error_class(failure.kind);
+    capture_error_body(
+        meta,
+        &codex_surface_error_body(endpoint, StatusCode::SERVICE_UNAVAILABLE, &public_message),
+    );
+    record_codex_preflight_failure(CodexPreflightFailureRecord {
+        control_store,
+        key,
+        endpoint,
+        model: prepared
+            .client_visible_model
+            .clone()
+            .or_else(|| prepared.model.clone()),
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        meta,
+    })
+    .await;
+    codex_surface_error_response(endpoint, StatusCode::SERVICE_UNAVAILABLE, &public_message)
 }
 
 fn capture_codex_selection_diagnostics(
