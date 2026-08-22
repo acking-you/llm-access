@@ -59,7 +59,7 @@ impl ProviderUsageMetadata {
             response_body: None,
             request_activity: None,
             activity_key_id: None,
-            kiro_thinking_review_context: None,
+            structured_review_context: None,
         }
     }
 
@@ -106,7 +106,7 @@ impl ProviderUsageMetadata {
             response_body: None,
             request_activity: None,
             activity_key_id: None,
-            kiro_thinking_review_context: None,
+            structured_review_context: None,
         }
     }
 

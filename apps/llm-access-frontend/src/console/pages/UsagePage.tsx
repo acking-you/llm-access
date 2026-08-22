@@ -67,6 +67,40 @@ interface ModelPresentation {
   mapped: boolean;
 }
 
+interface ReviewPresentation {
+  kind: "kiro" | "codex";
+  eventRole: "source" | "review";
+  reviewId: string;
+  sourceKeyId: string;
+  sessionId: string;
+  parentThreadId: string;
+  reviewerThreadId: string;
+  model: string;
+  outcome: string;
+  action: string;
+  riskLevel: string;
+  policyRelevantAction: boolean | undefined;
+  suspiciousOperationalContext: boolean | undefined;
+  selfDeclaredSafeContext: boolean | undefined;
+  policyOverride: boolean;
+  policyChanged: boolean;
+  rationale: string;
+  keywords: string[];
+  categories: string[];
+  matchedContext: string;
+  transcript: string;
+  attempted: boolean;
+  completed: boolean;
+  upstreamAllowed: boolean | undefined;
+  syntheticResponse: boolean;
+  latencyMs: number | undefined;
+  failureKind: string;
+  failureMessage: string;
+  promptCacheKey: string;
+  cachedInputTokens: number;
+  inputTokens: number;
+}
+
 const PAGE_SIZE = 10;
 const PAYLOAD_PREVIEW_CHARACTERS = 16_000;
 
@@ -346,7 +380,7 @@ function rawPayload(value: JsonValue | undefined): string {
   return typeof value === "string" ? value : JSON.stringify(value);
 }
 
-function parseDiagnostics(value: unknown): JsonObject {
+function parseJsonObject(value: unknown): JsonObject {
   if (isObject(value)) return value;
   if (typeof value !== "string" || !value.trim()) return {};
   try {
@@ -356,9 +390,112 @@ function parseDiagnostics(value: unknown): JsonObject {
   }
 }
 
+function stringList(value: unknown): string[] {
+  return asArray(value).map((item) => text(item, "")).filter(Boolean);
+}
+
+function optionalBoolean(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function reviewRequestMetadata(row: JsonObject): { cacheKey: string; payload: JsonObject } {
+  const bodies = [row.client_request_body_json, row.full_request_json, row.upstream_request_body_json];
+  for (const candidate of bodies) {
+    const body = parseJsonObject(candidate);
+    if (Object.keys(body).length === 0) continue;
+    let payload: JsonObject = {};
+    for (const input of asArray(body.input)) {
+      if (!isObject(input) || text(input.role, "") !== "user") continue;
+      for (const part of asArray(input.content)) {
+        if (!isObject(part) || text(part.type, "") !== "input_text") continue;
+        const parsed = parseJsonObject(part.text);
+        if (text(parsed.review_transcript, "")) {
+          payload = parsed;
+          break;
+        }
+      }
+      if (Object.keys(payload).length > 0) break;
+    }
+    return { cacheKey: text(body.prompt_cache_key, ""), payload };
+  }
+  return { cacheKey: "", payload: {} };
+}
+
+function reviewPresentation(row: JsonObject, diagnostics: JsonObject): ReviewPresentation | null {
+  const specialType = text(diagnostics.special_request_type, "");
+  const isReviewEvent = specialType === "kiro_thinking_guard_review" || specialType === "codex_content_review";
+  const kiro = asObject(diagnostics.kiro_thinking_guard);
+  const codex = asObject(diagnostics.codex_content_review);
+  const codexMatched = boolValue(codex.matched);
+  const sourceData = codexMatched ? codex : boolValue(kiro.matched) ? kiro : null;
+  if (!isReviewEvent && !sourceData) return null;
+
+  const kind: "kiro" | "codex" = specialType === "codex_content_review" || codexMatched ? "codex" : "kiro";
+  const data = isReviewEvent ? diagnostics : sourceData ?? {};
+  const request = isReviewEvent ? reviewRequestMetadata(row) : { cacheKey: "", payload: {} };
+  const response = isReviewEvent ? parseJsonObject(row.response_body) : {};
+  const outcome = text(data.review_outcome, text(response.outcome, ""));
+  const upstreamAllowed = kind === "kiro"
+    ? optionalBoolean(data.kiro_upstream_allowed)
+    : optionalBoolean(data.codex_upstream_allowed);
+  const action = normalizedReviewAction(
+    outcome,
+    text(data.review_action, text(response.action, "")),
+    upstreamAllowed,
+  );
+  const keywordValue = data.matched_keywords ?? request.payload.matched_keywords;
+  const keywords = stringList(keywordValue);
+  const singularKeyword = text(data.matched_keyword, "");
+  if (singularKeyword && !keywords.includes(singularKeyword)) keywords.unshift(singularKeyword);
+  const categories = stringList(data.matched_categories ?? request.payload.matched_categories);
+  const reviewEventErrorClass = isReviewEvent ? text(row.error_class, "") : "";
+  const reviewEventErrorMessage = isReviewEvent ? text(row.error_message, "") : "";
+  const failureKind = text(data.review_failure_kind, text(diagnostics.review_failure_kind, reviewEventErrorClass));
+  const failureMessage = text(data.review_failure_message, text(diagnostics.review_failure_message, reviewEventErrorMessage));
+  const completedValue = optionalBoolean(data.review_completed);
+
+  return {
+    kind,
+    eventRole: isReviewEvent ? "review" : "source",
+    reviewId: text(data.review_id, text(diagnostics.review_id, "")),
+    sourceKeyId: text(diagnostics.source_key_id, ""),
+    sessionId: text(data.review_session_id, text(diagnostics.review_session_id, "")),
+    parentThreadId: text(data.review_parent_thread_id, text(diagnostics.review_parent_thread_id, "")),
+    reviewerThreadId: text(data.review_thread_id, text(diagnostics.review_thread_id, "")),
+    model: text(data.review_model, isReviewEvent ? text(row.model, "") : ""),
+    outcome,
+    action,
+    riskLevel: text(data.review_risk_level, text(response.risk_level, "")),
+    policyRelevantAction: optionalBoolean(data.review_policy_relevant_action)
+      ?? optionalBoolean(response.policy_relevant_action),
+    suspiciousOperationalContext: optionalBoolean(data.review_suspicious_operational_context)
+      ?? optionalBoolean(response.suspicious_operational_context),
+    selfDeclaredSafeContext: optionalBoolean(data.review_self_declared_safe_context)
+      ?? optionalBoolean(response.self_declared_safe_context),
+    policyOverride: boolValue(data.review_policy_override ?? response.policy_override),
+    policyChanged: boolValue(data.review_policy_changed),
+    rationale: text(data.review_rationale, text(response.rationale, "")),
+    keywords,
+    categories,
+    matchedContext: text(data.matched_context, text(request.payload.matched_context, "")),
+    transcript: text(request.payload.review_transcript, ""),
+    attempted: isReviewEvent || boolValue(data.review_attempted),
+    completed: completedValue ?? Boolean(outcome),
+    upstreamAllowed,
+    syntheticResponse: boolValue(data.synthetic_response),
+    latencyMs: typeof data.review_latency_ms === "number" ? data.review_latency_ms : undefined,
+    failureKind,
+    failureMessage,
+    promptCacheKey: text(data.review_prompt_cache_key, text(diagnostics.review_prompt_cache_key, request.cacheKey)),
+    cachedInputTokens: numberValue(row.input_cached_tokens),
+    inputTokens: numberValue(row.input_uncached_tokens) + numberValue(row.input_cached_tokens),
+  };
+}
+
 function reviewOutcomeLabel(outcome: string): string {
   switch (outcome) {
     case "allow": return "allow（放行）";
+    case "block": return "block（拦截）";
     case "identity_probe": return "identity_probe（公开身份询问）";
     case "kiro_environment_probe": return "kiro_environment_probe（隐藏环境探测）";
     case "prompt_exfiltration": return "prompt_exfiltration（隐藏提示词套取）";
@@ -369,22 +506,41 @@ function reviewOutcomeLabel(outcome: string): string {
 function reviewActionLabel(action: string): string {
   switch (action) {
     case "allow": return "放行上游请求";
+    case "block": return "拦截请求并记录会话封禁";
     case "respond_public_identity": return "返回请求模型的公开身份";
     case "refuse_hidden_prompt": return "拒绝泄露隐藏提示词";
     default: return action || "—";
   }
 }
 
+function reviewRiskLabel(risk: string): string {
+  switch (risk) {
+    case "low": return "Low（低风险）";
+    case "medium": return "Medium（中风险）";
+    case "high": return "High（高风险）";
+    case "critical": return "Critical（严重风险）";
+    default: return risk || "—";
+  }
+}
+
+function reviewTone(review: ReviewPresentation): Tone {
+  if (review.failureKind || !review.completed) return "warning";
+  if (review.action === "block" || review.action === "refuse_hidden_prompt") return "danger";
+  if (review.action === "allow") return "success";
+  return "info";
+}
+
 function normalizedReviewAction(outcome: string, action: string, upstreamAllowed?: boolean): string {
   if (action) return action;
   if (upstreamAllowed || outcome === "allow") return "allow";
+  if (outcome === "block") return "block";
   if (outcome === "identity_probe" || outcome === "kiro_environment_probe") return "respond_public_identity";
   if (outcome === "prompt_exfiltration") return "refuse_hidden_prompt";
   return "";
 }
 
 function modelPresentation(row: JsonObject): ModelPresentation {
-  const diagnostics = parseDiagnostics(row.routing_diagnostics_json);
+  const diagnostics = parseJsonObject(row.routing_diagnostics_json);
   const storedModel = text(row.model, "");
   const requested = text(diagnostics.requested_model, storedModel);
   const effective = text(
@@ -480,39 +636,27 @@ function streamPresentation(row: JsonObject): StreamPresentation {
 }
 
 function diagnosticBadges(row: JsonObject): UsageBadge[] {
-  const diagnostics = parseDiagnostics(row.routing_diagnostics_json);
+  const diagnostics = parseJsonObject(row.routing_diagnostics_json);
   const badges: UsageBadge[] = [];
   const upstreamPool = text(diagnostics.upstream_pool, "");
   if (upstreamPool === "direct_anthropic_test") badges.push({ label: "Anthropic 测试", tone: "info" });
   if (upstreamPool === "direct_anthropic") badges.push({ label: "Anthropic 直连", tone: "info" });
 
-  if (text(diagnostics.special_request_type, "") === "kiro_thinking_guard_review") {
-    const outcome = text(diagnostics.review_outcome, "");
-    const action = text(diagnostics.review_action, "");
+  const review = reviewPresentation(row, diagnostics);
+  if (review) {
+    const policy = review.kind === "kiro" ? "Kiro Guard" : "Codex 内容审查";
+    const role = review.eventRole === "review" ? "审核调用" : "源请求";
+    const result = review.failureKind
+      ? `失败 · ${review.failureKind}`
+      : review.policyChanged
+        ? "审核期间策略已更新 → 放行"
+      : review.policyOverride
+        ? `${review.outcome || "allow"} → 策略强制阻断`
+      : review.outcome || (review.completed ? "已完成" : "等待结论");
     badges.push({
-      label: outcome ? `Codex 自动审核 · ${outcome}` : "Codex 自动审核 · 未记录选项",
-      tone: action === "allow" ? "success" : action ? "warning" : "info",
-      title: text(diagnostics.review_rationale, ""),
-    });
-  }
-  const guard = asObject(diagnostics.kiro_thinking_guard);
-  if (boolValue(guard.matched)) {
-    const outcome = text(guard.review_outcome, "未记录选项");
-    const action = normalizedReviewAction(
-      outcome,
-      text(guard.review_action, ""),
-      boolValue(guard.kiro_upstream_allowed),
-    );
-    const actionBadge = action === "allow"
-      ? { label: "审核放行", tone: "success" as Tone }
-      : action === "respond_public_identity"
-        ? { label: `公开身份响应 · ${outcome}`, tone: "info" as Tone }
-        : action === "refuse_hidden_prompt"
-          ? { label: "隐藏提示词拒绝", tone: "danger" as Tone }
-          : { label: `审核未放行 · ${outcome}`, tone: "danger" as Tone };
-    badges.push({
-      ...actionBadge,
-      title: text(guard.review_rationale, ""),
+      label: `${policy} · ${role} · ${result}`,
+      tone: reviewTone(review),
+      title: review.rationale || review.failureMessage,
     });
   }
 
@@ -653,6 +797,84 @@ function DetailSection(props: { title: string; children: ReactNode }) {
   );
 }
 
+function ReviewDetail(props: { review: ReviewPresentation }) {
+  const review = props.review;
+  const tone = reviewTone(review);
+  const policy = review.kind === "kiro" ? "Kiro Thinking Guard" : "Codex 内容审查";
+  const recordRole = review.eventRole === "review" ? "Review 模型调用" : "触发审核的源请求";
+  const result = review.failureKind
+    ? "审核调用失败"
+    : review.policyChanged
+      ? "策略已更新，旧结论未执行"
+    : review.policyOverride
+      ? "策略强制阻断"
+    : review.completed
+      ? reviewOutcomeLabel(review.outcome)
+      : "审核未完成";
+  const cachePercent = review.inputTokens > 0 ? review.cachedInputTokens / review.inputTokens * 100 : 0;
+  const decisionTone: Tone = review.action === "allow"
+    ? "success"
+    : review.action === "block" || review.action === "refuse_hidden_prompt"
+      ? "danger"
+      : review.action
+        ? "info"
+        : "warning";
+
+  return (
+    <section className={`console-usage-section console-review-detail ${tone}`}>
+      <div className="console-review-detail-head">
+        <div>
+          <span>STRUCTURED REVIEW</span>
+          <h3>{policy}</h3>
+          <p>{recordRole} · 关键词只负责召回，最终动作由结构化审核结论决定。</p>
+        </div>
+        <Pill tone={tone}>{result}</Pill>
+      </div>
+
+      <div className="console-review-flow" aria-label="Review 审查链">
+        <span className="done"><i>1</i><b>关键词召回</b><small>{review.keywords.length > 0 ? review.keywords.join("、") : "已由策略召回"}</small></span>
+        <span className={review.attempted ? "done" : "pending"}><i>2</i><b>模型审核</b><small>{review.model || "等待 Review 模型"}</small></span>
+        <span className={review.completed ? "done" : review.failureKind ? "failed" : "pending"}><i>3</i><b>结构化结论</b><small>{review.failureKind || reviewOutcomeLabel(review.outcome)}</small></span>
+        <span className={review.action === "block" || review.action === "refuse_hidden_prompt" ? "failed" : review.action ? "done" : "pending"}><i>4</i><b>执行动作</b><small>{reviewActionLabel(review.action)}</small></span>
+      </div>
+
+      <KeyValueGrid items={[
+        { label: "记录类型", value: recordRole },
+        { label: "Review ID", value: review.reviewId || "—" },
+        { label: "Source Key ID", value: review.sourceKeyId || "—" },
+        { label: "根 Session ID", value: review.sessionId || "—" },
+        { label: "父 Thread ID", value: review.parentThreadId || "—" },
+        { label: "Review Thread ID", value: review.reviewerThreadId || "—" },
+        { label: "Review 模型", value: review.model || "—" },
+        { label: "命中关键词", value: review.keywords.join("、") || "—" },
+        { label: "命中分类", value: review.categories.join("、") || "—" },
+        { label: "选中选项", value: reviewOutcomeLabel(review.outcome), tone: decisionTone },
+        { label: "风险等级", value: reviewRiskLabel(review.riskLevel), tone: review.riskLevel === "high" || review.riskLevel === "critical" ? "danger" : review.riskLevel ? "success" : "neutral" },
+        ...(review.kind === "codex" ? [
+          { label: "策略相关动作", value: review.policyRelevantAction === undefined ? "—" : review.policyRelevantAction ? "是" : "否", tone: review.policyRelevantAction ? "danger" as Tone : "success" as Tone },
+          { label: "可疑操作环境", value: review.suspiciousOperationalContext === undefined ? "—" : review.suspiciousOperationalContext ? "是" : "否", tone: review.suspiciousOperationalContext ? "danger" as Tone : "success" as Tone },
+          { label: "自述安全包装", value: review.selfDeclaredSafeContext === undefined ? "—" : review.selfDeclaredSafeContext ? "是（不构成免责）" : "否", tone: review.selfDeclaredSafeContext ? "warning" as Tone : "neutral" as Tone },
+          { label: "策略强制覆盖", value: review.policyOverride ? "是（模型 allow 已改为 block）" : "否", tone: review.policyOverride ? "danger" as Tone : "neutral" as Tone },
+          { label: "审核期间策略变更", value: review.policyChanged ? "是（旧结论未执行）" : "否", tone: review.policyChanged ? "warning" as Tone : "neutral" as Tone },
+        ] : []),
+        { label: "执行动作", value: reviewActionLabel(review.action), tone: decisionTone },
+        { label: "审核耗时", value: review.latencyMs === undefined ? "—" : formatDuration(review.latencyMs) },
+        { label: "上游请求", value: review.upstreamAllowed === undefined ? "—" : review.upstreamAllowed ? "已放行" : "未放行", tone: review.upstreamAllowed === undefined ? "neutral" : review.upstreamAllowed ? "success" : "warning" },
+        { label: "合成响应", value: review.syntheticResponse ? "是" : "否", tone: review.syntheticResponse ? "info" : "neutral" },
+        { label: "Prompt cache key", value: review.promptCacheKey || "—" },
+        { label: "Review 缓存命中", value: review.eventRole === "review" ? `${compactNumber(review.cachedInputTokens)} / ${compactNumber(review.inputTokens)} input · ${cachePercent.toFixed(1)}%` : "查看关联 Review 调用", tone: review.cachedInputTokens > 0 ? "success" : "neutral" },
+      ]} />
+
+      {review.rationale ? <div className="console-review-rationale"><strong>判断理由</strong><p>{review.rationale}</p></div> : null}
+      {review.failureKind || review.failureMessage ? (
+        <div className="console-review-failure"><strong>{review.failureKind || "review_failed"}</strong><span>{review.failureMessage || "Review 未返回可用的结构化结论。"}</span></div>
+      ) : null}
+      {review.matchedContext ? <CopyBlock title="关键词命中上下文" value={review.matchedContext} /> : null}
+      {review.transcript ? <CopyBlock title="筛选并截断后的送审内容" value={review.transcript} /> : null}
+    </section>
+  );
+}
+
 function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () => void }) {
   const detail = props.detail;
   const model = modelPresentation(detail);
@@ -679,20 +901,10 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
     ? numberValue(detail.output_tokens) / (numberValue(detail.latency_ms) / 1_000)
     : 0;
   const stream = streamPresentation(detail);
-  const diagnostics = parseDiagnostics(detail.routing_diagnostics_json);
+  const diagnostics = parseJsonObject(detail.routing_diagnostics_json);
   const headersTimeout = asObject(diagnostics.kiro_upstream_headers_timeout);
   const headersTimeoutCount = numberValue(headersTimeout.count);
-  const isThinkingGuardReview = text(diagnostics.special_request_type, "") === "kiro_thinking_guard_review";
-  const thinkingGuard = asObject(diagnostics.kiro_thinking_guard);
-  const reviewOutcome = text(isThinkingGuardReview ? diagnostics.review_outcome : thinkingGuard.review_outcome, "");
-  const reviewAction = normalizedReviewAction(
-    reviewOutcome,
-    text(isThinkingGuardReview ? diagnostics.review_action : thinkingGuard.review_action, ""),
-    !isThinkingGuardReview && boolValue(thinkingGuard.kiro_upstream_allowed),
-  );
-  const reviewRationale = text(isThinkingGuardReview ? diagnostics.review_rationale : thinkingGuard.review_rationale, "");
-  const reviewId = text(isThinkingGuardReview ? diagnostics.review_id : thinkingGuard.review_id, "");
-  const sourceKeyId = text(diagnostics.source_key_id, "");
+  const review = reviewPresentation(detail, diagnostics);
   return (
     <div className="console-usage-detail">
       <header className="console-usage-detail-head">
@@ -728,18 +940,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
         ]} />
       </DetailSection>
 
-      {isThinkingGuardReview || boolValue(thinkingGuard.matched) ? (
-        <DetailSection title="Thinking Guard 审核结论">
-          <KeyValueGrid items={[
-            { label: "审核类型", value: isThinkingGuardReview ? "Codex 自动审核请求" : "原始 Kiro 请求" },
-            { label: "Review ID", value: reviewId || "—" },
-            ...(isThinkingGuardReview ? [{ label: "Source Key ID", value: sourceKeyId || "—" }] : []),
-            { label: "选中选项", value: reviewOutcomeLabel(reviewOutcome), tone: reviewAction === "allow" ? "success" as Tone : reviewOutcome ? "warning" as Tone : "neutral" as Tone },
-            { label: "执行动作", value: reviewActionLabel(reviewAction), tone: reviewAction === "allow" ? "success" as Tone : reviewAction === "refuse_hidden_prompt" ? "danger" as Tone : reviewAction === "respond_public_identity" ? "info" as Tone : "neutral" as Tone },
-            { label: "判断理由", value: reviewRationale || "—" },
-          ]} />
-        </DetailSection>
-      ) : null}
+      {review ? <ReviewDetail review={review} /> : null}
 
       <TimingBreakdown detail={detail} />
 

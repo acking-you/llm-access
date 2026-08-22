@@ -51,6 +51,7 @@ use super::{
         is_codex_invalid_encrypted_content_response, load_codex_dispatch_runtime_config,
         normalized_codex_gateway_path, retry_codex_without_encrypted_reasoning,
     },
+    codex_content_review::{apply_codex_content_review, CodexContentGate, CodexContentReviewInput},
     codex_error_disposition::{codex_error_disposition, CodexErrorDisposition},
     codex_models::codex_openai_models_response,
     codex_session_rejection::CodexSessionRejectionEntry,
@@ -78,7 +79,8 @@ use super::{
         capture_client_request_body_json, capture_codex_account_installation_id,
         capture_codex_dispatch_request_json, capture_codex_prepared_request_json,
         capture_error_body, capture_error_bytes, capture_error_message,
-        extract_model_from_json_body, send_upstream_request, strip_codex_stream_request_bodies,
+        extract_model_from_json_body, merge_routing_diagnostics_json, send_upstream_request,
+        strip_codex_stream_request_bodies,
     },
     util::{clamp_duration_ms, now_millis},
     CodexAccountCooldowns, CodexAffinityId, CodexAffinityRuntimeConfig, CodexAuthSnapshot,
@@ -91,10 +93,10 @@ use crate::{
     codex_refresh,
     moderation::{
         derived_moderation_session_key, enforce_existing_moderation_ban,
-        enforce_key_codex_dynamic_cyber_moderation, enforce_key_moderation,
         moderation_blocked_message, moderation_body_text, moderation_hit_key_parts,
         moderation_match_prefix_sha256, moderation_session_key,
-        moderation_text_for_codex_dynamic_body, moderation_text_for_json_body, ModerationDecision,
+        moderation_text_for_codex_dynamic_body, moderation_text_for_json_body,
+        screen_key_codex_dynamic_cyber_moderation, screen_key_moderation, ModerationDecision,
         ModerationGate, ModerationRequest, MODERATION_PROVIDER_CODEX,
     },
 };
@@ -104,9 +106,10 @@ pub async fn dispatch_codex_proxy(
     request: Request<Body>,
     deps: ProviderDispatchDeps,
 ) -> Response {
-    let kiro_thinking_review_context = request
+    let review_deps = deps.clone();
+    let structured_review_context = request
         .extensions()
-        .get::<super::KiroThinkingReviewContext>()
+        .get::<super::StructuredReviewContext>()
         .cloned();
     let cpa_caller_credential = request
         .extensions()
@@ -135,16 +138,10 @@ pub async fn dispatch_codex_proxy(
     )
     .await
     .with_request_activity(Arc::clone(&request_activity), &key.key_id);
-    usage_meta.kiro_thinking_review_context = kiro_thinking_review_context.clone();
-    if let Some(context) = kiro_thinking_review_context.as_ref() {
-        usage_meta.routing_diagnostics_json = Some(
-            json!({
-                "special_request_type": "kiro_thinking_guard_review",
-                "review_id": context.review_id,
-                "source_key_id": context.source_key_id,
-            })
-            .to_string(),
-        );
+    usage_meta.structured_review_context = structured_review_context.clone();
+    if let Some(context) = structured_review_context.as_ref() {
+        usage_meta.routing_diagnostics_json =
+            Some(structured_review_routing_diagnostics(context).to_string());
     }
     let mut routes = match route_store.resolve_codex_route_candidates(&key).await {
         Ok(routes) if !routes.is_empty() => routes,
@@ -157,6 +154,22 @@ pub async fn dispatch_codex_proxy(
                 .into_response()
         },
     };
+    if let Some(held_account) = structured_review_context
+        .as_ref()
+        .and_then(|context| context.excluded_codex_account_name.as_deref())
+    {
+        // A source WebSocket owns its account permit for the connection's
+        // lifetime. A nested reviewer must use another eligible account;
+        // otherwise a max-concurrency=1 route waits on its own permit forever.
+        routes.retain(|route| route.account_name != held_account);
+        if routes.is_empty() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no independent Codex account is available for structured review",
+            )
+                .into_response();
+        }
+    }
     let Some(gateway_path) = normalized_codex_gateway_path(request.uri().path()) else {
         return (StatusCode::NOT_FOUND, "unsupported codex gateway endpoint").into_response();
     };
@@ -304,6 +317,12 @@ pub async fn dispatch_codex_proxy(
             "failed to derive CPA upstream session identity",
         );
     }
+    if let Some(context) = structured_review_context.as_ref() {
+        // CPA normally promotes `prompt_cache_key` to the upstream session id.
+        // Guardian does not: descendants retain the root session id while
+        // carrying their own thread id and a parent-thread cache prefix.
+        prepared.upstream_session_id = Some(context.source_session_id.clone());
+    }
     usage_meta.last_message_content = prepared.last_message_content.clone();
     if key.codex_full_request_logging_enabled {
         capture_codex_dispatch_request_json(&mut usage_meta, &body, &prepared);
@@ -331,11 +350,22 @@ pub async fn dispatch_codex_proxy(
             &prepared,
         );
     }
-    let codex_affinity_id = build_codex_affinity_id(
-        &key.key_id,
-        prepared.resolved_session_id.as_deref(),
-        prepared.resolved_session_source,
-    );
+    let codex_affinity_id = if let Some(context) = structured_review_context.as_ref() {
+        // Account affinity and strict rejection are reviewer-thread state.
+        // Keeping that local state off the root session mirrors Guardian's
+        // separate child thread without changing the upstream session header.
+        build_codex_affinity_id(
+            &key.key_id,
+            Some(&context.reviewer_thread_id),
+            Some(CodexResolvedSessionSource::HeaderThreadId),
+        )
+    } else {
+        build_codex_affinity_id(
+            &key.key_id,
+            prepared.resolved_session_id.as_deref(),
+            prepared.resolved_session_source,
+        )
+    };
     let fork_parent_affinity_id = build_codex_affinity_id(
         &key.key_id,
         prepared.forked_from_thread_id.as_deref(),
@@ -351,65 +381,182 @@ pub async fn dispatch_codex_proxy(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    if let ModerationDecision::Block {
-        review_id,
-    } = enforce_existing_moderation_ban(
-        &moderation_gate,
-        MODERATION_PROVIDER_CODEX,
-        &key.key_id,
-        codex_session_id,
-        &body,
-    ) {
-        usage_meta.mark_session_blocked();
-        let message = moderation_blocked_message(&review_id);
-        return codex_surface_error_response(&gateway_path, StatusCode::FORBIDDEN, &message);
-    }
-    // Route-selected flow:
-    //   authenticated key -> Codex route -> per-key moderation switch
-    //                                 \-> global keyword/session gate
-    // The switch stays on the route; the global gate keeps only keyword/session
-    // snapshot state.
-    if let ModerationDecision::Block {
-        review_id,
-    } = enforce_key_moderation(
-        routes[0].moderation_enabled,
-        &moderation_gate,
-        ModerationRequest {
-            provider: MODERATION_PROVIDER_CODEX,
-            key: &key,
-            session_id: codex_session_id,
-            endpoint: &gateway_path,
-            model: &codex_model,
-            headers: &request_headers,
-            body: &body,
-            client_ip: &usage_meta.client_ip,
+    let codex_parent_thread_id =
+        llm_access_codex::request::resolve_codex_thread_id(&request_headers)
+            .or_else(|| codex_session_id.map(ToString::to_string));
+    let codex_review_source_identity = codex_session_id.zip(codex_parent_thread_id.as_deref()).map(
+        |(session_id, parent_thread_id)| super::structured_review::ReviewSourceIdentity {
+            session_id,
+            parent_thread_id,
         },
-        || moderation_text_for_json_body(&body).unwrap_or_default(),
-    ) {
-        usage_meta.mark_session_blocked();
-        let message = moderation_blocked_message(&review_id);
-        return codex_surface_error_response(&gateway_path, StatusCode::FORBIDDEN, &message);
-    }
-    if let ModerationDecision::Block {
-        review_id,
-    } = enforce_key_codex_dynamic_cyber_moderation(
-        routes[0].moderation_enabled,
-        &moderation_gate,
-        ModerationRequest {
-            provider: MODERATION_PROVIDER_CODEX,
-            key: &key,
-            session_id: codex_session_id,
-            endpoint: &gateway_path,
-            model: &codex_model,
-            headers: &request_headers,
-            body: &body,
-            client_ip: &usage_meta.client_ip,
-        },
-        || moderation_text_for_codex_dynamic_body(&prepared.request_body).unwrap_or_default(),
-    ) {
-        usage_meta.mark_session_blocked();
-        let message = moderation_blocked_message(&review_id);
-        return codex_surface_error_response(&gateway_path, StatusCode::FORBIDDEN, &message);
+    );
+    let mut content_review_diagnostics = None;
+    // Nested policy-review calls carry a typed extension. They must bypass the
+    // source key's moderation route or the recalled keyword in the review
+    // payload would recursively trigger another review.
+    if structured_review_context.is_none() {
+        if let ModerationDecision::Block {
+            review_id,
+        } = enforce_existing_moderation_ban(
+            &moderation_gate,
+            MODERATION_PROVIDER_CODEX,
+            &key.key_id,
+            codex_session_id,
+            &body,
+        ) {
+            usage_meta.mark_session_blocked();
+            let message = moderation_blocked_message(&review_id);
+            return codex_surface_error_response(&gateway_path, StatusCode::FORBIDDEN, &message);
+        }
+        // Route-selected flow:
+        //   authenticated key -> Codex route -> per-key moderation switch
+        //                                 \-> global keyword/session gate
+        // The switch stays on the route; the global gate keeps only keyword/session
+        // snapshot state.
+        let ordinary = screen_key_moderation(
+            routes[0].moderation_enabled,
+            &moderation_gate,
+            ModerationRequest {
+                provider: MODERATION_PROVIDER_CODEX,
+                key: &key,
+                session_id: codex_session_id,
+                endpoint: &gateway_path,
+                model: &codex_model,
+                headers: &request_headers,
+                body: &body,
+                client_ip: &usage_meta.client_ip,
+            },
+            || moderation_text_for_json_body(&body).unwrap_or_default(),
+        );
+        match apply_codex_content_review(
+            ordinary,
+            &moderation_gate,
+            &key,
+            CodexContentReviewInput {
+                client_body: &body,
+                normalized_body: &prepared.request_body,
+                source_identity: codex_review_source_identity,
+                excluded_codex_account_name: None,
+            },
+            &review_deps,
+        )
+        .await
+        {
+            CodexContentGate::Allow {
+                diagnostics,
+            } => content_review_diagnostics = diagnostics,
+            CodexContentGate::Block {
+                review_id,
+                diagnostics,
+            } => {
+                if let Some(diagnostics) = diagnostics {
+                    tracing::info!(review_id, diagnostics = %diagnostics, "Codex content review blocked request");
+                }
+                usage_meta.mark_session_blocked();
+                let message = moderation_blocked_message(&review_id);
+                return codex_surface_error_response(
+                    &gateway_path,
+                    StatusCode::FORBIDDEN,
+                    &message,
+                );
+            },
+            CodexContentGate::ReviewFailed {
+                review_id,
+                kind,
+                message,
+                diagnostics,
+            } => {
+                return reject_codex_content_review_failure(
+                    control_store.as_ref(),
+                    &key,
+                    &prepared,
+                    &gateway_path,
+                    &body,
+                    &mut usage_meta,
+                    CodexReviewFailureRejection {
+                        review_id: &review_id,
+                        kind,
+                        message: &message,
+                        diagnostics,
+                    },
+                )
+                .await;
+            },
+        }
+
+        let dynamic = screen_key_codex_dynamic_cyber_moderation(
+            routes[0].moderation_enabled,
+            &moderation_gate,
+            ModerationRequest {
+                provider: MODERATION_PROVIDER_CODEX,
+                key: &key,
+                session_id: codex_session_id,
+                endpoint: &gateway_path,
+                model: &codex_model,
+                headers: &request_headers,
+                body: &body,
+                client_ip: &usage_meta.client_ip,
+            },
+            || moderation_text_for_codex_dynamic_body(&prepared.request_body).unwrap_or_default(),
+        );
+        match apply_codex_content_review(
+            dynamic,
+            &moderation_gate,
+            &key,
+            CodexContentReviewInput {
+                client_body: &body,
+                normalized_body: &prepared.request_body,
+                source_identity: codex_review_source_identity,
+                excluded_codex_account_name: None,
+            },
+            &review_deps,
+        )
+        .await
+        {
+            CodexContentGate::Allow {
+                diagnostics: Some(diagnostics),
+            } => content_review_diagnostics = Some(diagnostics),
+            CodexContentGate::Allow {
+                diagnostics: None,
+            } => {},
+            CodexContentGate::Block {
+                review_id,
+                diagnostics,
+            } => {
+                if let Some(diagnostics) = diagnostics {
+                    tracing::info!(review_id, diagnostics = %diagnostics, "Codex dynamic content review blocked request");
+                }
+                usage_meta.mark_session_blocked();
+                let message = moderation_blocked_message(&review_id);
+                return codex_surface_error_response(
+                    &gateway_path,
+                    StatusCode::FORBIDDEN,
+                    &message,
+                );
+            },
+            CodexContentGate::ReviewFailed {
+                review_id,
+                kind,
+                message,
+                diagnostics,
+            } => {
+                return reject_codex_content_review_failure(
+                    control_store.as_ref(),
+                    &key,
+                    &prepared,
+                    &gateway_path,
+                    &body,
+                    &mut usage_meta,
+                    CodexReviewFailureRejection {
+                        review_id: &review_id,
+                        kind,
+                        message: &message,
+                        diagnostics,
+                    },
+                )
+                .await;
+            },
+        }
     }
     if strict_session_rejection_enabled {
         if let Some((affinity_id, rejection)) = codex_affinity_id.as_ref().and_then(|id| {
@@ -469,25 +616,21 @@ pub async fn dispatch_codex_proxy(
     let session_counts =
         (routes.len() > 1 && codex_affinity_id.is_some() && preferred_account_name.is_none())
             .then(|| codex_session_affinity.account_session_counts(&runtime_config.affinity));
-    let mut routing_diagnostics = json!({
-        "codex_session_source": prepared
-            .resolved_session_source
-            .map(|source| source.as_str()),
-        "codex_affinity_hit": preferred_account_name.is_some(),
-        "codex_parent_affinity_hit": parent_affinity_hit,
-        "codex_new_session_spread": session_counts.is_some(),
-    });
-    if let (Some(object), Some(context)) =
-        (routing_diagnostics.as_object_mut(), kiro_thinking_review_context.as_ref())
-    {
-        object.insert(
-            "special_request_type".to_string(),
-            Value::String("kiro_thinking_guard_review".to_string()),
-        );
-        object.insert("review_id".to_string(), Value::String(context.review_id.clone()));
-        object.insert("source_key_id".to_string(), Value::String(context.source_key_id.clone()));
+    merge_routing_diagnostics_json(
+        &mut usage_meta,
+        &json!({
+            "codex_session_source": prepared
+                .resolved_session_source
+                .map(|source| source.as_str()),
+            "codex_affinity_hit": preferred_account_name.is_some(),
+            "codex_parent_affinity_hit": parent_affinity_hit,
+            "codex_new_session_spread": session_counts.is_some(),
+        })
+        .to_string(),
+    );
+    if let Some(diagnostics) = content_review_diagnostics {
+        merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
     }
-    usage_meta.routing_diagnostics_json = Some(routing_diagnostics.to_string());
     let method = match reqwest::Method::from_bytes(prepared.method.as_str().as_bytes()) {
         Ok(method) => method,
         Err(_) => return (StatusCode::METHOD_NOT_ALLOWED, "unsupported method").into_response(),
@@ -1233,6 +1376,21 @@ pub async fn dispatch_codex_proxy(
     }
 }
 
+fn structured_review_routing_diagnostics(context: &super::StructuredReviewContext) -> Value {
+    json!({
+        "special_request_type": context.kind.special_request_type(),
+        "review_id": context.review_id,
+        "source_key_id": context.source_key_id,
+        "review_session_id": context.source_session_id,
+        "review_parent_thread_id": context.source_parent_thread_id,
+        "review_thread_id": context.reviewer_thread_id,
+        "review_prompt_cache_key": context.prompt_cache_key,
+        "matched_keywords": context.matched_keywords,
+        "matched_categories": context.matched_categories,
+        "matched_context": context.matched_context,
+    })
+}
+
 fn remember_codex_affinity(
     affinity: &CodexSessionAffinity,
     affinity_id: Option<&CodexAffinityId>,
@@ -1678,6 +1836,54 @@ async fn record_codex_local_rejection_usage(
     .await;
 }
 
+struct CodexReviewFailureRejection<'a> {
+    review_id: &'a str,
+    kind: &'a str,
+    message: &'a str,
+    diagnostics: Value,
+}
+
+async fn reject_codex_content_review_failure(
+    control_store: &dyn ControlStore,
+    key: &AuthenticatedKey,
+    prepared: &llm_access_codex::types::PreparedGatewayRequest,
+    endpoint: &str,
+    body: &Bytes,
+    meta: &mut ProviderUsageMetadata,
+    failure: CodexReviewFailureRejection<'_>,
+) -> Response {
+    tracing::warn!(
+        review_id = failure.review_id,
+        failure_kind = failure.kind,
+        error = failure.message,
+        diagnostics = %failure.diagnostics,
+        "Codex content review failed closed"
+    );
+    let public_message =
+        format!("Content review is temporarily unavailable. Review id: {}.", failure.review_id);
+    meta.routing_diagnostics_json = Some(failure.diagnostics.to_string());
+    capture_client_request_body_json(meta, body);
+    capture_error_message(meta, failure.message);
+    meta.capture_error_class(failure.kind);
+    capture_error_body(
+        meta,
+        &codex_surface_error_body(endpoint, StatusCode::SERVICE_UNAVAILABLE, &public_message),
+    );
+    record_codex_preflight_failure(CodexPreflightFailureRecord {
+        control_store,
+        key,
+        endpoint,
+        model: prepared
+            .client_visible_model
+            .clone()
+            .or_else(|| prepared.model.clone()),
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        meta,
+    })
+    .await;
+    codex_surface_error_response(endpoint, StatusCode::SERVICE_UNAVAILABLE, &public_message)
+}
+
 fn capture_codex_selection_diagnostics(
     meta: &mut ProviderUsageMetadata,
     diagnostics: &CodexRouteSelectionDiagnostics,
@@ -2080,7 +2286,7 @@ async fn adapt_codex_upstream_response(
             prepared.response_adapter,
             Some(&prepared.tool_name_restore_map),
         );
-        super::kiro_thinking_guard::capture_review_usage_decision(&mut usage_meta, &adapted);
+        super::structured_review::capture_review_usage_decision(&mut usage_meta, &adapted);
         let body = match serde_json::to_vec(&adapted) {
             Ok(body) => body,
             Err(_) => {
@@ -2273,7 +2479,7 @@ async fn adapt_codex_upstream_response_from_parts(
     }
     if status.is_success() {
         if let Ok(response) = serde_json::from_slice::<Value>(effective_success_bytes) {
-            super::kiro_thinking_guard::capture_review_usage_decision(&mut usage_meta, &response);
+            super::structured_review::capture_review_usage_decision(&mut usage_meta, &response);
         }
     }
     if let Err(err) = record_codex_usage(

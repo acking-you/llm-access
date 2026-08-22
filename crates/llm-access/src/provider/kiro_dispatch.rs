@@ -367,6 +367,7 @@ pub async fn dispatch_kiro_proxy(
         anthropic_channel_cooldowns,
         codex_session_affinity,
         codex_session_rejection,
+        structured_review_sessions,
         kiro_request_scheduler,
         kiro_session_affinity,
         kiro_latency_ranker,
@@ -717,11 +718,14 @@ pub async fn dispatch_kiro_proxy(
         if thinking_guard_diagnostics.is_none() && key.kiro_thinking_guard_enabled {
             thinking_guard_diagnostics = match super::kiro_thinking_guard::inspect_messages(
                 &key,
-                &thinking_guard_payload,
-                &request_method,
-                &request_uri,
-                &request_headers,
-                &body,
+                super::kiro_thinking_guard::KiroThinkingGuardInput {
+                    source_session_id: &moderation_session_id,
+                    payload: &thinking_guard_payload,
+                    method: &request_method,
+                    uri: &request_uri,
+                    headers: &request_headers,
+                    body: &body,
+                },
                 &guard_deps,
             )
             .await
@@ -786,6 +790,7 @@ pub async fn dispatch_kiro_proxy(
                         anthropic_channel_cooldowns,
                         codex_session_affinity,
                         codex_session_rejection,
+                        structured_review_sessions,
                         kiro_request_scheduler: kiro_request_scheduler.clone(),
                         kiro_session_affinity: kiro_session_affinity.clone(),
                         kiro_latency_ranker: kiro_latency_ranker.clone(),
@@ -853,11 +858,14 @@ pub async fn dispatch_kiro_proxy(
     if thinking_guard_diagnostics.is_none() && key.kiro_thinking_guard_enabled {
         thinking_guard_diagnostics = match super::kiro_thinking_guard::inspect_messages(
             &key,
-            &thinking_guard_payload,
-            &request_method,
-            &request_uri,
-            &request_headers,
-            &body,
+            super::kiro_thinking_guard::KiroThinkingGuardInput {
+                source_session_id: &moderation_session_id,
+                payload: &thinking_guard_payload,
+                method: &request_method,
+                uri: &request_uri,
+                headers: &request_headers,
+                body: &body,
+            },
             &guard_deps,
         )
         .await

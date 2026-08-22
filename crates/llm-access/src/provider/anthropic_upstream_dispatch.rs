@@ -93,6 +93,7 @@ impl ReplayableRequest {
 
 struct DirectAnthropicDispatchContext<'a> {
     key: &'a AuthenticatedKey,
+    source_session_id: &'a str,
     endpoint: &'a str,
     model: &'a str,
     effective_model: &'a str,
@@ -409,6 +410,10 @@ async fn dispatch_anthropic_upstream_routes(
         guard_request,
         preflight,
     } = prepared;
+    let resolved_session =
+        resolve_kiro_request_session(&replay.headers, preflight.request.metadata.as_ref());
+    let source_session_id = resolved_session.conversation_id.clone();
+    let moderation_session_id = kiro_affinity_session_id(&resolved_session);
     if let Some(response) = enforce_direct_anthropic_moderation(
         DirectAnthropicModerationInput {
             moderation_enabled: routes[0].moderation_enabled,
@@ -418,6 +423,7 @@ async fn dispatch_anthropic_upstream_routes(
             request_headers: &replay.headers,
             body: &replay.body,
             payload: &preflight.request,
+            session_id: moderation_session_id,
         },
         &deps,
     ) {
@@ -440,6 +446,7 @@ async fn dispatch_anthropic_upstream_routes(
 
     let context = DirectAnthropicDispatchContext {
         key: &key,
+        source_session_id: &source_session_id,
         endpoint: public_path,
         model: &original_model,
         effective_model: &effective_model,
@@ -721,15 +728,13 @@ struct DirectAnthropicModerationInput<'a> {
     request_headers: &'a HeaderMap,
     body: &'a Bytes,
     payload: &'a llm_access_kiro::anthropic::types::MessagesRequest,
+    session_id: Option<&'a str>,
 }
 
 fn enforce_direct_anthropic_moderation(
     input: DirectAnthropicModerationInput<'_>,
     deps: &ProviderDispatchDeps,
 ) -> Option<axum::response::Response> {
-    let resolved_session =
-        resolve_kiro_request_session(input.request_headers, input.payload.metadata.as_ref());
-    let affinity_session_id = kiro_affinity_session_id(&resolved_session);
     let client_ip = extract_client_ip_from_headers(input.request_headers);
     // Route-selected flow:
     //   authenticated key -> direct Anthropic Kiro route -> per-key switch
@@ -740,7 +745,7 @@ fn enforce_direct_anthropic_moderation(
         ModerationRequest {
             provider: MODERATION_PROVIDER_KIRO,
             key: input.key,
-            session_id: affinity_session_id,
+            session_id: input.session_id,
             endpoint: input.endpoint,
             model: input.model,
             headers: input.request_headers,
@@ -842,11 +847,14 @@ async fn dispatch_one_route(
     if thinking_guard_diagnostics.is_none() && context.key.kiro_thinking_guard_enabled {
         *thinking_guard_diagnostics = match super::kiro_thinking_guard::inspect_messages(
             context.key,
-            context.guard_request,
-            context.request_method,
-            context.request_uri,
-            context.request_headers,
-            context.request_body,
+            super::kiro_thinking_guard::KiroThinkingGuardInput {
+                source_session_id: context.source_session_id,
+                payload: context.guard_request,
+                method: context.request_method,
+                uri: context.request_uri,
+                headers: context.request_headers,
+                body: context.request_body,
+            },
             context.deps,
         )
         .await

@@ -5,6 +5,7 @@ mod anthropic_upstream_dispatch;
 mod anthropic_upstream_payload;
 mod client;
 mod codex_auth;
+mod codex_content_review;
 mod codex_dispatch;
 mod codex_error_disposition;
 mod codex_models;
@@ -31,6 +32,8 @@ mod limiter;
 mod route_selection;
 mod state;
 mod stream_guards;
+mod structured_review;
+mod structured_review_session;
 mod usage_meta;
 mod util;
 
@@ -211,7 +214,7 @@ struct ProviderUsageMetadata {
     response_body: Option<String>,
     request_activity: Option<Arc<RequestActivityTracker>>,
     activity_key_id: Option<String>,
-    kiro_thinking_review_context: Option<KiroThinkingReviewContext>,
+    structured_review_context: Option<StructuredReviewContext>,
 }
 
 #[derive(Debug, Clone)]
@@ -219,14 +222,45 @@ struct KiroThinkingGuardDiagnostics {
     json: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum StructuredReviewKind {
+    KiroThinkingGuard,
+    CodexContent,
+}
+
+impl StructuredReviewKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::KiroThinkingGuard => "kiro_thinking_guard",
+            Self::CodexContent => "codex_content",
+        }
+    }
+
+    fn special_request_type(self) -> &'static str {
+        match self {
+            Self::KiroThinkingGuard => "kiro_thinking_guard_review",
+            Self::CodexContent => "codex_content_review",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
-struct KiroThinkingReviewContext {
+struct StructuredReviewContext {
+    kind: StructuredReviewKind,
     review_id: String,
     source_key_id: String,
+    source_session_id: String,
+    source_parent_thread_id: String,
+    reviewer_thread_id: String,
+    prompt_cache_key: String,
+    matched_keywords: Vec<String>,
+    matched_categories: Vec<String>,
+    matched_context: Option<String>,
+    excluded_codex_account_name: Option<String>,
     usage_recorded: Arc<AtomicBool>,
 }
 
-impl KiroThinkingReviewContext {
+impl StructuredReviewContext {
     fn mark_usage_recorded(&self) {
         self.usage_recorded.store(true, Ordering::Release);
     }
@@ -251,6 +285,7 @@ pub struct ProviderState {
     anthropic_channel_cooldowns: Arc<AnthropicChannelCooldowns>,
     codex_session_affinity: Arc<CodexSessionAffinity>,
     codex_session_rejection: Arc<CodexSessionRejection>,
+    structured_review_sessions: Arc<structured_review_session::StructuredReviewSessionManager>,
     kiro_request_scheduler: Arc<KiroRequestScheduler>,
     kiro_session_affinity: Arc<KiroSessionAffinity>,
     kiro_latency_ranker: Arc<KiroLatencyRanker>,
@@ -275,6 +310,7 @@ pub struct ProviderDispatchDeps {
     anthropic_channel_cooldowns: Arc<AnthropicChannelCooldowns>,
     codex_session_affinity: Arc<CodexSessionAffinity>,
     codex_session_rejection: Arc<CodexSessionRejection>,
+    structured_review_sessions: Arc<structured_review_session::StructuredReviewSessionManager>,
     kiro_request_scheduler: Arc<KiroRequestScheduler>,
     kiro_session_affinity: Arc<KiroSessionAffinity>,
     kiro_latency_ranker: Arc<KiroLatencyRanker>,

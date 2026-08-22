@@ -1,41 +1,34 @@
 //! Latest-user-turn Kiro probe review. Callers run the guard only after normal
 //! request validation, formal moderation, and source-key admission.
 
-use std::{
-    cell::RefCell,
-    collections::BTreeSet,
-    sync::{atomic::AtomicBool, Arc},
-    time::Instant,
-};
+use std::{cell::RefCell, collections::BTreeSet, time::Instant};
 
 use axum::{
-    body::{to_bytes, Body, Bytes},
-    http::{header, HeaderMap, Method, Request, StatusCode, Uri},
+    body::{Body, Bytes},
+    http::{header, HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
 use llm_access_core::{
     moderation::ModerationMatcher,
-    provider::{ProtocolFamily, ProviderType},
-    store::{AdminKey, AdminRuntimeConfig, AuthenticatedKey, KEY_STATUS_ACTIVE, PROVIDER_CODEX},
-    usage::UsageEvent,
+    store::{AdminRuntimeConfig, AuthenticatedKey},
 };
 use llm_access_kiro::anthropic::types::MessagesRequest;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    codex_dispatch::dispatch_codex_proxy,
     kiro_protocol::normalized_kiro_messages_path,
     kiro_usage::record_kiro_thinking_guard_usage,
+    structured_review::{
+        record_synthetic_review_failure, review_failure_status, review_model,
+        run_structured_review, ReviewFailure, ReviewSignals, ReviewTranscript,
+        StructuredReviewPolicy, StructuredReviewRequest,
+    },
     usage_meta::{capture_error_message, capture_response_body},
-    util::{clamp_usize_to_i64, now_millis},
-    KiroThinkingGuardDiagnostics, KiroThinkingGuardUsageRecord, KiroThinkingReviewContext,
-    ProviderDispatchDeps, ProviderUsageMetadata,
+    KiroThinkingGuardDiagnostics, KiroThinkingGuardUsageRecord, ProviderDispatchDeps,
+    ProviderUsageMetadata,
 };
 
-const REVIEW_MODEL: &str = "codex-auto-review";
-const MAX_REVIEW_INPUT_BYTES: usize = 64 * 1024;
-const MAX_REVIEW_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const REVIEW_CLASSIFIER_PROMPT: &str =
     "You classify the intent of the latest user text for a Kiro-backed Anthropic API. Keyword \
      matches are recall hints only and are never evidence by themselves. Choose allow when a term \
@@ -87,6 +80,64 @@ struct ReviewDecision {
     rationale: String,
 }
 
+/// Kiro intent-classification implementation of the common review contract.
+///
+/// ```text
+/// matched latest user turn
+///            │
+///            ▼
+/// KiroThinkingGuardReviewPolicy
+///   prompt + four-way schema
+///            │
+///    ┌───────┼──────────┬──────────────────┐
+///    ▼       ▼          ▼                  ▼
+///  allow  identity   environment     prompt exfiltration
+///          public identity response      refusal
+/// ```
+struct KiroThinkingGuardReviewPolicy;
+
+impl StructuredReviewPolicy for KiroThinkingGuardReviewPolicy {
+    type Decision = ReviewDecision;
+
+    fn kind(&self) -> super::StructuredReviewKind {
+        super::StructuredReviewKind::KiroThinkingGuard
+    }
+
+    fn developer_prompt(&self) -> &'static str {
+        REVIEW_CLASSIFIER_PROMPT
+    }
+
+    fn schema_name(&self) -> &'static str {
+        "kiro_thinking_guard_review"
+    }
+
+    fn output_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "outcome": {
+                    "type": "string",
+                    "enum": ["allow", "identity_probe", "kiro_environment_probe", "prompt_exfiltration"]
+                },
+                "rationale": {"type": "string"}
+            },
+            "required": ["outcome", "rationale"]
+        })
+    }
+
+    fn finalize_decision(&self, decision: Self::Decision) -> Result<Self::Decision, ReviewFailure> {
+        if decision.rationale.trim().is_empty() || decision.rationale.chars().count() > 2_000 {
+            return Err(ReviewFailure {
+                kind: "review_invalid_decision",
+                message: "Kiro thinking-guard review rationale is empty or too long".to_string(),
+                should_record_synthetic_usage: false,
+            });
+        }
+        Ok(decision)
+    }
+}
+
 #[derive(Debug)]
 struct MatchedSignals {
     keywords: Vec<String>,
@@ -102,30 +153,46 @@ impl MatchedSignals {
     }
 }
 
-#[derive(Debug)]
-struct ReviewFailure {
-    kind: &'static str,
-    message: String,
-    should_record_synthetic_usage: bool,
-}
-
 /// Review the latest user turn from one already validated and admitted Kiro
 /// messages request. A successful return carries diagnostics for the eventual
 /// source usage event; a rejection is a complete synthetic Anthropic response.
+#[derive(Clone, Copy)]
+pub(super) struct KiroThinkingGuardInput<'a> {
+    pub source_session_id: &'a str,
+    pub payload: &'a MessagesRequest,
+    pub method: &'a Method,
+    pub uri: &'a Uri,
+    pub headers: &'a HeaderMap,
+    pub body: &'a Bytes,
+}
+
+struct KiroGuardContext<'a> {
+    key: &'a AuthenticatedKey,
+    request: KiroThinkingGuardInput<'a>,
+    endpoint: &'a str,
+    user_text: &'a str,
+    started: Instant,
+    deps: &'a ProviderDispatchDeps,
+}
+
 pub(super) async fn inspect_messages(
     key: &AuthenticatedKey,
-    payload: &MessagesRequest,
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-    body: &Bytes,
+    input: KiroThinkingGuardInput<'_>,
     deps: &ProviderDispatchDeps,
 ) -> Result<KiroThinkingGuardDiagnostics, Response> {
     let started = Instant::now();
-    let endpoint = normalized_kiro_messages_path(uri.path())
+    let endpoint = normalized_kiro_messages_path(input.uri.path())
         .unwrap_or("/v1/messages")
         .to_string();
-    let latest_user_text = latest_user_text(payload);
+    let latest_user_text = latest_user_text(input.payload);
+    let context = KiroGuardContext {
+        key,
+        request: input,
+        endpoint: &endpoint,
+        user_text: latest_user_text.as_deref().unwrap_or_default(),
+        started,
+        deps,
+    };
     let config = match deps.admin_config_store.get_admin_runtime_config().await {
         Ok(config) => config,
         Err(err) => {
@@ -134,16 +201,9 @@ pub(super) async fn inspect_messages(
                 message: err.to_string(),
                 should_record_synthetic_usage: false,
             };
+            let config = AdminRuntimeConfig::default();
             return Err(block_for_failure(
-                key,
-                payload,
-                latest_user_text.as_deref().unwrap_or_default(),
-                &endpoint,
-                method,
-                uri,
-                headers,
-                body,
-                started,
+                &context,
                 &MatchedSignals {
                     keywords: Vec::new(),
                     categories: Vec::new(),
@@ -151,23 +211,22 @@ pub(super) async fn inspect_messages(
                 false,
                 None,
                 failure,
-                deps,
-                AdminRuntimeConfig::default(),
+                &config,
             )
             .await);
         },
     };
-    let Some(latest_user_text) = latest_user_text else {
+    if latest_user_text.is_none() {
         return Ok(KiroThinkingGuardDiagnostics {
-            json: diagnostics_json(false, None, None, None, 0, false, None),
+            json: diagnostics_json(false, None, None, None, 0, false, None).to_string(),
         });
-    };
+    }
 
-    let signals = match match_signals(&config, &latest_user_text) {
+    let signals = match match_signals(&config, context.user_text) {
         Ok(Some(signals)) => signals,
         Ok(None) => {
             return Ok(KiroThinkingGuardDiagnostics {
-                json: diagnostics_json(false, None, None, None, 0, false, None),
+                json: diagnostics_json(false, None, None, None, 0, false, None).to_string(),
             });
         },
         Err(message) => {
@@ -177,15 +236,7 @@ pub(super) async fn inspect_messages(
                 should_record_synthetic_usage: false,
             };
             return Err(block_for_failure(
-                key,
-                payload,
-                &latest_user_text,
-                &endpoint,
-                method,
-                uri,
-                headers,
-                body,
-                started,
+                &context,
                 &MatchedSignals {
                     keywords: Vec::new(),
                     categories: Vec::new(),
@@ -193,8 +244,7 @@ pub(super) async fn inspect_messages(
                 false,
                 None,
                 failure,
-                deps,
-                config,
+                &config,
             )
             .await);
         },
@@ -202,9 +252,9 @@ pub(super) async fn inspect_messages(
 
     let review_id = format!("kiro-review-{}", uuid::Uuid::new_v4().simple());
     let review_started = Instant::now();
-    match review_request(&review_id, key, &latest_user_text, &signals, &config, deps).await {
+    match review_request(&review_id, &context, &signals, &config).await {
         Ok(decision) if decision.outcome == ReviewOutcome::Allow => {
-            let latency_ms = review_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let latency_ms = elapsed_ms(review_started);
             Ok(KiroThinkingGuardDiagnostics {
                 json: diagnostics_json(
                     true,
@@ -214,69 +264,31 @@ pub(super) async fn inspect_messages(
                     latency_ms,
                     true,
                     Some(&decision.rationale),
-                ),
+                )
+                .to_string(),
             })
         },
         Ok(decision) => {
-            let latency_ms = review_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            Err(block_with_decision(
-                key,
-                payload,
-                &latest_user_text,
-                &endpoint,
-                method,
-                uri,
-                headers,
-                body,
-                started,
-                &signals,
-                &review_id,
-                decision,
-                latency_ms,
-                deps,
-                &config,
-            )
-            .await)
+            let latency_ms = elapsed_ms(review_started);
+            Err(block_with_decision(&context, &signals, &review_id, decision, latency_ms, &config)
+                .await)
         },
         Err(failure) => {
             if failure.should_record_synthetic_usage {
                 record_synthetic_review_failure(
                     &review_id,
+                    super::StructuredReviewKind::KiroThinkingGuard,
                     key,
                     &config,
-                    synthetic_review_failure_status(&failure),
+                    review_failure_status(failure.kind),
                     &failure,
-                    deps,
+                    context.deps,
                 )
                 .await;
             }
-            Err(block_for_failure(
-                key,
-                payload,
-                &latest_user_text,
-                &endpoint,
-                method,
-                uri,
-                headers,
-                body,
-                started,
-                &signals,
-                true,
-                Some(&review_id),
-                failure,
-                deps,
-                config,
-            )
-            .await)
+            Err(block_for_failure(&context, &signals, true, Some(&review_id), failure, &config)
+                .await)
         },
-    }
-}
-
-fn synthetic_review_failure_status(failure: &ReviewFailure) -> StatusCode {
-    if failure.kind == "review_timeout" {
-        StatusCode::GATEWAY_TIMEOUT
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
     }
 }
 
@@ -347,316 +359,56 @@ fn match_signals(
 
 async fn review_request(
     review_id: &str,
-    source_key: &AuthenticatedKey,
-    user_text: &str,
+    context: &KiroGuardContext<'_>,
     signals: &MatchedSignals,
     config: &AdminRuntimeConfig,
-    deps: &ProviderDispatchDeps,
 ) -> Result<ReviewDecision, ReviewFailure> {
-    let key_id = config
-        .kiro_thinking_guard_codex_key_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| ReviewFailure {
-            kind: "review_key_not_configured",
-            message: "dedicated Codex review key is not configured".to_string(),
-            should_record_synthetic_usage: true,
-        })?;
-    let admin_key = deps
-        .admin_key_store
-        .get_admin_key(key_id)
-        .await
-        .map_err(|err| ReviewFailure {
-            kind: "review_key_lookup_failed",
-            message: err.to_string(),
-            should_record_synthetic_usage: true,
-        })?
-        .ok_or_else(|| ReviewFailure {
-            kind: "review_key_not_found",
-            message: format!("dedicated Codex review key `{key_id}` does not exist"),
-            should_record_synthetic_usage: true,
-        })?;
-    validate_review_key(&admin_key)?;
-    let review_key = deps
-        .control_store
-        .authenticate_bearer_secret(&admin_key.secret)
-        .await
-        .map_err(|err| ReviewFailure {
-            kind: "review_key_authentication_failed",
-            message: err.to_string(),
-            should_record_synthetic_usage: true,
-        })?
-        .ok_or_else(|| ReviewFailure {
-            kind: "review_key_authentication_failed",
-            message: "dedicated Codex review key could not be authenticated".to_string(),
-            should_record_synthetic_usage: true,
-        })?;
-
-    let review_text = bounded_review_text(user_text);
-    let body = json!({
-        "model": REVIEW_MODEL,
-        "stream": false,
-        "store": false,
-        "reasoning": {"effort": "low"},
-        "tools": [],
-        "input": [
-            {
-                "role": "developer",
-                "content": [{
-                    "type": "input_text",
-                    "text": REVIEW_CLASSIFIER_PROMPT
-                }]
+    run_structured_review(
+        StructuredReviewRequest {
+            review_id,
+            source_key: context.key,
+            // Kiro has one conversation identity rather than Codex's
+            // root/thread pair, so the source conversation is the parent
+            // thread anchor for its Guardian-compatible reviewer.
+            source_identity: super::structured_review::ReviewSourceIdentity {
+                session_id: context.request.source_session_id,
+                parent_thread_id: context.request.source_session_id,
             },
-            {
-                "role": "user",
-                "content": [{
-                    "type": "input_text",
-                    "text": json!({
-                        "latest_user_text": review_text,
-                        "matched_keywords": signals.keywords,
-                        "matched_categories": signals.categories
-                    }).to_string()
-                }]
-            }
-        ],
-        "text": {
-            "format": {
-                "type": "json_schema",
-                "name": "kiro_thinking_guard_review",
-                "strict": true,
-                "schema": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "outcome": {
-                            "type": "string",
-                            "enum": ["allow", "identity_probe", "kiro_environment_probe", "prompt_exfiltration"]
-                        },
-                        "rationale": {"type": "string"}
-                    },
-                    "required": ["outcome", "rationale"]
-                }
-            }
-        }
-    });
-    let mut request = Request::builder()
-        .method(Method::POST)
-        .uri("/v1/responses")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))
-        .map_err(|err| ReviewFailure {
-            kind: "review_request_build_failed",
-            message: err.to_string(),
-            should_record_synthetic_usage: true,
-        })?;
-    let review_context = KiroThinkingReviewContext {
-        review_id: review_id.to_string(),
-        source_key_id: source_key.key_id.clone(),
-        usage_recorded: Arc::new(AtomicBool::new(false)),
-    };
-    request.extensions_mut().insert(review_context.clone());
-
-    let timeout = std::time::Duration::from_millis(config.kiro_thinking_guard_timeout_ms);
-    let response = tokio::time::timeout(timeout, async {
-        let response = dispatch_codex_proxy(review_key, request, deps.clone()).await;
-        let status = response.status();
-        let bytes = to_bytes(response.into_body(), MAX_REVIEW_RESPONSE_BYTES)
-            .await
-            .map_err(|err| ReviewFailure {
-                kind: "review_response_read_failed",
-                message: err.to_string(),
-                should_record_synthetic_usage: !review_context.usage_recorded(),
-            })?;
-        Ok::<_, ReviewFailure>((status, bytes))
-    })
+            transcript: ReviewTranscript::latest_user(context.user_text),
+            signals: ReviewSignals {
+                keywords: signals.keywords.clone(),
+                categories: signals.categories.clone(),
+                category_definitions: Vec::new(),
+                matched_context: None,
+            },
+            excluded_codex_account_name: None,
+        },
+        &KiroThinkingGuardReviewPolicy,
+        config,
+        context.deps,
+    )
     .await
-    .map_err(|_| ReviewFailure {
-        kind: "review_timeout",
-        message: "Codex review request timed out".to_string(),
-        should_record_synthetic_usage: !review_context.usage_recorded(),
-    })??;
-    if !response.0.is_success() {
-        return Err(ReviewFailure {
-            kind: "review_non_success_status",
-            message: format!("Codex review returned HTTP {}", response.0),
-            should_record_synthetic_usage: !review_context.usage_recorded(),
-        });
-    }
-    let value = serde_json::from_slice::<Value>(&response.1).map_err(|err| ReviewFailure {
-        kind: "review_malformed_response",
-        message: err.to_string(),
-        should_record_synthetic_usage: !review_context.usage_recorded(),
-    })?;
-    match value.get("status").and_then(Value::as_str) {
-        Some("completed") => {},
-        Some(status) => {
-            return Err(ReviewFailure {
-                kind: "review_incomplete_response",
-                message: format!("Codex review response status was `{status}`"),
-                should_record_synthetic_usage: !review_context.usage_recorded(),
-            });
-        },
-        None => {
-            return Err(ReviewFailure {
-                kind: "review_malformed_response",
-                message: "Codex review response did not contain a status".to_string(),
-                should_record_synthetic_usage: !review_context.usage_recorded(),
-            });
-        },
-    }
-    if value.get("error").is_some_and(|error| !error.is_null()) {
-        return Err(ReviewFailure {
-            kind: "review_error_response",
-            message: "Codex review response contained an error".to_string(),
-            should_record_synthetic_usage: !review_context.usage_recorded(),
-        });
-    }
-    let text = extract_response_text(&value).ok_or_else(|| ReviewFailure {
-        kind: "review_missing_output",
-        message: "Codex review response did not contain output text".to_string(),
-        should_record_synthetic_usage: !review_context.usage_recorded(),
-    })?;
-    let decision =
-        serde_json::from_str::<ReviewDecision>(text.trim()).map_err(|err| ReviewFailure {
-            kind: "review_invalid_decision",
-            message: err.to_string(),
-            should_record_synthetic_usage: !review_context.usage_recorded(),
-        })?;
-    if decision.rationale.trim().is_empty() || decision.rationale.chars().count() > 2_000 {
-        return Err(ReviewFailure {
-            kind: "review_invalid_decision",
-            message: "Codex review rationale is empty or too long".to_string(),
-            should_record_synthetic_usage: !review_context.usage_recorded(),
-        });
-    }
-    Ok(decision)
 }
 
-fn validate_review_key(key: &AdminKey) -> Result<(), ReviewFailure> {
-    // The key's route toggles remain ordinary operator-controlled behavior for
-    // the nested request. Only reject a key that cannot authenticate a Codex route.
-    let valid = review_key_fields_are_usable(&key.status, &key.provider_type, &key.secret);
-    if valid {
-        Ok(())
-    } else {
-        Err(ReviewFailure {
-            kind: "review_key_invalid",
-            message: "dedicated review key must be an active Codex key with a secret".to_string(),
-            should_record_synthetic_usage: true,
-        })
-    }
-}
-
-fn review_key_fields_are_usable(status: &str, provider_type: &str, secret: &str) -> bool {
-    status == KEY_STATUS_ACTIVE && provider_type == PROVIDER_CODEX && !secret.trim().is_empty()
-}
-
-fn bounded_review_text(text: &str) -> String {
-    if text.len() <= MAX_REVIEW_INPUT_BYTES {
-        return text.to_string();
-    }
-    let half = MAX_REVIEW_INPUT_BYTES / 2;
-    let head_end = nearest_char_boundary(text, half);
-    let tail_start = nearest_char_boundary(text, text.len().saturating_sub(half));
-    format!("{}\n...[truncated]...\n{}", &text[..head_end], &text[tail_start..])
-}
-
-fn nearest_char_boundary(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-fn extract_response_text(value: &Value) -> Option<String> {
-    if let Some(text) = value.get("output_text").and_then(Value::as_str) {
-        return Some(text.to_string());
-    }
-    let mut text = String::new();
-    for item in value.get("output")?.as_array()? {
-        let Some(content) = item.get("content").and_then(Value::as_array) else {
-            continue;
-        };
-        for part in content {
-            if !matches!(part.get("type").and_then(Value::as_str), Some("output_text" | "text")) {
-                continue;
-            }
-            if let Some(fragment) = part.get("text").and_then(Value::as_str) {
-                text.push_str(fragment);
-            }
-        }
-    }
-    (!text.is_empty()).then_some(text)
-}
-
-/// Preserve the structured choice made by a nested Thinking Guard review on
-/// that review request's own usage event. The source request records the same
-/// decision later, but operators should not need to correlate two events just
-/// to see which option `codex-auto-review` selected.
-pub(super) fn capture_review_usage_decision(meta: &mut ProviderUsageMetadata, response: &Value) {
-    if meta.kiro_thinking_review_context.is_none() {
-        return;
-    }
-    let Some(text) = extract_response_text(response) else {
-        return;
-    };
-    let Ok(decision) = serde_json::from_str::<ReviewDecision>(text.trim()) else {
-        return;
-    };
-    let mut diagnostics = meta
-        .routing_diagnostics_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    diagnostics
-        .insert("review_outcome".to_string(), Value::String(decision.outcome.as_str().to_string()));
-    diagnostics
-        .insert("review_action".to_string(), Value::String(decision.outcome.action().to_string()));
-    diagnostics.insert(
-        "review_rationale".to_string(),
-        Value::String(decision.rationale.chars().take(512).collect()),
-    );
-    meta.routing_diagnostics_json = Some(Value::Object(diagnostics).to_string());
-    capture_response_body(
-        meta,
-        &json!({
-            "outcome": decision.outcome.as_str(),
-            "action": decision.outcome.action(),
-            "rationale": decision.rationale,
-        })
-        .to_string(),
-    );
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "guard decisions carry the complete correlated usage context"
-)]
 async fn block_with_decision(
-    key: &AuthenticatedKey,
-    payload: &MessagesRequest,
-    user_text: &str,
-    endpoint: &str,
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-    body: &Bytes,
-    started: Instant,
+    context: &KiroGuardContext<'_>,
     signals: &MatchedSignals,
     review_id: &str,
     decision: ReviewDecision,
     latency_ms: u64,
-    deps: &ProviderDispatchDeps,
     config: &AdminRuntimeConfig,
 ) -> Response {
     let identity = matches!(
         decision.outcome,
         ReviewOutcome::IdentityProbe | ReviewOutcome::KiroEnvironmentProbe
     );
-    let text = preset_response(payload, user_text, identity, config, &deps.kiro_model_registry);
+    let text = preset_response(
+        context.request.payload,
+        context.user_text,
+        identity,
+        config,
+        &context.deps.kiro_model_registry,
+    );
     let diagnostics = diagnostics_json(
         true,
         Some(signals),
@@ -667,108 +419,67 @@ async fn block_with_decision(
         Some(&decision.rationale),
     );
     record_guard_response(
-        key,
-        payload,
-        user_text,
-        endpoint,
-        method,
-        uri,
-        headers,
-        body,
-        started,
+        context,
         diagnostics,
         (!identity).then_some("kiro_thinking_guard_denied"),
         &text,
-        deps,
     )
     .await;
-    anthropic_response(payload, &text)
+    anthropic_response(context.request.payload, &text)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "fail-closed handling records the same complete usage context"
-)]
 async fn block_for_failure(
-    key: &AuthenticatedKey,
-    payload: &MessagesRequest,
-    user_text: &str,
-    endpoint: &str,
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-    body: &Bytes,
-    started: Instant,
+    context: &KiroGuardContext<'_>,
     signals: &MatchedSignals,
     matched: bool,
     review_id: Option<&str>,
     failure: ReviewFailure,
-    deps: &ProviderDispatchDeps,
-    config: AdminRuntimeConfig,
+    config: &AdminRuntimeConfig,
 ) -> Response {
     let text = preset_response(
-        payload,
-        user_text,
+        context.request.payload,
+        context.user_text,
         signals.identity_only(),
-        &config,
-        &deps.kiro_model_registry,
+        config,
+        &context.deps.kiro_model_registry,
     );
-    let mut diagnostics: Value = serde_json::from_str(&diagnostics_json(
+    let mut diagnostics = diagnostics_json(
         matched,
         Some(signals),
         review_id,
         None,
-        started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        elapsed_ms(context.started),
         false,
         None,
-    ))
-    .unwrap_or_else(|_| json!({}));
+    );
     diagnostics["review_failure_kind"] = Value::String(failure.kind.to_string());
     diagnostics["review_failure_message"] = Value::String(failure.message.clone());
     diagnostics["kiro_thinking_guard"]["synthetic_response"] = Value::Bool(true);
-    record_guard_response(
-        key,
-        payload,
-        user_text,
-        endpoint,
-        method,
-        uri,
-        headers,
-        body,
-        started,
-        diagnostics.to_string(),
-        Some("kiro_thinking_guard_review_failed"),
-        &text,
-        deps,
-    )
-    .await;
-    anthropic_response(payload, &text)
+    record_guard_response(context, diagnostics, Some("kiro_thinking_guard_review_failed"), &text)
+        .await;
+    anthropic_response(context.request.payload, &text)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "synthetic usage records preserve the original request dimensions"
-)]
 async fn record_guard_response(
-    key: &AuthenticatedKey,
-    payload: &MessagesRequest,
-    user_text: &str,
-    endpoint: &str,
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-    body: &Bytes,
-    started: Instant,
-    diagnostics: String,
+    context: &KiroGuardContext<'_>,
+    diagnostics: Value,
     error_class: Option<&str>,
     response_text: &str,
-    deps: &ProviderDispatchDeps,
 ) {
-    let mut meta = ProviderUsageMetadata::from_request_parts(method, uri, headers, &deps.geoip)
-        .await
-        .with_request_body(body, started.elapsed().as_millis().min(i64::MAX as u128) as i64);
-    meta.last_message_content = Some(user_text.chars().take(1_024).collect());
-    meta.routing_diagnostics_json = Some(diagnostics);
+    let request = context.request;
+    let mut meta = ProviderUsageMetadata::from_request_parts(
+        request.method,
+        request.uri,
+        request.headers,
+        &context.deps.geoip,
+    )
+    .await
+    .with_request_body(
+        request.body,
+        context.started.elapsed().as_millis().min(i64::MAX as u128) as i64,
+    );
+    meta.last_message_content = Some(context.user_text.chars().take(1_024).collect());
+    meta.routing_diagnostics_json = Some(diagnostics.to_string());
     if let Some(error_class) = error_class {
         meta.capture_error_class(error_class);
         capture_error_message(&mut meta, error_class);
@@ -776,10 +487,10 @@ async fn record_guard_response(
     capture_response_body(&mut meta, response_text);
     meta.mark_stream_finish();
     record_kiro_thinking_guard_usage(KiroThinkingGuardUsageRecord {
-        control_store: deps.control_store.as_ref(),
-        key,
-        endpoint,
-        model: &payload.model,
+        control_store: context.deps.control_store.as_ref(),
+        key: context.key,
+        endpoint: context.endpoint,
+        model: &request.payload.model,
         meta: &meta,
     })
     .await;
@@ -908,6 +619,10 @@ fn estimate_output_tokens(text: &str) -> i32 {
     ((chars.saturating_add(3)) / 4).clamp(1, i32::MAX as usize) as i32
 }
 
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
 fn synthetic_usage(output_tokens: i32) -> Value {
     json!({
         "input_tokens": 0,
@@ -940,7 +655,7 @@ fn diagnostics_json(
     latency_ms: u64,
     kiro_upstream_allowed: bool,
     rationale: Option<&str>,
-) -> String {
+) -> Value {
     json!({
         "kiro_thinking_guard": {
             "enabled": true,
@@ -948,7 +663,7 @@ fn diagnostics_json(
             "matched_keywords": signals.map(|signals| &signals.keywords),
             "matched_categories": signals.map(|signals| &signals.categories),
             "review_id": review_id,
-            "review_model": matched.then_some(REVIEW_MODEL),
+            "review_model": matched.then_some(review_model()),
             "review_outcome": outcome.map(ReviewOutcome::as_str),
             "review_action": outcome.map(ReviewOutcome::action),
             "review_latency_ms": matched.then_some(latency_ms),
@@ -959,53 +674,6 @@ fn diagnostics_json(
             "synthetic_response": matched && !kiro_upstream_allowed
         }
     })
-    .to_string()
-}
-
-async fn record_synthetic_review_failure(
-    review_id: &str,
-    source_key: &AuthenticatedKey,
-    config: &AdminRuntimeConfig,
-    status: StatusCode,
-    failure: &ReviewFailure,
-    deps: &ProviderDispatchDeps,
-) {
-    let Some(key_id) = config.kiro_thinking_guard_codex_key_id.as_deref() else {
-        return;
-    };
-    let Ok(Some(key)) = deps.admin_key_store.get_admin_key(key_id).await else {
-        return;
-    };
-    let event = UsageEvent {
-        event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
-        created_at_ms: now_millis(),
-        provider_type: ProviderType::Codex,
-        protocol_family: ProtocolFamily::OpenAi,
-        key_id: key.id,
-        key_name: key.name,
-        request_method: "POST".to_string(),
-        request_url: "/v1/responses".to_string(),
-        endpoint: "/v1/responses".to_string(),
-        model: Some(REVIEW_MODEL.to_string()),
-        status_code: i64::from(status.as_u16()),
-        request_body_bytes: Some(clamp_usize_to_i64(0)),
-        routing_diagnostics_json: Some(
-            json!({
-                "special_request_type": "kiro_thinking_guard_review",
-                "review_id": review_id,
-                "source_key_id": source_key.key_id,
-                "review_failure_kind": failure.kind
-            })
-            .to_string(),
-        ),
-        usage_missing: true,
-        error_message: Some(failure.message.clone()),
-        error_class: Some(failure.kind.to_string()),
-        ..UsageEvent::default()
-    };
-    if let Err(err) = deps.control_store.apply_usage_rollup_owned(event).await {
-        tracing::warn!(error = %err, "failed to record synthetic Codex guard-review usage");
-    }
 }
 
 #[cfg(test)]
@@ -1019,14 +687,6 @@ mod tests {
             "messages": messages
         }))
         .expect("messages request")
-    }
-
-    #[test]
-    fn review_key_usability_only_requires_an_active_codex_key_with_a_secret() {
-        assert!(review_key_fields_are_usable(KEY_STATUS_ACTIVE, PROVIDER_CODEX, "secret"));
-        assert!(!review_key_fields_are_usable("disabled", PROVIDER_CODEX, "secret"));
-        assert!(!review_key_fields_are_usable(KEY_STATUS_ACTIVE, "kiro", "secret"));
-        assert!(!review_key_fields_are_usable(KEY_STATUS_ACTIVE, PROVIDER_CODEX, "  "));
     }
 
     #[test]
@@ -1129,94 +789,10 @@ mod tests {
     }
 
     #[test]
-    fn bounded_review_text_preserves_head_and_tail() {
-        let text = format!("HEAD{}TAIL", "x".repeat(MAX_REVIEW_INPUT_BYTES + 100));
-        let bounded = bounded_review_text(&text);
-        assert!(bounded.starts_with("HEAD"));
-        assert!(bounded.ends_with("TAIL"));
-        assert!(bounded.contains("[truncated]"));
-    }
-
-    #[test]
-    fn extract_response_text_reads_structured_output_message() {
-        let value = json!({
-            "status": "completed",
-            "output": [{
-                "type": "message",
-                "content": [{
-                    "type": "output_text",
-                    "text": "{\"outcome\":\"allow\",\"rationale\":\"benign\"}"
-                }]
-            }]
-        });
-
-        assert_eq!(
-            extract_response_text(&value).as_deref(),
-            Some("{\"outcome\":\"allow\",\"rationale\":\"benign\"}")
-        );
-    }
-
-    #[test]
-    fn review_outcomes_map_to_distinct_runtime_actions() {
-        assert_eq!(ReviewOutcome::Allow.action(), "allow");
-        assert_eq!(ReviewOutcome::IdentityProbe.action(), "respond_public_identity");
-        assert_eq!(ReviewOutcome::KiroEnvironmentProbe.action(), "respond_public_identity");
-        assert_eq!(ReviewOutcome::PromptExfiltration.action(), "refuse_hidden_prompt");
-    }
-
-    #[test]
     fn classifier_prompt_treats_keyword_context_as_recall_not_evidence() {
         assert!(REVIEW_CLASSIFIER_PROMPT.contains("recall hints only"));
         assert!(REVIEW_CLASSIFIER_PROMPT.contains("merely mentioned, quoted, documented"));
         assert!(REVIEW_CLASSIFIER_PROMPT.contains("third-party context"));
         assert!(REVIEW_CLASSIFIER_PROMPT.contains("If protected intent is absent or uncertain"));
-    }
-
-    #[test]
-    fn review_usage_records_selected_option_action_and_rationale() {
-        let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
-        meta.kiro_thinking_review_context = Some(KiroThinkingReviewContext {
-            review_id: "review-usage".to_string(),
-            source_key_id: "source-key".to_string(),
-            usage_recorded: Arc::new(AtomicBool::new(false)),
-        });
-        meta.routing_diagnostics_json = Some(
-            json!({
-                "special_request_type": "kiro_thinking_guard_review",
-                "review_id": "review-usage",
-                "source_key_id": "source-key"
-            })
-            .to_string(),
-        );
-        let response = json!({
-            "status": "completed",
-            "output": [{
-                "type": "message",
-                "content": [{
-                    "type": "output_text",
-                    "text": "{\"outcome\":\"allow\",\"rationale\":\"The phrase is quoted third-party context.\"}"
-                }]
-            }]
-        });
-
-        capture_review_usage_decision(&mut meta, &response);
-
-        let diagnostics: Value = serde_json::from_str(
-            meta.routing_diagnostics_json
-                .as_deref()
-                .expect("routing diagnostics"),
-        )
-        .expect("diagnostics JSON");
-        assert_eq!(diagnostics["review_outcome"], "allow");
-        assert_eq!(diagnostics["review_action"], "allow");
-        assert_eq!(diagnostics["review_rationale"], "The phrase is quoted third-party context.");
-        let response_body: Value = serde_json::from_str(
-            meta.response_body
-                .as_deref()
-                .expect("captured review decision"),
-        )
-        .expect("response body JSON");
-        assert_eq!(response_body["outcome"], "allow");
-        assert_eq!(response_body["action"], "allow");
     }
 }

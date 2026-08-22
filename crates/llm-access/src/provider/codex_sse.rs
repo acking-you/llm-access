@@ -308,7 +308,7 @@ pub async fn record_codex_preflight_failure(record: CodexPreflightFailureRecord<
     };
     match record.control_store.apply_usage_rollup_owned(event).await {
         Ok(()) => {
-            if let Some(context) = record.meta.kiro_thinking_review_context.as_ref() {
+            if let Some(context) = record.meta.structured_review_context.as_ref() {
                 context.mark_usage_recorded();
             }
         },
@@ -332,12 +332,9 @@ pub async fn record_codex_usage(
     usage: UsageBreakdown,
     meta: &ProviderUsageMetadata,
 ) -> anyhow::Result<()> {
-    let is_guard_review = meta.kiro_thinking_review_context.is_some();
-    let capture_request_details = should_capture_request_details(
-        status,
-        key.codex_full_request_logging_enabled,
-        is_guard_review,
-    );
+    let is_review = meta.structured_review_context.is_some();
+    let capture_request_details =
+        should_capture_request_details(status, key.codex_full_request_logging_enabled, is_review);
     let client_request_body_json = capture_request_details
         .then(|| {
             captured_body_json(&meta.client_request_body_json).or_else(|| {
@@ -411,7 +408,7 @@ pub async fn record_codex_usage(
     };
     let result = control_store.apply_usage_rollup_owned(event).await;
     if result.is_ok() {
-        if let Some(context) = meta.kiro_thinking_review_context.as_ref() {
+        if let Some(context) = meta.structured_review_context.as_ref() {
             context.mark_usage_recorded();
         }
     }
@@ -421,9 +418,9 @@ pub async fn record_codex_usage(
 fn should_capture_request_details(
     status: StatusCode,
     full_request_logging_enabled: bool,
-    is_guard_review: bool,
+    is_review: bool,
 ) -> bool {
-    is_guard_review || !status.is_success() || full_request_logging_enabled
+    is_review || !status.is_success() || full_request_logging_enabled
 }
 
 fn codex_usage_routing_diagnostics(
