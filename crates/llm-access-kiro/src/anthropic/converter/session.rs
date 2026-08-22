@@ -45,7 +45,7 @@ fn extract_session_id(user_id: &str) -> Option<String> {
 }
 
 pub fn is_valid_uuid(value: &str) -> bool {
-    value.len() == 36 && value.chars().filter(|ch| *ch == '-').count() == 4
+    value.len() == 36 && Uuid::try_parse(value).is_ok()
 }
 
 fn generated_fallback(
@@ -54,7 +54,7 @@ fn generated_fallback(
     source_value_preview: Option<String>,
 ) -> ResolvedConversationId {
     ResolvedConversationId {
-        conversation_id: Uuid::new_v4().to_string(),
+        conversation_id: Uuid::now_v7().to_string(),
         session_tracking: SessionTracking {
             source: SessionIdSource::GeneratedFallback(reason),
             source_name,
@@ -151,5 +151,19 @@ mod tests {
         assert_eq!(extract_session_id(r#"{"session_id":"invalid-uuid"}"#), None);
         assert_eq!(extract_session_id("user_without_session"), None);
         assert_eq!(extract_session_id("user_x__session_invalid-uuid"), None);
+    }
+
+    #[test]
+    fn uuid_validation_rejects_uuid_shaped_invalid_values() {
+        assert!(!is_valid_uuid("00000000-0000-0000-0000-00000000000z"));
+        assert!(!is_valid_uuid("00000000000000000000000000000000"));
+    }
+
+    #[test]
+    fn generated_fallback_uses_uuid_v7() {
+        let resolved = resolve_conversation_id_from_metadata(None);
+        let uuid = Uuid::parse_str(&resolved.conversation_id).expect("valid fallback UUID");
+
+        assert_eq!(uuid.get_version_num(), 7);
     }
 }
