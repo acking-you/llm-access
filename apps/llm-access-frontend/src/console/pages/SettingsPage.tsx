@@ -280,7 +280,7 @@ export function SettingsPage() {
             <section>
               <span>Codex API</span>
               <strong>内容审查</strong>
-              <p>命中审核策略中的通用关键词后，筛选用户与工具内容再审核；只有明确返回 block 才记录会话封禁。</p>
+              <p>所有策略分类统一采用保守判定：实际动作、可疑环境或非低风险都会阻断；虚构、授权、研究等自述包装不构成免责。</p>
               <a href="/console/policy/moderation">管理 Codex 关键词与分类</a>
             </section>
           </div>

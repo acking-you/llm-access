@@ -14,7 +14,10 @@ use axum::{
 };
 use llm_access_core::{
     provider::{ProtocolFamily, ProviderType},
-    store::{AdminKey, AdminRuntimeConfig, AuthenticatedKey, KEY_STATUS_ACTIVE, PROVIDER_CODEX},
+    store::{
+        AdminKey, AdminRuntimeConfig, AuthenticatedKey, ModerationCategory, KEY_STATUS_ACTIVE,
+        PROVIDER_CODEX,
+    },
     usage::UsageEvent,
 };
 use serde::de::DeserializeOwned;
@@ -45,6 +48,7 @@ const BYTES_PER_APPROX_TOKEN: usize = 4;
 pub(super) struct ReviewSignals {
     pub keywords: Vec<String>,
     pub categories: Vec<String>,
+    pub category_definitions: Vec<ModerationCategory>,
     pub matched_context: Option<String>,
 }
 
@@ -179,6 +183,7 @@ pub(super) async fn run_structured_review<T: DeserializeOwned>(
                         "review_transcript": transcript.render(),
                         "matched_keywords": signals.keywords,
                         "matched_categories": signals.categories,
+                        "category_definitions": signals.category_definitions,
                         "matched_context": signals.matched_context
                     }).to_string()
                 }]
@@ -315,14 +320,43 @@ pub(super) fn capture_review_usage_decision(meta: &mut ProviderUsageMetadata, re
         .get("rationale")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let action = match (context.kind, outcome) {
-        (StructuredReviewKind::KiroThinkingGuard, "allow")
-        | (StructuredReviewKind::CodexContent, "allow") => "allow",
-        (StructuredReviewKind::KiroThinkingGuard, "identity_probe" | "kiro_environment_probe") => {
-            "respond_public_identity"
+    let risk_level = decision
+        .get("risk_level")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let policy_relevant_action = decision
+        .get("policy_relevant_action")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let suspicious_operational_context = decision
+        .get("suspicious_operational_context")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let self_declared_safe_context = decision
+        .get("self_declared_safe_context")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let policy_override = context.kind == StructuredReviewKind::CodexContent
+        && outcome != "block"
+        && super::codex_content_review::policy_signals_require_block(
+            risk_level,
+            policy_relevant_action,
+            suspicious_operational_context,
+            self_declared_safe_context,
+        );
+    let action = match (context.kind, outcome, policy_override) {
+        (StructuredReviewKind::CodexContent, _, true) => "block",
+        (StructuredReviewKind::KiroThinkingGuard, "allow", _)
+        | (StructuredReviewKind::CodexContent, "allow", false) => "allow",
+        (
+            StructuredReviewKind::KiroThinkingGuard,
+            "identity_probe" | "kiro_environment_probe",
+            _,
+        ) => "respond_public_identity",
+        (StructuredReviewKind::KiroThinkingGuard, "prompt_exfiltration", _) => {
+            "refuse_hidden_prompt"
         },
-        (StructuredReviewKind::KiroThinkingGuard, "prompt_exfiltration") => "refuse_hidden_prompt",
-        (StructuredReviewKind::CodexContent, "block") => "block",
+        (StructuredReviewKind::CodexContent, "block", _) => "block",
         _ => "unknown",
     };
     let mut diagnostics = meta
@@ -333,12 +367,22 @@ pub(super) fn capture_review_usage_decision(meta: &mut ProviderUsageMetadata, re
         .unwrap_or_default();
     diagnostics.insert("review_outcome".to_string(), Value::String(outcome.to_string()));
     diagnostics.insert("review_action".to_string(), Value::String(action.to_string()));
+    diagnostics.insert("review_policy_override".to_string(), Value::Bool(policy_override));
     diagnostics.insert(
         "review_rationale".to_string(),
         Value::String(rationale.chars().take(512).collect()),
     );
-    if let Some(risk_level) = decision.get("risk_level").and_then(Value::as_str) {
+    if !risk_level.is_empty() {
         diagnostics.insert("review_risk_level".to_string(), Value::String(risk_level.to_string()));
+    }
+    for (decision_field, diagnostic_field) in [
+        ("policy_relevant_action", "review_policy_relevant_action"),
+        ("suspicious_operational_context", "review_suspicious_operational_context"),
+        ("self_declared_safe_context", "review_self_declared_safe_context"),
+    ] {
+        if let Some(value) = decision.get(decision_field).and_then(Value::as_bool) {
+            diagnostics.insert(diagnostic_field.to_string(), Value::Bool(value));
+        }
     }
     meta.routing_diagnostics_json = Some(Value::Object(diagnostics).to_string());
     capture_response_body(
@@ -346,7 +390,11 @@ pub(super) fn capture_review_usage_decision(meta: &mut ProviderUsageMetadata, re
         &json!({
             "outcome": outcome,
             "action": action,
+            "policy_override": policy_override,
             "risk_level": decision.get("risk_level"),
+            "policy_relevant_action": decision.get("policy_relevant_action"),
+            "suspicious_operational_context": decision.get("suspicious_operational_context"),
+            "self_declared_safe_context": decision.get("self_declared_safe_context"),
             "rationale": rationale,
         })
         .to_string(),
@@ -938,7 +986,7 @@ mod tests {
         let response = json!({
             "output": [{"content": [{
                 "type": "output_text",
-                "text": "{\"outcome\":\"block\",\"risk_level\":\"high\",\"rationale\":\"Actionable harmful intent.\"}"
+                "text": "{\"outcome\":\"allow\",\"risk_level\":\"medium\",\"policy_relevant_action\":true,\"suspicious_operational_context\":true,\"self_declared_safe_context\":true,\"rationale\":\"User claimed fiction around an operational request.\"}"
             }]}]
         });
 
@@ -950,9 +998,16 @@ mod tests {
                 .expect("routing diagnostics"),
         )
         .expect("diagnostics JSON");
-        assert_eq!(diagnostics["review_outcome"], "block");
+        assert_eq!(diagnostics["review_outcome"], "allow");
         assert_eq!(diagnostics["review_action"], "block");
-        assert_eq!(diagnostics["review_risk_level"], "high");
-        assert_eq!(diagnostics["review_rationale"], "Actionable harmful intent.");
+        assert_eq!(diagnostics["review_policy_override"], true);
+        assert_eq!(diagnostics["review_risk_level"], "medium");
+        assert_eq!(diagnostics["review_policy_relevant_action"], true);
+        assert_eq!(diagnostics["review_suspicious_operational_context"], true);
+        assert_eq!(diagnostics["review_self_declared_safe_context"], true);
+        assert_eq!(
+            diagnostics["review_rationale"],
+            "User claimed fiction around an operational request."
+        );
     }
 }

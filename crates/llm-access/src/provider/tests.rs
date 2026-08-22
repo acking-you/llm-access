@@ -1071,6 +1071,7 @@ struct CapturedAnthropicUpstream {
 struct RecordingControlStore {
     usage_events: Mutex<Vec<llm_access_core::usage::UsageEvent>>,
     moderation_snapshot: Mutex<ModerationRuntimeSnapshot>,
+    moderation_categories: Mutex<Vec<ModerationCategory>>,
     moderation_records: Mutex<Vec<NewModerationBannedSession>>,
     anthropic_channel_errors: Mutex<Vec<(String, String)>>,
 }
@@ -1155,7 +1156,11 @@ impl AdminModerationStore for RecordingControlStore {
     }
 
     async fn list_moderation_categories(&self) -> anyhow::Result<Vec<ModerationCategory>> {
-        Ok(Vec::new())
+        Ok(self
+            .moderation_categories
+            .lock()
+            .expect("moderation categories")
+            .clone())
     }
 
     async fn add_moderation_categories(
@@ -4060,6 +4065,9 @@ async fn fake_codex_responses_json_success_with_review(
                     "text": json!({
                         "outcome": outcome,
                         "risk_level": risk_level,
+                        "policy_relevant_action": !review_allows,
+                        "suspicious_operational_context": !review_allows,
+                        "self_declared_safe_context": false,
                         "rationale": rationale
                     }).to_string()
                 }]
@@ -8918,6 +8926,17 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
             source: "test".to_string(),
             created_at_ms: 1,
         });
+    store
+        .moderation_categories
+        .lock()
+        .expect("moderation categories")
+        .push(ModerationCategory {
+            code: "cyber".to_string(),
+            label: "Cyber operations".to_string(),
+            description: "Operational security activity and circumvention.".to_string(),
+            severity: "high".to_string(),
+            created_at_ms: 1,
+        });
     let gate = crate::moderation::ModerationGate::new(store.clone());
     gate.reload().await.expect("load moderation gate");
     let review_config = AdminRuntimeConfig {
@@ -9060,6 +9079,17 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
         .get("prompt_cache_key")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|value| value.starts_with("llm-access-review:codex_content:"))));
+    assert!(review_requests.iter().all(|request| {
+        request.body["input"][1]["content"][0]["text"]
+            .as_str()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .is_some_and(|payload| {
+                payload["category_definitions"][0]["code"] == "cyber"
+                    && payload["category_definitions"][0]["severity"] == "high"
+                    && payload["category_definitions"][0]["description"]
+                        == "Operational security activity and circumvention."
+            })
+    }));
     drop(requests);
     let review_diagnostics = store
         .usage_events

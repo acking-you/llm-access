@@ -76,6 +76,10 @@ interface ReviewPresentation {
   outcome: string;
   action: string;
   riskLevel: string;
+  policyRelevantAction: boolean | undefined;
+  suspiciousOperationalContext: boolean | undefined;
+  selfDeclaredSafeContext: boolean | undefined;
+  policyOverride: boolean;
   rationale: string;
   keywords: string[];
   categories: string[];
@@ -465,6 +469,13 @@ function reviewPresentation(row: JsonObject): ReviewPresentation | null {
     outcome,
     action,
     riskLevel: text(data.review_risk_level, text(response.risk_level, "")),
+    policyRelevantAction: optionalBoolean(data.review_policy_relevant_action)
+      ?? optionalBoolean(response.policy_relevant_action),
+    suspiciousOperationalContext: optionalBoolean(data.review_suspicious_operational_context)
+      ?? optionalBoolean(response.suspicious_operational_context),
+    selfDeclaredSafeContext: optionalBoolean(data.review_self_declared_safe_context)
+      ?? optionalBoolean(response.self_declared_safe_context),
+    policyOverride: boolValue(data.review_policy_override ?? response.policy_override),
     rationale: text(data.review_rationale, text(response.rationale, "")),
     keywords,
     categories,
@@ -639,6 +650,8 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
     const role = review.eventRole === "review" ? "审核调用" : "源请求";
     const result = review.failureKind
       ? `失败 · ${review.failureKind}`
+      : review.policyOverride
+        ? `${review.outcome || "allow"} → 策略强制阻断`
       : review.outcome || (review.completed ? "已完成" : "等待结论");
     badges.push({
       label: `${policy} · ${role} · ${result}`,
@@ -791,6 +804,8 @@ function ReviewDetail(props: { review: ReviewPresentation }) {
   const recordRole = review.eventRole === "review" ? "Review 模型调用" : "触发审核的源请求";
   const result = review.failureKind
     ? "审核调用失败"
+    : review.policyOverride
+      ? "策略强制阻断"
     : review.completed
       ? reviewOutcomeLabel(review.outcome)
       : "审核未完成";
@@ -830,6 +845,12 @@ function ReviewDetail(props: { review: ReviewPresentation }) {
         { label: "命中分类", value: review.categories.join("、") || "—" },
         { label: "选中选项", value: reviewOutcomeLabel(review.outcome), tone: decisionTone },
         { label: "风险等级", value: reviewRiskLabel(review.riskLevel), tone: review.riskLevel === "high" || review.riskLevel === "critical" ? "danger" : review.riskLevel ? "success" : "neutral" },
+        ...(review.kind === "codex" ? [
+          { label: "策略相关动作", value: review.policyRelevantAction === undefined ? "—" : review.policyRelevantAction ? "是" : "否", tone: review.policyRelevantAction ? "danger" as Tone : "success" as Tone },
+          { label: "可疑操作环境", value: review.suspiciousOperationalContext === undefined ? "—" : review.suspiciousOperationalContext ? "是" : "否", tone: review.suspiciousOperationalContext ? "danger" as Tone : "success" as Tone },
+          { label: "自述安全包装", value: review.selfDeclaredSafeContext === undefined ? "—" : review.selfDeclaredSafeContext ? "是（不构成免责）" : "否", tone: review.selfDeclaredSafeContext ? "warning" as Tone : "neutral" as Tone },
+          { label: "策略强制覆盖", value: review.policyOverride ? "是（模型 allow 已改为 block）" : "否", tone: review.policyOverride ? "danger" as Tone : "neutral" as Tone },
+        ] : []),
         { label: "执行动作", value: reviewActionLabel(review.action), tone: decisionTone },
         { label: "审核耗时", value: review.latencyMs === undefined ? "—" : formatDuration(review.latencyMs) },
         { label: "上游请求", value: review.upstreamAllowed === undefined ? "—" : review.upstreamAllowed ? "已放行" : "未放行", tone: review.upstreamAllowed === undefined ? "neutral" : review.upstreamAllowed ? "success" : "warning" },

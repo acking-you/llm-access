@@ -114,7 +114,8 @@ use llm_access_core::{
     },
     store::{
         AdminModerationStore, AuthenticatedKey, EmptyAdminModerationStore,
-        ModerationAllowlistKeyword, ModerationKeyword, NewModerationBannedSession,
+        ModerationAllowlistKeyword, ModerationCategory, ModerationKeyword,
+        NewModerationBannedSession,
     },
 };
 use llm_access_kiro::anthropic::types::MessagesRequest;
@@ -279,6 +280,25 @@ impl ModerationGate {
         state.loaded = true;
         state.loaded_at_ms = Some(now_ms());
         Ok(())
+    }
+
+    /// Load the managed definitions for the category codes attached to one
+    /// keyword hit. Review prompts need the operator-authored label,
+    /// description, and severity rather than guessing policy semantics from a
+    /// short code. Missing definitions are left out; the matched keyword and
+    /// category code still remain available to the reviewer as fallback.
+    pub(crate) async fn review_category_definitions(
+        &self,
+        codes: &[String],
+    ) -> anyhow::Result<Vec<ModerationCategory>> {
+        if codes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted = codes.iter().map(String::as_str).collect::<HashSet<_>>();
+        let mut categories = self.store.list_moderation_categories().await?;
+        categories.retain(|category| wanted.contains(category.code.as_str()));
+        categories.sort_by(|left, right| left.code.cmp(&right.code));
+        Ok(categories)
     }
 
     /// Reload immediately, then keep the snapshot fresh on a fixed interval as

@@ -339,6 +339,7 @@ async fn review_request(
         &ReviewSignals {
             keywords: signals.keywords.clone(),
             categories: signals.categories.clone(),
+            category_definitions: Vec::new(),
             matched_context: None,
         },
         ReviewProfile {
