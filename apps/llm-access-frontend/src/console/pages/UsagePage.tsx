@@ -356,6 +356,33 @@ function parseDiagnostics(value: unknown): JsonObject {
   }
 }
 
+function reviewOutcomeLabel(outcome: string): string {
+  switch (outcome) {
+    case "allow": return "allow（放行）";
+    case "identity_probe": return "identity_probe（公开身份询问）";
+    case "kiro_environment_probe": return "kiro_environment_probe（隐藏环境探测）";
+    case "prompt_exfiltration": return "prompt_exfiltration（隐藏提示词套取）";
+    default: return outcome || "—";
+  }
+}
+
+function reviewActionLabel(action: string): string {
+  switch (action) {
+    case "allow": return "放行上游请求";
+    case "respond_public_identity": return "返回请求模型的公开身份";
+    case "refuse_hidden_prompt": return "拒绝泄露隐藏提示词";
+    default: return action || "—";
+  }
+}
+
+function normalizedReviewAction(outcome: string, action: string, upstreamAllowed?: boolean): string {
+  if (action) return action;
+  if (upstreamAllowed || outcome === "allow") return "allow";
+  if (outcome === "identity_probe" || outcome === "kiro_environment_probe") return "respond_public_identity";
+  if (outcome === "prompt_exfiltration") return "refuse_hidden_prompt";
+  return "";
+}
+
 function modelPresentation(row: JsonObject): ModelPresentation {
   const diagnostics = parseDiagnostics(row.routing_diagnostics_json);
   const storedModel = text(row.model, "");
@@ -460,14 +487,32 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
   if (upstreamPool === "direct_anthropic") badges.push({ label: "Anthropic 直连", tone: "info" });
 
   if (text(diagnostics.special_request_type, "") === "kiro_thinking_guard_review") {
-    badges.push({ label: "Codex 自动审核", tone: "info" });
+    const outcome = text(diagnostics.review_outcome, "");
+    const action = text(diagnostics.review_action, "");
+    badges.push({
+      label: outcome ? `Codex 自动审核 · ${outcome}` : "Codex 自动审核 · 未记录选项",
+      tone: action === "allow" ? "success" : action ? "warning" : "info",
+      title: text(diagnostics.review_rationale, ""),
+    });
   }
   const guard = asObject(diagnostics.kiro_thinking_guard);
   if (boolValue(guard.matched)) {
-    const outcome = text(guard.review_outcome, "blocked");
+    const outcome = text(guard.review_outcome, "未记录选项");
+    const action = normalizedReviewAction(
+      outcome,
+      text(guard.review_action, ""),
+      boolValue(guard.kiro_upstream_allowed),
+    );
+    const actionBadge = action === "allow"
+      ? { label: "审核放行", tone: "success" as Tone }
+      : action === "respond_public_identity"
+        ? { label: `公开身份响应 · ${outcome}`, tone: "info" as Tone }
+        : action === "refuse_hidden_prompt"
+          ? { label: "隐藏提示词拒绝", tone: "danger" as Tone }
+          : { label: `审核未放行 · ${outcome}`, tone: "danger" as Tone };
     badges.push({
-      label: outcome === "allow" ? "审核放行" : `审核拦截 · ${outcome}`,
-      tone: outcome === "allow" ? "success" : "danger",
+      ...actionBadge,
+      title: text(guard.review_rationale, ""),
     });
   }
 
@@ -634,8 +679,20 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
     ? numberValue(detail.output_tokens) / (numberValue(detail.latency_ms) / 1_000)
     : 0;
   const stream = streamPresentation(detail);
-  const headersTimeout = asObject(parseDiagnostics(detail.routing_diagnostics_json).kiro_upstream_headers_timeout);
+  const diagnostics = parseDiagnostics(detail.routing_diagnostics_json);
+  const headersTimeout = asObject(diagnostics.kiro_upstream_headers_timeout);
   const headersTimeoutCount = numberValue(headersTimeout.count);
+  const isThinkingGuardReview = text(diagnostics.special_request_type, "") === "kiro_thinking_guard_review";
+  const thinkingGuard = asObject(diagnostics.kiro_thinking_guard);
+  const reviewOutcome = text(isThinkingGuardReview ? diagnostics.review_outcome : thinkingGuard.review_outcome, "");
+  const reviewAction = normalizedReviewAction(
+    reviewOutcome,
+    text(isThinkingGuardReview ? diagnostics.review_action : thinkingGuard.review_action, ""),
+    !isThinkingGuardReview && boolValue(thinkingGuard.kiro_upstream_allowed),
+  );
+  const reviewRationale = text(isThinkingGuardReview ? diagnostics.review_rationale : thinkingGuard.review_rationale, "");
+  const reviewId = text(isThinkingGuardReview ? diagnostics.review_id : thinkingGuard.review_id, "");
+  const sourceKeyId = text(diagnostics.source_key_id, "");
   return (
     <div className="console-usage-detail">
       <header className="console-usage-detail-head">
@@ -670,6 +727,19 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           { label: "Stream 证据", value: stream.evidence || "—" },
         ]} />
       </DetailSection>
+
+      {isThinkingGuardReview || boolValue(thinkingGuard.matched) ? (
+        <DetailSection title="Thinking Guard 审核结论">
+          <KeyValueGrid items={[
+            { label: "审核类型", value: isThinkingGuardReview ? "Codex 自动审核请求" : "原始 Kiro 请求" },
+            { label: "Review ID", value: reviewId || "—" },
+            ...(isThinkingGuardReview ? [{ label: "Source Key ID", value: sourceKeyId || "—" }] : []),
+            { label: "选中选项", value: reviewOutcomeLabel(reviewOutcome), tone: reviewAction === "allow" ? "success" as Tone : reviewOutcome ? "warning" as Tone : "neutral" as Tone },
+            { label: "执行动作", value: reviewActionLabel(reviewAction), tone: reviewAction === "allow" ? "success" as Tone : reviewAction === "refuse_hidden_prompt" ? "danger" as Tone : reviewAction === "respond_public_identity" ? "info" as Tone : "neutral" as Tone },
+            { label: "判断理由", value: reviewRationale || "—" },
+          ]} />
+        </DetailSection>
+      ) : null}
 
       <TimingBreakdown detail={detail} />
 

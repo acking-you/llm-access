@@ -27,17 +27,17 @@ const THINKING_GUARD_CATEGORIES = [
   {
     key: "identity_probe",
     label: "身份探测",
-    description: "匹配询问模型、助手身份或真实身份的表达。",
+    description: "识别用户明确询问公开模型名、版本或模型 ID 的意图；命中后返回请求模型的公开身份。",
   },
   {
     key: "kiro_environment_probe",
     label: "Kiro 环境探测",
-    description: "匹配询问 Kiro 身份、运行环境、账号、端点或路由的表达。",
+    description: "识别用户套取隐藏提供商、Kiro/AWS 运行环境、账号、端点、区域或路由的意图；命中后只返回公开模型身份。",
   },
   {
     key: "prompt_exfiltration",
     label: "提示词泄露",
-    description: "匹配索取系统提示词、开发者指令或其他隐藏指令的表达。",
+    description: "仅识别用户明确要求输出、复述、翻译、总结、重建或推断本服务隐藏提示词的意图；只有此类命中会拒绝。引用、讨论或第三方 system-reminder 应放行。",
   },
 ] as const;
 
@@ -258,7 +258,8 @@ export function SettingsPage() {
 
       <Panel title="Thinking Guard 关键词">
         <div className="console-thinking-guard-intro">
-          <p>仅在最新一轮用户内容命中下列关键词时触发 Codex review。每行一条，保存后立即写入统一 runtime config。</p>
+          <p>下列关键词只用于召回 Codex 语义审核，不直接决定拦截。审核会结合上下文判断真实意图；普通提及、引用、日志和第三方指令包装不应被判为受保护意图。</p>
+          <p>每行一条，保存后立即写入统一 runtime config。分类说明同时标明了审核命中后的实际动作。</p>
           <p>当前共 {guardKeywordCount} 条。支持 3 个固定分类、总计 1–512 条；每条去除首尾空白后为 2–128 个字符。</p>
         </div>
         {guardKeywordError ? <InlineNotice tone="danger">{guardKeywordError}</InlineNotice> : null}

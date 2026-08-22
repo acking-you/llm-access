@@ -2080,6 +2080,7 @@ async fn adapt_codex_upstream_response(
             prepared.response_adapter,
             Some(&prepared.tool_name_restore_map),
         );
+        super::kiro_thinking_guard::capture_review_usage_decision(&mut usage_meta, &adapted);
         let body = match serde_json::to_vec(&adapted) {
             Ok(body) => body,
             Err(_) => {
@@ -2269,6 +2270,11 @@ async fn adapt_codex_upstream_response_from_parts(
     } else if let Some(error) = non_success_error.as_ref() {
         capture_error_message(&mut usage_meta, &error.message);
         capture_codex_error_classification(&mut usage_meta, error);
+    }
+    if status.is_success() {
+        if let Ok(response) = serde_json::from_slice::<Value>(effective_success_bytes) {
+            super::kiro_thinking_guard::capture_review_usage_decision(&mut usage_meta, &response);
+        }
     }
     if let Err(err) = record_codex_usage(
         control_store.as_ref(),
