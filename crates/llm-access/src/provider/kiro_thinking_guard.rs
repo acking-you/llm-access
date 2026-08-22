@@ -21,8 +21,8 @@ use super::{
     kiro_usage::record_kiro_thinking_guard_usage,
     structured_review::{
         record_synthetic_review_failure, review_model, run_structured_review,
-        synthetic_review_failure_status, ReviewFailure, ReviewProfile, ReviewSignals,
-        ReviewTranscript,
+        synthetic_review_failure_status, ReviewFailure, ReviewSignals, ReviewTranscript,
+        StructuredReviewPolicy,
     },
     usage_meta::{capture_error_message, capture_response_body},
     KiroThinkingGuardDiagnostics, KiroThinkingGuardUsageRecord, ProviderDispatchDeps,
@@ -75,9 +75,67 @@ impl ReviewOutcome {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReviewDecision {
+pub(super) struct ReviewDecision {
     outcome: ReviewOutcome,
     rationale: String,
+}
+
+/// Kiro intent-classification implementation of the common review contract.
+///
+/// ```text
+/// matched latest user turn
+///            │
+///            ▼
+/// KiroThinkingGuardReviewPolicy
+///   prompt + four-way schema
+///            │
+///    ┌───────┼──────────┬──────────────────┐
+///    ▼       ▼          ▼                  ▼
+///  allow  identity   environment     prompt exfiltration
+///          public identity response      refusal
+/// ```
+pub(super) struct KiroThinkingGuardReviewPolicy;
+
+impl StructuredReviewPolicy for KiroThinkingGuardReviewPolicy {
+    type Decision = ReviewDecision;
+
+    fn kind(&self) -> super::StructuredReviewKind {
+        super::StructuredReviewKind::KiroThinkingGuard
+    }
+
+    fn developer_prompt(&self) -> &'static str {
+        REVIEW_CLASSIFIER_PROMPT
+    }
+
+    fn schema_name(&self) -> &'static str {
+        "kiro_thinking_guard_review"
+    }
+
+    fn output_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "outcome": {
+                    "type": "string",
+                    "enum": ["allow", "identity_probe", "kiro_environment_probe", "prompt_exfiltration"]
+                },
+                "rationale": {"type": "string"}
+            },
+            "required": ["outcome", "rationale"]
+        })
+    }
+
+    fn finalize_decision(&self, decision: Self::Decision) -> Result<Self::Decision, ReviewFailure> {
+        if decision.rationale.trim().is_empty() || decision.rationale.chars().count() > 2_000 {
+            return Err(ReviewFailure {
+                kind: "review_invalid_decision",
+                message: "Kiro thinking-guard review rationale is empty or too long".to_string(),
+                should_record_synthetic_usage: false,
+            });
+        }
+        Ok(decision)
+    }
 }
 
 #[derive(Debug)]
@@ -332,7 +390,7 @@ async fn review_request(
     config: &AdminRuntimeConfig,
     deps: &ProviderDispatchDeps,
 ) -> Result<ReviewDecision, ReviewFailure> {
-    let decision: ReviewDecision = run_structured_review(
+    run_structured_review(
         review_id,
         source_key,
         &ReviewTranscript::latest_user(user_text),
@@ -342,35 +400,11 @@ async fn review_request(
             category_definitions: Vec::new(),
             matched_context: None,
         },
-        ReviewProfile {
-            kind: super::StructuredReviewKind::KiroThinkingGuard,
-            developer_prompt: REVIEW_CLASSIFIER_PROMPT,
-            schema_name: "kiro_thinking_guard_review",
-            schema: json!({
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "outcome": {
-                        "type": "string",
-                        "enum": ["allow", "identity_probe", "kiro_environment_probe", "prompt_exfiltration"]
-                    },
-                    "rationale": {"type": "string"}
-                },
-                "required": ["outcome", "rationale"]
-            }),
-        },
+        &KiroThinkingGuardReviewPolicy,
         config,
         deps,
     )
-    .await?;
-    if decision.rationale.trim().is_empty() || decision.rationale.chars().count() > 2_000 {
-        return Err(ReviewFailure {
-            kind: "review_invalid_decision",
-            message: "Codex review rationale is empty or too long".to_string(),
-            should_record_synthetic_usage: false,
-        });
-    }
-    Ok(decision)
+    .await
 }
 
 #[allow(
@@ -707,6 +741,35 @@ fn diagnostics_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_review_policy<P: StructuredReviewPolicy<Decision = ReviewDecision>>() {}
+
+    #[test]
+    fn thinking_guard_implements_the_shared_policy_contract() {
+        assert_review_policy::<KiroThinkingGuardReviewPolicy>();
+        assert_eq!(
+            KiroThinkingGuardReviewPolicy.kind(),
+            crate::provider::StructuredReviewKind::KiroThinkingGuard
+        );
+        assert_eq!(KiroThinkingGuardReviewPolicy.schema_name(), "kiro_thinking_guard_review");
+        assert_eq!(
+            KiroThinkingGuardReviewPolicy.output_schema()["properties"]["outcome"]["enum"],
+            json!(["allow", "identity_probe", "kiro_environment_probe", "prompt_exfiltration"])
+        );
+    }
+
+    #[test]
+    fn thinking_guard_policy_rejects_an_invalid_rationale() {
+        let failure = KiroThinkingGuardReviewPolicy
+            .finalize_decision(ReviewDecision {
+                outcome: ReviewOutcome::Allow,
+                rationale: " ".to_string(),
+            })
+            .expect_err("blank rationale must fail closed");
+
+        assert_eq!(failure.kind, "review_invalid_decision");
+        assert!(failure.message.contains("Kiro thinking-guard"));
+    }
 
     fn request(messages: Value) -> MessagesRequest {
         serde_json::from_value(json!({

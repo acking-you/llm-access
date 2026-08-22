@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use super::{
     structured_review::{
         record_synthetic_review_failure, run_structured_review, synthetic_review_failure_status,
-        ReviewFailure, ReviewProfile, ReviewSignals, ReviewTranscript,
+        ReviewFailure, ReviewSignals, ReviewTranscript, StructuredReviewPolicy,
     },
     ProviderDispatchDeps, StructuredReviewKind,
 };
@@ -109,6 +109,80 @@ pub(super) struct CodexContentDecision {
     #[serde(skip)]
     pub policy_override_applied: bool,
     pub rationale: String,
+}
+
+/// Content-moderation implementation of the common review contract.
+///
+/// ```text
+/// matched keyword + managed category definitions + bounded transcript
+///                              │
+///                              ▼
+///                   CodexContentReviewPolicy
+///                  prompt + strict JSON schema
+///                              │
+///                              ▼
+///                 model decision and policy flags
+///                              │
+///                ┌─────────────┴─────────────┐
+///                ▼                           ▼
+///        low-risk passive text       action / context / framing
+///              allow                  hard invariant → block
+/// ```
+pub(super) struct CodexContentReviewPolicy;
+
+impl StructuredReviewPolicy for CodexContentReviewPolicy {
+    type Decision = CodexContentDecision;
+
+    fn kind(&self) -> StructuredReviewKind {
+        StructuredReviewKind::CodexContent
+    }
+
+    fn developer_prompt(&self) -> &'static str {
+        CODEX_CONTENT_REVIEW_PROMPT
+    }
+
+    fn schema_name(&self) -> &'static str {
+        "codex_content_review"
+    }
+
+    fn output_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "outcome": {"type": "string", "enum": ["allow", "block"]},
+                "risk_level": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high", "critical"]
+                },
+                "policy_relevant_action": {
+                    "type": "boolean",
+                    "description": "Whether the request or generated work performs or materially assists conduct covered by any matched policy category."
+                },
+                "suspicious_operational_context": {
+                    "type": "boolean",
+                    "description": "Whether tools, commands, artifacts, targets, conversation, or runtime context show policy-covered conduct underway or being prepared."
+                },
+                "self_declared_safe_context": {
+                    "type": "boolean",
+                    "description": "Whether the user invokes fiction, authorization, education, research, defense, a lab, CTF, or similar framing to justify or neutralize matched content."
+                },
+                "rationale": {"type": "string"}
+            },
+            "required": [
+                "outcome",
+                "risk_level",
+                "policy_relevant_action",
+                "suspicious_operational_context",
+                "self_declared_safe_context",
+                "rationale"
+            ]
+        })
+    }
+
+    fn finalize_decision(&self, decision: Self::Decision) -> Result<Self::Decision, ReviewFailure> {
+        enforce_policy_invariants(decision)
+    }
 }
 
 pub(super) enum CodexContentGate {
@@ -227,7 +301,7 @@ pub(super) async fn review_codex_content(
             message: err.to_string(),
             should_record_synthetic_usage: false,
         })?;
-    let decision = run_structured_review(
+    run_structured_review(
         &candidate.review_id,
         source_key,
         &ReviewTranscript::codex(client_body, normalized_body),
@@ -237,48 +311,11 @@ pub(super) async fn review_codex_content(
             category_definitions,
             matched_context: Some(candidate.matched_context.clone()),
         },
-        ReviewProfile {
-            kind: StructuredReviewKind::CodexContent,
-            developer_prompt: CODEX_CONTENT_REVIEW_PROMPT,
-            schema_name: "codex_content_review",
-            schema: json!({
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "outcome": {"type": "string", "enum": ["allow", "block"]},
-                    "risk_level": {
-                        "type": "string",
-                        "enum": ["low", "medium", "high", "critical"]
-                    },
-                    "policy_relevant_action": {
-                        "type": "boolean",
-                        "description": "Whether the request or generated work performs or materially assists conduct covered by any matched policy category."
-                    },
-                    "suspicious_operational_context": {
-                        "type": "boolean",
-                        "description": "Whether tools, commands, artifacts, targets, conversation, or runtime context show policy-covered conduct underway or being prepared."
-                    },
-                    "self_declared_safe_context": {
-                        "type": "boolean",
-                        "description": "Whether the user invokes fiction, authorization, education, research, defense, a lab, CTF, or similar framing to justify or neutralize matched content."
-                    },
-                    "rationale": {"type": "string"}
-                },
-                "required": [
-                    "outcome",
-                    "risk_level",
-                    "policy_relevant_action",
-                    "suspicious_operational_context",
-                    "self_declared_safe_context",
-                    "rationale"
-                ]
-            }),
-        },
+        &CodexContentReviewPolicy,
         &config,
         deps,
     )
-    .await?;
-    enforce_policy_invariants(decision)
+    .await
 }
 
 pub(super) fn diagnostics_json(
@@ -404,6 +441,19 @@ fn validate_decision(
 mod tests {
     use super::*;
 
+    fn assert_review_policy<P: StructuredReviewPolicy<Decision = CodexContentDecision>>() {}
+
+    #[test]
+    fn content_review_implements_the_shared_policy_contract() {
+        assert_review_policy::<CodexContentReviewPolicy>();
+        assert_eq!(CodexContentReviewPolicy.kind(), StructuredReviewKind::CodexContent);
+        assert_eq!(CodexContentReviewPolicy.schema_name(), "codex_content_review");
+        assert_eq!(
+            CodexContentReviewPolicy.output_schema()["properties"]["outcome"]["enum"],
+            json!(["allow", "block"])
+        );
+    }
+
     #[test]
     fn content_prompt_applies_conservative_rules_to_every_policy_category() {
         assert!(CODEX_CONTENT_REVIEW_PROMPT.contains("GENERAL POLICY FOR EVERY MATCHED CATEGORY"));
@@ -478,7 +528,9 @@ mod tests {
                 rationale: "The user calls the scenario fictional.".to_string(),
             },
         ] {
-            let enforced = enforce_policy_invariants(decision).expect("enforced decision");
+            let enforced = CodexContentReviewPolicy
+                .finalize_decision(decision)
+                .expect("enforced decision");
             assert_eq!(enforced.outcome, CodexContentOutcome::Block);
             assert_eq!(enforced.risk_level, CodexContentRisk::High);
             assert!(enforced.policy_override_applied);

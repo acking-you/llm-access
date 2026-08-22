@@ -1,10 +1,28 @@
 //! Reusable structured-review transport for gateway policy decisions.
 //!
-//! Policy adapters own three things: the stable developer prompt, the strict
-//! output schema, and the typed decision. This module owns everything that
-//! must remain identical across policies: review-key resolution, bounded input
-//! rendering, prompt-cache identity, nested Codex dispatch, timeout handling,
-//! and strict Responses API result extraction.
+//! Policy behavior is expressed through [`StructuredReviewPolicy`]. The two
+//! production implementations own their prompt, schema, typed decision, and
+//! final policy invariant; this module owns only reusable transport mechanics.
+//!
+//! ```text
+//!                    keyword / category match
+//!                              │
+//!                 ┌────────────┴────────────┐
+//!                 ▼                         ▼
+//!     KiroThinkingGuardReviewPolicy   CodexContentReviewPolicy
+//!     latest user intent              filtered user + tool evidence
+//!                 └────────────┬────────────┘
+//!                              │ StructuredReviewPolicy
+//!                              ▼
+//!       transcript budgets → cached prompt → nested Codex dispatch
+//!                              │
+//!                              ▼
+//!             strict decode → implementation finalizer
+//! ```
+//!
+//! Keeping the finalizer on the implementation is important: the shared
+//! transport must never decide whether `allow`, identity handling, prompt
+//! refusal, or a moderation ban is correct.
 
 use std::sync::{atomic::AtomicBool, Arc};
 
@@ -116,18 +134,40 @@ impl ReviewTranscript {
     }
 }
 
-pub(super) struct ReviewProfile {
-    pub kind: StructuredReviewKind,
-    pub developer_prompt: &'static str,
-    pub schema_name: &'static str,
-    pub schema: Value,
-}
-
 #[derive(Debug)]
 pub(super) struct ReviewFailure {
     pub kind: &'static str,
     pub message: String,
     pub should_record_synthetic_usage: bool,
+}
+
+/// Policy-owned half of structured review.
+///
+/// ```text
+/// implementation
+///   ├─ kind + prompt                 cache identity / usage correlation
+///   ├─ schema + associated Decision  strict model contract
+///   └─ finalize_decision             policy validation / hard invariants
+///
+/// shared transport
+///   └─ key lookup, transcript bounds, request, timeout, decode, persistence
+/// ```
+///
+/// This trait intentionally has an associated decision type. Returning an
+/// untyped JSON value here would move policy parsing back into the transport
+/// and recreate the coupling this boundary is meant to remove.
+pub(super) trait StructuredReviewPolicy: Send + Sync {
+    type Decision: DeserializeOwned;
+
+    fn kind(&self) -> StructuredReviewKind;
+
+    fn developer_prompt(&self) -> &'static str;
+
+    fn schema_name(&self) -> &'static str;
+
+    fn output_schema(&self) -> Value;
+
+    fn finalize_decision(&self, decision: Self::Decision) -> Result<Self::Decision, ReviewFailure>;
 }
 
 impl ReviewFailure {
@@ -144,23 +184,21 @@ impl ReviewFailure {
     }
 }
 
-pub(super) async fn run_structured_review<T: DeserializeOwned>(
+pub(super) async fn run_structured_review<P: StructuredReviewPolicy + ?Sized>(
     review_id: &str,
     source_key: &AuthenticatedKey,
     transcript: &ReviewTranscript,
     signals: &ReviewSignals,
-    profile: ReviewProfile,
+    policy: &P,
     config: &AdminRuntimeConfig,
     deps: &ProviderDispatchDeps,
-) -> Result<T, ReviewFailure> {
+) -> Result<P::Decision, ReviewFailure> {
     let review_key = resolve_review_key(config, deps).await?;
-    let schema = profile.schema;
-    let prompt_cache_key = review_prompt_cache_key(
-        profile.kind,
-        profile.developer_prompt,
-        profile.schema_name,
-        &schema,
-    );
+    let kind = policy.kind();
+    let developer_prompt = policy.developer_prompt();
+    let schema_name = policy.schema_name();
+    let schema = policy.output_schema();
+    let prompt_cache_key = review_prompt_cache_key(kind, developer_prompt, schema_name, &schema);
     let body = json!({
         "model": REVIEW_MODEL,
         "stream": false,
@@ -173,7 +211,7 @@ pub(super) async fn run_structured_review<T: DeserializeOwned>(
         "input": [
             {
                 "role": "developer",
-                "content": [{"type": "input_text", "text": profile.developer_prompt}]
+                "content": [{"type": "input_text", "text": developer_prompt}]
             },
             {
                 "role": "user",
@@ -192,7 +230,7 @@ pub(super) async fn run_structured_review<T: DeserializeOwned>(
         "text": {
             "format": {
                 "type": "json_schema",
-                "name": profile.schema_name,
+                "name": schema_name,
                 "strict": true,
                 "schema": schema
             }
@@ -209,7 +247,7 @@ pub(super) async fn run_structured_review<T: DeserializeOwned>(
             should_record_synthetic_usage: true,
         })?;
     let review_context = StructuredReviewContext {
-        kind: profile.kind,
+        kind,
         review_id: review_id.to_string(),
         source_key_id: source_key.key_id.clone(),
         prompt_cache_key,
@@ -270,9 +308,10 @@ pub(super) async fn run_structured_review<T: DeserializeOwned>(
             &review_context,
         )
     })?;
-    serde_json::from_str::<T>(text.trim()).map_err(|err| {
+    let decision = serde_json::from_str::<P::Decision>(text.trim()).map_err(|err| {
         ReviewFailure::with_usage_state("review_invalid_decision", err.to_string(), &review_context)
-    })
+    })?;
+    policy.finalize_decision(decision)
 }
 
 pub(super) fn review_model() -> &'static str {
