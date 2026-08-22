@@ -12,7 +12,7 @@ import { gatewayApi } from "../gateway-api";
 import type { JsonObject, JsonValue } from "../model";
 import { isEmptyObject, isObject, sparsePatch, text } from "../model";
 
-type SectionKey = "core" | "codex" | "kiro" | "usage";
+type SectionKey = "core" | "review" | "codex" | "kiro" | "usage";
 
 interface FieldMetadata {
   label: string;
@@ -59,12 +59,12 @@ const FIELD_METADATA: Record<string, FieldMetadata> = {
     step: 1_000,
   },
   kiro_thinking_guard_codex_key_id: {
-    label: "Thinking Guard Review Key",
-    description: "用于发起 Codex review 的 key ID；该 key 只需处于启用状态、类型为 Codex 且 secret 非空。",
+    label: "统一 Review Key",
+    description: "供 Kiro Thinking Guard 与 Codex 内容审查共同发起结构化 review；该 key 需启用、类型为 Codex 且 secret 非空。",
   },
   kiro_thinking_guard_timeout_ms: {
-    label: "Thinking Guard 超时（ms）",
-    description: "从命中关键词到 Codex review 完成的最长等待时间。",
+    label: "统一 Review 超时（ms）",
+    description: "从 Kiro 或 Codex 命中关键词到结构化 review 完成的最长等待时间。",
     min: 1_000,
     max: 120_000,
     step: 1_000,
@@ -73,12 +73,14 @@ const FIELD_METADATA: Record<string, FieldMetadata> = {
 
 const SECTIONS: Record<SectionKey, { title: string }> = {
   core: { title: "核心运行参数" },
+  review: { title: "统一 Review Transport" },
   codex: { title: "Codex" },
   kiro: { title: "Kiro" },
   usage: { title: "Usage Pipeline" },
 };
 
 function sectionFor(key: string): SectionKey {
+  if (key === "kiro_thinking_guard_codex_key_id" || key === "kiro_thinking_guard_timeout_ms") return "review";
   if (key.startsWith("codex_")) return "codex";
   if (key.startsWith("kiro_")) return "kiro";
   if (key.startsWith("usage_") || key.startsWith("duckdb_")) return "usage";
@@ -173,7 +175,7 @@ export function SettingsPage() {
   useEffect(() => void load(), [load]);
 
   const grouped = useMemo(() => {
-    const result: Record<SectionKey, Array<[string, JsonValue]>> = { core: [], codex: [], kiro: [], usage: [] };
+    const result: Record<SectionKey, Array<[string, JsonValue]>> = { core: [], review: [], codex: [], kiro: [], usage: [] };
     Object.entries(draft).forEach(([key, value]) => {
       if (key !== THINKING_GUARD_KEYWORDS_KEY) result[sectionFor(key)].push([key, value]);
     });
@@ -184,6 +186,10 @@ export function SettingsPage() {
   const guardKeywords = thinkingGuardKeywords(draft[THINKING_GUARD_KEYWORDS_KEY]);
   const guardKeywordError = loading ? null : thinkingGuardKeywordError(draft[THINKING_GUARD_KEYWORDS_KEY]);
   const guardKeywordCount = Object.values(guardKeywords).reduce((total, phrases) => total + phrases.length, 0);
+  const reviewKeyId = text(draft.kiro_thinking_guard_codex_key_id, "");
+  const reviewTimeout = typeof draft.kiro_thinking_guard_timeout_ms === "number"
+    ? `${draft.kiro_thinking_guard_timeout_ms.toLocaleString("zh-CN")} ms`
+    : "—";
 
   const updateGuardKeywords = (category: ThinkingGuardCategory, raw: string) => {
     const phrases = raw.split("\n");
@@ -256,9 +262,37 @@ export function SettingsPage() {
       {error ? <ErrorNotice error={error} /> : null}
       {saved ? <InlineNotice tone="success">运行时配置已保存并从服务端重新读取。</InlineNotice> : null}
 
-      <Panel title="Thinking Guard 关键词">
+      <Panel title="统一 Review 能力">
+        <div className="console-review-overview">
+          <div className="console-review-overview-head">
+            <div>
+              <strong>{reviewKeyId ? "Review transport 已配置" : "Review transport 尚未配置 Key"}</strong>
+              <span>统一使用 codex-auto-review、严格 JSON Schema 和稳定的 policy-scoped prompt cache key。</span>
+            </div>
+            <span>{reviewKeyId ? `${reviewKeyId} · ${reviewTimeout}` : `等待配置 · ${reviewTimeout}`}</span>
+          </div>
+          <div className="console-review-policy-list">
+            <section>
+              <span>Kiro API</span>
+              <strong>Thinking Guard</strong>
+              <p>命中下方专用关键词后，只审核最新用户轮次；结论可放行、返回请求模型公开身份，或拒绝隐藏提示词套取。</p>
+            </section>
+            <section>
+              <span>Codex API</span>
+              <strong>内容审查</strong>
+              <p>命中审核策略中的通用关键词后，筛选用户与工具内容再审核；只有明确返回 block 才记录会话封禁。</p>
+              <a href="/console/policy/moderation">管理 Codex 关键词与分类</a>
+            </section>
+          </div>
+          <div className="console-review-pipeline" aria-label="统一 Review 流程">
+            <span><b>1</b>关键词召回</span><i>→</i><span><b>2</b>筛选与截断</span><i>→</i><span><b>3</b>结构化 Review</span><i>→</i><span><b>4</b>按结论执行</span>
+          </div>
+        </div>
+      </Panel>
+
+      <Panel title="Kiro Thinking Guard 关键词">
         <div className="console-thinking-guard-intro">
-          <p>下列关键词只用于召回 Codex 语义审核，不直接决定拦截。审核会结合上下文判断真实意图；普通提及、引用、日志和第三方指令包装不应被判为受保护意图。</p>
+          <p>下列关键词只用于召回 Kiro Thinking Guard，不直接决定动作。审核会结合最新用户轮次判断真实意图；普通提及、引用、日志和第三方指令包装应放行。</p>
           <p>每行一条，保存后立即写入统一 runtime config。分类说明同时标明了审核命中后的实际动作。</p>
           <p>当前共 {guardKeywordCount} 条。支持 3 个固定分类、总计 1–512 条；每条去除首尾空白后为 2–128 个字符。</p>
         </div>

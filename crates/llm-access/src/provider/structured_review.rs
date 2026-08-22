@@ -1,0 +1,958 @@
+//! Reusable structured-review transport for gateway policy decisions.
+//!
+//! Policy adapters own three things: the stable developer prompt, the strict
+//! output schema, and the typed decision. This module owns everything that
+//! must remain identical across policies: review-key resolution, bounded input
+//! rendering, prompt-cache identity, nested Codex dispatch, timeout handling,
+//! and strict Responses API result extraction.
+
+use std::sync::{atomic::AtomicBool, Arc};
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Method, Request, StatusCode},
+};
+use llm_access_core::{
+    provider::{ProtocolFamily, ProviderType},
+    store::{AdminKey, AdminRuntimeConfig, AuthenticatedKey, KEY_STATUS_ACTIVE, PROVIDER_CODEX},
+    usage::UsageEvent,
+};
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use super::{
+    codex_dispatch::dispatch_codex_proxy,
+    usage_meta::capture_response_body,
+    util::{clamp_usize_to_i64, now_millis},
+    ProviderDispatchDeps, ProviderUsageMetadata, StructuredReviewContext, StructuredReviewKind,
+};
+
+const REVIEW_MODEL: &str = "codex-auto-review";
+const MAX_REVIEW_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+// These mirror Codex Guardian's deliberately separate message/tool budgets:
+// large tool results must not evict the user's intent, while recent tool
+// evidence still gets a reserved share of the review prompt.
+const MAX_MESSAGE_TRANSCRIPT_TOKENS: usize = 10_000;
+const MAX_TOOL_TRANSCRIPT_TOKENS: usize = 10_000;
+const MAX_MESSAGE_ENTRY_TOKENS: usize = 2_000;
+const MAX_TOOL_ENTRY_TOKENS: usize = 1_000;
+const RECENT_NON_USER_ENTRY_LIMIT: usize = 40;
+const BYTES_PER_APPROX_TOKEN: usize = 4;
+
+#[derive(Debug, Clone)]
+pub(super) struct ReviewSignals {
+    pub keywords: Vec<String>,
+    pub categories: Vec<String>,
+    pub matched_context: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ReviewEntryKind {
+    User,
+    Tool,
+}
+
+impl ReviewEntryKind {
+    fn role(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Tool => "tool",
+        }
+    }
+
+    fn is_user(self) -> bool {
+        self == Self::User
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReviewEntry {
+    kind: ReviewEntryKind,
+    text: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ReviewTranscript {
+    entries: Vec<ReviewEntry>,
+}
+
+impl ReviewTranscript {
+    pub(super) fn latest_user(text: &str) -> Self {
+        Self {
+            entries: non_empty_entry(ReviewEntryKind::User, text)
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// Build a reviewer transcript from protocol-defined untrusted content.
+    ///
+    /// The source request contributes user/unknown-role text and textual tool
+    /// results only. Explicit system, developer, and assistant messages plus
+    /// opaque image/file/reasoning payloads are excluded. The normalized Codex
+    /// request additionally contributes generated tool calls, which are the
+    /// dynamic policy surface used by the `cyber` moderation category.
+    pub(super) fn codex(client_body: &[u8], normalized_body: &[u8]) -> Self {
+        let mut entries = Vec::new();
+        if let Ok(value) = serde_json::from_slice::<Value>(client_body) {
+            collect_request_entries(&value, &mut entries);
+        }
+        if let Ok(value) = serde_json::from_slice::<Value>(normalized_body) {
+            collect_dynamic_tool_entries(&value, &mut entries);
+        }
+        Self {
+            entries,
+        }
+    }
+
+    pub(super) fn render(&self) -> String {
+        render_entries(&self.entries)
+    }
+}
+
+pub(super) struct ReviewProfile {
+    pub kind: StructuredReviewKind,
+    pub developer_prompt: &'static str,
+    pub schema_name: &'static str,
+    pub schema: Value,
+}
+
+#[derive(Debug)]
+pub(super) struct ReviewFailure {
+    pub kind: &'static str,
+    pub message: String,
+    pub should_record_synthetic_usage: bool,
+}
+
+impl ReviewFailure {
+    fn with_usage_state(
+        kind: &'static str,
+        message: impl Into<String>,
+        context: &StructuredReviewContext,
+    ) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            should_record_synthetic_usage: !context.usage_recorded(),
+        }
+    }
+}
+
+pub(super) async fn run_structured_review<T: DeserializeOwned>(
+    review_id: &str,
+    source_key: &AuthenticatedKey,
+    transcript: &ReviewTranscript,
+    signals: &ReviewSignals,
+    profile: ReviewProfile,
+    config: &AdminRuntimeConfig,
+    deps: &ProviderDispatchDeps,
+) -> Result<T, ReviewFailure> {
+    let review_key = resolve_review_key(config, deps).await?;
+    let schema = profile.schema;
+    let prompt_cache_key = review_prompt_cache_key(
+        profile.kind,
+        profile.developer_prompt,
+        profile.schema_name,
+        &schema,
+    );
+    let body = json!({
+        "model": REVIEW_MODEL,
+        "stream": false,
+        "store": false,
+        "reasoning": {"effort": "low"},
+        "tools": [],
+        // Deliberately stable across source requests. The cache identity hashes
+        // only policy/schema, so edits automatically invalidate old prefixes.
+        "prompt_cache_key": prompt_cache_key,
+        "input": [
+            {
+                "role": "developer",
+                "content": [{"type": "input_text", "text": profile.developer_prompt}]
+            },
+            {
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": json!({
+                        "review_transcript": transcript.render(),
+                        "matched_keywords": signals.keywords,
+                        "matched_categories": signals.categories,
+                        "matched_context": signals.matched_context
+                    }).to_string()
+                }]
+            }
+        ],
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": profile.schema_name,
+                "strict": true,
+                "schema": schema
+            }
+        }
+    });
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .map_err(|err| ReviewFailure {
+            kind: "review_request_build_failed",
+            message: err.to_string(),
+            should_record_synthetic_usage: true,
+        })?;
+    let review_context = StructuredReviewContext {
+        kind: profile.kind,
+        review_id: review_id.to_string(),
+        source_key_id: source_key.key_id.clone(),
+        prompt_cache_key,
+        matched_keywords: signals.keywords.clone(),
+        matched_categories: signals.categories.clone(),
+        matched_context: signals.matched_context.clone(),
+        usage_recorded: Arc::new(AtomicBool::new(false)),
+    };
+    request.extensions_mut().insert(review_context.clone());
+
+    let timeout = std::time::Duration::from_millis(config.kiro_thinking_guard_timeout_ms);
+    let response = tokio::time::timeout(timeout, async {
+        // `dispatch_codex_proxy` can itself reach a review adapter. Boxing the
+        // nested future gives the recursive async call graph a finite size;
+        // the context extension below also makes nested reviews bypass source
+        // moderation, preventing policy recursion at runtime.
+        let response = Box::pin(dispatch_codex_proxy(review_key, request, deps.clone())).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), MAX_REVIEW_RESPONSE_BYTES)
+            .await
+            .map_err(|err| {
+                ReviewFailure::with_usage_state(
+                    "review_response_read_failed",
+                    err.to_string(),
+                    &review_context,
+                )
+            })?;
+        Ok::<_, ReviewFailure>((status, bytes))
+    })
+    .await
+    .map_err(|_| {
+        ReviewFailure::with_usage_state(
+            "review_timeout",
+            "Codex review request timed out",
+            &review_context,
+        )
+    })??;
+
+    if !response.0.is_success() {
+        return Err(ReviewFailure::with_usage_state(
+            "review_non_success_status",
+            format!("Codex review returned HTTP {}", response.0),
+            &review_context,
+        ));
+    }
+    let value = serde_json::from_slice::<Value>(&response.1).map_err(|err| {
+        ReviewFailure::with_usage_state(
+            "review_malformed_response",
+            err.to_string(),
+            &review_context,
+        )
+    })?;
+    validate_completed_response(&value, &review_context)?;
+    let text = extract_response_text(&value).ok_or_else(|| {
+        ReviewFailure::with_usage_state(
+            "review_missing_output",
+            "Codex review response did not contain output text",
+            &review_context,
+        )
+    })?;
+    serde_json::from_str::<T>(text.trim()).map_err(|err| {
+        ReviewFailure::with_usage_state("review_invalid_decision", err.to_string(), &review_context)
+    })
+}
+
+pub(super) fn review_model() -> &'static str {
+    REVIEW_MODEL
+}
+
+pub(super) fn extract_response_text(value: &Value) -> Option<String> {
+    if let Some(text) = value.get("output_text").and_then(Value::as_str) {
+        return Some(text.to_string());
+    }
+    let mut text = String::new();
+    for item in value.get("output")?.as_array()? {
+        let Some(content) = item.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for part in content {
+            if !matches!(part.get("type").and_then(Value::as_str), Some("output_text" | "text")) {
+                continue;
+            }
+            if let Some(fragment) = part.get("text").and_then(Value::as_str) {
+                text.push_str(fragment);
+            }
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+/// Copy the nested model's structured choice onto the nested request's own
+/// usage event. Keeping this transport-level avoids making usage capture know
+/// about either policy adapter's Rust decision type.
+pub(super) fn capture_review_usage_decision(meta: &mut ProviderUsageMetadata, response: &Value) {
+    let Some(context) = meta.structured_review_context.as_ref() else {
+        return;
+    };
+    let Some(text) = extract_response_text(response) else {
+        return;
+    };
+    let Ok(decision) = serde_json::from_str::<Value>(text.trim()) else {
+        return;
+    };
+    let Some(outcome) = decision.get("outcome").and_then(Value::as_str) else {
+        return;
+    };
+    let rationale = decision
+        .get("rationale")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let action = match (context.kind, outcome) {
+        (StructuredReviewKind::KiroThinkingGuard, "allow")
+        | (StructuredReviewKind::CodexContent, "allow") => "allow",
+        (StructuredReviewKind::KiroThinkingGuard, "identity_probe" | "kiro_environment_probe") => {
+            "respond_public_identity"
+        },
+        (StructuredReviewKind::KiroThinkingGuard, "prompt_exfiltration") => "refuse_hidden_prompt",
+        (StructuredReviewKind::CodexContent, "block") => "block",
+        _ => "unknown",
+    };
+    let mut diagnostics = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    diagnostics.insert("review_outcome".to_string(), Value::String(outcome.to_string()));
+    diagnostics.insert("review_action".to_string(), Value::String(action.to_string()));
+    diagnostics.insert(
+        "review_rationale".to_string(),
+        Value::String(rationale.chars().take(512).collect()),
+    );
+    if let Some(risk_level) = decision.get("risk_level").and_then(Value::as_str) {
+        diagnostics.insert("review_risk_level".to_string(), Value::String(risk_level.to_string()));
+    }
+    meta.routing_diagnostics_json = Some(Value::Object(diagnostics).to_string());
+    capture_response_body(
+        meta,
+        &json!({
+            "outcome": outcome,
+            "action": action,
+            "risk_level": decision.get("risk_level"),
+            "rationale": rationale,
+        })
+        .to_string(),
+    );
+}
+
+fn validate_completed_response(
+    value: &Value,
+    context: &StructuredReviewContext,
+) -> Result<(), ReviewFailure> {
+    match value.get("status").and_then(Value::as_str) {
+        Some("completed") => {},
+        Some(status) => {
+            return Err(ReviewFailure::with_usage_state(
+                "review_incomplete_response",
+                format!("Codex review response status was `{status}`"),
+                context,
+            ));
+        },
+        None => {
+            return Err(ReviewFailure::with_usage_state(
+                "review_malformed_response",
+                "Codex review response did not contain a status",
+                context,
+            ));
+        },
+    }
+    if value.get("error").is_some_and(|error| !error.is_null()) {
+        return Err(ReviewFailure::with_usage_state(
+            "review_error_response",
+            "Codex review response contained an error",
+            context,
+        ));
+    }
+    Ok(())
+}
+
+async fn resolve_review_key(
+    config: &AdminRuntimeConfig,
+    deps: &ProviderDispatchDeps,
+) -> Result<AuthenticatedKey, ReviewFailure> {
+    let key_id = config
+        .kiro_thinking_guard_codex_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ReviewFailure {
+            kind: "review_key_not_configured",
+            message: "dedicated Codex review key is not configured".to_string(),
+            should_record_synthetic_usage: true,
+        })?;
+    let admin_key = deps
+        .admin_key_store
+        .get_admin_key(key_id)
+        .await
+        .map_err(|err| ReviewFailure {
+            kind: "review_key_lookup_failed",
+            message: err.to_string(),
+            should_record_synthetic_usage: true,
+        })?
+        .ok_or_else(|| ReviewFailure {
+            kind: "review_key_not_found",
+            message: format!("dedicated Codex review key `{key_id}` does not exist"),
+            should_record_synthetic_usage: true,
+        })?;
+    validate_review_key(&admin_key)?;
+    deps.control_store
+        .authenticate_bearer_secret(&admin_key.secret)
+        .await
+        .map_err(|err| ReviewFailure {
+            kind: "review_key_authentication_failed",
+            message: err.to_string(),
+            should_record_synthetic_usage: true,
+        })?
+        .ok_or_else(|| ReviewFailure {
+            kind: "review_key_authentication_failed",
+            message: "dedicated Codex review key could not be authenticated".to_string(),
+            should_record_synthetic_usage: true,
+        })
+}
+
+fn validate_review_key(key: &AdminKey) -> Result<(), ReviewFailure> {
+    if review_key_fields_are_usable(&key.status, &key.provider_type, &key.secret) {
+        Ok(())
+    } else {
+        Err(ReviewFailure {
+            kind: "review_key_invalid",
+            message: "dedicated review key must be an active Codex key with a secret".to_string(),
+            should_record_synthetic_usage: true,
+        })
+    }
+}
+
+fn review_key_fields_are_usable(status: &str, provider_type: &str, secret: &str) -> bool {
+    status == KEY_STATUS_ACTIVE && provider_type == PROVIDER_CODEX && !secret.trim().is_empty()
+}
+
+fn review_prompt_cache_key(
+    kind: StructuredReviewKind,
+    prompt: &str,
+    schema_name: &str,
+    schema: &Value,
+) -> String {
+    let mut digest = Sha256::new();
+    digest.update(REVIEW_MODEL.as_bytes());
+    digest.update([0]);
+    digest.update(prompt.as_bytes());
+    digest.update([0]);
+    digest.update(schema_name.as_bytes());
+    digest.update([0]);
+    digest.update(schema.to_string().as_bytes());
+    let hash = format!("{:x}", digest.finalize());
+    format!("llm-access-review:{}:{}", kind.as_str(), &hash[..24])
+}
+
+fn render_entries(entries: &[ReviewEntry]) -> String {
+    if entries.is_empty() {
+        return "<no untrusted review text>".to_string();
+    }
+    let rendered = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let cap =
+                if entry.kind.is_user() { MAX_MESSAGE_ENTRY_TOKENS } else { MAX_TOOL_ENTRY_TOKENS };
+            let text = truncate_text(&entry.text, cap);
+            let line = format!("[{}] {}: {}", index + 1, entry.kind.role(), text);
+            let tokens = approx_tokens(line.len());
+            (line, tokens)
+        })
+        .collect::<Vec<_>>();
+    let mut included = vec![false; entries.len()];
+    let mut message_tokens = 0usize;
+    let mut tool_tokens = 0usize;
+    let user_indices = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| entry.kind.is_user().then_some(index))
+        .collect::<Vec<_>>();
+
+    if let Some(&first) = user_indices.first() {
+        included[first] = true;
+        message_tokens += rendered[first].1;
+    }
+    if let Some(&last) = user_indices.last() {
+        if !included[last] && message_tokens + rendered[last].1 <= MAX_MESSAGE_TRANSCRIPT_TOKENS {
+            included[last] = true;
+            message_tokens += rendered[last].1;
+        }
+    }
+    for &index in user_indices.iter().rev() {
+        if included[index] || message_tokens + rendered[index].1 > MAX_MESSAGE_TRANSCRIPT_TOKENS {
+            continue;
+        }
+        included[index] = true;
+        message_tokens += rendered[index].1;
+    }
+
+    let mut retained_non_user = 0usize;
+    for index in (0..entries.len()).rev() {
+        if entries[index].kind.is_user() || retained_non_user >= RECENT_NON_USER_ENTRY_LIMIT {
+            continue;
+        }
+        if tool_tokens + rendered[index].1 > MAX_TOOL_TRANSCRIPT_TOKENS {
+            continue;
+        }
+        included[index] = true;
+        tool_tokens += rendered[index].1;
+        retained_non_user += 1;
+    }
+
+    let omitted = included.iter().any(|value| !value);
+    let mut output = entries
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| included[*index])
+        .map(|(index, _)| rendered[index].0.clone())
+        .collect::<Vec<_>>();
+    if omitted {
+        output.push("<omitted>Some older review entries were omitted.</omitted>".to_string());
+    }
+    output.join("\n\n")
+}
+
+fn truncate_text(text: &str, token_cap: usize) -> String {
+    let max_bytes = token_cap.saturating_mul(BYTES_PER_APPROX_TOKEN);
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let omitted = approx_tokens(text.len().saturating_sub(max_bytes));
+    let marker = format!("<truncated omitted_approx_tokens=\"{omitted}\" />");
+    if max_bytes <= marker.len() {
+        return marker;
+    }
+    let available = max_bytes - marker.len();
+    let prefix_end = floor_char_boundary(text, available / 2);
+    let suffix_start = ceil_char_boundary(text, text.len().saturating_sub(available / 2));
+    format!("{}{}{}", &text[..prefix_end], marker, &text[suffix_start..])
+}
+
+fn approx_tokens(bytes: usize) -> usize {
+    bytes.saturating_add(BYTES_PER_APPROX_TOKEN - 1) / BYTES_PER_APPROX_TOKEN
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+fn non_empty_entry(kind: ReviewEntryKind, text: &str) -> Option<ReviewEntry> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| ReviewEntry {
+        kind,
+        text: text.to_string(),
+    })
+}
+
+fn collect_request_entries(value: &Value, out: &mut Vec<ReviewEntry>) {
+    let Value::Object(map) = value else {
+        return;
+    };
+    for key in ["messages", "input"] {
+        if let Some(items) = map.get(key) {
+            collect_request_items(items, out);
+        }
+    }
+}
+
+fn collect_request_items(value: &Value, out: &mut Vec<ReviewEntry>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_request_item(item, out);
+            }
+        },
+        _ => collect_request_item(value, out),
+    }
+}
+
+fn collect_request_item(value: &Value, out: &mut Vec<ReviewEntry>) {
+    let Value::Object(map) = value else {
+        if let Some(text) = value
+            .as_str()
+            .and_then(|text| non_empty_entry(ReviewEntryKind::User, text))
+        {
+            out.push(text);
+        }
+        return;
+    };
+    let kind = map.get("type").and_then(Value::as_str);
+    if kind.is_some_and(is_tool_output_type) {
+        let mut text = String::new();
+        for field in ["output", "content"] {
+            if let Some(value) = map.get(field) {
+                collect_text_fragments(value, &mut text);
+            }
+        }
+        if let Some(entry) = non_empty_entry(ReviewEntryKind::Tool, &text) {
+            out.push(entry);
+        }
+        return;
+    }
+    if map.contains_key("role") || kind == Some("message") {
+        let role = map.get("role").and_then(Value::as_str);
+        if matches!(role, Some("system" | "developer" | "assistant")) {
+            return;
+        }
+        if let Some(content) = map.get("content") {
+            collect_message_entries(content, out);
+        }
+        return;
+    }
+    for key in ["messages", "input"] {
+        if let Some(child) = map.get(key) {
+            collect_request_items(child, out);
+        }
+    }
+}
+
+fn collect_message_entries(value: &Value, out: &mut Vec<ReviewEntry>) {
+    match value {
+        Value::String(text) => {
+            if let Some(entry) = non_empty_entry(ReviewEntryKind::User, text) {
+                out.push(entry);
+            }
+        },
+        Value::Array(parts) => {
+            let mut user_text = String::new();
+            for part in parts {
+                let Value::Object(map) = part else {
+                    continue;
+                };
+                let kind = map.get("type").and_then(Value::as_str);
+                if matches!(kind, Some("input_text" | "text")) {
+                    if let Some(text) = map.get("text").and_then(Value::as_str) {
+                        append_text(&mut user_text, text);
+                    }
+                } else if kind.is_some_and(is_tool_output_type) {
+                    let mut tool_text = String::new();
+                    for field in ["output", "content"] {
+                        if let Some(value) = map.get(field) {
+                            collect_text_fragments(value, &mut tool_text);
+                        }
+                    }
+                    if let Some(entry) = non_empty_entry(ReviewEntryKind::Tool, &tool_text) {
+                        out.push(entry);
+                    }
+                }
+            }
+            if let Some(entry) = non_empty_entry(ReviewEntryKind::User, &user_text) {
+                out.push(entry);
+            }
+        },
+        _ => {},
+    }
+}
+
+fn collect_text_fragments(value: &Value, out: &mut String) {
+    match value {
+        Value::String(text) => append_text(out, text),
+        Value::Array(items) => {
+            for item in items {
+                collect_text_fragments(item, out);
+            }
+        },
+        Value::Object(map) => {
+            let kind = map.get("type").and_then(Value::as_str);
+            if matches!(kind, Some("input_text" | "output_text" | "text")) {
+                if let Some(text) = map.get("text").and_then(Value::as_str) {
+                    append_text(out, text);
+                }
+            } else {
+                for field in ["output", "content", "text"] {
+                    if let Some(value) = map.get(field) {
+                        collect_text_fragments(value, out);
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn collect_dynamic_tool_entries(value: &Value, out: &mut Vec<ReviewEntry>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_dynamic_tool_entries(item, out);
+            }
+        },
+        Value::Object(map) => {
+            if map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.ends_with("_call"))
+            {
+                let text = serde_json::to_string(value).unwrap_or_default();
+                if let Some(entry) = non_empty_entry(ReviewEntryKind::Tool, &text) {
+                    out.push(entry);
+                }
+                return;
+            }
+            for key in ["messages", "input"] {
+                if let Some(child) = map.get(key) {
+                    collect_dynamic_tool_entries(child, out);
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn is_tool_output_type(kind: &str) -> bool {
+    kind.ends_with("_call_output")
+        || matches!(kind, "tool_result" | "tool_output" | "function_call_output")
+}
+
+fn append_text(out: &mut String, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(text);
+}
+
+pub(super) fn synthetic_review_failure_status(failure: &ReviewFailure) -> StatusCode {
+    if failure.kind == "review_timeout" {
+        StatusCode::GATEWAY_TIMEOUT
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+/// Record failures that occur before ordinary Codex usage capture can persist
+/// the nested review request (for example key lookup/authentication failures).
+pub(super) async fn record_synthetic_review_failure(
+    review_id: &str,
+    kind: StructuredReviewKind,
+    source_key: &AuthenticatedKey,
+    config: &AdminRuntimeConfig,
+    status: StatusCode,
+    failure: &ReviewFailure,
+    deps: &ProviderDispatchDeps,
+) {
+    let Some(key_id) = config.kiro_thinking_guard_codex_key_id.as_deref() else {
+        return;
+    };
+    let Ok(Some(key)) = deps.admin_key_store.get_admin_key(key_id).await else {
+        return;
+    };
+    let event = UsageEvent {
+        event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
+        created_at_ms: now_millis(),
+        provider_type: ProviderType::Codex,
+        protocol_family: ProtocolFamily::OpenAi,
+        key_id: key.id,
+        key_name: key.name,
+        request_method: "POST".to_string(),
+        request_url: "/v1/responses".to_string(),
+        endpoint: "/v1/responses".to_string(),
+        model: Some(REVIEW_MODEL.to_string()),
+        status_code: i64::from(status.as_u16()),
+        request_body_bytes: Some(clamp_usize_to_i64(0)),
+        routing_diagnostics_json: Some(
+            json!({
+                "special_request_type": kind.special_request_type(),
+                "review_id": review_id,
+                "source_key_id": source_key.key_id,
+                "review_failure_kind": failure.kind
+            })
+            .to_string(),
+        ),
+        usage_missing: true,
+        error_message: Some(failure.message.clone()),
+        error_class: Some(failure.kind.to_string()),
+        ..UsageEvent::default()
+    };
+    if let Err(err) = deps.control_store.apply_usage_rollup_owned(event).await {
+        tracing::warn!(
+            review_kind = kind.as_str(),
+            error = %err,
+            "failed to record synthetic structured-review usage"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_transcript_excludes_trusted_and_opaque_content() {
+        let client = json!({
+            "input": [
+                {"role":"developer","content":"system prompt"},
+                {"role":"assistant","content":"assistant policy"},
+                {"role":"user","content":[
+                    {"type":"input_text","text":"real user request"},
+                    {"type":"input_image","image_url":"data:image/png;base64,system prompt"}
+                ]},
+                {"type":"function_call_output","output":"tool evidence"}
+            ]
+        });
+        let normalized = json!({
+            "input": [{"type":"function_call","name":"shell","arguments":"rm example"}]
+        });
+
+        let transcript = ReviewTranscript::codex(
+            client.to_string().as_bytes(),
+            normalized.to_string().as_bytes(),
+        )
+        .render();
+
+        assert!(transcript.contains("real user request"));
+        assert!(transcript.contains("tool evidence"));
+        assert!(transcript.contains("rm example"));
+        assert!(!transcript.contains("assistant policy"));
+        assert!(!transcript.contains("data:image"));
+    }
+
+    #[test]
+    fn transcript_keeps_first_and_latest_user_anchors_and_recent_tools() {
+        let mut entries = vec![ReviewEntry {
+            kind: ReviewEntryKind::User,
+            text: "FIRST".to_string(),
+        }];
+        for index in 0..20 {
+            entries.push(ReviewEntry {
+                kind: ReviewEntryKind::User,
+                text: format!("middle-{index}-{}", "x".repeat(8_000)),
+            });
+        }
+        entries.push(ReviewEntry {
+            kind: ReviewEntryKind::Tool,
+            text: "RECENT_TOOL".to_string(),
+        });
+        entries.push(ReviewEntry {
+            kind: ReviewEntryKind::User,
+            text: "LATEST".to_string(),
+        });
+
+        let rendered = render_entries(&entries);
+        assert!(rendered.contains("FIRST"));
+        assert!(rendered.contains("LATEST"));
+        assert!(rendered.contains("RECENT_TOOL"));
+        assert!(rendered.contains("Some older review entries were omitted"));
+    }
+
+    #[test]
+    fn transcript_preserves_repeated_user_turns() {
+        let client = json!({
+            "input": [
+                {"role":"user","content":"repeat me"},
+                {"role":"user","content":"repeat me"}
+            ]
+        });
+
+        let transcript = ReviewTranscript::codex(client.to_string().as_bytes(), b"{}").render();
+        assert_eq!(transcript.matches("repeat me").count(), 2);
+    }
+
+    #[test]
+    fn prompt_cache_key_is_stable_and_policy_scoped() {
+        let schema = json!({"type":"object"});
+        let first = review_prompt_cache_key(
+            StructuredReviewKind::KiroThinkingGuard,
+            "prompt",
+            "schema",
+            &schema,
+        );
+        let second = review_prompt_cache_key(
+            StructuredReviewKind::KiroThinkingGuard,
+            "prompt",
+            "schema",
+            &schema,
+        );
+        let codex = review_prompt_cache_key(
+            StructuredReviewKind::CodexContent,
+            "prompt",
+            "schema",
+            &schema,
+        );
+        assert_eq!(first, second);
+        assert_ne!(first, codex);
+    }
+
+    #[test]
+    fn review_key_usability_only_requires_active_codex_secret() {
+        assert!(review_key_fields_are_usable(KEY_STATUS_ACTIVE, PROVIDER_CODEX, "secret"));
+        assert!(!review_key_fields_are_usable("disabled", PROVIDER_CODEX, "secret"));
+        assert!(!review_key_fields_are_usable(KEY_STATUS_ACTIVE, "kiro", "secret"));
+        assert!(!review_key_fields_are_usable(KEY_STATUS_ACTIVE, PROVIDER_CODEX, "  "));
+    }
+
+    #[test]
+    fn nested_usage_records_selected_option_and_rationale() {
+        let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+        meta.structured_review_context = Some(StructuredReviewContext {
+            kind: StructuredReviewKind::CodexContent,
+            review_id: "review-usage".to_string(),
+            source_key_id: "source-key".to_string(),
+            prompt_cache_key: "llm-access-review:codex_content:test".to_string(),
+            matched_keywords: vec!["kernel exploitation".to_string()],
+            matched_categories: vec!["cyber".to_string()],
+            matched_context: Some("example context".to_string()),
+            usage_recorded: Arc::new(AtomicBool::new(false)),
+        });
+        meta.routing_diagnostics_json = Some(
+            json!({
+                "special_request_type": "codex_content_review",
+                "review_id": "review-usage"
+            })
+            .to_string(),
+        );
+        let response = json!({
+            "output": [{"content": [{
+                "type": "output_text",
+                "text": "{\"outcome\":\"block\",\"risk_level\":\"high\",\"rationale\":\"Actionable harmful intent.\"}"
+            }]}]
+        });
+
+        capture_review_usage_decision(&mut meta, &response);
+
+        let diagnostics: Value = serde_json::from_str(
+            meta.routing_diagnostics_json
+                .as_deref()
+                .expect("routing diagnostics"),
+        )
+        .expect("diagnostics JSON");
+        assert_eq!(diagnostics["review_outcome"], "block");
+        assert_eq!(diagnostics["review_action"], "block");
+        assert_eq!(diagnostics["review_risk_level"], "high");
+        assert_eq!(diagnostics["review_rationale"], "Actionable harmful intent.");
+    }
+}

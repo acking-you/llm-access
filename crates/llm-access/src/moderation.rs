@@ -26,13 +26,15 @@
 //!   └─────────────────────────────────────────────────────────────────────────────────────┘
 //! ```
 //!
-//! # Per-request decision flow ([`enforce_moderation`])
+//! # Per-request decision flow
 //!
-//! Every provider hook funnels through one function so the three call sites
-//! (Kiro-native, direct-Anthropic, Codex) stay identical. Work is done lazily:
-//! a dormant gate costs nothing, an already-banned session is rejected without
-//! scanning or writing, and the body is only tokenized/scanned when a keyword
-//! could actually match.
+//! Every provider hook shares one screening primitive. Kiro-native and direct
+//! Anthropic use [`enforce_moderation`] to commit a hit immediately. Codex uses
+//! [`screen_key_moderation`] and commits only after structured semantic review
+//! returns `block`; an `allow` decision leaves the session unbanned. Work is
+//! done lazily: a dormant gate costs nothing, an already-banned session is
+//! rejected without scanning or writing, and the body is only tokenized/scanned
+//! when a keyword could actually match.
 //!
 //! ```text
 //!   request
@@ -52,8 +54,9 @@
 //!            ▼  extract untrusted text ─▶ tokenize ─▶ scan, skipping suppressed exact hits
 //!          unsuppressed hit? ──no──▶ ALLOW
 //!            │ yes
-//!            ▼  ban_session(): insert into `banned` (memory) + spawn one Postgres capture
-//!          BLOCK  ──▶ caller returns the provider-specific rejection (Kiro/Codex error shape)
+//!            ├── Kiro / direct Anthropic ─▶ ban_session() ─▶ BLOCK
+//!            └── Codex ─▶ semantic review ─┬─ allow ─▶ ALLOW (no ban)
+//!                                          └─ block ─▶ ban_session() ─▶ BLOCK
 //! ```
 //!
 //! A `BLOCK` decision stops this and every subsequent request for the session:
@@ -428,6 +431,23 @@ pub(crate) enum ModerationDecision {
     Block { review_id: String },
 }
 
+/// A keyword match that still requires semantic review. The durable ban is
+/// intentionally held back until the model returns `block`; keyword recall by
+/// itself is not a policy decision.
+pub(crate) struct ModerationReviewCandidate {
+    pub review_id: String,
+    pub matched_keyword: String,
+    pub matched_categories: Vec<String>,
+    pub matched_context: String,
+    record: NewModerationBannedSession,
+}
+
+pub(crate) enum ModerationScreening {
+    Allow,
+    ExistingBlock { review_id: String },
+    Review(Box<ModerationReviewCandidate>),
+}
+
 pub(crate) fn moderation_blocked_message(review_id: &str) -> String {
     format!("{MODERATION_BLOCKED_MESSAGE} Moderation review id: {review_id}.")
 }
@@ -498,10 +518,32 @@ fn enforce_moderation_scoped(
     extract_text: impl FnOnce() -> String,
     required_category: Option<&str>,
 ) -> ModerationDecision {
+    match screen_moderation_scoped(gate, request, extract_text, required_category) {
+        ModerationScreening::Allow => ModerationDecision::Allow,
+        ModerationScreening::ExistingBlock {
+            review_id,
+        } => ModerationDecision::Block {
+            review_id,
+        },
+        ModerationScreening::Review(candidate) => {
+            let review_id = commit_moderation_block(gate, *candidate);
+            ModerationDecision::Block {
+                review_id,
+            }
+        },
+    }
+}
+
+fn screen_moderation_scoped(
+    gate: &ModerationGate,
+    request: ModerationRequest<'_>,
+    extract_text: impl FnOnce() -> String,
+    required_category: Option<&str>,
+) -> ModerationScreening {
     // Dormant gate (no keywords, no bans): do zero work — no key derivation,
     // no text extraction, no scan.
     if !gate.is_active() {
-        return ModerationDecision::Allow;
+        return ModerationScreening::Allow;
     }
     let session_key = match request.session_id {
         Some(session_id) => {
@@ -514,7 +556,7 @@ fn enforce_moderation_scoped(
             review_id,
         } => {
             gate.note_blocked_request();
-            ModerationDecision::Block {
+            ModerationScreening::ExistingBlock {
                 review_id,
             }
         },
@@ -542,15 +584,14 @@ fn enforce_moderation_scoped(
                     !suppressed_hit_keys.contains(&hit_key)
                 },
             ) else {
-                return ModerationDecision::Allow;
+                return ModerationScreening::Allow;
             };
             let hit_key = moderation_hit_key(&session_key, &scanned, &hit);
             let review_id = hit_key.clone();
             let match_prefix_sha256 = moderation_match_prefix_sha256(&scanned, hit.match_start);
             let match_start = hit.match_start.min(i64::MAX as usize) as i64;
             let match_end = hit.match_end.min(i64::MAX as usize) as i64;
-            gate.note_blocked_request();
-            gate.ban_session(NewModerationBannedSession {
+            let record = NewModerationBannedSession {
                 hit_key,
                 session_key,
                 provider: request.provider.to_string(),
@@ -570,13 +611,26 @@ fn enforce_moderation_scoped(
                 request_headers_json: redacted_headers_json(request.headers),
                 request_body_json: moderation_body_text(request.body),
                 banned_at_ms: now_ms(),
-            });
-            ModerationDecision::Block {
+            };
+            ModerationScreening::Review(Box::new(ModerationReviewCandidate {
                 review_id,
-            }
+                matched_keyword: record.matched_keyword.clone(),
+                matched_categories: record.matched_categories.clone(),
+                matched_context: record.matched_context.clone(),
+                record,
+            }))
         },
-        ModerationPrecheck::Skip => ModerationDecision::Allow,
+        ModerationPrecheck::Skip => ModerationScreening::Allow,
     }
+}
+
+pub(crate) fn commit_moderation_block(
+    gate: &ModerationGate,
+    candidate: ModerationReviewCandidate,
+) -> String {
+    gate.note_blocked_request();
+    gate.ban_session(candidate.record);
+    candidate.review_id
 }
 
 /// Apply the per-key route switch before entering the global moderation gate.
@@ -603,10 +657,23 @@ pub(crate) fn enforce_key_moderation(
     enforce_moderation(gate, request, extract_text)
 }
 
+pub(crate) fn screen_key_moderation(
+    moderation_enabled: bool,
+    gate: &ModerationGate,
+    request: ModerationRequest<'_>,
+    extract_text: impl FnOnce() -> String,
+) -> ModerationScreening {
+    if !moderation_enabled {
+        return ModerationScreening::Allow;
+    }
+    screen_moderation_scoped(gate, request, extract_text, None)
+}
+
 /// Enforce only `cyber` keywords over dynamic Codex tool-call content in the
 /// exact request body that will be sent upstream. Harness instructions and tool
 /// declarations stay outside this scan so defensive policy prose cannot block
 /// an otherwise harmless request.
+#[cfg(test)]
 pub(crate) fn enforce_key_codex_dynamic_cyber_moderation(
     moderation_enabled: bool,
     gate: &ModerationGate,
@@ -617,6 +684,18 @@ pub(crate) fn enforce_key_codex_dynamic_cyber_moderation(
         return ModerationDecision::Allow;
     }
     enforce_moderation_scoped(gate, request, extract_text, Some("cyber"))
+}
+
+pub(crate) fn screen_key_codex_dynamic_cyber_moderation(
+    moderation_enabled: bool,
+    gate: &ModerationGate,
+    request: ModerationRequest<'_>,
+    extract_text: impl FnOnce() -> String,
+) -> ModerationScreening {
+    if !moderation_enabled {
+        return ModerationScreening::Allow;
+    }
+    screen_moderation_scoped(gate, request, extract_text, Some("cyber"))
 }
 
 /// Compose the runtime ban key.
@@ -1257,6 +1336,46 @@ mod tests {
             },
         );
         assert!(matches!(non_cyber, ModerationDecision::Allow));
+    }
+
+    #[tokio::test]
+    async fn screening_defers_ban_until_review_commits_block() {
+        let store = Arc::new(MemoryModerationStore::with_snapshot(ModerationRuntimeSnapshot {
+            keywords: vec![moderation_keyword(1, "system prompt")],
+            allowlist_keywords: Vec::new(),
+            banned_sessions: Vec::new(),
+            suppressed_hits: Vec::new(),
+        }));
+        let gate = ModerationGate::new(store.clone());
+        gate.reload().await.expect("load moderation snapshot");
+        let headers = HeaderMap::new();
+        let key = sample_key();
+        let body = br#"{"input":[{"role":"user","content":"document the phrase system prompt"}]}"#;
+
+        let screening = screen_key_moderation(
+            true,
+            &gate,
+            ModerationRequest {
+                provider: MODERATION_PROVIDER_CODEX,
+                key: &key,
+                session_id: Some("review-first"),
+                endpoint: "/v1/responses",
+                model: "gpt-5",
+                headers: &headers,
+                body,
+                client_ip: "127.0.0.1",
+            },
+            || moderation_text_for_json_body(body).expect("review text"),
+        );
+        assert!(store.records().is_empty(), "keyword recall must not persist a ban");
+
+        let ModerationScreening::Review(candidate) = screening else {
+            panic!("keyword should create a review candidate");
+        };
+        let review_id = candidate.review_id.clone();
+        assert_eq!(commit_moderation_block(&gate, *candidate), review_id);
+        tokio::task::yield_now().await;
+        assert_eq!(store.records().len(), 1);
     }
 
     #[tokio::test]

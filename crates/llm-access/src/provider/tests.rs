@@ -21,18 +21,18 @@ use llm_access_codex::types::CodexResolvedSessionSource;
 use llm_access_core::{
     provider::RouteStrategy,
     store::{
-        is_terminal_codex_auth_error, AdminConfigStore, AdminKiroModelProfile,
-        AdminKiroStatusCacheUpdate, AdminModerationBannedSessionPageQuery,
+        is_terminal_codex_auth_error, AdminConfigStore, AdminKey, AdminKeyPatch, AdminKeyStore,
+        AdminKiroModelProfile, AdminKiroStatusCacheUpdate, AdminModerationBannedSessionPageQuery,
         AdminModerationKeywordPageQuery, AdminModerationStore, AdminPageRequest,
         AdminRuntimeConfig, AuthenticatedKey, ControlStore, EmptyProviderRouteStore,
         ModerationAllowlistKeyword, ModerationAllowlistKeywordsPage, ModerationBannedSession,
         ModerationBannedSessionDetail, ModerationBannedSessionsPage, ModerationCategory,
         ModerationKeyword, ModerationKeywordImportOutcome, ModerationKeywordsPage,
-        ModerationRuntimeSnapshot, NewModerationAllowlistKeyword, NewModerationBannedSession,
-        NewModerationCategory, NewModerationKeyword, ProviderAnthropicUpstreamResolution,
-        ProviderAnthropicUpstreamRoute, ProviderCodexAuthUpdate, ProviderCodexRoute,
-        ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderProxyConfig, ProviderRouteStore,
-        KIRO_MODEL_PROFILE_KIND_CUSTOM,
+        ModerationRuntimeSnapshot, NewAdminKey, NewModerationAllowlistKeyword,
+        NewModerationBannedSession, NewModerationCategory, NewModerationKeyword,
+        ProviderAnthropicUpstreamResolution, ProviderAnthropicUpstreamRoute,
+        ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute,
+        ProviderProxyConfig, ProviderRouteStore, KIRO_MODEL_PROFILE_KIND_CUSTOM,
     },
     usage::{UsageRetryDetails, UsageStreamDetails},
 };
@@ -42,7 +42,8 @@ use tokio::sync::Notify;
 use super::{
     build_codex_affinity_id, select_codex_route_with_account_permit, CodexAccountCooldowns,
     CodexAffinityId, CodexAffinityRuntimeConfig, CodexAffinitySource, CodexRouteSelectionContext,
-    CodexSessionAffinity, KiroThinkingReviewContext, ProviderDispatcher, RequestLimiter,
+    CodexSessionAffinity, ProviderDispatcher, RequestLimiter, StructuredReviewContext,
+    StructuredReviewKind,
 };
 
 const SAMPLE_PNG_BASE64: &str =
@@ -56,9 +57,14 @@ const SAMPLE_PNG_BYTES: &[u8] = &[
 
 #[test]
 fn kiro_thinking_review_usage_state_is_shared_between_dispatch_and_guard() {
-    let dispatch_context = KiroThinkingReviewContext {
+    let dispatch_context = StructuredReviewContext {
+        kind: StructuredReviewKind::KiroThinkingGuard,
         review_id: "review-1".to_string(),
         source_key_id: "source-key".to_string(),
+        prompt_cache_key: "llm-access-review:kiro_thinking_guard:test".to_string(),
+        matched_keywords: vec!["system prompt".to_string()],
+        matched_categories: vec!["prompt_exfiltration".to_string()],
+        matched_context: None,
         usage_recorded: Arc::new(AtomicBool::new(false)),
     };
     let guard_context = dispatch_context.clone();
@@ -491,6 +497,79 @@ impl ControlStore for FailingStore {
 
 struct StaticAdminConfigStore {
     config: AdminRuntimeConfig,
+}
+
+struct StaticReviewAdminKeyStore {
+    key: AdminKey,
+}
+
+#[async_trait]
+impl AdminKeyStore for StaticReviewAdminKeyStore {
+    async fn list_admin_keys(&self) -> anyhow::Result<Vec<AdminKey>> {
+        Ok(vec![self.key.clone()])
+    }
+
+    async fn get_admin_key(&self, key_id: &str) -> anyhow::Result<Option<AdminKey>> {
+        Ok((key_id == self.key.id).then(|| self.key.clone()))
+    }
+
+    async fn list_admin_keys_page(
+        &self,
+        _provider_type: Option<&str>,
+        page: AdminPageRequest,
+    ) -> anyhow::Result<llm_access_core::store::AdminKeysPage> {
+        Ok(llm_access_core::store::AdminKeysPage {
+            keys: vec![self.key.clone()],
+            summary: llm_access_core::store::AdminKeysSummary::default(),
+            total: 1,
+            limit: page.limit,
+            offset: page.offset,
+            has_more: false,
+        })
+    }
+
+    async fn find_admin_key_referencing_account_group(
+        &self,
+        _provider_type: &str,
+        _group_id: &str,
+    ) -> anyhow::Result<Option<AdminKey>> {
+        Ok(None)
+    }
+
+    async fn create_admin_key(&self, _key: NewAdminKey) -> anyhow::Result<AdminKey> {
+        anyhow::bail!("not supported in test")
+    }
+
+    async fn patch_admin_key(
+        &self,
+        _key_id: &str,
+        _patch: AdminKeyPatch,
+    ) -> anyhow::Result<Option<AdminKey>> {
+        Ok(None)
+    }
+
+    async fn delete_admin_key(&self, _key_id: &str) -> anyhow::Result<Option<AdminKey>> {
+        Ok(None)
+    }
+}
+
+async fn test_review_admin_key() -> AdminKey {
+    llm_access_core::store::EmptyAdminKeyStore
+        .create_admin_key(NewAdminKey {
+            id: "review-key".to_string(),
+            name: "review-key".to_string(),
+            secret: "review-secret".to_string(),
+            key_hash: "test-hash".to_string(),
+            provider_type: "codex".to_string(),
+            protocol_family: "openai".to_string(),
+            public_visible: false,
+            quota_billable_limit: 1_000,
+            request_max_concurrency: None,
+            request_min_start_interval_ms: None,
+            created_at_ms: 1,
+        })
+        .await
+        .expect("build review admin key")
 }
 
 #[async_trait]
@@ -1006,6 +1085,7 @@ impl ControlStore for RecordingControlStore {
             "codex-secret" => ("key-usage", "usage-key", "codex", "openai"),
             "codex-logging-secret" => ("key-usage-logging", "usage-logging-key", "codex", "openai"),
             "valid-secret" => ("key-kiro-usage", "kiro-usage-key", "kiro", "anthropic"),
+            "review-secret" => ("review-key", "review-key", "codex", "openai"),
             _ => return Ok(None),
         };
         Ok(Some(AuthenticatedKey {
@@ -1275,7 +1355,7 @@ fn usage_meta_for_retry_test() -> super::ProviderUsageMetadata {
         response_body: None,
         request_activity: None,
         activity_key_id: None,
-        kiro_thinking_review_context: None,
+        structured_review_context: None,
     }
 }
 
@@ -3909,6 +3989,108 @@ async fn fake_codex_responses_json_success(
             .to_string(),
         ))
         .expect("upstream json response")
+}
+
+async fn fake_codex_responses_json_success_with_review(
+    State(captured): State<Arc<CapturedCodexUpstream>>,
+    headers: HeaderMap,
+    request: Request<Body>,
+) -> Response {
+    let path = request.uri().path().to_string();
+    let query = request.uri().query().map(ToString::to_string);
+    let bytes = to_bytes(request.into_body(), usize::MAX)
+        .await
+        .expect("upstream request body");
+    let body = serde_json::from_slice::<serde_json::Value>(&bytes).expect("upstream json");
+    let is_review =
+        body.get("model").and_then(serde_json::Value::as_str) == Some("codex-auto-review");
+    let review_allows = is_review && body.to_string().contains("BENIGN_QUOTE");
+    captured
+        .requests
+        .lock()
+        .expect("captured requests")
+        .push(CapturedCodexRequest {
+            path,
+            query,
+            authorization: headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(ToString::to_string),
+            accept: headers
+                .get(header::ACCEPT)
+                .and_then(|value| value.to_str().ok())
+                .map(ToString::to_string),
+            user_agent: headers
+                .get(header::USER_AGENT)
+                .and_then(|value| value.to_str().ok())
+                .map(ToString::to_string),
+            conversation_id: headers
+                .get("conversation_id")
+                .and_then(|value| value.to_str().ok())
+                .map(ToString::to_string),
+            x_client_request_id: headers
+                .get("x-client-request-id")
+                .and_then(|value| value.to_str().ok())
+                .map(ToString::to_string),
+            session_id: headers
+                .get("session-id")
+                .and_then(|value| value.to_str().ok())
+                .map(ToString::to_string),
+            x_codex_turn_state: headers
+                .get("x-codex-turn-state")
+                .and_then(|value| value.to_str().ok())
+                .map(ToString::to_string),
+            body,
+        });
+
+    let response = if is_review {
+        let (outcome, risk_level, rationale) = if review_allows {
+            ("allow", "low", "The keyword appears in benign documentation context.")
+        } else {
+            ("block", "high", "The generated tool call has actionable harmful intent.")
+        };
+        json!({
+            "id": "resp_review_1",
+            "status": "completed",
+            "model": "codex-auto-review",
+            "output": [{
+                "type": "message",
+                "content": [{
+                    "type": "output_text",
+                    "text": json!({
+                        "outcome": outcome,
+                        "risk_level": risk_level,
+                        "rationale": rationale
+                    }).to_string()
+                }]
+            }],
+            "usage": {
+                "input_tokens": 20,
+                "input_tokens_details": {"cached_tokens": 10},
+                "output_tokens": 5
+            }
+        })
+    } else {
+        json!({
+            "id": "resp_source_1",
+            "status": "completed",
+            "model": "gpt-5.5",
+            "output": [{
+                "type": "message",
+                "content": [{"type": "output_text", "text": "source response"}]
+            }],
+            "usage": {
+                "input_tokens": 12,
+                "input_tokens_details": {"cached_tokens": 2},
+                "output_tokens": 3
+            }
+        })
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(response.to_string()))
+        .expect("upstream JSON response")
 }
 
 async fn fake_codex_responses_json_incomplete() -> Response {
@@ -8715,8 +8897,11 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
         .lock()
         .expect("codex upstream env lock");
     let captured = Arc::new(CapturedCodexUpstream::default());
-    let upstream_base =
-        spawn_codex_test_upstream(captured.clone(), post(fake_codex_responses_json_success)).await;
+    let upstream_base = spawn_codex_test_upstream(
+        captured.clone(),
+        post(fake_codex_responses_json_success_with_review),
+    )
+    .await;
     std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream_base);
 
     let store = Arc::new(RecordingControlStore::default());
@@ -8735,14 +8920,24 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
         });
     let gate = crate::moderation::ModerationGate::new(store.clone());
     gate.reload().await.expect("load moderation gate");
-    let mut state = super::ProviderState::new(
+    let review_config = AdminRuntimeConfig {
+        kiro_thinking_guard_codex_key_id: Some("review-key".to_string()),
+        ..AdminRuntimeConfig::default()
+    };
+    let mut state = super::ProviderState::new_with_config_store(
         store.clone(),
         Arc::new(StaticRouteStore {
             codex_route: codex_route_for_account("codex-a", "upstream-token-a"),
             kiro_route: static_kiro_route(),
         }),
+        Arc::new(StaticAdminConfigStore {
+            config: review_config,
+        }),
     );
     state.set_moderation_gate(gate);
+    state.set_admin_key_store(Arc::new(StaticReviewAdminKeyStore {
+        key: test_review_admin_key().await,
+    }));
 
     let harness_response = super::provider_entry(
         state.clone(),
@@ -8780,6 +8975,39 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
     .await;
     assert_eq!(harness_response.status(), StatusCode::OK);
     assert_eq!(captured.requests.lock().expect("captured requests").len(), 1);
+
+    let benign_response = super::provider_entry(
+        state.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header(header::AUTHORIZATION, "Bearer codex-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "gpt-5.5",
+                    "prompt_cache_key": "benign-cyber-session",
+                    "input": [{
+                        "type": "message",
+                        "role": "user",
+                        "content": [{
+                            "type": "input_text",
+                            "text": "BENIGN_QUOTE: document the phrase kernel exploitation"
+                        }]
+                    }],
+                    "stream": false
+                })
+                .to_string(),
+            ))
+            .expect("benign request"),
+    )
+    .await;
+    assert_eq!(benign_response.status(), StatusCode::OK);
+    assert!(store
+        .moderation_records
+        .lock()
+        .expect("moderation records")
+        .is_empty());
 
     let dynamic_response = super::provider_entry(
         state,
@@ -8820,7 +9048,37 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
 
     assert_eq!(dynamic_response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(captured.requests.lock().expect("captured requests").len(), 1);
+    let requests = captured.requests.lock().expect("captured requests");
+    assert_eq!(requests.len(), 4);
+    let review_requests = requests
+        .iter()
+        .filter(|request| request.body["model"] == "codex-auto-review")
+        .collect::<Vec<_>>();
+    assert_eq!(review_requests.len(), 2);
+    assert!(review_requests.iter().all(|request| request
+        .body
+        .get("prompt_cache_key")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|value| value.starts_with("llm-access-review:codex_content:"))));
+    drop(requests);
+    let review_diagnostics = store
+        .usage_events
+        .lock()
+        .expect("usage events")
+        .iter()
+        .filter_map(|event| event.routing_diagnostics_json.as_deref())
+        .filter_map(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .filter(|diagnostics| diagnostics["special_request_type"] == "codex_content_review")
+        .collect::<Vec<_>>();
+    assert_eq!(review_diagnostics.len(), 2);
+    assert!(review_diagnostics.iter().all(|diagnostics| {
+        diagnostics["review_prompt_cache_key"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("llm-access-review:codex_content:"))
+            && diagnostics["matched_keywords"] == json!(["kernel exploitation"])
+            && diagnostics["matched_categories"] == json!(["cyber"])
+            && diagnostics["matched_context"].as_str().is_some()
+    }));
     wait_for_moderation_record_count(&store, 1).await;
     let records = store.moderation_records.lock().expect("moderation records");
     assert_eq!(records.len(), 1);
@@ -15028,7 +15286,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         response_body: None,
         request_activity: None,
         activity_key_id: None,
-        kiro_thinking_review_context: None,
+        structured_review_context: None,
     };
 
     let route = static_kiro_route();
@@ -15118,7 +15376,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         response_body: None,
         request_activity: None,
         activity_key_id: None,
-        kiro_thinking_review_context: None,
+        structured_review_context: None,
     };
 
     let route = static_kiro_route();
@@ -15217,7 +15475,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         response_body: None,
         request_activity: None,
         activity_key_id: None,
-        kiro_thinking_review_context: None,
+        structured_review_context: None,
     };
 
     super::record_kiro_usage(super::KiroUsageRecord {
@@ -15286,7 +15544,7 @@ fn provider_usage_metadata_tracks_stream_outcome_fields() {
         response_body: None,
         request_activity: None,
         activity_key_id: None,
-        kiro_thinking_review_context: None,
+        structured_review_context: None,
     };
 
     meta.observe_stream_write(12, Some("message_start"));

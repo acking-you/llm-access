@@ -1250,6 +1250,44 @@ html.console-sidebar-collapsed {
 .console-setting > span { font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
 .console-setting > small { color: var(--muted-foreground); font-size: 12px; line-height: 1.45; }
 
+.console-review-overview {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.console-review-overview-head {
+  align-items: flex-start;
+  display: flex;
+  gap: 16px;
+  justify-content: space-between;
+}
+
+.console-review-overview-head > div { display: flex; flex-direction: column; gap: 5px; }
+.console-review-overview-head strong { font-size: 14px; }
+.console-review-overview-head span { color: var(--muted-foreground); font-size: 12px; line-height: 1.5; }
+.console-review-overview-head > span { color: var(--info); font-family: var(--mono); font-weight: 650; text-align: right; }
+
+.console-review-policy-list {
+  border-bottom: 1px solid var(--border);
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.console-review-policy-list section { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px 14px 0; }
+.console-review-policy-list section + section { border-left: 1px solid var(--border); padding-left: 16px; }
+.console-review-policy-list span { color: var(--muted-foreground); font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+.console-review-policy-list strong { font-size: 13px; }
+.console-review-policy-list p { color: var(--muted-foreground); font-size: 12px; line-height: 1.5; margin: 0; }
+.console-review-policy-list a { color: var(--info); font-size: 12px; font-weight: 600; margin-top: 2px; text-decoration: none; }
+.console-review-policy-list a:hover { text-decoration: underline; }
+
+.console-review-pipeline { align-items: center; display: flex; gap: 10px; }
+.console-review-pipeline span { align-items: center; display: inline-flex; font-size: 12px; gap: 6px; }
+.console-review-pipeline b { align-items: center; background: var(--pending-soft); border-radius: 999px; color: var(--info); display: inline-flex; font-family: var(--mono); height: 22px; justify-content: center; width: 22px; }
+.console-review-pipeline i { color: var(--muted-foreground); font-style: normal; }
+
 .console-thinking-guard-intro {
   display: flex;
   flex-direction: column;
@@ -2556,6 +2594,85 @@ html.console-sidebar-collapsed {
 
 .console-usage-section:last-child { border-bottom: 0; }
 
+.console-review-detail {
+  border-left: 3px solid var(--info);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.console-review-detail.success { border-left-color: var(--success); }
+.console-review-detail.warning { border-left-color: var(--warning); }
+.console-review-detail.danger { border-left-color: var(--destructive); }
+
+.console-review-detail-head {
+  align-items: flex-start;
+  display: flex;
+  gap: 16px;
+  justify-content: space-between;
+}
+
+.console-review-detail-head > div > span {
+  color: var(--muted-foreground);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.console-review-detail-head h3 { font-size: 14px; margin: 4px 0; }
+.console-review-detail-head p { color: var(--muted-foreground); font-size: 12px; line-height: 1.5; margin: 0; }
+
+.console-review-flow {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.console-review-flow > span {
+  border-top: 2px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 14px 12px 0 0;
+  position: relative;
+}
+
+.console-review-flow > span::before {
+  background: var(--card);
+  border: 2px solid var(--border);
+  border-radius: 999px;
+  content: "";
+  height: 8px;
+  left: 0;
+  position: absolute;
+  top: -5px;
+  width: 8px;
+}
+
+.console-review-flow > span.done { border-top-color: color-mix(in oklch, var(--success) 55%, var(--border)); }
+.console-review-flow > span.done::before { background: var(--success); border-color: var(--success); }
+.console-review-flow > span.failed { border-top-color: color-mix(in oklch, var(--destructive) 55%, var(--border)); }
+.console-review-flow > span.failed::before { background: var(--destructive); border-color: var(--destructive); }
+.console-review-flow i { display: none; }
+.console-review-flow b { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.console-review-flow small { color: var(--muted-foreground); font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
+
+.console-review-rationale,
+.console-review-failure {
+  border-left: 2px solid var(--info);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 3px 0 3px 12px;
+}
+
+.console-review-rationale strong,
+.console-review-failure strong { font-size: 12px; }
+.console-review-rationale p,
+.console-review-failure span { font-size: 12px; line-height: 1.55; margin: 0; overflow-wrap: anywhere; }
+.console-review-failure { border-left-color: var(--destructive); }
+.console-review-failure strong { color: var(--destructive); }
+
 .console-timing-list {
   display: flex;
   flex-direction: column;
@@ -3012,6 +3129,7 @@ html.console-sidebar-collapsed {
   .console-toolbar-fields { margin-left: 0; }
   .console-search { min-width: 100%; }
   .console-usage-compact-field { flex-basis: calc(50% - 8px); }
+  .console-review-flow { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 18px; }
 }
 
 @media (max-width: 560px) {
@@ -3055,6 +3173,13 @@ html.console-sidebar-collapsed {
   .console-settings-grid,
   .console-thinking-guard-grid,
   .console-check-grid { grid-template-columns: 1fr; }
+  .console-review-overview-head { flex-direction: column; }
+  .console-review-overview-head > span { text-align: left; }
+  .console-review-policy-list { grid-template-columns: 1fr; }
+  .console-review-policy-list section { padding: 13px 0; }
+  .console-review-policy-list section + section { border-left: 0; border-top: 1px solid var(--border); padding-left: 0; }
+  .console-review-pipeline { align-items: flex-start; flex-direction: column; }
+  .console-review-pipeline i { display: none; }
   .console-setting.wide { grid-column: auto; }
   .console-kv-grid { grid-template-columns: 1fr; }
   .console-kv-grid > div:nth-child(even) { border-left: 0; padding-left: 0; }
@@ -3088,6 +3213,9 @@ html.console-sidebar-collapsed {
   .console-date-time-panel > button { margin-top: 10px; }
   .console-date-range-presets { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .console-usage-section { padding: 13px; }
+  .console-review-detail-head { align-items: stretch; flex-direction: column; }
+  .console-review-detail-head .console-pill { align-self: flex-start; }
+  .console-review-flow { grid-template-columns: 1fr; }
   .console-timing-list > div { grid-template-columns: 88px minmax(64px, 1fr) 84px; }
 }
 

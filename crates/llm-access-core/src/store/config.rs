@@ -156,13 +156,13 @@ pub struct AdminRuntimeConfig {
     pub kiro_cache_snapshot_max_tokens: u64,
     /// Snapshot anchor-entry cap (0 = follow the live anchor budget).
     pub kiro_cache_snapshot_max_anchor_entries: u64,
-    /// Dedicated Codex API key used for Kiro thinking-guard reviews.
+    /// Dedicated Codex API key shared by structured policy-review adapters.
     #[serde(default)]
     pub kiro_thinking_guard_codex_key_id: Option<String>,
     /// Classified phrases which trigger Kiro thinking-guard review.
     #[serde(default = "default_kiro_thinking_guard_keywords")]
     pub kiro_thinking_guard_keywords: BTreeMap<String, Vec<String>>,
-    /// Maximum duration allowed for one Codex review request.
+    /// Maximum duration allowed for one structured Codex review request.
     #[serde(default = "default_kiro_thinking_guard_timeout_ms")]
     pub kiro_thinking_guard_timeout_ms: u64,
     /// Chinese identity response template.
