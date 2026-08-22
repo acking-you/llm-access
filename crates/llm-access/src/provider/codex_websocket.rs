@@ -51,7 +51,7 @@ use super::{
         codex_upstream_base_url, codex_websocket_upstream_headers, compute_codex_upstream_url,
         load_codex_dispatch_runtime_config,
     },
-    codex_content_review::{apply_codex_content_review, CodexContentGate},
+    codex_content_review::{apply_codex_content_review, CodexContentGate, CodexContentReviewInput},
     codex_dispatch::{codex_status_for_error_class, maybe_record_codex_upstream_policy_ban},
     codex_sse::{missing_codex_usage, record_codex_usage},
     codex_upstream_error::classify_codex_sse_event_failure,
@@ -1385,6 +1385,15 @@ async fn websocket_content_review(
         .resolved_session_id
         .as_deref()
         .or(prepared.upstream_session_id.as_deref());
+    let parent_thread_id = llm_access_codex::request::resolve_codex_thread_id(headers)
+        .or_else(|| session_id.map(ToString::to_string));
+    let source_identity =
+        session_id
+            .zip(parent_thread_id.as_deref())
+            .map(|(session_id, parent_thread_id)| super::structured_review::ReviewSourceIdentity {
+                session_id,
+                parent_thread_id,
+            });
     if let ModerationDecision::Block {
         review_id,
     } = enforce_existing_moderation_ban(
@@ -1419,9 +1428,12 @@ async fn websocket_content_review(
         ordinary,
         gate,
         key,
-        body,
-        &prepared.request_body,
-        Some(&route.account_name),
+        CodexContentReviewInput {
+            client_body: body,
+            normalized_body: &prepared.request_body,
+            source_identity,
+            excluded_codex_account_name: Some(&route.account_name),
+        },
         deps,
     )
     .await;
@@ -1450,9 +1462,12 @@ async fn websocket_content_review(
         dynamic,
         gate,
         key,
-        body,
-        &prepared.request_body,
-        Some(&route.account_name),
+        CodexContentReviewInput {
+            client_body: body,
+            normalized_body: &prepared.request_body,
+            source_identity,
+            excluded_codex_account_name: Some(&route.account_name),
+        },
         deps,
     )
     .await

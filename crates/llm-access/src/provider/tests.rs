@@ -61,7 +61,10 @@ fn kiro_thinking_review_usage_state_is_shared_between_dispatch_and_guard() {
         kind: StructuredReviewKind::KiroThinkingGuard,
         review_id: "review-1".to_string(),
         source_key_id: "source-key".to_string(),
-        prompt_cache_key: "llm-access-review:kiro_thinking_guard:test".to_string(),
+        source_session_id: "source-session".to_string(),
+        source_parent_thread_id: "source-thread".to_string(),
+        reviewer_thread_id: "reviewer-thread".to_string(),
+        prompt_cache_key: "guardian:source-thread".to_string(),
         matched_keywords: vec!["system prompt".to_string()],
         matched_categories: vec!["prompt_exfiltration".to_string()],
         matched_context: None,
@@ -100,7 +103,10 @@ async fn structured_review_excludes_the_account_held_by_a_source_websocket() {
         kind: StructuredReviewKind::CodexContent,
         review_id: "review-account-scope".to_string(),
         source_key_id: "source-key".to_string(),
-        prompt_cache_key: "llm-access-review:codex_content:test".to_string(),
+        source_session_id: "source-session".to_string(),
+        source_parent_thread_id: "source-thread".to_string(),
+        reviewer_thread_id: "reviewer-thread".to_string(),
+        prompt_cache_key: "guardian:source-thread".to_string(),
         matched_keywords: Vec::new(),
         matched_categories: Vec::new(),
         matched_context: None,
@@ -9188,23 +9194,25 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
         .filter(|request| request.body["model"] == "codex-auto-review")
         .collect::<Vec<_>>();
     assert_eq!(review_requests.len(), 2);
-    assert!(review_requests.iter().all(|request| request
-        .body
-        .get("prompt_cache_key")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|value| value.starts_with("llm-access-review:codex_content:"))));
-    assert_eq!(
-        review_requests[0].body["prompt_cache_key"],
-        review_requests[1].body["prompt_cache_key"]
-    );
-    assert!(review_requests.iter().all(|request| {
-        let cache_key = request.body["prompt_cache_key"].as_str();
-        request
-            .session_id
-            .as_deref()
-            .is_some_and(|session_id| !session_id.is_empty() && Some(session_id) != cache_key)
-    }));
+    assert_eq!(review_requests[0].body["prompt_cache_key"], "guardian:benign-cyber-session");
+    assert_eq!(review_requests[1].body["prompt_cache_key"], "guardian:dynamic-cyber-session");
+    assert_eq!(review_requests[0].session_id.as_deref(), Some("benign-cyber-session"));
+    assert_eq!(review_requests[1].session_id.as_deref(), Some("dynamic-cyber-session"));
     assert_ne!(review_requests[0].session_id, review_requests[1].session_id);
+    assert!(review_requests.iter().all(|request| request
+        .x_client_request_id
+        .as_deref()
+        .and_then(|thread_id| uuid::Uuid::parse_str(thread_id).ok())
+        .is_some_and(|thread_id| thread_id.get_version_num() == 7)));
+    assert!(review_requests.iter().all(|request| {
+        request.body["client_metadata"]["session_id"]
+            == request.session_id.as_deref().unwrap_or_default()
+            && request.body["client_metadata"]["thread_id"]
+                == request.x_client_request_id.as_deref().unwrap_or_default()
+            && request.body["client_metadata"]["x-openai-subagent"] == "guardian"
+            && request.body["client_metadata"]["x-codex-parent-thread-id"]
+                == request.session_id.as_deref().unwrap_or_default()
+    }));
     assert!(review_requests.iter().all(|request| {
         request.body["input"][1]["content"][0]["text"]
             .as_str()
@@ -9230,7 +9238,13 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
     assert!(review_diagnostics.iter().all(|diagnostics| {
         diagnostics["review_prompt_cache_key"]
             .as_str()
-            .is_some_and(|value| value.starts_with("llm-access-review:codex_content:"))
+            .is_some_and(|value| value.starts_with("guardian:"))
+            && diagnostics["review_session_id"].as_str().is_some()
+            && diagnostics["review_parent_thread_id"].as_str().is_some()
+            && diagnostics["review_thread_id"]
+                .as_str()
+                .and_then(|thread_id| uuid::Uuid::parse_str(thread_id).ok())
+                .is_some_and(|thread_id| thread_id.get_version_num() == 7)
             && diagnostics["matched_keywords"] == json!(["kernel exploitation"])
             && diagnostics["matched_categories"] == json!(["cyber"])
             && diagnostics["matched_context"].as_str().is_some()

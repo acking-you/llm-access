@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 use super::{
     structured_review::{
         record_synthetic_review_failure, run_structured_review, synthetic_review_failure_status,
-        ReviewFailure, ReviewSignals, ReviewTranscript, StructuredReviewPolicy,
-        StructuredReviewRequest,
+        ReviewFailure, ReviewSignals, ReviewSourceIdentity, ReviewTranscript,
+        StructuredReviewPolicy, StructuredReviewRequest,
     },
     ProviderDispatchDeps, StructuredReviewKind,
 };
@@ -193,13 +193,19 @@ pub(super) enum CodexContentGate {
     ReviewFailed { review_id: String, kind: &'static str, message: String, diagnostics: Value },
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CodexContentReviewInput<'a> {
+    pub client_body: &'a [u8],
+    pub normalized_body: &'a [u8],
+    pub source_identity: Option<ReviewSourceIdentity<'a>>,
+    pub excluded_codex_account_name: Option<&'a str>,
+}
+
 pub(super) async fn apply_codex_content_review(
     screening: ModerationScreening,
     gate: &ModerationGate,
     source_key: &AuthenticatedKey,
-    client_body: &[u8],
-    normalized_body: &[u8],
-    excluded_codex_account_name: Option<&str>,
+    input: CodexContentReviewInput<'_>,
     deps: &ProviderDispatchDeps,
 ) -> CodexContentGate {
     let candidate = match screening {
@@ -219,16 +225,7 @@ pub(super) async fn apply_codex_content_review(
         ModerationScreening::Review(candidate) => candidate,
     };
     let started = std::time::Instant::now();
-    match review_codex_content(
-        source_key,
-        &candidate,
-        client_body,
-        normalized_body,
-        excluded_codex_account_name,
-        deps,
-    )
-    .await
-    {
+    match review_codex_content(source_key, &candidate, input, deps).await {
         Ok(decision) => {
             let mut diagnostics = diagnostics_json(
                 &candidate,
@@ -303,9 +300,7 @@ pub(super) async fn apply_codex_content_review(
 async fn review_codex_content(
     source_key: &AuthenticatedKey,
     candidate: &ModerationReviewCandidate,
-    client_body: &[u8],
-    normalized_body: &[u8],
-    excluded_codex_account_name: Option<&str>,
+    input: CodexContentReviewInput<'_>,
     deps: &ProviderDispatchDeps,
 ) -> Result<CodexContentDecision, ReviewFailure> {
     let config = deps
@@ -326,18 +321,24 @@ async fn review_codex_content(
             message: err.to_string(),
             should_record_synthetic_usage: false,
         })?;
+    let source_identity = input.source_identity.ok_or_else(|| ReviewFailure {
+        kind: "review_source_identity_missing",
+        message: "Codex content review requires resolved source session and thread ids".to_string(),
+        should_record_synthetic_usage: false,
+    })?;
     run_structured_review(
         StructuredReviewRequest {
             review_id: &candidate.review_id,
             source_key,
-            transcript: ReviewTranscript::codex(client_body, normalized_body),
+            source_identity,
+            transcript: ReviewTranscript::codex(input.client_body, input.normalized_body),
             signals: ReviewSignals {
                 keywords: vec![candidate.matched_keyword.clone()],
                 categories: candidate.matched_categories.clone(),
                 category_definitions,
                 matched_context: Some(candidate.matched_context.clone()),
             },
-            excluded_codex_account_name,
+            excluded_codex_account_name: input.excluded_codex_account_name,
         },
         &CodexContentReviewPolicy,
         &config,

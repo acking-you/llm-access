@@ -47,6 +47,16 @@ pub fn resolve_codex_session(headers: &HeaderMap) -> Option<ResolvedCodexSession
     explicit_session(headers)
 }
 
+/// Resolve the concrete source thread independently from the root session.
+///
+/// Official Codex requests carry both values for subagents. Callers that spawn
+/// a Guardian child need the thread id for parent metadata and cache scoping,
+/// while continuing to send the root session id separately.
+pub fn resolve_codex_thread_id(headers: &HeaderMap) -> Option<String> {
+    first_header_value(headers, &["thread_id", "thread-id"])
+        .or_else(|| parse_codex_turn_metadata_header(headers).thread_id)
+}
+
 /// Reject unsafe explicit identity values before any upstream request.
 pub fn validate_codex_identity_headers(headers: &HeaderMap) -> CodexGatewayResult<()> {
     let session_id = validated_identity_header(headers, "session-id")?;
@@ -236,5 +246,6 @@ mod tests {
             ),
         );
         validate_codex_identity_headers(&headers).expect("matching official headers are valid");
+        assert_eq!(resolve_codex_thread_id(&headers).as_deref(), Some("thread-a"));
     }
 }

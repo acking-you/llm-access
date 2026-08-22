@@ -51,7 +51,7 @@ use super::{
         is_codex_invalid_encrypted_content_response, load_codex_dispatch_runtime_config,
         normalized_codex_gateway_path, retry_codex_without_encrypted_reasoning,
     },
-    codex_content_review::{apply_codex_content_review, CodexContentGate},
+    codex_content_review::{apply_codex_content_review, CodexContentGate, CodexContentReviewInput},
     codex_error_disposition::{codex_error_disposition, CodexErrorDisposition},
     codex_models::codex_openai_models_response,
     codex_session_rejection::CodexSessionRejectionEntry,
@@ -144,6 +144,9 @@ pub async fn dispatch_codex_proxy(
                 "special_request_type": context.kind.special_request_type(),
                 "review_id": context.review_id,
                 "source_key_id": context.source_key_id,
+                "review_session_id": context.source_session_id,
+                "review_parent_thread_id": context.source_parent_thread_id,
+                "review_thread_id": context.reviewer_thread_id,
                 "review_prompt_cache_key": context.prompt_cache_key,
                 "matched_keywords": context.matched_keywords,
                 "matched_categories": context.matched_categories,
@@ -327,11 +330,10 @@ pub async fn dispatch_codex_proxy(
         );
     }
     if let Some(context) = structured_review_context.as_ref() {
-        // CPA normally promotes prompt_cache_key to the upstream session id.
-        // Reviews deliberately split those identities: cache prefixes remain
-        // policy-stable, while upstream and local rejection state stay scoped
-        // to the individual review hit.
-        prepared.upstream_session_id = Some(context.review_id.clone());
+        // CPA normally promotes `prompt_cache_key` to the upstream session id.
+        // Guardian does not: descendants retain the root session id while
+        // carrying their own thread id and a parent-thread cache prefix.
+        prepared.upstream_session_id = Some(context.source_session_id.clone());
     }
     usage_meta.last_message_content = prepared.last_message_content.clone();
     if key.codex_full_request_logging_enabled {
@@ -360,11 +362,22 @@ pub async fn dispatch_codex_proxy(
             &prepared,
         );
     }
-    let codex_affinity_id = build_codex_affinity_id(
-        &key.key_id,
-        prepared.resolved_session_id.as_deref(),
-        prepared.resolved_session_source,
-    );
+    let codex_affinity_id = if let Some(context) = structured_review_context.as_ref() {
+        // Account affinity and strict rejection are reviewer-thread state.
+        // Keeping that local state off the root session mirrors Guardian's
+        // separate child thread without changing the upstream session header.
+        build_codex_affinity_id(
+            &key.key_id,
+            Some(&context.reviewer_thread_id),
+            Some(CodexResolvedSessionSource::HeaderThreadId),
+        )
+    } else {
+        build_codex_affinity_id(
+            &key.key_id,
+            prepared.resolved_session_id.as_deref(),
+            prepared.resolved_session_source,
+        )
+    };
     let fork_parent_affinity_id = build_codex_affinity_id(
         &key.key_id,
         prepared.forked_from_thread_id.as_deref(),
@@ -380,6 +393,15 @@ pub async fn dispatch_codex_proxy(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let codex_parent_thread_id =
+        llm_access_codex::request::resolve_codex_thread_id(&request_headers)
+            .or_else(|| codex_session_id.map(ToString::to_string));
+    let codex_review_source_identity = codex_session_id.zip(codex_parent_thread_id.as_deref()).map(
+        |(session_id, parent_thread_id)| super::structured_review::ReviewSourceIdentity {
+            session_id,
+            parent_thread_id,
+        },
+    );
     let mut content_review_diagnostics = None;
     // Nested policy-review calls carry a typed extension. They must bypass the
     // source key's moderation route or the recalled keyword in the review
@@ -422,9 +444,12 @@ pub async fn dispatch_codex_proxy(
             ordinary,
             &moderation_gate,
             &key,
-            &body,
-            &prepared.request_body,
-            None,
+            CodexContentReviewInput {
+                client_body: &body,
+                normalized_body: &prepared.request_body,
+                source_identity: codex_review_source_identity,
+                excluded_codex_account_name: None,
+            },
             &review_deps,
         )
         .await
@@ -490,9 +515,12 @@ pub async fn dispatch_codex_proxy(
             dynamic,
             &moderation_gate,
             &key,
-            &body,
-            &prepared.request_body,
-            None,
+            CodexContentReviewInput {
+                client_body: &body,
+                normalized_body: &prepared.request_body,
+                source_identity: codex_review_source_identity,
+                excluded_codex_account_name: None,
+            },
             &review_deps,
         )
         .await
@@ -620,6 +648,18 @@ pub async fn dispatch_codex_proxy(
         object.insert(
             "review_prompt_cache_key".to_string(),
             Value::String(context.prompt_cache_key.clone()),
+        );
+        object.insert(
+            "review_session_id".to_string(),
+            Value::String(context.source_session_id.clone()),
+        );
+        object.insert(
+            "review_parent_thread_id".to_string(),
+            Value::String(context.source_parent_thread_id.clone()),
+        );
+        object.insert(
+            "review_thread_id".to_string(),
+            Value::String(context.reviewer_thread_id.clone()),
         );
         object.insert("matched_keywords".to_string(), json!(context.matched_keywords));
         object.insert("matched_categories".to_string(), json!(context.matched_categories));

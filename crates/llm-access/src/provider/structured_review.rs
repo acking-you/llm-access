@@ -44,6 +44,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     codex_dispatch::dispatch_codex_proxy,
+    codex_session_affinity::CodexAffinityRuntimeConfig,
     usage_meta::capture_response_body,
     util::{clamp_usize_to_i64, now_millis},
     ProviderDispatchDeps, ProviderUsageMetadata, StructuredReviewContext, StructuredReviewKind,
@@ -71,9 +72,20 @@ pub(super) struct ReviewSignals {
     pub matched_context: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ReviewSourceIdentity<'a> {
+    /// Root identity shared by the source request and its reviewer, matching
+    /// Codex's root/descendant `session-id` relationship.
+    pub session_id: &'a str,
+    /// Concrete source thread that spawned this review. Guardian cache
+    /// prefixes and parent-thread metadata are scoped to this identity.
+    pub parent_thread_id: &'a str,
+}
+
 pub(super) struct StructuredReviewRequest<'a> {
     pub review_id: &'a str,
     pub source_key: &'a AuthenticatedKey,
+    pub source_identity: ReviewSourceIdentity<'a>,
     pub transcript: ReviewTranscript,
     pub signals: ReviewSignals,
     pub excluded_codex_account_name: Option<&'a str>,
@@ -210,16 +222,44 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
     let developer_prompt = policy.developer_prompt();
     let schema_name = policy.schema_name();
     let schema = policy.output_schema();
-    let prompt_cache_key = review_prompt_cache_key(kind, developer_prompt, schema_name, &schema);
+    let policy_fingerprint =
+        review_policy_fingerprint(kind, developer_prompt, schema_name, &schema);
+    let prompt_cache_key = guardian_prompt_cache_key(review.source_identity.parent_thread_id);
+    let reviewer_session = deps.structured_review_sessions.acquire(
+        kind,
+        &review.source_key.key_id,
+        review.source_identity.session_id,
+        review.source_identity.parent_thread_id,
+        &policy_fingerprint,
+        &CodexAffinityRuntimeConfig::from_admin_config(config),
+    );
+    let reviewer_thread_id = reviewer_session.thread_id().to_string();
+    let turn_metadata = json!({
+        "session_id": review.source_identity.session_id,
+        "thread_id": reviewer_thread_id,
+        "parent_thread_id": review.source_identity.parent_thread_id,
+        "subagent_kind": "other"
+    })
+    .to_string();
     let body = json!({
         "model": REVIEW_MODEL,
         "stream": false,
         "store": false,
         "reasoning": {"effort": "low"},
         "tools": [],
-        // Deliberately stable across source requests. The cache identity hashes
-        // only policy/schema, so edits automatically invalidate old prefixes.
+        // Codex Guardian scopes its cache prefix to the parent thread. The
+        // reviewer thread remains separate and may be rebuilt without losing
+        // the parent's reusable prompt prefix.
         "prompt_cache_key": prompt_cache_key,
+        // Current Codex treats this as the canonical metadata projection;
+        // direct HTTP headers below remain compatibility projections.
+        "client_metadata": {
+            "session_id": review.source_identity.session_id,
+            "thread_id": reviewer_thread_id,
+            "x-codex-parent-thread-id": review.source_identity.parent_thread_id,
+            "x-openai-subagent": "guardian",
+            "x-codex-turn-metadata": turn_metadata
+        },
         "input": [
             {
                 "role": "developer",
@@ -248,24 +288,35 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
             }
         }
     });
-    let mut request = Request::builder()
+    let request = Request::builder()
         .method(Method::POST)
         .uri("/v1/responses")
         .header(header::CONTENT_TYPE, "application/json")
-        // The cache key above is intentionally policy-stable. Review/session
-        // rejection state is not: tying it to the per-hit review id prevents
-        // one rejected review from poisoning unrelated cached reviews.
-        .header("session-id", review.review_id)
-        .body(Body::from(body.to_string()))
-        .map_err(|err| ReviewFailure {
-            kind: "review_request_build_failed",
-            message: err.to_string(),
-            should_record_synthetic_usage: true,
-        })?;
+        .header("session-id", review.source_identity.session_id)
+        .header("thread-id", &reviewer_thread_id)
+        .header("x-codex-parent-thread-id", review.source_identity.parent_thread_id)
+        .header("x-openai-subagent", "guardian")
+        .header("x-codex-turn-metadata", &turn_metadata)
+        .body(Body::from(body.to_string()));
+    let mut request = match request {
+        Ok(request) => request,
+        Err(err) => {
+            deps.structured_review_sessions
+                .invalidate(&reviewer_session);
+            return Err(ReviewFailure {
+                kind: "review_request_build_failed",
+                message: err.to_string(),
+                should_record_synthetic_usage: true,
+            });
+        },
+    };
     let review_context = StructuredReviewContext {
         kind,
         review_id: review.review_id.to_string(),
         source_key_id: review.source_key.key_id.clone(),
+        source_session_id: review.source_identity.session_id.to_string(),
+        source_parent_thread_id: review.source_identity.parent_thread_id.to_string(),
+        reviewer_thread_id,
         prompt_cache_key,
         matched_keywords: review.signals.keywords,
         matched_categories: review.signals.categories,
@@ -301,34 +352,57 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
             "Codex review request timed out",
             &review_context,
         )
-    })??;
+    })
+    .and_then(|result| result);
+    let response = match response {
+        Ok(response) => response,
+        Err(failure) => {
+            deps.structured_review_sessions
+                .invalidate(&reviewer_session);
+            return Err(failure);
+        },
+    };
 
-    if !response.0.is_success() {
-        return Err(ReviewFailure::with_usage_state(
-            "review_non_success_status",
-            format!("Codex review returned HTTP {}", response.0),
-            &review_context,
-        ));
+    let result = (|| {
+        if !response.0.is_success() {
+            return Err(ReviewFailure::with_usage_state(
+                "review_non_success_status",
+                format!("Codex review returned HTTP {}", response.0),
+                &review_context,
+            ));
+        }
+        let value = serde_json::from_slice::<Value>(&response.1).map_err(|err| {
+            ReviewFailure::with_usage_state(
+                "review_malformed_response",
+                err.to_string(),
+                &review_context,
+            )
+        })?;
+        validate_completed_response(&value, &review_context)?;
+        let text = extract_response_text(&value).ok_or_else(|| {
+            ReviewFailure::with_usage_state(
+                "review_missing_output",
+                "Codex review response did not contain output text",
+                &review_context,
+            )
+        })?;
+        let decision = serde_json::from_str::<P::Decision>(text.trim()).map_err(|err| {
+            ReviewFailure::with_usage_state(
+                "review_invalid_decision",
+                err.to_string(),
+                &review_context,
+            )
+        })?;
+        policy.finalize_decision(decision)
+    })();
+    if result.is_err() {
+        deps.structured_review_sessions
+            .invalidate(&reviewer_session);
     }
-    let value = serde_json::from_slice::<Value>(&response.1).map_err(|err| {
-        ReviewFailure::with_usage_state(
-            "review_malformed_response",
-            err.to_string(),
-            &review_context,
-        )
-    })?;
-    validate_completed_response(&value, &review_context)?;
-    let text = extract_response_text(&value).ok_or_else(|| {
-        ReviewFailure::with_usage_state(
-            "review_missing_output",
-            "Codex review response did not contain output text",
-            &review_context,
-        )
-    })?;
-    let decision = serde_json::from_str::<P::Decision>(text.trim()).map_err(|err| {
-        ReviewFailure::with_usage_state("review_invalid_decision", err.to_string(), &review_context)
-    })?;
-    policy.finalize_decision(decision)
+    // Hold the trunk permit through response validation. A simultaneous
+    // review for the same parent receives an ephemeral reviewer thread.
+    drop(reviewer_session);
+    result
 }
 
 pub(super) fn review_model() -> &'static str {
@@ -548,7 +622,7 @@ fn review_key_fields_are_usable(status: &str, provider_type: &str, secret: &str)
     status == KEY_STATUS_ACTIVE && provider_type == PROVIDER_CODEX && !secret.trim().is_empty()
 }
 
-fn review_prompt_cache_key(
+fn review_policy_fingerprint(
     kind: StructuredReviewKind,
     prompt: &str,
     schema_name: &str,
@@ -557,13 +631,28 @@ fn review_prompt_cache_key(
     let mut digest = Sha256::new();
     digest.update(REVIEW_MODEL.as_bytes());
     digest.update([0]);
+    digest.update(kind.as_str().as_bytes());
+    digest.update([0]);
     digest.update(prompt.as_bytes());
     digest.update([0]);
     digest.update(schema_name.as_bytes());
     digest.update([0]);
     digest.update(schema.to_string().as_bytes());
-    let hash = format!("{:x}", digest.finalize());
-    format!("llm-access-review:{}:{}", kind.as_str(), &hash[..24])
+    format!("{:x}", digest.finalize())
+}
+
+fn guardian_prompt_cache_key(parent_thread_id: &str) -> String {
+    let key = format!("guardian:{parent_thread_id}");
+    if key.len() <= 64 {
+        return key;
+    }
+
+    // Upstream Codex thread ids are UUIDv7 and always fit. The gateway also
+    // accepts legacy printable ids up to 256 bytes, so retain the Guardian
+    // namespace while bounding those compatibility values for Responses API.
+    let digest = Sha256::digest(parent_thread_id.as_bytes());
+    let digest = format!("{digest:x}");
+    format!("guardian:{}", &digest[..55])
 }
 
 fn render_entries(entries: &[ReviewEntry], message_entry_token_cap: usize) -> String {
@@ -997,21 +1086,28 @@ mod tests {
     }
 
     #[test]
-    fn prompt_cache_key_is_stable_and_policy_scoped() {
+    fn guardian_prompt_cache_key_matches_upstream_parent_scope() {
+        let parent = "019c8d86-8ff0-7b21-849d-0dc6c47e7e46";
+        assert_eq!(guardian_prompt_cache_key(parent), format!("guardian:{parent}"));
+        assert!(guardian_prompt_cache_key(&"x".repeat(256)).len() <= 64);
+    }
+
+    #[test]
+    fn policy_fingerprint_changes_when_review_implementation_changes() {
         let schema = json!({"type":"object"});
-        let first = review_prompt_cache_key(
+        let first = review_policy_fingerprint(
             StructuredReviewKind::KiroThinkingGuard,
             "prompt",
             "schema",
             &schema,
         );
-        let second = review_prompt_cache_key(
+        let second = review_policy_fingerprint(
             StructuredReviewKind::KiroThinkingGuard,
             "prompt",
             "schema",
             &schema,
         );
-        let codex = review_prompt_cache_key(
+        let codex = review_policy_fingerprint(
             StructuredReviewKind::CodexContent,
             "prompt",
             "schema",
@@ -1036,7 +1132,10 @@ mod tests {
             kind: StructuredReviewKind::CodexContent,
             review_id: "review-usage".to_string(),
             source_key_id: "source-key".to_string(),
-            prompt_cache_key: "llm-access-review:codex_content:test".to_string(),
+            source_session_id: "source-session".to_string(),
+            source_parent_thread_id: "source-thread".to_string(),
+            reviewer_thread_id: "reviewer-thread".to_string(),
+            prompt_cache_key: "guardian:source-thread".to_string(),
             matched_keywords: vec!["kernel exploitation".to_string()],
             matched_categories: vec!["cyber".to_string()],
             matched_context: Some("example context".to_string()),

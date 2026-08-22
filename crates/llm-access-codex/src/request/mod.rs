@@ -51,7 +51,9 @@ pub use prepare::{
     prepare_gateway_request_from_bytes_with_policy, prepare_responses_websocket_request,
     CodexRequestPolicy,
 };
-pub use session::{resolve_codex_session, validate_codex_identity_headers};
+pub use session::{
+    resolve_codex_session, resolve_codex_thread_id, validate_codex_identity_headers,
+};
 pub use tools::{normalize_tool_parameters_schema, restore_openai_tool_name};
 
 const DEFAULT_PUBLIC_GPT_MODEL_ID: &str = "gpt-5.5";

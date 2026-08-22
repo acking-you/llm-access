@@ -156,15 +156,28 @@ impl MatchedSignals {
 /// Review the latest user turn from one already validated and admitted Kiro
 /// messages request. A successful return carries diagnostics for the eventual
 /// source usage event; a rejection is a complete synthetic Anthropic response.
+pub(super) struct KiroThinkingGuardInput<'a> {
+    pub source_session_id: &'a str,
+    pub payload: &'a MessagesRequest,
+    pub method: &'a Method,
+    pub uri: &'a Uri,
+    pub headers: &'a HeaderMap,
+    pub body: &'a Bytes,
+}
+
 pub(super) async fn inspect_messages(
     key: &AuthenticatedKey,
-    payload: &MessagesRequest,
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-    body: &Bytes,
+    input: KiroThinkingGuardInput<'_>,
     deps: &ProviderDispatchDeps,
 ) -> Result<KiroThinkingGuardDiagnostics, Response> {
+    let KiroThinkingGuardInput {
+        source_session_id,
+        payload,
+        method,
+        uri,
+        headers,
+        body,
+    } = input;
     let started = Instant::now();
     let endpoint = normalized_kiro_messages_path(uri.path())
         .unwrap_or("/v1/messages")
@@ -246,7 +259,17 @@ pub(super) async fn inspect_messages(
 
     let review_id = format!("kiro-review-{}", uuid::Uuid::new_v4().simple());
     let review_started = Instant::now();
-    match review_request(&review_id, key, &latest_user_text, &signals, &config, deps).await {
+    match review_request(
+        &review_id,
+        key,
+        source_session_id,
+        &latest_user_text,
+        &signals,
+        &config,
+        deps,
+    )
+    .await
+    {
         Ok(decision) if decision.outcome == ReviewOutcome::Allow => {
             let latency_ms = review_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             Ok(KiroThinkingGuardDiagnostics {
@@ -385,6 +408,7 @@ fn match_signals(
 async fn review_request(
     review_id: &str,
     source_key: &AuthenticatedKey,
+    source_session_id: &str,
     user_text: &str,
     signals: &MatchedSignals,
     config: &AdminRuntimeConfig,
@@ -394,6 +418,13 @@ async fn review_request(
         StructuredReviewRequest {
             review_id,
             source_key,
+            // Kiro has one conversation identity rather than Codex's
+            // root/thread pair, so the source conversation is the parent
+            // thread anchor for its Guardian-compatible reviewer.
+            source_identity: super::structured_review::ReviewSourceIdentity {
+                session_id: source_session_id,
+                parent_thread_id: source_session_id,
+            },
             transcript: ReviewTranscript::latest_user(user_text),
             signals: ReviewSignals {
                 keywords: signals.keywords.clone(),

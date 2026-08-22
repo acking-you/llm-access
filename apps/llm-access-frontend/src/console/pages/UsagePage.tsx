@@ -72,6 +72,9 @@ interface ReviewPresentation {
   eventRole: "source" | "review";
   reviewId: string;
   sourceKeyId: string;
+  sessionId: string;
+  parentThreadId: string;
+  reviewerThreadId: string;
   model: string;
   outcome: string;
   action: string;
@@ -466,6 +469,9 @@ function reviewPresentation(row: JsonObject): ReviewPresentation | null {
     eventRole: isReviewEvent ? "review" : "source",
     reviewId: text(data.review_id, text(diagnostics.review_id, "")),
     sourceKeyId: text(diagnostics.source_key_id, ""),
+    sessionId: text(data.review_session_id, text(diagnostics.review_session_id, "")),
+    parentThreadId: text(data.review_parent_thread_id, text(diagnostics.review_parent_thread_id, "")),
+    reviewerThreadId: text(data.review_thread_id, text(diagnostics.review_thread_id, "")),
     model: text(data.review_model, isReviewEvent ? text(row.model, "") : ""),
     outcome,
     action,
@@ -846,6 +852,9 @@ function ReviewDetail(props: { review: ReviewPresentation }) {
         { label: "记录类型", value: recordRole },
         { label: "Review ID", value: review.reviewId || "—" },
         { label: "Source Key ID", value: review.sourceKeyId || "—" },
+        { label: "根 Session ID", value: review.sessionId || "—" },
+        { label: "父 Thread ID", value: review.parentThreadId || "—" },
+        { label: "Review Thread ID", value: review.reviewerThreadId || "—" },
         { label: "Review 模型", value: review.model || "—" },
         { label: "命中关键词", value: review.keywords.join("、") || "—" },
         { label: "命中分类", value: review.categories.join("、") || "—" },

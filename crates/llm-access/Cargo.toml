@@ -52,7 +52,7 @@ tower-http = { workspace = true }
 tracing = { workspace = true }
 tungstenite = { version = "0.27", features = ["deflate"] }
 url = "2.5"
-uuid = { version = "1.24", features = ["v4"] }
+uuid = { version = "1.24", features = ["v4", "v7"] }
 
 [dev-dependencies]
 tempfile = "3"

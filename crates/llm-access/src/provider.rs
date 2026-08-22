@@ -33,6 +33,7 @@ mod route_selection;
 mod state;
 mod stream_guards;
 mod structured_review;
+mod structured_review_session;
 mod usage_meta;
 mod util;
 
@@ -221,7 +222,7 @@ struct KiroThinkingGuardDiagnostics {
     json: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum StructuredReviewKind {
     KiroThinkingGuard,
     CodexContent,
@@ -248,6 +249,9 @@ struct StructuredReviewContext {
     kind: StructuredReviewKind,
     review_id: String,
     source_key_id: String,
+    source_session_id: String,
+    source_parent_thread_id: String,
+    reviewer_thread_id: String,
     prompt_cache_key: String,
     matched_keywords: Vec<String>,
     matched_categories: Vec<String>,
@@ -281,6 +285,7 @@ pub struct ProviderState {
     anthropic_channel_cooldowns: Arc<AnthropicChannelCooldowns>,
     codex_session_affinity: Arc<CodexSessionAffinity>,
     codex_session_rejection: Arc<CodexSessionRejection>,
+    structured_review_sessions: Arc<structured_review_session::StructuredReviewSessionManager>,
     kiro_request_scheduler: Arc<KiroRequestScheduler>,
     kiro_session_affinity: Arc<KiroSessionAffinity>,
     kiro_latency_ranker: Arc<KiroLatencyRanker>,
@@ -305,6 +310,7 @@ pub struct ProviderDispatchDeps {
     anthropic_channel_cooldowns: Arc<AnthropicChannelCooldowns>,
     codex_session_affinity: Arc<CodexSessionAffinity>,
     codex_session_rejection: Arc<CodexSessionRejection>,
+    structured_review_sessions: Arc<structured_review_session::StructuredReviewSessionManager>,
     kiro_request_scheduler: Arc<KiroRequestScheduler>,
     kiro_session_affinity: Arc<KiroSessionAffinity>,
     kiro_latency_ranker: Arc<KiroLatencyRanker>,
