@@ -380,16 +380,6 @@ function rawPayload(value: JsonValue | undefined): string {
   return typeof value === "string" ? value : JSON.stringify(value);
 }
 
-function parseDiagnostics(value: unknown): JsonObject {
-  if (isObject(value)) return value;
-  if (typeof value !== "string" || !value.trim()) return {};
-  try {
-    return asObject(JSON.parse(value) as JsonValue);
-  } catch {
-    return {};
-  }
-}
-
 function parseJsonObject(value: unknown): JsonObject {
   if (isObject(value)) return value;
   if (typeof value !== "string" || !value.trim()) return {};
@@ -431,16 +421,16 @@ function reviewRequestMetadata(row: JsonObject): { cacheKey: string; payload: Js
   return { cacheKey: "", payload: {} };
 }
 
-function reviewPresentation(row: JsonObject): ReviewPresentation | null {
-  const diagnostics = parseDiagnostics(row.routing_diagnostics_json);
+function reviewPresentation(row: JsonObject, diagnostics: JsonObject): ReviewPresentation | null {
   const specialType = text(diagnostics.special_request_type, "");
   const isReviewEvent = specialType === "kiro_thinking_guard_review" || specialType === "codex_content_review";
   const kiro = asObject(diagnostics.kiro_thinking_guard);
   const codex = asObject(diagnostics.codex_content_review);
-  const sourceData = boolValue(codex.matched) ? codex : boolValue(kiro.matched) ? kiro : null;
+  const codexMatched = boolValue(codex.matched);
+  const sourceData = codexMatched ? codex : boolValue(kiro.matched) ? kiro : null;
   if (!isReviewEvent && !sourceData) return null;
 
-  const kind: "kiro" | "codex" = specialType === "codex_content_review" || sourceData === codex ? "codex" : "kiro";
+  const kind: "kiro" | "codex" = specialType === "codex_content_review" || codexMatched ? "codex" : "kiro";
   const data = isReviewEvent ? diagnostics : sourceData ?? {};
   const request = isReviewEvent ? reviewRequestMetadata(row) : { cacheKey: "", payload: {} };
   const response = isReviewEvent ? parseJsonObject(row.response_body) : {};
@@ -550,7 +540,7 @@ function normalizedReviewAction(outcome: string, action: string, upstreamAllowed
 }
 
 function modelPresentation(row: JsonObject): ModelPresentation {
-  const diagnostics = parseDiagnostics(row.routing_diagnostics_json);
+  const diagnostics = parseJsonObject(row.routing_diagnostics_json);
   const storedModel = text(row.model, "");
   const requested = text(diagnostics.requested_model, storedModel);
   const effective = text(
@@ -646,13 +636,13 @@ function streamPresentation(row: JsonObject): StreamPresentation {
 }
 
 function diagnosticBadges(row: JsonObject): UsageBadge[] {
-  const diagnostics = parseDiagnostics(row.routing_diagnostics_json);
+  const diagnostics = parseJsonObject(row.routing_diagnostics_json);
   const badges: UsageBadge[] = [];
   const upstreamPool = text(diagnostics.upstream_pool, "");
   if (upstreamPool === "direct_anthropic_test") badges.push({ label: "Anthropic 测试", tone: "info" });
   if (upstreamPool === "direct_anthropic") badges.push({ label: "Anthropic 直连", tone: "info" });
 
-  const review = reviewPresentation(row);
+  const review = reviewPresentation(row, diagnostics);
   if (review) {
     const policy = review.kind === "kiro" ? "Kiro Guard" : "Codex 内容审查";
     const role = review.eventRole === "review" ? "审核调用" : "源请求";
@@ -911,10 +901,10 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
     ? numberValue(detail.output_tokens) / (numberValue(detail.latency_ms) / 1_000)
     : 0;
   const stream = streamPresentation(detail);
-  const diagnostics = parseDiagnostics(detail.routing_diagnostics_json);
+  const diagnostics = parseJsonObject(detail.routing_diagnostics_json);
   const headersTimeout = asObject(diagnostics.kiro_upstream_headers_timeout);
   const headersTimeoutCount = numberValue(headersTimeout.count);
-  const review = reviewPresentation(detail);
+  const review = reviewPresentation(detail, diagnostics);
   return (
     <div className="console-usage-detail">
       <header className="console-usage-detail-head">

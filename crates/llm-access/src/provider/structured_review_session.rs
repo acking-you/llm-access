@@ -7,7 +7,11 @@
 //! ephemeral thread, matching Codex's trunk/fork behavior without allowing two
 //! in-flight requests to claim the same reviewer thread.
 
-use std::{num::NonZeroUsize, sync::Mutex, time::Instant};
+use std::{
+    num::NonZeroUsize,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use lru::LruCache;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -26,7 +30,7 @@ struct ReviewSessionKey {
 #[derive(Debug, Clone)]
 struct ReviewSessionEntry {
     thread_id: String,
-    review_lock: std::sync::Arc<Semaphore>,
+    review_lock: Arc<Semaphore>,
     last_seen: Instant,
 }
 
@@ -104,7 +108,7 @@ impl StructuredReviewSessionManager {
             } else {
                 let entry = ReviewSessionEntry {
                     thread_id: uuid::Uuid::now_v7().to_string(),
-                    review_lock: std::sync::Arc::new(Semaphore::new(1)),
+                    review_lock: Arc::new(Semaphore::new(1)),
                     last_seen: now,
                 };
                 inner.entries.put(key.clone(), entry.clone());
@@ -177,34 +181,23 @@ mod tests {
     fn sequential_reviews_reuse_trunk_and_concurrent_review_forks() {
         let manager = StructuredReviewSessionManager::new(8);
         let config = config();
-        let trunk = manager.acquire(
-            StructuredReviewKind::CodexContent,
-            "key-a",
-            "session-a",
-            "parent-a",
-            "policy-a",
-            &config,
-        );
+        let acquire = || {
+            manager.acquire(
+                StructuredReviewKind::CodexContent,
+                "key-a",
+                "session-a",
+                "parent-a",
+                "policy-a",
+                &config,
+            )
+        };
+        let trunk = acquire();
         let trunk_id = trunk.thread_id().to_string();
-        let concurrent = manager.acquire(
-            StructuredReviewKind::CodexContent,
-            "key-a",
-            "session-a",
-            "parent-a",
-            "policy-a",
-            &config,
-        );
+        let concurrent = acquire();
         assert_ne!(concurrent.thread_id(), trunk_id);
         drop(trunk);
 
-        let reused = manager.acquire(
-            StructuredReviewKind::CodexContent,
-            "key-a",
-            "session-a",
-            "parent-a",
-            "policy-a",
-            &config,
-        );
+        let reused = acquire();
         assert_eq!(reused.thread_id(), trunk_id);
         assert_eq!(
             uuid::Uuid::parse_str(reused.thread_id())
@@ -214,14 +207,7 @@ mod tests {
         );
         manager.invalidate(&reused);
         drop(reused);
-        let rebuilt = manager.acquire(
-            StructuredReviewKind::CodexContent,
-            "key-a",
-            "session-a",
-            "parent-a",
-            "policy-a",
-            &config,
-        );
+        let rebuilt = acquire();
         assert_ne!(rebuilt.thread_id(), trunk_id);
     }
 }

@@ -79,7 +79,8 @@ use super::{
         capture_client_request_body_json, capture_codex_account_installation_id,
         capture_codex_dispatch_request_json, capture_codex_prepared_request_json,
         capture_error_body, capture_error_bytes, capture_error_message,
-        extract_model_from_json_body, send_upstream_request, strip_codex_stream_request_bodies,
+        extract_model_from_json_body, merge_routing_diagnostics_json, send_upstream_request,
+        strip_codex_stream_request_bodies,
     },
     util::{clamp_duration_ms, now_millis},
     CodexAccountCooldowns, CodexAffinityId, CodexAffinityRuntimeConfig, CodexAuthSnapshot,
@@ -139,21 +140,8 @@ pub async fn dispatch_codex_proxy(
     .with_request_activity(Arc::clone(&request_activity), &key.key_id);
     usage_meta.structured_review_context = structured_review_context.clone();
     if let Some(context) = structured_review_context.as_ref() {
-        usage_meta.routing_diagnostics_json = Some(
-            json!({
-                "special_request_type": context.kind.special_request_type(),
-                "review_id": context.review_id,
-                "source_key_id": context.source_key_id,
-                "review_session_id": context.source_session_id,
-                "review_parent_thread_id": context.source_parent_thread_id,
-                "review_thread_id": context.reviewer_thread_id,
-                "review_prompt_cache_key": context.prompt_cache_key,
-                "matched_keywords": context.matched_keywords,
-                "matched_categories": context.matched_categories,
-                "matched_context": context.matched_context,
-            })
-            .to_string(),
-        );
+        usage_meta.routing_diagnostics_json =
+            Some(structured_review_routing_diagnostics(context).to_string());
     }
     let mut routes = match route_store.resolve_codex_route_candidates(&key).await {
         Ok(routes) if !routes.is_empty() => routes,
@@ -628,55 +616,21 @@ pub async fn dispatch_codex_proxy(
     let session_counts =
         (routes.len() > 1 && codex_affinity_id.is_some() && preferred_account_name.is_none())
             .then(|| codex_session_affinity.account_session_counts(&runtime_config.affinity));
-    let mut routing_diagnostics = json!({
-        "codex_session_source": prepared
-            .resolved_session_source
-            .map(|source| source.as_str()),
-        "codex_affinity_hit": preferred_account_name.is_some(),
-        "codex_parent_affinity_hit": parent_affinity_hit,
-        "codex_new_session_spread": session_counts.is_some(),
-    });
-    if let (Some(object), Some(context)) =
-        (routing_diagnostics.as_object_mut(), structured_review_context.as_ref())
-    {
-        object.insert(
-            "special_request_type".to_string(),
-            Value::String(context.kind.special_request_type().to_string()),
-        );
-        object.insert("review_id".to_string(), Value::String(context.review_id.clone()));
-        object.insert("source_key_id".to_string(), Value::String(context.source_key_id.clone()));
-        object.insert(
-            "review_prompt_cache_key".to_string(),
-            Value::String(context.prompt_cache_key.clone()),
-        );
-        object.insert(
-            "review_session_id".to_string(),
-            Value::String(context.source_session_id.clone()),
-        );
-        object.insert(
-            "review_parent_thread_id".to_string(),
-            Value::String(context.source_parent_thread_id.clone()),
-        );
-        object.insert(
-            "review_thread_id".to_string(),
-            Value::String(context.reviewer_thread_id.clone()),
-        );
-        object.insert("matched_keywords".to_string(), json!(context.matched_keywords));
-        object.insert("matched_categories".to_string(), json!(context.matched_categories));
-        object.insert(
-            "matched_context".to_string(),
-            context
-                .matched_context
-                .as_ref()
-                .map_or(Value::Null, |value| Value::String(value.clone())),
-        );
+    merge_routing_diagnostics_json(
+        &mut usage_meta,
+        &json!({
+            "codex_session_source": prepared
+                .resolved_session_source
+                .map(|source| source.as_str()),
+            "codex_affinity_hit": preferred_account_name.is_some(),
+            "codex_parent_affinity_hit": parent_affinity_hit,
+            "codex_new_session_spread": session_counts.is_some(),
+        })
+        .to_string(),
+    );
+    if let Some(diagnostics) = content_review_diagnostics {
+        merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
     }
-    if let (Some(object), Some(Value::Object(review))) =
-        (routing_diagnostics.as_object_mut(), content_review_diagnostics)
-    {
-        object.extend(review);
-    }
-    usage_meta.routing_diagnostics_json = Some(routing_diagnostics.to_string());
     let method = match reqwest::Method::from_bytes(prepared.method.as_str().as_bytes()) {
         Ok(method) => method,
         Err(_) => return (StatusCode::METHOD_NOT_ALLOWED, "unsupported method").into_response(),
@@ -1420,6 +1374,21 @@ pub async fn dispatch_codex_proxy(
         )
         .await;
     }
+}
+
+fn structured_review_routing_diagnostics(context: &super::StructuredReviewContext) -> Value {
+    json!({
+        "special_request_type": context.kind.special_request_type(),
+        "review_id": context.review_id,
+        "source_key_id": context.source_key_id,
+        "review_session_id": context.source_session_id,
+        "review_parent_thread_id": context.source_parent_thread_id,
+        "review_thread_id": context.reviewer_thread_id,
+        "review_prompt_cache_key": context.prompt_cache_key,
+        "matched_keywords": context.matched_keywords,
+        "matched_categories": context.matched_categories,
+        "matched_context": context.matched_context,
+    })
 }
 
 fn remember_codex_affinity(

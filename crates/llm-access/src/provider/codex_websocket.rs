@@ -64,7 +64,8 @@ use super::{
         hydrate_codex_route_for_dispatch, select_codex_route_with_account_permit,
         CodexRouteSelectionContext,
     },
-    usage_meta::capture_codex_account_installation_id,
+    structured_review::review_failure_status,
+    usage_meta::{capture_codex_account_installation_id, merge_routing_diagnostics_json},
     CodexAccountCooldowns, CodexAffinityRuntimeConfig, CodexAuthSnapshot, CodexSessionAffinity,
     LimitPermit, ProviderDispatchDeps, ProviderState, ProviderUsageMetadata, RequestLimiter,
     RpmLimiter,
@@ -806,48 +807,28 @@ async fn relay_websocket(
                         return;
                     }
                     capture_codex_account_installation_id(&mut meta, &route.installation_id);
-                    match websocket_content_review(
-                        &moderation_gate,
-                        &route,
-                        &key,
-                        &prepared,
-                        &usage_headers,
-                        &body,
-                        &meta.client_ip,
-                        &review_deps,
+                    let client_ip = meta.client_ip.clone();
+                    if let Some(rejection) = enforce_websocket_content_review(
+                        WebsocketReviewInput {
+                            gate: moderation_gate.as_ref(),
+                            route: &route,
+                            key: &key,
+                            prepared: &prepared,
+                            headers: &usage_headers,
+                            body: &body,
+                            client_ip: &client_ip,
+                            deps: &review_deps,
+                        },
+                        control_store.as_ref(),
+                        &mut meta,
                     )
                     .await
                     {
-                        CodexContentGate::Allow {
-                            diagnostics,
-                        } => {
-                            if let Some(diagnostics) = diagnostics {
-                                meta.routing_diagnostics_json = Some(diagnostics.to_string());
-                            }
-                        },
-                        CodexContentGate::Block {
-                            review_id, ..
-                        } => {
-                            let message = moderation_blocked_message(&review_id);
-                            let _ = downstream
-                                .send(local_error_message(&message, "content_policy_violation"))
-                                .await;
-                            let _ = downstream.send(DownstreamMessage::Close(None)).await;
-                            return;
-                        },
-                        CodexContentGate::ReviewFailed {
-                            review_id, ..
-                        } => {
-                            let message = format!(
-                                "Content review is temporarily unavailable. Review id: \
-                                 {review_id}."
-                            );
-                            let _ = downstream
-                                .send(local_error_message(&message, "gateway_error"))
-                                .await;
-                            let _ = downstream.send(DownstreamMessage::Close(None)).await;
-                            return;
-                        },
+                        let _ = downstream
+                            .send(local_error_message(&rejection.message, rejection.error_type))
+                            .await;
+                        let _ = downstream.send(DownstreamMessage::Close(None)).await;
+                        return;
                     }
                     let reservation = match rpm_limiter.try_reserve(
                         &format!("codex:{}", route.rpm_identity),
@@ -1074,48 +1055,31 @@ async fn relay_websocket(
                                 &mut meta,
                                 &route.installation_id,
                             );
-                            match websocket_content_review(
-                                &moderation_gate,
-                                &route,
-                                &key,
-                                &prepared,
-                                &usage_headers,
-                                &body,
-                                &meta.client_ip,
-                                &review_deps,
+                            let client_ip = meta.client_ip.clone();
+                            if let Some(rejection) = enforce_websocket_content_review(
+                                WebsocketReviewInput {
+                                    gate: moderation_gate.as_ref(),
+                                    route: &route,
+                                    key: &key,
+                                    prepared: &prepared,
+                                    headers: &usage_headers,
+                                    body: &body,
+                                    client_ip: &client_ip,
+                                    deps: &review_deps,
+                                },
+                                control_store.as_ref(),
+                                &mut meta,
                             )
                             .await
                             {
-                                CodexContentGate::Allow { diagnostics } => {
-                                    if let Some(diagnostics) = diagnostics {
-                                        meta.routing_diagnostics_json =
-                                            Some(diagnostics.to_string());
-                                    }
-                                },
-                                CodexContentGate::Block { review_id, .. } => {
-                                    let message = moderation_blocked_message(&review_id);
-                                    let _ = send_local_error(
-                                        &mut downstream_tx,
-                                        &message,
-                                        "content_policy_violation",
-                                    )
-                                    .await;
-                                    let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
-                                    break;
-                                },
-                                CodexContentGate::ReviewFailed { review_id, .. } => {
-                                    let message = format!(
-                                        "Content review is temporarily unavailable. Review id: {review_id}."
-                                    );
-                                    let _ = send_local_error(
-                                        &mut downstream_tx,
-                                        &message,
-                                        "gateway_error",
-                                    )
-                                    .await;
-                                    let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
-                                    break;
-                                },
+                                let _ = send_local_error(
+                                    &mut downstream_tx,
+                                    &rejection.message,
+                                    rejection.error_type,
+                                )
+                                .await;
+                                let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
+                                break;
                             }
                             let upstream_text =
                                 String::from_utf8_lossy(&prepared.request_body).into_owned();
@@ -1367,20 +1331,138 @@ fn pin_websocket_session(
     Ok(())
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the websocket review boundary carries one prepared frame and its routing context"
-)]
-async fn websocket_content_review(
-    gate: &Arc<ModerationGate>,
-    route: &ProviderCodexRoute,
-    key: &AuthenticatedKey,
-    prepared: &PreparedGatewayRequest,
-    headers: &HeaderMap,
-    body: &Bytes,
-    client_ip: &str,
-    deps: &ProviderDispatchDeps,
-) -> CodexContentGate {
+#[derive(Clone, Copy)]
+struct WebsocketReviewInput<'a> {
+    gate: &'a ModerationGate,
+    route: &'a ProviderCodexRoute,
+    key: &'a AuthenticatedKey,
+    prepared: &'a PreparedGatewayRequest,
+    headers: &'a HeaderMap,
+    body: &'a Bytes,
+    client_ip: &'a str,
+    deps: &'a ProviderDispatchDeps,
+}
+
+fn capture_websocket_review_diagnostics(
+    meta: &mut ProviderUsageMetadata,
+    diagnostics: Option<Value>,
+) {
+    if let Some(diagnostics) = diagnostics {
+        merge_routing_diagnostics_json(meta, &diagnostics.to_string());
+    }
+}
+
+struct WebsocketReviewDenied {
+    message: String,
+    error_type: &'static str,
+}
+
+async fn record_websocket_review_rejection(
+    control_store: &dyn ControlStore,
+    input: WebsocketReviewInput<'_>,
+    meta: &mut ProviderUsageMetadata,
+    status: StatusCode,
+    error_class: &str,
+    message: &str,
+    session_blocked: bool,
+) {
+    meta.capture_error_class(error_class);
+    meta.error_message = Some(message.to_string());
+    if session_blocked {
+        meta.mark_session_blocked();
+    }
+    meta.mark_stream_internal_incomplete();
+    if let Err(err) = record_codex_usage(
+        control_store,
+        input.key,
+        input.prepared,
+        status,
+        input.route,
+        missing_codex_usage(),
+        meta,
+    )
+    .await
+    {
+        tracing::warn!(
+            key_id = %input.key.key_id,
+            account = %input.route.account_name,
+            error = %err,
+            "failed to record rejected Codex websocket review"
+        );
+    }
+}
+
+async fn enforce_websocket_content_review(
+    input: WebsocketReviewInput<'_>,
+    control_store: &dyn ControlStore,
+    meta: &mut ProviderUsageMetadata,
+) -> Option<WebsocketReviewDenied> {
+    match websocket_content_review(input).await {
+        CodexContentGate::Allow {
+            diagnostics,
+        } => {
+            capture_websocket_review_diagnostics(meta, diagnostics);
+            None
+        },
+        CodexContentGate::Block {
+            review_id,
+            diagnostics,
+        } => {
+            capture_websocket_review_diagnostics(meta, diagnostics);
+            let message = moderation_blocked_message(&review_id);
+            record_websocket_review_rejection(
+                control_store,
+                input,
+                meta,
+                StatusCode::FORBIDDEN,
+                "content_policy_violation",
+                &message,
+                true,
+            )
+            .await;
+            Some(WebsocketReviewDenied {
+                message,
+                error_type: "content_policy_violation",
+            })
+        },
+        CodexContentGate::ReviewFailed {
+            review_id,
+            kind,
+            message,
+            diagnostics,
+        } => {
+            capture_websocket_review_diagnostics(meta, Some(diagnostics));
+            record_websocket_review_rejection(
+                control_store,
+                input,
+                meta,
+                review_failure_status(kind),
+                kind,
+                &message,
+                false,
+            )
+            .await;
+            Some(WebsocketReviewDenied {
+                message: format!(
+                    "Content review is temporarily unavailable. Review id: {review_id}."
+                ),
+                error_type: "gateway_error",
+            })
+        },
+    }
+}
+
+async fn websocket_content_review(input: WebsocketReviewInput<'_>) -> CodexContentGate {
+    let WebsocketReviewInput {
+        gate,
+        route,
+        key,
+        prepared,
+        headers,
+        body,
+        client_ip,
+        deps,
+    } = input;
     let session_id = prepared
         .resolved_session_id
         .as_deref()
@@ -1409,34 +1491,27 @@ async fn websocket_content_review(
         };
     }
     let model = prepared.model.as_deref().unwrap_or_default();
-    let ordinary = screen_key_moderation(
-        route.moderation_enabled,
-        gate,
-        ModerationRequest {
-            provider: MODERATION_PROVIDER_CODEX,
-            key,
-            session_id,
-            endpoint: &prepared.original_path,
-            model,
-            headers,
-            body,
-            client_ip,
-        },
-        || moderation_text_for_json_body(body).unwrap_or_default(),
-    );
-    let ordinary = apply_codex_content_review(
-        ordinary,
-        gate,
+    let moderation_request = || ModerationRequest {
+        provider: MODERATION_PROVIDER_CODEX,
         key,
-        CodexContentReviewInput {
-            client_body: body,
-            normalized_body: &prepared.request_body,
-            source_identity,
-            excluded_codex_account_name: Some(&route.account_name),
-        },
-        deps,
-    )
-    .await;
+        session_id,
+        endpoint: &prepared.original_path,
+        model,
+        headers,
+        body,
+        client_ip,
+    };
+    let review_input = || CodexContentReviewInput {
+        client_body: body,
+        normalized_body: &prepared.request_body,
+        source_identity,
+        excluded_codex_account_name: Some(&route.account_name),
+    };
+    let ordinary =
+        screen_key_moderation(route.moderation_enabled, gate, moderation_request(), || {
+            moderation_text_for_json_body(body).unwrap_or_default()
+        });
+    let ordinary = apply_codex_content_review(ordinary, gate, key, review_input(), deps).await;
     let ordinary_diagnostics = match ordinary {
         CodexContentGate::Allow {
             diagnostics,
@@ -1446,32 +1521,10 @@ async fn websocket_content_review(
     let dynamic = screen_key_codex_dynamic_cyber_moderation(
         route.moderation_enabled,
         gate,
-        ModerationRequest {
-            provider: MODERATION_PROVIDER_CODEX,
-            key,
-            session_id,
-            endpoint: &prepared.original_path,
-            model,
-            headers,
-            body,
-            client_ip,
-        },
+        moderation_request(),
         || moderation_text_for_codex_dynamic_body(&prepared.request_body).unwrap_or_default(),
     );
-    match apply_codex_content_review(
-        dynamic,
-        gate,
-        key,
-        CodexContentReviewInput {
-            client_body: body,
-            normalized_body: &prepared.request_body,
-            source_identity,
-            excluded_codex_account_name: Some(&route.account_name),
-        },
-        deps,
-    )
-    .await
-    {
+    match apply_codex_content_review(dynamic, gate, key, review_input(), deps).await {
         CodexContentGate::Allow {
             diagnostics: None,
         } => CodexContentGate::Allow {

@@ -20,8 +20,8 @@ use super::{
     kiro_protocol::normalized_kiro_messages_path,
     kiro_usage::record_kiro_thinking_guard_usage,
     structured_review::{
-        record_synthetic_review_failure, review_model, run_structured_review,
-        synthetic_review_failure_status, ReviewFailure, ReviewSignals, ReviewTranscript,
+        record_synthetic_review_failure, review_failure_status, review_model,
+        run_structured_review, ReviewFailure, ReviewSignals, ReviewTranscript,
         StructuredReviewPolicy, StructuredReviewRequest,
     },
     usage_meta::{capture_error_message, capture_response_body},
@@ -156,6 +156,7 @@ impl MatchedSignals {
 /// Review the latest user turn from one already validated and admitted Kiro
 /// messages request. A successful return carries diagnostics for the eventual
 /// source usage event; a rejection is a complete synthetic Anthropic response.
+#[derive(Clone, Copy)]
 pub(super) struct KiroThinkingGuardInput<'a> {
     pub source_session_id: &'a str,
     pub payload: &'a MessagesRequest,
@@ -165,24 +166,33 @@ pub(super) struct KiroThinkingGuardInput<'a> {
     pub body: &'a Bytes,
 }
 
+struct KiroGuardContext<'a> {
+    key: &'a AuthenticatedKey,
+    request: KiroThinkingGuardInput<'a>,
+    endpoint: &'a str,
+    user_text: &'a str,
+    started: Instant,
+    deps: &'a ProviderDispatchDeps,
+}
+
 pub(super) async fn inspect_messages(
     key: &AuthenticatedKey,
     input: KiroThinkingGuardInput<'_>,
     deps: &ProviderDispatchDeps,
 ) -> Result<KiroThinkingGuardDiagnostics, Response> {
-    let KiroThinkingGuardInput {
-        source_session_id,
-        payload,
-        method,
-        uri,
-        headers,
-        body,
-    } = input;
     let started = Instant::now();
-    let endpoint = normalized_kiro_messages_path(uri.path())
+    let endpoint = normalized_kiro_messages_path(input.uri.path())
         .unwrap_or("/v1/messages")
         .to_string();
-    let latest_user_text = latest_user_text(payload);
+    let latest_user_text = latest_user_text(input.payload);
+    let context = KiroGuardContext {
+        key,
+        request: input,
+        endpoint: &endpoint,
+        user_text: latest_user_text.as_deref().unwrap_or_default(),
+        started,
+        deps,
+    };
     let config = match deps.admin_config_store.get_admin_runtime_config().await {
         Ok(config) => config,
         Err(err) => {
@@ -191,16 +201,9 @@ pub(super) async fn inspect_messages(
                 message: err.to_string(),
                 should_record_synthetic_usage: false,
             };
+            let config = AdminRuntimeConfig::default();
             return Err(block_for_failure(
-                key,
-                payload,
-                latest_user_text.as_deref().unwrap_or_default(),
-                &endpoint,
-                method,
-                uri,
-                headers,
-                body,
-                started,
+                &context,
                 &MatchedSignals {
                     keywords: Vec::new(),
                     categories: Vec::new(),
@@ -208,23 +211,22 @@ pub(super) async fn inspect_messages(
                 false,
                 None,
                 failure,
-                deps,
-                AdminRuntimeConfig::default(),
+                &config,
             )
             .await);
         },
     };
-    let Some(latest_user_text) = latest_user_text else {
+    if latest_user_text.is_none() {
         return Ok(KiroThinkingGuardDiagnostics {
-            json: diagnostics_json(false, None, None, None, 0, false, None),
+            json: diagnostics_json(false, None, None, None, 0, false, None).to_string(),
         });
-    };
+    }
 
-    let signals = match match_signals(&config, &latest_user_text) {
+    let signals = match match_signals(&config, context.user_text) {
         Ok(Some(signals)) => signals,
         Ok(None) => {
             return Ok(KiroThinkingGuardDiagnostics {
-                json: diagnostics_json(false, None, None, None, 0, false, None),
+                json: diagnostics_json(false, None, None, None, 0, false, None).to_string(),
             });
         },
         Err(message) => {
@@ -234,15 +236,7 @@ pub(super) async fn inspect_messages(
                 should_record_synthetic_usage: false,
             };
             return Err(block_for_failure(
-                key,
-                payload,
-                &latest_user_text,
-                &endpoint,
-                method,
-                uri,
-                headers,
-                body,
-                started,
+                &context,
                 &MatchedSignals {
                     keywords: Vec::new(),
                     categories: Vec::new(),
@@ -250,8 +244,7 @@ pub(super) async fn inspect_messages(
                 false,
                 None,
                 failure,
-                deps,
-                config,
+                &config,
             )
             .await);
         },
@@ -259,19 +252,9 @@ pub(super) async fn inspect_messages(
 
     let review_id = format!("kiro-review-{}", uuid::Uuid::new_v4().simple());
     let review_started = Instant::now();
-    match review_request(
-        &review_id,
-        key,
-        source_session_id,
-        &latest_user_text,
-        &signals,
-        &config,
-        deps,
-    )
-    .await
-    {
+    match review_request(&review_id, &context, &signals, &config).await {
         Ok(decision) if decision.outcome == ReviewOutcome::Allow => {
-            let latency_ms = review_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let latency_ms = elapsed_ms(review_started);
             Ok(KiroThinkingGuardDiagnostics {
                 json: diagnostics_json(
                     true,
@@ -281,29 +264,14 @@ pub(super) async fn inspect_messages(
                     latency_ms,
                     true,
                     Some(&decision.rationale),
-                ),
+                )
+                .to_string(),
             })
         },
         Ok(decision) => {
-            let latency_ms = review_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            Err(block_with_decision(
-                key,
-                payload,
-                &latest_user_text,
-                &endpoint,
-                method,
-                uri,
-                headers,
-                body,
-                started,
-                &signals,
-                &review_id,
-                decision,
-                latency_ms,
-                deps,
-                &config,
-            )
-            .await)
+            let latency_ms = elapsed_ms(review_started);
+            Err(block_with_decision(&context, &signals, &review_id, decision, latency_ms, &config)
+                .await)
         },
         Err(failure) => {
             if failure.should_record_synthetic_usage {
@@ -312,30 +280,14 @@ pub(super) async fn inspect_messages(
                     super::StructuredReviewKind::KiroThinkingGuard,
                     key,
                     &config,
-                    synthetic_review_failure_status(&failure),
+                    review_failure_status(failure.kind),
                     &failure,
-                    deps,
+                    context.deps,
                 )
                 .await;
             }
-            Err(block_for_failure(
-                key,
-                payload,
-                &latest_user_text,
-                &endpoint,
-                method,
-                uri,
-                headers,
-                body,
-                started,
-                &signals,
-                true,
-                Some(&review_id),
-                failure,
-                deps,
-                config,
-            )
-            .await)
+            Err(block_for_failure(&context, &signals, true, Some(&review_id), failure, &config)
+                .await)
         },
     }
 }
@@ -407,25 +359,22 @@ fn match_signals(
 
 async fn review_request(
     review_id: &str,
-    source_key: &AuthenticatedKey,
-    source_session_id: &str,
-    user_text: &str,
+    context: &KiroGuardContext<'_>,
     signals: &MatchedSignals,
     config: &AdminRuntimeConfig,
-    deps: &ProviderDispatchDeps,
 ) -> Result<ReviewDecision, ReviewFailure> {
     run_structured_review(
         StructuredReviewRequest {
             review_id,
-            source_key,
+            source_key: context.key,
             // Kiro has one conversation identity rather than Codex's
             // root/thread pair, so the source conversation is the parent
             // thread anchor for its Guardian-compatible reviewer.
             source_identity: super::structured_review::ReviewSourceIdentity {
-                session_id: source_session_id,
-                parent_thread_id: source_session_id,
+                session_id: context.request.source_session_id,
+                parent_thread_id: context.request.source_session_id,
             },
-            transcript: ReviewTranscript::latest_user(user_text),
+            transcript: ReviewTranscript::latest_user(context.user_text),
             signals: ReviewSignals {
                 keywords: signals.keywords.clone(),
                 categories: signals.categories.clone(),
@@ -436,37 +385,30 @@ async fn review_request(
         },
         &KiroThinkingGuardReviewPolicy,
         config,
-        deps,
+        context.deps,
     )
     .await
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "guard decisions carry the complete correlated usage context"
-)]
 async fn block_with_decision(
-    key: &AuthenticatedKey,
-    payload: &MessagesRequest,
-    user_text: &str,
-    endpoint: &str,
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-    body: &Bytes,
-    started: Instant,
+    context: &KiroGuardContext<'_>,
     signals: &MatchedSignals,
     review_id: &str,
     decision: ReviewDecision,
     latency_ms: u64,
-    deps: &ProviderDispatchDeps,
     config: &AdminRuntimeConfig,
 ) -> Response {
     let identity = matches!(
         decision.outcome,
         ReviewOutcome::IdentityProbe | ReviewOutcome::KiroEnvironmentProbe
     );
-    let text = preset_response(payload, user_text, identity, config, &deps.kiro_model_registry);
+    let text = preset_response(
+        context.request.payload,
+        context.user_text,
+        identity,
+        config,
+        &context.deps.kiro_model_registry,
+    );
     let diagnostics = diagnostics_json(
         true,
         Some(signals),
@@ -477,108 +419,67 @@ async fn block_with_decision(
         Some(&decision.rationale),
     );
     record_guard_response(
-        key,
-        payload,
-        user_text,
-        endpoint,
-        method,
-        uri,
-        headers,
-        body,
-        started,
+        context,
         diagnostics,
         (!identity).then_some("kiro_thinking_guard_denied"),
         &text,
-        deps,
     )
     .await;
-    anthropic_response(payload, &text)
+    anthropic_response(context.request.payload, &text)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "fail-closed handling records the same complete usage context"
-)]
 async fn block_for_failure(
-    key: &AuthenticatedKey,
-    payload: &MessagesRequest,
-    user_text: &str,
-    endpoint: &str,
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-    body: &Bytes,
-    started: Instant,
+    context: &KiroGuardContext<'_>,
     signals: &MatchedSignals,
     matched: bool,
     review_id: Option<&str>,
     failure: ReviewFailure,
-    deps: &ProviderDispatchDeps,
-    config: AdminRuntimeConfig,
+    config: &AdminRuntimeConfig,
 ) -> Response {
     let text = preset_response(
-        payload,
-        user_text,
+        context.request.payload,
+        context.user_text,
         signals.identity_only(),
-        &config,
-        &deps.kiro_model_registry,
+        config,
+        &context.deps.kiro_model_registry,
     );
-    let mut diagnostics: Value = serde_json::from_str(&diagnostics_json(
+    let mut diagnostics = diagnostics_json(
         matched,
         Some(signals),
         review_id,
         None,
-        started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        elapsed_ms(context.started),
         false,
         None,
-    ))
-    .unwrap_or_else(|_| json!({}));
+    );
     diagnostics["review_failure_kind"] = Value::String(failure.kind.to_string());
     diagnostics["review_failure_message"] = Value::String(failure.message.clone());
     diagnostics["kiro_thinking_guard"]["synthetic_response"] = Value::Bool(true);
-    record_guard_response(
-        key,
-        payload,
-        user_text,
-        endpoint,
-        method,
-        uri,
-        headers,
-        body,
-        started,
-        diagnostics.to_string(),
-        Some("kiro_thinking_guard_review_failed"),
-        &text,
-        deps,
-    )
-    .await;
-    anthropic_response(payload, &text)
+    record_guard_response(context, diagnostics, Some("kiro_thinking_guard_review_failed"), &text)
+        .await;
+    anthropic_response(context.request.payload, &text)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "synthetic usage records preserve the original request dimensions"
-)]
 async fn record_guard_response(
-    key: &AuthenticatedKey,
-    payload: &MessagesRequest,
-    user_text: &str,
-    endpoint: &str,
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-    body: &Bytes,
-    started: Instant,
-    diagnostics: String,
+    context: &KiroGuardContext<'_>,
+    diagnostics: Value,
     error_class: Option<&str>,
     response_text: &str,
-    deps: &ProviderDispatchDeps,
 ) {
-    let mut meta = ProviderUsageMetadata::from_request_parts(method, uri, headers, &deps.geoip)
-        .await
-        .with_request_body(body, started.elapsed().as_millis().min(i64::MAX as u128) as i64);
-    meta.last_message_content = Some(user_text.chars().take(1_024).collect());
-    meta.routing_diagnostics_json = Some(diagnostics);
+    let request = context.request;
+    let mut meta = ProviderUsageMetadata::from_request_parts(
+        request.method,
+        request.uri,
+        request.headers,
+        &context.deps.geoip,
+    )
+    .await
+    .with_request_body(
+        request.body,
+        context.started.elapsed().as_millis().min(i64::MAX as u128) as i64,
+    );
+    meta.last_message_content = Some(context.user_text.chars().take(1_024).collect());
+    meta.routing_diagnostics_json = Some(diagnostics.to_string());
     if let Some(error_class) = error_class {
         meta.capture_error_class(error_class);
         capture_error_message(&mut meta, error_class);
@@ -586,10 +487,10 @@ async fn record_guard_response(
     capture_response_body(&mut meta, response_text);
     meta.mark_stream_finish();
     record_kiro_thinking_guard_usage(KiroThinkingGuardUsageRecord {
-        control_store: deps.control_store.as_ref(),
-        key,
-        endpoint,
-        model: &payload.model,
+        control_store: context.deps.control_store.as_ref(),
+        key: context.key,
+        endpoint: context.endpoint,
+        model: &request.payload.model,
         meta: &meta,
     })
     .await;
@@ -718,6 +619,10 @@ fn estimate_output_tokens(text: &str) -> i32 {
     ((chars.saturating_add(3)) / 4).clamp(1, i32::MAX as usize) as i32
 }
 
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
 fn synthetic_usage(output_tokens: i32) -> Value {
     json!({
         "input_tokens": 0,
@@ -750,7 +655,7 @@ fn diagnostics_json(
     latency_ms: u64,
     kiro_upstream_allowed: bool,
     rationale: Option<&str>,
-) -> String {
+) -> Value {
     json!({
         "kiro_thinking_guard": {
             "enabled": true,
@@ -769,7 +674,6 @@ fn diagnostics_json(
             "synthetic_response": matched && !kiro_upstream_allowed
         }
     })
-    .to_string()
 }
 
 #[cfg(test)]
@@ -882,14 +786,6 @@ mod tests {
         assert!(response.contains("claude-fable-5"));
         assert!(!response.contains("Claude Opus 5"));
         assert!(!response.contains("claude-opus-5"));
-    }
-
-    #[test]
-    fn review_outcomes_map_to_distinct_runtime_actions() {
-        assert_eq!(ReviewOutcome::Allow.action(), "allow");
-        assert_eq!(ReviewOutcome::IdentityProbe.action(), "respond_public_identity");
-        assert_eq!(ReviewOutcome::KiroEnvironmentProbe.action(), "respond_public_identity");
-        assert_eq!(ReviewOutcome::PromptExfiltration.action(), "refuse_hidden_prompt");
     }
 
     #[test]

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use super::{
     structured_review::{
-        record_synthetic_review_failure, run_structured_review, synthetic_review_failure_status,
+        record_synthetic_review_failure, review_failure_status, run_structured_review,
         ReviewFailure, ReviewSignals, ReviewSourceIdentity, ReviewTranscript,
         StructuredReviewPolicy, StructuredReviewRequest,
     },
@@ -263,7 +263,7 @@ pub(super) async fn apply_codex_content_review(
                         StructuredReviewKind::CodexContent,
                         source_key,
                         &config,
-                        synthetic_review_failure_status(&failure),
+                        review_failure_status(failure.kind),
                         &failure,
                         deps,
                     )

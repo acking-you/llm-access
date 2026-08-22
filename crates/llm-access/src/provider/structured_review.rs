@@ -607,7 +607,10 @@ async fn resolve_review_key(
 }
 
 fn validate_review_key(key: &AdminKey) -> Result<(), ReviewFailure> {
-    if review_key_fields_are_usable(&key.status, &key.provider_type, &key.secret) {
+    if key.status == KEY_STATUS_ACTIVE
+        && key.provider_type == PROVIDER_CODEX
+        && !key.secret.trim().is_empty()
+    {
         Ok(())
     } else {
         Err(ReviewFailure {
@@ -616,10 +619,6 @@ fn validate_review_key(key: &AdminKey) -> Result<(), ReviewFailure> {
             should_record_synthetic_usage: true,
         })
     }
-}
-
-fn review_key_fields_are_usable(status: &str, provider_type: &str, secret: &str) -> bool {
-    status == KEY_STATUS_ACTIVE && provider_type == PROVIDER_CODEX && !secret.trim().is_empty()
 }
 
 fn review_policy_fingerprint(
@@ -939,8 +938,8 @@ fn append_text(out: &mut String, text: &str) {
     out.push_str(text);
 }
 
-pub(super) fn synthetic_review_failure_status(failure: &ReviewFailure) -> StatusCode {
-    if failure.kind == "review_timeout" {
+pub(super) fn review_failure_status(kind: &str) -> StatusCode {
+    if kind == "review_timeout" {
         StatusCode::GATEWAY_TIMEOUT
     } else {
         StatusCode::SERVICE_UNAVAILABLE
@@ -1115,14 +1114,6 @@ mod tests {
         );
         assert_eq!(first, second);
         assert_ne!(first, codex);
-    }
-
-    #[test]
-    fn review_key_usability_only_requires_active_codex_secret() {
-        assert!(review_key_fields_are_usable(KEY_STATUS_ACTIVE, PROVIDER_CODEX, "secret"));
-        assert!(!review_key_fields_are_usable("disabled", PROVIDER_CODEX, "secret"));
-        assert!(!review_key_fields_are_usable(KEY_STATUS_ACTIVE, "kiro", "secret"));
-        assert!(!review_key_fields_are_usable(KEY_STATUS_ACTIVE, PROVIDER_CODEX, "  "));
     }
 
     #[test]

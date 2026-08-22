@@ -267,7 +267,7 @@ export function SettingsPage() {
           <div className="console-review-overview-head">
             <div>
               <strong>{reviewKeyId ? "Review transport 已配置" : "Review transport 尚未配置 Key"}</strong>
-              <span>统一使用 codex-auto-review、严格 JSON Schema 和稳定的 policy-scoped prompt cache key。</span>
+              <span>统一使用 codex-auto-review、严格 JSON Schema 和与父 Thread 对齐的 prompt cache key。</span>
             </div>
             <span>{reviewKeyId ? `${reviewKeyId} · ${reviewTimeout}` : `等待配置 · ${reviewTimeout}`}</span>
           </div>
