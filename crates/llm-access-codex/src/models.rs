@@ -392,7 +392,7 @@ pub fn normalize_public_model_catalog_value_for_client_version(
 
 /// Build the standalone service's default public model catalog.
 pub fn default_public_model_catalog_value() -> Result<Value> {
-    default_public_model_catalog_value_for_client_version("0.148.0")
+    default_public_model_catalog_value_for_client_version("0.149.0")
 }
 
 /// Build the standalone service's public catalog for one effective client

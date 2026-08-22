@@ -323,6 +323,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "kiro_model_system_prompt_token_offset",
         sql: include_str!("../migrations/postgres/0062_kiro_model_system_prompt_token_offset.sql"),
     },
+    SqlMigration {
+        version: 63,
+        name: "codex_client_version_0149",
+        sql: include_str!("../migrations/postgres/0063_codex_client_version_0149.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -798,6 +803,21 @@ mod tests {
         assert!(migration
             .sql
             .contains("codex_client_version IN ('0.144.1', '0.146.0')"));
+    }
+
+    #[test]
+    fn postgres_migrations_include_codex_client_version_0149() {
+        let migrations = super::postgres_migrations();
+        let migration = migrations
+            .iter()
+            .find(|migration| migration.name == "codex_client_version_0149")
+            .expect("Codex 0.149 client version migration exists");
+
+        assert_eq!(migration.version, 63);
+        assert!(migration.sql.contains("codex_client_version = '0.149.0'"));
+        assert!(migration
+            .sql
+            .contains("WHERE codex_client_version = '0.148.0'"));
     }
 
     #[test]
