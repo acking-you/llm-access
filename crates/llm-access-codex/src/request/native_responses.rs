@@ -66,6 +66,9 @@ pub fn apply_codex_model_transport_profile(
     } else {
         normalize_native_responses_lite_prefix(root, profile)?;
     }
+    // Current Codex always disables top-level parallel tool calls for Responses
+    // Lite. Code Mode can still run nested tools concurrently inside one `exec`
+    // call; standard Responses requests retain the caller's explicit setting.
     root.insert("parallel_tool_calls".to_string(), Value::Bool(false));
     let reasoning = root
         .entry("reasoning".to_string())

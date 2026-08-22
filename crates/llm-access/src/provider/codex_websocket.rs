@@ -1819,7 +1819,7 @@ mod tests {
 
     #[test]
     fn responses_websocket_lite_follows_key_and_model_catalog() {
-        for model in ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra"] {
+        for model in ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "codex-auto-review"] {
             let frame = json!({
                 "type": "response.create",
                 "model": model,

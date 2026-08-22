@@ -16,7 +16,7 @@ use crate::{
 const GATEWAY_MODELS_OWNER: &str = "static-flow";
 const DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT: u64 = 95;
 // Pinned from openai/codex main at
-// 4f38432d8709bb5f46eca72e9f372cbe2967fefc.
+// 343074d4207d572809bd8cea15f4be1d09d98e0b.
 const BUNDLED_CODEX_MODELS_JSON: &str = include_str!("../codex_models.json");
 static DEFAULT_PUBLIC_MODEL_CATALOG: LazyLock<Result<Value, String>> = LazyLock::new(|| {
     let catalog = serde_json::from_str(BUNDLED_CODEX_MODELS_JSON).map_err(|err| err.to_string())?;
@@ -36,6 +36,10 @@ pub struct CodexModelTransportProfile {
     pub minimal_client_version: String,
     /// Whether the model requires the Responses Lite wire contract.
     pub use_responses_lite: bool,
+    /// Whether the model advertises support for multiple top-level tool calls.
+    /// This is capability metadata; the request's `parallel_tool_calls` value
+    /// remains the caller's per-turn choice outside Responses Lite.
+    pub supports_parallel_tool_calls: bool,
     /// Optional tool-mode restriction declared by the model.
     pub tool_mode: Option<String>,
     /// User-facing reasoning efforts accepted by this model.
@@ -112,6 +116,10 @@ fn parse_bundled_transport_profiles() -> Result<HashMap<String, CodexModelTransp
                 .to_string(),
             use_responses_lite: model
                 .get("use_responses_lite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            supports_parallel_tool_calls: model
+                .get("supports_parallel_tool_calls")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             tool_mode: model
@@ -254,7 +262,6 @@ pub fn normalize_public_model_catalog_value(
         if let Some(object) = item.as_object_mut() {
             object.insert("slug".to_string(), Value::String(final_slug.to_string()));
             object.remove("base_instructions");
-            object.remove("supports_parallel_tool_calls");
             if was_alias
                 && object.get("display_name").and_then(Value::as_str) == Some(raw_slug.as_str())
             {
@@ -322,6 +329,10 @@ fn apply_trusted_profile_to_catalog_item(item: &mut Value, profile: &CodexModelT
         Value::String(profile.minimal_client_version.clone()),
     );
     object.insert("use_responses_lite".to_string(), Value::Bool(profile.use_responses_lite));
+    object.insert(
+        "supports_parallel_tool_calls".to_string(),
+        Value::Bool(profile.supports_parallel_tool_calls),
+    );
     match profile.tool_mode.as_deref() {
         Some(tool_mode) => {
             object.insert("tool_mode".to_string(), Value::String(tool_mode.to_string()));
@@ -554,7 +565,7 @@ mod tests {
         assert_eq!(models[0]["supported_in_api"], true);
         assert_eq!(models[1]["slug"], "gpt-5.5");
         assert!(models[1].get("base_instructions").is_none());
-        assert!(models[1].get("supports_parallel_tool_calls").is_none());
+        assert_eq!(models[1]["supports_parallel_tool_calls"], true);
         assert_eq!(models[1]["model_messages"]["instructions_template"], "upstream template");
     }
 
@@ -584,7 +595,7 @@ mod tests {
         let model = &value["models"][0];
 
         assert!(model.get("base_instructions").is_none());
-        assert!(model.get("supports_parallel_tool_calls").is_none());
+        assert_eq!(model["supports_parallel_tool_calls"], true);
         assert_eq!(model["model_messages"]["instructions_template"], "upstream template");
         assert_eq!(
             model["model_messages"]["instructions_variables"]["personality_pragmatic"],
@@ -647,7 +658,10 @@ mod tests {
             .all(|item| item.get("base_instructions").is_none()));
         assert!(models
             .iter()
-            .all(|item| item.get("supports_parallel_tool_calls").is_none()));
+            .all(|item| item["supports_parallel_tool_calls"] == true));
+        assert!(models
+            .iter()
+            .all(|item| item["shell_type"] == "unified_exec"));
     }
 
     #[test]
@@ -706,6 +720,7 @@ mod tests {
                     "slug": "gpt-5.6-luna",
                     "minimal_client_version": "0.0.1",
                     "use_responses_lite": false,
+                    "supports_parallel_tool_calls": false,
                     "supported_in_api": true
                 },
                 {"slug": "gpt-unreviewed", "supported_in_api": true}
@@ -721,17 +736,18 @@ mod tests {
         assert_eq!(models[0]["slug"], "gpt-5.6-luna");
         assert_eq!(models[0]["minimal_client_version"], "0.144.0");
         assert_eq!(models[0]["use_responses_lite"], true);
+        assert_eq!(models[0]["supports_parallel_tool_calls"], true);
     }
 
     #[test]
     fn bundled_lite_transport_profiles_match_current_codex_catalog() {
-        for model in ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra"] {
+        for model in ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "codex-auto-review"] {
             let profile = codex_model_transport_profile(model)
                 .expect("profile catalog should parse")
                 .expect("Lite model profile should exist");
 
             assert!(profile.use_responses_lite, "model={model}");
-            assert_eq!(profile.minimal_client_version, "0.144.0");
+            assert!(profile.supports_parallel_tool_calls, "model={model}");
             assert_eq!(profile.tool_mode.as_deref(), Some("code_mode_only"));
             assert!(profile.supported_reasoning_efforts.contains("max"));
             assert!(profile.base_instructions.starts_with("You are Codex"));
@@ -739,6 +755,12 @@ mod tests {
             assert_eq!(profile.effective_context_window_percent, 95);
             assert_eq!(profile.context_window, Some(272_000));
             assert_eq!(profile.max_context_window, Some(872_000));
+        }
+        for model in ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra"] {
+            let profile = codex_model_transport_profile(model)
+                .expect("profile catalog should parse")
+                .expect("5.6 model profile should exist");
+            assert_eq!(profile.minimal_client_version, "0.144.0");
         }
     }
 

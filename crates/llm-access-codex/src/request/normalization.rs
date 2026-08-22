@@ -418,6 +418,8 @@ pub fn normalize_responses_request(
         .and_then(Value::as_array)
         .is_some_and(|items| !items.is_empty());
     if !has_non_empty_tools {
+        // `parallel_tool_calls` is a per-request caller preference. Only supply
+        // the harmless no-tools default; never replace an explicit value here.
         root.entry("parallel_tool_calls".to_string())
             .or_insert(Value::Bool(false));
     }

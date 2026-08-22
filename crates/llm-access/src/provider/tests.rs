@@ -9214,10 +9214,21 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
                 == request.session_id.as_deref().unwrap_or_default()
     }));
     assert!(review_requests.iter().all(|request| {
-        request.body["input"][1]["content"][0]["text"]
-            .as_str()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-            .is_some_and(|payload| {
+        request.body.get("instructions").is_none()
+            && request.body.get("tools").is_none()
+            && request.body["parallel_tool_calls"] == false
+            && request.body["input"][0]["type"] == "additional_tools"
+    }));
+    assert!(review_requests.iter().all(|request| {
+        request.body["input"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("content").and_then(serde_json::Value::as_array))
+            .flatten()
+            .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+            .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .any(|payload| {
                 payload["category_definitions"][0]["code"] == "cyber"
                     && payload["category_definitions"][0]["severity"] == "high"
                     && payload["category_definitions"][0]["description"]

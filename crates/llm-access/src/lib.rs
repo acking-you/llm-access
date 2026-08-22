@@ -1310,7 +1310,8 @@ mod tests {
             .expect("gpt-5.5 model");
         assert!(model["model_messages"].is_object());
         assert!(model.get("base_instructions").is_none());
-        assert!(model.get("supports_parallel_tool_calls").is_none());
+        assert_eq!(model["supports_parallel_tool_calls"], true);
+        assert_eq!(model["shell_type"], "unified_exec");
     }
 
     #[tokio::test]

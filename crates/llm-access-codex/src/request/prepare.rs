@@ -203,7 +203,7 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
         .map(ToString::to_string);
     let profile_model = model
         .as_deref()
-        .filter(|model| model.starts_with("gpt-"))
+        .filter(|model| model.starts_with("gpt-") || *model == "codex-auto-review")
         .unwrap_or(super::DEFAULT_PUBLIC_GPT_MODEL_ID);
     let trusted_model_profile = codex_model_transport_profile(profile_model)
         .map_err(|err| internal_error("Failed to load Codex model transport profiles", err))?;

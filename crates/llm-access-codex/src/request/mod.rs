@@ -1172,6 +1172,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn standard_responses_preserves_client_parallel_tool_calls_preference() {
+        let headers = axum::http::HeaderMap::new();
+        for parallel_tool_calls in [false, true] {
+            let body = Body::from(
+                json!({
+                    "model": "gpt-5.5",
+                    "input": [{"role": "user", "content": "hello"}],
+                    "tools": [{
+                        "type": "function",
+                        "name": "lookup",
+                        "description": "look something up",
+                        "parameters": {"type": "object", "properties": {}}
+                    }],
+                    "parallel_tool_calls": parallel_tool_calls
+                })
+                .to_string(),
+            );
+
+            let prepared = prepare_gateway_request(
+                "/v1/responses",
+                "",
+                axum::http::Method::POST,
+                &headers,
+                body,
+                1024 * 1024,
+            )
+            .await
+            .expect("standard Responses request should preserve caller preference");
+            let upstream: serde_json::Value =
+                serde_json::from_slice(&prepared.request_body).expect("upstream body json");
+
+            assert_eq!(upstream["parallel_tool_calls"], parallel_tool_calls);
+        }
+    }
+
+    #[tokio::test]
     async fn prepare_gateway_request_repairs_chat_tool_call_without_output() {
         let headers = axum::http::HeaderMap::new();
         let body = Body::from(
@@ -2278,7 +2314,7 @@ mod tests {
     #[test]
     fn disabled_responses_lite_uses_standard_contract_for_all_lite_models() {
         let headers = axum::http::HeaderMap::new();
-        for model in ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra"] {
+        for model in ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "codex-auto-review"] {
             let body = Bytes::from(
                 json!({
                     "model": model,
@@ -2303,6 +2339,7 @@ mod tests {
                         },
                         {"role": "user", "content": "hello"}
                     ],
+                    "parallel_tool_calls": true,
                     "stream": true
                 })
                 .to_string(),
@@ -2331,7 +2368,7 @@ mod tests {
             assert!(upstream["input"]
                 .as_array()
                 .is_some_and(|input| input.iter().all(|item| item["type"] != "additional_tools")));
-            assert!(upstream.get("parallel_tool_calls").is_none());
+            assert_eq!(upstream["parallel_tool_calls"], true);
             assert!(upstream["reasoning"].get("effort").is_some());
             assert!(upstream["reasoning"].get("context").is_none());
         }
@@ -2340,7 +2377,7 @@ mod tests {
     #[test]
     fn enabled_responses_lite_uses_lite_contract_for_all_lite_models() {
         let headers = axum::http::HeaderMap::new();
-        for model in ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra"] {
+        for model in ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "codex-auto-review"] {
             let prepared = prepare_gateway_request_from_bytes_with_policy(
                 "/v1/responses",
                 "",
@@ -2351,6 +2388,7 @@ mod tests {
                         "model": model,
                         "instructions": "client supplied instructions",
                         "input": [{"role": "user", "content": "hello"}],
+                        "parallel_tool_calls": true,
                         "stream": true
                     })
                     .to_string(),
@@ -2369,6 +2407,7 @@ mod tests {
             assert_eq!(upstream["input"][0]["type"], "additional_tools");
             assert_eq!(upstream["input"][1]["content"][0]["text"], model_instructions(model));
             assert_eq!(upstream.get("instructions"), None);
+            assert_eq!(upstream["parallel_tool_calls"], false);
         }
     }
 
