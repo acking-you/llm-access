@@ -338,6 +338,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "kiro_stream_idle_timeout_90s",
         sql: include_str!("../migrations/postgres/0065_kiro_stream_idle_timeout_90s.sql"),
     },
+    SqlMigration {
+        version: 66,
+        name: "kiro_auth_refresh_concurrency",
+        sql: include_str!("../migrations/postgres/0066_kiro_auth_refresh_concurrency.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -1193,5 +1198,22 @@ mod tests {
         assert!(migration
             .sql
             .contains("kiro_stream_idle_timeout_ms = 30000"));
+    }
+
+    #[test]
+    fn postgres_migration_66_adds_kiro_auth_refresh_concurrency() {
+        let migrations = super::postgres_migrations();
+        let migration = migrations
+            .iter()
+            .find(|migration| migration.version == 66)
+            .expect("migration 66 registered");
+
+        assert_eq!(migration.name, "kiro_auth_refresh_concurrency");
+        assert!(migration.sql.contains("kiro_auth_refresh_max_concurrency"));
+        assert!(migration
+            .sql
+            .contains("kiro_auth_refresh_per_proxy_max_concurrency"));
+        assert!(migration.sql.contains("DEFAULT 8"));
+        assert!(migration.sql.contains("DEFAULT 1"));
     }
 }

@@ -78,6 +78,7 @@ pub(crate) use codex_session_affinity::{
 use codex_session_rejection::CodexSessionRejection;
 pub use codex_websocket::codex_websocket_entry;
 pub use entry::{provider_entry, provider_entry_handler};
+pub(crate) use errors::retry_after_header_duration;
 use errors::{anthropic_json_error, summarize_error_bytes};
 #[cfg(test)]
 use errors::{

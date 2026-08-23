@@ -88,6 +88,10 @@ impl RefreshTask {
     pub(crate) fn payload<T: Any>(&self) -> Option<&T> {
         self.payload.downcast_ref::<T>()
     }
+
+    pub(crate) fn account_name(&self) -> &str {
+        &self.key.account_name
+    }
 }
 
 #[async_trait]
@@ -98,7 +102,7 @@ pub(crate) trait RefreshTaskProvider: Send + Sync + 'static {
 
     async fn refresh_task(&self, task: &RefreshTask) -> anyhow::Result<()>;
 
-    async fn next_delay(&self) -> anyhow::Result<Duration>;
+    async fn next_delay(&self, task: &RefreshTask) -> anyhow::Result<Duration>;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -404,15 +408,19 @@ async fn refresh_worker_loop(
                 "background refresh task failed: {err:#}"
             );
         }
-        let delay = job.provider.next_delay().await.unwrap_or_else(|err| {
-            tracing::warn!(
-                worker_index,
-                provider = key.provider,
-                account_name = %key.account_name,
-                "failed to load background refresh delay: {err:#}"
-            );
-            FALLBACK_REFRESH_DELAY
-        });
+        let delay = job
+            .provider
+            .next_delay(&job.task)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(
+                    worker_index,
+                    provider = key.provider,
+                    account_name = %key.account_name,
+                    "failed to load background refresh delay: {err:#}"
+                );
+                FALLBACK_REFRESH_DELAY
+            });
         let next_due = now_ms().saturating_add(duration_ms(delay));
         let mut state = state.lock().await;
         state.complete(&key, next_due);
@@ -487,7 +495,7 @@ mod tests {
             Ok(())
         }
 
-        async fn next_delay(&self) -> anyhow::Result<Duration> {
+        async fn next_delay(&self, _task: &RefreshTask) -> anyhow::Result<Duration> {
             Ok(Duration::from_secs(30))
         }
     }

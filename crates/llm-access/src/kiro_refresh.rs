@@ -2,7 +2,12 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock, Mutex},
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, LazyLock, Mutex,
+    },
+    time::{Duration as StdDuration, Instant},
 };
 
 use anyhow::{anyhow, bail, Context};
@@ -33,6 +38,10 @@ const KIRO_IDC_AMZ_SDK_REQUEST: &str = "attempt=1; max=4";
 const KIRO_UPSTREAM_BASE_URL_ENV: &str = "KIRO_UPSTREAM_BASE_URL";
 const KIRO_RUNTIME_UPSTREAM_BASE_URL_ENV: &str = "KIRO_RUNTIME_UPSTREAM_BASE_URL";
 const KIRO_MANAGEMENT_UPSTREAM_BASE_URL_ENV: &str = "KIRO_MANAGEMENT_UPSTREAM_BASE_URL";
+#[cfg(test)]
+const KIRO_AUTH_UPSTREAM_BASE_URL_ENV: &str = "KIRO_AUTH_UPSTREAM_BASE_URL";
+const DEFAULT_TRANSIENT_REFRESH_COOLDOWN: StdDuration = StdDuration::from_secs(30);
+const MAX_TRANSIENT_REFRESH_COOLDOWN: StdDuration = StdDuration::from_secs(5 * 60);
 const KIRO_SOCIAL_SIGN_IN_PROFILE_ARN: &str =
     "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK";
 const KIRO_BUILDER_ID_PROFILE_ARN: &str =
@@ -50,6 +59,240 @@ const KIRO_STANDARD_PROFILE_REGIONS: &[&str] = &[
 
 static REFRESH_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static REFRESH_COORDINATOR: LazyLock<RefreshCoordinator> = LazyLock::new(RefreshCoordinator::new);
+
+struct RefreshCoordinator {
+    global_limit: Arc<DynamicRefreshLimiter>,
+    proxy_limits: Mutex<HashMap<u64, Arc<DynamicRefreshLimiter>>>,
+    per_proxy_max: AtomicUsize,
+    cooldowns: Mutex<HashMap<String, RefreshCooldown>>,
+}
+
+struct DynamicRefreshLimiter {
+    state: Mutex<DynamicRefreshLimiterState>,
+    notify: tokio::sync::Notify,
+}
+
+struct DynamicRefreshLimiterState {
+    active: usize,
+    max: usize,
+}
+
+impl DynamicRefreshLimiter {
+    fn new(max: usize) -> Self {
+        Self {
+            state: Mutex::new(DynamicRefreshLimiterState {
+                active: 0,
+                max,
+            }),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn set_max(&self, max: usize) -> anyhow::Result<bool> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("AWS Bedrock authentication refresh limiter poisoned"))?;
+        if state.max == max {
+            return Ok(false);
+        }
+        state.max = max;
+        drop(state);
+        self.notify.notify_waiters();
+        Ok(true)
+    }
+
+    async fn acquire(self: &Arc<Self>) -> anyhow::Result<DynamicRefreshPermit> {
+        loop {
+            // Register before checking state so a release between the check and
+            // await cannot strand this waiter.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| anyhow!("AWS Bedrock authentication refresh limiter poisoned"))?;
+                if state.active < state.max {
+                    state.active += 1;
+                    return Ok(DynamicRefreshPermit {
+                        limiter: Arc::clone(self),
+                    });
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+struct DynamicRefreshPermit {
+    limiter: Arc<DynamicRefreshLimiter>,
+}
+
+impl Drop for DynamicRefreshPermit {
+    fn drop(&mut self) {
+        let mut state = self
+            .limiter
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active = state.active.saturating_sub(1);
+        drop(state);
+        self.limiter.notify.notify_one();
+    }
+}
+
+#[derive(Clone)]
+struct RefreshCooldown {
+    until: Instant,
+    reason: String,
+}
+
+impl RefreshCoordinator {
+    fn new() -> Self {
+        Self::with_limits(
+            llm_access_core::store::DEFAULT_KIRO_AUTH_REFRESH_MAX_CONCURRENCY as usize,
+            llm_access_core::store::DEFAULT_KIRO_AUTH_REFRESH_PER_PROXY_MAX_CONCURRENCY as usize,
+        )
+    }
+
+    fn with_limits(global_limit: usize, per_proxy_limit: usize) -> Self {
+        Self {
+            global_limit: Arc::new(DynamicRefreshLimiter::new(global_limit)),
+            proxy_limits: Mutex::new(HashMap::new()),
+            per_proxy_max: AtomicUsize::new(per_proxy_limit),
+            cooldowns: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn configure(&self, global_limit: usize, per_proxy_limit: usize) -> anyhow::Result<()> {
+        let global_limit = global_limit.clamp(1, 256);
+        let per_proxy_limit = per_proxy_limit.clamp(1, 256);
+        let global_changed = self.global_limit.set_max(global_limit)?;
+        let previous_per_proxy = self.per_proxy_max.swap(per_proxy_limit, Ordering::AcqRel);
+        let per_proxy_changed = previous_per_proxy != per_proxy_limit;
+        if per_proxy_changed {
+            for limiter in self
+                .proxy_limits
+                .lock()
+                .map_err(|_| {
+                    anyhow!("AWS Bedrock authentication refresh proxy limiter registry poisoned")
+                })?
+                .values()
+            {
+                let _ = limiter.set_max(per_proxy_limit)?;
+            }
+        }
+        if !global_changed && !per_proxy_changed {
+            return Ok(());
+        }
+        tracing::info!(
+            global_limit,
+            per_proxy_limit,
+            "updated AWS Bedrock authentication refresh concurrency"
+        );
+        Ok(())
+    }
+
+    async fn acquire(&self, route: &ProviderKiroRoute) -> anyhow::Result<RefreshPermits> {
+        // Take the egress permit first so waiters for one busy proxy do not
+        // consume the small global refresh budget needed by other proxies.
+        let proxy_limit = {
+            let key = refresh_egress_key(route.proxy.as_ref());
+            let per_proxy_max = self.per_proxy_max.load(Ordering::Acquire);
+            self.proxy_limits
+                .lock()
+                .map_err(|_| {
+                    anyhow!("AWS Bedrock authentication refresh proxy limiter registry poisoned")
+                })?
+                .entry(key)
+                .or_insert_with(|| Arc::new(DynamicRefreshLimiter::new(per_proxy_max)))
+                .clone()
+        };
+        let proxy = proxy_limit.acquire().await?;
+        let global = self.global_limit.acquire().await?;
+        Ok(RefreshPermits {
+            _proxy: proxy,
+            _global: global,
+        })
+    }
+
+    fn cooldown_remaining(&self, account_name: &str) -> anyhow::Result<Option<RefreshCooldown>> {
+        let mut cooldowns = self.cooldowns.lock().map_err(|_| {
+            anyhow!("AWS Bedrock authentication refresh cooldown registry poisoned")
+        })?;
+        let Some(cooldown) = cooldowns.get(account_name).cloned() else {
+            return Ok(None);
+        };
+        if cooldown.until > Instant::now() {
+            return Ok(Some(cooldown));
+        }
+        cooldowns.remove(account_name);
+        Ok(None)
+    }
+
+    fn mark_cooldown(
+        &self,
+        account_name: &str,
+        retry_after: Option<StdDuration>,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        let delay = retry_after
+            .unwrap_or(DEFAULT_TRANSIENT_REFRESH_COOLDOWN)
+            .min(MAX_TRANSIENT_REFRESH_COOLDOWN);
+        self.cooldowns
+            .lock()
+            .map_err(|_| anyhow!("AWS Bedrock authentication refresh cooldown registry poisoned"))?
+            .insert(account_name.to_string(), RefreshCooldown {
+                until: Instant::now() + delay,
+                reason: reason.to_string(),
+            });
+        Ok(())
+    }
+
+    fn clear_cooldown(&self, account_name: &str) -> anyhow::Result<()> {
+        self.cooldowns
+            .lock()
+            .map_err(|_| anyhow!("AWS Bedrock authentication refresh cooldown registry poisoned"))?
+            .remove(account_name);
+        Ok(())
+    }
+}
+
+pub(crate) fn configure_refresh_concurrency(global_limit: u64, per_proxy_limit: u64) {
+    if let Err(error) = REFRESH_COORDINATOR.configure(
+        usize::try_from(global_limit).unwrap_or(usize::MAX),
+        usize::try_from(per_proxy_limit).unwrap_or(usize::MAX),
+    ) {
+        tracing::warn!(%error, "failed to update AWS Bedrock authentication refresh concurrency");
+    }
+}
+
+struct RefreshPermits {
+    _proxy: DynamicRefreshPermit,
+    _global: DynamicRefreshPermit,
+}
+
+fn refresh_egress_key(proxy: Option<&ProviderProxyConfig>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    match proxy {
+        Some(proxy) => {
+            proxy.proxy_url.hash(&mut hasher);
+            proxy.proxy_username.hash(&mut hasher);
+        },
+        None => "direct".hash(&mut hasher),
+    }
+    hasher.finish()
+}
+
+pub(crate) fn refresh_egress_diagnostic(route: &ProviderKiroRoute) -> String {
+    match route.proxy.as_ref() {
+        Some(proxy) => format!("proxy:{:016x}", refresh_egress_key(Some(proxy))),
+        None => "direct".to_string(),
+    }
+}
 
 /// Permanent credential failure returned by the OAuth/OIDC refresh APIs.
 #[derive(Debug)]
@@ -64,6 +307,28 @@ impl std::fmt::Display for TerminalRefreshAuthError {
 }
 
 impl std::error::Error for TerminalRefreshAuthError {}
+
+/// A temporary authentication refresh failure that must not fan out into a
+/// refresh storm. The retry hint is shared by all callers for the account.
+#[derive(Debug)]
+struct TransientRefreshError {
+    message: String,
+    retry_after: Option<StdDuration>,
+}
+
+impl std::fmt::Display for TransientRefreshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TransientRefreshError {}
+
+pub(crate) fn transient_refresh_retry_after(error: &anyhow::Error) -> Option<StdDuration> {
+    error
+        .downcast_ref::<TransientRefreshError>()
+        .and_then(|error| error.retry_after)
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct KiroCallContext {
@@ -119,12 +384,34 @@ async fn ensure_context_for_route_with_profile_requirement(
 
     let refresh_lock = refresh_lock_for_account(&route.account_name)?;
     let _guard = refresh_lock.lock().await;
-    let latest = parse_route_auth(route)?;
+    let refresh_was_required = force_refresh || needs_refresh(&auth);
+    let latest_route = match store
+        .resolve_kiro_account_route(&route.account_name)
+        .await
+        .context("reload AWS Bedrock account before authentication refresh")?
+    {
+        Some(latest) => latest,
+        None if !refresh_was_required => route.clone(),
+        None => bail!("AWS Bedrock account is no longer available"),
+    };
+    let latest = parse_route_auth(&latest_route)?;
+    if force_refresh && auth_material_changed(&auth, &latest) && !access_token_is_expired(&latest) {
+        let (resolved, changed) =
+            resolve_profile_arn_for_auth(&latest_route, &latest, profile_requirement).await?;
+        if changed {
+            persist_active_kiro_auth_update(&latest_route, store, &resolved).await?;
+        }
+        let access_token = non_empty_access_token(&resolved)?;
+        return Ok(KiroCallContext {
+            auth: resolved,
+            access_token,
+        });
+    }
     if !force_refresh && !needs_refresh(&latest) {
         let (resolved, changed) =
-            resolve_profile_arn_for_auth(route, &latest, profile_requirement).await?;
+            resolve_profile_arn_for_auth(&latest_route, &latest, profile_requirement).await?;
         if changed {
-            persist_active_kiro_auth_update(route, store, &resolved).await?;
+            persist_active_kiro_auth_update(&latest_route, store, &resolved).await?;
         }
         let access_token = non_empty_access_token(&resolved)?;
         return Ok(KiroCallContext {
@@ -133,27 +420,87 @@ async fn ensure_context_for_route_with_profile_requirement(
         });
     }
 
-    let refreshed = match refresh_auth(route, &latest).await {
-        Ok(refreshed) => refreshed,
+    if let Some(cooldown) = REFRESH_COORDINATOR.cooldown_remaining(&route.account_name)? {
+        if !access_token_is_expired(&latest) {
+            tracing::warn!(
+                account = %route.account_name,
+                reason = %cooldown.reason,
+                "using an unexpired AWS Bedrock access token while authentication refresh is cooling down"
+            );
+            return context_from_unexpired_auth(&latest_route, store, &latest, profile_requirement)
+                .await;
+        }
+        return Err(TransientRefreshError {
+            message: cooldown.reason,
+            retry_after: Some(cooldown.until.saturating_duration_since(Instant::now())),
+        }
+        .into());
+    }
+
+    let refreshed = match refresh_auth(&latest_route, &latest).await {
+        Ok(refreshed) => {
+            REFRESH_COORDINATOR.clear_cooldown(&route.account_name)?;
+            refreshed
+        },
         Err(err) => {
             if let Some(auth_failure) = err.downcast_ref::<TerminalRefreshAuthError>() {
                 store
                     .save_kiro_auth_update(terminal_refresh_auth_update(
-                        route,
+                        &latest_route,
                         &latest,
                         auth_failure,
                     )?)
                     .await?;
+                return Err(err);
+            }
+            if let Some(transient) = err.downcast_ref::<TransientRefreshError>() {
+                REFRESH_COORDINATOR.mark_cooldown(
+                    &route.account_name,
+                    transient.retry_after,
+                    &transient.message,
+                )?;
+            }
+            if !access_token_is_expired(&latest) {
+                tracing::warn!(
+                    account = %route.account_name,
+                    error = %err,
+                    "using an unexpired AWS Bedrock access token after proactive authentication refresh failed"
+                );
+                return context_from_unexpired_auth(
+                    &latest_route,
+                    store,
+                    &latest,
+                    profile_requirement,
+                )
+                .await;
             }
             return Err(err);
         },
     };
     let (refreshed, _changed) =
-        resolve_profile_arn_for_auth(route, &refreshed, profile_requirement).await?;
+        resolve_profile_arn_for_auth(&latest_route, &refreshed, profile_requirement).await?;
     let access_token = non_empty_access_token(&refreshed)?;
-    persist_active_kiro_auth_update(route, store, &refreshed).await?;
+    persist_active_kiro_auth_update(&latest_route, store, &refreshed).await?;
     Ok(KiroCallContext {
         auth: refreshed,
+        access_token,
+    })
+}
+
+async fn context_from_unexpired_auth(
+    route: &ProviderKiroRoute,
+    store: &dyn ProviderRouteStore,
+    auth: &KiroAuthRecord,
+    profile_requirement: ProfileArnRequirement,
+) -> anyhow::Result<KiroCallContext> {
+    let (resolved, changed) =
+        resolve_profile_arn_for_auth(route, auth, profile_requirement).await?;
+    if changed {
+        persist_active_kiro_auth_update(route, store, &resolved).await?;
+    }
+    let access_token = non_empty_access_token(&resolved)?;
+    Ok(KiroCallContext {
+        auth: resolved,
         access_token,
     })
 }
@@ -546,6 +893,14 @@ fn configured_upstream_base_url(split_env_var: &str, default: String) -> String 
         .unwrap_or(default)
 }
 
+fn auth_upstream_base_url(region: &str) -> String {
+    #[cfg(test)]
+    if let Some(overridden) = read_upstream_env(KIRO_AUTH_UPSTREAM_BASE_URL_ENV) {
+        return overridden;
+    }
+    format!("https://prod.{region}.auth.desktop.kiro.dev")
+}
+
 fn read_upstream_env(env_var: &str) -> Option<String> {
     std::env::var(env_var)
         .ok()
@@ -617,11 +972,32 @@ fn needs_refresh(auth: &KiroAuthRecord) -> bool {
     expires_at <= Utc::now() + Duration::minutes(REFRESH_EARLY_MINUTES)
 }
 
+fn access_token_is_expired(auth: &KiroAuthRecord) -> bool {
+    let Some(access_token) = auth.access_token.as_deref().map(str::trim) else {
+        return true;
+    };
+    if access_token.is_empty() {
+        return true;
+    }
+    auth.expires_at
+        .as_deref()
+        .and_then(parse_rfc3339_utc)
+        .or_else(|| access_token_expiry(access_token))
+        .is_some_and(|expires_at| expires_at <= Utc::now())
+}
+
+fn auth_material_changed(initial: &KiroAuthRecord, latest: &KiroAuthRecord) -> bool {
+    initial.access_token != latest.access_token
+        || initial.refresh_token != latest.refresh_token
+        || initial.expires_at != latest.expires_at
+}
+
 async fn refresh_auth(
     route: &ProviderKiroRoute,
     auth: &KiroAuthRecord,
 ) -> anyhow::Result<KiroAuthRecord> {
     validate_refresh_token(auth)?;
+    let _permits = REFRESH_COORDINATOR.acquire(route).await?;
     let method = auth.auth_method();
     if matches!(method, "idc" | "builder-id" | "iam") {
         refresh_idc(route, auth).await
@@ -653,8 +1029,9 @@ async fn refresh_social(
         .clone()
         .ok_or_else(|| anyhow!("missing refresh token"))?;
     let region = auth.effective_auth_region();
-    let url = format!("https://prod.{region}.auth.desktop.kiro.dev/refreshToken");
-    let host = format!("prod.{region}.auth.desktop.kiro.dev");
+    let auth_base = auth_upstream_base_url(region);
+    let url = format!("{auth_base}/refreshToken");
+    let host = upstream_host_header(&url)?;
     let client = provider_client(route.proxy.as_ref())?;
     let machine_id = machine_id::generate_from_auth(auth)
         .ok_or_else(|| anyhow!("failed to derive machine id"))?;
@@ -671,9 +1048,13 @@ async fn refresh_social(
         })
         .send()
         .await
-        .context("refresh social token")?;
+        .map_err(|source| TransientRefreshError {
+            message: format!("AWS Bedrock authentication refresh request failed: {source}"),
+            retry_after: Some(DEFAULT_TRANSIENT_REFRESH_COOLDOWN),
+        })?;
     if !response.status().is_success() {
         let status = response.status();
+        let retry_after = crate::provider::retry_after_header_duration(response.headers());
         let body = response.text().await.unwrap_or_default();
         if is_terminal_refresh_auth_failure(status.as_u16(), &body) {
             return Err(TerminalRefreshAuthError {
@@ -681,7 +1062,16 @@ async fn refresh_social(
             }
             .into());
         }
-        bail!("social token refresh failed: {status} {body}");
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            return Err(TransientRefreshError {
+                message: format!(
+                    "AWS Bedrock authentication refresh temporarily failed: {status} {body}"
+                ),
+                retry_after: retry_after.or(Some(DEFAULT_TRANSIENT_REFRESH_COOLDOWN)),
+            }
+            .into());
+        }
+        bail!("AWS Bedrock authentication refresh failed: {status} {body}");
     }
     let payload: RefreshResponse = response.json().await.context("parse refresh response")?;
     let mut next_auth = auth.clone();
@@ -733,9 +1123,13 @@ async fn refresh_idc(
         })
         .send()
         .await
-        .context("refresh idc token")?;
+        .map_err(|source| TransientRefreshError {
+            message: format!("AWS Bedrock authentication refresh request failed: {source}"),
+            retry_after: Some(DEFAULT_TRANSIENT_REFRESH_COOLDOWN),
+        })?;
     if !response.status().is_success() {
         let status = response.status();
+        let retry_after = crate::provider::retry_after_header_duration(response.headers());
         let body = response.text().await.unwrap_or_default();
         if is_terminal_refresh_auth_failure(status.as_u16(), &body) {
             return Err(TerminalRefreshAuthError {
@@ -743,7 +1137,16 @@ async fn refresh_idc(
             }
             .into());
         }
-        bail!("idc token refresh failed: {status} {body}");
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            return Err(TransientRefreshError {
+                message: format!(
+                    "AWS Bedrock authentication refresh temporarily failed: {status} {body}"
+                ),
+                retry_after: retry_after.or(Some(DEFAULT_TRANSIENT_REFRESH_COOLDOWN)),
+            }
+            .into());
+        }
+        bail!("AWS Bedrock authentication refresh failed: {status} {body}");
     }
     let payload: IdcRefreshResponse = response.json().await.context("parse idc refresh")?;
     let mut next_auth = auth.clone();
@@ -864,16 +1267,21 @@ fn now_ms() -> i64 {
               requests"
 )]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
 
     use axum::{
         extract::{Query, State},
+        http::{header, StatusCode},
         response::IntoResponse,
         routing::{get, post},
         Json, Router,
     };
     use llm_access_core::store::{
-        EmptyProviderRouteStore, ProviderKiroAuthUpdate, ProviderKiroRoute,
+        EmptyProviderRouteStore, ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderProxyConfig,
+        ProviderRouteStore,
     };
     use serde_json::json;
 
@@ -919,6 +1327,112 @@ mod tests {
         ) -> anyhow::Result<()> {
             Ok(())
         }
+    }
+
+    struct ReloadingCaptureStore {
+        route: Mutex<ProviderKiroRoute>,
+        updates: Mutex<Vec<ProviderKiroAuthUpdate>>,
+    }
+
+    impl ReloadingCaptureStore {
+        fn new(route: ProviderKiroRoute) -> Self {
+            Self {
+                route: Mutex::new(route),
+                updates: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderRouteStore for ReloadingCaptureStore {
+        async fn resolve_codex_route(
+            &self,
+            _key: &llm_access_core::store::AuthenticatedKey,
+        ) -> anyhow::Result<Option<llm_access_core::store::ProviderCodexRoute>> {
+            Ok(None)
+        }
+
+        async fn resolve_codex_account_route(
+            &self,
+            _account_name: &str,
+        ) -> anyhow::Result<Option<llm_access_core::store::ProviderCodexRoute>> {
+            Ok(None)
+        }
+
+        async fn resolve_kiro_route(
+            &self,
+            _key: &llm_access_core::store::AuthenticatedKey,
+        ) -> anyhow::Result<Option<ProviderKiroRoute>> {
+            Ok(Some(self.route.lock().expect("route").clone()))
+        }
+
+        async fn resolve_kiro_account_route(
+            &self,
+            account_name: &str,
+        ) -> anyhow::Result<Option<ProviderKiroRoute>> {
+            let route = self.route.lock().expect("route");
+            Ok((route.account_name == account_name).then(|| route.clone()))
+        }
+
+        async fn save_kiro_auth_update(
+            &self,
+            update: ProviderKiroAuthUpdate,
+        ) -> anyhow::Result<()> {
+            let mut route = self.route.lock().expect("route");
+            route.auth_json.clone_from(&update.auth_json);
+            route.profile_arn.clone_from(&update.profile_arn);
+            drop(route);
+            self.updates.lock().expect("updates").push(update);
+            Ok(())
+        }
+
+        async fn save_codex_auth_update(
+            &self,
+            _update: llm_access_core::store::ProviderCodexAuthUpdate,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct RefreshUpstreamState {
+        calls: AtomicUsize,
+        status: StatusCode,
+    }
+
+    async fn fake_social_refresh(
+        State(state): State<Arc<RefreshUpstreamState>>,
+    ) -> impl IntoResponse {
+        state.calls.fetch_add(1, Ordering::SeqCst);
+        if state.status.is_success() {
+            return Json(json!({
+                "accessToken": "refreshed-access-token",
+                "refreshToken": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "expiresIn": 3600
+            }))
+            .into_response();
+        }
+        (
+            state.status,
+            [(header::RETRY_AFTER, "60")],
+            Json(json!({"message": "Too many requests. Please try again later."})),
+        )
+            .into_response()
+    }
+
+    async fn spawn_social_refresh_upstream(state: Arc<RefreshUpstreamState>) -> String {
+        let app = Router::new()
+            .route("/refreshToken", post(fake_social_refresh))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind social refresh upstream");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve social refresh upstream");
+        });
+        format!("http://{addr}")
     }
 
     #[derive(Default)]
@@ -984,6 +1498,30 @@ mod tests {
         }
     }
 
+    fn social_route(
+        account_name: &str,
+        access_token: &str,
+        expires_in_seconds: i64,
+    ) -> ProviderKiroRoute {
+        let expires_at =
+            (chrono::Utc::now() + chrono::Duration::seconds(expires_in_seconds)).to_rfc3339();
+        let mut route = static_kiro_route_with_auth_json(
+            &json!({
+                "name": account_name,
+                "accessToken": access_token,
+                "refreshToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "expiresAt": expires_at,
+                "machineId": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "authMethod": "social",
+                "provider": "github"
+            })
+            .to_string(),
+        );
+        route.account_name = account_name.to_string();
+        route.routing_identity = account_name.to_string();
+        route
+    }
+
     async fn fake_usage_limits(
         State(captured): State<Arc<CapturedProfileFallback>>,
         Query(query): Query<std::collections::HashMap<String, String>>,
@@ -1040,6 +1578,7 @@ mod tests {
     fn clear_kiro_upstream_envs() {
         std::env::remove_var("KIRO_RUNTIME_UPSTREAM_BASE_URL");
         std::env::remove_var("KIRO_MANAGEMENT_UPSTREAM_BASE_URL");
+        std::env::remove_var("KIRO_AUTH_UPSTREAM_BASE_URL");
         std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
     }
 
@@ -1224,5 +1763,233 @@ mod tests {
         )]);
         drop(usage_queries);
         clear_kiro_upstream_envs();
+    }
+
+    #[tokio::test]
+    async fn concurrent_stale_callers_share_one_social_refresh() {
+        let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+            .lock()
+            .expect("kiro upstream env lock");
+        clear_kiro_upstream_envs();
+        let state = Arc::new(RefreshUpstreamState {
+            calls: AtomicUsize::new(0),
+            status: StatusCode::OK,
+        });
+        let upstream_base = spawn_social_refresh_upstream(state.clone()).await;
+        std::env::set_var("KIRO_AUTH_UPSTREAM_BASE_URL", upstream_base);
+        let route = Arc::new(social_route("refresh-singleflight", "stale-token", -60));
+        let store = Arc::new(ReloadingCaptureStore::new(route.as_ref().clone()));
+
+        let calls = (0..12).map(|_| {
+            let route = Arc::clone(&route);
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                super::ensure_context_for_route(route.as_ref(), store.as_ref(), false).await
+            })
+        });
+        for call in calls {
+            let context = call
+                .await
+                .expect("refresh task")
+                .expect("shared refresh should succeed");
+            assert_eq!(context.access_token, "refreshed-access-token");
+        }
+
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.updates.lock().expect("updates").len(), 1);
+        clear_kiro_upstream_envs();
+    }
+
+    #[tokio::test]
+    async fn proactive_refresh_429_uses_valid_token_and_shares_cooldown() {
+        let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+            .lock()
+            .expect("kiro upstream env lock");
+        clear_kiro_upstream_envs();
+        let state = Arc::new(RefreshUpstreamState {
+            calls: AtomicUsize::new(0),
+            status: StatusCode::TOO_MANY_REQUESTS,
+        });
+        let upstream_base = spawn_social_refresh_upstream(state.clone()).await;
+        std::env::set_var("KIRO_AUTH_UPSTREAM_BASE_URL", upstream_base);
+        let route = social_route("refresh-valid-429", "still-valid-token", 5 * 60);
+        let store = ReloadingCaptureStore::new(route.clone());
+
+        let first = super::ensure_context_for_route(&route, &store, false)
+            .await
+            .expect("proactive refresh may use the unexpired token");
+        let second = super::ensure_context_for_route(&route, &store, false)
+            .await
+            .expect("cooldown may reuse the unexpired token");
+
+        assert_eq!(first.access_token, "still-valid-token");
+        assert_eq!(second.access_token, "still-valid-token");
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+        clear_kiro_upstream_envs();
+    }
+
+    #[tokio::test]
+    async fn expired_refresh_429_is_cooled_down_without_repeated_upstream_calls() {
+        let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+            .lock()
+            .expect("kiro upstream env lock");
+        clear_kiro_upstream_envs();
+        let state = Arc::new(RefreshUpstreamState {
+            calls: AtomicUsize::new(0),
+            status: StatusCode::TOO_MANY_REQUESTS,
+        });
+        let upstream_base = spawn_social_refresh_upstream(state.clone()).await;
+        std::env::set_var("KIRO_AUTH_UPSTREAM_BASE_URL", upstream_base);
+        let route = social_route("refresh-expired-429", "expired-token", -60);
+        let store = ReloadingCaptureStore::new(route.clone());
+
+        let first = super::ensure_context_for_route(&route, &store, false)
+            .await
+            .expect_err("expired token cannot be reused");
+        let second = super::ensure_context_for_route(&route, &store, false)
+            .await
+            .expect_err("account cooldown should remain retryable");
+
+        assert!(first
+            .to_string()
+            .contains("AWS Bedrock authentication refresh"));
+        assert!(!first.to_string().to_ascii_lowercase().contains("kiro"));
+        assert!(second
+            .to_string()
+            .contains("AWS Bedrock authentication refresh"));
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+        clear_kiro_upstream_envs();
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_reuses_newer_auth_persisted_by_another_caller() {
+        let initial = social_route("force-reload-latest", "initial-token", -60);
+        let latest = social_route("force-reload-latest", "newer-token", 60 * 60);
+        let store = ReloadingCaptureStore::new(latest);
+
+        let context = super::ensure_context_for_route(&initial, &store, true)
+            .await
+            .expect("newer stored authentication should be reused");
+
+        assert_eq!(context.access_token, "newer-token");
+    }
+
+    #[tokio::test]
+    async fn refresh_coordinator_limits_each_proxy_without_blocking_other_egress() {
+        let coordinator = super::RefreshCoordinator::with_limits(2, 1);
+        let mut route_a = social_route("proxy-a-1", "token", 60 * 60);
+        route_a.proxy = Some(ProviderProxyConfig {
+            proxy_url: "http://proxy-a.invalid".to_string(),
+            proxy_username: None,
+            proxy_password: None,
+        });
+        let mut route_b = social_route("proxy-b-1", "token", 60 * 60);
+        route_b.proxy = Some(ProviderProxyConfig {
+            proxy_url: "http://proxy-b.invalid".to_string(),
+            proxy_username: None,
+            proxy_password: None,
+        });
+
+        let first_proxy_a = coordinator
+            .acquire(&route_a)
+            .await
+            .expect("first proxy permit");
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            coordinator.acquire(&route_a),
+        )
+        .await
+        .is_err());
+        let proxy_b = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            coordinator.acquire(&route_b),
+        )
+        .await
+        .expect("other proxy must not be blocked")
+        .expect("other proxy permit");
+
+        drop(proxy_b);
+        drop(first_proxy_a);
+    }
+
+    #[tokio::test]
+    async fn refresh_coordinator_enforces_global_limit_across_proxies() {
+        let coordinator = super::RefreshCoordinator::with_limits(1, 1);
+        let mut route_a = social_route("global-a", "token", 60 * 60);
+        route_a.proxy = Some(ProviderProxyConfig {
+            proxy_url: "http://global-proxy-a.invalid".to_string(),
+            proxy_username: None,
+            proxy_password: None,
+        });
+        let mut route_b = social_route("global-b", "token", 60 * 60);
+        route_b.proxy = Some(ProviderProxyConfig {
+            proxy_url: "http://global-proxy-b.invalid".to_string(),
+            proxy_username: None,
+            proxy_password: None,
+        });
+
+        let first = coordinator.acquire(&route_a).await.expect("first permit");
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            coordinator.acquire(&route_b),
+        )
+        .await
+        .is_err());
+        drop(first);
+        tokio::time::timeout(std::time::Duration::from_millis(100), coordinator.acquire(&route_b))
+            .await
+            .expect("global waiter should proceed after release")
+            .expect("global permit");
+    }
+
+    #[tokio::test]
+    async fn refresh_coordinator_wakes_waiters_when_dynamic_limit_increases() {
+        let coordinator = Arc::new(super::RefreshCoordinator::with_limits(1, 1));
+        let route = social_route("dynamic-increase", "token", 60 * 60);
+        let first = coordinator.acquire(&route).await.expect("first permit");
+        let waiter = tokio::spawn({
+            let coordinator = Arc::clone(&coordinator);
+            let route = route.clone();
+            async move { coordinator.acquire(&route).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        coordinator.configure(2, 2).expect("raise dynamic limits");
+        let second = tokio::time::timeout(std::time::Duration::from_millis(100), waiter)
+            .await
+            .expect("waiter should wake after the limit increases")
+            .expect("waiter task")
+            .expect("second permit");
+
+        drop(second);
+        drop(first);
+    }
+
+    #[tokio::test]
+    async fn refresh_coordinator_applies_lower_dynamic_limits_to_waiters() {
+        let coordinator = super::RefreshCoordinator::with_limits(2, 2);
+        let route = social_route("dynamic-limit", "token", 60 * 60);
+        let first = coordinator.acquire(&route).await.expect("first permit");
+        let second = coordinator.acquire(&route).await.expect("second permit");
+
+        coordinator.configure(1, 1).expect("lower dynamic limits");
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            coordinator.acquire(&route),
+        )
+        .await
+        .is_err());
+        drop(first);
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            coordinator.acquire(&route),
+        )
+        .await
+        .is_err());
+        drop(second);
+        tokio::time::timeout(std::time::Duration::from_millis(100), coordinator.acquire(&route))
+            .await
+            .expect("waiter should proceed after active refreshes drain")
+            .expect("permit after dynamic limit");
     }
 }

@@ -430,7 +430,7 @@ impl RefreshTaskProvider for CodexStatusRefreshProvider {
         Ok(())
     }
 
-    async fn next_delay(&self) -> anyhow::Result<Duration> {
+    async fn next_delay(&self, _task: &RefreshTask) -> anyhow::Result<Duration> {
         let config = self
             .config_store
             .get_admin_runtime_config()

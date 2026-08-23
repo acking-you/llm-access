@@ -82,6 +82,7 @@ const MAX_RUNTIME_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS: u64 = 7 * 24 * 60 * 60;
 const MIN_RUNTIME_STATUS_REFRESH_INTERVAL_SECONDS: u64 = 30;
 const MAX_RUNTIME_STATUS_REFRESH_INTERVAL_SECONDS: u64 = 3_600;
 const MAX_RUNTIME_STATUS_ACCOUNT_JITTER_SECONDS: u64 = 60;
+const MAX_RUNTIME_KIRO_AUTH_REFRESH_CONCURRENCY: u64 = 256;
 const MAX_RUNTIME_CODEX_AFFINITY_MAX_ENTRIES: u64 = 1_000_000;
 const MAX_RUNTIME_CODEX_AFFINITY_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
 const MAX_RUNTIME_CODEX_FALLBACK_PREFIX_BYTES: u64 = 1024 * 1024;
@@ -1414,7 +1415,13 @@ pub(crate) async fn get_llm_gateway_config(
         return response.into_response();
     }
     match state.admin_config_store.get_admin_runtime_config().await {
-        Ok(config) => Json(config).into_response(),
+        Ok(config) => {
+            kiro_refresh::configure_refresh_concurrency(
+                config.kiro_auth_refresh_max_concurrency,
+                config.kiro_auth_refresh_per_proxy_max_concurrency,
+            );
+            Json(config).into_response()
+        },
         Err(_) => internal_error("Failed to load llm gateway config").into_response(),
     }
 }
@@ -1440,7 +1447,13 @@ pub(crate) async fn post_llm_gateway_config(
         .update_admin_runtime_config(config)
         .await
     {
-        Ok(config) => Json(config).into_response(),
+        Ok(config) => {
+            kiro_refresh::configure_refresh_concurrency(
+                config.kiro_auth_refresh_max_concurrency,
+                config.kiro_auth_refresh_per_proxy_max_concurrency,
+            );
+            Json(config).into_response()
+        },
         Err(_) => internal_error("Failed to update llm gateway config").into_response(),
     }
 }
@@ -5243,6 +5256,24 @@ fn apply_runtime_config_update(
         kiro_status_account_jitter_max_seconds,
         MAX_RUNTIME_STATUS_ACCOUNT_JITTER_SECONDS,
     )?;
+    let kiro_auth_refresh_max_concurrency = request
+        .kiro_auth_refresh_max_concurrency
+        .unwrap_or(current.kiro_auth_refresh_max_concurrency);
+    validate_range(
+        "kiro_auth_refresh_max_concurrency",
+        kiro_auth_refresh_max_concurrency,
+        1,
+        MAX_RUNTIME_KIRO_AUTH_REFRESH_CONCURRENCY,
+    )?;
+    let kiro_auth_refresh_per_proxy_max_concurrency = request
+        .kiro_auth_refresh_per_proxy_max_concurrency
+        .unwrap_or(current.kiro_auth_refresh_per_proxy_max_concurrency);
+    validate_range(
+        "kiro_auth_refresh_per_proxy_max_concurrency",
+        kiro_auth_refresh_per_proxy_max_concurrency,
+        1,
+        MAX_RUNTIME_KIRO_AUTH_REFRESH_CONCURRENCY,
+    )?;
     let kiro_upstream_headers_timeout_ms = request
         .kiro_upstream_headers_timeout_ms
         .unwrap_or(current.kiro_upstream_headers_timeout_ms);
@@ -5581,6 +5612,8 @@ fn apply_runtime_config_update(
         kiro_status_refresh_min_interval_seconds,
         kiro_status_refresh_max_interval_seconds,
         kiro_status_account_jitter_max_seconds,
+        kiro_auth_refresh_max_concurrency,
+        kiro_auth_refresh_per_proxy_max_concurrency,
         kiro_upstream_headers_timeout_ms,
         kiro_stream_idle_timeout_ms,
         usage_event_flush_batch_size,

@@ -1,6 +1,10 @@
 //! Kiro account status refresh integration for the shared background scheduler.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -39,6 +43,16 @@ impl RefreshTaskProvider for KiroStatusRefreshProvider {
     }
 
     async fn list_tasks(&self) -> anyhow::Result<Vec<RefreshTask>> {
+        match self.config_store.get_admin_runtime_config().await {
+            Ok(config) => kiro_refresh::configure_refresh_concurrency(
+                config.kiro_auth_refresh_max_concurrency,
+                config.kiro_auth_refresh_per_proxy_max_concurrency,
+            ),
+            Err(error) => tracing::warn!(
+                %error,
+                "failed to refresh AWS Bedrock authentication concurrency; keeping last limits"
+            ),
+        }
         let accounts = self
             .account_store
             .list_kiro_status_refresh_targets()
@@ -60,13 +74,13 @@ impl RefreshTaskProvider for KiroStatusRefreshProvider {
             .await
     }
 
-    async fn next_delay(&self) -> anyhow::Result<Duration> {
+    async fn next_delay(&self, task: &RefreshTask) -> anyhow::Result<Duration> {
         let config = self
             .config_store
             .get_admin_runtime_config()
             .await
             .context("load Kiro status refresh config")?;
-        Ok(next_kiro_refresh_delay(&config))
+        Ok(next_kiro_refresh_delay(&config, task.account_name()))
     }
 }
 
@@ -206,19 +220,39 @@ fn admin_kiro_balance_from_usage(usage: &UsageLimitsResponse) -> AdminKiroBalanc
     }
 }
 
-fn next_kiro_refresh_delay(config: &AdminRuntimeConfig) -> Duration {
+fn next_kiro_refresh_delay(config: &AdminRuntimeConfig, account_name: &str) -> Duration {
     let min_seconds = config
         .kiro_status_refresh_min_interval_seconds
         .min(config.kiro_status_refresh_max_interval_seconds);
     let max_seconds = config
         .kiro_status_refresh_min_interval_seconds
         .max(config.kiro_status_refresh_max_interval_seconds);
-    let seconds = if min_seconds == max_seconds {
+    let base_seconds = if min_seconds == max_seconds {
         min_seconds
     } else {
         rand::rng().random_range(min_seconds..=max_seconds)
     };
+    let jitter = config.kiro_status_account_jitter_max_seconds;
+    let seconds =
+        apply_stable_account_jitter(base_seconds, min_seconds, max_seconds, jitter, account_name);
     Duration::from_secs(seconds)
+}
+
+fn apply_stable_account_jitter(
+    base_seconds: u64,
+    min_seconds: u64,
+    max_seconds: u64,
+    jitter_max_seconds: u64,
+    account_name: &str,
+) -> u64 {
+    if jitter_max_seconds == 0 || min_seconds == max_seconds {
+        return base_seconds.clamp(min_seconds, max_seconds);
+    }
+    let mut hasher = DefaultHasher::new();
+    account_name.hash(&mut hasher);
+    let span = jitter_max_seconds.saturating_mul(2).saturating_add(1);
+    let offset = (hasher.finish() % span) as i128 - jitter_max_seconds as i128;
+    (base_seconds as i128 + offset).clamp(min_seconds as i128, max_seconds as i128) as u64
 }
 
 fn status_expires_at(now: i64, refresh_interval_seconds: u64) -> i64 {
@@ -416,5 +450,28 @@ mod tests {
         assert_eq!(balance.remaining, 10.0);
         assert_eq!(balance.upstream_usage_limit, Some(100.0));
         assert_eq!(balance.manual_usage_limit, Some(90.0));
+    }
+
+    #[test]
+    fn account_jitter_is_stable_and_bounded() {
+        let first = super::apply_stable_account_jitter(120, 30, 240, 10, "account-a");
+        let second = super::apply_stable_account_jitter(120, 30, 240, 10, "account-a");
+
+        assert_eq!(first, second);
+        assert!((110..=130).contains(&first));
+        assert!((30..=40).contains(&super::apply_stable_account_jitter(
+            30,
+            30,
+            240,
+            10,
+            "account-b"
+        )));
+        assert!((230..=240).contains(&super::apply_stable_account_jitter(
+            240,
+            30,
+            240,
+            10,
+            "account-c"
+        )));
     }
 }

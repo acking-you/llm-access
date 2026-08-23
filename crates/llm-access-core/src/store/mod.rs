@@ -221,6 +221,10 @@ pub const DEFAULT_KIRO_STATUS_REFRESH_MIN_INTERVAL_SECONDS: u64 = 30;
 pub const DEFAULT_KIRO_STATUS_REFRESH_MAX_INTERVAL_SECONDS: u64 = 240;
 /// Default maximum Kiro account refresh jitter.
 pub const DEFAULT_KIRO_STATUS_ACCOUNT_JITTER_MAX_SECONDS: u64 = 10;
+/// Default process-wide AWS Bedrock authentication refresh concurrency.
+pub const DEFAULT_KIRO_AUTH_REFRESH_MAX_CONCURRENCY: u64 = 8;
+/// Default authentication refresh concurrency for one proxy egress.
+pub const DEFAULT_KIRO_AUTH_REFRESH_PER_PROXY_MAX_CONCURRENCY: u64 = 1;
 /// Default deadline for receiving Kiro upstream HTTP response headers.
 pub const DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS: u64 = 30_000;
 /// Default maximum wait for the first complete event and between later

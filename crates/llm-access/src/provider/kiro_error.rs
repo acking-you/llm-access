@@ -25,6 +25,7 @@ pub(crate) struct KiroRouteFailure {
     pub(super) status: StatusCode,
     pub(super) body: Bytes,
     pub(super) kind: KiroRouteFailureKind,
+    pub(super) retry_after: Option<Duration>,
 }
 
 impl KiroRouteFailure {
@@ -45,6 +46,7 @@ impl KiroRouteFailure {
             status,
             body: Bytes::from(body),
             kind,
+            retry_after: None,
         }
     }
 
@@ -58,11 +60,17 @@ impl KiroRouteFailure {
             status,
             body,
             kind,
+            retry_after: None,
         }
     }
 
     pub(super) fn with_kind(mut self, kind: KiroRouteFailureKind) -> Self {
         self.kind = kind;
+        self
+    }
+
+    pub(super) fn with_retry_after(mut self, retry_after: Option<Duration>) -> Self {
+        self.retry_after = retry_after;
         self
     }
 
@@ -87,6 +95,13 @@ impl KiroRouteFailure {
         };
         if let KiroRouteFailureKind::LocalRpmLimited(rejection) = self.kind {
             let retry_after_seconds = duration_ceil_seconds(rejection.retry_after);
+            if let Ok(value) = retry_after_seconds.to_string().parse() {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, value);
+            }
+        } else if let Some(retry_after) = self.retry_after {
+            let retry_after_seconds = duration_ceil_seconds(retry_after);
             if let Ok(value) = retry_after_seconds.to_string().parse() {
                 response
                     .headers_mut()
@@ -234,5 +249,19 @@ mod tests {
 
         assert_eq!(message, "AWS Bedrock model mapping configuration is invalid: missing route");
         assert!(!message.to_ascii_lowercase().contains("kiro"));
+    }
+
+    #[test]
+    fn retryable_route_failure_exposes_ceil_retry_after_seconds() {
+        let response = KiroRouteFailure::synthetic(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Kiro social token refresh was throttled".to_string(),
+            KiroRouteFailureKind::RetryNext,
+        )
+        .with_retry_after(Some(Duration::from_millis(30_001)))
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "31");
     }
 }

@@ -980,6 +980,35 @@ fn runtime_config_update_rejects_too_short_kiro_stream_idle_timeout() {
 }
 
 #[test]
+fn runtime_config_update_accepts_kiro_auth_refresh_concurrency() {
+    let updated =
+        apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
+            kiro_auth_refresh_max_concurrency: Some(12),
+            kiro_auth_refresh_per_proxy_max_concurrency: Some(2),
+            ..UpdateAdminRuntimeConfig::default()
+        })
+        .expect("Kiro authentication refresh concurrency should be valid");
+
+    assert_eq!(updated.kiro_auth_refresh_max_concurrency, 12);
+    assert_eq!(updated.kiro_auth_refresh_per_proxy_max_concurrency, 2);
+}
+
+#[test]
+fn runtime_config_update_rejects_zero_kiro_auth_refresh_concurrency() {
+    let err =
+        apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
+            kiro_auth_refresh_per_proxy_max_concurrency: Some(0),
+            ..UpdateAdminRuntimeConfig::default()
+        })
+        .expect_err("zero authentication refresh concurrency should be rejected");
+
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(err
+        .message
+        .contains("kiro_auth_refresh_per_proxy_max_concurrency"));
+}
+
+#[test]
 fn runtime_config_update_accepts_thinking_guard_config() {
     let mut keywords = BTreeMap::new();
     keywords.insert("kiro_environment_probe".to_string(), vec!["kiro".to_string()]);

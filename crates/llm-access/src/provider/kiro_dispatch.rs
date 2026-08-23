@@ -361,9 +361,15 @@ pub async fn dispatch_kiro_proxy(
         kiro_model_registry,
     } = deps;
     let account_attempt_limit = match admin_config_store.get_admin_runtime_config().await {
-        Ok(config) => usize::try_from(config.account_failure_retry_limit)
-            .unwrap_or(usize::MAX)
-            .max(1),
+        Ok(config) => {
+            kiro_refresh::configure_refresh_concurrency(
+                config.kiro_auth_refresh_max_concurrency,
+                config.kiro_auth_refresh_per_proxy_max_concurrency,
+            );
+            usize::try_from(config.account_failure_retry_limit)
+                .unwrap_or(usize::MAX)
+                .max(1)
+        },
         Err(_) => {
             return kiro_json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -864,6 +870,7 @@ pub async fn dispatch_kiro_proxy(
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
     let mut attempted_identities = HashSet::new();
+    let mut capability_failures = Vec::new();
     let mut last_upstream_rate_limit = None::<Bytes>;
     let preferred_account_name = affinity_session_id
         .as_deref()
@@ -953,7 +960,35 @@ pub async fn dispatch_kiro_proxy(
             {
                 Ok(capabilities) => capabilities,
                 Err(message) => {
-                    let status = StatusCode::BAD_GATEWAY;
+                    capability_failures.push(serde_json::json!({
+                        "account_name": &route.account_name,
+                        "egress": kiro_refresh::refresh_egress_diagnostic(&route),
+                        "reason": &message,
+                    }));
+                    merge_routing_diagnostics_json(
+                        &mut usage_meta,
+                        &serde_json::json!({
+                            "aws_bedrock_capability_failures": &capability_failures,
+                        })
+                        .to_string(),
+                    );
+                    usage_meta.mark_failover();
+                    exclude_kiro_routing_identity(
+                        &routes,
+                        &mut failed_accounts,
+                        &selected_routing_identity,
+                    );
+                    if attempted_identities.len() < account_attempt_limit
+                        && has_remaining_kiro_candidate(&routes, &failed_accounts, "")
+                    {
+                        tracing::warn!(
+                            account = %route.account_name,
+                            error = %message,
+                            "AWS Bedrock capability discovery failed; retrying with another account"
+                        );
+                        continue;
+                    }
+                    let status = StatusCode::SERVICE_UNAVAILABLE;
                     record_kiro_pre_dispatch_failure_response(
                         KiroPreDispatchFailureRecord {
                             control_store: control_store.as_ref(),
@@ -963,11 +998,15 @@ pub async fn dispatch_kiro_proxy(
                             status,
                             meta: &mut usage_meta,
                         },
-                        "kiro_capability_discovery_failed",
+                        "aws_bedrock_capability_discovery_failed",
                         &message,
                     )
                     .await;
-                    return kiro_json_error(status, "api_error", &message);
+                    let mut response = kiro_json_error(status, "api_error", &message);
+                    response
+                        .headers_mut()
+                        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+                    return response;
                 },
             }
         } else {
@@ -1146,6 +1185,7 @@ pub async fn dispatch_kiro_proxy(
                 response
             },
             Err(failure) => {
+                record_kiro_auth_refresh_failure_diagnostics(&mut usage_meta, &route, &failure);
                 if matches!(failure.kind, KiroRouteFailureKind::LocalRpmLimited(_)) {
                     attempted_identities.remove(&route.routing_identity);
                 }
@@ -1681,6 +1721,11 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
                 .await;
             },
             Err(failure) => {
+                record_kiro_auth_refresh_failure_diagnostics(
+                    &mut route_usage_meta,
+                    &route,
+                    &failure,
+                );
                 if matches!(failure.kind, KiroRouteFailureKind::LocalRpmLimited(_)) {
                     attempted_identities.remove(&route.routing_identity);
                 }
@@ -1700,6 +1745,10 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
                 .await;
                 if should_failover && attempted_identities.len() < account_attempt_limit {
                     usage_meta.adopt_retry_from_route(&route_usage_meta.retry);
+                    if let Some(diagnostics) = route_usage_meta.routing_diagnostics_json.as_deref()
+                    {
+                        merge_routing_diagnostics_json(&mut usage_meta, diagnostics);
+                    }
                     usage_meta.mark_failover();
                     continue;
                 }
@@ -2200,11 +2249,7 @@ async fn call_kiro_generate_for_route_inner(
                         error = %err,
                         "account authentication refresh failed"
                     );
-                    return Err(KiroRouteFailure::synthetic(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream authentication refresh failed".to_string(),
-                        KiroRouteFailureKind::RetryNext,
-                    ));
+                    return Err(kiro_auth_refresh_failure(&err));
                 },
             };
         let rpm_reservation = match rpm_limiter.try_reserve(
@@ -2394,11 +2439,7 @@ pub async fn call_kiro_mcp_for_route(
                     error = %err,
                     "account authentication refresh failed"
                 );
-                break Err(KiroRouteFailure::synthetic(
-                    StatusCode::BAD_GATEWAY,
-                    "upstream authentication refresh failed".to_string(),
-                    KiroRouteFailureKind::RetryNext,
-                ));
+                break Err(kiro_auth_refresh_failure(&err));
             },
         };
         attempt += 1;
@@ -2700,7 +2741,47 @@ fn kiro_saved_upstream_rate_limit_failure(body: Bytes) -> KiroRouteFailure {
         status: StatusCode::TOO_MANY_REQUESTS,
         body,
         kind: KiroRouteFailureKind::Fatal,
+        retry_after: None,
     }
+}
+
+fn kiro_auth_refresh_failure(error: &anyhow::Error) -> KiroRouteFailure {
+    let retry_after = kiro_refresh::transient_refresh_retry_after(error);
+    if retry_after.is_some() {
+        return KiroRouteFailure::synthetic(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error.to_string(),
+            KiroRouteFailureKind::RetryNext,
+        )
+        .with_retry_after(retry_after);
+    }
+    KiroRouteFailure::synthetic(
+        StatusCode::BAD_GATEWAY,
+        "upstream authentication refresh failed".to_string(),
+        KiroRouteFailureKind::RetryNext,
+    )
+}
+
+fn record_kiro_auth_refresh_failure_diagnostics(
+    usage_meta: &mut ProviderUsageMetadata,
+    route: &ProviderKiroRoute,
+    failure: &KiroRouteFailure,
+) {
+    let Some(retry_after) = failure.retry_after else {
+        return;
+    };
+    merge_routing_diagnostics_json(
+        usage_meta,
+        &serde_json::json!({
+            "aws_bedrock_auth_refresh_failure": {
+                "account_name": &route.account_name,
+                "egress": kiro_refresh::refresh_egress_diagnostic(route),
+                "reason": super::summarize_error_bytes(&failure.body),
+                "retry_after_ms": retry_after.as_millis().min(u128::from(u64::MAX)) as u64,
+            }
+        })
+        .to_string(),
+    );
 }
 
 fn prefer_saved_kiro_rate_limit(

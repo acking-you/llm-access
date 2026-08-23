@@ -6537,6 +6537,19 @@ async fn fake_kiro_available_models_forbidden() -> Response {
     (StatusCode::FORBIDDEN, Json(json!({"message": "control-plane access denied"}))).into_response()
 }
 
+async fn fake_kiro_available_models_fail_one_account(
+    State(captured): State<Arc<CapturedKiroUpstream>>,
+    headers: HeaderMap,
+    request: Request<Body>,
+) -> Response {
+    if super::header_value(&headers, header::AUTHORIZATION.as_str()).as_deref()
+        == Some("Bearer capability-fail-token")
+    {
+        return fake_kiro_available_models_forbidden().await;
+    }
+    fake_kiro_available_models(State(captured), headers, request).await
+}
+
 async fn fake_kiro_feature_configuration(
     State(captured): State<Arc<CapturedKiroUpstream>>,
     headers: HeaderMap,
@@ -7082,6 +7095,25 @@ async fn spawn_fake_kiro_capability_failure_upstream(
     let app = Router::new()
         .route("/generateAssistantResponse", post(fake_kiro_generate))
         .route("/List-Available-Models", get(fake_kiro_available_models_forbidden))
+        .with_state(captured);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake upstream");
+    let upstream_base = format!("http://{}", listener.local_addr().expect("local addr"));
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve fake upstream");
+    });
+    upstream_base
+}
+
+async fn spawn_fake_kiro_capability_failover_upstream(
+    captured: Arc<CapturedKiroUpstream>,
+) -> String {
+    let app = Router::new()
+        .route("/generateAssistantResponse", post(fake_kiro_generate))
+        .route("/List-Available-Models", get(fake_kiro_available_models_fail_one_account))
         .with_state(captured);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -14576,7 +14608,7 @@ async fn kiro_dispatch_uses_advertised_default_when_implicit_effort_is_unsupport
 }
 
 #[tokio::test]
-async fn kiro_dispatch_surfaces_and_records_capability_discovery_failure() {
+async fn kiro_dispatch_surfaces_retryable_capability_discovery_failure() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -14612,11 +14644,18 @@ async fn kiro_dispatch_surfaces_and_records_capability_discovery_failure() {
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
     super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
 
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
     let body = to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("response body");
-    assert!(String::from_utf8_lossy(&body).contains("Upstream service unavailable."));
+    assert!(String::from_utf8_lossy(&body).contains("Service unavailable."));
     assert!(captured
         .requests
         .lock()
@@ -14624,12 +14663,88 @@ async fn kiro_dispatch_surfaces_and_records_capability_discovery_failure() {
         .is_empty());
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].status_code, 502);
-    assert_eq!(events[0].error_class.as_deref(), Some("kiro_capability_discovery_failed"));
+    assert_eq!(events[0].status_code, 503);
+    assert_eq!(events[0].error_class.as_deref(), Some("aws_bedrock_capability_discovery_failed"));
     assert!(events[0]
         .error_message
         .as_deref()
         .is_some_and(|message| message.contains("control-plane access denied")));
+    assert!(!events[0]
+        .error_message
+        .as_deref()
+        .expect("capability error message")
+        .to_ascii_lowercase()
+        .contains("kiro"));
+    assert_eq!(events[0].quota_failover_count, 1);
+    let diagnostics = events[0]
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+        .expect("capability failure diagnostics");
+    assert_eq!(diagnostics["aws_bedrock_capability_failures"][0]["account_name"], "kiro-a");
+    assert_eq!(diagnostics["aws_bedrock_capability_failures"][0]["egress"], "direct");
+}
+
+#[tokio::test]
+async fn kiro_dispatch_fails_over_when_one_account_cannot_discover_capabilities() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream_base = spawn_fake_kiro_capability_failover_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", &upstream_base);
+    std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &upstream_base);
+    let preferred =
+        BTreeMap::from([("claude-opus-4-7".to_string(), vec!["capability-fail".to_string()])]);
+    let mut failing = kiro_route_for_account("capability-fail", "capability-fail-token");
+    failing.model_group_preferred_account_names = preferred.clone();
+    let mut succeeding = kiro_route_for_account("capability-success", "capability-success-token");
+    succeeding.model_group_preferred_account_names = preferred;
+    let route_store = Arc::new(StaticMultiKiroRouteStore {
+        codex_route: codex_route_for_account("codex-a", "upstream-token"),
+        kiro_routes: vec![failing, succeeding],
+    });
+    let store = Arc::new(RecordingControlStore::default());
+    let state = super::ProviderState::new(store.clone(), route_store);
+
+    let response = super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header("x-api-key", "valid-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "claude-opus-4-7",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "thinking": {"type": "adaptive"},
+                    "stream": false
+                })
+                .to_string(),
+            ))
+            .expect("request"),
+    )
+    .await;
+
+    std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let requests = captured.requests.lock().expect("captured requests");
+    assert!(requests.iter().any(|request| {
+        request.path == "/generateAssistantResponse"
+            && request.authorization.as_deref() == Some("Bearer capability-success-token")
+    }));
+    drop(requests);
+    let events = store.usage_events.lock().expect("usage events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].status_code, 200);
+    assert_eq!(events[0].account_name.as_deref(), Some("capability-success"));
+    assert_eq!(events[0].quota_failover_count, 1);
 }
 
 #[tokio::test]

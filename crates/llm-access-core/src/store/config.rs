@@ -18,6 +18,7 @@ use super::{
     DEFAULT_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS, DEFAULT_CODEX_WEIGHT_FREE,
     DEFAULT_CODEX_WEIGHT_PLUS, DEFAULT_CODEX_WEIGHT_PRO20X, DEFAULT_CODEX_WEIGHT_PRO5X,
     DEFAULT_DUCKDB_USAGE_CHECKPOINT_THRESHOLD_MIB, DEFAULT_DUCKDB_USAGE_MEMORY_LIMIT_MIB,
+    DEFAULT_KIRO_AUTH_REFRESH_MAX_CONCURRENCY, DEFAULT_KIRO_AUTH_REFRESH_PER_PROXY_MAX_CONCURRENCY,
     DEFAULT_KIRO_CACHE_SNAPSHOT_ENABLED, DEFAULT_KIRO_CACHE_SNAPSHOT_INTERVAL_SECONDS,
     DEFAULT_KIRO_CACHE_SNAPSHOT_MAX_ANCHOR_ENTRIES, DEFAULT_KIRO_CACHE_SNAPSHOT_MAX_TOKENS,
     DEFAULT_KIRO_CACHE_SNAPSHOT_TTL_SECONDS, DEFAULT_KIRO_COMPACT_TRIGGER_TOKENS,
@@ -87,6 +88,12 @@ pub struct AdminRuntimeConfig {
     pub kiro_status_refresh_max_interval_seconds: u64,
     /// Kiro per-account refresh jitter.
     pub kiro_status_account_jitter_max_seconds: u64,
+    /// Process-wide AWS Bedrock authentication refresh concurrency.
+    #[serde(default = "default_kiro_auth_refresh_max_concurrency")]
+    pub kiro_auth_refresh_max_concurrency: u64,
+    /// AWS Bedrock authentication refresh concurrency per proxy egress.
+    #[serde(default = "default_kiro_auth_refresh_per_proxy_max_concurrency")]
+    pub kiro_auth_refresh_per_proxy_max_concurrency: u64,
     /// Deadline for receiving Kiro upstream HTTP response headers. This does
     /// not limit the response body after headers arrive.
     #[serde(default = "default_kiro_upstream_headers_timeout_ms")]
@@ -217,6 +224,9 @@ impl Default for AdminRuntimeConfig {
             kiro_status_refresh_max_interval_seconds:
                 DEFAULT_KIRO_STATUS_REFRESH_MAX_INTERVAL_SECONDS,
             kiro_status_account_jitter_max_seconds: DEFAULT_KIRO_STATUS_ACCOUNT_JITTER_MAX_SECONDS,
+            kiro_auth_refresh_max_concurrency: default_kiro_auth_refresh_max_concurrency(),
+            kiro_auth_refresh_per_proxy_max_concurrency:
+                default_kiro_auth_refresh_per_proxy_max_concurrency(),
             kiro_upstream_headers_timeout_ms: default_kiro_upstream_headers_timeout_ms(),
             kiro_stream_idle_timeout_ms: default_kiro_stream_idle_timeout_ms(),
             usage_event_flush_batch_size: DEFAULT_USAGE_EVENT_FLUSH_BATCH_SIZE,
@@ -337,6 +347,12 @@ pub struct UpdateAdminRuntimeConfig {
     /// Kiro per-account refresh jitter.
     #[serde(default)]
     pub kiro_status_account_jitter_max_seconds: Option<u64>,
+    /// Process-wide AWS Bedrock authentication refresh concurrency.
+    #[serde(default)]
+    pub kiro_auth_refresh_max_concurrency: Option<u64>,
+    /// AWS Bedrock authentication refresh concurrency per proxy egress.
+    #[serde(default)]
+    pub kiro_auth_refresh_per_proxy_max_concurrency: Option<u64>,
     /// Deadline for receiving Kiro upstream HTTP response headers.
     #[serde(default)]
     pub kiro_upstream_headers_timeout_ms: Option<u64>,
@@ -478,6 +494,16 @@ pub const fn default_kiro_upstream_headers_timeout_ms() -> u64 {
 /// Default maximum silence between token-bearing Kiro response-stream events.
 pub const fn default_kiro_stream_idle_timeout_ms() -> u64 {
     DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS
+}
+
+/// Default process-wide AWS Bedrock authentication refresh concurrency.
+pub const fn default_kiro_auth_refresh_max_concurrency() -> u64 {
+    DEFAULT_KIRO_AUTH_REFRESH_MAX_CONCURRENCY
+}
+
+/// Default AWS Bedrock authentication refresh concurrency per proxy egress.
+pub const fn default_kiro_auth_refresh_per_proxy_max_concurrency() -> u64 {
+    DEFAULT_KIRO_AUTH_REFRESH_PER_PROXY_MAX_CONCURRENCY
 }
 
 /// Default classified trigger vocabulary for the Kiro thinking guard.
@@ -838,6 +864,8 @@ mod tests {
         assert_eq!(config.kiro_compact_trigger_tokens, 780_000);
         assert_eq!(config.kiro_upstream_headers_timeout_ms, 30_000);
         assert_eq!(config.kiro_stream_idle_timeout_ms, 90_000);
+        assert_eq!(config.kiro_auth_refresh_max_concurrency, 8);
+        assert_eq!(config.kiro_auth_refresh_per_proxy_max_concurrency, 1);
     }
 
     #[test]
@@ -880,11 +908,15 @@ mod tests {
         let mut object = value.as_object().cloned().expect("runtime config object");
         object.remove("kiro_upstream_headers_timeout_ms");
         object.remove("kiro_stream_idle_timeout_ms");
+        object.remove("kiro_auth_refresh_max_concurrency");
+        object.remove("kiro_auth_refresh_per_proxy_max_concurrency");
 
         let config: super::AdminRuntimeConfig =
             serde_json::from_value(object.into()).expect("deserialize legacy runtime config");
 
         assert_eq!(config.kiro_upstream_headers_timeout_ms, 30_000);
         assert_eq!(config.kiro_stream_idle_timeout_ms, 90_000);
+        assert_eq!(config.kiro_auth_refresh_max_concurrency, 8);
+        assert_eq!(config.kiro_auth_refresh_per_proxy_max_concurrency, 1);
     }
 }

@@ -65,6 +65,20 @@ const FIELD_METADATA: Record<string, FieldMetadata> = {
     max: 300_000,
     step: 1_000,
   },
+  kiro_auth_refresh_max_concurrency: {
+    label: "认证刷新全局并发",
+    description: "限制单个 API 进程同时向 AWS Bedrock 认证端点发起的实际 token 刷新数；保存后立即生效。",
+    min: 1,
+    max: 256,
+    step: 1,
+  },
+  kiro_auth_refresh_per_proxy_max_concurrency: {
+    label: "认证刷新单代理并发",
+    description: "限制共享同一代理出口的实际 token 刷新数，避免多个账号同时触发认证端点 429；保存后立即生效。",
+    min: 1,
+    max: 256,
+    step: 1,
+  },
   kiro_thinking_guard_codex_key_id: {
     label: "统一 Review Key",
     description: "供 Kiro Thinking Guard 与 Codex 内容审查共同发起结构化 review；该 key 需启用、类型为 Codex 且 secret 非空。",

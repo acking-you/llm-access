@@ -92,6 +92,8 @@ pub fn decode_runtime_config_row(row: PgRow) -> anyhow::Result<RuntimeConfigReco
         kiro_thinking_guard_refusal_response_en: row.get(68),
         kiro_upstream_headers_timeout_ms: row.get(69),
         kiro_stream_idle_timeout_ms: row.get(70),
+        kiro_auth_refresh_max_concurrency: row.get(71),
+        kiro_auth_refresh_per_proxy_max_concurrency: row.get(72),
     })
 }
 

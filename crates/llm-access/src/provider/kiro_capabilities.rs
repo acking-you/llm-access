@@ -23,6 +23,7 @@ use crate::kiro_refresh;
 const KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL_ENV: &str = "KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL";
 const CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const CAPABILITY_FAILURE_CACHE_TTL: Duration = Duration::from_secs(60);
+const CAPABILITY_STALE_SUCCESS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_MODEL_PAGES: usize = 10;
 const CONTROL_PLANE_MAX_ATTEMPTS: usize = 3;
 const CONTROL_PLANE_RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
@@ -103,9 +104,20 @@ impl KiroRuntimeCapabilities {
 
 #[derive(Clone)]
 struct CachedCapabilities {
-    value: Result<KiroRuntimeCapabilities, String>,
+    success: Option<TimedCapabilitySuccess>,
+    failure: Option<TimedCapabilityFailure>,
+}
+
+#[derive(Clone)]
+struct TimedCapabilitySuccess {
+    value: KiroRuntimeCapabilities,
     resolved_at: Instant,
-    successful: bool,
+}
+
+#[derive(Clone)]
+struct TimedCapabilityFailure {
+    message: String,
+    resolved_at: Instant,
 }
 
 static CAPABILITY_CACHE: LazyLock<Mutex<HashMap<String, CachedCapabilities>>> =
@@ -171,18 +183,13 @@ pub(super) async fn resolve_kiro_runtime_capabilities(
                 error = %error,
                 "failed to resolve Kiro model capabilities"
             );
-            Err(format!("failed to resolve Kiro model capabilities: {error}"))
+            Err(format!(
+                "failed to resolve AWS Bedrock model capabilities: {}",
+                super::kiro_error::rebrand_kiro_for_user(&error)
+            ))
         },
     };
-    let successful = result.is_ok();
-    if let Ok(mut cache) = CAPABILITY_CACHE.lock() {
-        cache.insert(cache_key, CachedCapabilities {
-            value: result.clone(),
-            resolved_at: Instant::now(),
-            successful,
-        });
-    }
-    result
+    cache_capability_result(cache_key, result)
 }
 
 /// Resolves request-wide Runtime flags without requiring model capability
@@ -210,14 +217,79 @@ pub(super) async fn resolve_kiro_runtime_features(
 }
 
 fn cached_capabilities(cache_key: &str) -> Option<Result<KiroRuntimeCapabilities, String>> {
-    let mut cache = CAPABILITY_CACHE.lock().ok()?;
-    let entry = cache.get(cache_key).cloned()?;
-    let ttl = if entry.successful { CAPABILITY_CACHE_TTL } else { CAPABILITY_FAILURE_CACHE_TTL };
-    if entry.resolved_at.elapsed() < ttl {
-        return Some(entry.value);
+    let cache = CAPABILITY_CACHE.lock().ok()?;
+    let entry = cache.get(cache_key)?;
+    if let Some(success) = entry
+        .success
+        .as_ref()
+        .filter(|success| success.resolved_at.elapsed() < CAPABILITY_CACHE_TTL)
+    {
+        return Some(Ok(success.value.clone()));
     }
-    cache.remove(cache_key);
+    if let Some(failure) = entry
+        .failure
+        .as_ref()
+        .filter(|failure| failure.resolved_at.elapsed() < CAPABILITY_FAILURE_CACHE_TTL)
+    {
+        return Some(
+            match entry
+                .success
+                .as_ref()
+                .filter(|success| success.resolved_at.elapsed() < CAPABILITY_STALE_SUCCESS_TTL)
+            {
+                Some(success) => Ok(success.value.clone()),
+                None => Err(failure.message.clone()),
+            },
+        );
+    }
     None
+}
+
+fn cache_capability_result(
+    cache_key: String,
+    result: Result<KiroRuntimeCapabilities, String>,
+) -> Result<KiroRuntimeCapabilities, String> {
+    let Ok(mut cache) = CAPABILITY_CACHE.lock() else {
+        return result;
+    };
+    let now = Instant::now();
+    match result {
+        Ok(value) => {
+            cache.insert(cache_key, CachedCapabilities {
+                success: Some(TimedCapabilitySuccess {
+                    value: value.clone(),
+                    resolved_at: now,
+                }),
+                failure: None,
+            });
+            Ok(value)
+        },
+        Err(message) => {
+            let entry = cache
+                .entry(cache_key)
+                .or_insert_with(|| CachedCapabilities {
+                    success: None,
+                    failure: None,
+                });
+            entry.failure = Some(TimedCapabilityFailure {
+                message: message.clone(),
+                resolved_at: now,
+            });
+            if let Some(success) = entry
+                .success
+                .as_ref()
+                .filter(|success| success.resolved_at.elapsed() < CAPABILITY_STALE_SUCCESS_TTL)
+            {
+                tracing::warn!(
+                    error = %message,
+                    stale_age_seconds = success.resolved_at.elapsed().as_secs(),
+                    "using last successful AWS Bedrock model capabilities after transient discovery failure"
+                );
+                return Ok(success.value.clone());
+            }
+            Err(message)
+        },
+    }
 }
 
 async fn fetch_effort_schema_path(
@@ -369,11 +441,15 @@ fn default_control_plane_base_url(region: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use serde_json::Value;
 
     use super::{
-        default_control_plane_base_url, effort_schema, EffortCapability, EffortSchemaPath,
-        KiroRuntimeCapabilities, MessagesRequest,
+        cache_capability_result, cached_capabilities, default_control_plane_base_url,
+        effort_schema, CachedCapabilities, EffortCapability, EffortSchemaPath,
+        KiroRuntimeCapabilities, MessagesRequest, TimedCapabilitySuccess, CAPABILITY_CACHE,
+        CAPABILITY_CACHE_TTL,
     };
 
     fn adaptive_request(effort: Option<&str>) -> MessagesRequest {
@@ -464,5 +540,53 @@ mod tests {
                 .as_deref(),
             Some("max")
         );
+    }
+
+    #[test]
+    fn transient_failure_uses_last_successful_capabilities() {
+        let key = "stale-success-test".to_string();
+        let capabilities = KiroRuntimeCapabilities::latest_defaults();
+        CAPABILITY_CACHE.lock().expect("capability cache").insert(
+            key.clone(),
+            CachedCapabilities {
+                success: Some(TimedCapabilitySuccess {
+                    value: capabilities.clone(),
+                    resolved_at: Instant::now() - CAPABILITY_CACHE_TTL - Duration::from_secs(1),
+                }),
+                failure: None,
+            },
+        );
+
+        let resolved = cache_capability_result(
+            key.clone(),
+            Err("failed to resolve AWS Bedrock model capabilities: temporary failure".to_string()),
+        )
+        .expect("stale success should remain usable");
+        assert_eq!(resolved.system_prompt_field_enabled, capabilities.system_prompt_field_enabled);
+        assert!(cached_capabilities(&key).is_some_and(|result| result.is_ok()));
+        CAPABILITY_CACHE
+            .lock()
+            .expect("capability cache")
+            .remove(&key);
+    }
+
+    #[test]
+    fn cold_failure_is_cached_without_a_false_success() {
+        let key = "cold-failure-test".to_string();
+        let message = "failed to resolve AWS Bedrock model capabilities: throttled".to_string();
+
+        let result = cache_capability_result(key.clone(), Err(message.clone()));
+
+        assert_eq!(result.expect_err("cold failure"), message);
+        assert_eq!(
+            cached_capabilities(&key)
+                .expect("cached failure")
+                .expect_err("failure"),
+            message
+        );
+        CAPABILITY_CACHE
+            .lock()
+            .expect("capability cache")
+            .remove(&key);
     }
 }
