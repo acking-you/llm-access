@@ -955,6 +955,31 @@ fn runtime_config_update_rejects_too_short_kiro_upstream_headers_timeout() {
 }
 
 #[test]
+fn runtime_config_update_accepts_kiro_stream_idle_timeout() {
+    let updated =
+        apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
+            kiro_stream_idle_timeout_ms: Some(30_000),
+            ..UpdateAdminRuntimeConfig::default()
+        })
+        .expect("Kiro stream idle timeout should be valid");
+
+    assert_eq!(updated.kiro_stream_idle_timeout_ms, 30_000);
+}
+
+#[test]
+fn runtime_config_update_rejects_too_short_kiro_stream_idle_timeout() {
+    let err =
+        apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
+            kiro_stream_idle_timeout_ms: Some(999),
+            ..UpdateAdminRuntimeConfig::default()
+        })
+        .expect_err("sub-second Kiro stream idle timeout should be rejected");
+
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(err.message.contains("kiro_stream_idle_timeout_ms"));
+}
+
+#[test]
 fn runtime_config_update_accepts_thinking_guard_config() {
     let mut keywords = BTreeMap::new();
     keywords.insert("kiro_environment_probe".to_string(), vec!["kiro".to_string()]);

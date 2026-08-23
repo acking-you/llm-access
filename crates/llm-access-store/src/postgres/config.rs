@@ -85,7 +85,8 @@ impl PostgresControlRepository {
                     kiro_thinking_guard_identity_response_en,
                     kiro_thinking_guard_refusal_response_zh,
                     kiro_thinking_guard_refusal_response_en,
-                    kiro_upstream_headers_timeout_ms
+                    kiro_upstream_headers_timeout_ms,
+                    kiro_stream_idle_timeout_ms
                  FROM llm_runtime_config
                  WHERE id = 'default'",
                 &[],
@@ -211,7 +212,8 @@ impl PostgresControlRepository {
                     kiro_thinking_guard_identity_response_en,
                     kiro_thinking_guard_refusal_response_zh,
                     kiro_thinking_guard_refusal_response_en,
-                    kiro_upstream_headers_timeout_ms
+                    kiro_upstream_headers_timeout_ms,
+                    kiro_stream_idle_timeout_ms
                 ) VALUES (
                     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
                     $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
@@ -219,7 +221,7 @@ impl PostgresControlRepository {
                     $36, $37, $38, $39::jsonb, $40::jsonb, $41::jsonb, $42,
                     $43, $44, $45, $46, $47, $48, $49, $50::jsonb, $51, $52,
                     $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63,
-                    $64, $65, $66, $67, $68, $69, $70
+                    $64, $65, $66, $67, $68, $69, $70, $71
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     auth_cache_ttl_seconds = EXCLUDED.auth_cache_ttl_seconds,
@@ -336,7 +338,9 @@ impl PostgresControlRepository {
                     kiro_thinking_guard_refusal_response_en =
                         EXCLUDED.kiro_thinking_guard_refusal_response_en,
                     kiro_upstream_headers_timeout_ms =
-                        EXCLUDED.kiro_upstream_headers_timeout_ms",
+                        EXCLUDED.kiro_upstream_headers_timeout_ms,
+                    kiro_stream_idle_timeout_ms =
+                        EXCLUDED.kiro_stream_idle_timeout_ms",
                 &[
                     &record.id,
                     &record.auth_cache_ttl_seconds,
@@ -408,6 +412,7 @@ impl PostgresControlRepository {
                     &record.kiro_thinking_guard_refusal_response_zh,
                     &record.kiro_thinking_guard_refusal_response_en,
                     &record.kiro_upstream_headers_timeout_ms,
+                    &record.kiro_stream_idle_timeout_ms,
                 ],
             )
             .await

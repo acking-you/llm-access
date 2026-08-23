@@ -53,7 +53,14 @@ const FIELD_METADATA: Record<string, FieldMetadata> = {
   },
   kiro_upstream_headers_timeout_ms: {
     label: "上游响应头超时（ms）",
-    description: "仅限制等待 Kiro HTTP headers；headers 到达后的流式输出不受影响。",
+    description: "限制每次等待 Kiro HTTP headers 的时间；同账号每次重试独立应用该阈值。",
+    min: 1_000,
+    max: 300_000,
+    step: 1_000,
+  },
+  kiro_stream_idle_timeout_ms: {
+    label: "流式 Token 空闲超时（ms）",
+    description: "流式响应中两个 token-bearing event 之间的最大静默时间；超时后按安全重试预算处理。",
     min: 1_000,
     max: 300_000,
     step: 1_000,

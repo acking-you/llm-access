@@ -255,6 +255,7 @@ mod tests {
             api_region: "us-east-1".to_string(),
             upstream_headers_timeout_ms:
                 llm_access_core::store::DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS,
+            stream_idle_timeout_ms: llm_access_core::store::DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS,
             moderation_enabled: true,
             request_validation_enabled: true,
             cache_estimation_enabled: true,

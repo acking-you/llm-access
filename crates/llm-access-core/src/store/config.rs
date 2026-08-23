@@ -26,15 +26,16 @@ use super::{
     DEFAULT_KIRO_PREFIX_CACHE_MAX_TOKENS, DEFAULT_KIRO_PREFIX_CACHE_MODE,
     DEFAULT_KIRO_STATUS_ACCOUNT_JITTER_MAX_SECONDS,
     DEFAULT_KIRO_STATUS_REFRESH_MAX_INTERVAL_SECONDS,
-    DEFAULT_KIRO_STATUS_REFRESH_MIN_INTERVAL_SECONDS, DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS,
-    DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_USAGE_ANALYTICS_RETENTION_DAYS,
-    DEFAULT_USAGE_EVENT_FLUSH_BATCH_SIZE, DEFAULT_USAGE_EVENT_FLUSH_INTERVAL_SECONDS,
-    DEFAULT_USAGE_EVENT_FLUSH_MAX_BUFFER_BYTES, DEFAULT_USAGE_JOURNAL_BLOCK_MAX_EVENTS,
-    DEFAULT_USAGE_JOURNAL_BLOCK_TARGET_UNCOMPRESSED_BYTES, DEFAULT_USAGE_JOURNAL_CONSUMER_LEASE_MS,
-    DEFAULT_USAGE_JOURNAL_DELETE_BAD_FILES, DEFAULT_USAGE_JOURNAL_ENABLED,
-    DEFAULT_USAGE_JOURNAL_FSYNC_INTERVAL_MS, DEFAULT_USAGE_JOURNAL_MAX_FILES,
-    DEFAULT_USAGE_JOURNAL_MAX_FILE_AGE_MS, DEFAULT_USAGE_JOURNAL_MAX_FILE_BYTES,
-    DEFAULT_USAGE_JOURNAL_ZSTD_LEVEL, DEFAULT_USAGE_QUERY_BASE_URL, DEFAULT_USAGE_QUERY_BIND_ADDR,
+    DEFAULT_KIRO_STATUS_REFRESH_MIN_INTERVAL_SECONDS, DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS,
+    DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS, DEFAULT_MAX_REQUEST_BODY_BYTES,
+    DEFAULT_USAGE_ANALYTICS_RETENTION_DAYS, DEFAULT_USAGE_EVENT_FLUSH_BATCH_SIZE,
+    DEFAULT_USAGE_EVENT_FLUSH_INTERVAL_SECONDS, DEFAULT_USAGE_EVENT_FLUSH_MAX_BUFFER_BYTES,
+    DEFAULT_USAGE_JOURNAL_BLOCK_MAX_EVENTS, DEFAULT_USAGE_JOURNAL_BLOCK_TARGET_UNCOMPRESSED_BYTES,
+    DEFAULT_USAGE_JOURNAL_CONSUMER_LEASE_MS, DEFAULT_USAGE_JOURNAL_DELETE_BAD_FILES,
+    DEFAULT_USAGE_JOURNAL_ENABLED, DEFAULT_USAGE_JOURNAL_FSYNC_INTERVAL_MS,
+    DEFAULT_USAGE_JOURNAL_MAX_FILES, DEFAULT_USAGE_JOURNAL_MAX_FILE_AGE_MS,
+    DEFAULT_USAGE_JOURNAL_MAX_FILE_BYTES, DEFAULT_USAGE_JOURNAL_ZSTD_LEVEL,
+    DEFAULT_USAGE_QUERY_BASE_URL, DEFAULT_USAGE_QUERY_BIND_ADDR,
 };
 
 /// Runtime config view shared by admin handlers and persistent stores.
@@ -90,6 +91,9 @@ pub struct AdminRuntimeConfig {
     /// not limit the response body after headers arrive.
     #[serde(default = "default_kiro_upstream_headers_timeout_ms")]
     pub kiro_upstream_headers_timeout_ms: u64,
+    /// Maximum silence between token-bearing Kiro response-stream events.
+    #[serde(default = "default_kiro_stream_idle_timeout_ms")]
+    pub kiro_stream_idle_timeout_ms: u64,
     /// Usage event flush batch size.
     pub usage_event_flush_batch_size: u64,
     /// Usage event timed flush interval.
@@ -214,6 +218,7 @@ impl Default for AdminRuntimeConfig {
                 DEFAULT_KIRO_STATUS_REFRESH_MAX_INTERVAL_SECONDS,
             kiro_status_account_jitter_max_seconds: DEFAULT_KIRO_STATUS_ACCOUNT_JITTER_MAX_SECONDS,
             kiro_upstream_headers_timeout_ms: default_kiro_upstream_headers_timeout_ms(),
+            kiro_stream_idle_timeout_ms: default_kiro_stream_idle_timeout_ms(),
             usage_event_flush_batch_size: DEFAULT_USAGE_EVENT_FLUSH_BATCH_SIZE,
             usage_event_flush_interval_seconds: DEFAULT_USAGE_EVENT_FLUSH_INTERVAL_SECONDS,
             usage_event_flush_max_buffer_bytes: DEFAULT_USAGE_EVENT_FLUSH_MAX_BUFFER_BYTES,
@@ -335,6 +340,9 @@ pub struct UpdateAdminRuntimeConfig {
     /// Deadline for receiving Kiro upstream HTTP response headers.
     #[serde(default)]
     pub kiro_upstream_headers_timeout_ms: Option<u64>,
+    /// Maximum silence between token-bearing Kiro response-stream events.
+    #[serde(default)]
+    pub kiro_stream_idle_timeout_ms: Option<u64>,
     /// Usage event flush batch size.
     #[serde(default)]
     pub usage_event_flush_batch_size: Option<u64>,
@@ -465,6 +473,11 @@ pub const fn default_kiro_thinking_guard_timeout_ms() -> u64 {
 /// Default deadline for receiving Kiro upstream HTTP response headers.
 pub const fn default_kiro_upstream_headers_timeout_ms() -> u64 {
     DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS
+}
+
+/// Default maximum silence between token-bearing Kiro response-stream events.
+pub const fn default_kiro_stream_idle_timeout_ms() -> u64 {
+    DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS
 }
 
 /// Default classified trigger vocabulary for the Kiro thinking guard.
@@ -823,7 +836,8 @@ mod tests {
         assert_eq!(config.kiro_conversation_anchor_ttl_seconds, 6 * 60 * 60);
         assert_eq!(config.kiro_context_usage_min_request_tokens, 15_000);
         assert_eq!(config.kiro_compact_trigger_tokens, 780_000);
-        assert_eq!(config.kiro_upstream_headers_timeout_ms, 60_000);
+        assert_eq!(config.kiro_upstream_headers_timeout_ms, 30_000);
+        assert_eq!(config.kiro_stream_idle_timeout_ms, 30_000);
     }
 
     #[test]
@@ -865,10 +879,12 @@ mod tests {
             .expect("serialize runtime config");
         let mut object = value.as_object().cloned().expect("runtime config object");
         object.remove("kiro_upstream_headers_timeout_ms");
+        object.remove("kiro_stream_idle_timeout_ms");
 
         let config: super::AdminRuntimeConfig =
             serde_json::from_value(object.into()).expect("deserialize legacy runtime config");
 
-        assert_eq!(config.kiro_upstream_headers_timeout_ms, 60_000);
+        assert_eq!(config.kiro_upstream_headers_timeout_ms, 30_000);
+        assert_eq!(config.kiro_stream_idle_timeout_ms, 30_000);
     }
 }

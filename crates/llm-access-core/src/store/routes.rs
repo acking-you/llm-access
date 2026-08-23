@@ -228,6 +228,8 @@ pub struct ProviderKiroRoute {
     pub api_region: String,
     /// Deadline for receiving Kiro upstream HTTP response headers.
     pub upstream_headers_timeout_ms: u64,
+    /// Maximum silence between token-bearing Kiro response-stream events.
+    pub stream_idle_timeout_ms: u64,
     /// Whether keyword moderation blocks requests for this key route.
     pub moderation_enabled: bool,
     /// Whether public request validation is enabled for this key.

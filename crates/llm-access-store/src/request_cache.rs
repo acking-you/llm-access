@@ -4,7 +4,8 @@ use anyhow::Context;
 use llm_access_core::store::{
     AdminKiroBalanceView, AdminKiroCacheView, AdminProxyBinding, AdminProxyConfig,
     CodexRateLimitStatus, ProviderProxyConfig, DEFAULT_KIRO_COMPACT_TRIGGER_TOKENS,
-    DEFAULT_KIRO_CONTEXT_USAGE_MIN_REQUEST_TOKENS, DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS,
+    DEFAULT_KIRO_CONTEXT_USAGE_MIN_REQUEST_TOKENS, DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS,
+    DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS,
 };
 use redis::AsyncCommands;
 #[cfg(feature = "duckdb-runtime")]
@@ -44,6 +45,10 @@ const fn default_kiro_compact_trigger_tokens() -> u64 {
 
 const fn default_kiro_upstream_headers_timeout_ms() -> u64 {
     DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS
+}
+
+const fn default_kiro_stream_idle_timeout_ms() -> u64 {
+    DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS
 }
 
 fn default_kiro_pool_strategy() -> String {
@@ -216,6 +221,8 @@ pub(crate) struct CachedKiroRequestSnapshot {
     pub compact_trigger_tokens: u64,
     #[serde(default = "default_kiro_upstream_headers_timeout_ms")]
     pub upstream_headers_timeout_ms: u64,
+    #[serde(default = "default_kiro_stream_idle_timeout_ms")]
+    pub stream_idle_timeout_ms: u64,
     pub prefix_cache_mode: String,
     pub prefix_cache_max_tokens: u64,
     pub prefix_cache_entry_ttl_seconds: u64,
@@ -453,7 +460,8 @@ mod codex_image_cache_tests {
             snapshot.anthropic_upstream_pool_mode,
             llm_access_core::store::ANTHROPIC_UPSTREAM_POOL_MODE_DISABLED
         );
-        assert_eq!(snapshot.upstream_headers_timeout_ms, 60_000);
+        assert_eq!(snapshot.upstream_headers_timeout_ms, 30_000);
+        assert_eq!(snapshot.stream_idle_timeout_ms, 30_000);
     }
 }
 
@@ -464,9 +472,12 @@ impl RequestCache {
     #[cfg(feature = "duckdb-runtime")]
     // v3: segment totals gained credit_total / credit_missing_events.
     const USAGE_CATALOG_CACHE_NAMESPACE: &str = "usage:catalog:v3";
-    // v3: Postgres migration 0063 updates runtime config outside the cache
+    // v4: Postgres migration 0064 updates Kiro timeouts outside the cache
     // write-through path, so the namespace must not reuse pre-migration data.
-    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v3";
+    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v4";
+    // v2: Kiro request snapshots gained stream-idle timeout semantics and the
+    // existing header timeout default changed. Do not retain six-hour v1 data.
+    const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v2";
 
     pub(crate) fn new(config: RequestCacheConfig) -> anyhow::Result<Self> {
         let client = redis::Client::open(config.url.clone())
@@ -482,7 +493,11 @@ impl RequestCache {
     }
 
     pub(crate) fn request_snapshot_key(&self, provider: &str, key_id: &str) -> String {
-        format!("{}:req:{provider}:{key_id}", self.key_prefix)
+        format!(
+            "{}:{}:{provider}:{key_id}",
+            self.key_prefix,
+            Self::REQUEST_SNAPSHOT_CACHE_NAMESPACE
+        )
     }
 
     pub(crate) fn runtime_config_key(&self) -> String {
@@ -1012,7 +1027,7 @@ mod tests {
         assert_eq!(cache.auth_key("secret-hash"), "llma:test:auth:v2:secret-hash".to_string());
         assert_eq!(
             cache.request_snapshot_key("codex", "key-1"),
-            "llma:test:req:codex:key-1".to_string()
+            "llma:test:req:v2:codex:key-1".to_string()
         );
         assert_eq!(
             cache.account_view_key("kiro", "acct-1", "core"),
@@ -1068,7 +1083,7 @@ mod tests {
             "llma:test:usage:catalog:v3:filter-options:start:-:end:-:key:-:provider:-:filters:-"
                 .to_string()
         );
-        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v3".to_string());
+        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v4".to_string());
         assert_eq!(cache.codex_status_key(), "llma:test:status:codex".to_string());
     }
 

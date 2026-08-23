@@ -110,6 +110,10 @@ interface KiroRuntimeErrorPresentation {
   retryable: boolean;
   retried: boolean;
   retryAfterMilliseconds: number | undefined;
+  timeoutMs: number | undefined;
+  receivedOutputTokens: number | undefined;
+  attemptReceivedOutputTokens: number | undefined;
+  retryReason: string;
 }
 
 interface KiroRuntimePresentation {
@@ -117,6 +121,16 @@ interface KiroRuntimePresentation {
   retriedErrorCount: number;
   requestSucceeded: boolean;
   terminalMetadataObserved: boolean;
+}
+
+interface KiroTimeoutPresentation {
+  phase: string;
+  reason: string;
+  attempt: number;
+  timeoutMs: number;
+  receivedOutputTokens: number;
+  attemptReceivedOutputTokens: number;
+  retryAction: string;
 }
 
 const PAGE_SIZE = 10;
@@ -589,6 +603,14 @@ function kiroRuntimePresentation(row: JsonObject): KiroRuntimePresentation | nul
       retryAfterMilliseconds: typeof error.retry_after_milliseconds === "number"
         ? error.retry_after_milliseconds
         : undefined,
+      timeoutMs: typeof error.timeout_ms === "number" ? error.timeout_ms : undefined,
+      receivedOutputTokens: typeof error.received_output_tokens === "number"
+        ? error.received_output_tokens
+        : undefined,
+      attemptReceivedOutputTokens: typeof error.attempt_received_output_tokens === "number"
+        ? error.attempt_received_output_tokens
+        : undefined,
+      retryReason: text(error.retry_reason, ""),
     }));
   if (errors.length === 0) return null;
   const status = numberValue(row.status_code);
@@ -601,6 +623,70 @@ function kiroRuntimePresentation(row: JsonObject): KiroRuntimePresentation | nul
     requestSucceeded: status >= 200 && status < 300,
     terminalMetadataObserved: boolValue(runtime.terminal_metadata_observed),
   };
+}
+
+function kiroTimeoutPresentation(row: JsonObject): KiroTimeoutPresentation[] {
+  const diagnostics = parseJsonObject(row.routing_diagnostics_json);
+  const timeout = asObject(diagnostics.kiro_timeouts);
+  const events = asArray(timeout.events).map(asObject).map((event) => ({
+    phase: text(event.phase, "unknown"),
+    reason: text(event.reason, "unknown_timeout"),
+    attempt: Math.max(1, numberValue(event.attempt, 1)),
+    timeoutMs: Math.max(0, numberValue(event.timeout_ms)),
+    receivedOutputTokens: Math.max(0, numberValue(event.received_output_tokens)),
+    attemptReceivedOutputTokens: Math.max(0, numberValue(event.attempt_received_output_tokens)),
+    retryAction: text(event.retry_action, "unknown"),
+  }));
+  if (events.length > 0) return events;
+
+  // Historical events predate the unified timeout chain.
+  const headers = asObject(diagnostics.kiro_upstream_headers_timeout);
+  const count = Math.max(0, numberValue(headers.count));
+  return Array.from({ length: count }, (_, index) => ({
+    phase: "response_headers",
+    reason: "upstream_headers_timeout",
+    attempt: index + 1,
+    timeoutMs: Math.max(0, numberValue(headers.timeout_ms)),
+    receivedOutputTokens: 0,
+    attemptReceivedOutputTokens: 0,
+    retryAction: "unknown",
+  }));
+}
+
+function kiroTimeoutReasonLabel(reason: string): string {
+  switch (reason) {
+    case "upstream_headers_timeout": return "等待上游 HTTP headers 超时";
+    case "stream_token_idle_timeout": return "流式 token 输出空闲超时";
+    default: return reason;
+  }
+}
+
+function kiroTimeoutPhaseLabel(phase: string): string {
+  switch (phase) {
+    case "response_headers": return "响应头";
+    case "response_first_event": return "首个 EventStream event";
+    case "response_stream": return "流式 token 输出";
+    default: return phase;
+  }
+}
+
+function kiroTimeoutRetryActionLabel(action: string): string {
+  switch (action) {
+    case "same_account": return "同账号重试";
+    case "route_failure": return "交给路由切号或终止";
+    case "terminal": return "安全门阻止继续重试";
+    default: return action;
+  }
+}
+
+function kiroTimeoutExplanation(timeout: KiroTimeoutPresentation): string {
+  const threshold = formatDuration(timeout.timeoutMs);
+  const wait = timeout.phase === "response_headers"
+    ? `${threshold} 内未收到上游 HTTP response headers`
+    : timeout.phase === "response_first_event"
+      ? `${threshold} 内未收到首个完整 EventStream event`
+      : `${threshold} 内未收到下一个 token-bearing event`;
+  return `${wait}；累计已接收约 ${timeout.receivedOutputTokens} tokens，本次尝试约 ${timeout.attemptReceivedOutputTokens} tokens。`;
 }
 
 function kiroRuntimeSourceLabel(source: string): string {
@@ -728,13 +814,14 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
     const target = text(fallback.target_model, "?");
     badges.push({ label: `Fallback ${source} → ${target}`, tone: "warning", title: text(fallback.result) });
   }
-  const headersTimeout = asObject(diagnostics.kiro_upstream_headers_timeout);
-  const headersTimeoutCount = numberValue(headersTimeout.count);
-  if (headersTimeoutCount > 0) {
+  const timeouts = kiroTimeoutPresentation(row);
+  if (timeouts.length > 0) {
+    const maxReceivedTokens = Math.max(...timeouts.map((timeout) => timeout.receivedOutputTokens));
+    const reasons = [...new Set(timeouts.map((timeout) => kiroTimeoutReasonLabel(timeout.reason)))];
     badges.push({
-      label: `Header 超时 ×${headersTimeoutCount}`,
+      label: `Kiro 超时 ×${timeouts.length} · 已收约 ${maxReceivedTokens} tokens`,
       tone: "warning",
-      title: `Kiro 上游在 ${formatDuration(headersTimeout.timeout_ms)} 内未返回 HTTP headers，已触发重试或 failover`,
+      title: reasons.join("；"),
     });
   }
   const runtime = kiroRuntimePresentation(row);
@@ -981,6 +1068,49 @@ function KiroRuntimeErrorDetail(props: { runtime: KiroRuntimePresentation }) {
                 {error.model ? <span className="mono">{error.model}</span> : null}
                 <span>{error.retryable ? "协议允许重试" : "协议不可重试"}</span>
                 {error.retryAfterMilliseconds === undefined ? null : <span>Retry-After {formatDuration(error.retryAfterMilliseconds)}</span>}
+                {error.timeoutMs === undefined ? null : <span>超时阈值 {formatDuration(error.timeoutMs)}</span>}
+                {error.receivedOutputTokens === undefined ? null : <span>已收约 {error.receivedOutputTokens} tokens</span>}
+                {error.attemptReceivedOutputTokens === undefined ? null : <span>本次约 {error.attemptReceivedOutputTokens} tokens</span>}
+                {error.retryReason ? <span className="mono">{error.retryReason}</span> : null}
+              </footer>
+            </div>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function KiroTimeoutDetail(props: { timeouts: KiroTimeoutPresentation[] }) {
+  return (
+    <section className="console-usage-section console-kiro-runtime-errors recovered">
+      <div className="console-kiro-runtime-errors-head">
+        <div>
+          <span>KIRO TIMEOUT RETRY CHAIN</span>
+          <h3>Kiro 超时与重试</h3>
+          <p>逐次展示超时阶段、本地估算的已接收输出 token、阈值和实际采取的重试动作。</p>
+        </div>
+        <Pill tone="warning">{props.timeouts.length} 次超时</Pill>
+      </div>
+      <div className="console-kiro-runtime-error-list">
+        {props.timeouts.map((timeout, index) => (
+          <article key={`${timeout.phase}-${timeout.attempt}-${index}`} className={timeout.retryAction === "terminal" ? "terminal" : "recovered"}>
+            <div className="console-kiro-runtime-error-marker" aria-hidden="true"><span>{timeout.attempt}</span></div>
+            <div className="console-kiro-runtime-error-body">
+              <header>
+                <div>
+                  <strong>{kiroTimeoutReasonLabel(timeout.reason)}</strong>
+                  <span>{kiroTimeoutPhaseLabel(timeout.phase)}</span>
+                </div>
+                <Pill tone={timeout.retryAction === "terminal" ? "danger" : "warning"}>
+                  {kiroTimeoutRetryActionLabel(timeout.retryAction)}
+                </Pill>
+              </header>
+              <p>{kiroTimeoutExplanation(timeout)}</p>
+              <footer>
+                <span>第 {timeout.attempt} 次请求</span>
+                <span>阈值 {formatDuration(timeout.timeoutMs)}</span>
+                <span className="mono">{timeout.reason}</span>
               </footer>
             </div>
           </article>
@@ -1017,8 +1147,9 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
     : 0;
   const stream = streamPresentation(detail);
   const diagnostics = parseJsonObject(detail.routing_diagnostics_json);
-  const headersTimeout = asObject(diagnostics.kiro_upstream_headers_timeout);
-  const headersTimeoutCount = numberValue(headersTimeout.count);
+  const timeouts = kiroTimeoutPresentation(detail);
+  const headerTimeouts = timeouts.filter((timeout) => timeout.reason === "upstream_headers_timeout");
+  const latestHeaderTimeout = headerTimeouts[headerTimeouts.length - 1];
   const review = reviewPresentation(detail, diagnostics);
   const runtime = kiroRuntimePresentation(detail);
   return (
@@ -1058,6 +1189,8 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
 
       {review ? <ReviewDetail review={review} /> : null}
 
+      {timeouts.length > 0 ? <KiroTimeoutDetail timeouts={timeouts} /> : null}
+
       {runtime ? <KiroRuntimeErrorDetail runtime={runtime} /> : null}
 
       <TimingBreakdown detail={detail} />
@@ -1076,7 +1209,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           { label: "Credit 缺失", value: boolValue(detail.credit_usage_missing) ? "是" : "否", tone: boolValue(detail.credit_usage_missing) ? "warning" : "success" },
           { label: "同号重试", value: <>{compactNumber(detail.same_account_retry_count)} · <LatencyValue value={detail.same_account_retry_delay_ms} kind="phase" /></> },
           { label: "重试原因", value: Array.isArray(detail.same_account_retry_reasons) ? detail.same_account_retry_reasons.map((item) => text(item)).join("；") || "—" : "—" },
-          { label: "上游 Header 超时", value: headersTimeoutCount > 0 ? `${compactNumber(headersTimeoutCount)} 次 · deadline ${formatDuration(headersTimeout.timeout_ms)}` : "否", tone: headersTimeoutCount > 0 ? "warning" : "success" },
+          { label: "上游 Header 超时", value: latestHeaderTimeout ? `${compactNumber(headerTimeouts.length)} 次 · deadline ${formatDuration(latestHeaderTimeout.timeoutMs)}` : "否", tone: latestHeaderTimeout ? "warning" : "success" },
           { label: "Quota failover", value: compactNumber(detail.quota_failover_count) },
           { label: "Session blocked", value: boolValue(detail.session_blocked) ? "是" : "否", tone: boolValue(detail.session_blocked) ? "danger" : "success" },
           { label: "错误分类", value: text(detail.error_class) },

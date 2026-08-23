@@ -1,6 +1,6 @@
 //! Codex/Kiro stream record guards and Kiro upstream stream relay.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_stream::stream;
 use axum::{
@@ -24,7 +24,7 @@ use super::{
         randomized_same_account_retry_delay, SameAccountRetryReason,
     },
     kiro_dispatch::{
-        call_kiro_generate_for_route, is_invalid_kiro_thinking_signature,
+        call_kiro_generate_for_route_with_usage, is_invalid_kiro_thinking_signature,
         prepare_kiro_policy_fallback_request, prepare_kiro_stream_response_for_route,
         strip_kiro_reasoning_content, KiroStreamPrepareContext,
     },
@@ -32,6 +32,7 @@ use super::{
     kiro_model::decode_kiro_events_from_bytes,
     kiro_policy::{kiro_refusal_message, record_kiro_upstream_refusal, KiroRefusalRecord},
     kiro_stream_retry::{KiroStreamRetryBudget, StreamErrorRetryInput},
+    kiro_timeout::{record_kiro_timeout, KiroTimeoutDiagnostic, KIRO_STREAM_IDLE_TIMEOUT_REASON},
     kiro_usage::{
         anthropic_usage_json_from_summary_with_policy, build_kiro_usage_summary, record_kiro_usage,
     },
@@ -184,6 +185,10 @@ struct KiroRuntimeErrorDiagnostic<'a> {
     retryable: bool,
     retried: bool,
     retry_after_milliseconds: Option<u64>,
+    timeout_ms: Option<u64>,
+    received_output_tokens: Option<i32>,
+    attempt_received_output_tokens: Option<i32>,
+    retry_reason: Option<&'a str>,
 }
 
 fn capture_kiro_runtime_error_diagnostic(
@@ -208,6 +213,10 @@ fn capture_kiro_runtime_error_diagnostic(
         "retryable": error.retryable,
         "retried": error.retried,
         "retry_after_milliseconds": error.retry_after_milliseconds,
+        "timeout_ms": error.timeout_ms,
+        "received_output_tokens": error.received_output_tokens,
+        "attempt_received_output_tokens": error.attempt_received_output_tokens,
+        "retry_reason": error.retry_reason,
     }));
     runtime.insert("error_count".to_string(), serde_json::json!(errors.len()));
     runtime.insert(
@@ -622,12 +631,13 @@ pub async fn stream_kiro_upstream_response(
                         &fallback.upstream_request_body,
                     );
                 }
-                let fallback_response = match call_kiro_generate_for_route(
+                let fallback_response = match call_kiro_generate_for_route_with_usage(
                     &ctx.route,
                     ctx.route_store.as_ref(),
                     ctx.rpm_limiter.as_ref(),
                     ctx.upstream_url.clone(),
                     &fallback.upstream_request_body,
+                    &mut ctx.usage_meta,
                 )
                 .await
                 {
@@ -799,7 +809,9 @@ pub async fn stream_kiro_upstream_response(
             let content_chars_before = guard.stream_ctx.upstream_assistant_content_chars();
             let tool_use_count_before = guard.stream_ctx.upstream_tool_use_count();
             let reasoning_event_count_before = guard.stream_ctx.upstream_reasoning_event_count();
+            let received_tokens_before = guard.stream_ctx.received_output_tokens();
             let mut stream_read_failure = None::<String>;
+            let mut stream_token_idle_timeout = false;
             let response = upstream_response
                 .take()
                 .expect("Kiro stream attempt must have a response");
@@ -809,7 +821,29 @@ pub async fn stream_kiro_upstream_response(
             .chain(response.remaining)
             .boxed();
             let mut decoder = EventStreamDecoder::new();
-            'read_attempt: while let Some(chunk_result) = body_stream.next().await {
+            let idle_timeout = Duration::from_millis(guard.route.stream_idle_timeout_ms);
+            // Count only time spent waiting on the upstream body. Time spent
+            // yielding already translated SSE to a slow downstream consumer
+            // is backpressure, not evidence that Kiro stopped producing
+            // tokens. Non-token frames consume this budget without resetting
+            // it, so heartbeats cannot keep a stalled generation alive.
+            let mut idle_wait_remaining = idle_timeout;
+            'read_attempt: loop {
+                let wait_started = Instant::now();
+                let chunk_result = match tokio::time::timeout(
+                    idle_wait_remaining,
+                    body_stream.next(),
+                )
+                .await {
+                    Ok(Some(chunk_result)) => chunk_result,
+                    Ok(None) => break 'read_attempt,
+                    Err(_) => {
+                        stream_token_idle_timeout = true;
+                        break 'read_attempt;
+                    },
+                };
+                idle_wait_remaining =
+                    idle_wait_remaining.saturating_sub(wait_started.elapsed());
                 let chunk = match chunk_result {
                     Ok(chunk) => chunk,
                     Err(err) => {
@@ -856,7 +890,11 @@ pub async fn stream_kiro_upstream_response(
                         }
                         initial_events_sent = true;
                     }
+                    let received_tokens_before_event = guard.stream_ctx.received_output_tokens();
                     let translated = guard.stream_ctx.process_kiro_event(&event);
+                    if guard.stream_ctx.received_output_tokens() > received_tokens_before_event {
+                        idle_wait_remaining = idle_timeout;
+                    }
                     if guard.stream_ctx.upstream_failure().is_some() {
                         break 'read_attempt;
                     }
@@ -918,12 +956,13 @@ pub async fn stream_kiro_upstream_response(
                                         &fallback.upstream_request_body,
                                     );
                                 }
-                                let fallback_response = match call_kiro_generate_for_route(
+                                let fallback_response = match call_kiro_generate_for_route_with_usage(
                                     &guard.route,
                                     route_store.as_ref(),
                                     rpm_limiter.as_ref(),
                                     upstream_url.clone(),
                                     &fallback.upstream_request_body,
+                                    &mut guard.usage_meta,
                                 )
                                 .await
                                 {
@@ -1091,7 +1130,64 @@ pub async fn stream_kiro_upstream_response(
             };
             let mut retry_reason = None;
             let mut terminal_failure = None::<(StatusCode, &'static str, String)>;
-            if let Some(failure) = guard.stream_ctx.upstream_failure().cloned() {
+            if stream_token_idle_timeout {
+                let retried = retry_budget.try_stream_error_retry(StreamErrorRetryInput {
+                    // The configured token-idle policy is independent from
+                    // Kiro's feature flag for modeled stream-error retries.
+                    feature_enabled: true,
+                    retryable_error: true,
+                    ..stream_retry_input
+                });
+                let received_output_tokens = guard.stream_ctx.received_output_tokens();
+                let attempt_received_output_tokens =
+                    received_output_tokens.saturating_sub(received_tokens_before);
+                let message = format!(
+                    "Kiro Runtime produced no token-bearing event for {}ms after {} received output tokens",
+                    guard.route.stream_idle_timeout_ms, received_output_tokens
+                );
+                if retried {
+                    tracing::warn!(
+                        model = %guard.model,
+                        attempt = attempt_number,
+                        timeout_ms = guard.route.stream_idle_timeout_ms,
+                        received_output_tokens,
+                        attempt_received_output_tokens,
+                        "retrying Kiro request after token-output idle timeout"
+                    );
+                    retry_reason = Some(SameAccountRetryReason::StreamTokenIdleTimeout);
+                } else {
+                    terminal_failure = Some((StatusCode::GATEWAY_TIMEOUT, "api_error", message.clone()));
+                }
+                record_kiro_timeout(
+                    &mut guard.usage_meta,
+                    KiroTimeoutDiagnostic {
+                        phase: "response_stream",
+                        reason: KIRO_STREAM_IDLE_TIMEOUT_REASON,
+                        attempt: attempt_number,
+                        timeout_ms: guard.route.stream_idle_timeout_ms,
+                        received_output_tokens,
+                        attempt_received_output_tokens,
+                        retry_action: if retried { "same_account" } else { "terminal" },
+                    },
+                );
+                capture_kiro_runtime_error_diagnostic(
+                    &mut guard.usage_meta,
+                    KiroRuntimeErrorDiagnostic {
+                        attempt: attempt_number,
+                        model: &guard.model,
+                        source: "timeout",
+                        code: "StreamTokenIdleTimeout",
+                        message: &message,
+                        retryable: true,
+                        retried,
+                        retry_after_milliseconds: None,
+                        timeout_ms: Some(guard.route.stream_idle_timeout_ms),
+                        received_output_tokens: Some(received_output_tokens),
+                        attempt_received_output_tokens: Some(attempt_received_output_tokens),
+                        retry_reason: Some(KIRO_STREAM_IDLE_TIMEOUT_REASON),
+                    },
+                );
+            } else if let Some(failure) = guard.stream_ctx.upstream_failure().cloned() {
                 let failure_text = kiro_runtime_failure_message(&failure.code, &failure.message);
                 if !invalid_signature_retried
                     && !initial_events_sent
@@ -1139,6 +1235,10 @@ pub async fn stream_kiro_upstream_response(
                         retryable: failure.retryable,
                         retried: retry_reason.is_some(),
                         retry_after_milliseconds: failure.retry_after_milliseconds,
+                        timeout_ms: None,
+                        received_output_tokens: None,
+                        attempt_received_output_tokens: None,
+                        retry_reason: retry_reason.map(SameAccountRetryReason::as_str),
                     },
                 );
             } else if let Some(message) = stream_read_failure {
@@ -1170,6 +1270,15 @@ pub async fn stream_kiro_upstream_response(
                         retryable: true,
                         retried,
                         retry_after_milliseconds: None,
+                        timeout_ms: None,
+                        received_output_tokens: Some(guard.stream_ctx.received_output_tokens()),
+                        attempt_received_output_tokens: Some(
+                            guard
+                                .stream_ctx
+                                .received_output_tokens()
+                                .saturating_sub(received_tokens_before),
+                        ),
+                        retry_reason: retried.then_some(SameAccountRetryReason::StreamError.as_str()),
                     },
                 );
             } else if guard.stream_ctx.terminal_response_observed() {
@@ -1243,12 +1352,13 @@ pub async fn stream_kiro_upstream_response(
                 guard.usage_meta.record_same_account_retry(reason, delay);
                 tokio::time::sleep(delay).await;
             }
-            let retry_response = match call_kiro_generate_for_route(
+            let retry_response = match call_kiro_generate_for_route_with_usage(
                 &guard.route,
                 route_store.as_ref(),
                 rpm_limiter.as_ref(),
                 upstream_url.clone(),
                 &retry_request_body,
+                &mut guard.usage_meta,
             )
             .await
             {
@@ -1428,6 +1538,10 @@ pub async fn non_stream_kiro_response(
                         retryable: true,
                         retried: true,
                         retry_after_milliseconds: None,
+                        timeout_ms: None,
+                        received_output_tokens: None,
+                        attempt_received_output_tokens: None,
+                        retry_reason: Some(SameAccountRetryReason::StreamError.as_str()),
                     },
                 );
                 let delay =
@@ -1441,12 +1555,13 @@ pub async fn non_stream_kiro_response(
                     "retrying buffered Kiro request after response-body transport error"
                 );
                 tokio::time::sleep(delay).await;
-                response = match call_kiro_generate_for_route(
+                response = match call_kiro_generate_for_route_with_usage(
                     &ctx.route,
                     ctx.route_store.as_ref(),
                     ctx.rpm_limiter.as_ref(),
                     ctx.upstream_url.clone(),
                     &retry_request_body,
+                    &mut usage_meta,
                 )
                 .await
                 {
@@ -1474,6 +1589,10 @@ pub async fn non_stream_kiro_response(
                         retryable: true,
                         retried: false,
                         retry_after_milliseconds: None,
+                        timeout_ms: None,
+                        received_output_tokens: None,
+                        attempt_received_output_tokens: None,
+                        retry_reason: None,
                     },
                 );
                 return kiro_json_error(
@@ -1647,12 +1766,13 @@ pub async fn non_stream_kiro_response(
                     invalid_signature_retried = false;
                     total_content_chars = 0;
                     total_tool_use_events = 0;
-                    response = match call_kiro_generate_for_route(
+                    response = match call_kiro_generate_for_route_with_usage(
                         &ctx.route,
                         ctx.route_store.as_ref(),
                         ctx.rpm_limiter.as_ref(),
                         ctx.upstream_url.clone(),
                         &retry_request_body,
+                        &mut usage_meta,
                     )
                     .await
                     {
@@ -1775,6 +1895,10 @@ pub async fn non_stream_kiro_response(
                 retryable,
                 retried: retry_reason.is_some(),
                 retry_after_milliseconds,
+                timeout_ms: None,
+                received_output_tokens: None,
+                attempt_received_output_tokens: None,
+                retry_reason: retry_reason.map(SameAccountRetryReason::as_str),
             });
         }
         let Some(retry_reason) = retry_reason else {
@@ -1783,12 +1907,13 @@ pub async fn non_stream_kiro_response(
         let delay = randomized_same_account_retry_delay(retry_reason);
         usage_meta.record_same_account_retry(retry_reason, delay);
         tokio::time::sleep(delay).await;
-        response = match call_kiro_generate_for_route(
+        response = match call_kiro_generate_for_route_with_usage(
             &ctx.route,
             ctx.route_store.as_ref(),
             ctx.rpm_limiter.as_ref(),
             ctx.upstream_url.clone(),
             &retry_request_body,
+            &mut usage_meta,
         )
         .await
         {

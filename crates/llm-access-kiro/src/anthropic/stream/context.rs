@@ -88,6 +88,7 @@ pub struct StreamContext {
     pub context_input_tokens: Option<i32>,
     context_usage_min_request_tokens: u64,
     pub output_tokens: i32,
+    received_output_tokens: i32,
     pub credit_usage: f64,
     pub credit_usage_observed: bool,
     pub tool_block_indices: HashMap<String, i32>,
@@ -142,6 +143,7 @@ impl StreamContext {
             context_input_tokens: None,
             context_usage_min_request_tokens: KIRO_CONTEXT_USAGE_MIN_REQUEST_TOKENS,
             output_tokens: 0,
+            received_output_tokens: 0,
             credit_usage: 0.0,
             credit_usage_observed: false,
             tool_block_indices: HashMap::new(),
@@ -299,6 +301,13 @@ impl StreamContext {
         self.upstream_reasoning_event_count
     }
 
+    /// Locally estimated output tokens observed on the wire so far. Unlike
+    /// final usage, this remains available when a stream stalls before Kiro's
+    /// terminal metadata event.
+    pub fn received_output_tokens(&self) -> i32 {
+        self.received_output_tokens.max(0)
+    }
+
     pub fn upstream_failure(&self) -> Option<&KiroRuntimeFailure> {
         self.upstream_failure.as_ref()
     }
@@ -427,12 +436,22 @@ impl StreamContext {
     pub fn process_kiro_event(&mut self, event: &Event) -> Vec<SseEvent> {
         match event {
             Event::AssistantResponse(response) => {
+                if !response.content.is_empty() {
+                    self.received_output_tokens = self
+                        .received_output_tokens
+                        .saturating_add(estimate_tokens(&response.content));
+                }
                 self.upstream_assistant_content_chars = self
                     .upstream_assistant_content_chars
                     .saturating_add(response.content.chars().count());
                 self.process_assistant_response(&response.content)
             },
             Event::ReasoningContent(reasoning) => {
+                if let Some(text) = reasoning.text.as_deref().filter(|text| !text.is_empty()) {
+                    self.received_output_tokens = self
+                        .received_output_tokens
+                        .saturating_add(estimate_tokens(text));
+                }
                 self.upstream_reasoning_event_count =
                     self.upstream_reasoning_event_count.saturating_add(1);
                 self.process_reasoning_content(
@@ -441,7 +460,24 @@ impl StreamContext {
                     reasoning.redacted_content.as_deref(),
                 )
             },
-            Event::ToolUse(tool_use) => self.process_tool_use(tool_use),
+            Event::ToolUse(tool_use) => {
+                // The tool name is itself model output even when the first
+                // input fragment is empty, so it must advance the idle timer.
+                // Kiro repeats the name on later input fragments, however, so
+                // count it only when this tool-use id first appears.
+                let first_fragment = !self
+                    .tool_use_accumulators
+                    .contains_key(&tool_use.tool_use_id)
+                    && !self
+                        .structured_output_json_buffers
+                        .contains_key(&tool_use.tool_use_id);
+                let name_tokens = if first_fragment { estimate_tokens(&tool_use.name) } else { 0 };
+                let input_tokens =
+                    if tool_use.input.is_empty() { 0 } else { estimate_tokens(&tool_use.input) };
+                let received = input_tokens.saturating_add(name_tokens);
+                self.received_output_tokens = self.received_output_tokens.saturating_add(received);
+                self.process_tool_use(tool_use)
+            },
             Event::ContextUsage(usage) => {
                 let input_tokens = (usage.context_usage_percentage
                     * get_context_window_size(&self.model) as f64
@@ -1174,6 +1210,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{synthetic_thinking_signature, StreamContext};
+    use crate::wire::{Event, ToolUseEvent};
 
     fn context(thinking_enabled: bool) -> StreamContext {
         StreamContext::new_with_thinking(
@@ -1221,5 +1258,23 @@ mod tests {
             context.final_content_blocks()[0]["signature"],
             synthetic_thinking_signature("claude-sonnet-4-6", "thinking")
         );
+    }
+
+    #[test]
+    fn tool_name_advances_received_output_tokens_before_input_arrives() {
+        let mut context = context(false);
+
+        let event = Event::ToolUse(ToolUseEvent {
+            name: "search_documents".to_string(),
+            tool_use_id: "tool-1".to_string(),
+            input: String::new(),
+            stop: false,
+        });
+        context.process_kiro_event(&event);
+
+        assert!(context.received_output_tokens() > 0);
+        let after_first_fragment = context.received_output_tokens();
+        context.process_kiro_event(&event);
+        assert_eq!(context.received_output_tokens(), after_first_fragment);
     }
 }

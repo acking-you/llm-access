@@ -766,6 +766,7 @@ impl ProviderRouteStore for PostgresControlRepository {
                 profile_arn: view.profile_arn,
                 api_region: view.api_region,
                 upstream_headers_timeout_ms: snapshot.upstream_headers_timeout_ms,
+                stream_idle_timeout_ms: snapshot.stream_idle_timeout_ms,
                 moderation_enabled: snapshot.moderation_enabled,
                 request_validation_enabled: snapshot.request_validation_enabled,
                 cache_estimation_enabled: snapshot.cache_estimation_enabled,
@@ -963,6 +964,7 @@ impl ProviderRouteStore for PostgresControlRepository {
             api_region: view.api_region,
             upstream_headers_timeout_ms: runtime_config.kiro_upstream_headers_timeout_ms.max(0)
                 as u64,
+            stream_idle_timeout_ms: runtime_config.kiro_stream_idle_timeout_ms.max(0) as u64,
             moderation_enabled: true,
             request_validation_enabled: true,
             cache_estimation_enabled: true,

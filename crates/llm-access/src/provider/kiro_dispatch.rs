@@ -66,6 +66,10 @@ use super::{
         add_kiro_mcp_headers, add_kiro_upstream_headers, normalized_kiro_messages_path,
     },
     kiro_summary::extract_last_message_from_kiro_messages,
+    kiro_timeout::{
+        record_kiro_headers_timeout, record_kiro_timeout, KiroTimeoutDiagnostic,
+        KIRO_STREAM_IDLE_TIMEOUT_REASON,
+    },
     kiro_usage::{
         build_kiro_usage_summary, record_kiro_preflight_failure, record_kiro_selection_failure,
         record_kiro_usage, record_kiro_websearch_usage,
@@ -115,29 +119,6 @@ impl std::error::Error for KiroUpstreamHeadersTimeout {}
 
 fn is_kiro_upstream_headers_timeout(error: &anyhow::Error) -> bool {
     error.downcast_ref::<KiroUpstreamHeadersTimeout>().is_some()
-}
-
-fn record_kiro_upstream_headers_timeout(usage_meta: &mut ProviderUsageMetadata, timeout_ms: u64) {
-    let prior_count = usage_meta
-        .routing_diagnostics_json
-        .as_deref()
-        .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
-        .and_then(|value| {
-            value
-                .pointer("/kiro_upstream_headers_timeout/count")
-                .and_then(serde_json::Value::as_u64)
-        })
-        .unwrap_or(0);
-    merge_routing_diagnostics_json(
-        usage_meta,
-        &serde_json::json!({
-            "kiro_upstream_headers_timeout": {
-                "count": prior_count.saturating_add(1),
-                "timeout_ms": timeout_ms,
-            }
-        })
-        .to_string(),
-    );
 }
 
 fn normalize_and_validate_kiro_request(
@@ -1841,12 +1822,19 @@ async fn build_kiro_websearch_response(input: WebsearchResponseInput) -> Respons
 }
 async fn peek_kiro_stream(
     response: reqwest::Response,
+    stream_idle_timeout_ms: u64,
 ) -> Result<KiroPeekedStream, KiroStreamPeekError> {
     let status = response.status();
     let mut body_stream = response.bytes_stream();
     let mut buffered_prefix = Vec::new();
     let mut decoder = EventStreamDecoder::new();
-    while let Some(chunk_result) = body_stream.next().await {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(stream_idle_timeout_ms);
+    loop {
+        let chunk_result = match tokio::time::timeout_at(deadline, body_stream.next()).await {
+            Ok(Some(chunk_result)) => chunk_result,
+            Ok(None) => break,
+            Err(_) => return Err(KiroStreamPeekError::TokenIdleTimeout),
+        };
         match chunk_result {
             Ok(chunk) if !chunk.is_empty() => {
                 decoder
@@ -1893,9 +1881,9 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
     ctx: KiroStreamPrepareContext<'_>,
 ) -> Result<KiroPeekedStream, KiroRouteFailure> {
     let mut response = initial_response;
-    let max_retries = usize::from(ctx.empty_response_retry_enabled) * KIRO_EMPTY_STREAM_MAX_RETRIES;
+    let max_retries = KIRO_EMPTY_STREAM_MAX_RETRIES;
     for retry in 0..=max_retries {
-        match peek_kiro_stream(response).await {
+        match peek_kiro_stream(response, route.stream_idle_timeout_ms).await {
             Ok(stream) => {
                 if kiro_chunk_contains_content_length_exceeded(&stream.buffered_prefix) {
                     return Err(KiroRouteFailure::synthetic(
@@ -1913,7 +1901,9 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
                 }
                 return Ok(stream);
             },
-            Err(KiroStreamPeekError::Empty) if retry < max_retries => {
+            Err(KiroStreamPeekError::Empty)
+                if ctx.empty_response_retry_enabled && retry < max_retries =>
+            {
                 tracing::warn!(
                     model = %ctx.model,
                     attempt = retry + 1,
@@ -1955,6 +1945,57 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
                 return Err(KiroRouteFailure::synthetic(
                     StatusCode::BAD_GATEWAY,
                     "kiro upstream ended before the first complete eventstream frame".to_string(),
+                    KiroRouteFailureKind::RetryNext,
+                ));
+            },
+            Err(KiroStreamPeekError::TokenIdleTimeout) if retry < max_retries => {
+                record_kiro_timeout(ctx.usage_meta, KiroTimeoutDiagnostic {
+                    phase: "response_first_event",
+                    reason: KIRO_STREAM_IDLE_TIMEOUT_REASON,
+                    attempt: retry + 1,
+                    timeout_ms: route.stream_idle_timeout_ms,
+                    received_output_tokens: 0,
+                    attempt_received_output_tokens: 0,
+                    retry_action: "same_account",
+                });
+                let delay = randomized_same_account_retry_delay(
+                    SameAccountRetryReason::StreamTokenIdleTimeout,
+                );
+                ctx.usage_meta.record_same_account_retry(
+                    SameAccountRetryReason::StreamTokenIdleTimeout,
+                    delay,
+                );
+                tracing::warn!(
+                    model = %ctx.model,
+                    attempt = retry + 1,
+                    timeout_ms = route.stream_idle_timeout_ms,
+                    "Kiro stream produced no complete first event before the token-idle deadline; retrying"
+                );
+                tokio::time::sleep(delay).await;
+                response = call_kiro_generate_for_route_with_usage(
+                    route,
+                    ctx.route_store,
+                    ctx.rpm_limiter,
+                    ctx.upstream_url.to_string(),
+                    ctx.request_body,
+                    ctx.usage_meta,
+                )
+                .await?;
+            },
+            Err(KiroStreamPeekError::TokenIdleTimeout) => {
+                record_kiro_timeout(ctx.usage_meta, KiroTimeoutDiagnostic {
+                    phase: "response_first_event",
+                    reason: KIRO_STREAM_IDLE_TIMEOUT_REASON,
+                    attempt: retry + 1,
+                    timeout_ms: route.stream_idle_timeout_ms,
+                    received_output_tokens: 0,
+                    attempt_received_output_tokens: 0,
+                    retry_action: "route_failure",
+                });
+                return Err(KiroRouteFailure::synthetic(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "kiro upstream produced no complete event before the token-idle deadline"
+                        .to_string(),
                     KiroRouteFailureKind::RetryNext,
                 ));
             },
@@ -2109,7 +2150,7 @@ pub(crate) async fn call_kiro_generate_for_route(
     .await
 }
 
-async fn call_kiro_generate_for_route_with_usage(
+pub(super) async fn call_kiro_generate_for_route_with_usage(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
     rpm_limiter: &RpmLimiter,
@@ -2179,9 +2220,15 @@ async fn call_kiro_generate_for_route_inner(
             Err(err) => {
                 let headers_timeout = is_kiro_upstream_headers_timeout(&err);
                 if headers_timeout {
-                    record_kiro_upstream_headers_timeout(
+                    record_kiro_headers_timeout(
                         usage_meta,
                         route.upstream_headers_timeout_ms,
+                        attempt + 1,
+                        if attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS {
+                            "same_account"
+                        } else {
+                            "route_failure"
+                        },
                     );
                     tracing::warn!(
                         account_name = %route.account_name,
@@ -2364,9 +2411,15 @@ pub async fn call_kiro_mcp_for_route(
             Err(err) => {
                 let headers_timeout = is_kiro_upstream_headers_timeout(&err);
                 if headers_timeout {
-                    record_kiro_upstream_headers_timeout(
+                    record_kiro_headers_timeout(
                         usage_meta,
                         route.upstream_headers_timeout_ms,
+                        attempt,
+                        if attempt < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS {
+                            "same_account"
+                        } else {
+                            "route_failure"
+                        },
                     );
                     tracing::warn!(
                         account_name = %route.account_name,

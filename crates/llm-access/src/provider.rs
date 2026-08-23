@@ -29,6 +29,7 @@ mod kiro_session_affinity;
 mod kiro_stream_retry;
 mod kiro_summary;
 mod kiro_thinking_guard;
+mod kiro_timeout;
 mod kiro_usage;
 mod limiter;
 mod route_selection;
@@ -593,6 +594,7 @@ struct KiroPeekedStream {
 enum KiroStreamPeekError {
     Empty,
     Incomplete,
+    TokenIdleTimeout,
     Decode(String),
     Read(reqwest::Error),
 }

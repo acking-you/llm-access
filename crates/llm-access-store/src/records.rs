@@ -202,6 +202,9 @@ pub struct RuntimeConfigRecord {
     /// Deadline for receiving Kiro upstream HTTP response headers.
     #[serde(default = "default_kiro_upstream_headers_timeout_ms_i64")]
     pub kiro_upstream_headers_timeout_ms: i64,
+    /// Maximum silence between token-bearing Kiro response-stream events.
+    #[serde(default = "default_kiro_stream_idle_timeout_ms_i64")]
+    pub kiro_stream_idle_timeout_ms: i64,
     /// Usage event flush batch size.
     pub usage_event_flush_batch_size: i64,
     /// Usage event flush interval.
@@ -387,6 +390,10 @@ fn default_kiro_upstream_headers_timeout_ms_i64() -> i64 {
     core_store::DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS as i64
 }
 
+fn default_kiro_stream_idle_timeout_ms_i64() -> i64 {
+    core_store::DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS as i64
+}
+
 fn default_kiro_cache_snapshot_enabled() -> bool {
     core_store::DEFAULT_KIRO_CACHE_SNAPSHOT_ENABLED
 }
@@ -487,6 +494,7 @@ impl Default for RuntimeConfigRecord {
             kiro_status_account_jitter_max_seconds:
                 core_store::DEFAULT_KIRO_STATUS_ACCOUNT_JITTER_MAX_SECONDS as i64,
             kiro_upstream_headers_timeout_ms: default_kiro_upstream_headers_timeout_ms_i64(),
+            kiro_stream_idle_timeout_ms: default_kiro_stream_idle_timeout_ms_i64(),
             usage_event_flush_batch_size: core_store::DEFAULT_USAGE_EVENT_FLUSH_BATCH_SIZE as i64,
             usage_event_flush_interval_seconds:
                 core_store::DEFAULT_USAGE_EVENT_FLUSH_INTERVAL_SECONDS as i64,
@@ -593,6 +601,7 @@ impl RuntimeConfigRecord {
             kiro_status_account_jitter_max_seconds: self.kiro_status_account_jitter_max_seconds
                 as u64,
             kiro_upstream_headers_timeout_ms: self.kiro_upstream_headers_timeout_ms as u64,
+            kiro_stream_idle_timeout_ms: self.kiro_stream_idle_timeout_ms as u64,
             usage_event_flush_batch_size: self.usage_event_flush_batch_size as u64,
             usage_event_flush_interval_seconds: self.usage_event_flush_interval_seconds as u64,
             usage_event_flush_max_buffer_bytes: self.usage_event_flush_max_buffer_bytes as u64,
@@ -688,6 +697,7 @@ impl RuntimeConfigRecord {
         self.kiro_status_account_jitter_max_seconds =
             config.kiro_status_account_jitter_max_seconds as i64;
         self.kiro_upstream_headers_timeout_ms = config.kiro_upstream_headers_timeout_ms as i64;
+        self.kiro_stream_idle_timeout_ms = config.kiro_stream_idle_timeout_ms as i64;
         self.usage_event_flush_batch_size = config.usage_event_flush_batch_size as i64;
         self.usage_event_flush_interval_seconds = config.usage_event_flush_interval_seconds as i64;
         self.usage_event_flush_max_buffer_bytes = config.usage_event_flush_max_buffer_bytes as i64;

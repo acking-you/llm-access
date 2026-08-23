@@ -37,6 +37,7 @@ pub enum SameAccountRetryReason {
     EmptyStream,
     TruncatedResponse,
     StreamError,
+    StreamTokenIdleTimeout,
     InvalidThinkingSignature,
     PolicyModelFallback,
 }
@@ -51,6 +52,7 @@ impl SameAccountRetryReason {
             Self::EmptyStream => "empty_stream",
             Self::TruncatedResponse => "truncated_response",
             Self::StreamError => "stream_error",
+            Self::StreamTokenIdleTimeout => "stream_token_idle_timeout",
             Self::InvalidThinkingSignature => "invalid_thinking_signature",
             Self::PolicyModelFallback => "policy_model_fallback",
         }
@@ -131,7 +133,9 @@ pub fn randomized_same_account_retry_delay(reason: SameAccountRetryReason) -> Du
         | SameAccountRetryReason::InvalidThinkingSignature => {
             (EMPTY_STREAM_RETRY_MIN_DELAY_MS, EMPTY_STREAM_RETRY_MAX_DELAY_MS)
         },
-        SameAccountRetryReason::StreamError => (400, 600),
+        SameAccountRetryReason::StreamError | SameAccountRetryReason::StreamTokenIdleTimeout => {
+            (400, 600)
+        },
     };
     Duration::from_millis(rand::rng().random_range(min_ms..=max_ms))
 }

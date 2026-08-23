@@ -1761,6 +1761,7 @@ impl AdminKiroAccountStore for PostgresControlRepository {
             api_region,
             upstream_headers_timeout_ms: runtime_config.kiro_upstream_headers_timeout_ms.max(0)
                 as u64,
+            stream_idle_timeout_ms: runtime_config.kiro_stream_idle_timeout_ms.max(0) as u64,
             moderation_enabled: true,
             request_validation_enabled: true,
             cache_estimation_enabled: true,
