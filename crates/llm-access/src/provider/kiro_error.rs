@@ -33,6 +33,7 @@ impl KiroRouteFailure {
         message: String,
         kind: KiroRouteFailureKind,
     ) -> Self {
+        let message = rebrand_kiro_for_user(&message);
         let body = serde_json::json!({
             "error": {
                 "type": "api_error",
@@ -155,7 +156,7 @@ fn kiro_user_visible_message(status: StatusCode, message: &str) -> String {
     rebrand_kiro_for_user(trimmed)
 }
 
-fn rebrand_kiro_for_user(message: &str) -> String {
+pub(super) fn rebrand_kiro_for_user(message: &str) -> String {
     let lower = message.to_ascii_lowercase();
     if !lower.contains("kiro") {
         return message.to_string();

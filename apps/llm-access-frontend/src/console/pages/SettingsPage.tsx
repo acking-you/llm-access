@@ -60,7 +60,7 @@ const FIELD_METADATA: Record<string, FieldMetadata> = {
   },
   kiro_stream_idle_timeout_ms: {
     label: "流式 Token 空闲超时（ms）",
-    description: "流式响应中两个 token-bearing event 之间的最大静默时间；超时后按安全重试预算处理。",
+    description: "等待首个 event 或流式 token 的最大静默时间；默认 90 秒。首个 event 前可消耗共享同号预算，流式中途超时不会同号重放。",
     min: 1_000,
     max: 300_000,
     step: 1_000,

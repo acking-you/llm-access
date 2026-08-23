@@ -2950,7 +2950,25 @@ fn provider_usage_metadata_records_retry_count_delay_and_unique_reasons() {
 }
 
 #[test]
-fn provider_usage_metadata_merges_retry_details_from_failed_attempts() {
+fn kiro_same_account_retry_budget_is_shared_across_reasons() {
+    let mut meta = usage_meta_for_retry_test();
+    assert!(meta.kiro_same_account_retry_available());
+
+    meta.record_same_account_retry(
+        super::SameAccountRetryReason::UpstreamHeadersTimeout,
+        Duration::ZERO,
+    );
+    assert!(meta.kiro_same_account_retry_available());
+
+    meta.record_same_account_retry(
+        super::SameAccountRetryReason::StreamTokenIdleTimeout,
+        Duration::ZERO,
+    );
+    assert!(!meta.kiro_same_account_retry_available());
+}
+
+#[test]
+fn provider_usage_metadata_adopts_cumulative_route_retry_details_without_double_counting() {
     let mut parent = usage_meta_for_retry_test();
     parent.record_same_account_retry(
         super::SameAccountRetryReason::Transport,
@@ -2962,10 +2980,10 @@ fn provider_usage_metadata_merges_retry_details_from_failed_attempts() {
         same_account_retry_reasons: vec!["transport".to_string(), "retryable_status".to_string()],
     };
 
-    parent.merge_retry_from(&attempt);
+    parent.adopt_retry_from_route(&attempt);
 
-    assert_eq!(parent.retry.same_account_retry_count, 3);
-    assert_eq!(parent.retry.same_account_retry_delay_ms, 800);
+    assert_eq!(parent.retry.same_account_retry_count, 2);
+    assert_eq!(parent.retry.same_account_retry_delay_ms, 700);
     assert_eq!(parent.retry.same_account_retry_reasons, vec![
         "transport".to_string(),
         "retryable_status".to_string(),
@@ -5820,6 +5838,37 @@ async fn fake_kiro_generate_first_event_idle_once(
         .expect("first-event idle upstream response")
 }
 
+async fn fake_kiro_generate_exhausts_headers_then_stalls_first_event(
+    State(captured): State<Arc<CapturedKiroUpstream>>,
+    headers: HeaderMap,
+    request: Request<Body>,
+) -> Response {
+    let attempt = captured
+        .delayed_headers_attempts
+        .fetch_add(1, Ordering::SeqCst);
+    let normal_response = fake_kiro_generate(State(captured), headers, request).await;
+    if attempt < 2 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        return normal_response;
+    }
+    if attempt > 2 {
+        return normal_response;
+    }
+
+    let body = async_stream::stream! {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        yield Ok::<_, std::io::Error>(super::Bytes::from(kiro_eventstream_body(vec![
+            kiro_event_frame("assistantResponseEvent", &json!({"content":"too late"})),
+            kiro_event_frame("meteringEvent", &json!({"unit":"credit","usage":0.25})),
+        ])));
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")
+        .body(Body::from_stream(body))
+        .expect("shared retry-budget upstream response")
+}
+
 async fn fake_kiro_generate_split_immediate(
     State(captured): State<Arc<CapturedKiroUpstream>>,
     headers: HeaderMap,
@@ -6113,7 +6162,7 @@ async fn fake_kiro_generate_refusal(
                 "stopReason": "REFUSAL",
                 "stopDetails": {"refusal": {
                     "category": "policy",
-                    "explanation": "Request blocked by upstream policy",
+                    "explanation": "Kiro Runtime blocked the request by upstream policy",
                     "recommendedModel": "claude-sonnet-4.6"
                 }}
             }),
@@ -6686,6 +6735,27 @@ async fn spawn_fake_kiro_first_event_idle_once_upstream(
         axum::serve(listener, app)
             .await
             .expect("serve first-event idle fake upstream");
+    });
+    upstream_base
+}
+
+async fn spawn_fake_kiro_shared_retry_budget_upstream(
+    captured: Arc<CapturedKiroUpstream>,
+) -> String {
+    let app = Router::new()
+        .route(
+            "/generateAssistantResponse",
+            post(fake_kiro_generate_exhausts_headers_then_stalls_first_event),
+        )
+        .with_state(captured);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind shared retry-budget fake upstream");
+    let upstream_base = format!("http://{}", listener.local_addr().expect("local addr"));
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve shared retry-budget fake upstream");
     });
     upstream_base
 }
@@ -12682,7 +12752,7 @@ async fn kiro_generate_retries_and_records_upstream_headers_timeout() {
 }
 
 #[tokio::test]
-async fn kiro_stream_retries_token_idle_timeout_and_records_received_tokens() {
+async fn kiro_stream_token_idle_timeout_is_terminal_without_same_account_replay() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -12727,13 +12797,19 @@ async fn kiro_stream_retries_token_idle_timeout_and_records_received_tokens() {
         .expect("stream response body");
     let body = String::from_utf8(body.to_vec()).expect("utf8 stream response");
     assert!(body.contains("hello "));
-    assert!(body.contains("hello back"));
+    assert!(body.contains("AWS Bedrock produced no token-bearing event"));
+    assert!(!body.to_ascii_lowercase().contains("kiro"));
+    assert!(!body.contains("hello back"));
     wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].status_code, 200);
-    assert_eq!(events[0].retry.same_account_retry_count, 1);
-    assert_eq!(events[0].retry.same_account_retry_reasons, vec!["stream_token_idle_timeout"]);
+    assert_eq!(events[0].status_code, 504);
+    assert_eq!(events[0].retry.same_account_retry_count, 0);
+    assert!(events[0].retry.same_account_retry_reasons.is_empty());
+    assert!(events[0]
+        .error_message
+        .as_deref()
+        .is_some_and(|message| message.starts_with("AWS Bedrock produced")));
     let diagnostics = serde_json::from_str::<serde_json::Value>(
         events[0]
             .routing_diagnostics_json
@@ -12750,6 +12826,10 @@ async fn kiro_stream_retries_token_idle_timeout_and_records_received_tokens() {
         diagnostics.pointer("/kiro_timeouts/events/0/phase"),
         Some(&json!("response_stream"))
     );
+    assert_eq!(
+        diagnostics.pointer("/kiro_timeouts/events/0/retry_action"),
+        Some(&json!("terminal"))
+    );
     assert!(diagnostics
         .pointer("/kiro_timeouts/events/0/received_output_tokens")
         .and_then(serde_json::Value::as_i64)
@@ -12758,7 +12838,18 @@ async fn kiro_stream_retries_token_idle_timeout_and_records_received_tokens() {
         diagnostics.pointer("/kiro_runtime_response/errors/0/code"),
         Some(&json!("StreamTokenIdleTimeout"))
     );
-    assert_eq!(captured.stream_idle_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        diagnostics.pointer("/kiro_runtime_response/errors/0/retryable"),
+        Some(&json!(false))
+    );
+    assert!(diagnostics
+        .pointer("/kiro_runtime_response/errors/0/message")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|message| {
+            message.starts_with("AWS Bedrock produced")
+                && !message.to_ascii_lowercase().contains("kiro")
+        }));
+    assert_eq!(captured.stream_idle_attempts.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -12834,6 +12925,83 @@ async fn kiro_stream_retries_when_first_event_exceeds_token_idle_timeout() {
         Some(&json!("same_account"))
     );
     assert_eq!(captured.stream_idle_attempts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn kiro_route_establishment_shares_retry_budget_across_timeout_phases() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream_base = spawn_fake_kiro_shared_retry_budget_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream_base);
+
+    let mut route = static_kiro_route();
+    route.upstream_headers_timeout_ms = 25;
+    route.stream_idle_timeout_ms = 25;
+    let store = Arc::new(RecordingControlStore::default());
+    let state = super::ProviderState::new(
+        store.clone(),
+        Arc::new(StaticRouteStore {
+            codex_route: codex_route_for_account("codex-a", "upstream-token"),
+            kiro_route: route,
+        }),
+    );
+    let response = super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header("x-api-key", "valid-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{
+                    "model": "claude-sonnet-4-6",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": true
+                }"#,
+            ))
+            .expect("request"),
+    )
+    .await;
+
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("timeout response body");
+    let body = String::from_utf8(body.to_vec()).expect("utf8 timeout response");
+    assert!(!body.to_ascii_lowercase().contains("kiro"));
+    wait_for_usage_event_count(&store, 1).await;
+    let events = store.usage_events.lock().expect("usage events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].status_code, 504);
+    assert_eq!(events[0].retry.same_account_retry_count, 2);
+    assert_eq!(events[0].retry.same_account_retry_reasons, vec!["upstream_headers_timeout"]);
+    assert!(events[0]
+        .error_message
+        .as_deref()
+        .is_some_and(|message| !message.to_ascii_lowercase().contains("kiro")));
+    let diagnostics = serde_json::from_str::<serde_json::Value>(
+        events[0]
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("shared timeout diagnostics"),
+    )
+    .expect("diagnostics json");
+    assert_eq!(diagnostics.pointer("/kiro_timeouts/count"), Some(&json!(3)));
+    assert_eq!(
+        diagnostics.pointer("/kiro_timeouts/events/2/phase"),
+        Some(&json!("response_first_event"))
+    );
+    assert_eq!(
+        diagnostics.pointer("/kiro_timeouts/events/2/retry_action"),
+        Some(&json!("route_failure"))
+    );
+    assert_eq!(captured.delayed_headers_attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(captured.requests.lock().expect("requests").len(), 3);
 }
 
 #[tokio::test]
@@ -13174,6 +13342,7 @@ async fn kiro_non_stream_refusal_records_review_and_bans_session() {
     let first_body = String::from_utf8(first_body.to_vec()).expect("utf8 response");
     assert!(first_body.contains("Moderation review id"));
     assert!(first_body.contains("claude-sonnet-4.6"));
+    assert!(!first_body.to_ascii_lowercase().contains("kiro"));
     assert_eq!(second.status(), StatusCode::FORBIDDEN);
     assert_eq!(captured.requests.lock().expect("captured requests").len(), 1);
     let records = store.moderation_records.lock().expect("moderation records");
@@ -13181,6 +13350,10 @@ async fn kiro_non_stream_refusal_records_review_and_bans_session() {
     assert_eq!(records[0].provider, "kiro");
     assert_eq!(records[0].session_id, session_id);
     assert_eq!(records[0].matched_categories, vec!["policy".to_string()]);
+    assert!(!records[0]
+        .matched_context
+        .to_ascii_lowercase()
+        .contains("kiro"));
 }
 
 #[tokio::test]
@@ -13671,6 +13844,7 @@ async fn kiro_stream_refusal_returns_forbidden_and_bans_session() {
     let body = String::from_utf8(body.to_vec()).expect("utf8 response");
     assert!(body.contains(r#""type":"permission_error""#));
     assert!(body.contains("Moderation review id"));
+    assert!(!body.to_ascii_lowercase().contains("kiro"));
     wait_for_moderation_record_count(&store, 1).await;
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
 
@@ -13683,6 +13857,14 @@ async fn kiro_stream_refusal_returns_forbidden_and_bans_session() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 403);
     assert!(events[0].session_blocked);
+    assert!(events[0]
+        .error_message
+        .as_deref()
+        .is_some_and(|message| !message.to_ascii_lowercase().contains("kiro")));
+    assert!(events[0]
+        .error_body
+        .as_deref()
+        .is_some_and(|body| !body.to_ascii_lowercase().contains("kiro")));
 }
 
 #[tokio::test]

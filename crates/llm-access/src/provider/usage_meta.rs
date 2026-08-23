@@ -202,29 +202,15 @@ impl ProviderUsageMetadata {
         }
     }
 
-    pub(super) fn merge_retry_from(&mut self, other: &UsageRetryDetails) {
-        self.retry.same_account_retry_count = self
-            .retry
-            .same_account_retry_count
-            .saturating_add(other.same_account_retry_count);
-        self.retry.same_account_retry_delay_ms = self
-            .retry
-            .same_account_retry_delay_ms
-            .saturating_add(other.same_account_retry_delay_ms.max(0));
-        for reason in &other.same_account_retry_reasons {
-            let reason = reason.trim();
-            if !reason.is_empty()
-                && !self
-                    .retry
-                    .same_account_retry_reasons
-                    .iter()
-                    .any(|existing| existing == reason)
-            {
-                self.retry
-                    .same_account_retry_reasons
-                    .push(reason.to_string());
-            }
-        }
+    pub(super) fn kiro_same_account_retry_available(&self) -> bool {
+        self.retry.same_account_retry_count < super::KIRO_SAME_ACCOUNT_RETRY_LIMIT
+    }
+
+    /// Adopt a route attempt's cumulative retry state. Route metadata starts
+    /// as a clone of the request metadata, so adding it would double-count
+    /// retries consumed before the route was selected.
+    pub(super) fn adopt_retry_from_route(&mut self, retry: &UsageRetryDetails) {
+        self.retry = retry.clone();
     }
 
     pub(super) fn add_routing_wait(&mut self, elapsed_ms: i64) {

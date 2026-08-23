@@ -28,7 +28,7 @@ use super::{
         prepare_kiro_policy_fallback_request, prepare_kiro_stream_response_for_route,
         strip_kiro_reasoning_content, KiroStreamPrepareContext,
     },
-    kiro_error::kiro_json_error,
+    kiro_error::{kiro_json_error, rebrand_kiro_for_user},
     kiro_model::decode_kiro_events_from_bytes,
     kiro_policy::{kiro_refusal_message, record_kiro_upstream_refusal, KiroRefusalRecord},
     kiro_stream_retry::{KiroStreamRetryBudget, StreamErrorRetryInput},
@@ -131,6 +131,7 @@ fn record_kiro_policy_fallback_prepare_failure(
 }
 
 fn kiro_sse_error(error_type: &str, message: &str) -> SseEvent {
+    let message = rebrand_kiro_for_user(message);
     SseEvent::new(
         "error",
         serde_json::json!({
@@ -141,7 +142,7 @@ fn kiro_sse_error(error_type: &str, message: &str) -> SseEvent {
 }
 
 fn kiro_runtime_failure_message(code: &str, message: &str) -> String {
-    let message = message.trim();
+    let message = rebrand_kiro_for_user(message.trim());
     if message.is_empty() {
         format!("AWS Bedrock Runtime stream failed: {code}")
     } else {
@@ -195,6 +196,7 @@ fn capture_kiro_runtime_error_diagnostic(
     meta: &mut super::ProviderUsageMetadata,
     error: KiroRuntimeErrorDiagnostic<'_>,
 ) {
+    let message = rebrand_kiro_for_user(error.message);
     let (diagnostics, mut runtime) = kiro_runtime_response_diagnostics_mut(meta);
     let mut errors = runtime
         .remove("errors")
@@ -205,8 +207,7 @@ fn capture_kiro_runtime_error_diagnostic(
         "model": error.model,
         "source": error.source,
         "code": error.code,
-        "message": error
-            .message
+        "message": message
             .chars()
             .take(KIRO_RUNTIME_DIAGNOSTIC_MESSAGE_MAX_CHARS)
             .collect::<String>(),
@@ -623,7 +624,9 @@ pub async fn stream_kiro_upstream_response(
                     return kiro_json_error(status, "api_error", &message);
                 },
             };
-            if let Some(fallback) = fallback {
+            if let Some(fallback) =
+                fallback.filter(|_| ctx.usage_meta.kiro_same_account_retry_available())
+            {
                 record_kiro_policy_fallback_attempt(&mut ctx.usage_meta, &fallback, &refusal);
                 if ctx.route.full_request_logging_enabled {
                     capture_upstream_request_body_json(
@@ -944,7 +947,9 @@ pub async fn stream_kiro_upstream_response(
                                         return;
                                     },
                                 };
-                                if let Some(fallback) = fallback {
+                                if let Some(fallback) = fallback.filter(|_| {
+                                    guard.usage_meta.kiro_same_account_retry_available()
+                                }) {
                                     record_kiro_policy_fallback_attempt(
                                     &mut guard.usage_meta,
                                     &fallback,
@@ -1119,7 +1124,8 @@ pub async fn stream_kiro_upstream_response(
             );
             let attempt_number = attempt + 1 - model_attempt_base;
             let stream_retry_input = StreamErrorRetryInput {
-                feature_enabled: stream_error_retry_enabled,
+                feature_enabled: stream_error_retry_enabled
+                    && guard.usage_meta.kiro_same_account_retry_available(),
                 retryable_error: false,
                 attempt_number,
                 text_emitted: guard.stream_ctx.upstream_assistant_content_chars() > 0,
@@ -1131,33 +1137,19 @@ pub async fn stream_kiro_upstream_response(
             let mut retry_reason = None;
             let mut terminal_failure = None::<(StatusCode, &'static str, String)>;
             if stream_token_idle_timeout {
-                let retried = retry_budget.try_stream_error_retry(StreamErrorRetryInput {
-                    // The configured token-idle policy is independent from
-                    // Kiro's feature flag for modeled stream-error retries.
-                    feature_enabled: true,
-                    retryable_error: true,
-                    ..stream_retry_input
-                });
                 let received_output_tokens = guard.stream_ctx.received_output_tokens();
                 let attempt_received_output_tokens =
                     received_output_tokens.saturating_sub(received_tokens_before);
                 let message = format!(
-                    "Kiro Runtime produced no token-bearing event for {}ms after {} received output tokens",
+                    "AWS Bedrock produced no token-bearing event for {}ms after {} received output tokens",
                     guard.route.stream_idle_timeout_ms, received_output_tokens
                 );
-                if retried {
-                    tracing::warn!(
-                        model = %guard.model,
-                        attempt = attempt_number,
-                        timeout_ms = guard.route.stream_idle_timeout_ms,
-                        received_output_tokens,
-                        attempt_received_output_tokens,
-                        "retrying Kiro request after token-output idle timeout"
-                    );
-                    retry_reason = Some(SameAccountRetryReason::StreamTokenIdleTimeout);
-                } else {
-                    terminal_failure = Some((StatusCode::GATEWAY_TIMEOUT, "api_error", message.clone()));
-                }
+                // Replaying after response bytes have reached the client can
+                // duplicate visible output, and the selected account cannot
+                // be changed inside the existing HTTP stream. End the stream
+                // instead of issuing another same-account request.
+                terminal_failure =
+                    Some((StatusCode::GATEWAY_TIMEOUT, "api_error", message.clone()));
                 record_kiro_timeout(
                     &mut guard.usage_meta,
                     KiroTimeoutDiagnostic {
@@ -1167,7 +1159,7 @@ pub async fn stream_kiro_upstream_response(
                         timeout_ms: guard.route.stream_idle_timeout_ms,
                         received_output_tokens,
                         attempt_received_output_tokens,
-                        retry_action: if retried { "same_account" } else { "terminal" },
+                        retry_action: "terminal",
                     },
                 );
                 capture_kiro_runtime_error_diagnostic(
@@ -1178,8 +1170,8 @@ pub async fn stream_kiro_upstream_response(
                         source: "timeout",
                         code: "StreamTokenIdleTimeout",
                         message: &message,
-                        retryable: true,
-                        retried,
+                        retryable: false,
+                        retried: false,
                         retry_after_milliseconds: None,
                         timeout_ms: Some(guard.route.stream_idle_timeout_ms),
                         received_output_tokens: Some(received_output_tokens),
@@ -1192,6 +1184,7 @@ pub async fn stream_kiro_upstream_response(
                 if !invalid_signature_retried
                     && !initial_events_sent
                     && attempt_number < 3
+                    && guard.usage_meta.kiro_same_account_retry_available()
                     && is_invalid_kiro_thinking_signature(&failure_text)
                     && strip_kiro_reasoning_content(&mut retry_request_body)
                 {
@@ -1305,11 +1298,13 @@ pub async fn stream_kiro_upstream_response(
                 retry_reason = if empty_response
                     && empty_response_retry_enabled
                     && attempt_number < 3
+                    && guard.usage_meta.kiro_same_account_retry_available()
                 {
                     Some(SameAccountRetryReason::EmptyStream)
                 } else if truncated_response
                     && retry_budget.try_truncated_response_retry(
-                        truncated_response_retry_enabled,
+                        truncated_response_retry_enabled
+                            && guard.usage_meta.kiro_same_account_retry_available(),
                         attempt_number,
                     )
                 {
@@ -1517,7 +1512,8 @@ pub async fn non_stream_kiro_response(
             Ok(bytes) => bytes,
             Err(err)
                 if retry_budget.try_stream_error_retry(StreamErrorRetryInput {
-                    feature_enabled: ctx.stream_error_retry_enabled,
+                    feature_enabled: ctx.stream_error_retry_enabled
+                        && usage_meta.kiro_same_account_retry_available(),
                     retryable_error: true,
                     attempt_number: attempt,
                     text_emitted: total_content_chars > 0,
@@ -1737,10 +1733,16 @@ pub async fn non_stream_kiro_response(
                                 "failed to record Kiro policy fallback preparation failure"
                             );
                         }
-                        return anthropic_json_error(status, "api_error", &message);
+                        return anthropic_json_error(
+                            status,
+                            "api_error",
+                            &rebrand_kiro_for_user(&message),
+                        );
                     },
                 };
-                if let Some(fallback) = fallback {
+                if let Some(fallback) =
+                    fallback.filter(|_| usage_meta.kiro_same_account_retry_available())
+                {
                     record_kiro_policy_fallback_attempt(&mut usage_meta, &fallback, refusal);
                     if ctx.route.full_request_logging_enabled {
                         capture_upstream_request_body_json(
@@ -1822,7 +1824,11 @@ pub async fn non_stream_kiro_response(
                                     "failed to record Kiro policy fallback failure"
                                 );
                             }
-                            return anthropic_json_error(status, "api_error", message);
+                            return anthropic_json_error(
+                                status,
+                                "api_error",
+                                &rebrand_kiro_for_user(message),
+                            );
                         },
                     };
                     continue;
@@ -1855,6 +1861,7 @@ pub async fn non_stream_kiro_response(
             && tool_use_events == 0
             && !reasoning_seen
             && attempt < 3
+            && usage_meta.kiro_same_account_retry_available()
             && failure_text
                 .as_deref()
                 .is_some_and(is_invalid_kiro_thinking_signature)
@@ -1862,16 +1869,24 @@ pub async fn non_stream_kiro_response(
         {
             invalid_signature_retried = true;
             Some(SameAccountRetryReason::InvalidThinkingSignature)
-        } else if empty_response && ctx.empty_response_retry_enabled && attempt < 3 {
+        } else if empty_response
+            && ctx.empty_response_retry_enabled
+            && attempt < 3
+            && usage_meta.kiro_same_account_retry_available()
+        {
             Some(SameAccountRetryReason::EmptyStream)
         } else if truncated_response
-            && retry_budget
-                .try_truncated_response_retry(ctx.truncated_response_retry_enabled, attempt)
+            && retry_budget.try_truncated_response_retry(
+                ctx.truncated_response_retry_enabled
+                    && usage_meta.kiro_same_account_retry_available(),
+                attempt,
+            )
         {
             Some(SameAccountRetryReason::TruncatedResponse)
         } else if failure.is_some_and(|(_, _, _, retryable, _)| {
             retry_budget.try_stream_error_retry(StreamErrorRetryInput {
-                feature_enabled: ctx.stream_error_retry_enabled,
+                feature_enabled: ctx.stream_error_retry_enabled
+                    && usage_meta.kiro_same_account_retry_available(),
                 retryable_error: retryable,
                 attempt_number: attempt,
                 text_emitted: total_content_chars > 0,
@@ -2224,4 +2239,17 @@ pub async fn non_stream_kiro_response(
                 "failed to build response",
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::kiro_sse_error;
+
+    #[test]
+    fn sse_errors_never_expose_internal_provider_branding() {
+        let body = kiro_sse_error("api_error", "Kiro Runtime request failed").to_sse_string();
+
+        assert!(body.contains("AWS Bedrock Runtime request failed"));
+        assert!(!body.to_ascii_lowercase().contains("kiro"));
+    }
 }

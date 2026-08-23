@@ -6,7 +6,7 @@ use llm_access_core::{
 };
 use llm_access_kiro::wire::RefusalDetails;
 
-use super::{util::now_millis, ProviderUsageMetadata};
+use super::{kiro_error::rebrand_kiro_for_user, util::now_millis, ProviderUsageMetadata};
 use crate::moderation::{
     derived_moderation_session_key, moderation_body_text, moderation_hit_key_parts,
     moderation_match_prefix_sha256, moderation_session_key, ModerationGate, ModerationPrecheck,
@@ -76,12 +76,14 @@ pub(super) fn record_kiro_upstream_refusal(
         match_start,
         match_end,
     );
-    let explanation = refusal
-        .explanation
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("Kiro Runtime refused the request");
+    let explanation = rebrand_kiro_for_user(
+        refusal
+            .explanation
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("AWS Bedrock refused the request"),
+    );
     let recommended_model = refusal
         .recommended_model
         .as_deref()
@@ -100,7 +102,7 @@ pub(super) fn record_kiro_upstream_refusal(
         matched_keyword,
         matched_categories: vec![category.to_string()],
         matched_context: format!(
-            "Kiro Runtime refusal: {explanation}; recommended_model={recommended_model}"
+            "AWS Bedrock refusal: {explanation}; recommended_model={recommended_model}"
         ),
         match_start: match_start.min(i64::MAX as usize) as i64,
         match_end: match_end.min(i64::MAX as usize) as i64,
@@ -122,7 +124,7 @@ pub(super) fn kiro_refusal_message(refusal: &RefusalDetails, review_id: Option<&
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or("Kiro Runtime refused the request")
+        .unwrap_or("AWS Bedrock refused the request")
         .to_string();
     if let Some(model) = refusal
         .recommended_model
@@ -135,5 +137,5 @@ pub(super) fn kiro_refusal_message(refusal: &RefusalDetails, review_id: Option<&
     if let Some(review_id) = review_id {
         message.push_str(&format!(" Moderation review id: {review_id}."));
     }
-    message
+    rebrand_kiro_for_user(&message)
 }

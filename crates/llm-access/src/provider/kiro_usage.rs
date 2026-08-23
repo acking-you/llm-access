@@ -20,6 +20,7 @@ use llm_access_kiro::{
 };
 
 use super::{
+    kiro_error::rebrand_kiro_for_user,
     kiro_model::{build_kiro_cache_context, parse_kiro_billable_model_multipliers_json},
     usage_meta::captured_body_json,
     util::{clamp_u64_to_i64, now_millis},
@@ -60,10 +61,10 @@ fn kiro_usage_event_from_meta(
         request_headers_json: meta.request_headers_json.clone(),
         upstream_request: meta.upstream_request.clone(),
         last_message_content: meta.last_message_content.clone(),
-        error_message: meta.error_message.clone(),
+        error_message: meta.error_message.as_deref().map(rebrand_kiro_for_user),
         error_class: meta.error_class.clone(),
         session_blocked: meta.session_blocked,
-        error_body: meta.error_body.clone(),
+        error_body: meta.error_body.as_deref().map(rebrand_kiro_for_user),
         response_body: meta.response_body.clone(),
         timing: meta.to_timing(),
         stream: meta.to_stream_details(),

@@ -461,7 +461,7 @@ mod codex_image_cache_tests {
             llm_access_core::store::ANTHROPIC_UPSTREAM_POOL_MODE_DISABLED
         );
         assert_eq!(snapshot.upstream_headers_timeout_ms, 30_000);
-        assert_eq!(snapshot.stream_idle_timeout_ms, 30_000);
+        assert_eq!(snapshot.stream_idle_timeout_ms, 90_000);
     }
 }
 
@@ -472,12 +472,12 @@ impl RequestCache {
     #[cfg(feature = "duckdb-runtime")]
     // v3: segment totals gained credit_total / credit_missing_events.
     const USAGE_CATALOG_CACHE_NAMESPACE: &str = "usage:catalog:v3";
-    // v4: Postgres migration 0064 updates Kiro timeouts outside the cache
+    // v5: Postgres migration 0065 updates the stream-idle timeout outside the cache
     // write-through path, so the namespace must not reuse pre-migration data.
-    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v4";
-    // v2: Kiro request snapshots gained stream-idle timeout semantics and the
-    // existing header timeout default changed. Do not retain six-hour v1 data.
-    const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v2";
+    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v5";
+    // v3: the default stream-idle timeout increased to 90 seconds. Do not
+    // retain request snapshots carrying the short-lived 30-second policy.
+    const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v3";
 
     pub(crate) fn new(config: RequestCacheConfig) -> anyhow::Result<Self> {
         let client = redis::Client::open(config.url.clone())
@@ -1027,7 +1027,7 @@ mod tests {
         assert_eq!(cache.auth_key("secret-hash"), "llma:test:auth:v2:secret-hash".to_string());
         assert_eq!(
             cache.request_snapshot_key("codex", "key-1"),
-            "llma:test:req:v2:codex:key-1".to_string()
+            "llma:test:req:v3:codex:key-1".to_string()
         );
         assert_eq!(
             cache.account_view_key("kiro", "acct-1", "core"),
@@ -1083,7 +1083,7 @@ mod tests {
             "llma:test:usage:catalog:v3:filter-options:start:-:end:-:key:-:provider:-:filters:-"
                 .to_string()
         );
-        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v4".to_string());
+        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v5".to_string());
         assert_eq!(cache.codex_status_key(), "llma:test:status:codex".to_string());
     }
 

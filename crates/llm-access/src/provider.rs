@@ -584,6 +584,10 @@ struct WebsearchResponseInput {
 }
 
 const KIRO_EMPTY_STREAM_MAX_RETRIES: usize = 2;
+/// All retry causes share this request-wide budget. Once two same-account
+/// retries have been used, route establishment must fail over to another
+/// account instead of resetting a fresh budget in each protocol phase.
+const KIRO_SAME_ACCOUNT_RETRY_LIMIT: u64 = 2;
 
 struct KiroPeekedStream {
     status: StatusCode,

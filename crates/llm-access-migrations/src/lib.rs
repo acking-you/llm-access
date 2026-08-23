@@ -333,6 +333,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "kiro_stream_timeouts",
         sql: include_str!("../migrations/postgres/0064_kiro_stream_timeouts.sql"),
     },
+    SqlMigration {
+        version: 65,
+        name: "kiro_stream_idle_timeout_90s",
+        sql: include_str!("../migrations/postgres/0065_kiro_stream_idle_timeout_90s.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -1173,5 +1178,20 @@ mod tests {
         assert!(migration
             .sql
             .contains("kiro_upstream_headers_timeout_ms = 60000"));
+    }
+
+    #[test]
+    fn postgres_migration_65_relaxes_kiro_stream_idle_timeout() {
+        let migrations = super::postgres_migrations();
+        let migration = migrations
+            .iter()
+            .find(|migration| migration.version == 65)
+            .expect("migration 65 registered");
+
+        assert_eq!(migration.name, "kiro_stream_idle_timeout_90s");
+        assert!(migration.sql.contains("SET DEFAULT 90000"));
+        assert!(migration
+            .sql
+            .contains("kiro_stream_idle_timeout_ms = 30000"));
     }
 }

@@ -99,6 +99,7 @@ use crate::{
 };
 
 const KIRO_SAME_ACCOUNT_MAX_ATTEMPTS: usize = 3;
+const KIRO_FIRST_EVENT_IDLE_MAX_RETRIES: usize = 1;
 
 #[derive(Debug)]
 struct KiroUpstreamHeadersTimeout {
@@ -1698,7 +1699,7 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
                 )
                 .await;
                 if should_failover && attempted_identities.len() < account_attempt_limit {
-                    usage_meta.merge_retry_from(&route_usage_meta.retry);
+                    usage_meta.adopt_retry_from_route(&route_usage_meta.retry);
                     usage_meta.mark_failover();
                     continue;
                 }
@@ -1902,7 +1903,9 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
                 return Ok(stream);
             },
             Err(KiroStreamPeekError::Empty)
-                if ctx.empty_response_retry_enabled && retry < max_retries =>
+                if ctx.empty_response_retry_enabled
+                    && retry < max_retries
+                    && ctx.usage_meta.kiro_same_account_retry_available() =>
             {
                 tracing::warn!(
                     model = %ctx.model,
@@ -1948,7 +1951,10 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
                     KiroRouteFailureKind::RetryNext,
                 ));
             },
-            Err(KiroStreamPeekError::TokenIdleTimeout) if retry < max_retries => {
+            Err(KiroStreamPeekError::TokenIdleTimeout)
+                if retry < KIRO_FIRST_EVENT_IDLE_MAX_RETRIES
+                    && ctx.usage_meta.kiro_same_account_retry_available() =>
+            {
                 record_kiro_timeout(ctx.usage_meta, KiroTimeoutDiagnostic {
                     phase: "response_first_event",
                     reason: KIRO_STREAM_IDLE_TIMEOUT_REASON,
@@ -2123,6 +2129,9 @@ async fn record_same_account_retry_and_sleep(
     reason: SameAccountRetryReason,
     retry_after: Option<Duration>,
 ) -> bool {
+    if !usage_meta.kiro_same_account_retry_available() {
+        return false;
+    }
     let Some(delay) = same_account_retry_delay(reason, retry_after) else {
         return false;
     };
@@ -2220,15 +2229,13 @@ async fn call_kiro_generate_for_route_inner(
             Err(err) => {
                 let headers_timeout = is_kiro_upstream_headers_timeout(&err);
                 if headers_timeout {
+                    let will_retry = attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
+                        && usage_meta.kiro_same_account_retry_available();
                     record_kiro_headers_timeout(
                         usage_meta,
                         route.upstream_headers_timeout_ms,
                         attempt + 1,
-                        if attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS {
-                            "same_account"
-                        } else {
-                            "route_failure"
-                        },
+                        if will_retry { "same_account" } else { "route_failure" },
                     );
                     tracing::warn!(
                         account_name = %route.account_name,
@@ -2248,8 +2255,8 @@ async fn call_kiro_generate_for_route_inner(
                     format!("kiro upstream transport failure: {err}"),
                     KiroRouteFailureKind::RetryNext,
                 ));
-                if attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS {
-                    record_same_account_retry_and_sleep(
+                if attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
+                    && record_same_account_retry_and_sleep(
                         usage_meta,
                         if headers_timeout {
                             SameAccountRetryReason::UpstreamHeadersTimeout
@@ -2258,7 +2265,8 @@ async fn call_kiro_generate_for_route_inner(
                         },
                         None,
                     )
-                    .await;
+                    .await
+                {
                     continue;
                 }
                 return Err(last_failure.expect("kiro transport failure should be captured"));
@@ -2287,6 +2295,7 @@ async fn call_kiro_generate_for_route_inner(
             KiroUpstreamFailureAction::Fatal
                 if !invalid_signature_retried
                     && attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
+                    && usage_meta.kiro_same_account_retry_available()
                     && is_invalid_kiro_thinking_signature(&body)
                     && strip_kiro_reasoning_content(&mut request_body) =>
             {
@@ -2305,13 +2314,17 @@ async fn call_kiro_generate_for_route_inner(
             KiroUpstreamFailureAction::AuthRefresh => {
                 force_refresh = true;
                 last_failure = Some(failure.with_kind(KiroRouteFailureKind::RetryNext));
-                record_same_account_retry_and_sleep(
-                    usage_meta,
-                    SameAccountRetryReason::AuthRefresh,
-                    None,
-                )
-                .await;
-                continue;
+                if attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
+                    && record_same_account_retry_and_sleep(
+                        usage_meta,
+                        SameAccountRetryReason::AuthRefresh,
+                        None,
+                    )
+                    .await
+                {
+                    continue;
+                }
+                return Err(last_failure.expect("auth refresh failure should be captured"));
             },
             KiroUpstreamFailureAction::RetryNext => {
                 return Err(failure.with_kind(KiroRouteFailureKind::RetryNext));
@@ -2411,15 +2424,13 @@ pub async fn call_kiro_mcp_for_route(
             Err(err) => {
                 let headers_timeout = is_kiro_upstream_headers_timeout(&err);
                 if headers_timeout {
+                    let will_retry = attempt < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
+                        && usage_meta.kiro_same_account_retry_available();
                     record_kiro_headers_timeout(
                         usage_meta,
                         route.upstream_headers_timeout_ms,
                         attempt,
-                        if attempt < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS {
-                            "same_account"
-                        } else {
-                            "route_failure"
-                        },
+                        if will_retry { "same_account" } else { "route_failure" },
                     );
                     tracing::warn!(
                         account_name = %route.account_name,
@@ -2439,8 +2450,8 @@ pub async fn call_kiro_mcp_for_route(
                     format!("kiro mcp transport failure: {err}"),
                     KiroRouteFailureKind::RetryNext,
                 ));
-                if attempt < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS {
-                    record_same_account_retry_and_sleep(
+                if attempt < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
+                    && record_same_account_retry_and_sleep(
                         usage_meta,
                         if headers_timeout {
                             SameAccountRetryReason::UpstreamHeadersTimeout
@@ -2449,7 +2460,8 @@ pub async fn call_kiro_mcp_for_route(
                         },
                         None,
                     )
-                    .await;
+                    .await
+                {
                     continue;
                 }
                 break Err(last_failure.expect("mcp transport failure should be captured"));
@@ -2481,13 +2493,17 @@ pub async fn call_kiro_mcp_for_route(
             KiroUpstreamFailureAction::AuthRefresh => {
                 force_refresh = true;
                 last_failure = Some(failure.with_kind(KiroRouteFailureKind::RetryNext));
-                record_same_account_retry_and_sleep(
-                    usage_meta,
-                    SameAccountRetryReason::AuthRefresh,
-                    None,
-                )
-                .await;
-                continue;
+                if attempt < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
+                    && record_same_account_retry_and_sleep(
+                        usage_meta,
+                        SameAccountRetryReason::AuthRefresh,
+                        None,
+                    )
+                    .await
+                {
+                    continue;
+                }
+                break Err(last_failure.expect("MCP auth refresh failure should be captured"));
             },
             KiroUpstreamFailureAction::RetryNext => {
                 break Err(failure.with_kind(KiroRouteFailureKind::RetryNext));

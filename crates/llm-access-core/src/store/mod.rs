@@ -223,8 +223,9 @@ pub const DEFAULT_KIRO_STATUS_REFRESH_MAX_INTERVAL_SECONDS: u64 = 240;
 pub const DEFAULT_KIRO_STATUS_ACCOUNT_JITTER_MAX_SECONDS: u64 = 10;
 /// Default deadline for receiving Kiro upstream HTTP response headers.
 pub const DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS: u64 = 30_000;
-/// Default maximum silence between token-bearing Kiro stream events.
-pub const DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS: u64 = 30_000;
+/// Default maximum wait for the first complete event and between later
+/// token-bearing Kiro stream events.
+pub const DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS: u64 = 90_000;
 /// Default usage-event flush batch size.
 pub const DEFAULT_USAGE_EVENT_FLUSH_BATCH_SIZE: u64 = 256;
 /// Default usage-event timed flush interval.
