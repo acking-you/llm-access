@@ -2863,6 +2863,18 @@ fn kiro_rate_limit_cooldown_defaults_unknown_429_and_respects_retry_after() {
         super::kiro_rate_limit_cooldown(&headers, r#"{"detail":"Too many requests"}"#),
         Some(Duration::from_secs(45))
     );
+
+    headers.insert("x-amzn-kiro-ratelimit-retry-after", header::HeaderValue::from_static("1250"));
+    assert_eq!(
+        super::kiro_rate_limit_cooldown(&headers, r#"{"retryAfterMilliseconds":2500}"#),
+        Some(Duration::from_millis(1250))
+    );
+
+    let headers = HeaderMap::new();
+    assert_eq!(
+        super::kiro_retry_after_hint_duration(&headers, r#"{"retryAfterMilliseconds":400000}"#,),
+        Some(Duration::from_secs(5 * 60))
+    );
 }
 
 #[test]
@@ -2880,6 +2892,13 @@ fn same_account_retry_delay_keeps_jitter_without_retry_after() {
         assert!(delay >= Duration::from_millis(100), "delay {delay:?} is too short");
         assert!(delay <= Duration::from_secs(1), "delay {delay:?} is too long");
     }
+
+    for _ in 0..64 {
+        let delay =
+            super::randomized_same_account_retry_delay(super::SameAccountRetryReason::StreamError);
+        assert!(delay >= Duration::from_millis(400), "delay {delay:?} is too short");
+        assert!(delay <= Duration::from_millis(600), "delay {delay:?} is too long");
+    }
 }
 
 #[test]
@@ -2896,7 +2915,7 @@ fn same_account_retry_delay_honors_retry_after_or_rejects_over_budget() {
     assert_eq!(
         same_account_retry_delay(
             super::SameAccountRetryReason::RetryableStatus,
-            Some(Duration::from_secs(31)),
+            Some(Duration::from_secs(5 * 60 + 1)),
         ),
         None
     );
@@ -5766,6 +5785,29 @@ async fn fake_kiro_generate_empty_once(
         .expect("upstream response")
 }
 
+async fn fake_kiro_generate_service_unavailable_once(
+    State(captured): State<Arc<CapturedKiroUpstream>>,
+    headers: HeaderMap,
+    request: Request<Body>,
+) -> Response {
+    let attempt = captured
+        .delayed_headers_attempts
+        .fetch_add(1, Ordering::SeqCst);
+    let success = fake_kiro_generate(State(captured), headers, request).await;
+    if attempt > 0 {
+        return success;
+    }
+    let body = kiro_eventstream_body(vec![kiro_event_frame(
+        "serviceUnavailableError",
+        &json!({"message":"temporarily unavailable","reason":"OVERLOADED"}),
+    )]);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")
+        .body(Body::from(body))
+        .expect("modeled stream error response")
+}
+
 async fn fake_kiro_generate_empty_route_then_success(
     State(captured): State<Arc<CapturedKiroUpstream>>,
     headers: HeaderMap,
@@ -6338,6 +6380,47 @@ async fn fake_kiro_available_models_forbidden() -> Response {
     (StatusCode::FORBIDDEN, Json(json!({"message": "control-plane access denied"}))).into_response()
 }
 
+async fn fake_kiro_feature_configuration(
+    State(captured): State<Arc<CapturedKiroUpstream>>,
+    headers: HeaderMap,
+    request: Request<Body>,
+) -> Response {
+    use sha2::{Digest, Sha256};
+
+    let feature_key = |key: &str| {
+        format!("{:x}", Sha256::digest(format!("kiro-feature-config-key-salt-3e9b1d7a{key}")))
+    };
+    captured
+        .requests
+        .lock()
+        .expect("captured requests")
+        .push(CapturedKiroRequest {
+            path: request.uri().path().to_string(),
+            authorization: super::header_value(&headers, header::AUTHORIZATION.as_str()),
+            user_agent: super::header_value(&headers, header::USER_AGENT.as_str()),
+            x_amz_user_agent: super::header_value(&headers, "x-amz-user-agent"),
+            host: super::header_value(&headers, "host"),
+            token_type: super::header_value(&headers, "TokenType"),
+            redirect_for_internal: super::header_value(&headers, "redirect-for-internal"),
+            agent_mode: super::header_value(&headers, "x-amzn-kiro-agent-mode"),
+            opt_out: super::header_value(&headers, "x-amzn-codewhisperer-optout"),
+            body: json!({
+                "query": request.uri().query(),
+                "profileArn": super::header_value(&headers, "x-amzn-kiro-profile-arn"),
+            }),
+        });
+    Json(json!({
+        "configuration": serde_json::Map::from_iter([
+            (feature_key("system_field_injection"), json!(true)),
+            (feature_key("empty_response_retry"), json!(false)),
+            (feature_key("truncated_response_retry"), json!(true)),
+            (feature_key("stream_error_retry"), json!(true)),
+            ("unknown_future_flag".to_string(), json!({"enabled": true})),
+        ])
+    }))
+    .into_response()
+}
+
 async fn fake_kiro_mcp(
     State(captured): State<Arc<CapturedKiroUpstream>>,
     headers: HeaderMap,
@@ -6596,6 +6679,24 @@ async fn spawn_fake_kiro_empty_once_upstream(captured: Arc<CapturedKiroUpstream>
     upstream_base
 }
 
+async fn spawn_fake_kiro_service_unavailable_once_upstream(
+    captured: Arc<CapturedKiroUpstream>,
+) -> String {
+    let app = Router::new()
+        .route("/generateAssistantResponse", post(fake_kiro_generate_service_unavailable_once))
+        .with_state(captured);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake upstream");
+    let upstream_base = format!("http://{}", listener.local_addr().expect("local addr"));
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve fake upstream");
+    });
+    upstream_base
+}
+
 async fn spawn_fake_kiro_empty_route_then_success_upstream(
     captured: Arc<CapturedKiroUpstream>,
 ) -> String {
@@ -6733,6 +6834,7 @@ async fn spawn_fake_kiro_capability_upstream(captured: Arc<CapturedKiroUpstream>
     let app = Router::new()
         .route("/generateAssistantResponse", post(fake_kiro_generate))
         .route("/List-Available-Models", get(fake_kiro_available_models))
+        .route("/featureConfiguration", get(fake_kiro_feature_configuration))
         .with_state(captured);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -12235,7 +12337,7 @@ async fn kiro_generate_headers_include_runtime_middleware_for_external_idp_inter
     assert!(requests[0]
         .x_amz_user_agent
         .as_deref()
-        .is_some_and(|value| value.contains("KiroIDE/1.0.242/")));
+        .is_some_and(|value| value.contains("KiroIDE/1.0.337/")));
     assert!(requests[0]
         .user_agent
         .as_deref()
@@ -13711,6 +13813,67 @@ async fn kiro_dispatch_keeps_thinking_model_tags_on_current_turn_only() {
 }
 
 #[tokio::test]
+async fn kiro_dispatch_applies_latest_runtime_feature_configuration() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream_base = spawn_fake_kiro_capability_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", &upstream_base);
+    std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &upstream_base);
+    std::env::set_var("KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL", &upstream_base);
+
+    let state = super::ProviderState::new(Arc::new(TestStore), static_kiro_route_store());
+    let response = super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header("x-api-key", "valid-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "claude-opus-4-7",
+                    "max_tokens": 128,
+                    "system": "Answer concisely.",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": false
+                })
+                .to_string(),
+            ))
+            .expect("request"),
+    )
+    .await;
+
+    std::env::remove_var("KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL");
+    std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let requests = captured.requests.lock().expect("captured requests");
+    let feature_request = requests
+        .iter()
+        .find(|request| request.path == "/featureConfiguration")
+        .expect("feature configuration request");
+    assert_eq!(feature_request.body["query"], "origin=AI_EDITOR&version=1.0.337");
+    assert_eq!(feature_request.body["profileArn"], "arn:aws:kiro:test");
+    assert!(feature_request
+        .user_agent
+        .as_deref()
+        .is_some_and(|value| value.contains("api/KiroRuntime#1.0.0")));
+    let generate_request = requests
+        .iter()
+        .find(|request| request.path == "/generateAssistantResponse")
+        .expect("generate request");
+    assert_eq!(generate_request.body["systemPrompt"], "Answer concisely.");
+    assert!(generate_request.body["conversationState"]
+        .get("history")
+        .is_none_or(|history| history.as_array().is_some_and(Vec::is_empty)));
+}
+
+#[tokio::test]
 async fn kiro_dispatch_uses_advertised_effort_field_and_rejects_invalid_effort() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
@@ -15047,6 +15210,122 @@ async fn kiro_dispatch_retries_invalid_thinking_signature_before_stream_output()
     assert_eq!(requests.len(), 2);
     assert!(requests[0].body.to_string().contains("reasoningContent"));
     assert!(!requests[1].body.to_string().contains("reasoningContent"));
+}
+
+#[tokio::test]
+async fn kiro_dispatch_retries_modeled_stream_error_before_stream_completion() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream_base = spawn_fake_kiro_service_unavailable_once_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream_base);
+
+    let store = Arc::new(RecordingControlStore::default());
+    let state = super::ProviderState::new(store.clone(), static_kiro_route_store());
+    let response = super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header("x-api-key", "valid-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{
+                    "model": "claude-sonnet-4-6",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": true
+                }"#,
+            ))
+            .expect("request"),
+    )
+    .await;
+
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    let body = String::from_utf8(body.to_vec()).expect("utf8 response");
+    assert!(body.contains("hello "));
+    assert!(body.contains("back"));
+    assert!(body.contains("event: message_stop"));
+    assert!(!body.contains("temporarily unavailable"));
+    assert_eq!(captured.requests.lock().expect("requests").len(), 2);
+    let events = store.usage_events.lock().expect("usage events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].retry.same_account_retry_count, 1);
+    assert_eq!(events[0].retry.same_account_retry_reasons, vec!["stream_error".to_string()]);
+    let diagnostics = serde_json::from_str::<serde_json::Value>(
+        events[0]
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("Kiro runtime diagnostics"),
+    )
+    .expect("valid routing diagnostics");
+    let error = &diagnostics["kiro_runtime_response"]["errors"][0];
+    assert_eq!(error["source"], "modeled_error");
+    assert_eq!(error["code"], "ServiceUnavailableException");
+    assert_eq!(error["model"], "claude-sonnet-4-6");
+    assert_eq!(error["retryable"], true);
+    assert_eq!(error["retried"], true);
+    assert_eq!(diagnostics["kiro_runtime_response"]["retried_error_count"], 1);
+}
+
+#[tokio::test]
+async fn kiro_non_stream_retries_modeled_stream_error() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream_base = spawn_fake_kiro_service_unavailable_once_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream_base);
+
+    let store = Arc::new(RecordingControlStore::default());
+    let state = super::ProviderState::new(store.clone(), static_kiro_route_store());
+    let response = super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header("x-api-key", "valid-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{
+                    "model": "claude-sonnet-4-6",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": false
+                }"#,
+            ))
+            .expect("request"),
+    )
+    .await;
+
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    let body = serde_json::from_slice::<serde_json::Value>(&body).expect("JSON response");
+    assert_eq!(body["content"][0]["text"], "hello back");
+    assert_eq!(captured.requests.lock().expect("requests").len(), 2);
+    let events = store.usage_events.lock().expect("usage events");
+    let diagnostics = serde_json::from_str::<serde_json::Value>(
+        events[0]
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("Kiro runtime diagnostics"),
+    )
+    .expect("valid routing diagnostics");
+    assert_eq!(
+        diagnostics["kiro_runtime_response"]["errors"][0]["code"],
+        "ServiceUnavailableException"
+    );
+    assert_eq!(diagnostics["kiro_runtime_response"]["errors"][0]["retried"], true);
 }
 
 #[tokio::test]

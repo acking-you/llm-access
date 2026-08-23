@@ -137,10 +137,28 @@ impl UserInputMessage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserInputMessageContext {
+    /// IDE/editor context is owned by Kiro and evolves independently from the
+    /// Anthropic-compatible surface. Preserve it as structured JSON so callers
+    /// can forward new editor fields without coupling this crate to VS Code's
+    /// internal document model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_state: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_state: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_context: Vec<AdditionalContentEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_results: Vec<ToolResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<Tool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AdditionalContentEntry {
+    pub name: String,
+    pub description: String,
+    pub inner_context: String,
 }
 
 impl UserInputMessageContext {
@@ -254,7 +272,11 @@ pub struct UserMessage {
 }
 
 fn is_default_context(ctx: &UserInputMessageContext) -> bool {
-    ctx.tools.is_empty() && ctx.tool_results.is_empty()
+    ctx.editor_state.is_none()
+        && ctx.env_state.is_none()
+        && ctx.additional_context.is_empty()
+        && ctx.tools.is_empty()
+        && ctx.tool_results.is_empty()
 }
 
 impl UserMessage {
@@ -306,6 +328,8 @@ impl HistoryAssistantMessage {
 pub struct AssistantMessage {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_uses: Option<Vec<ToolUseEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<ReasoningContent>,
@@ -315,6 +339,7 @@ impl AssistantMessage {
     pub fn new(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
+            message_id: None,
             tool_uses: None,
             reasoning_content: None,
         }
@@ -375,7 +400,7 @@ impl InputSchema {
 }
 
 /// Result of a tool invocation, returned to the assistant in the next turn.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolResult {
     pub tool_use_id: String,
@@ -629,10 +654,16 @@ pub enum EventType {
     AssistantResponse,
     ReasoningContent,
     ToolUse,
+    ToolResult,
     Metering,
     ContextUsage,
     Metadata,
     CodeReference,
+    DocumentCitation,
+    InternalServerError,
+    ThrottlingError,
+    ValidationError,
+    ServiceUnavailableError,
     Unknown,
 }
 
@@ -642,10 +673,16 @@ impl EventType {
             "assistantResponseEvent" => Self::AssistantResponse,
             "reasoningContentEvent" => Self::ReasoningContent,
             "toolUseEvent" => Self::ToolUse,
+            "toolResultEvent" => Self::ToolResult,
             "meteringEvent" => Self::Metering,
             "contextUsageEvent" => Self::ContextUsage,
             "metadataEvent" => Self::Metadata,
             "codeReferenceEvent" => Self::CodeReference,
+            "documentCitationEvent" => Self::DocumentCitation,
+            "error" => Self::InternalServerError,
+            "throttlingError" => Self::ThrottlingError,
+            "validationError" => Self::ValidationError,
+            "serviceUnavailableError" => Self::ServiceUnavailableError,
             _ => Self::Unknown,
         }
     }
@@ -662,6 +699,8 @@ pub trait EventPayload: Sized {
 pub struct AssistantResponseEvent {
     #[serde(default)]
     pub content: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
     #[serde(flatten)]
     #[serde(skip_serializing)]
     pub _extra: serde_json::Value,
@@ -687,7 +726,7 @@ pub struct ReasoningContentEvent {
     pub _extra: serde_json::Value,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
     #[serde(default)]
@@ -698,13 +737,27 @@ pub struct TokenUsage {
     pub cache_write_input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: Option<u64>,
+    #[serde(default)]
+    pub context_usage_percentage: Option<f64>,
+    #[serde(default)]
+    pub normalized_token_usage: Option<f64>,
 }
 
 impl TokenUsage {
     pub fn total_input_tokens(self) -> u64 {
-        self.uncached_input_tokens
+        let categorized = self
+            .uncached_input_tokens
             .saturating_add(self.cache_read_input_tokens)
-            .saturating_add(self.cache_write_input_tokens)
+            .saturating_add(self.cache_write_input_tokens);
+        if categorized > 0 {
+            categorized
+        } else {
+            self.total_tokens
+                .unwrap_or_default()
+                .saturating_sub(self.output_tokens)
+        }
     }
 
     pub fn observed(self) -> bool {
@@ -752,6 +805,84 @@ impl EventPayload for MetadataEvent {
 pub struct CodeReferenceEvent {
     #[serde(default)]
     pub references: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolResultEvent {
+    pub tool_result: ToolResult,
+}
+
+impl EventPayload for ToolResultEvent {
+    fn from_frame(frame: &Frame) -> ParseResult<Self> {
+        frame.payload_as_json()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentCitationEvent {
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub location: Option<serde_json::Value>,
+    #[serde(default)]
+    pub source_content: Vec<DocumentCitationSourceContent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentCitationSourceContent {
+    #[serde(default)]
+    pub text: String,
+}
+
+impl EventPayload for DocumentCitationEvent {
+    fn from_frame(frame: &Frame) -> ParseResult<Self> {
+        frame.payload_as_json()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeErrorKind {
+    InternalServer,
+    Throttling,
+    Validation,
+    ServiceUnavailable,
+}
+
+impl RuntimeErrorKind {
+    pub fn retryable(self) -> bool {
+        !matches!(self, Self::Validation)
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::InternalServer => "InternalServerException",
+            Self::Throttling => "ThrottlingException",
+            Self::Validation => "ValidationException",
+            Self::ServiceUnavailable => "ServiceUnavailableException",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeErrorEvent {
+    #[serde(default, alias = "Message")]
+    pub message: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub retry_after_milliseconds: Option<u64>,
+}
+
+impl EventPayload for RuntimeErrorEvent {
+    fn from_frame(frame: &Frame) -> ParseResult<Self> {
+        frame.payload_as_json()
+    }
 }
 
 impl EventPayload for CodeReferenceEvent {
@@ -829,10 +960,13 @@ pub enum Event {
     AssistantResponse(AssistantResponseEvent),
     ReasoningContent(ReasoningContentEvent),
     ToolUse(ToolUseEvent),
+    ToolResult(ToolResultEvent),
     Metering(MeteringEvent),
     ContextUsage(ContextUsageEvent),
     Metadata(MetadataEvent),
     CodeReference(CodeReferenceEvent),
+    DocumentCitation(DocumentCitationEvent),
+    RuntimeError { kind: RuntimeErrorKind, error: RuntimeErrorEvent },
     Unknown {},
     Error { error_code: String, error_message: String },
     Exception { exception_type: String, message: String },
@@ -858,6 +992,7 @@ impl Event {
                 Ok(Self::ReasoningContent(ReasoningContentEvent::from_frame(&frame)?))
             },
             EventType::ToolUse => Ok(Self::ToolUse(ToolUseEvent::from_frame(&frame)?)),
+            EventType::ToolResult => Ok(Self::ToolResult(ToolResultEvent::from_frame(&frame)?)),
             EventType::Metering => Ok(Self::Metering(MeteringEvent::from_frame(&frame)?)),
             EventType::ContextUsage => {
                 Ok(Self::ContextUsage(ContextUsageEvent::from_frame(&frame)?))
@@ -866,6 +1001,25 @@ impl Event {
             EventType::CodeReference => {
                 Ok(Self::CodeReference(CodeReferenceEvent::from_frame(&frame)?))
             },
+            EventType::DocumentCitation => {
+                Ok(Self::DocumentCitation(DocumentCitationEvent::from_frame(&frame)?))
+            },
+            EventType::InternalServerError => Ok(Self::RuntimeError {
+                kind: RuntimeErrorKind::InternalServer,
+                error: RuntimeErrorEvent::from_frame(&frame)?,
+            }),
+            EventType::ThrottlingError => Ok(Self::RuntimeError {
+                kind: RuntimeErrorKind::Throttling,
+                error: RuntimeErrorEvent::from_frame(&frame)?,
+            }),
+            EventType::ValidationError => Ok(Self::RuntimeError {
+                kind: RuntimeErrorKind::Validation,
+                error: RuntimeErrorEvent::from_frame(&frame)?,
+            }),
+            EventType::ServiceUnavailableError => Ok(Self::RuntimeError {
+                kind: RuntimeErrorKind::ServiceUnavailable,
+                error: RuntimeErrorEvent::from_frame(&frame)?,
+            }),
             EventType::Unknown => Ok(Self::Unknown {}),
         }
     }
@@ -895,7 +1049,10 @@ impl Event {
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, IdcRefreshResponse, ToolResult};
+    use super::{
+        Event, IdcRefreshResponse, RuntimeErrorKind, TokenUsage, ToolResult,
+        UserInputMessageContext, UserMessage,
+    };
     use crate::parser::{
         frame::Frame,
         header::{HeaderValue, Headers},
@@ -942,6 +1099,98 @@ mod tests {
             !matches!(event, Event::Unknown {}),
             "reasoningContentEvent should not be dropped as unknown"
         );
+    }
+
+    #[test]
+    fn current_context_preserves_latest_ide_environment_fields() {
+        let message =
+            UserMessage::new("hello", "claude-sonnet-4.6").with_context(UserInputMessageContext {
+                editor_state: Some(
+                    serde_json::json!({"document": {"relativeFilePath": "src/main.rs"}}),
+                ),
+                env_state: Some(serde_json::json!({"operatingSystem": "linux"})),
+                additional_context: vec![super::AdditionalContentEntry {
+                    name: "workspace".to_string(),
+                    description: "selected context".to_string(),
+                    inner_context: "important details".to_string(),
+                }],
+                ..Default::default()
+            });
+
+        let value = serde_json::to_value(message).expect("user message should serialize");
+        assert_eq!(
+            value["userInputMessageContext"]["editorState"]["document"]["relativeFilePath"],
+            "src/main.rs"
+        );
+        assert_eq!(value["userInputMessageContext"]["envState"]["operatingSystem"], "linux");
+        assert_eq!(
+            value["userInputMessageContext"]["additionalContext"][0]["innerContext"],
+            "important details"
+        );
+    }
+
+    #[test]
+    fn modeled_runtime_errors_are_typed_and_retryable_by_contract() {
+        let throttling = Event::from_frame(event_frame(
+            "throttlingError",
+            r#"{"message":"slow down","reason":"RATE_LIMIT","retryAfterMilliseconds":1250}"#,
+        ))
+        .expect("throttling event should parse");
+        let Event::RuntimeError {
+            kind,
+            error,
+        } = throttling
+        else {
+            panic!("expected modeled runtime error");
+        };
+        assert_eq!(kind, RuntimeErrorKind::Throttling);
+        assert!(kind.retryable());
+        assert_eq!(error.message, "slow down");
+        assert_eq!(error.retry_after_milliseconds, Some(1250));
+
+        let validation =
+            Event::from_frame(event_frame("validationError", r#"{"message":"invalid request"}"#))
+                .expect("validation event should parse");
+        let Event::RuntimeError {
+            kind, ..
+        } = validation
+        else {
+            panic!("expected modeled runtime error");
+        };
+        assert_eq!(kind, RuntimeErrorKind::Validation);
+        assert!(!kind.retryable());
+    }
+
+    #[test]
+    fn latest_metadata_token_fields_are_preserved() {
+        let usage: TokenUsage = serde_json::from_value(serde_json::json!({
+            "outputTokens": 25,
+            "totalTokens": 125,
+            "contextUsagePercentage": 12.5,
+            "normalizedTokenUsage": 0.25
+        }))
+        .expect("token usage should deserialize");
+
+        assert_eq!(usage.total_input_tokens(), 100);
+        assert_eq!(usage.context_usage_percentage, Some(12.5));
+        assert_eq!(usage.normalized_token_usage, Some(0.25));
+    }
+
+    #[test]
+    fn latest_tool_result_and_document_citation_events_are_known() {
+        let tool_result = Event::from_frame(event_frame(
+            "toolResultEvent",
+            r#"{"toolResult":{"toolUseId":"tool-1","content":[{"text":"ok"}],"status":"success"}}"#,
+        ))
+        .expect("tool result should parse");
+        assert!(matches!(tool_result, Event::ToolResult(_)));
+
+        let citation = Event::from_frame(event_frame(
+            "documentCitationEvent",
+            r#"{"source":"doc.pdf","title":"Document","location":{"documentPage":{"start":1,"end":2}},"sourceContent":[{"text":"quoted"}]}"#,
+        ))
+        .expect("document citation should parse");
+        assert!(matches!(citation, Event::DocumentCitation(_)));
     }
 
     #[test]

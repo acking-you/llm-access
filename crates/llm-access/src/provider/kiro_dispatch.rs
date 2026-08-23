@@ -28,6 +28,7 @@ use llm_access_kiro::{
         websearch::{self, McpResponse},
     },
     cache_sim::AnchorTokenCounts,
+    mcp::MCP_INVOKE_PATH,
     parser::decoder::EventStreamDecoder,
     scheduler::KiroRequestScheduler,
     token,
@@ -45,11 +46,11 @@ use super::{
         kiro_chunk_contains_content_length_exceeded, kiro_proactive_compact_message,
         kiro_proactive_compact_response, kiro_prompt_too_long_message,
         kiro_prompt_too_long_response_for_body, kiro_rate_limit_cooldown,
-        proxy_cooldown_key_for_route, randomized_same_account_retry_delay,
-        retry_after_header_duration, same_account_retry_delay, transient_invalid_model_cooldown,
-        SameAccountRetryReason,
+        kiro_retry_after_hint_duration, proxy_cooldown_key_for_route,
+        randomized_same_account_retry_delay, same_account_retry_delay,
+        transient_invalid_model_cooldown, SameAccountRetryReason,
     },
-    kiro_capabilities::{resolve_kiro_runtime_capabilities, KiroRuntimeCapabilities},
+    kiro_capabilities::{resolve_kiro_runtime_capabilities, resolve_kiro_runtime_features},
     kiro_error::{
         kiro_conversion_error_response, kiro_json_error, kiro_upstream_error_response,
         KiroRouteFailure, KiroRouteFailureKind, AWS_BEDROCK_ALL_ACCOUNTS_COOLING_DOWN_MESSAGE,
@@ -255,7 +256,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
     {
         resolve_kiro_runtime_capabilities(route, route_store, &upstream_model_id).await?
     } else {
-        KiroRuntimeCapabilities::latest_defaults()
+        resolve_kiro_runtime_features(route, route_store).await
     };
     let preferred_effort = payload
         .output_config
@@ -331,6 +332,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         structured_output_tool_name: conversion.structured_output_tool_name,
         empty_response_retry_enabled: capabilities.empty_response_retry_enabled,
         truncated_response_retry_enabled: capabilities.truncated_response_retry_enabled,
+        stream_error_retry_enabled: capabilities.stream_error_retry_enabled,
     }))
 }
 
@@ -987,7 +989,7 @@ pub async fn dispatch_kiro_proxy(
                 },
             }
         } else {
-            KiroRuntimeCapabilities::latest_defaults()
+            resolve_kiro_runtime_features(&route, route_store.as_ref()).await
         };
         let mut conversation_state = conversion
             .conversation_state_for_system_prompt_field(capabilities.system_prompt_field_enabled);
@@ -1403,6 +1405,7 @@ pub async fn dispatch_kiro_proxy(
                 structured_output_tool_name: conversion.structured_output_tool_name.clone(),
                 empty_response_retry_enabled: capabilities.empty_response_retry_enabled,
                 truncated_response_retry_enabled: capabilities.truncated_response_retry_enabled,
+                stream_error_retry_enabled: capabilities.stream_error_retry_enabled,
                 moderation_gate: moderation_gate.clone(),
                 moderation_session_id: Some(moderation_session_id.clone()),
                 client_request_body: body.clone(),
@@ -1442,6 +1445,7 @@ pub async fn dispatch_kiro_proxy(
             structured_output_tool_name: conversion.structured_output_tool_name.clone(),
             empty_response_retry_enabled: capabilities.empty_response_retry_enabled,
             truncated_response_retry_enabled: capabilities.truncated_response_retry_enabled,
+            stream_error_retry_enabled: capabilities.stream_error_retry_enabled,
             moderation_gate,
             moderation_session_id: Some(moderation_session_id),
             client_request_body: body,
@@ -2027,7 +2031,7 @@ fn classify_kiro_upstream_failure(
     }
     if status == StatusCode::REQUEST_TIMEOUT || status.is_server_error() {
         return KiroUpstreamFailureAction::RetryableStatus {
-            retry_after: retry_after_header_duration(headers),
+            retry_after: kiro_retry_after_hint_duration(headers, body),
         };
     }
     KiroUpstreamFailureAction::Fatal
@@ -2298,8 +2302,11 @@ pub async fn call_kiro_mcp_for_route(
     request_body: &str,
     usage_meta: &mut ProviderUsageMetadata,
 ) -> Result<McpResponse, KiroRouteFailure> {
-    let upstream_url =
-        format!("{}/mcp", kiro_refresh::runtime_upstream_base_url(&route.api_region));
+    let upstream_url = format!(
+        "{}{}",
+        kiro_refresh::runtime_upstream_base_url(&route.api_region),
+        MCP_INVOKE_PATH
+    );
     let mut force_refresh = false;
     let mut last_failure: Option<KiroRouteFailure> = None;
     let mut attempt = 0usize;

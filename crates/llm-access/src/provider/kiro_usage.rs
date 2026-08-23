@@ -715,6 +715,7 @@ mod tests {
             cache_read_input_tokens: 22,
             cache_write_input_tokens: 3,
             output_tokens: 7,
+            ..Default::default()
         });
 
         assert_eq!(usage["input_tokens"], 11);

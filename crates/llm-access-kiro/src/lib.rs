@@ -53,6 +53,12 @@ pub mod machine_id;
     reason = "Extracted Kiro modules preserve the existing backend runtime surface during \
               migration."
 )]
+pub mod mcp;
+#[allow(
+    missing_docs,
+    reason = "Extracted Kiro modules preserve the existing backend runtime surface during \
+              migration."
+)]
 pub mod parser;
 #[allow(
     missing_docs,

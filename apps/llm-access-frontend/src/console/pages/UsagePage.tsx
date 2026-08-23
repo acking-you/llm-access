@@ -101,6 +101,24 @@ interface ReviewPresentation {
   inputTokens: number;
 }
 
+interface KiroRuntimeErrorPresentation {
+  attempt: number;
+  model: string;
+  source: string;
+  code: string;
+  message: string;
+  retryable: boolean;
+  retried: boolean;
+  retryAfterMilliseconds: number | undefined;
+}
+
+interface KiroRuntimePresentation {
+  errors: KiroRuntimeErrorPresentation[];
+  retriedErrorCount: number;
+  requestSucceeded: boolean;
+  terminalMetadataObserved: boolean;
+}
+
 const PAGE_SIZE = 10;
 const PAYLOAD_PREVIEW_CHARACTERS = 16_000;
 
@@ -555,6 +573,46 @@ function modelPresentation(row: JsonObject): ModelPresentation {
   };
 }
 
+function kiroRuntimePresentation(row: JsonObject): KiroRuntimePresentation | null {
+  const diagnostics = parseJsonObject(row.routing_diagnostics_json);
+  const runtime = asObject(diagnostics.kiro_runtime_response);
+  const errors = asArray(runtime.errors)
+    .map(asObject)
+    .map((error) => ({
+      attempt: Math.max(1, numberValue(error.attempt, 1)),
+      model: text(error.model, ""),
+      source: text(error.source, "unknown"),
+      code: text(error.code, "UnknownError"),
+      message: text(error.message, "Kiro Runtime 未返回错误说明。"),
+      retryable: boolValue(error.retryable),
+      retried: boolValue(error.retried),
+      retryAfterMilliseconds: typeof error.retry_after_milliseconds === "number"
+        ? error.retry_after_milliseconds
+        : undefined,
+    }));
+  if (errors.length === 0) return null;
+  const status = numberValue(row.status_code);
+  return {
+    errors,
+    retriedErrorCount: numberValue(
+      runtime.retried_error_count,
+      errors.filter((error) => error.retried).length,
+    ),
+    requestSucceeded: status >= 200 && status < 300,
+    terminalMetadataObserved: boolValue(runtime.terminal_metadata_observed),
+  };
+}
+
+function kiroRuntimeSourceLabel(source: string): string {
+  switch (source) {
+    case "modeled_error": return "Runtime 模型化错误";
+    case "event_stream_error": return "EventStream error frame";
+    case "event_stream_exception": return "EventStream exception frame";
+    case "transport": return "传输异常";
+    default: return source;
+  }
+}
+
 function requestStreamSignal(row: JsonObject): RequestStreamSignal {
   let bodySeen = false;
   for (const candidate of [row.client_request_body_json, row.full_request_json]) {
@@ -677,6 +735,19 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
       label: `Header 超时 ×${headersTimeoutCount}`,
       tone: "warning",
       title: `Kiro 上游在 ${formatDuration(headersTimeout.timeout_ms)} 内未返回 HTTP headers，已触发重试或 failover`,
+    });
+  }
+  const runtime = kiroRuntimePresentation(row);
+  if (runtime) {
+    const recovered = runtime.requestSucceeded
+      && runtime.retriedErrorCount === runtime.errors.length;
+    const codes = runtime.errors.map((error) => error.code).join("；");
+    badges.push({
+      label: recovered
+        ? `Kiro 异常 ×${runtime.errors.length} · 重试后成功`
+        : `Kiro 异常 ×${runtime.errors.length} · 未恢复`,
+      tone: recovered ? "warning" : "danger",
+      title: codes,
     });
   }
   return badges;
@@ -875,6 +946,50 @@ function ReviewDetail(props: { review: ReviewPresentation }) {
   );
 }
 
+function KiroRuntimeErrorDetail(props: { runtime: KiroRuntimePresentation }) {
+  const { runtime } = props;
+  const recovered = runtime.requestSucceeded
+    && runtime.retriedErrorCount === runtime.errors.length;
+  return (
+    <section className={`console-usage-section console-kiro-runtime-errors ${recovered ? "recovered" : "terminal"}`}>
+      <div className="console-kiro-runtime-errors-head">
+        <div>
+          <span>KIRO RUNTIME ERROR CHAIN</span>
+          <h3>Kiro 上游错误与异常</h3>
+          <p>按实际尝试顺序展示 Runtime 事件和传输错误；{runtime.terminalMetadataObserved ? "最终响应已正常结束。" : "最终响应未观察到完整结束标记。"}</p>
+        </div>
+        <Pill tone={recovered ? "warning" : "danger"}>
+          {recovered ? `${runtime.retriedErrorCount} 次重试后成功` : `${runtime.errors.length - runtime.retriedErrorCount} 次未重试 / 终止`}
+        </Pill>
+      </div>
+
+      <div className="console-kiro-runtime-error-list">
+        {runtime.errors.map((error, index) => (
+          <article key={`${error.attempt}-${error.code}-${index}`} className={error.retried ? "recovered" : "terminal"}>
+            <div className="console-kiro-runtime-error-marker" aria-hidden="true"><span>{error.attempt}</span></div>
+            <div className="console-kiro-runtime-error-body">
+              <header>
+                <div>
+                  <strong className="mono">{error.code}</strong>
+                  <span>{kiroRuntimeSourceLabel(error.source)}</span>
+                </div>
+                <Pill tone={error.retried ? "warning" : "danger"}>{error.retried ? "已重试" : "终止"}</Pill>
+              </header>
+              <p>{error.message}</p>
+              <footer>
+                <span>第 {error.attempt} 次请求</span>
+                {error.model ? <span className="mono">{error.model}</span> : null}
+                <span>{error.retryable ? "协议允许重试" : "协议不可重试"}</span>
+                {error.retryAfterMilliseconds === undefined ? null : <span>Retry-After {formatDuration(error.retryAfterMilliseconds)}</span>}
+              </footer>
+            </div>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () => void }) {
   const detail = props.detail;
   const model = modelPresentation(detail);
@@ -905,6 +1020,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
   const headersTimeout = asObject(diagnostics.kiro_upstream_headers_timeout);
   const headersTimeoutCount = numberValue(headersTimeout.count);
   const review = reviewPresentation(detail, diagnostics);
+  const runtime = kiroRuntimePresentation(detail);
   return (
     <div className="console-usage-detail">
       <header className="console-usage-detail-head">
@@ -941,6 +1057,8 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       </DetailSection>
 
       {review ? <ReviewDetail review={review} /> : null}
+
+      {runtime ? <KiroRuntimeErrorDetail runtime={runtime} /> : null}
 
       <TimingBreakdown detail={detail} />
 

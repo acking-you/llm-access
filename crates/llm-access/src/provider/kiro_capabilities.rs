@@ -12,7 +12,12 @@ use llm_access_kiro::anthropic::{converter::EffortSchemaPath, types::MessagesReq
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{client::provider_client, kiro_protocol::add_kiro_control_plane_headers};
+#[cfg(test)]
+use super::kiro_feature_config::clear_kiro_feature_config_cache_for_tests;
+use super::{
+    client::provider_client, kiro_feature_config::resolve_kiro_feature_config,
+    kiro_protocol::add_kiro_control_plane_headers,
+};
 use crate::kiro_refresh;
 
 const KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL_ENV: &str = "KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL";
@@ -27,6 +32,7 @@ pub(super) struct KiroRuntimeCapabilities {
     pub system_prompt_field_enabled: bool,
     pub empty_response_retry_enabled: bool,
     pub truncated_response_retry_enabled: bool,
+    pub stream_error_retry_enabled: bool,
     pub effort_schema_path: Option<EffortSchemaPath>,
     pub effort_levels: Vec<String>,
     pub default_effort_level: Option<String>,
@@ -35,11 +41,12 @@ pub(super) struct KiroRuntimeCapabilities {
 impl KiroRuntimeCapabilities {
     pub(super) fn latest_defaults() -> Self {
         Self {
-            // Kiro IDE 1.0.242 defines the field but leaves the experiment
-            // resolver disabled and this feature false by default.
+            // Kiro IDE 1.0.337 uses these values when featureConfiguration is
+            // unavailable; account-scoped values override them at runtime.
             system_prompt_field_enabled: false,
             empty_response_retry_enabled: true,
             truncated_response_retry_enabled: true,
+            stream_error_retry_enabled: true,
             effort_schema_path: None,
             effort_levels: Vec::new(),
             default_effort_level: None,
@@ -110,6 +117,7 @@ pub(super) fn clear_kiro_runtime_capability_cache_for_tests() {
         .lock()
         .expect("Kiro capability cache lock")
         .clear();
+    clear_kiro_feature_config_cache_for_tests();
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,7 +152,7 @@ pub(super) async fn resolve_kiro_runtime_capabilities(
         return value;
     }
 
-    let mut capabilities = KiroRuntimeCapabilities::latest_defaults();
+    let mut capabilities = resolve_kiro_runtime_features(route, route_store).await;
     let result = fetch_effort_schema_path(route, route_store, model_id).await;
     let result = match result {
         Ok(schema) => {
@@ -175,6 +183,30 @@ pub(super) async fn resolve_kiro_runtime_capabilities(
         });
     }
     result
+}
+
+/// Resolves request-wide Runtime flags without requiring model capability
+/// discovery. Kiro applies these flags to every conversation, while the model
+/// schema endpoint is needed only for adaptive-effort requests.
+pub(super) async fn resolve_kiro_runtime_features(
+    route: &ProviderKiroRoute,
+    route_store: &dyn ProviderRouteStore,
+) -> KiroRuntimeCapabilities {
+    let mut capabilities = KiroRuntimeCapabilities::latest_defaults();
+    let feature_config = resolve_kiro_feature_config(route, route_store).await;
+    capabilities.system_prompt_field_enabled = feature_config
+        .system_prompt_field_enabled
+        .unwrap_or(capabilities.system_prompt_field_enabled);
+    capabilities.empty_response_retry_enabled = feature_config
+        .empty_response_retry_enabled
+        .unwrap_or(capabilities.empty_response_retry_enabled);
+    capabilities.truncated_response_retry_enabled = feature_config
+        .truncated_response_retry_enabled
+        .unwrap_or(capabilities.truncated_response_retry_enabled);
+    capabilities.stream_error_retry_enabled = feature_config
+        .stream_error_retry_enabled
+        .unwrap_or(capabilities.stream_error_retry_enabled);
+    capabilities
 }
 
 fn cached_capabilities(cache_key: &str) -> Option<Result<KiroRuntimeCapabilities, String>> {
@@ -401,6 +433,7 @@ mod tests {
             system_prompt_field_enabled: false,
             empty_response_retry_enabled: true,
             truncated_response_retry_enabled: true,
+            stream_error_retry_enabled: true,
             effort_schema_path: Some(EffortSchemaPath::OutputConfig),
             effort_levels: vec![
                 "low".to_string(),

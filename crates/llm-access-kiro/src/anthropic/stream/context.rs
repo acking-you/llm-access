@@ -52,8 +52,28 @@ fn canonicalize_structured_output_json(input: &str) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KiroRuntimeFailure {
+    pub source: KiroRuntimeFailureSource,
     pub code: String,
     pub message: String,
+    pub retryable: bool,
+    pub retry_after_milliseconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KiroRuntimeFailureSource {
+    ModeledError,
+    EventStreamError,
+    EventStreamException,
+}
+
+impl KiroRuntimeFailureSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ModeledError => "modeled_error",
+            Self::EventStreamError => "event_stream_error",
+            Self::EventStreamException => "event_stream_exception",
+        }
+    }
 }
 
 /// Per-request streaming context that converts Kiro events into SSE events.
@@ -464,13 +484,30 @@ impl StreamContext {
                     .saturating_add(code_reference.references.len());
                 Vec::new()
             },
+            Event::DocumentCitation(_) | Event::ToolResult(_) => Vec::new(),
+            Event::RuntimeError {
+                kind,
+                error,
+            } => {
+                self.upstream_failure = Some(KiroRuntimeFailure {
+                    source: KiroRuntimeFailureSource::ModeledError,
+                    code: kind.code().to_string(),
+                    message: error.message.clone(),
+                    retryable: kind.retryable(),
+                    retry_after_milliseconds: error.retry_after_milliseconds,
+                });
+                Vec::new()
+            },
             Event::Error {
                 error_code,
                 error_message,
             } => {
                 self.upstream_failure = Some(KiroRuntimeFailure {
+                    source: KiroRuntimeFailureSource::EventStreamError,
                     code: error_code.clone(),
                     message: error_message.clone(),
+                    retryable: false,
+                    retry_after_milliseconds: None,
                 });
                 Vec::new()
             },
@@ -483,8 +520,16 @@ impl StreamContext {
                         .set_stop_reason("model_context_window_exceeded");
                 }
                 self.upstream_failure = Some(KiroRuntimeFailure {
+                    source: KiroRuntimeFailureSource::EventStreamException,
                     code: exception_type.clone(),
                     message: message.clone(),
+                    retryable: matches!(
+                        exception_type.as_str(),
+                        "InternalServerException"
+                            | "ThrottlingException"
+                            | "ServiceUnavailableException"
+                    ),
+                    retry_after_milliseconds: None,
                 });
                 Vec::new()
             },

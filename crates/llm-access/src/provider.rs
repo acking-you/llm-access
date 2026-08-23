@@ -20,11 +20,13 @@ mod errors;
 mod kiro_capabilities;
 mod kiro_dispatch;
 mod kiro_error;
+mod kiro_feature_config;
 mod kiro_media;
 mod kiro_model;
 mod kiro_policy;
 mod kiro_protocol;
 mod kiro_session_affinity;
+mod kiro_stream_retry;
 mod kiro_summary;
 mod kiro_thinking_guard;
 mod kiro_usage;
@@ -79,8 +81,8 @@ use errors::{anthropic_json_error, summarize_error_bytes};
 #[cfg(test)]
 use errors::{
     daily_request_limit_cooldown, is_monthly_request_limit, kiro_rate_limit_cooldown,
-    kiro_text_is_content_length_exceeded, randomized_same_account_retry_delay,
-    transient_invalid_model_cooldown, SameAccountRetryReason,
+    kiro_retry_after_hint_duration, kiro_text_is_content_length_exceeded,
+    randomized_same_account_retry_delay, transient_invalid_model_cooldown, SameAccountRetryReason,
 };
 pub(crate) use kiro_dispatch::call_kiro_generate_for_route;
 #[cfg(test)]
@@ -496,6 +498,7 @@ struct KiroResponseContext {
     structured_output_tool_name: Option<String>,
     empty_response_retry_enabled: bool,
     truncated_response_retry_enabled: bool,
+    stream_error_retry_enabled: bool,
     moderation_gate: Arc<crate::moderation::ModerationGate>,
     moderation_session_id: Option<String>,
     client_request_body: Bytes,
@@ -535,6 +538,7 @@ struct KiroPolicyFallbackRequest {
     structured_output_tool_name: Option<String>,
     empty_response_retry_enabled: bool,
     truncated_response_retry_enabled: bool,
+    stream_error_retry_enabled: bool,
 }
 
 struct KiroResponseAffinityUpdate {

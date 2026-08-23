@@ -16,7 +16,9 @@ use serde_json::{json, Value};
 
 const KIRO_DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const KIRO_MAX_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(15 * 60);
-const SAME_ACCOUNT_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+const KIRO_RETRY_AFTER_HINT_MAX_DELAY: Duration = Duration::from_secs(5 * 60);
+const SAME_ACCOUNT_RETRY_MAX_DELAY: Duration = KIRO_RETRY_AFTER_HINT_MAX_DELAY;
+const KIRO_RETRY_AFTER_MILLISECONDS_HEADER: &str = "x-amzn-kiro-ratelimit-retry-after";
 const TRANSPORT_RETRY_MIN_DELAY_MS: u64 = 200;
 const TRANSPORT_RETRY_MAX_DELAY_MS: u64 = 2_000;
 const EMPTY_STREAM_RETRY_MIN_DELAY_MS: u64 = 100;
@@ -34,6 +36,7 @@ pub enum SameAccountRetryReason {
     RetryableStatus,
     EmptyStream,
     TruncatedResponse,
+    StreamError,
     InvalidThinkingSignature,
     PolicyModelFallback,
 }
@@ -47,6 +50,7 @@ impl SameAccountRetryReason {
             Self::RetryableStatus => "retryable_status",
             Self::EmptyStream => "empty_stream",
             Self::TruncatedResponse => "truncated_response",
+            Self::StreamError => "stream_error",
             Self::InvalidThinkingSignature => "invalid_thinking_signature",
             Self::PolicyModelFallback => "policy_model_fallback",
         }
@@ -73,10 +77,30 @@ pub fn daily_request_limit_cooldown(body: &str) -> Option<Duration> {
     None
 }
 pub fn kiro_rate_limit_cooldown(headers: &HeaderMap, body: &str) -> Option<Duration> {
-    retry_after_header_duration(headers)
+    kiro_retry_after_hint_duration(headers, body)
         .map(|duration| duration.min(KIRO_MAX_RATE_LIMIT_COOLDOWN))
         .or_else(|| daily_request_limit_cooldown(body))
         .or(Some(KIRO_DEFAULT_RATE_LIMIT_COOLDOWN))
+}
+
+/// Resolves the Kiro Runtime retry hint. The modeled Kiro header and response
+/// field are milliseconds; standard HTTP `Retry-After` remains seconds. Kiro's
+/// current Node client clamps either source to five minutes.
+pub fn kiro_retry_after_hint_duration(headers: &HeaderMap, body: &str) -> Option<Duration> {
+    let modeled_milliseconds = headers
+        .get(KIRO_RETRY_AFTER_MILLISECONDS_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .or_else(|| {
+            serde_json::from_str::<serde_json::Value>(body)
+                .ok()?
+                .get("retryAfterMilliseconds")?
+                .as_u64()
+        });
+    modeled_milliseconds
+        .map(Duration::from_millis)
+        .or_else(|| retry_after_header_duration(headers))
+        .map(|duration| duration.min(KIRO_RETRY_AFTER_HINT_MAX_DELAY))
 }
 pub fn retry_after_header_duration(headers: &HeaderMap) -> Option<Duration> {
     let seconds = headers
@@ -107,6 +131,7 @@ pub fn randomized_same_account_retry_delay(reason: SameAccountRetryReason) -> Du
         | SameAccountRetryReason::InvalidThinkingSignature => {
             (EMPTY_STREAM_RETRY_MIN_DELAY_MS, EMPTY_STREAM_RETRY_MAX_DELAY_MS)
         },
+        SameAccountRetryReason::StreamError => (400, 600),
     };
     Duration::from_millis(rand::rng().random_range(min_ms..=max_ms))
 }

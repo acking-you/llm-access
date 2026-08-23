@@ -1,0 +1,199 @@
+//! Kiro Runtime feature-configuration discovery.
+
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
+use anyhow::{bail, Context};
+use llm_access_core::store::{ProviderKiroRoute, ProviderRouteStore};
+use llm_access_kiro::auth_file::DEFAULT_KIRO_VERSION;
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use super::{client::provider_client, kiro_protocol::add_kiro_feature_config_headers};
+use crate::kiro_refresh;
+
+const KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL_ENV: &str = "KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL";
+const FEATURE_CONFIG_TTL: Duration = Duration::from_secs(15 * 60);
+const FEATURE_CONFIG_FAILURE_TTL: Duration = Duration::from_secs(60);
+const FEATURE_CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
+const FEATURE_CONFIG_KEY_SALT: &str = "kiro-feature-config-key-salt-3e9b1d7a";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct KiroFeatureConfig {
+    pub system_prompt_field_enabled: Option<bool>,
+    pub empty_response_retry_enabled: Option<bool>,
+    pub truncated_response_retry_enabled: Option<bool>,
+    pub stream_error_retry_enabled: Option<bool>,
+}
+
+impl KiroFeatureConfig {
+    fn from_values(values: &HashMap<String, Value>) -> Self {
+        Self {
+            system_prompt_field_enabled: bool_value(values, "system_field_injection"),
+            empty_response_retry_enabled: bool_value(values, "empty_response_retry"),
+            truncated_response_retry_enabled: bool_value(values, "truncated_response_retry"),
+            stream_error_retry_enabled: bool_value(values, "stream_error_retry"),
+        }
+    }
+}
+
+fn bool_value(values: &HashMap<String, Value>, key: &str) -> Option<bool> {
+    values
+        .get(&feature_config_wire_key(key))
+        .and_then(Value::as_bool)
+}
+
+fn feature_config_wire_key(key: &str) -> String {
+    format!("{:x}", Sha256::digest(format!("{FEATURE_CONFIG_KEY_SALT}{key}")))
+}
+
+#[derive(Clone)]
+struct CachedFeatureConfig {
+    value: KiroFeatureConfig,
+    refresh_after: Instant,
+}
+
+static FEATURE_CONFIG_CACHE: LazyLock<Mutex<HashMap<String, CachedFeatureConfig>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(super) fn clear_kiro_feature_config_cache_for_tests() {
+    FEATURE_CONFIG_CACHE
+        .lock()
+        .expect("Kiro feature config cache lock")
+        .clear();
+}
+
+pub(super) async fn resolve_kiro_feature_config(
+    route: &ProviderKiroRoute,
+    route_store: &dyn ProviderRouteStore,
+) -> KiroFeatureConfig {
+    if should_skip_feature_config_for_override() {
+        return KiroFeatureConfig::default();
+    }
+    let cache_key = format!(
+        "{}\0{}\0{}",
+        route.routing_identity,
+        route.api_region,
+        route.profile_arn.as_deref().unwrap_or_default()
+    );
+    let stale = {
+        let cache = FEATURE_CONFIG_CACHE
+            .lock()
+            .expect("Kiro feature config cache lock");
+        if let Some(entry) = cache.get(&cache_key) {
+            if Instant::now() < entry.refresh_after {
+                return entry.value;
+            }
+            Some(entry.value)
+        } else {
+            None
+        }
+    };
+
+    match fetch_kiro_feature_config(route, route_store).await {
+        Ok(value) => {
+            cache_feature_config(cache_key, value, FEATURE_CONFIG_TTL);
+            value
+        },
+        Err(err) => {
+            let value = stale.unwrap_or_default();
+            tracing::warn!(
+                account = %route.account_name,
+                error = %format!("{err:#}"),
+                kept_last_known_good = stale.is_some(),
+                "failed to resolve Kiro Runtime feature configuration"
+            );
+            cache_feature_config(cache_key, value, FEATURE_CONFIG_FAILURE_TTL);
+            value
+        },
+    }
+}
+
+fn cache_feature_config(key: String, value: KiroFeatureConfig, ttl: Duration) {
+    FEATURE_CONFIG_CACHE
+        .lock()
+        .expect("Kiro feature config cache lock")
+        .insert(key, CachedFeatureConfig {
+            value,
+            refresh_after: Instant::now() + ttl,
+        });
+}
+
+fn should_skip_feature_config_for_override() -> bool {
+    (std::env::var_os("KIRO_RUNTIME_UPSTREAM_BASE_URL").is_some()
+        || std::env::var_os("KIRO_UPSTREAM_BASE_URL").is_some())
+        && std::env::var_os(KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL_ENV).is_none()
+}
+
+#[derive(Debug, Deserialize)]
+struct FeatureConfigResponse {
+    #[serde(default)]
+    configuration: HashMap<String, Value>,
+}
+
+async fn fetch_kiro_feature_config(
+    route: &ProviderKiroRoute,
+    route_store: &dyn ProviderRouteStore,
+) -> anyhow::Result<KiroFeatureConfig> {
+    let context = kiro_refresh::ensure_context_for_route(route, route_store, false).await?;
+    let endpoint = std::env::var(KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL_ENV)
+        .unwrap_or_else(|_| kiro_refresh::runtime_upstream_base_url(&route.api_region));
+    let url = format!("{}/featureConfiguration", endpoint.trim_end_matches('/'));
+    let client = provider_client(route.proxy.as_ref()).context("build Kiro Runtime client")?;
+    let request = client
+        .get(&url)
+        .query(&[("origin", "AI_EDITOR"), ("version", DEFAULT_KIRO_VERSION)])
+        .timeout(FEATURE_CONFIG_TIMEOUT);
+    let response = add_kiro_feature_config_headers(
+        request,
+        &url,
+        route.profile_arn.as_deref(),
+        &context.access_token,
+        Some(&context.auth),
+    )?
+    .send()
+    .await
+    .context("request Kiro featureConfiguration")?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        bail!("Kiro featureConfiguration failed: {status} {body}");
+    }
+    let response = response
+        .json::<FeatureConfigResponse>()
+        .await
+        .context("parse Kiro featureConfiguration")?;
+    Ok(KiroFeatureConfig::from_values(&response.configuration))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use serde_json::json;
+
+    use super::{feature_config_wire_key, KiroFeatureConfig};
+
+    #[test]
+    fn feature_config_reads_only_boolean_protocol_values() {
+        let values = HashMap::from([
+            (feature_config_wire_key("system_field_injection"), json!(true)),
+            (feature_config_wire_key("empty_response_retry"), json!(false)),
+            (feature_config_wire_key("truncated_response_retry"), json!("true")),
+            (feature_config_wire_key("stream_error_retry"), json!(true)),
+            ("stream_error_retry".to_string(), json!(false)),
+        ]);
+
+        assert_eq!(KiroFeatureConfig::from_values(&values), KiroFeatureConfig {
+            system_prompt_field_enabled: Some(true),
+            empty_response_retry_enabled: Some(false),
+            truncated_response_retry_enabled: None,
+            stream_error_retry_enabled: Some(true),
+        });
+    }
+}
