@@ -133,6 +133,10 @@ interface KiroTimeoutPresentation {
   retryAction: string;
 }
 
+function bedrockErrorText(value: unknown, fallback = ""): string {
+  return text(value, fallback).replace(/kiro/gi, "AWS Bedrock");
+}
+
 const PAGE_SIZE = 10;
 const PAYLOAD_PREVIEW_CHARACTERS = 16_000;
 
@@ -597,7 +601,7 @@ function kiroRuntimePresentation(row: JsonObject): KiroRuntimePresentation | nul
       model: text(error.model, ""),
       source: text(error.source, "unknown"),
       code: text(error.code, "UnknownError"),
-      message: text(error.message, "AWS Bedrock 未返回错误说明。"),
+      message: bedrockErrorText(error.message, "AWS Bedrock 未返回错误说明。"),
       retryable: boolValue(error.retryable),
       retried: boolValue(error.retried),
       retryAfterMilliseconds: typeof error.retry_after_milliseconds === "number"
@@ -1141,7 +1145,10 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       </div>
     );
   }
-  const errorSummary = text(detail.error_message, text(detail.error_class, text(detail.error_body, "")));
+  const errorSummary = bedrockErrorText(
+    detail.error_message,
+    text(detail.error_class, bedrockErrorText(detail.error_body)),
+  );
   const tps = numberValue(detail.latency_ms) > 0 && numberValue(detail.output_tokens) > 0
     ? numberValue(detail.output_tokens) / (numberValue(detail.latency_ms) / 1_000)
     : 0;
@@ -1234,7 +1241,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           <CopyBlock title="Client request body" value={detail.client_request_body_json} />
           <CopyBlock title="Full request" value={detail.full_request_json} />
           <CopyBlock title="Upstream request body" value={detail.upstream_request_body_json} />
-          <CopyBlock title="Error body" value={detail.error_body} />
+          <CopyBlock title="Error body" value={bedrockErrorText(detail.error_body)} />
           <CopyBlock title="Response body" value={detail.response_body} />
         </div>
       </DetailSection>
@@ -1449,7 +1456,7 @@ export function UsagePage() {
                   const badges = rowBadges(row);
                   const model = modelPresentation(row);
                   const selectedRow = text(selected?.id, "") === text(row.id, "");
-                  const errorSummary = text(row.error_message, text(row.error_class, ""));
+                  const errorSummary = bedrockErrorText(row.error_message, text(row.error_class, ""));
                   const tps = numberValue(row.latency_ms) > 0 && numberValue(row.output_tokens) > 0 ? numberValue(row.output_tokens) / (numberValue(row.latency_ms) / 1_000) : 0;
                   const stream = streamPresentation(row);
                   return (
