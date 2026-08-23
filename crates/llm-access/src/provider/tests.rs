@@ -12752,7 +12752,7 @@ async fn kiro_generate_retries_and_records_upstream_headers_timeout() {
 }
 
 #[tokio::test]
-async fn kiro_stream_token_idle_timeout_is_terminal_without_same_account_replay() {
+async fn kiro_stream_token_idle_timeout_is_forwarded_as_retryable_without_same_account_replay() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -12798,6 +12798,13 @@ async fn kiro_stream_token_idle_timeout_is_terminal_without_same_account_replay(
     let body = String::from_utf8(body.to_vec()).expect("utf8 stream response");
     assert!(body.contains("hello "));
     assert!(body.contains("AWS Bedrock produced no token-bearing event"));
+    assert!(body.contains(r#""type":"error""#));
+    assert!(body.contains(r#""type":"api_error""#));
+    assert!(body.contains(r#""code":"stream_token_idle_timeout""#));
+    assert!(body.contains(r#""retryable":true"#));
+    assert!(body.contains(r#""retry_scope":"whole_request""#));
+    assert!(body.contains(r#""received_output_tokens":"#));
+    assert!(body.contains("Retry the full request"));
     assert!(!body.to_ascii_lowercase().contains("kiro"));
     assert!(!body.contains("hello back"));
     wait_for_usage_event_count(&store, 1).await;
@@ -12828,7 +12835,7 @@ async fn kiro_stream_token_idle_timeout_is_terminal_without_same_account_replay(
     );
     assert_eq!(
         diagnostics.pointer("/kiro_timeouts/events/0/retry_action"),
-        Some(&json!("terminal"))
+        Some(&json!("downstream_retry"))
     );
     assert!(diagnostics
         .pointer("/kiro_timeouts/events/0/received_output_tokens")
@@ -12840,7 +12847,7 @@ async fn kiro_stream_token_idle_timeout_is_terminal_without_same_account_replay(
     );
     assert_eq!(
         diagnostics.pointer("/kiro_runtime_response/errors/0/retryable"),
-        Some(&json!(false))
+        Some(&json!(true))
     );
     assert!(diagnostics
         .pointer("/kiro_runtime_response/errors/0/message")

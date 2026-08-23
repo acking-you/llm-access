@@ -141,6 +141,24 @@ fn kiro_sse_error(error_type: &str, message: &str) -> SseEvent {
     )
 }
 
+fn kiro_retryable_stream_timeout_sse_error(message: &str, received_output_tokens: i32) -> SseEvent {
+    let message = rebrand_kiro_for_user(message);
+    SseEvent::new(
+        "error",
+        serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "api_error",
+                "code": "stream_token_idle_timeout",
+                "message": message,
+                "retryable": true,
+                "retry_scope": "whole_request",
+                "received_output_tokens": received_output_tokens,
+            },
+        }),
+    )
+}
+
 fn kiro_runtime_failure_message(code: &str, message: &str) -> String {
     let message = rebrand_kiro_for_user(message.trim());
     if message.is_empty() {
@@ -1141,13 +1159,14 @@ pub async fn stream_kiro_upstream_response(
                 let attempt_received_output_tokens =
                     received_output_tokens.saturating_sub(received_tokens_before);
                 let message = format!(
-                    "AWS Bedrock produced no token-bearing event for {}ms after {} received output tokens",
+                    "AWS Bedrock produced no token-bearing event for {}ms after {} received output tokens. Retry the full request.",
                     guard.route.stream_idle_timeout_ms, received_output_tokens
                 );
                 // Replaying after response bytes have reached the client can
                 // duplicate visible output, and the selected account cannot
-                // be changed inside the existing HTTP stream. End the stream
-                // instead of issuing another same-account request.
+                // be changed inside the existing HTTP stream. End this stream
+                // with a standard retryable error so a downstream relay can
+                // safely retry the whole request.
                 terminal_failure =
                     Some((StatusCode::GATEWAY_TIMEOUT, "api_error", message.clone()));
                 record_kiro_timeout(
@@ -1159,7 +1178,7 @@ pub async fn stream_kiro_upstream_response(
                         timeout_ms: guard.route.stream_idle_timeout_ms,
                         received_output_tokens,
                         attempt_received_output_tokens,
-                        retry_action: "terminal",
+                        retry_action: "downstream_retry",
                     },
                 );
                 capture_kiro_runtime_error_diagnostic(
@@ -1170,7 +1189,7 @@ pub async fn stream_kiro_upstream_response(
                         source: "timeout",
                         code: "StreamTokenIdleTimeout",
                         message: &message,
-                        retryable: false,
+                        retryable: true,
                         retried: false,
                         retry_after_milliseconds: None,
                         timeout_ms: Some(guard.route.stream_idle_timeout_ms),
@@ -1334,7 +1353,14 @@ pub async fn stream_kiro_upstream_response(
                     &mut guard.usage_meta,
                     &anthropic_json_error_body(error_type, &message),
                 );
-                let error_event = kiro_sse_error(error_type, &message);
+                let error_event = if stream_token_idle_timeout {
+                    kiro_retryable_stream_timeout_sse_error(
+                        &message,
+                        guard.stream_ctx.received_output_tokens(),
+                    )
+                } else {
+                    kiro_sse_error(error_type, &message)
+                };
                 let bytes = Bytes::from(error_event.to_sse_string());
                 guard.observe_chunk(&bytes, Some(error_event.event.as_str()));
                 yield Ok::<Bytes, std::io::Error>(bytes);

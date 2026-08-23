@@ -678,6 +678,7 @@ function kiroTimeoutRetryActionLabel(action: string): string {
   switch (action) {
     case "same_account": return "同账号重试";
     case "route_failure": return "交给路由切号或终止";
+    case "downstream_retry": return "交给下游整请求重试";
     case "terminal": return "安全门阻止继续重试";
     default: return action;
   }
@@ -1041,22 +1042,27 @@ function KiroRuntimeErrorDetail(props: { runtime: KiroRuntimePresentation }) {
   const { runtime } = props;
   const recovered = runtime.requestSucceeded
     && runtime.retriedErrorCount === runtime.errors.length;
+  const downstreamRetryCount = runtime.errors.filter((error) => !error.retried && error.retryable).length;
   return (
-    <section className={`console-usage-section console-kiro-runtime-errors ${recovered ? "recovered" : "terminal"}`}>
+    <section className={`console-usage-section console-kiro-runtime-errors ${recovered || downstreamRetryCount > 0 ? "recovered" : "terminal"}`}>
       <div className="console-kiro-runtime-errors-head">
         <div>
           <span>AWS BEDROCK ERROR CHAIN</span>
           <h3>AWS Bedrock 上游错误与异常</h3>
           <p>按实际尝试顺序展示 Runtime 事件和传输错误；{runtime.terminalMetadataObserved ? "最终响应已正常结束。" : "最终响应未观察到完整结束标记。"}</p>
         </div>
-        <Pill tone={recovered ? "warning" : "danger"}>
-          {recovered ? `${runtime.retriedErrorCount} 次重试后成功` : `${runtime.errors.length - runtime.retriedErrorCount} 次未重试 / 终止`}
+        <Pill tone={recovered || downstreamRetryCount > 0 ? "warning" : "danger"}>
+          {recovered
+            ? `${runtime.retriedErrorCount} 次重试后成功`
+            : downstreamRetryCount > 0
+              ? `${downstreamRetryCount} 次交给下游重试`
+              : `${runtime.errors.length - runtime.retriedErrorCount} 次未重试 / 终止`}
         </Pill>
       </div>
 
       <div className="console-kiro-runtime-error-list">
         {runtime.errors.map((error, index) => (
-          <article key={`${error.attempt}-${error.code}-${index}`} className={error.retried ? "recovered" : "terminal"}>
+          <article key={`${error.attempt}-${error.code}-${index}`} className={error.retried || error.retryable ? "recovered" : "terminal"}>
             <div className="console-kiro-runtime-error-marker" aria-hidden="true"><span>{error.attempt}</span></div>
             <div className="console-kiro-runtime-error-body">
               <header>
@@ -1064,7 +1070,9 @@ function KiroRuntimeErrorDetail(props: { runtime: KiroRuntimePresentation }) {
                   <strong className="mono">{error.code}</strong>
                   <span>{kiroRuntimeSourceLabel(error.source)}</span>
                 </div>
-                <Pill tone={error.retried ? "warning" : "danger"}>{error.retried ? "已重试" : "终止"}</Pill>
+                <Pill tone={error.retried || error.retryable ? "warning" : "danger"}>
+                  {error.retried ? "已重试" : error.retryable ? "下游可重试" : "终止"}
+                </Pill>
               </header>
               <p>{error.message}</p>
               <footer>
