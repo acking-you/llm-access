@@ -597,7 +597,7 @@ function kiroRuntimePresentation(row: JsonObject): KiroRuntimePresentation | nul
       model: text(error.model, ""),
       source: text(error.source, "unknown"),
       code: text(error.code, "UnknownError"),
-      message: text(error.message, "Kiro Runtime 未返回错误说明。"),
+      message: text(error.message, "AWS Bedrock 未返回错误说明。"),
       retryable: boolValue(error.retryable),
       retried: boolValue(error.retried),
       retryAfterMilliseconds: typeof error.retry_after_milliseconds === "number"
@@ -819,7 +819,7 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
     const maxReceivedTokens = Math.max(...timeouts.map((timeout) => timeout.receivedOutputTokens));
     const reasons = [...new Set(timeouts.map((timeout) => kiroTimeoutReasonLabel(timeout.reason)))];
     badges.push({
-      label: `Kiro 超时 ×${timeouts.length} · 已收约 ${maxReceivedTokens} tokens`,
+      label: `AWS Bedrock 超时 ×${timeouts.length} · 已收约 ${maxReceivedTokens} tokens`,
       tone: "warning",
       title: reasons.join("；"),
     });
@@ -831,8 +831,8 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
     const codes = runtime.errors.map((error) => error.code).join("；");
     badges.push({
       label: recovered
-        ? `Kiro 异常 ×${runtime.errors.length} · 重试后成功`
-        : `Kiro 异常 ×${runtime.errors.length} · 未恢复`,
+        ? `AWS Bedrock 异常 ×${runtime.errors.length} · 重试后成功`
+        : `AWS Bedrock 异常 ×${runtime.errors.length} · 未恢复`,
       tone: recovered ? "warning" : "danger",
       title: codes,
     });
@@ -1041,8 +1041,8 @@ function KiroRuntimeErrorDetail(props: { runtime: KiroRuntimePresentation }) {
     <section className={`console-usage-section console-kiro-runtime-errors ${recovered ? "recovered" : "terminal"}`}>
       <div className="console-kiro-runtime-errors-head">
         <div>
-          <span>KIRO RUNTIME ERROR CHAIN</span>
-          <h3>Kiro 上游错误与异常</h3>
+          <span>AWS BEDROCK ERROR CHAIN</span>
+          <h3>AWS Bedrock 上游错误与异常</h3>
           <p>按实际尝试顺序展示 Runtime 事件和传输错误；{runtime.terminalMetadataObserved ? "最终响应已正常结束。" : "最终响应未观察到完整结束标记。"}</p>
         </div>
         <Pill tone={recovered ? "warning" : "danger"}>
@@ -1086,8 +1086,8 @@ function KiroTimeoutDetail(props: { timeouts: KiroTimeoutPresentation[] }) {
     <section className="console-usage-section console-kiro-runtime-errors recovered">
       <div className="console-kiro-runtime-errors-head">
         <div>
-          <span>KIRO TIMEOUT RETRY CHAIN</span>
-          <h3>Kiro 超时与重试</h3>
+          <span>AWS BEDROCK TIMEOUT RETRY CHAIN</span>
+          <h3>AWS Bedrock 超时与重试</h3>
           <p>逐次展示超时阶段、本地估算的已接收输出 token、阈值和实际采取的重试动作。</p>
         </div>
         <Pill tone="warning">{props.timeouts.length} 次超时</Pill>
