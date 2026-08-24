@@ -33,6 +33,10 @@ use crate::{
     worker::{ReviewWorker, RunStartValidationError},
 };
 
+const LOOP_STATE_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
+const LOOP_STATE_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+const LOOP_STATE_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Start the local AI review console API.
 pub async fn serve(config: AppConfig, bind: SocketAddr) -> anyhow::Result<()> {
     let store = AiReviewStore::connect(&config.database_url).await?;
@@ -188,6 +192,14 @@ impl ReviewLoopController {
         }));
     }
 
+    fn task_is_running(&self) -> bool {
+        self.task
+            .lock()
+            .ok()
+            .and_then(|task| task.as_ref().map(|handle| !handle.is_finished()))
+            .unwrap_or(false)
+    }
+
     async fn start(&self, patch: LoopSettingsPatch) -> anyhow::Result<ReviewLoopState> {
         let state = self
             .store
@@ -224,13 +236,28 @@ impl ReviewLoopController {
     }
 
     async fn run_loop(&self) {
+        let mut state_retry_delay = LOOP_STATE_RETRY_INITIAL_DELAY;
         loop {
-            let state = match self.store.get_loop_state().await {
-                Ok(state) if state.enabled => state,
-                Ok(_) => break,
-                Err(err) => {
+            let state_result =
+                tokio::time::timeout(LOOP_STATE_LOAD_TIMEOUT, self.store.get_loop_state())
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!(
+                            "load ai review loop state timed out after {}s",
+                            LOOP_STATE_LOAD_TIMEOUT.as_secs()
+                        ))
+                    });
+            let state = match loop_state_load_action(state_result) {
+                LoopStateLoadAction::Run(state) => {
+                    state_retry_delay = LOOP_STATE_RETRY_INITIAL_DELAY;
+                    state
+                },
+                LoopStateLoadAction::Stop => break,
+                LoopStateLoadAction::Retry(err) => {
                     tracing::warn!("load ai review loop state failed: {err:#}");
-                    break;
+                    tokio::time::sleep(state_retry_delay).await;
+                    state_retry_delay = next_loop_state_retry_delay(state_retry_delay);
+                    continue;
                 },
             };
             if let Err(err) = self.tick(&state).await {
@@ -283,6 +310,24 @@ impl ReviewLoopController {
     }
 }
 
+enum LoopStateLoadAction {
+    Run(ReviewLoopState),
+    Stop,
+    Retry(anyhow::Error),
+}
+
+fn loop_state_load_action(result: anyhow::Result<ReviewLoopState>) -> LoopStateLoadAction {
+    match result {
+        Ok(state) if state.enabled => LoopStateLoadAction::Run(state),
+        Ok(_) => LoopStateLoadAction::Stop,
+        Err(err) => LoopStateLoadAction::Retry(err),
+    }
+}
+
+fn next_loop_state_retry_delay(current: Duration) -> Duration {
+    current.saturating_mul(2).min(LOOP_STATE_RETRY_MAX_DELAY)
+}
+
 #[derive(Debug, Serialize)]
 struct HealthResponse {
     ok: bool,
@@ -291,12 +336,25 @@ struct HealthResponse {
 }
 
 async fn health(State(state): State<AppState>) -> Response {
-    match tokio::time::timeout(Duration::from_secs(4), state.store.health_check()).await {
-        Ok(Ok(())) => Json(HealthResponse {
-            ok: true,
-            error: None,
-        })
-        .into_response(),
+    match tokio::time::timeout(Duration::from_secs(4), state.store.get_loop_state()).await {
+        Ok(Ok(loop_state)) => {
+            if loop_state.enabled && !state.loop_controller.task_is_running() {
+                tracing::warn!("ai review database is healthy but the review loop is stopped");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(HealthResponse {
+                        ok: false,
+                        error: Some("review loop stopped"),
+                    }),
+                )
+                    .into_response();
+            }
+            Json(HealthResponse {
+                ok: true,
+                error: None,
+            })
+            .into_response()
+        },
         Ok(Err(err)) => {
             tracing::warn!("ai review database health check failed: {err:#}");
             (
@@ -319,6 +377,58 @@ async fn health(State(state): State<AppState>) -> Response {
             )
                 .into_response()
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loop_state(enabled: bool) -> ReviewLoopState {
+        ReviewLoopState {
+            id: 1,
+            enabled,
+            interval_seconds: 60,
+            batch_limit: 6,
+            active_profile_id: None,
+            current_run_id: None,
+            last_run_id: None,
+            last_tick_at_ms: None,
+            next_tick_at_ms: None,
+            last_error: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn loop_state_database_failure_is_retryable() {
+        assert!(matches!(
+            loop_state_load_action(Err(anyhow::anyhow!("temporary database failure"))),
+            LoopStateLoadAction::Retry(_)
+        ));
+    }
+
+    #[test]
+    fn loop_state_disabled_stops_the_task() {
+        assert!(matches!(loop_state_load_action(Ok(loop_state(false))), LoopStateLoadAction::Stop));
+    }
+
+    #[test]
+    fn loop_state_enabled_runs_the_next_tick() {
+        assert!(matches!(
+            loop_state_load_action(Ok(loop_state(true))),
+            LoopStateLoadAction::Run(_)
+        ));
+    }
+
+    #[test]
+    fn loop_state_retry_delay_is_bounded() {
+        let mut delay = LOOP_STATE_RETRY_INITIAL_DELAY;
+        for _ in 0..10 {
+            delay = next_loop_state_retry_delay(delay);
+        }
+        assert_eq!(delay, LOOP_STATE_RETRY_MAX_DELAY);
     }
 }
 
