@@ -231,6 +231,11 @@ pub struct KiroRouteResolveTiming {
     pub snapshot_rebuild_ms: i64,
     /// Time spent writing the rebuilt snapshot back to the request cache.
     pub snapshot_cache_set_ms: i64,
+    /// Time spent waiting for another request to finish the same snapshot
+    /// rebuild.
+    pub snapshot_coalesce_wait_ms: i64,
+    /// Whether this request reused an in-process snapshot rebuild.
+    pub snapshot_coalesced: bool,
     /// Time spent loading account views for the selected candidate names.
     pub account_views_ms: i64,
     /// Time spent reading dispatch generation while loading account views.
@@ -241,6 +246,12 @@ pub struct KiroRouteResolveTiming {
     pub account_view_postgres_ms: i64,
     /// Time spent writing missing account views back to the request cache.
     pub account_view_cache_write_ms: i64,
+    /// Time spent waiting for another request to fill the same missing views.
+    pub account_view_coalesce_wait_ms: i64,
+    /// Whether this request reused an in-process account-view rebuild.
+    pub account_view_coalesced: bool,
+    /// Whether the rebuild wrote every Kiro account view for this generation.
+    pub account_view_fill_all: bool,
     /// Number of account names selected by the key snapshot.
     pub account_view_selected_count: u64,
     /// Number of selected account views that missed the generation-matched
@@ -266,11 +277,16 @@ impl KiroRouteResolveTiming {
                 "snapshot_cache_get_ms": self.snapshot_cache_get_ms,
                 "snapshot_rebuild_ms": self.snapshot_rebuild_ms,
                 "snapshot_cache_set_ms": self.snapshot_cache_set_ms,
+                "snapshot_coalesce_wait_ms": self.snapshot_coalesce_wait_ms,
+                "snapshot_coalesced": self.snapshot_coalesced,
                 "account_views_ms": self.account_views_ms,
                 "account_view_generation_ms": self.account_view_generation_ms,
                 "account_view_mget_ms": self.account_view_mget_ms,
                 "account_view_postgres_ms": self.account_view_postgres_ms,
                 "account_view_cache_write_ms": self.account_view_cache_write_ms,
+                "account_view_coalesce_wait_ms": self.account_view_coalesce_wait_ms,
+                "account_view_coalesced": self.account_view_coalesced,
+                "account_view_fill_all": self.account_view_fill_all,
                 "account_view_selected_count": self.account_view_selected_count,
                 "account_view_missing_count": self.account_view_missing_count,
                 "account_view_loaded_count": self.account_view_loaded_count,
@@ -500,5 +516,8 @@ mod tests {
         assert_eq!(value["kiro_route_resolve"]["total_ms"], 51_000);
         assert_eq!(value["kiro_route_resolve"]["account_view_selected_count"], 280);
         assert_eq!(value["kiro_route_resolve"]["snapshot_cache_hit"], false);
+        assert_eq!(value["kiro_route_resolve"]["snapshot_coalesced"], false);
+        assert_eq!(value["kiro_route_resolve"]["account_view_coalesced"], false);
+        assert_eq!(value["kiro_route_resolve"]["account_view_fill_all"], false);
     }
 }

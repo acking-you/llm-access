@@ -74,7 +74,6 @@ fn test_usage_event() -> UsageEvent {
             rpm_normalize_ms: Some(1),
             first_sse_write_ms: Some(33),
             stream_finish_ms: Some(44),
-            ..UsageTiming::default()
         },
         stream: UsageStreamDetails {
             stream_completed_cleanly: Some(true),

@@ -967,9 +967,11 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
     { label: "Snapshot GET", value: resolve.snapshot_cache_get_ms },
     { label: "Snapshot Postgres 重建", value: resolve.snapshot_rebuild_ms },
     { label: "Snapshot Valkey 写入", value: resolve.snapshot_cache_set_ms },
+    { label: "Snapshot 合并等待", value: resolve.snapshot_coalesce_wait_ms },
     { label: "账号 View MGET", value: resolve.account_view_mget_ms },
     { label: "账号 View Postgres", value: resolve.account_view_postgres_ms },
     { label: "账号 View Valkey 写入", value: resolve.account_view_cache_write_ms },
+    { label: "账号 View 合并等待", value: resolve.account_view_coalesce_wait_ms },
     { label: "过滤组装", value: resolve.filter_build_ms },
     { label: "RPM 归一化", value: props.detail.rpm_normalize_ms },
   ];
@@ -981,8 +983,11 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
       </p>
       <KeyValueGrid items={[
         { label: "Snapshot 缓存命中", value: boolValue(resolve.snapshot_cache_hit) ? "是" : "否", tone: boolValue(resolve.snapshot_cache_hit) ? "success" : "warning" },
+        { label: "Snapshot 合并命中", value: boolValue(resolve.snapshot_coalesced) ? "是" : "否", tone: boolValue(resolve.snapshot_coalesced) ? "success" : undefined },
         { label: "Snapshot 选中账号数", value: compactNumber(resolve.account_view_selected_count) },
         { label: "View 缓存缺失数", value: compactNumber(resolve.account_view_missing_count), tone: numberValue(resolve.account_view_missing_count) > 0 ? "warning" : "success" },
+        { label: "View 合并命中", value: boolValue(resolve.account_view_coalesced) ? "是" : "否", tone: boolValue(resolve.account_view_coalesced) ? "success" : undefined },
+        { label: "View 全量回填", value: boolValue(resolve.account_view_fill_all) ? "是" : "否", tone: boolValue(resolve.account_view_fill_all) ? "warning" : undefined },
         { label: "View 实际加载数", value: compactNumber(resolve.account_view_loaded_count) },
         { label: "可调度候选数", value: compactNumber(resolve.candidate_count) },
       ]} />

@@ -2,14 +2,17 @@
 //! proxy configs, rate-limit status, authenticated keys, request snapshots
 //! and per-provider account views, plus their invalidation.
 
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
+use anyhow::Context;
 use llm_access_core::store::{
     self as core_store, AdminKiroStatusCacheUpdate, AdminProxyBinding, AdminProxyConfig,
     AuthenticatedKey, CodexRateLimitStatus, KiroRouteResolveTiming,
 };
+use sha2::{Digest, Sha256};
 
 use super::{
+    cache_coalesce::{CachedAccountViewFill, Coalesced},
     cache_convert::{
         authenticated_key_from_cached, build_cached_kiro_account_view,
         cached_authenticated_key_from_bundle, cached_authenticated_key_from_value,
@@ -18,8 +21,11 @@ use super::{
     decode::decode_codex_account_settings,
     json::{decode_optional_json, non_negative_i64_to_u64},
     proxy_support::resolve_provider_proxy_config_from_context,
-    CachedCodexRateLimitStatus, PostgresControlRepository, CODEX_STATUS_CACHE_TTL,
+    CachedCodexRateLimitStatus, CodexRouteCandidateRow, PostgresControlRepository,
+    ProviderProxyResolutionContext, CODEX_STATUS_CACHE_TTL,
 };
+
+const ACCOUNT_VIEW_STAMPEDE_FILL_ALL_THRESHOLD: usize = 16;
 
 impl PostgresControlRepository {
     pub(super) async fn load_admin_proxy_configs_cached(
@@ -351,47 +357,28 @@ impl PostgresControlRepository {
         &self,
         key_id: &str,
     ) -> anyhow::Result<Option<crate::request_cache::CachedCodexRequestSnapshot>> {
-        let Some(cache) = self.request_cache.as_ref() else {
+        if self.request_cache.is_none() {
             return self.build_codex_request_snapshot(key_id, 0).await;
-        };
+        }
         let generation = self
             .current_dispatch_generation(core_store::PROVIDER_CODEX)
             .await;
-        let cache_key = cache.request_snapshot_key(core_store::PROVIDER_CODEX, key_id);
-        match cache
-            .get_json::<crate::request_cache::CachedCodexRequestSnapshot>(&cache_key)
-            .await
+        if let Some(snapshot) = self
+            .read_codex_request_snapshot_if_current(key_id, generation)
+            .await?
         {
-            Ok(Some(snapshot)) if snapshot.generation == generation => return Ok(Some(snapshot)),
-            Ok(_) => {},
-            Err(err) => {
-                tracing::warn!(
-                    key = %cache_key,
-                    error = %err,
-                    "request cache codex snapshot read failed; rebuilding from postgres"
-                );
-            },
+            return Ok(Some(snapshot));
         }
-        let snapshot = self
-            .build_codex_request_snapshot(key_id, generation)
+        let coalesced = self
+            .rebuilds
+            .codex_snapshots
+            .clone()
+            .run(format!("codex-snap:{key_id}:{generation}"), || async {
+                self.rebuild_and_store_codex_request_snapshot(key_id, generation)
+                    .await
+            })
             .await?;
-        if let Some(snapshot_ref) = snapshot.as_ref() {
-            if let Err(err) = cache
-                .set_json(
-                    &cache_key,
-                    snapshot_ref,
-                    cache.request_snapshot_ttl(core_store::PROVIDER_CODEX, key_id),
-                )
-                .await
-            {
-                tracing::warn!(
-                    key = %cache_key,
-                    error = %err,
-                    "request cache codex snapshot write failed"
-                );
-            }
-        }
-        Ok(snapshot)
+        Ok(coalesced.value)
     }
 
     pub(super) async fn load_kiro_request_snapshot_cached(
@@ -399,14 +386,14 @@ impl PostgresControlRepository {
         key_id: &str,
         timing: &mut KiroRouteResolveTiming,
     ) -> anyhow::Result<Option<crate::request_cache::CachedKiroRequestSnapshot>> {
-        let Some(cache) = self.request_cache.as_ref() else {
+        if self.request_cache.is_none() {
             let rebuild_started = Instant::now();
             let snapshot = self.build_kiro_request_snapshot(key_id, 0).await?;
             timing.snapshot_rebuild_ms = elapsed_ms(rebuild_started);
             timing.snapshot_cache_hit = false;
             timing.snapshot_ms = timing.snapshot_rebuild_ms;
             return Ok(snapshot);
-        };
+        }
         let generation_started = Instant::now();
         let generation = self
             .current_dispatch_generation(core_store::PROVIDER_KIRO)
@@ -414,57 +401,45 @@ impl PostgresControlRepository {
         timing.generation_ms = timing
             .generation_ms
             .saturating_add(elapsed_ms(generation_started));
-        let cache_key = cache.request_snapshot_key(core_store::PROVIDER_KIRO, key_id);
         let get_started = Instant::now();
-        match cache
-            .get_json::<crate::request_cache::CachedKiroRequestSnapshot>(&cache_key)
-            .await
+        match self
+            .read_kiro_request_snapshot_if_current(key_id, generation)
+            .await?
         {
-            Ok(Some(snapshot)) if snapshot.generation == generation => {
+            Some(snapshot) => {
                 timing.snapshot_cache_get_ms = elapsed_ms(get_started);
                 timing.snapshot_cache_hit = true;
                 timing.snapshot_ms = timing.snapshot_cache_get_ms;
                 return Ok(Some(snapshot));
             },
-            Ok(_) => {
+            None => {
                 timing.snapshot_cache_get_ms = elapsed_ms(get_started);
-            },
-            Err(err) => {
-                timing.snapshot_cache_get_ms = elapsed_ms(get_started);
-                tracing::warn!(
-                    key = %cache_key,
-                    error = %err,
-                    "request cache kiro snapshot read failed; rebuilding from postgres"
-                );
             },
         }
-        let rebuild_started = Instant::now();
-        let snapshot = self.build_kiro_request_snapshot(key_id, generation).await?;
-        timing.snapshot_rebuild_ms = elapsed_ms(rebuild_started);
-        if let Some(snapshot_ref) = snapshot.as_ref() {
-            let set_started = Instant::now();
-            if let Err(err) = cache
-                .set_json(
-                    &cache_key,
-                    snapshot_ref,
-                    cache.request_snapshot_ttl(core_store::PROVIDER_KIRO, key_id),
-                )
-                .await
-            {
-                tracing::warn!(
-                    key = %cache_key,
-                    error = %err,
-                    "request cache kiro snapshot write failed"
-                );
-            }
-            timing.snapshot_cache_set_ms = elapsed_ms(set_started);
+        let coalesce_started = Instant::now();
+        let coalesced = self
+            .rebuilds
+            .kiro_snapshots
+            .clone()
+            .run(format!("kiro-snap:{key_id}:{generation}"), || async {
+                self.rebuild_and_store_kiro_request_snapshot(key_id, generation)
+                    .await
+            })
+            .await?;
+        let coalesce_elapsed = elapsed_ms(coalesce_started);
+        if coalesced.joined {
+            timing.snapshot_coalesced = true;
+            timing.snapshot_coalesce_wait_ms = coalesce_elapsed;
+        } else {
+            timing.snapshot_rebuild_ms = coalesce_elapsed;
         }
         timing.snapshot_cache_hit = false;
         timing.snapshot_ms = timing
             .snapshot_cache_get_ms
             .saturating_add(timing.snapshot_rebuild_ms)
-            .saturating_add(timing.snapshot_cache_set_ms);
-        Ok(snapshot)
+            .saturating_add(timing.snapshot_cache_set_ms)
+            .saturating_add(timing.snapshot_coalesce_wait_ms);
+        Ok(coalesced.value)
     }
 
     async fn build_codex_request_snapshot(
@@ -648,7 +623,7 @@ impl PostgresControlRepository {
         if account_names.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let Some(cache) = self.request_cache.as_ref() else {
+        if self.request_cache.is_none() {
             let proxy_context = self
                 .load_provider_proxy_resolution_context(core_store::PROVIDER_CODEX)
                 .await?;
@@ -685,88 +660,101 @@ impl PostgresControlRepository {
                     }))
                 })
                 .collect();
-        };
+        }
 
         let generation = self
             .current_dispatch_generation(core_store::PROVIDER_CODEX)
             .await;
         let scope = self.proxy_scope.cache_key_segment();
-        let cache_keys = account_names
-            .iter()
-            .map(|name| cache.account_view_key(core_store::PROVIDER_CODEX, name, scope))
-            .collect::<Vec<_>>();
-        let cached_values = match cache
-            .mget_json::<crate::request_cache::CachedCodexAccountView>(&cache_keys)
-            .await
-        {
-            Ok(values) => values,
-            Err(err) => {
-                tracing::warn!(error = %err, "request cache codex account view batch read failed");
-                vec![None; account_names.len()]
-            },
-        };
-        let mut views_by_name = BTreeMap::new();
-        let mut missing = Vec::new();
-        for (account_name, cached) in account_names.iter().cloned().zip(cached_values) {
-            if let Some(view) = cached.filter(|view| view.generation == generation) {
-                views_by_name.insert(account_name, view);
-            } else {
-                missing.push(account_name);
+        let (mut views_by_name, missing) = {
+            let cache = self
+                .request_cache
+                .as_ref()
+                .context("request cache missing during codex account view load")?;
+            let cache_keys = account_names
+                .iter()
+                .map(|name| cache.account_view_key(core_store::PROVIDER_CODEX, name, scope))
+                .collect::<Vec<_>>();
+            let cached_values = match cache
+                .mget_json::<crate::request_cache::CachedCodexAccountView>(&cache_keys)
+                .await
+            {
+                Ok(values) => values,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "request cache codex account view batch read failed"
+                    );
+                    vec![None; account_names.len()]
+                },
+            };
+            let mut views_by_name = BTreeMap::new();
+            let mut missing = Vec::new();
+            for (account_name, cached) in account_names.iter().cloned().zip(cached_values) {
+                if let Some(view) = cached.filter(|view| view.generation == generation) {
+                    views_by_name.insert(account_name, view);
+                } else {
+                    missing.push(account_name);
+                }
             }
-        }
+            (views_by_name, missing)
+        };
         if missing.is_empty() {
             return Ok(views_by_name);
         }
-        let proxy_context = self
-            .load_provider_proxy_resolution_context(core_store::PROVIDER_CODEX)
+        let fill_all = missing.len() >= ACCOUNT_VIEW_STAMPEDE_FILL_ALL_THRESHOLD;
+        let filled = self
+            .rebuilds
+            .codex_account_views
+            .clone()
+            .run(
+                account_view_coalesce_key(
+                    core_store::PROVIDER_CODEX,
+                    scope,
+                    generation,
+                    &missing,
+                    fill_all,
+                ),
+                || async {
+                    self.rebuild_and_store_codex_account_views(
+                        generation,
+                        scope,
+                        if fill_all { None } else { Some(missing.as_slice()) },
+                    )
+                    .await
+                },
+            )
             .await?;
-        for row in self
-            .list_codex_route_candidate_rows_by_names(&missing)
-            .await?
-        {
-            let settings = decode_codex_account_settings(&row.settings_json)?;
-            let proxy = resolve_provider_proxy_config_from_context(
-                &settings.proxy_mode,
-                settings.proxy_config_id.as_deref(),
-                &proxy_context,
-            )?;
-            let view = crate::request_cache::CachedCodexAccountView {
-                account_name: row.account_name.clone(),
-                installation_id: row.installation_id,
-                account_id: row.account_id,
-                generation,
-                status: row.status,
-                map_gpt53_codex_to_spark: settings.map_gpt53_codex_to_spark,
-                auth_refresh_enabled: settings.auth_refresh_enabled,
-                route_weight_tier: settings.route_weight_tier,
-                request_max_concurrency: settings.request_max_concurrency,
-                request_min_start_interval_ms: settings.request_min_start_interval_ms,
-                request_rpm_limit: settings.request_rpm_limit,
-                codex_image_generation_enabled: settings.codex_image_generation_enabled,
-                codex_image_generation_max_concurrency: settings
-                    .codex_image_generation_max_concurrency,
-                last_refresh_at_ms: row.last_refresh_at_ms,
-                last_error: row.last_error,
-                access_token: row.access_token,
-                proxy: cached_proxy_from_option(proxy),
-            };
-            let cache_key =
-                cache.account_view_key(core_store::PROVIDER_CODEX, &row.account_name, scope);
-            if let Err(err) = cache
-                .set_json(
-                    &cache_key,
-                    &view,
-                    cache.account_view_ttl(core_store::PROVIDER_CODEX, &row.account_name, scope),
+        merge_cached_views(&mut views_by_name, &filled.value.views, &missing);
+        let still_missing = missing
+            .iter()
+            .filter(|name| !views_by_name.contains_key(*name))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !still_missing.is_empty() {
+            let remainder = self
+                .rebuilds
+                .codex_account_views
+                .clone()
+                .run(
+                    account_view_coalesce_key(
+                        core_store::PROVIDER_CODEX,
+                        scope,
+                        generation,
+                        &still_missing,
+                        false,
+                    ),
+                    || async {
+                        self.rebuild_and_store_codex_account_views(
+                            generation,
+                            scope,
+                            Some(still_missing.as_slice()),
+                        )
+                        .await
+                    },
                 )
-                .await
-            {
-                tracing::warn!(
-                    key = %cache_key,
-                    error = %err,
-                    "request cache codex account view write failed"
-                );
-            }
-            views_by_name.insert(row.account_name, view);
+                .await?;
+            merge_cached_views(&mut views_by_name, &remainder.value.views, &still_missing);
         }
         Ok(views_by_name)
     }
@@ -832,7 +820,7 @@ impl PostgresControlRepository {
         if account_names.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let Some(cache) = self.request_cache.as_ref() else {
+        if self.request_cache.is_none() {
             let postgres_started = Instant::now();
             let proxy_context = self
                 .load_provider_proxy_resolution_context(core_store::PROVIDER_KIRO)
@@ -859,7 +847,7 @@ impl PostgresControlRepository {
             timing.account_view_loaded_count = views.len() as u64;
             timing.account_views_ms = timing.account_view_postgres_ms;
             return Ok(views);
-        };
+        }
 
         let generation_started = Instant::now();
         let generation = self
@@ -870,31 +858,41 @@ impl PostgresControlRepository {
             .generation_ms
             .saturating_add(timing.account_view_generation_ms);
         let scope = self.proxy_scope.cache_key_segment();
-        let cache_keys = account_names
-            .iter()
-            .map(|name| cache.account_view_key(core_store::PROVIDER_KIRO, name, scope))
-            .collect::<Vec<_>>();
         let mget_started = Instant::now();
-        let cached_values = match cache
-            .mget_json::<crate::request_cache::CachedKiroAccountView>(&cache_keys)
-            .await
-        {
-            Ok(values) => values,
-            Err(err) => {
-                tracing::warn!(error = %err, "request cache kiro account view batch read failed");
-                vec![None; account_names.len()]
-            },
+        let (mut views_by_name, missing) = {
+            let cache = self
+                .request_cache
+                .as_ref()
+                .context("request cache missing during kiro account view load")?;
+            let cache_keys = account_names
+                .iter()
+                .map(|name| cache.account_view_key(core_store::PROVIDER_KIRO, name, scope))
+                .collect::<Vec<_>>();
+            let cached_values = match cache
+                .mget_json::<crate::request_cache::CachedKiroAccountView>(&cache_keys)
+                .await
+            {
+                Ok(values) => values,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "request cache kiro account view batch read failed"
+                    );
+                    vec![None; account_names.len()]
+                },
+            };
+            let mut views_by_name = BTreeMap::new();
+            let mut missing = Vec::new();
+            for (account_name, cached) in account_names.iter().cloned().zip(cached_values) {
+                if let Some(view) = cached.filter(|view| view.generation == generation) {
+                    views_by_name.insert(account_name, view);
+                } else {
+                    missing.push(account_name);
+                }
+            }
+            (views_by_name, missing)
         };
         timing.account_view_mget_ms = elapsed_ms(mget_started);
-        let mut views_by_name = BTreeMap::new();
-        let mut missing = Vec::new();
-        for (account_name, cached) in account_names.iter().cloned().zip(cached_values) {
-            if let Some(view) = cached.filter(|view| view.generation == generation) {
-                views_by_name.insert(account_name, view);
-            } else {
-                missing.push(account_name);
-            }
-        }
         timing.account_view_missing_count = missing.len() as u64;
         if missing.is_empty() {
             timing.account_view_loaded_count = views_by_name.len() as u64;
@@ -903,50 +901,72 @@ impl PostgresControlRepository {
                 .saturating_add(timing.account_view_mget_ms);
             return Ok(views_by_name);
         }
-        let postgres_started = Instant::now();
-        let proxy_context = self
-            .load_provider_proxy_resolution_context(core_store::PROVIDER_KIRO)
+        let fill_all = missing.len() >= ACCOUNT_VIEW_STAMPEDE_FILL_ALL_THRESHOLD;
+        timing.account_view_fill_all = fill_all;
+        let coalesce_started = Instant::now();
+        let filled = self
+            .rebuilds
+            .kiro_account_views
+            .clone()
+            .run(
+                account_view_coalesce_key(
+                    core_store::PROVIDER_KIRO,
+                    scope,
+                    generation,
+                    &missing,
+                    fill_all,
+                ),
+                || async {
+                    self.rebuild_and_store_kiro_account_views(
+                        generation,
+                        scope,
+                        if fill_all { None } else { Some(missing.as_slice()) },
+                    )
+                    .await
+                },
+            )
             .await?;
-        let status_by_account = self
-            .list_kiro_cached_status_parts_rows_by_names(&missing)
-            .await?;
-        let rows = self
-            .list_kiro_route_candidate_rows_by_names(&missing)
-            .await?;
-        timing.account_view_postgres_ms = elapsed_ms(postgres_started);
-        let write_started = Instant::now();
-        for row in rows {
-            let view = build_cached_kiro_account_view(
-                &row,
-                status_by_account.get(&row.account_name).cloned(),
-                &proxy_context,
-                generation,
-            )?;
-            let cache_key =
-                cache.account_view_key(core_store::PROVIDER_KIRO, &view.account_name, scope);
-            if let Err(err) = cache
-                .set_json(
-                    &cache_key,
-                    &view,
-                    cache.account_view_ttl(core_store::PROVIDER_KIRO, &view.account_name, scope),
+        apply_account_view_fill_timing(timing, &filled, elapsed_ms(coalesce_started));
+        merge_cached_views(&mut views_by_name, &filled.value.views, &missing);
+        let still_missing = missing
+            .iter()
+            .filter(|name| !views_by_name.contains_key(*name))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !still_missing.is_empty() {
+            let remainder_started = Instant::now();
+            let remainder = self
+                .rebuilds
+                .kiro_account_views
+                .clone()
+                .run(
+                    account_view_coalesce_key(
+                        core_store::PROVIDER_KIRO,
+                        scope,
+                        generation,
+                        &still_missing,
+                        false,
+                    ),
+                    || async {
+                        self.rebuild_and_store_kiro_account_views(
+                            generation,
+                            scope,
+                            Some(still_missing.as_slice()),
+                        )
+                        .await
+                    },
                 )
-                .await
-            {
-                tracing::warn!(
-                    key = %cache_key,
-                    error = %err,
-                    "request cache kiro account view write failed"
-                );
-            }
-            views_by_name.insert(view.account_name.clone(), view);
+                .await?;
+            apply_account_view_fill_timing(timing, &remainder, elapsed_ms(remainder_started));
+            merge_cached_views(&mut views_by_name, &remainder.value.views, &still_missing);
         }
-        timing.account_view_cache_write_ms = elapsed_ms(write_started);
         timing.account_view_loaded_count = views_by_name.len() as u64;
         timing.account_views_ms = timing
             .account_view_generation_ms
             .saturating_add(timing.account_view_mget_ms)
             .saturating_add(timing.account_view_postgres_ms)
-            .saturating_add(timing.account_view_cache_write_ms);
+            .saturating_add(timing.account_view_cache_write_ms)
+            .saturating_add(timing.account_view_coalesce_wait_ms);
         Ok(views_by_name)
     }
 
@@ -1102,10 +1122,342 @@ impl PostgresControlRepository {
             .await;
         Ok(snapshot)
     }
+
+    async fn read_codex_request_snapshot_if_current(
+        &self,
+        key_id: &str,
+        generation: i64,
+    ) -> anyhow::Result<Option<crate::request_cache::CachedCodexRequestSnapshot>> {
+        let cache = self
+            .request_cache
+            .as_ref()
+            .context("request cache missing during codex snapshot read")?;
+        let cache_key = cache.request_snapshot_key(core_store::PROVIDER_CODEX, key_id);
+        match cache
+            .get_json::<crate::request_cache::CachedCodexRequestSnapshot>(&cache_key)
+            .await
+        {
+            Ok(Some(snapshot)) if snapshot.generation == generation => Ok(Some(snapshot)),
+            Ok(_) => Ok(None),
+            Err(err) => {
+                tracing::warn!(
+                    key = %cache_key,
+                    error = %err,
+                    "request cache codex snapshot read failed; rebuilding from postgres"
+                );
+                Ok(None)
+            },
+        }
+    }
+
+    async fn read_kiro_request_snapshot_if_current(
+        &self,
+        key_id: &str,
+        generation: i64,
+    ) -> anyhow::Result<Option<crate::request_cache::CachedKiroRequestSnapshot>> {
+        let cache = self
+            .request_cache
+            .as_ref()
+            .context("request cache missing during kiro snapshot read")?;
+        let cache_key = cache.request_snapshot_key(core_store::PROVIDER_KIRO, key_id);
+        match cache
+            .get_json::<crate::request_cache::CachedKiroRequestSnapshot>(&cache_key)
+            .await
+        {
+            Ok(Some(snapshot)) if snapshot.generation == generation => Ok(Some(snapshot)),
+            Ok(_) => Ok(None),
+            Err(err) => {
+                tracing::warn!(
+                    key = %cache_key,
+                    error = %err,
+                    "request cache kiro snapshot read failed; rebuilding from postgres"
+                );
+                Ok(None)
+            },
+        }
+    }
+
+    async fn rebuild_and_store_codex_request_snapshot(
+        &self,
+        key_id: &str,
+        generation: i64,
+    ) -> anyhow::Result<Option<crate::request_cache::CachedCodexRequestSnapshot>> {
+        let cache = self
+            .request_cache
+            .as_ref()
+            .context("request cache missing during codex snapshot rebuild")?;
+        let cache_key = cache.request_snapshot_key(core_store::PROVIDER_CODEX, key_id);
+        match cache
+            .get_json::<crate::request_cache::CachedCodexRequestSnapshot>(&cache_key)
+            .await
+        {
+            Ok(Some(snapshot)) if snapshot.generation == generation => return Ok(Some(snapshot)),
+            Ok(_) => {},
+            Err(err) => {
+                tracing::warn!(
+                    key = %cache_key,
+                    error = %err,
+                    "request cache codex snapshot re-read failed; rebuilding from postgres"
+                );
+            },
+        }
+        let snapshot = self
+            .build_codex_request_snapshot(key_id, generation)
+            .await?;
+        if let Some(snapshot_ref) = snapshot.as_ref() {
+            if let Err(err) = cache
+                .set_json(
+                    &cache_key,
+                    snapshot_ref,
+                    cache.request_snapshot_ttl(core_store::PROVIDER_CODEX, key_id),
+                )
+                .await
+            {
+                tracing::warn!(
+                    key = %cache_key,
+                    error = %err,
+                    "request cache codex snapshot write failed"
+                );
+            }
+        }
+        Ok(snapshot)
+    }
+
+    async fn rebuild_and_store_kiro_request_snapshot(
+        &self,
+        key_id: &str,
+        generation: i64,
+    ) -> anyhow::Result<Option<crate::request_cache::CachedKiroRequestSnapshot>> {
+        let cache = self
+            .request_cache
+            .as_ref()
+            .context("request cache missing during kiro snapshot rebuild")?;
+        let cache_key = cache.request_snapshot_key(core_store::PROVIDER_KIRO, key_id);
+        match cache
+            .get_json::<crate::request_cache::CachedKiroRequestSnapshot>(&cache_key)
+            .await
+        {
+            Ok(Some(snapshot)) if snapshot.generation == generation => return Ok(Some(snapshot)),
+            Ok(_) => {},
+            Err(err) => {
+                tracing::warn!(
+                    key = %cache_key,
+                    error = %err,
+                    "request cache kiro snapshot re-read failed; rebuilding from postgres"
+                );
+            },
+        }
+        let snapshot = self.build_kiro_request_snapshot(key_id, generation).await?;
+        if let Some(snapshot_ref) = snapshot.as_ref() {
+            if let Err(err) = cache
+                .set_json(
+                    &cache_key,
+                    snapshot_ref,
+                    cache.request_snapshot_ttl(core_store::PROVIDER_KIRO, key_id),
+                )
+                .await
+            {
+                tracing::warn!(
+                    key = %cache_key,
+                    error = %err,
+                    "request cache kiro snapshot write failed"
+                );
+            }
+        }
+        Ok(snapshot)
+    }
+
+    async fn rebuild_and_store_kiro_account_views(
+        &self,
+        generation: i64,
+        scope: &str,
+        account_names: Option<&[String]>,
+    ) -> anyhow::Result<CachedAccountViewFill<crate::request_cache::CachedKiroAccountView>> {
+        let cache = self
+            .request_cache
+            .as_ref()
+            .context("request cache missing during kiro account view rebuild")?;
+        let postgres_started = Instant::now();
+        let proxy_context = self
+            .load_provider_proxy_resolution_context(core_store::PROVIDER_KIRO)
+            .await?;
+        let (rows, status_by_account) = match account_names {
+            Some(names) => (
+                self.list_kiro_route_candidate_rows_by_names(names).await?,
+                self.list_kiro_cached_status_parts_rows_by_names(names)
+                    .await?,
+            ),
+            None => (
+                self.list_kiro_route_candidate_rows().await?,
+                self.list_kiro_cached_status_parts_rows().await?,
+            ),
+        };
+        let mut views = BTreeMap::new();
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let view = build_cached_kiro_account_view(
+                &row,
+                status_by_account.get(&row.account_name).cloned(),
+                &proxy_context,
+                generation,
+            )?;
+            let cache_key =
+                cache.account_view_key(core_store::PROVIDER_KIRO, &view.account_name, scope);
+            let ttl = cache.account_view_ttl(core_store::PROVIDER_KIRO, &view.account_name, scope);
+            entries.push((cache_key, view.clone(), ttl));
+            views.insert(view.account_name.clone(), view);
+        }
+        let postgres_ms = elapsed_ms(postgres_started);
+        let write_started = Instant::now();
+        if let Err(err) = cache.set_json_many(&entries).await {
+            tracing::warn!(
+                error = %err,
+                count = entries.len(),
+                "request cache kiro account view batch write failed"
+            );
+        }
+        Ok(CachedAccountViewFill {
+            views: Arc::new(views),
+            postgres_ms,
+            write_ms: elapsed_ms(write_started),
+        })
+    }
+
+    async fn rebuild_and_store_codex_account_views(
+        &self,
+        generation: i64,
+        scope: &str,
+        account_names: Option<&[String]>,
+    ) -> anyhow::Result<CachedAccountViewFill<crate::request_cache::CachedCodexAccountView>> {
+        let cache = self
+            .request_cache
+            .as_ref()
+            .context("request cache missing during codex account view rebuild")?;
+        let postgres_started = Instant::now();
+        let proxy_context = self
+            .load_provider_proxy_resolution_context(core_store::PROVIDER_CODEX)
+            .await?;
+        let rows = match account_names {
+            Some(names) => self.list_codex_route_candidate_rows_by_names(names).await?,
+            None => self.list_codex_route_candidate_rows().await?,
+        };
+        let mut views = BTreeMap::new();
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let view = cached_codex_account_view_from_row(&row, generation, &proxy_context)?;
+            let cache_key =
+                cache.account_view_key(core_store::PROVIDER_CODEX, &view.account_name, scope);
+            let ttl = cache.account_view_ttl(core_store::PROVIDER_CODEX, &view.account_name, scope);
+            entries.push((cache_key, view.clone(), ttl));
+            views.insert(view.account_name.clone(), view);
+        }
+        let postgres_ms = elapsed_ms(postgres_started);
+        let write_started = Instant::now();
+        if let Err(err) = cache.set_json_many(&entries).await {
+            tracing::warn!(
+                error = %err,
+                count = entries.len(),
+                "request cache codex account view batch write failed"
+            );
+        }
+        Ok(CachedAccountViewFill {
+            views: Arc::new(views),
+            postgres_ms,
+            write_ms: elapsed_ms(write_started),
+        })
+    }
 }
 
 fn elapsed_ms(started: Instant) -> i64 {
     started.elapsed().as_millis().min(i64::MAX as u128) as i64
+}
+
+fn account_view_coalesce_key(
+    provider: &str,
+    scope: &str,
+    generation: i64,
+    missing: &[String],
+    fill_all: bool,
+) -> String {
+    if fill_all {
+        return format!("{provider}:acct-fill:{scope}:{generation}:all");
+    }
+    let mut names = missing.to_vec();
+    names.sort();
+    names.dedup();
+    let mut hasher = Sha256::new();
+    for name in &names {
+        hasher.update(name.as_bytes());
+        hasher.update([0xff]);
+    }
+    format!("{provider}:acct-fill:{scope}:{generation}:{:x}", hasher.finalize())
+}
+
+fn merge_cached_views<V: Clone>(
+    views_by_name: &mut BTreeMap<String, V>,
+    filled: &BTreeMap<String, V>,
+    wanted: &[String],
+) {
+    for name in wanted {
+        if views_by_name.contains_key(name) {
+            continue;
+        }
+        if let Some(view) = filled.get(name) {
+            views_by_name.insert(name.clone(), view.clone());
+        }
+    }
+}
+
+fn apply_account_view_fill_timing<V>(
+    timing: &mut KiroRouteResolveTiming,
+    filled: &Coalesced<CachedAccountViewFill<V>>,
+    elapsed_ms_total: i64,
+) {
+    if filled.joined {
+        timing.account_view_coalesced = true;
+        timing.account_view_coalesce_wait_ms = timing
+            .account_view_coalesce_wait_ms
+            .saturating_add(elapsed_ms_total);
+    } else {
+        timing.account_view_postgres_ms = timing
+            .account_view_postgres_ms
+            .saturating_add(filled.value.postgres_ms);
+        timing.account_view_cache_write_ms = timing
+            .account_view_cache_write_ms
+            .saturating_add(filled.value.write_ms);
+    }
+}
+
+fn cached_codex_account_view_from_row(
+    row: &CodexRouteCandidateRow,
+    generation: i64,
+    proxy_context: &ProviderProxyResolutionContext,
+) -> anyhow::Result<crate::request_cache::CachedCodexAccountView> {
+    let settings = decode_codex_account_settings(&row.settings_json)?;
+    let proxy = resolve_provider_proxy_config_from_context(
+        &settings.proxy_mode,
+        settings.proxy_config_id.as_deref(),
+        proxy_context,
+    )?;
+    Ok(crate::request_cache::CachedCodexAccountView {
+        account_name: row.account_name.clone(),
+        installation_id: row.installation_id.clone(),
+        account_id: row.account_id.clone(),
+        generation,
+        status: row.status.clone(),
+        map_gpt53_codex_to_spark: settings.map_gpt53_codex_to_spark,
+        auth_refresh_enabled: settings.auth_refresh_enabled,
+        route_weight_tier: settings.route_weight_tier.clone(),
+        request_max_concurrency: settings.request_max_concurrency,
+        request_min_start_interval_ms: settings.request_min_start_interval_ms,
+        request_rpm_limit: settings.request_rpm_limit,
+        codex_image_generation_enabled: settings.codex_image_generation_enabled,
+        codex_image_generation_max_concurrency: settings.codex_image_generation_max_concurrency,
+        last_refresh_at_ms: row.last_refresh_at_ms,
+        last_error: row.last_error.clone(),
+        access_token: row.access_token.clone(),
+        proxy: cached_proxy_from_option(proxy),
+    })
 }
 
 fn apply_kiro_status_update_to_cached_view(
@@ -1130,8 +1482,37 @@ mod tests {
         AdminKiroBalanceView, AdminKiroCacheView, AdminKiroStatusCacheUpdate,
     };
 
-    use super::apply_kiro_status_update_to_cached_view;
+    use super::{account_view_coalesce_key, apply_kiro_status_update_to_cached_view};
     use crate::request_cache::CachedKiroAccountView;
+
+    #[test]
+    fn account_view_coalesce_key_uses_generation_for_fill_all() {
+        assert_eq!(
+            account_view_coalesce_key("kiro", "core", 9, &["b".to_string(), "a".to_string()], true),
+            "kiro:acct-fill:core:9:all"
+        );
+    }
+
+    #[test]
+    fn account_view_coalesce_key_is_stable_for_unsorted_names() {
+        let left = account_view_coalesce_key(
+            "kiro",
+            "core",
+            3,
+            &["b".to_string(), "a".to_string()],
+            false,
+        );
+        let right = account_view_coalesce_key(
+            "kiro",
+            "core",
+            3,
+            &["a".to_string(), "b".to_string()],
+            false,
+        );
+        assert_eq!(left, right);
+        assert!(left.starts_with("kiro:acct-fill:core:3:"));
+        assert_ne!(left, account_view_coalesce_key("kiro", "core", 3, &["a".to_string()], false));
+    }
 
     #[test]
     fn kiro_status_write_through_preserves_route_fields() {

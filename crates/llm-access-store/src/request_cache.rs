@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use llm_access_core::store::{
@@ -30,6 +30,7 @@ const USAGE_CATALOG_LOOKUP_TTL: Duration = Duration::from_secs(15 * 60);
 #[cfg(feature = "duckdb-runtime")]
 const USAGE_CATALOG_EVENT_LOCATOR_TTL: Duration = Duration::from_secs(30 * 60);
 const NEGATIVE_AUTH_TTL: Duration = Duration::from_secs(5 * 60);
+const SET_PIPELINE_CHUNK: usize = 128;
 
 const fn default_true() -> bool {
     true
@@ -79,6 +80,7 @@ pub struct RequestCacheConfig {
 #[derive(Debug, Clone)]
 pub(crate) struct RequestCache {
     client: redis::Client,
+    connection: Arc<tokio::sync::OnceCell<redis::aio::ConnectionManager>>,
     key_prefix: String,
 }
 
@@ -484,6 +486,7 @@ impl RequestCache {
             .with_context(|| format!("open request cache redis client `{}`", config.url))?;
         Ok(Self {
             client,
+            connection: Arc::new(tokio::sync::OnceCell::new()),
             key_prefix: config.key_prefix,
         })
     }
@@ -780,6 +783,35 @@ impl RequestCache {
         Ok(())
     }
 
+    pub(crate) async fn set_json_many<T>(
+        &self,
+        entries: &[(String, T, Duration)],
+    ) -> anyhow::Result<()>
+    where
+        T: Serialize,
+    {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.connection().await?;
+        for chunk in entries.chunks(SET_PIPELINE_CHUNK) {
+            let mut pipe = redis::pipe();
+            for (key, value, ttl) in chunk {
+                let payload = serde_json::to_string(value).context("encode request cache json")?;
+                pipe.cmd("SET")
+                    .arg(key)
+                    .arg(payload)
+                    .arg("EX")
+                    .arg(duration_to_redis_secs(*ttl))
+                    .ignore();
+            }
+            pipe.exec_async(&mut conn)
+                .await
+                .context("redis pipelined SET request cache json")?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn delete(&self, key: &str) -> anyhow::Result<()> {
         let mut conn = self.connection().await?;
         let _: usize = conn
@@ -878,11 +910,16 @@ impl RequestCache {
             .with_context(|| format!("redis INCR `{key}`"))
     }
 
-    async fn connection(&self) -> anyhow::Result<redis::aio::MultiplexedConnection> {
-        self.client
-            .get_multiplexed_async_connection()
+    async fn connection(&self) -> anyhow::Result<redis::aio::ConnectionManager> {
+        self.connection
+            .get_or_try_init(|| async {
+                self.client
+                    .get_connection_manager()
+                    .await
+                    .context("connect request cache redis")
+            })
             .await
-            .context("connect request cache redis")
+            .cloned()
     }
 
     #[cfg(feature = "duckdb-runtime")]
@@ -1014,6 +1051,19 @@ mod tests {
 
         assert!(decoded.codex_fast_enabled);
         assert!(!decoded.codex_strict_session_rejection_enabled);
+    }
+
+    #[tokio::test]
+    async fn set_json_many_empty_skips_redis() {
+        let cache = super::RequestCache::new(super::RequestCacheConfig {
+            url: "redis://127.0.0.1:6379/0".to_string(),
+            key_prefix: "llma:test".to_string(),
+        })
+        .expect("build request cache");
+        cache
+            .set_json_many::<serde_json::Value>(&[])
+            .await
+            .expect("empty pipeline must not connect");
     }
 
     #[test]

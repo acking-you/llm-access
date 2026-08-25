@@ -30,6 +30,7 @@ use crate::request_cache::{RequestCache, RequestCacheConfig};
 mod account_usage;
 mod anthropic_upstream;
 mod cache;
+mod cache_coalesce;
 mod cache_convert;
 mod codex_account;
 mod codex_reset_credit;
@@ -362,7 +363,32 @@ pub struct PostgresControlRepository {
     client: SqlxClient,
     codex_status_cache: Arc<RwLock<Option<CachedCodexRateLimitStatus>>>,
     request_cache: Option<RequestCache>,
+    rebuilds: RequestCacheRebuilds,
     proxy_scope: ProxyConfigScope,
+}
+
+struct RequestCacheRebuilds {
+    kiro_snapshots:
+        cache_coalesce::Singleflight<Option<crate::request_cache::CachedKiroRequestSnapshot>>,
+    kiro_account_views: cache_coalesce::Singleflight<
+        cache_coalesce::CachedAccountViewFill<crate::request_cache::CachedKiroAccountView>,
+    >,
+    codex_snapshots:
+        cache_coalesce::Singleflight<Option<crate::request_cache::CachedCodexRequestSnapshot>>,
+    codex_account_views: cache_coalesce::Singleflight<
+        cache_coalesce::CachedAccountViewFill<crate::request_cache::CachedCodexAccountView>,
+    >,
+}
+
+impl RequestCacheRebuilds {
+    fn new() -> Self {
+        Self {
+            kiro_snapshots: cache_coalesce::Singleflight::new(),
+            kiro_account_views: cache_coalesce::Singleflight::new(),
+            codex_snapshots: cache_coalesce::Singleflight::new(),
+            codex_account_views: cache_coalesce::Singleflight::new(),
+        }
+    }
 }
 
 /// Proxy attribution resolved for one consumed usage event.
@@ -656,6 +682,7 @@ impl PostgresControlRepository {
             client,
             codex_status_cache: Arc::new(RwLock::new(None)),
             request_cache,
+            rebuilds: RequestCacheRebuilds::new(),
             proxy_scope,
         })
     }
