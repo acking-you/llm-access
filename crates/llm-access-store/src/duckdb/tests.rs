@@ -68,8 +68,13 @@ fn test_usage_event() -> UsageEvent {
             request_body_read_ms: Some(3),
             request_json_parse_ms: Some(4),
             pre_handler_ms: Some(7),
+            route_resolve_ms: Some(50),
+            route_snapshot_ms: Some(8),
+            route_account_views_ms: Some(41),
+            rpm_normalize_ms: Some(1),
             first_sse_write_ms: Some(33),
             stream_finish_ms: Some(44),
+            ..UsageTiming::default()
         },
         stream: UsageStreamDetails {
             stream_completed_cleanly: Some(true),
@@ -301,6 +306,10 @@ fn usage_insert_sql_targets_all_fact_columns_without_runtime_joins() {
         "credit_usage",
         "usage_missing",
         "credit_usage_missing",
+        "route_resolve_ms",
+        "route_snapshot_ms",
+        "route_account_views_ms",
+        "rpm_normalize_ms",
     ] {
         assert!(sql.contains(column), "missing column {column}");
     }

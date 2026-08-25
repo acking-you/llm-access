@@ -126,6 +126,14 @@ pub struct UsageEventRow {
     pub request_json_parse_ms: Option<i64>,
     /// Time until provider handler parsed the request.
     pub pre_handler_ms: Option<i64>,
+    /// Time spent resolving route candidates before scheduler wait.
+    pub route_resolve_ms: Option<i64>,
+    /// Time spent loading the key request snapshot during route resolve.
+    pub route_snapshot_ms: Option<i64>,
+    /// Time spent loading account views during route resolve.
+    pub route_account_views_ms: Option<i64>,
+    /// Time spent normalizing per-identity RPM limits.
+    pub rpm_normalize_ms: Option<i64>,
     /// Time until first downstream SSE write.
     pub first_sse_write_ms: Option<i64>,
     /// Time until stream finish.
@@ -255,6 +263,10 @@ impl UsageEventRow {
             request_body_read_ms: event.timing.request_body_read_ms,
             request_json_parse_ms: event.timing.request_json_parse_ms,
             pre_handler_ms: event.timing.pre_handler_ms,
+            route_resolve_ms: event.timing.route_resolve_ms,
+            route_snapshot_ms: event.timing.route_snapshot_ms,
+            route_account_views_ms: event.timing.route_account_views_ms,
+            rpm_normalize_ms: event.timing.rpm_normalize_ms,
             first_sse_write_ms: event.timing.first_sse_write_ms,
             stream_finish_ms: event.timing.stream_finish_ms,
             stream_completed_cleanly: event.stream.stream_completed_cleanly,
@@ -368,7 +380,8 @@ pub fn insert_usage_event_sql() -> &'static str {
         proxy_source_at_event, proxy_config_id_at_event, proxy_config_name_at_event,
         proxy_url_at_event, error_class, session_blocked, error_message,
         response_image_count, upstream_request_method, upstream_request_url,
-        upstream_request_headers_json
+        upstream_request_headers_json, route_resolve_ms, route_snapshot_ms,
+        route_account_views_ms, rpm_normalize_ms
      ) VALUES (
         ?1, ?2, ?3, ?4, to_timestamp(?4 / 1000.0),
         CAST(to_timestamp(?4 / 1000.0) AS DATE),
@@ -377,7 +390,7 @@ pub fn insert_usage_event_sql() -> &'static str {
         ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31,
         ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46,
         ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56, ?57, ?58, ?59, ?60, ?61,
-        ?62, ?63, ?64
+        ?62, ?63, ?64, ?65, ?66, ?67, ?68
      )
      ON CONFLICT DO NOTHING"
 }

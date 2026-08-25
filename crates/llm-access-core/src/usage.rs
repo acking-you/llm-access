@@ -26,6 +26,18 @@ pub struct UsageTiming {
     pub request_json_parse_ms: Option<i64>,
     /// Time from route entry until the provider handler has parsed the request.
     pub pre_handler_ms: Option<i64>,
+    /// Time spent resolving provider route candidates before scheduler wait.
+    #[serde(default)]
+    pub route_resolve_ms: Option<i64>,
+    /// Time spent loading the key request snapshot during route resolve.
+    #[serde(default)]
+    pub route_snapshot_ms: Option<i64>,
+    /// Time spent loading account views during route resolve.
+    #[serde(default)]
+    pub route_account_views_ms: Option<i64>,
+    /// Time spent normalizing per-identity RPM limits after candidate load.
+    #[serde(default)]
+    pub rpm_normalize_ms: Option<i64>,
     /// Time from route entry until first downstream SSE write in milliseconds.
     pub first_sse_write_ms: Option<i64>,
     /// Time from route entry until stream finish in milliseconds.

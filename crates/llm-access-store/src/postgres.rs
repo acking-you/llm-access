@@ -1657,16 +1657,17 @@ mod tests {
             .await
             .expect("authenticate kiro key")
             .expect("kiro key must exist");
-        let routes = repo
+        let report = repo
             .resolve_kiro_route_candidates(&key)
             .await
             .expect("resolve kiro route candidates");
 
-        assert_eq!(routes.len(), 1);
-        assert_eq!(routes[0].account_name, "kiro-a");
-        assert!(!routes[0]
+        assert_eq!(report.routes.len(), 1);
+        assert_eq!(report.routes[0].account_name, "kiro-a");
+        assert!(!report.routes[0]
             .model_group_preferred_account_names
             .contains_key("claude-sonnet-4"));
+        assert_eq!(report.timing.candidate_count, 1);
     }
 
     #[tokio::test]

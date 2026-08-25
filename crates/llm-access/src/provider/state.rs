@@ -10,9 +10,9 @@ use axum::{
 };
 use llm_access_core::store::{
     AdminConfigStore, AdminKeyStore, AdminKiroStatusCacheUpdate, AuthenticatedKey, ControlStore,
-    EmptyAdminConfigStore, EmptyAdminKeyStore, ProviderAnthropicUpstreamRoute,
-    ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute,
-    ProviderProxyConfig, ProviderRouteStore,
+    EmptyAdminConfigStore, EmptyAdminKeyStore, KiroRouteResolveReport,
+    ProviderAnthropicUpstreamRoute, ProviderCodexAuthUpdate, ProviderCodexRoute,
+    ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderProxyConfig, ProviderRouteStore,
 };
 use llm_access_kiro::{
     cache_sim::{KiroCacheRuntimeStats, KiroCacheSimulationConfig, KiroCacheSimulator},
@@ -324,14 +324,16 @@ impl ProviderRouteStore for ForcedProxyRouteStore {
     async fn resolve_kiro_route_candidates(
         &self,
         key: &AuthenticatedKey,
-    ) -> anyhow::Result<Vec<ProviderKiroRoute>> {
-        Ok(self
-            .inner
-            .resolve_kiro_route_candidates(key)
-            .await?
-            .into_iter()
-            .map(|route| self.force_kiro_proxy(route))
-            .collect())
+    ) -> anyhow::Result<KiroRouteResolveReport> {
+        let report = self.inner.resolve_kiro_route_candidates(key).await?;
+        Ok(KiroRouteResolveReport {
+            routes: report
+                .routes
+                .into_iter()
+                .map(|route| self.force_kiro_proxy(route))
+                .collect(),
+            timing: report.timing,
+        })
     }
 
     async fn resolve_anthropic_upstream_route_candidates(

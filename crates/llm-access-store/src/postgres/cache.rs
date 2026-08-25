@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, time::Instant};
 
 use llm_access_core::store::{
     self as core_store, AdminKiroStatusCacheUpdate, AdminProxyBinding, AdminProxyConfig,
-    AuthenticatedKey, CodexRateLimitStatus,
+    AuthenticatedKey, CodexRateLimitStatus, KiroRouteResolveTiming,
 };
 
 use super::{
@@ -397,21 +397,40 @@ impl PostgresControlRepository {
     pub(super) async fn load_kiro_request_snapshot_cached(
         &self,
         key_id: &str,
+        timing: &mut KiroRouteResolveTiming,
     ) -> anyhow::Result<Option<crate::request_cache::CachedKiroRequestSnapshot>> {
         let Some(cache) = self.request_cache.as_ref() else {
-            return self.build_kiro_request_snapshot(key_id, 0).await;
+            let rebuild_started = Instant::now();
+            let snapshot = self.build_kiro_request_snapshot(key_id, 0).await?;
+            timing.snapshot_rebuild_ms = elapsed_ms(rebuild_started);
+            timing.snapshot_cache_hit = false;
+            timing.snapshot_ms = timing.snapshot_rebuild_ms;
+            return Ok(snapshot);
         };
+        let generation_started = Instant::now();
         let generation = self
             .current_dispatch_generation(core_store::PROVIDER_KIRO)
             .await;
+        timing.generation_ms = timing
+            .generation_ms
+            .saturating_add(elapsed_ms(generation_started));
         let cache_key = cache.request_snapshot_key(core_store::PROVIDER_KIRO, key_id);
+        let get_started = Instant::now();
         match cache
             .get_json::<crate::request_cache::CachedKiroRequestSnapshot>(&cache_key)
             .await
         {
-            Ok(Some(snapshot)) if snapshot.generation == generation => return Ok(Some(snapshot)),
-            Ok(_) => {},
+            Ok(Some(snapshot)) if snapshot.generation == generation => {
+                timing.snapshot_cache_get_ms = elapsed_ms(get_started);
+                timing.snapshot_cache_hit = true;
+                timing.snapshot_ms = timing.snapshot_cache_get_ms;
+                return Ok(Some(snapshot));
+            },
+            Ok(_) => {
+                timing.snapshot_cache_get_ms = elapsed_ms(get_started);
+            },
             Err(err) => {
+                timing.snapshot_cache_get_ms = elapsed_ms(get_started);
                 tracing::warn!(
                     key = %cache_key,
                     error = %err,
@@ -419,8 +438,11 @@ impl PostgresControlRepository {
                 );
             },
         }
+        let rebuild_started = Instant::now();
         let snapshot = self.build_kiro_request_snapshot(key_id, generation).await?;
+        timing.snapshot_rebuild_ms = elapsed_ms(rebuild_started);
         if let Some(snapshot_ref) = snapshot.as_ref() {
+            let set_started = Instant::now();
             if let Err(err) = cache
                 .set_json(
                     &cache_key,
@@ -435,7 +457,13 @@ impl PostgresControlRepository {
                     "request cache kiro snapshot write failed"
                 );
             }
+            timing.snapshot_cache_set_ms = elapsed_ms(set_started);
         }
+        timing.snapshot_cache_hit = false;
+        timing.snapshot_ms = timing
+            .snapshot_cache_get_ms
+            .saturating_add(timing.snapshot_rebuild_ms)
+            .saturating_add(timing.snapshot_cache_set_ms);
         Ok(snapshot)
     }
 
@@ -798,18 +826,21 @@ impl PostgresControlRepository {
     pub(super) async fn load_kiro_account_views_cached(
         &self,
         account_names: &[String],
+        timing: &mut KiroRouteResolveTiming,
     ) -> anyhow::Result<BTreeMap<String, crate::request_cache::CachedKiroAccountView>> {
+        timing.account_view_selected_count = account_names.len() as u64;
         if account_names.is_empty() {
             return Ok(BTreeMap::new());
         }
         let Some(cache) = self.request_cache.as_ref() else {
+            let postgres_started = Instant::now();
             let proxy_context = self
                 .load_provider_proxy_resolution_context(core_store::PROVIDER_KIRO)
                 .await?;
             let status_by_account = self
                 .list_kiro_cached_status_parts_rows_by_names(account_names)
                 .await?;
-            return self
+            let views = self
                 .list_kiro_route_candidate_rows_by_names(account_names)
                 .await?
                 .into_iter()
@@ -822,17 +853,28 @@ impl PostgresControlRepository {
                     )
                 })
                 .map(|result| result.map(|view| (view.account_name.clone(), view)))
-                .collect();
+                .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
+            timing.account_view_postgres_ms = elapsed_ms(postgres_started);
+            timing.account_view_missing_count = account_names.len() as u64;
+            timing.account_view_loaded_count = views.len() as u64;
+            timing.account_views_ms = timing.account_view_postgres_ms;
+            return Ok(views);
         };
 
+        let generation_started = Instant::now();
         let generation = self
             .current_dispatch_generation(core_store::PROVIDER_KIRO)
             .await;
+        timing.account_view_generation_ms = elapsed_ms(generation_started);
+        timing.generation_ms = timing
+            .generation_ms
+            .saturating_add(timing.account_view_generation_ms);
         let scope = self.proxy_scope.cache_key_segment();
         let cache_keys = account_names
             .iter()
             .map(|name| cache.account_view_key(core_store::PROVIDER_KIRO, name, scope))
             .collect::<Vec<_>>();
+        let mget_started = Instant::now();
         let cached_values = match cache
             .mget_json::<crate::request_cache::CachedKiroAccountView>(&cache_keys)
             .await
@@ -843,6 +885,7 @@ impl PostgresControlRepository {
                 vec![None; account_names.len()]
             },
         };
+        timing.account_view_mget_ms = elapsed_ms(mget_started);
         let mut views_by_name = BTreeMap::new();
         let mut missing = Vec::new();
         for (account_name, cached) in account_names.iter().cloned().zip(cached_values) {
@@ -852,19 +895,27 @@ impl PostgresControlRepository {
                 missing.push(account_name);
             }
         }
+        timing.account_view_missing_count = missing.len() as u64;
         if missing.is_empty() {
+            timing.account_view_loaded_count = views_by_name.len() as u64;
+            timing.account_views_ms = timing
+                .account_view_generation_ms
+                .saturating_add(timing.account_view_mget_ms);
             return Ok(views_by_name);
         }
+        let postgres_started = Instant::now();
         let proxy_context = self
             .load_provider_proxy_resolution_context(core_store::PROVIDER_KIRO)
             .await?;
         let status_by_account = self
             .list_kiro_cached_status_parts_rows_by_names(&missing)
             .await?;
-        for row in self
+        let rows = self
             .list_kiro_route_candidate_rows_by_names(&missing)
-            .await?
-        {
+            .await?;
+        timing.account_view_postgres_ms = elapsed_ms(postgres_started);
+        let write_started = Instant::now();
+        for row in rows {
             let view = build_cached_kiro_account_view(
                 &row,
                 status_by_account.get(&row.account_name).cloned(),
@@ -889,6 +940,13 @@ impl PostgresControlRepository {
             }
             views_by_name.insert(view.account_name.clone(), view);
         }
+        timing.account_view_cache_write_ms = elapsed_ms(write_started);
+        timing.account_view_loaded_count = views_by_name.len() as u64;
+        timing.account_views_ms = timing
+            .account_view_generation_ms
+            .saturating_add(timing.account_view_mget_ms)
+            .saturating_add(timing.account_view_postgres_ms)
+            .saturating_add(timing.account_view_cache_write_ms);
         Ok(views_by_name)
     }
 
@@ -1044,6 +1102,10 @@ impl PostgresControlRepository {
             .await;
         Ok(snapshot)
     }
+}
+
+fn elapsed_ms(started: Instant) -> i64 {
+    started.elapsed().as_millis().min(i64::MAX as u128) as i64
 }
 
 fn apply_kiro_status_update_to_cached_view(

@@ -121,6 +121,10 @@ pub fn compact_copy_usage_events_sql(columns: &HashSet<String>) -> String {
             "upstream_request_headers_json",
             "CAST(NULL AS VARCHAR)",
         ),
+        compact_source_column_expr(columns, "route_resolve_ms", "CAST(NULL AS INTEGER)"),
+        compact_source_column_expr(columns, "route_snapshot_ms", "CAST(NULL AS INTEGER)"),
+        compact_source_column_expr(columns, "route_account_views_ms", "CAST(NULL AS INTEGER)"),
+        compact_source_column_expr(columns, "rpm_normalize_ms", "CAST(NULL AS INTEGER)"),
     ]
     .join(",\n        ");
 
@@ -145,7 +149,8 @@ pub fn compact_copy_usage_events_sql(columns: &HashSet<String>) -> String {
         proxy_source_at_event, proxy_config_id_at_event, proxy_config_name_at_event,
         proxy_url_at_event, error_class, session_blocked, error_message,
         response_image_count, upstream_request_method, upstream_request_url,
-        upstream_request_headers_json
+        upstream_request_headers_json, route_resolve_ms, route_snapshot_ms,
+        route_account_views_ms, rpm_normalize_ms
     )
     SELECT
         {select}
@@ -330,6 +335,10 @@ fn usage_event_summary_select_exprs(columns: &HashSet<String>) -> Vec<String> {
     exprs.push("CAST(NULL AS VARCHAR) AS last_message_content".to_string());
     exprs.push(usage_event_column_expr(columns, "error_message", "CAST(NULL AS VARCHAR)"));
     exprs.push(usage_event_column_expr(columns, "response_image_count", "CAST(NULL AS BIGINT)"));
+    exprs.push(usage_event_column_expr(columns, "route_resolve_ms", "CAST(NULL AS INTEGER)"));
+    exprs.push(usage_event_column_expr(columns, "route_snapshot_ms", "CAST(NULL AS INTEGER)"));
+    exprs.push(usage_event_column_expr(columns, "route_account_views_ms", "CAST(NULL AS INTEGER)"));
+    exprs.push(usage_event_column_expr(columns, "rpm_normalize_ms", "CAST(NULL AS INTEGER)"));
     exprs
 }
 #[cfg(feature = "duckdb-runtime")]
@@ -402,6 +411,10 @@ fn usage_event_detail_select_exprs(
         "CAST(NULL AS VARCHAR)",
     ));
     exprs.push(usage_event_column_expr(columns, "response_image_count", "CAST(NULL AS BIGINT)"));
+    exprs.push(usage_event_column_expr(columns, "route_resolve_ms", "CAST(NULL AS INTEGER)"));
+    exprs.push(usage_event_column_expr(columns, "route_snapshot_ms", "CAST(NULL AS INTEGER)"));
+    exprs.push(usage_event_column_expr(columns, "route_account_views_ms", "CAST(NULL AS INTEGER)"));
+    exprs.push(usage_event_column_expr(columns, "rpm_normalize_ms", "CAST(NULL AS INTEGER)"));
     exprs
 }
 #[cfg(feature = "duckdb-runtime")]

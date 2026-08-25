@@ -1,7 +1,10 @@
 //! Provider route-candidate reads, account-name resolution, and the
 //! `ProviderRouteStore` impl.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -9,10 +12,10 @@ use llm_access_core::{
     provider::RouteStrategy,
     store::{
         self as core_store, AdminCodexAccountStore, AdminKiroAccountStore, AdminKiroBalanceView,
-        AdminKiroCacheView, AdminKiroStatusCacheUpdate, AuthenticatedKey,
-        ProviderAnthropicUpstreamResolution, ProviderAnthropicUpstreamRoute,
-        ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute,
-        ProviderRouteStore,
+        AdminKiroCacheView, AdminKiroStatusCacheUpdate, AuthenticatedKey, KiroRouteResolveReport,
+        KiroRouteResolveTiming, ProviderAnthropicUpstreamResolution,
+        ProviderAnthropicUpstreamRoute, ProviderCodexAuthUpdate, ProviderCodexRoute,
+        ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderRouteStore,
     },
 };
 
@@ -30,6 +33,10 @@ use super::{
     PostgresControlRepository, ProviderProxyResolutionContext,
 };
 use crate::records::{KeyRouteConfig, RuntimeConfigRecord};
+
+fn elapsed_ms(started: Instant) -> i64 {
+    started.elapsed().as_millis().min(i64::MAX as u128) as i64
+}
 
 impl PostgresControlRepository {
     pub(super) async fn list_codex_route_candidate_rows(
@@ -705,6 +712,7 @@ impl ProviderRouteStore for PostgresControlRepository {
         Ok(self
             .resolve_kiro_route_candidates(key)
             .await?
+            .routes
             .into_iter()
             .next())
     }
@@ -712,12 +720,25 @@ impl ProviderRouteStore for PostgresControlRepository {
     async fn resolve_kiro_route_candidates(
         &self,
         key: &AuthenticatedKey,
-    ) -> anyhow::Result<Vec<ProviderKiroRoute>> {
-        let Some(snapshot) = self.load_kiro_request_snapshot_cached(&key.key_id).await? else {
-            return Ok(Vec::new());
+    ) -> anyhow::Result<KiroRouteResolveReport> {
+        let total_started = Instant::now();
+        let mut timing = KiroRouteResolveTiming::default();
+        let Some(snapshot) = self
+            .load_kiro_request_snapshot_cached(&key.key_id, &mut timing)
+            .await?
+        else {
+            timing.total_ms = elapsed_ms(total_started);
+            return Ok(KiroRouteResolveReport {
+                routes: Vec::new(),
+                timing,
+            });
         };
         if snapshot.key.provider_type != core_store::PROVIDER_KIRO {
-            return Ok(Vec::new());
+            timing.total_ms = elapsed_ms(total_started);
+            return Ok(KiroRouteResolveReport {
+                routes: Vec::new(),
+                timing,
+            });
         }
         let route_strategy_at_event = match snapshot.route_strategy.as_str() {
             "fixed" => RouteStrategy::Fixed,
@@ -725,8 +746,9 @@ impl ProviderRouteStore for PostgresControlRepository {
         };
         let account_group_id_at_event = snapshot.account_group_id_at_event.clone();
         let views_by_name = self
-            .load_kiro_account_views_cached(&snapshot.selected_account_names)
+            .load_kiro_account_views_cached(&snapshot.selected_account_names, &mut timing)
             .await?;
+        let filter_started = Instant::now();
         let mut routes = Vec::new();
         for account_name in snapshot.selected_account_names {
             let Some(view) = views_by_name.get(&account_name).cloned() else {
@@ -811,7 +833,13 @@ impl ProviderRouteStore for PostgresControlRepository {
                 manual_usage_limit: view.manual_usage_limit,
             });
         }
-        Ok(routes)
+        timing.filter_build_ms = elapsed_ms(filter_started);
+        timing.candidate_count = routes.len() as u64;
+        timing.total_ms = elapsed_ms(total_started);
+        Ok(KiroRouteResolveReport {
+            routes,
+            timing,
+        })
     }
 
     async fn resolve_anthropic_upstream_route_candidates(
@@ -828,7 +856,10 @@ impl ProviderRouteStore for PostgresControlRepository {
         &self,
         key: &AuthenticatedKey,
     ) -> anyhow::Result<ProviderAnthropicUpstreamResolution> {
-        let Some(snapshot) = self.load_kiro_request_snapshot_cached(&key.key_id).await? else {
+        let Some(snapshot) = self
+            .load_kiro_request_snapshot_cached(&key.key_id, &mut KiroRouteResolveTiming::default())
+            .await?
+        else {
             return Ok(ProviderAnthropicUpstreamResolution::disabled());
         };
         if snapshot.key.provider_type != core_store::PROVIDER_KIRO {
@@ -919,7 +950,10 @@ impl ProviderRouteStore for PostgresControlRepository {
         &self,
         key: &AuthenticatedKey,
     ) -> anyhow::Result<String> {
-        let Some(snapshot) = self.load_kiro_request_snapshot_cached(&key.key_id).await? else {
+        let Some(snapshot) = self
+            .load_kiro_request_snapshot_cached(&key.key_id, &mut KiroRouteResolveTiming::default())
+            .await?
+        else {
             return Ok(core_store::default_anthropic_upstream_pool_mode());
         };
         if snapshot.key.provider_type != core_store::PROVIDER_KIRO {
@@ -938,7 +972,10 @@ impl ProviderRouteStore for PostgresControlRepository {
             return self.resolve_admin_kiro_account_route(account_name).await;
         }
         let Some(view) = self
-            .load_kiro_account_views_cached(&[account_name.to_string()])
+            .load_kiro_account_views_cached(
+                &[account_name.to_string()],
+                &mut KiroRouteResolveTiming::default(),
+            )
             .await?
             .remove(account_name)
         else {

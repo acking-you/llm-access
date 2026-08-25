@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use serde::Serialize;
 use serde_json::Value;
 
 use super::kiro_account::{AdminKiroBalanceView, AdminKiroCacheView};
@@ -209,6 +210,101 @@ fn jwt_payload_json(token: &str) -> Option<Value> {
     serde_json::from_slice(&decoded).ok()
 }
 
+/// Wall-clock breakdown for one `resolve_kiro_route_candidates` call.
+///
+/// This is request-path candidate *loading*, not scheduler waiting. Scheduler
+/// wait remains `UsageTiming.routing_wait_ms`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct KiroRouteResolveTiming {
+    /// End-to-end candidate resolve time in milliseconds.
+    pub total_ms: i64,
+    /// Time spent reading dispatch generation from the request cache.
+    pub generation_ms: i64,
+    /// Time spent loading the key request snapshot, including cache rebuild.
+    pub snapshot_ms: i64,
+    /// Whether the request snapshot was served from a generation-matched cache
+    /// hit.
+    pub snapshot_cache_hit: bool,
+    /// Time spent on the snapshot cache GET.
+    pub snapshot_cache_get_ms: i64,
+    /// Time spent rebuilding the snapshot from Postgres.
+    pub snapshot_rebuild_ms: i64,
+    /// Time spent writing the rebuilt snapshot back to the request cache.
+    pub snapshot_cache_set_ms: i64,
+    /// Time spent loading account views for the selected candidate names.
+    pub account_views_ms: i64,
+    /// Time spent reading dispatch generation while loading account views.
+    pub account_view_generation_ms: i64,
+    /// Time spent on the account-view cache MGET.
+    pub account_view_mget_ms: i64,
+    /// Time spent loading missing account views from Postgres.
+    pub account_view_postgres_ms: i64,
+    /// Time spent writing missing account views back to the request cache.
+    pub account_view_cache_write_ms: i64,
+    /// Number of account names selected by the key snapshot.
+    pub account_view_selected_count: u64,
+    /// Number of selected account views that missed the generation-matched
+    /// cache.
+    pub account_view_missing_count: u64,
+    /// Number of account views actually returned after cache/Postgres fill.
+    pub account_view_loaded_count: u64,
+    /// Time spent filtering loaded views into dispatchable routes.
+    pub filter_build_ms: i64,
+    /// Number of dispatchable candidate routes after filtering.
+    pub candidate_count: u64,
+}
+
+impl KiroRouteResolveTiming {
+    /// Compact diagnostics object merged into usage `routing_diagnostics_json`.
+    pub fn to_diagnostics_json(&self) -> String {
+        serde_json::json!({
+            "kiro_route_resolve": {
+                "total_ms": self.total_ms,
+                "generation_ms": self.generation_ms,
+                "snapshot_ms": self.snapshot_ms,
+                "snapshot_cache_hit": self.snapshot_cache_hit,
+                "snapshot_cache_get_ms": self.snapshot_cache_get_ms,
+                "snapshot_rebuild_ms": self.snapshot_rebuild_ms,
+                "snapshot_cache_set_ms": self.snapshot_cache_set_ms,
+                "account_views_ms": self.account_views_ms,
+                "account_view_generation_ms": self.account_view_generation_ms,
+                "account_view_mget_ms": self.account_view_mget_ms,
+                "account_view_postgres_ms": self.account_view_postgres_ms,
+                "account_view_cache_write_ms": self.account_view_cache_write_ms,
+                "account_view_selected_count": self.account_view_selected_count,
+                "account_view_missing_count": self.account_view_missing_count,
+                "account_view_loaded_count": self.account_view_loaded_count,
+                "filter_build_ms": self.filter_build_ms,
+                "candidate_count": self.candidate_count,
+            }
+        })
+        .to_string()
+    }
+}
+
+/// Candidate routes plus the load-path timing that produced them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KiroRouteResolveReport {
+    /// Dispatchable Kiro account candidates for this key.
+    pub routes: Vec<ProviderKiroRoute>,
+    /// Candidate-load timing for this resolve.
+    pub timing: KiroRouteResolveTiming,
+}
+
+impl KiroRouteResolveReport {
+    /// Wrap already-resolved routes when the caller has no load-path samples.
+    pub fn from_routes(routes: Vec<ProviderKiroRoute>) -> Self {
+        let candidate_count = routes.len() as u64;
+        Self {
+            timing: KiroRouteResolveTiming {
+                candidate_count,
+                ..KiroRouteResolveTiming::default()
+            },
+            routes,
+        }
+    }
+}
+
 /// Resolved Kiro account selected for one provider request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProviderKiroRoute {
@@ -386,5 +482,23 @@ mod tests {
         .to_string();
 
         assert_eq!(codex_auth_principal_id(&auth_json).as_deref(), Some("user-from-nested-claim"));
+    }
+
+    #[test]
+    fn kiro_route_resolve_timing_diagnostics_include_load_path_counts() {
+        let timing = KiroRouteResolveTiming {
+            total_ms: 51_000,
+            account_views_ms: 50_200,
+            account_view_cache_write_ms: 48_000,
+            account_view_selected_count: 280,
+            account_view_missing_count: 280,
+            candidate_count: 238,
+            ..KiroRouteResolveTiming::default()
+        };
+        let value: Value =
+            serde_json::from_str(&timing.to_diagnostics_json()).expect("diagnostics json");
+        assert_eq!(value["kiro_route_resolve"]["total_ms"], 51_000);
+        assert_eq!(value["kiro_route_resolve"]["account_view_selected_count"], 280);
+        assert_eq!(value["kiro_route_resolve"]["snapshot_cache_hit"], false);
     }
 }

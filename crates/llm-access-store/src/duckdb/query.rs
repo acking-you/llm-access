@@ -761,6 +761,14 @@ fn decode_usage_event_row(
             pre_handler_ms: row.get(34)?,
             first_sse_write_ms: row.get(35)?,
             stream_finish_ms: row.get(36)?,
+            route_resolve_ms: if include_detail_payload { row.get(61)? } else { row.get(48)? },
+            route_snapshot_ms: if include_detail_payload { row.get(62)? } else { row.get(49)? },
+            route_account_views_ms: if include_detail_payload {
+                row.get(63)?
+            } else {
+                row.get(50)?
+            },
+            rpm_normalize_ms: if include_detail_payload { row.get(64)? } else { row.get(51)? },
         },
     })
 }

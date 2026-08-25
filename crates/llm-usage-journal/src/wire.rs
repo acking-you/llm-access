@@ -1445,6 +1445,7 @@ mod tests {
                 pre_handler_ms: Some(6),
                 first_sse_write_ms: Some(7),
                 stream_finish_ms: Some(8),
+                ..UsageTiming::default()
             },
             stream: UsageStreamDetails {
                 stream_completed_cleanly: Some(true),

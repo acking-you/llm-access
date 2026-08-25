@@ -140,6 +140,14 @@ struct PublicLlmGatewayUsageEventView {
     request_body_read_ms: Option<i32>,
     request_json_parse_ms: Option<i32>,
     pre_handler_ms: Option<i32>,
+    #[serde(default)]
+    route_resolve_ms: Option<i32>,
+    #[serde(default)]
+    route_snapshot_ms: Option<i32>,
+    #[serde(default)]
+    route_account_views_ms: Option<i32>,
+    #[serde(default)]
+    rpm_normalize_ms: Option<i32>,
     first_sse_write_ms: Option<i32>,
     stream_finish_ms: Option<i32>,
     other_latency_ms: Option<i32>,
@@ -780,6 +788,10 @@ impl From<&AdminUsageEventView> for PublicLlmGatewayUsageEventView {
             request_body_read_ms: value.request_body_read_ms,
             request_json_parse_ms: value.request_json_parse_ms,
             pre_handler_ms: value.pre_handler_ms,
+            route_resolve_ms: value.route_resolve_ms,
+            route_snapshot_ms: value.route_snapshot_ms,
+            route_account_views_ms: value.route_account_views_ms,
+            rpm_normalize_ms: value.rpm_normalize_ms,
             first_sse_write_ms: value.first_sse_write_ms,
             stream_finish_ms: value.stream_finish_ms,
             other_latency_ms: value.other_latency_ms,
@@ -896,6 +908,10 @@ mod tests {
             request_body_read_ms: Some(4),
             request_json_parse_ms: Some(5),
             pre_handler_ms: Some(6),
+            route_resolve_ms: Some(40),
+            route_snapshot_ms: Some(5),
+            route_account_views_ms: Some(35),
+            rpm_normalize_ms: Some(1),
             first_sse_write_ms: Some(7),
             stream_finish_ms: Some(8),
             stream_completed_cleanly: Some(false),

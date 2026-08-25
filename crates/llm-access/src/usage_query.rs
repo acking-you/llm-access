@@ -151,6 +151,14 @@ pub(crate) struct AdminUsageEventView {
     pub(crate) request_body_read_ms: Option<i32>,
     pub(crate) request_json_parse_ms: Option<i32>,
     pub(crate) pre_handler_ms: Option<i32>,
+    #[serde(default)]
+    pub(crate) route_resolve_ms: Option<i32>,
+    #[serde(default)]
+    pub(crate) route_snapshot_ms: Option<i32>,
+    #[serde(default)]
+    pub(crate) route_account_views_ms: Option<i32>,
+    #[serde(default)]
+    pub(crate) rpm_normalize_ms: Option<i32>,
     pub(crate) first_sse_write_ms: Option<i32>,
     pub(crate) stream_finish_ms: Option<i32>,
     pub(crate) stream_completed_cleanly: Option<bool>,
@@ -753,6 +761,10 @@ impl From<&UsageEvent> for AdminUsageEventView {
             request_body_read_ms: optional_i64_to_i32(value.timing.request_body_read_ms),
             request_json_parse_ms: optional_i64_to_i32(value.timing.request_json_parse_ms),
             pre_handler_ms: optional_i64_to_i32(value.timing.pre_handler_ms),
+            route_resolve_ms: optional_i64_to_i32(value.timing.route_resolve_ms),
+            route_snapshot_ms: optional_i64_to_i32(value.timing.route_snapshot_ms),
+            route_account_views_ms: optional_i64_to_i32(value.timing.route_account_views_ms),
+            rpm_normalize_ms: optional_i64_to_i32(value.timing.rpm_normalize_ms),
             first_sse_write_ms: optional_i64_to_i32(value.timing.first_sse_write_ms),
             stream_finish_ms: optional_i64_to_i32(value.timing.stream_finish_ms),
             stream_completed_cleanly: value.stream.stream_completed_cleanly,

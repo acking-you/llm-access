@@ -59,8 +59,8 @@ use super::{
         PublicAccessKey, PublicAccountContribution, PublicSponsor, PublicUsageLookupKey,
     },
     routes::{
-        AuthenticatedKey, ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderKiroAuthUpdate,
-        ProviderKiroRoute,
+        AuthenticatedKey, KiroRouteResolveReport, ProviderCodexAuthUpdate, ProviderCodexRoute,
+        ProviderKiroAuthUpdate, ProviderKiroRoute,
     },
     usage::{
         AdminLegacyKiroProxyMigration, KiroLatencyRankingQuery, KiroLatencyRankingSnapshot,
@@ -223,8 +223,10 @@ pub trait ProviderRouteStore: Send + Sync {
     async fn resolve_kiro_route_candidates(
         &self,
         key: &AuthenticatedKey,
-    ) -> anyhow::Result<Vec<ProviderKiroRoute>> {
-        Ok(self.resolve_kiro_route(key).await?.into_iter().collect())
+    ) -> anyhow::Result<KiroRouteResolveReport> {
+        Ok(KiroRouteResolveReport::from_routes(
+            self.resolve_kiro_route(key).await?.into_iter().collect(),
+        ))
     }
 
     /// Resolve all direct Anthropic upstream candidates for one Kiro key.

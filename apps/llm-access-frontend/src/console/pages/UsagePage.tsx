@@ -922,7 +922,11 @@ function TimingBreakdown(props: { detail: JsonObject }) {
   const total = Math.max(1, numberValue(props.detail.latency_ms));
   const rows: Array<{ label: string; value: unknown; emphasis?: "first" | "total" }> = [
     { label: "整体延迟", value: props.detail.latency_ms, emphasis: "total" },
-    { label: "路由等待", value: props.detail.routing_wait_ms },
+    { label: "调度等待", value: props.detail.routing_wait_ms },
+    { label: "候选账号解析", value: props.detail.route_resolve_ms },
+    { label: "Snapshot 加载", value: props.detail.route_snapshot_ms },
+    { label: "账号 View 加载", value: props.detail.route_account_views_ms },
+    { label: "RPM 归一化", value: props.detail.rpm_normalize_ms },
     { label: "上游响应头", value: props.detail.upstream_headers_ms },
     { label: "响应头后 Body", value: props.detail.post_headers_body_ms },
     { label: "读取请求 Body", value: props.detail.request_body_read_ms },
@@ -943,6 +947,53 @@ function TimingBreakdown(props: { detail: JsonObject }) {
               <span>{row.label}</span>
               <div><i style={{ width: `${value === null ? 0 : Math.max(1.5, Math.min(100, value / total * 100))}%` }} /></div>
               <LatencyValue value={row.value} kind={row.emphasis ?? "phase"} />
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObject }) {
+  const resolve = asObject(props.diagnostics.kiro_route_resolve);
+  const totalMs = props.detail.route_resolve_ms ?? resolve.total_ms;
+  if (!hasTelemetryValue(totalMs) && !hasTelemetryValue(resolve.account_view_selected_count)) {
+    return null;
+  }
+  const total = Math.max(1, numberValue(totalMs));
+  const rows: Array<{ label: string; value: unknown }> = [
+    { label: "候选解析合计", value: totalMs },
+    { label: "Snapshot GET", value: resolve.snapshot_cache_get_ms },
+    { label: "Snapshot Postgres 重建", value: resolve.snapshot_rebuild_ms },
+    { label: "Snapshot Valkey 写入", value: resolve.snapshot_cache_set_ms },
+    { label: "账号 View MGET", value: resolve.account_view_mget_ms },
+    { label: "账号 View Postgres", value: resolve.account_view_postgres_ms },
+    { label: "账号 View Valkey 写入", value: resolve.account_view_cache_write_ms },
+    { label: "过滤组装", value: resolve.filter_build_ms },
+    { label: "RPM 归一化", value: props.detail.rpm_normalize_ms },
+  ];
+  return (
+    <section className="console-usage-section">
+      <div className="console-section-head"><h3>候选账号加载分解</h3></div>
+      <p className="console-muted">
+        这是 `resolve_kiro_route_candidates` 的加载路径，不是调度排队。调度等待仍看「调度等待」。
+      </p>
+      <KeyValueGrid items={[
+        { label: "Snapshot 缓存命中", value: boolValue(resolve.snapshot_cache_hit) ? "是" : "否", tone: boolValue(resolve.snapshot_cache_hit) ? "success" : "warning" },
+        { label: "Snapshot 选中账号数", value: compactNumber(resolve.account_view_selected_count) },
+        { label: "View 缓存缺失数", value: compactNumber(resolve.account_view_missing_count), tone: numberValue(resolve.account_view_missing_count) > 0 ? "warning" : "success" },
+        { label: "View 实际加载数", value: compactNumber(resolve.account_view_loaded_count) },
+        { label: "可调度候选数", value: compactNumber(resolve.candidate_count) },
+      ]} />
+      <div className="console-timing-list">
+        {rows.map((row) => {
+          const value = typeof row.value === "number" && Number.isFinite(row.value) ? Math.max(0, row.value) : null;
+          return (
+            <div key={row.label}>
+              <span>{row.label}</span>
+              <div><i style={{ width: `${value === null ? 0 : Math.max(1.5, Math.min(100, value / total * 100))}%` }} /></div>
+              <LatencyValue value={row.value} kind="phase" />
             </div>
           );
         })}
@@ -1209,6 +1260,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       {runtime ? <KiroRuntimeErrorDetail runtime={runtime} /> : null}
 
       <TimingBreakdown detail={detail} />
+      <RouteResolveBreakdown detail={detail} diagnostics={diagnostics} />
 
       <DetailSection title="Token、Credit 与特殊状态">
         <div className="console-token-grid">

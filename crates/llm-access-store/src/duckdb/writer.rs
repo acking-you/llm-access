@@ -555,6 +555,10 @@ fn execute_usage_event_insert(
         row.upstream_request_method.as_deref(),
         row.upstream_request_url.as_deref(),
         row.upstream_request_headers_json.as_deref(),
+        row.route_resolve_ms,
+        row.route_snapshot_ms,
+        row.route_account_views_ms,
+        row.rpm_normalize_ms,
     ])?;
     Ok(inserted)
 }

@@ -32,6 +32,10 @@ impl ProviderUsageMetadata {
             request_body_read_ms: None,
             request_json_parse_ms: None,
             pre_handler_ms: None,
+            route_resolve_ms: None,
+            route_snapshot_ms: None,
+            route_account_views_ms: None,
+            rpm_normalize_ms: None,
             routing_wait_ms: None,
             upstream_headers_ms: None,
             post_headers_body_ms: None,
@@ -79,6 +83,10 @@ impl ProviderUsageMetadata {
             request_body_read_ms: None,
             request_json_parse_ms: None,
             pre_handler_ms: None,
+            route_resolve_ms: None,
+            route_snapshot_ms: None,
+            route_account_views_ms: None,
+            rpm_normalize_ms: None,
             routing_wait_ms: None,
             upstream_headers_ms: None,
             post_headers_body_ms: None,
@@ -166,6 +174,16 @@ impl ProviderUsageMetadata {
     pub(super) fn mark_pre_handler_done(&mut self, parse_ms: i64) {
         self.request_json_parse_ms = Some(parse_ms);
         self.pre_handler_ms = Some(self.elapsed_ms());
+    }
+
+    pub(super) fn record_route_resolve(
+        &mut self,
+        timing: &llm_access_core::store::KiroRouteResolveTiming,
+    ) {
+        self.route_resolve_ms = Some(timing.total_ms);
+        self.route_snapshot_ms = Some(timing.snapshot_ms);
+        self.route_account_views_ms = Some(timing.account_views_ms);
+        merge_routing_diagnostics_json(self, &timing.to_diagnostics_json());
     }
 
     pub(super) fn mark_upstream_headers(&mut self) {
@@ -279,6 +297,10 @@ impl ProviderUsageMetadata {
             request_body_read_ms: self.request_body_read_ms,
             request_json_parse_ms: self.request_json_parse_ms,
             pre_handler_ms: self.pre_handler_ms,
+            route_resolve_ms: self.route_resolve_ms,
+            route_snapshot_ms: self.route_snapshot_ms,
+            route_account_views_ms: self.route_account_views_ms,
+            rpm_normalize_ms: self.rpm_normalize_ms,
             first_sse_write_ms: self.first_sse_write_ms,
             stream_finish_ms: self.stream_finish_ms,
         }

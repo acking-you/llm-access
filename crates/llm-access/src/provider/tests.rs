@@ -739,8 +739,10 @@ impl ProviderRouteStore for StaticKiroWithAnthropicRouteStore {
     async fn resolve_kiro_route_candidates(
         &self,
         _key: &AuthenticatedKey,
-    ) -> anyhow::Result<Vec<ProviderKiroRoute>> {
-        Ok(vec![self.kiro_route.clone()])
+    ) -> anyhow::Result<llm_access_core::store::KiroRouteResolveReport> {
+        Ok(llm_access_core::store::KiroRouteResolveReport::from_routes(vec![self
+            .kiro_route
+            .clone()]))
     }
 
     async fn resolve_anthropic_upstream_resolution(
@@ -915,8 +917,8 @@ impl ProviderRouteStore for StaticMultiKiroRouteStore {
     async fn resolve_kiro_route_candidates(
         &self,
         _key: &AuthenticatedKey,
-    ) -> anyhow::Result<Vec<ProviderKiroRoute>> {
-        Ok(self.kiro_routes.clone())
+    ) -> anyhow::Result<llm_access_core::store::KiroRouteResolveReport> {
+        Ok(llm_access_core::store::KiroRouteResolveReport::from_routes(self.kiro_routes.clone()))
     }
 
     async fn resolve_kiro_account_route(
@@ -1381,6 +1383,10 @@ fn usage_meta_for_retry_test() -> super::ProviderUsageMetadata {
         request_body_read_ms: None,
         request_json_parse_ms: None,
         pre_handler_ms: None,
+        route_resolve_ms: None,
+        route_snapshot_ms: None,
+        route_account_views_ms: None,
+        rpm_normalize_ms: None,
         routing_wait_ms: None,
         upstream_headers_ms: None,
         post_headers_body_ms: None,
@@ -1840,7 +1846,7 @@ async fn forced_proxy_route_store_overrides_candidates_and_hydrated_routes() {
         .resolve_kiro_route_candidates(&key)
         .await
         .expect("kiro candidates");
-    assert_eq!(kiro_candidates[0].proxy.as_ref(), Some(&forced_proxy));
+    assert_eq!(kiro_candidates.routes[0].proxy.as_ref(), Some(&forced_proxy));
     let kiro_hydrated = store
         .resolve_kiro_account_route("kiro-a")
         .await
@@ -16413,6 +16419,10 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         request_body_read_ms: None,
         request_json_parse_ms: None,
         pre_handler_ms: None,
+        route_resolve_ms: None,
+        route_snapshot_ms: None,
+        route_account_views_ms: None,
+        rpm_normalize_ms: None,
         routing_wait_ms: None,
         upstream_headers_ms: None,
         post_headers_body_ms: None,
@@ -16503,6 +16513,10 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         request_body_read_ms: None,
         request_json_parse_ms: None,
         pre_handler_ms: None,
+        route_resolve_ms: None,
+        route_snapshot_ms: None,
+        route_account_views_ms: None,
+        rpm_normalize_ms: None,
         routing_wait_ms: None,
         upstream_headers_ms: None,
         post_headers_body_ms: None,
@@ -16608,6 +16622,10 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         request_body_read_ms: None,
         request_json_parse_ms: None,
         pre_handler_ms: None,
+        route_resolve_ms: None,
+        route_snapshot_ms: None,
+        route_account_views_ms: None,
+        rpm_normalize_ms: None,
         routing_wait_ms: None,
         upstream_headers_ms: None,
         post_headers_body_ms: None,
@@ -16677,6 +16695,10 @@ fn provider_usage_metadata_tracks_stream_outcome_fields() {
         request_body_read_ms: Some(1),
         request_json_parse_ms: Some(1),
         pre_handler_ms: Some(2),
+        route_resolve_ms: None,
+        route_snapshot_ms: None,
+        route_account_views_ms: None,
+        rpm_normalize_ms: None,
         routing_wait_ms: Some(3),
         upstream_headers_ms: Some(4),
         post_headers_body_ms: Some(5),

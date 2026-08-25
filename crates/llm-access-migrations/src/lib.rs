@@ -50,6 +50,11 @@ const DUCKDB_MIGRATIONS: &[SqlMigration] = &[
         name: "usage_upstream_request",
         sql: include_str!("../migrations/duckdb/0007_usage_upstream_request.sql"),
     },
+    SqlMigration {
+        version: 8,
+        name: "usage_route_resolve",
+        sql: include_str!("../migrations/duckdb/0008_usage_route_resolve.sql"),
+    },
 ];
 
 const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
@@ -422,7 +427,7 @@ mod tests {
     fn duckdb_migrations_drop_legacy_explicit_art_indexes() {
         let migrations = super::duckdb_migrations();
 
-        assert_eq!(migrations.len(), 7);
+        assert_eq!(migrations.len(), 8);
         assert_eq!(migrations[0].version, 1);
         assert_eq!(migrations[0].name, "init");
         assert!(!migrations[0]
@@ -464,6 +469,11 @@ mod tests {
         assert!(migrations[6]
             .sql
             .contains("ADD COLUMN IF NOT EXISTS upstream_request_headers_json"));
+        assert_eq!(migrations[7].version, 8);
+        assert_eq!(migrations[7].name, "usage_route_resolve");
+        assert!(migrations[7]
+            .sql
+            .contains("ADD COLUMN IF NOT EXISTS route_resolve_ms"));
         assert!(!super::duckdb_schema_sql().contains("cdc_"));
     }
 

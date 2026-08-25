@@ -394,13 +394,9 @@ pub async fn dispatch_kiro_proxy(
         merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
     }
     let mut routes = match route_store.resolve_kiro_route_candidates(&key).await {
-        Ok(routes) if !routes.is_empty() => routes,
-        Ok(_) => {
-            return kiro_json_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "api_error",
-                "route is not configured",
-            )
+        Ok(report) => {
+            usage_meta.record_route_resolve(&report.timing);
+            report.routes
         },
         Err(_) => {
             return kiro_json_error(
@@ -410,7 +406,16 @@ pub async fn dispatch_kiro_proxy(
             )
         },
     };
+    if routes.is_empty() {
+        return kiro_json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "api_error",
+            "route is not configured",
+        );
+    }
+    let rpm_started = Instant::now();
     normalize_kiro_rpm_limits(&mut routes);
+    usage_meta.rpm_normalize_ms = Some(clamp_duration_ms(rpm_started.elapsed()));
     let Some(public_path) = normalized_kiro_messages_path(request.uri().path()) else {
         return kiro_json_error(
             StatusCode::NOT_FOUND,
