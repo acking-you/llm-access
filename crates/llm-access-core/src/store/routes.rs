@@ -1,5 +1,18 @@
 //! Provider routing contracts: authenticated key, provider proxy config,
 //! Codex/Kiro route + auth-update views, and JWT/auth-error helpers.
+//!
+//! Request scheduling is two timed stages:
+//!
+//! 1. **Candidate load** (`resolve_*_route_candidates` / this file's
+//!    `*RouteResolveTiming`) — Valkey generation check, snapshot, account
+//!    views, optional SQL ≤10 fallback. This is *not* scheduler waiting.
+//! 2. **Permit selection** (API crate `route_selection`) — skip cooldown /
+//!    terminal-auth accounts, acquire concurrency+RPM, wait or 429. That wait
+//!    is `UsageTiming.routing_wait_ms`.
+//!
+//! A cache stampede waiter never rebuilds the full candidate set. It SQL-
+//! filters at most ten currently schedulable accounts and records
+//! `route_fallback` on the resolve timing.
 
 use std::collections::BTreeMap;
 

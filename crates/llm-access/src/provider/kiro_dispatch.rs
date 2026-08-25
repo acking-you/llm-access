@@ -393,6 +393,7 @@ pub async fn dispatch_kiro_proxy(
     if let Some(diagnostics) = thinking_guard_diagnostics.as_ref() {
         merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
     }
+    // Candidate load only. Permit wait is `select_kiro_route_with_account_permit`.
     let mut routes = match route_store.resolve_kiro_route_candidates(&key).await {
         Ok(report) => {
             usage_meta.record_route_resolve(&report.timing);

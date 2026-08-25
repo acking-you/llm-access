@@ -1,4 +1,45 @@
 //! Route selection with account permits + the `DefaultProviderDispatcher`.
+//!
+//! # Request scheduling pipeline
+//!
+//! Candidate *loading* (Valkey + Postgres) and in-process *selection*
+//! (permits / leases) are separate clocks. Usage `kiro_route_resolve` /
+//! `codex_route_resolve` cover loading. `routing_wait_ms` is only selection
+//! wait. Stampede waiters never rebuild the full set; they SQL-filter at
+//! most ten currently schedulable accounts and set `route_fallback`.
+//!
+//! ```text
+//! HTTP request
+//!   │
+//!   ├─ 1. Authenticate key
+//!   │     Valkey auth lookup → Postgres on miss
+//!   │
+//!   ├─ 2. Resolve candidates          [ProviderRouteStore]
+//!   │     generation = GET {prefix}:gen:dispatch:{provider}
+//!   │     │
+//!   │     ├─ snapshot (per key)
+//!   │     │    GET Valkey snapshot if generation matches
+//!   │     │    miss → in-process singleflight rebuild (leader pipeline SET)
+//!   │     │    waiter timeout/fail → SQL ≤ 10 schedulable accounts
+//!   │     │
+//!   │     ├─ account views (per selected name)
+//!   │     │    MGET generation-matched views
+//!   │     │    miss ≥ 16 → fill-all rebuild for this generation
+//!   │     │    miss < 16 → fill only the missing names
+//!   │     │    waiter timeout/fail/incomplete → SQL ≤ 10
+//!   │     │
+//!   │     └─ filter + sort → Vec<Provider*Route>
+//!   │        Kiro:  active, not disabled, remaining > block floor, not 401
+//!   │        Codex: active, usable token, not 401; then quota-rank
+//!   │
+//!   ├─ 3. Select one route            [this module]
+//!   │     skip failed / terminal-auth / account-or-limit cooldown
+//!   │     try_acquire concurrency + min-start / RPM
+//!   │     all busy → wait and retry     (routing_wait_ms)
+//!   │     all cooling down → 429
+//!   │
+//!   └─ 4. Hydrate auth JSON and dispatch upstream
+//! ```
 
 use std::{
     cmp::Ordering,
@@ -56,10 +97,7 @@ fn kiro_all_accounts_cooling_down_response(shortest_wait: Option<Duration>) -> R
 }
 
 fn shortest_wait(current: Option<Duration>, next: Duration) -> Option<Duration> {
-    Some(match current {
-        Some(current) => current.min(next),
-        None => next,
-    })
+    Some(current.map_or(next, |current| current.min(next)))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -80,6 +118,9 @@ fn codex_selection_failure(
     response
 }
 
+/// Pick one Codex candidate and hold its account permit.
+///
+/// Candidates are already loaded. This loop is the `routing_wait_ms` clock.
 pub async fn select_codex_route_with_account_permit(
     limiter: &Arc<RequestLimiter>,
     codex_account_cooldowns: &Arc<CodexAccountCooldowns>,
@@ -101,7 +142,7 @@ pub async fn select_codex_route_with_account_permit(
         let mut saw_account_cooldown = false;
         let mut saw_limit_cooldown = false;
         let mut saw_terminal_auth_error = false;
-        let mut shortest_wait: Option<LimitRejection> = None;
+        let mut shortest_rejection: Option<LimitRejection> = None;
         let mut shortest_cooldown: Option<Duration> = None;
         if let Some(preferred_route) = preferred_account_name.and_then(|account_name| {
             routes.iter().find(|route| {
@@ -175,7 +216,7 @@ pub async fn select_codex_route_with_account_permit(
             {
                 saw_account_cooldown = true;
                 diagnostics.reasons.insert("account_cooldown");
-                shortest_cooldown = shortest_wait_duration(shortest_cooldown, cooldown.remaining);
+                shortest_cooldown = shortest_wait(shortest_cooldown, cooldown.remaining);
                 tracing::debug!(
                     account = %route.account_name,
                     cooldown_remaining_ms = cooldown.remaining.as_millis() as u64,
@@ -194,7 +235,7 @@ pub async fn select_codex_route_with_account_permit(
             {
                 saw_limit_cooldown = true;
                 diagnostics.reasons.insert("model_limit_cooldown");
-                shortest_cooldown = shortest_wait_duration(shortest_cooldown, cooldown.remaining);
+                shortest_cooldown = shortest_wait(shortest_cooldown, cooldown.remaining);
                 tracing::debug!(
                     account = %route.account_name,
                     limit_id,
@@ -212,13 +253,13 @@ pub async fn select_codex_route_with_account_permit(
                 Err(rejection) => {
                     saw_limit = true;
                     diagnostics.reasons.insert("account_concurrency");
-                    if shortest_wait
+                    if shortest_rejection
                         .as_ref()
                         .and_then(|current| current.wait)
                         .map(|current| rejection.wait.unwrap_or(current) < current)
                         .unwrap_or(true)
                     {
-                        shortest_wait = Some(rejection);
+                        shortest_rejection = Some(rejection);
                     }
                 },
             }
@@ -235,7 +276,7 @@ pub async fn select_codex_route_with_account_permit(
             ));
         }
         if saw_limit {
-            wait_for_limit(shortest_wait.as_ref()).await;
+            wait_for_limit(shortest_rejection.as_ref()).await;
             continue;
         }
         if saw_account_cooldown || saw_limit_cooldown {
@@ -262,9 +303,9 @@ pub async fn select_codex_route_with_account_permit(
     }
 }
 
-fn shortest_wait_duration(current: Option<Duration>, next: Duration) -> Option<Duration> {
-    Some(current.map_or(next, |current| current.min(next)))
-}
+/// Pick one Kiro candidate and hold its scheduler lease.
+///
+/// Candidates are already loaded. This loop is the `routing_wait_ms` clock.
 pub async fn select_kiro_route_with_account_permit(
     scheduler: &Arc<KiroRequestScheduler>,
     routes: &[ProviderKiroRoute],
@@ -391,6 +432,9 @@ pub async fn select_kiro_route_with_account_permit(
         ));
     }
 }
+
+/// Load auth JSON for a selected Codex route. Candidate resolve leaves
+/// `auth_json` empty so the hot path does not pull every account secret.
 pub async fn hydrate_codex_route_for_dispatch(
     route: ProviderCodexRoute,
     route_store: &dyn ProviderRouteStore,
@@ -426,6 +470,9 @@ pub async fn hydrate_codex_route_for_dispatch(
     route.proxy = loaded.proxy;
     Ok(route)
 }
+
+/// Load auth JSON for a selected Kiro route. Candidate resolve leaves
+/// `auth_json` empty so the hot path does not pull every account secret.
 pub async fn hydrate_kiro_route_for_dispatch(
     route: ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,

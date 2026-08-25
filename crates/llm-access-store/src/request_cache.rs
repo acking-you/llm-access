@@ -154,7 +154,6 @@ pub(crate) struct CachedCodexRequestSnapshot {
     pub route_strategy: String,
     pub account_group_id_at_event: Option<String>,
     pub selected_account_names: Vec<String>,
-    pub use_all_active_accounts: bool,
     pub request_max_concurrency: Option<u64>,
     pub request_min_start_interval_ms: Option<u64>,
     #[serde(default = "default_true")]
@@ -180,7 +179,6 @@ pub(crate) struct CachedKiroRequestSnapshot {
     pub route_strategy: String,
     pub account_group_id_at_event: Option<String>,
     pub selected_account_names: Vec<String>,
-    pub use_all_active_accounts: bool,
     /// Defaulted so Valkey payloads written before pool routing still decode.
     #[serde(default = "default_kiro_pool_strategy")]
     pub preferred_pool_strategy: String,
@@ -1008,7 +1006,6 @@ mod tests {
             route_strategy: "single".to_string(),
             account_group_id_at_event: Some("group-a".to_string()),
             selected_account_names: vec!["codex-a".to_string()],
-            use_all_active_accounts: false,
             request_max_concurrency: Some(2),
             request_min_start_interval_ms: Some(50),
             moderation_enabled: false,

@@ -1,12 +1,13 @@
 //! Conversions between control-plane records and request-cache value types
-//! (authenticated keys, proxy configs, cached Kiro account views).
+//! (authenticated keys, proxy configs, cached Codex/Kiro account views).
 
 use anyhow::Context;
 use llm_access_core::store::{AuthenticatedKey, ProviderProxyConfig};
 use llm_access_kiro::cache_policy::{resolve_effective_kiro_cache_policy, KiroCachePolicy};
 
 use super::{
-    json::non_negative_i64_to_u64, proxy_support::resolve_provider_proxy_config_from_context,
+    decode::decode_codex_account_settings, json::non_negative_i64_to_u64,
+    proxy_support::resolve_provider_proxy_config_from_context, CodexRouteCandidateRow,
     KiroCachedStatusParts, KiroRouteCandidateRow, ProviderProxyResolutionContext,
 };
 use crate::records::KeyBundle;
@@ -129,6 +130,38 @@ pub fn build_cached_kiro_account_view(
                 .map(|balance| balance.with_manual_usage_limit(row.manual_usage_limit))
         }),
         cached_cache: cached_status.as_ref().map(|(_, cache)| cache.clone()),
+    })
+}
+
+pub fn cached_codex_account_view_from_row(
+    row: &CodexRouteCandidateRow,
+    generation: i64,
+    proxy_context: &ProviderProxyResolutionContext,
+) -> anyhow::Result<crate::request_cache::CachedCodexAccountView> {
+    let settings = decode_codex_account_settings(&row.settings_json)?;
+    let proxy = resolve_provider_proxy_config_from_context(
+        &settings.proxy_mode,
+        settings.proxy_config_id.as_deref(),
+        proxy_context,
+    )?;
+    Ok(crate::request_cache::CachedCodexAccountView {
+        account_name: row.account_name.clone(),
+        installation_id: row.installation_id.clone(),
+        account_id: row.account_id.clone(),
+        generation,
+        status: row.status.clone(),
+        map_gpt53_codex_to_spark: settings.map_gpt53_codex_to_spark,
+        auth_refresh_enabled: settings.auth_refresh_enabled,
+        route_weight_tier: settings.route_weight_tier.clone(),
+        request_max_concurrency: settings.request_max_concurrency,
+        request_min_start_interval_ms: settings.request_min_start_interval_ms,
+        request_rpm_limit: settings.request_rpm_limit,
+        codex_image_generation_enabled: settings.codex_image_generation_enabled,
+        codex_image_generation_max_concurrency: settings.codex_image_generation_max_concurrency,
+        last_refresh_at_ms: row.last_refresh_at_ms,
+        last_error: row.last_error.clone(),
+        access_token: row.access_token.clone(),
+        proxy: cached_proxy_from_option(proxy),
     })
 }
 

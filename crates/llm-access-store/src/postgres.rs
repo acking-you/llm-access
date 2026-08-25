@@ -30,8 +30,10 @@ use crate::request_cache::{RequestCache, RequestCacheConfig};
 mod account_usage;
 mod anthropic_upstream;
 mod cache;
+mod cache_account_views;
 mod cache_coalesce;
 mod cache_convert;
+mod cache_snapshots;
 mod codex_account;
 mod codex_reset_credit;
 mod codex_routing;
@@ -47,6 +49,7 @@ mod proxy;
 mod proxy_support;
 mod public;
 mod review;
+mod route_candidates;
 mod routes;
 mod status;
 mod usage;
@@ -105,6 +108,15 @@ const POSTGRES_MAX_BIND_PARAMS: usize = 65_535;
 const USAGE_ROLLUP_PARAMS_PER_ROW: usize = 9;
 const USAGE_ROLLUP_BATCH_ROW_LIMIT: usize = POSTGRES_MAX_BIND_PARAMS / USAGE_ROLLUP_PARAMS_PER_ROW;
 const CODEX_STATUS_CACHE_TTL: Duration = Duration::from_secs(10);
+/// Missing-view count that switches a stampede fill from "only these names"
+/// to "every account for this generation".
+const ACCOUNT_VIEW_STAMPEDE_FILL_ALL_THRESHOLD: usize = 16;
+/// Bounded SQL fallback used when a cache rebuild waiter times out or fails.
+const ROUTE_FALLBACK_ACCOUNT_LIMIT: i64 = 10;
+
+fn elapsed_ms(started: Instant) -> i64 {
+    started.elapsed().as_millis().min(i64::MAX as u128) as i64
+}
 
 #[derive(Debug, Clone)]
 struct CodexRouteCandidateRow {
@@ -367,6 +379,9 @@ pub struct PostgresControlRepository {
     proxy_scope: ProxyConfigScope,
 }
 
+/// In-process singleflight maps keyed by generation so a dispatch bump only
+/// rebuilds each snapshot/view once. Waiters that time out do not take over;
+/// callers use the SQL ≤10 fallback instead.
 struct RequestCacheRebuilds {
     kiro_snapshots:
         cache_coalesce::Singleflight<Option<crate::request_cache::CachedKiroRequestSnapshot>>,

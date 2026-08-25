@@ -143,6 +143,7 @@ pub async fn dispatch_codex_proxy(
         usage_meta.routing_diagnostics_json =
             Some(structured_review_routing_diagnostics(context).to_string());
     }
+    // Candidate load only. Permit wait is `select_codex_route_with_account_permit`.
     let mut routes = match route_store.resolve_codex_route_report(&key).await {
         Ok(report) if !report.routes.is_empty() => {
             usage_meta.record_codex_route_resolve(&report.timing);

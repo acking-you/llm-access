@@ -1,5 +1,10 @@
-//! Provider route-candidate reads, account-name resolution, and the
-//! `ProviderRouteStore` impl.
+//! Provider route-candidate assembly and the `ProviderRouteStore` impl.
+//!
+//! SQL row loaders live in `route_candidates`. Valkey snapshot/view loading
+//! lives in `cache_snapshots` / `cache_account_views`. This file turns those
+//! inputs into `Provider*Route` lists and records resolve timing.
+//!
+//! See the API crate `route_selection` module for the full scheduling diagram.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -11,8 +16,8 @@ use async_trait::async_trait;
 use llm_access_core::{
     provider::RouteStrategy,
     store::{
-        self as core_store, AdminCodexAccountStore, AdminKiroAccountStore, AdminKiroBalanceView,
-        AdminKiroCacheView, AdminKiroStatusCacheUpdate, AuthenticatedKey, CodexRouteResolveReport,
+        self as core_store, AdminCodexAccountStore, AdminKiroAccountStore, AdminKiroCacheView,
+        AdminKiroStatusCacheUpdate, AuthenticatedKey, CodexRouteResolveReport,
         CodexRouteResolveTiming, KiroRouteResolveReport, KiroRouteResolveTiming,
         ProviderAnthropicUpstreamResolution, ProviderAnthropicUpstreamRoute,
         ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute,
@@ -27,565 +32,14 @@ use super::{
         sort_codex_routes_by_cached_quota,
     },
     decode::decode_codex_account_settings,
+    elapsed_ms,
     json::decode_optional_json,
-    normalize_manual_usage_limit,
     proxy_support::resolve_provider_proxy_config_from_context,
-    CodexRouteCandidateRow, KiroCachedStatusParts, KiroRouteCandidateRow,
     PostgresControlRepository, ProviderProxyResolutionContext,
 };
 use crate::records::{KeyRouteConfig, RuntimeConfigRecord};
 
-fn elapsed_ms(started: Instant) -> i64 {
-    started.elapsed().as_millis().min(i64::MAX as u128) as i64
-}
-
 impl PostgresControlRepository {
-    pub(super) async fn list_codex_route_candidate_rows(
-        &self,
-    ) -> anyhow::Result<Vec<CodexRouteCandidateRow>> {
-        self.ensure_connection_alive()?;
-        let rows = self
-            .client
-            .query(
-                "SELECT
-                    account_name,
-                    installation_id::text,
-                    account_id,
-                    status,
-                    settings_json::text,
-                    last_refresh_at_ms,
-                    last_error,
-                    COALESCE(
-                        auth_json #>> '{tokens,access_token}',
-                        auth_json #>> '{tokens,accessToken}',
-                        auth_json ->> 'access_token',
-                        auth_json ->> 'accessToken'
-                    )
-                 FROM llm_codex_accounts
-                 ORDER BY account_name",
-                &[],
-            )
-            .await
-            .context("list postgres codex route candidates")?;
-        Ok(rows
-            .into_iter()
-            .map(|row| CodexRouteCandidateRow {
-                account_name: row.get(0),
-                installation_id: row.get(1),
-                account_id: row.get(2),
-                status: row.get(3),
-                settings_json: row.get(4),
-                last_refresh_at_ms: row.get(5),
-                last_error: row.get(6),
-                access_token: row.get(7),
-            })
-            .collect())
-    }
-
-    pub(super) async fn list_codex_route_candidate_rows_by_names(
-        &self,
-        account_names: &[String],
-    ) -> anyhow::Result<Vec<CodexRouteCandidateRow>> {
-        if account_names.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.ensure_connection_alive()?;
-        let rows = self
-            .client
-            .query(
-                "SELECT
-                    account_name,
-                    installation_id::text,
-                    account_id,
-                    status,
-                    settings_json::text,
-                    last_refresh_at_ms,
-                    last_error,
-                    COALESCE(
-                        auth_json #>> '{tokens,access_token}',
-                        auth_json #>> '{tokens,accessToken}',
-                        auth_json ->> 'access_token',
-                        auth_json ->> 'accessToken'
-                    )
-                 FROM llm_codex_accounts
-                 WHERE account_name = ANY($1)
-                 ORDER BY account_name",
-                &[&account_names],
-            )
-            .await
-            .context("list postgres codex route candidates by names")?;
-        Ok(rows
-            .into_iter()
-            .map(|row| CodexRouteCandidateRow {
-                account_name: row.get(0),
-                installation_id: row.get(1),
-                account_id: row.get(2),
-                status: row.get(3),
-                settings_json: row.get(4),
-                last_refresh_at_ms: row.get(5),
-                last_error: row.get(6),
-                access_token: row.get(7),
-            })
-            .collect())
-    }
-
-    pub(super) async fn list_codex_schedulable_route_candidate_rows(
-        &self,
-        account_names: Option<&[String]>,
-        limit: i64,
-    ) -> anyhow::Result<Vec<CodexRouteCandidateRow>> {
-        if matches!(account_names, Some(names) if names.is_empty()) || limit <= 0 {
-            return Ok(Vec::new());
-        }
-        self.ensure_connection_alive()?;
-        let limit = limit.max(1);
-        let sql = "SELECT
-                    account_name,
-                    installation_id::text,
-                    account_id,
-                    status,
-                    settings_json::text,
-                    last_refresh_at_ms,
-                    last_error,
-                    COALESCE(
-                        auth_json #>> '{tokens,access_token}',
-                        auth_json #>> '{tokens,accessToken}',
-                        auth_json ->> 'access_token',
-                        auth_json ->> 'accessToken'
-                    )
-                 FROM llm_codex_accounts
-                 WHERE status = 'active'
-                   AND COALESCE(last_error, '') !~* '(401|unauthorized)'
-                   AND NULLIF(
-                       BTRIM(
-                           COALESCE(
-                               auth_json #>> '{tokens,access_token}',
-                               auth_json #>> '{tokens,accessToken}',
-                               auth_json ->> 'access_token',
-                               auth_json ->> 'accessToken'
-                           )
-                       ),
-                       ''
-                   ) IS NOT NULL
-                   AND ($1::text[] IS NULL OR account_name = ANY($1))
-                 ORDER BY last_refresh_at_ms DESC NULLS LAST, account_name
-                 LIMIT $2";
-        let names = account_names.map(<[String]>::to_vec);
-        let rows = self
-            .client
-            .query(sql, &[&names, &limit])
-            .await
-            .context("list schedulable postgres codex route candidates")?;
-        Ok(rows
-            .into_iter()
-            .map(|row| CodexRouteCandidateRow {
-                account_name: row.get(0),
-                installation_id: row.get(1),
-                account_id: row.get(2),
-                status: row.get(3),
-                settings_json: row.get(4),
-                last_refresh_at_ms: row.get(5),
-                last_error: row.get(6),
-                access_token: row.get(7),
-            })
-            .collect())
-    }
-
-    pub(super) async fn list_kiro_route_candidate_rows(
-        &self,
-    ) -> anyhow::Result<Vec<KiroRouteCandidateRow>> {
-        self.ensure_connection_alive()?;
-        let rows = self
-            .client
-            .query(
-                "SELECT
-                    account_name,
-                    profile_arn,
-                    user_id,
-                    status,
-                    max_concurrency,
-                    rpm_limit,
-                    min_start_interval_ms,
-                    proxy_config_id,
-                    last_error,
-                    CASE
-                        WHEN jsonb_typeof(auth_json -> 'disabled') = 'boolean'
-                        THEN (auth_json ->> 'disabled')::boolean
-                        ELSE FALSE
-                    END,
-                    COALESCE(
-                        CASE
-                            WHEN jsonb_typeof(auth_json -> 'minimumRemainingCreditsBeforeBlock') = \
-                 'number'
-                            THEN (auth_json ->> 'minimumRemainingCreditsBeforeBlock')::double \
-                 precision
-                        END,
-                        CASE
-                            WHEN jsonb_typeof(auth_json -> \
-                 'minimum_remaining_credits_before_block') = 'number'
-                            THEN (auth_json ->> 'minimum_remaining_credits_before_block')::double \
-                 precision
-                        END,
-                        0.0
-                    ),
-                    CASE
-                        WHEN jsonb_typeof(auth_json -> 'manualUsageLimit') = 'number'
-                        THEN (auth_json ->> 'manualUsageLimit')::double precision
-                        WHEN jsonb_typeof(auth_json -> 'manual_usage_limit') = 'number'
-                        THEN (auth_json ->> 'manual_usage_limit')::double precision
-                        ELSE NULL
-                    END,
-                    NULLIF(COALESCE(auth_json ->> 'profileArn', auth_json ->> 'profile_arn'), ''),
-                    NULLIF(COALESCE(auth_json ->> 'apiRegion', auth_json ->> 'api_region', \
-                 auth_json ->> 'region'), ''),
-                    NULLIF(COALESCE(auth_json ->> 'poolStrategy', auth_json ->> 'pool_strategy'), \
-                 ''),
-                    NULLIF(COALESCE(auth_json ->> 'proxyMode', auth_json ->> 'proxy_mode'), ''),
-                    NULLIF(COALESCE(auth_json ->> 'proxyConfigId', auth_json ->> \
-                 'proxy_config_id'), '')
-                 FROM llm_kiro_accounts
-                 ORDER BY account_name",
-                &[],
-            )
-            .await
-            .context("list postgres kiro route candidates")?;
-        Ok(rows
-            .into_iter()
-            .map(|row| KiroRouteCandidateRow {
-                account_name: row.get(0),
-                profile_arn: row.get(1),
-                user_id: row.get(2),
-                status: row.get(3),
-                max_concurrency: row.get(4),
-                rpm_limit: row.get(5),
-                min_start_interval_ms: row.get(6),
-                proxy_config_id: row.get(7),
-                last_error: row.get(8),
-                disabled: row.get(9),
-                minimum_remaining_credits_before_block: row.get::<_, f64>(10).max(0.0),
-                manual_usage_limit: row
-                    .get::<_, Option<f64>>(11)
-                    .and_then(normalize_manual_usage_limit),
-                auth_profile_arn: row.get(12),
-                api_region: row.get(13),
-                pool_strategy: core_store::canonical_kiro_pool_strategy(
-                    row.get::<_, Option<String>>(14).as_deref(),
-                ),
-                proxy_mode: row.get(15),
-                auth_proxy_config_id: row.get(16),
-            })
-            .collect())
-    }
-
-    pub(super) async fn list_kiro_route_candidate_rows_by_names(
-        &self,
-        account_names: &[String],
-    ) -> anyhow::Result<Vec<KiroRouteCandidateRow>> {
-        if account_names.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.ensure_connection_alive()?;
-        let rows = self
-            .client
-            .query(
-                "SELECT
-                    account_name,
-                    profile_arn,
-                    user_id,
-                    status,
-                    max_concurrency,
-                    rpm_limit,
-                    min_start_interval_ms,
-                    proxy_config_id,
-                    last_error,
-                    CASE
-                        WHEN jsonb_typeof(auth_json -> 'disabled') = 'boolean'
-                        THEN (auth_json ->> 'disabled')::boolean
-                        ELSE FALSE
-                    END,
-                    COALESCE(
-                        CASE
-                            WHEN jsonb_typeof(auth_json -> 'minimumRemainingCreditsBeforeBlock') = \
-                 'number'
-                            THEN (auth_json ->> 'minimumRemainingCreditsBeforeBlock')::double \
-                 precision
-                        END,
-                        CASE
-                            WHEN jsonb_typeof(auth_json -> \
-                 'minimum_remaining_credits_before_block') = 'number'
-                            THEN (auth_json ->> 'minimum_remaining_credits_before_block')::double \
-                 precision
-                        END,
-                        0.0
-                    ),
-                    CASE
-                        WHEN jsonb_typeof(auth_json -> 'manualUsageLimit') = 'number'
-                        THEN (auth_json ->> 'manualUsageLimit')::double precision
-                        WHEN jsonb_typeof(auth_json -> 'manual_usage_limit') = 'number'
-                        THEN (auth_json ->> 'manual_usage_limit')::double precision
-                        ELSE NULL
-                    END,
-                    NULLIF(COALESCE(auth_json ->> 'profileArn', auth_json ->> 'profile_arn'), ''),
-                    NULLIF(COALESCE(auth_json ->> 'apiRegion', auth_json ->> 'api_region', \
-                 auth_json ->> 'region'), ''),
-                    NULLIF(COALESCE(auth_json ->> 'poolStrategy', auth_json ->> 'pool_strategy'), \
-                 ''),
-                    NULLIF(COALESCE(auth_json ->> 'proxyMode', auth_json ->> 'proxy_mode'), ''),
-                    NULLIF(COALESCE(auth_json ->> 'proxyConfigId', auth_json ->> \
-                 'proxy_config_id'), '')
-                 FROM llm_kiro_accounts
-                 WHERE account_name = ANY($1)
-                 ORDER BY account_name",
-                &[&account_names],
-            )
-            .await
-            .context("list postgres kiro route candidates by names")?;
-        Ok(rows
-            .into_iter()
-            .map(|row| KiroRouteCandidateRow {
-                account_name: row.get(0),
-                profile_arn: row.get(1),
-                user_id: row.get(2),
-                status: row.get(3),
-                max_concurrency: row.get(4),
-                rpm_limit: row.get(5),
-                min_start_interval_ms: row.get(6),
-                proxy_config_id: row.get(7),
-                last_error: row.get(8),
-                disabled: row.get(9),
-                minimum_remaining_credits_before_block: row.get::<_, f64>(10).max(0.0),
-                manual_usage_limit: row
-                    .get::<_, Option<f64>>(11)
-                    .and_then(normalize_manual_usage_limit),
-                auth_profile_arn: row.get(12),
-                api_region: row.get(13),
-                pool_strategy: core_store::canonical_kiro_pool_strategy(
-                    row.get::<_, Option<String>>(14).as_deref(),
-                ),
-                proxy_mode: row.get(15),
-                auth_proxy_config_id: row.get(16),
-            })
-            .collect())
-    }
-
-    pub(super) async fn list_kiro_schedulable_route_candidate_rows(
-        &self,
-        account_names: Option<&[String]>,
-        limit: i64,
-    ) -> anyhow::Result<Vec<KiroRouteCandidateRow>> {
-        if matches!(account_names, Some(names) if names.is_empty()) || limit <= 0 {
-            return Ok(Vec::new());
-        }
-        self.ensure_connection_alive()?;
-        let limit = limit.max(1);
-        let sql = "SELECT
-                    a.account_name,
-                    a.profile_arn,
-                    a.user_id,
-                    a.status,
-                    a.max_concurrency,
-                    a.rpm_limit,
-                    a.min_start_interval_ms,
-                    a.proxy_config_id,
-                    a.last_error,
-                    CASE
-                        WHEN jsonb_typeof(a.auth_json -> 'disabled') = 'boolean'
-                        THEN (a.auth_json ->> 'disabled')::boolean
-                        ELSE FALSE
-                    END,
-                    COALESCE(
-                        CASE
-                            WHEN jsonb_typeof(a.auth_json -> 'minimumRemainingCreditsBeforeBlock') \
-                   = 'number'
-                            THEN (a.auth_json ->> 'minimumRemainingCreditsBeforeBlock')::double \
-                   precision
-                        END,
-                        CASE
-                            WHEN jsonb_typeof(a.auth_json -> \
-                   'minimum_remaining_credits_before_block') = 'number'
-                            THEN (a.auth_json ->> \
-                   'minimum_remaining_credits_before_block')::double precision
-                        END,
-                        0.0
-                    ),
-                    CASE
-                        WHEN jsonb_typeof(a.auth_json -> 'manualUsageLimit') = 'number'
-                        THEN (a.auth_json ->> 'manualUsageLimit')::double precision
-                        WHEN jsonb_typeof(a.auth_json -> 'manual_usage_limit') = 'number'
-                        THEN (a.auth_json ->> 'manual_usage_limit')::double precision
-                        ELSE NULL
-                    END,
-                    NULLIF(COALESCE(a.auth_json ->> 'profileArn', a.auth_json ->> 'profile_arn'), \
-                   ''),
-                    NULLIF(COALESCE(a.auth_json ->> 'apiRegion', a.auth_json ->> 'api_region', \
-                   a.auth_json ->> 'region'), ''),
-                    NULLIF(COALESCE(a.auth_json ->> 'poolStrategy', a.auth_json ->> \
-                   'pool_strategy'), ''),
-                    NULLIF(COALESCE(a.auth_json ->> 'proxyMode', a.auth_json ->> 'proxy_mode'), \
-                   ''),
-                    NULLIF(COALESCE(a.auth_json ->> 'proxyConfigId', a.auth_json ->> \
-                   'proxy_config_id'), '')
-                 FROM llm_kiro_accounts a
-                 LEFT JOIN llm_kiro_status_cache s ON s.account_name = a.account_name
-                 WHERE a.status = 'active'
-                   AND NOT CASE
-                       WHEN jsonb_typeof(a.auth_json -> 'disabled') = 'boolean'
-                       THEN (a.auth_json ->> 'disabled')::boolean
-                       ELSE FALSE
-                   END
-                   AND (
-                       s.cache_json IS NULL
-                       OR COALESCE(s.cache_json ->> 'status', '') NOT IN (
-                           'disabled',
-                           'quota_exhausted'
-                       )
-                   )
-                   AND s.balance_json IS NOT NULL
-                   AND s.balance_json <> 'null'::jsonb
-                   AND COALESCE((s.balance_json ->> 'remaining')::double precision, 0) > 0
-                   AND COALESCE((s.balance_json ->> 'remaining')::double precision, 0) > COALESCE(
-                       CASE
-                           WHEN jsonb_typeof(a.auth_json -> 'minimumRemainingCreditsBeforeBlock') \
-                   = 'number'
-                           THEN (a.auth_json ->> 'minimumRemainingCreditsBeforeBlock')::double \
-                   precision
-                       END,
-                       CASE
-                           WHEN jsonb_typeof(a.auth_json -> \
-                   'minimum_remaining_credits_before_block') = 'number'
-                           THEN (a.auth_json ->> 'minimum_remaining_credits_before_block')::double \
-                   precision
-                       END,
-                       0.0
-                   )
-                   AND COALESCE(a.last_error, '') !~* '(401|unauthorized)'
-                   AND COALESCE(s.last_error, '') !~* '(401|unauthorized)'
-                   AND COALESCE(s.cache_json ->> 'error_message', '') !~* '(401|unauthorized)'
-                   AND ($1::text[] IS NULL OR a.account_name = ANY($1))
-                 ORDER BY
-                   COALESCE((s.balance_json ->> 'remaining')::double precision, 0) DESC,
-                   a.account_name
-                 LIMIT $2";
-        let names = account_names.map(<[String]>::to_vec);
-        let rows = self
-            .client
-            .query(sql, &[&names, &limit])
-            .await
-            .context("list schedulable postgres kiro route candidates")?;
-        Ok(rows
-            .into_iter()
-            .map(|row| KiroRouteCandidateRow {
-                account_name: row.get(0),
-                profile_arn: row.get(1),
-                user_id: row.get(2),
-                status: row.get(3),
-                max_concurrency: row.get(4),
-                rpm_limit: row.get(5),
-                min_start_interval_ms: row.get(6),
-                proxy_config_id: row.get(7),
-                last_error: row.get(8),
-                disabled: row.get(9),
-                minimum_remaining_credits_before_block: row.get::<_, f64>(10).max(0.0),
-                manual_usage_limit: row
-                    .get::<_, Option<f64>>(11)
-                    .and_then(normalize_manual_usage_limit),
-                auth_profile_arn: row.get(12),
-                api_region: row.get(13),
-                pool_strategy: core_store::canonical_kiro_pool_strategy(
-                    row.get::<_, Option<String>>(14).as_deref(),
-                ),
-                proxy_mode: row.get(15),
-                auth_proxy_config_id: row.get(16),
-            })
-            .collect())
-    }
-
-    pub(super) async fn list_kiro_cached_status_parts_rows(
-        &self,
-    ) -> anyhow::Result<BTreeMap<String, KiroCachedStatusParts>> {
-        self.ensure_connection_alive()?;
-        let rows = self
-            .client
-            .query(
-                "SELECT account_name, balance_json::text, cache_json::text
-                 FROM llm_kiro_status_cache",
-                &[],
-            )
-            .await
-            .context("list kiro cached status")?;
-        let mut status_by_account = BTreeMap::new();
-        for row in rows {
-            let account_name: String = row.get(0);
-            let balance_json: String = row.get(1);
-            let cache_json: String = row.get(2);
-            let balance = serde_json::from_str::<Option<AdminKiroBalanceView>>(&balance_json)
-                .context("decode kiro cached balance")?;
-            let cache = serde_json::from_str::<AdminKiroCacheView>(&cache_json)
-                .context("decode kiro cached cache view")?;
-            status_by_account.insert(account_name, (balance, cache));
-        }
-        Ok(status_by_account)
-    }
-
-    pub(super) async fn list_kiro_cached_status_parts_rows_by_names(
-        &self,
-        account_names: &[String],
-    ) -> anyhow::Result<BTreeMap<String, KiroCachedStatusParts>> {
-        if account_names.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        self.ensure_connection_alive()?;
-        let rows = self
-            .client
-            .query(
-                "SELECT account_name, balance_json::text, cache_json::text
-                 FROM llm_kiro_status_cache
-                 WHERE account_name = ANY($1)",
-                &[&account_names],
-            )
-            .await
-            .context("list kiro cached status by names")?;
-        let mut status_by_account = BTreeMap::new();
-        for row in rows {
-            let account_name: String = row.get(0);
-            let balance_json: String = row.get(1);
-            let cache_json: String = row.get(2);
-            let balance = serde_json::from_str::<Option<AdminKiroBalanceView>>(&balance_json)
-                .context("decode kiro cached balance")?;
-            let cache = serde_json::from_str::<AdminKiroCacheView>(&cache_json)
-                .context("decode kiro cached cache view")?;
-            status_by_account.insert(account_name, (balance, cache));
-        }
-        Ok(status_by_account)
-    }
-
-    pub(super) async fn get_kiro_cached_status_parts_row(
-        &self,
-        account_name: &str,
-    ) -> anyhow::Result<Option<KiroCachedStatusParts>> {
-        self.ensure_connection_alive()?;
-        let row = self
-            .client
-            .query_opt(
-                "SELECT balance_json::text, cache_json::text
-                 FROM llm_kiro_status_cache
-                 WHERE account_name = $1",
-                &[&account_name],
-            )
-            .await
-            .context("load kiro cached status")?;
-        row.map(|row| {
-            let balance_json: String = row.get(0);
-            let cache_json: String = row.get(1);
-            let balance = serde_json::from_str::<Option<AdminKiroBalanceView>>(&balance_json)
-                .context("decode kiro cached balance")?;
-            let cache = serde_json::from_str::<AdminKiroCacheView>(&cache_json)
-                .context("decode kiro cached cache view")?;
-            Ok((balance, cache))
-        })
-        .transpose()
-    }
-
     pub(super) async fn resolve_route_account_names(
         &self,
         provider_type: &str,
@@ -747,6 +201,10 @@ impl ProviderRouteStore for PostgresControlRepository {
         self.resolve_codex_route_report_for_limit(key, None).await
     }
 
+    /// Snapshot → account views → active-token filter → quota sort.
+    ///
+    /// This is candidate *loading*. Permit selection happens later in the API
+    /// crate. A cache stampede waiter lands on SQL ≤10 instead of a rebuild.
     async fn resolve_codex_route_report_for_limit(
         &self,
         key: &AuthenticatedKey,
@@ -776,13 +234,14 @@ impl ProviderRouteStore for PostgresControlRepository {
             _ => RouteStrategy::Auto,
         };
         let account_group_id_at_event = snapshot.account_group_id_at_event.clone();
-        let status_by_account = self
-            .load_codex_rate_limit_status_cached()
-            .await?
+        let codex_status = self.load_codex_rate_limit_status_cached().await?;
+        let status_by_account = codex_status
+            .as_ref()
             .map(|status| {
                 status
                     .accounts
-                    .into_iter()
+                    .iter()
+                    .cloned()
                     .map(|account| (account.name.clone(), account))
                     .collect::<BTreeMap<_, _>>()
             })
@@ -843,7 +302,6 @@ impl ProviderRouteStore for PostgresControlRepository {
                 proxy: proxy_from_cached_option(view.proxy),
             });
         }
-        let codex_status = self.load_codex_rate_limit_status_cached().await?;
         let runtime_config = RuntimeConfigRecord {
             codex_weight_free: snapshot.codex_weight_free,
             codex_weight_plus: snapshot.codex_weight_plus,
@@ -950,6 +408,10 @@ impl ProviderRouteStore for PostgresControlRepository {
             .next())
     }
 
+    /// Snapshot → account views → schedulable filter.
+    ///
+    /// This is candidate *loading*. Lease selection happens later in the API
+    /// crate. A cache stampede waiter lands on SQL ≤10 instead of a rebuild.
     async fn resolve_kiro_route_candidates(
         &self,
         key: &AuthenticatedKey,
