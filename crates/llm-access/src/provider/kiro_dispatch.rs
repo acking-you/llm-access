@@ -333,10 +333,12 @@ pub async fn dispatch_kiro_proxy(
             "unsupported method",
         );
     }
-    let request =
+    let (request, snapshot_preamble) =
         match maybe_dispatch_anthropic_upstream_pool(key.clone(), request, deps.clone()).await {
             AnthropicUpstreamDispatchOutcome::Handled(response) => return response,
-            AnthropicUpstreamDispatchOutcome::Fallback(request) => request,
+            AnthropicUpstreamDispatchOutcome::Fallback(fallback) => {
+                (fallback.request, fallback.kiro_snapshot_timing)
+            },
         };
     let guard_deps = deps.clone();
     let ProviderDispatchDeps {
@@ -396,7 +398,9 @@ pub async fn dispatch_kiro_proxy(
     // Candidate load only. Permit wait is `select_kiro_route_with_account_permit`.
     let mut routes = match route_store.resolve_kiro_route_candidates(&key).await {
         Ok(report) => {
-            usage_meta.record_route_resolve(&report.timing);
+            let mut timing = report.timing;
+            timing.merge_snapshot_preamble(&snapshot_preamble);
+            usage_meta.record_route_resolve(&timing);
             report.routes
         },
         Err(_) => {

@@ -27,6 +27,10 @@ pub struct UsageTiming {
     /// Time from route entry until the provider handler has parsed the request.
     pub pre_handler_ms: Option<i64>,
     /// Time spent resolving provider route candidates before scheduler wait.
+    ///
+    /// JSON may default these four fields. Postcard journal blocks cannot:
+    /// nested struct layout is positional, so `llm-usage-journal` keeps a
+    /// frozen pre-route-resolve timing type on the legacy decode chain.
     #[serde(default)]
     pub route_resolve_ms: Option<i64>,
     /// Time spent loading the key request snapshot during route resolve.

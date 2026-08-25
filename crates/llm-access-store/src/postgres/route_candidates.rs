@@ -8,7 +8,9 @@
 //! list_*_route_candidate_rows_by_names   targeted view fill
 //! list_*_schedulable_route_candidate_rows
 //!     SQL-filter at most 10 currently dispatchable accounts
-//!     (waiter timeout / rebuild fail / incomplete fill)
+//!     (waiter timeout / rebuild fail / incomplete fill).
+//!     Codex treats a present refresh token as schedulable even when the
+//!     access token is empty so fallback can still hydrate and refresh.
 //! ```
 //!
 //! Schedulable filters stay in SQL so the fallback does not pull every row
@@ -29,6 +31,13 @@ const CODEX_ACCESS_TOKEN_SQL: &str = "COALESCE(
                     auth_json #>> '{tokens,accessToken}',
                     auth_json ->> 'access_token',
                     auth_json ->> 'accessToken'
+                )";
+
+const CODEX_REFRESH_TOKEN_SQL: &str = "COALESCE(
+                    auth_json #>> '{tokens,refresh_token}',
+                    auth_json #>> '{tokens,refreshToken}',
+                    auth_json ->> 'refresh_token',
+                    auth_json ->> 'refreshToken'
                 )";
 
 const CODEX_CANDIDATE_COLUMNS: &str = "account_name, installation_id::text, account_id, status,
@@ -142,7 +151,10 @@ impl PostgresControlRepository {
                  FROM llm_codex_accounts
                  WHERE status = 'active'
                    AND COALESCE(last_error, '') !~* '(401|unauthorized)'
-                   AND NULLIF(BTRIM({CODEX_ACCESS_TOKEN_SQL}), '') IS NOT NULL
+                   AND (
+                       NULLIF(BTRIM({CODEX_ACCESS_TOKEN_SQL}), '') IS NOT NULL
+                       OR NULLIF(BTRIM({CODEX_REFRESH_TOKEN_SQL}), '') IS NOT NULL
+                   )
                    AND ($1::text[] IS NULL OR account_name = ANY($1))
                  ORDER BY last_refresh_at_ms DESC NULLS LAST, account_name
                  LIMIT $2"

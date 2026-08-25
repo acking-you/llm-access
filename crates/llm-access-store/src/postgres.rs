@@ -383,13 +383,15 @@ pub struct PostgresControlRepository {
 /// rebuilds each snapshot/view once. Waiters that time out do not take over;
 /// callers use the SQL ≤10 fallback instead.
 struct RequestCacheRebuilds {
-    kiro_snapshots:
-        cache_coalesce::Singleflight<Option<crate::request_cache::CachedKiroRequestSnapshot>>,
+    kiro_snapshots: cache_coalesce::Singleflight<
+        cache_coalesce::CachedSnapshotFill<crate::request_cache::CachedKiroRequestSnapshot>,
+    >,
     kiro_account_views: cache_coalesce::Singleflight<
         cache_coalesce::CachedAccountViewFill<crate::request_cache::CachedKiroAccountView>,
     >,
-    codex_snapshots:
-        cache_coalesce::Singleflight<Option<crate::request_cache::CachedCodexRequestSnapshot>>,
+    codex_snapshots: cache_coalesce::Singleflight<
+        cache_coalesce::CachedSnapshotFill<crate::request_cache::CachedCodexRequestSnapshot>,
+    >,
     codex_account_views: cache_coalesce::Singleflight<
         cache_coalesce::CachedAccountViewFill<crate::request_cache::CachedCodexAccountView>,
     >,

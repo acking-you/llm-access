@@ -551,23 +551,34 @@ impl ProviderRouteStore for PostgresControlRepository {
         &self,
         key: &AuthenticatedKey,
     ) -> anyhow::Result<ProviderAnthropicUpstreamResolution> {
+        let mut kiro_snapshot_timing = KiroRouteResolveTiming::default();
         let Some(snapshot) = self
-            .load_kiro_request_snapshot_cached(&key.key_id, &mut KiroRouteResolveTiming::default())
+            .load_kiro_request_snapshot_cached(&key.key_id, &mut kiro_snapshot_timing)
             .await?
         else {
-            return Ok(ProviderAnthropicUpstreamResolution::disabled());
+            kiro_snapshot_timing.total_ms = kiro_snapshot_timing.snapshot_load_ms();
+            return Ok(ProviderAnthropicUpstreamResolution {
+                kiro_snapshot_timing,
+                ..ProviderAnthropicUpstreamResolution::disabled()
+            });
         };
         if snapshot.key.provider_type != core_store::PROVIDER_KIRO {
-            return Ok(ProviderAnthropicUpstreamResolution::disabled());
+            kiro_snapshot_timing.total_ms = kiro_snapshot_timing.snapshot_load_ms();
+            return Ok(ProviderAnthropicUpstreamResolution {
+                kiro_snapshot_timing,
+                ..ProviderAnthropicUpstreamResolution::disabled()
+            });
         }
         let pool_mode = core_store::canonical_anthropic_upstream_pool_mode(Some(
             &snapshot.anthropic_upstream_pool_mode,
         ));
         if pool_mode == core_store::ANTHROPIC_UPSTREAM_POOL_MODE_DISABLED {
+            kiro_snapshot_timing.total_ms = kiro_snapshot_timing.snapshot_load_ms();
             return Ok(ProviderAnthropicUpstreamResolution {
                 pool_mode,
                 model_channel_preferences: BTreeMap::new(),
                 routes: Vec::new(),
+                kiro_snapshot_timing,
             });
         }
         let route_strategy_at_event = match snapshot.route_strategy.as_str() {
@@ -634,10 +645,12 @@ impl ProviderRouteStore for PostgresControlRepository {
                 proxy,
             });
         }
+        kiro_snapshot_timing.total_ms = kiro_snapshot_timing.snapshot_load_ms();
         Ok(ProviderAnthropicUpstreamResolution {
             pool_mode,
             model_channel_preferences: snapshot.model_channel_preferences,
             routes,
+            kiro_snapshot_timing,
         })
     }
 

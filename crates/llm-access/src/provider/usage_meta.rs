@@ -190,8 +190,19 @@ impl ProviderUsageMetadata {
         &mut self,
         timing: &llm_access_core::store::CodexRouteResolveTiming,
     ) {
-        self.route_resolve_ms = Some(timing.total_ms);
-        merge_routing_diagnostics_json(self, &timing.to_diagnostics_json());
+        let combined = match self
+            .routing_diagnostics_json
+            .as_deref()
+            .and_then(llm_access_core::store::CodexRouteResolveTiming::from_diagnostics_json)
+        {
+            Some(mut previous) => {
+                previous.accumulate(timing);
+                previous
+            },
+            None => timing.clone(),
+        };
+        self.route_resolve_ms = Some(combined.total_ms);
+        merge_routing_diagnostics_json(self, &combined.to_diagnostics_json());
     }
 
     pub(super) fn mark_upstream_headers(&mut self) {
@@ -444,4 +455,41 @@ pub fn extract_model_from_json_body(body: &Bytes) -> Option<String> {
         .and_then(|value| value.get("model").cloned())
         .and_then(|value| value.as_str().map(str::trim).map(str::to_string))
         .filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use llm_access_core::store::CodexRouteResolveTiming;
+
+    use super::super::ProviderUsageMetadata;
+
+    #[test]
+    fn record_codex_route_resolve_accumulates_two_passes() {
+        let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+        meta.record_codex_route_resolve(&CodexRouteResolveTiming {
+            total_ms: 40,
+            candidate_count: 8,
+            route_fallback: true,
+            route_fallback_reason: "account_view_wait_timeout".to_string(),
+            route_fallback_ms: 12,
+            route_fallback_account_count: 10,
+        });
+        meta.record_codex_route_resolve(&CodexRouteResolveTiming {
+            total_ms: 5,
+            candidate_count: 6,
+            ..CodexRouteResolveTiming::default()
+        });
+        assert_eq!(meta.route_resolve_ms, Some(45));
+        let recorded = CodexRouteResolveTiming::from_diagnostics_json(
+            meta.routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("codex resolve diagnostics");
+        assert_eq!(recorded.total_ms, 45);
+        assert_eq!(recorded.candidate_count, 6);
+        assert!(recorded.route_fallback);
+        assert_eq!(recorded.route_fallback_reason, "account_view_wait_timeout");
+        assert_eq!(recorded.route_fallback_ms, 12);
+    }
 }

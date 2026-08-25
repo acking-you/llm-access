@@ -13,7 +13,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    cache_coalesce::{CachedAccountViewFill, Coalesced},
+    cache_coalesce::{CachedAccountViewFill, CoalesceError, Coalesced},
     cache_convert::{build_cached_kiro_account_view, cached_codex_account_view_from_row},
     elapsed_ms, PostgresControlRepository, ACCOUNT_VIEW_STAMPEDE_FILL_ALL_THRESHOLD,
     ROUTE_FALLBACK_ACCOUNT_LIMIT,
@@ -75,6 +75,7 @@ impl PostgresControlRepository {
             return Ok(views_by_name);
         }
         let fill_all = missing.len() >= ACCOUNT_VIEW_STAMPEDE_FILL_ALL_THRESHOLD;
+        let mut coalesced_fallback = false;
         match self
             .rebuilds
             .codex_account_views
@@ -102,25 +103,29 @@ impl PostgresControlRepository {
                 merge_cached_views(&mut views_by_name, &filled.value.views, &missing);
             },
             Err(err) => {
-                return self
+                coalesced_fallback = true;
+                let fallback = self
                     .load_codex_schedulable_account_views_fallback(
                         Some(missing.as_slice()),
                         timing,
                         err.account_view_reason(),
                     )
-                    .await;
+                    .await?;
+                merge_cached_views(&mut views_by_name, &fallback, &missing);
             },
         }
-        let still_missing = still_missing_names(&missing, &views_by_name);
-        if !still_missing.is_empty() {
-            let remainder = self
-                .load_codex_schedulable_account_views_fallback(
-                    Some(still_missing.as_slice()),
-                    timing,
-                    "account_view_incomplete",
-                )
-                .await?;
-            merge_cached_views(&mut views_by_name, &remainder, &still_missing);
+        if !coalesced_fallback {
+            let still_missing = still_missing_names(&missing, &views_by_name);
+            if !still_missing.is_empty() {
+                let remainder = self
+                    .load_codex_schedulable_account_views_fallback(
+                        Some(still_missing.as_slice()),
+                        timing,
+                        "account_view_incomplete",
+                    )
+                    .await?;
+                merge_cached_views(&mut views_by_name, &remainder, &still_missing);
+            }
         }
         Ok(views_by_name)
     }
@@ -176,6 +181,7 @@ impl PostgresControlRepository {
         let fill_all = missing.len() >= ACCOUNT_VIEW_STAMPEDE_FILL_ALL_THRESHOLD;
         timing.account_view_fill_all = fill_all;
         let coalesce_started = Instant::now();
+        let mut coalesced_fallback = false;
         match self
             .rebuilds
             .kiro_account_views
@@ -204,25 +210,30 @@ impl PostgresControlRepository {
                 merge_cached_views(&mut views_by_name, &filled.value.views, &missing);
             },
             Err(err) => {
-                return self
+                coalesced_fallback = true;
+                record_account_view_coalesce_error(timing, &err, elapsed_ms(coalesce_started));
+                let fallback = self
                     .load_kiro_schedulable_account_views_fallback(
                         Some(missing.as_slice()),
                         timing,
                         err.account_view_reason(),
                     )
-                    .await;
+                    .await?;
+                merge_cached_views(&mut views_by_name, &fallback, &missing);
             },
         }
-        let still_missing = still_missing_names(&missing, &views_by_name);
-        if !still_missing.is_empty() {
-            let remainder = self
-                .load_kiro_schedulable_account_views_fallback(
-                    Some(still_missing.as_slice()),
-                    timing,
-                    "account_view_incomplete",
-                )
-                .await?;
-            merge_cached_views(&mut views_by_name, &remainder, &still_missing);
+        if !coalesced_fallback {
+            let still_missing = still_missing_names(&missing, &views_by_name);
+            if !still_missing.is_empty() {
+                let remainder = self
+                    .load_kiro_schedulable_account_views_fallback(
+                        Some(still_missing.as_slice()),
+                        timing,
+                        "account_view_incomplete",
+                    )
+                    .await?;
+                merge_cached_views(&mut views_by_name, &remainder, &still_missing);
+            }
         }
         timing.account_view_loaded_count = views_by_name.len() as u64;
         timing.account_views_ms = timing
@@ -328,11 +339,6 @@ impl PostgresControlRepository {
             .await?;
         timing.route_fallback_account_count = views.len() as u64;
         timing.route_fallback_ms = elapsed_ms(started);
-        timing.account_view_loaded_count = views.len() as u64;
-        timing.account_views_ms = timing
-            .account_view_generation_ms
-            .saturating_add(timing.account_view_mget_ms)
-            .saturating_add(timing.route_fallback_ms);
         Ok(views)
     }
 
@@ -526,8 +532,30 @@ fn apply_account_view_fill_timing<V>(
     }
 }
 
+fn record_account_view_coalesce_error(
+    timing: &mut KiroRouteResolveTiming,
+    err: &CoalesceError,
+    elapsed_ms_total: i64,
+) {
+    match err {
+        CoalesceError::WaitTimedOut | CoalesceError::WaitFailed => {
+            timing.account_view_coalesced = true;
+            timing.account_view_coalesce_wait_ms = timing
+                .account_view_coalesce_wait_ms
+                .saturating_add(elapsed_ms_total);
+        },
+        CoalesceError::Rebuild(_) => {
+            timing.account_view_postgres_ms = timing
+                .account_view_postgres_ms
+                .saturating_add(elapsed_ms_total);
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::account_view_coalesce_key;
 
     #[test]
@@ -536,6 +564,16 @@ mod tests {
             account_view_coalesce_key("kiro", "core", 9, &["b".to_string(), "a".to_string()], true),
             "kiro:acct-fill:core:9:all"
         );
+    }
+
+    #[test]
+    fn merge_cached_views_keeps_existing_hits() {
+        let mut views = BTreeMap::from([("a".to_string(), 1_u8), ("b".to_string(), 2)]);
+        let filled = BTreeMap::from([("b".to_string(), 9_u8), ("c".to_string(), 3)]);
+        super::merge_cached_views(&mut views, &filled, &["b".to_string(), "c".to_string()]);
+        assert_eq!(views.get("a"), Some(&1));
+        assert_eq!(views.get("b"), Some(&2));
+        assert_eq!(views.get("c"), Some(&3));
     }
 
     #[test]

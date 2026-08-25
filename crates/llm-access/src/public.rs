@@ -140,13 +140,13 @@ struct PublicLlmGatewayUsageEventView {
     request_body_read_ms: Option<i32>,
     request_json_parse_ms: Option<i32>,
     pre_handler_ms: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     route_resolve_ms: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     route_snapshot_ms: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     route_account_views_ms: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     rpm_normalize_ms: Option<i32>,
     first_sse_write_ms: Option<i32>,
     stream_finish_ms: Option<i32>,

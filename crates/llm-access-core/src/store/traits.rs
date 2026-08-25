@@ -271,6 +271,7 @@ pub trait ProviderRouteStore: Send + Sync {
             pool_mode,
             model_channel_preferences: std::collections::BTreeMap::new(),
             routes,
+            kiro_snapshot_timing: super::KiroRouteResolveTiming::default(),
         })
     }
 

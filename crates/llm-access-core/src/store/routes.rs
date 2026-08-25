@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::kiro_account::{AdminKiroBalanceView, AdminKiroCacheView};
@@ -321,6 +321,60 @@ impl KiroRouteResolveTiming {
         })
         .to_string()
     }
+
+    /// Fold a earlier snapshot load (Anthropic pool pre-check) into this
+    /// request's measured resolve. A later cache hit must not hide a cold
+    /// rebuild that already ran on this same request.
+    pub fn merge_snapshot_preamble(&mut self, preamble: &Self) {
+        if preamble.snapshot_load_ms() == 0
+            && preamble.snapshot_cache_get_ms == 0
+            && !preamble.snapshot_coalesced
+            && !preamble.route_fallback
+        {
+            return;
+        }
+        self.generation_ms = self.generation_ms.saturating_add(preamble.generation_ms);
+        self.snapshot_cache_get_ms = self
+            .snapshot_cache_get_ms
+            .saturating_add(preamble.snapshot_cache_get_ms);
+        self.snapshot_rebuild_ms = self
+            .snapshot_rebuild_ms
+            .saturating_add(preamble.snapshot_rebuild_ms);
+        self.snapshot_cache_set_ms = self
+            .snapshot_cache_set_ms
+            .saturating_add(preamble.snapshot_cache_set_ms);
+        self.snapshot_coalesce_wait_ms = self
+            .snapshot_coalesce_wait_ms
+            .saturating_add(preamble.snapshot_coalesce_wait_ms);
+        self.snapshot_ms = self.snapshot_ms.saturating_add(preamble.snapshot_ms);
+        self.total_ms = self.total_ms.saturating_add(preamble.snapshot_load_ms());
+        if preamble.snapshot_coalesced {
+            self.snapshot_coalesced = true;
+        }
+        if !preamble.snapshot_cache_hit {
+            self.snapshot_cache_hit = false;
+        }
+        if preamble.route_fallback {
+            self.route_fallback = true;
+            if self.route_fallback_reason.is_empty() {
+                self.route_fallback_reason = preamble.route_fallback_reason.clone();
+            }
+            self.route_fallback_ms = self
+                .route_fallback_ms
+                .saturating_add(preamble.route_fallback_ms);
+            self.route_fallback_account_count = self
+                .route_fallback_account_count
+                .max(preamble.route_fallback_account_count);
+        }
+    }
+
+    /// Generation + snapshot + SQL fallback cost from a standalone snapshot
+    /// load, such as the Anthropic pool pre-check.
+    pub fn snapshot_load_ms(&self) -> i64 {
+        self.generation_ms
+            .saturating_add(self.snapshot_ms)
+            .saturating_add(self.route_fallback_ms)
+    }
 }
 
 /// Candidate routes plus the load-path timing that produced them.
@@ -349,7 +403,8 @@ impl KiroRouteResolveReport {
 /// Wall-clock breakdown for one Codex candidate-load call.
 ///
 /// This is request-path candidate *loading*, not scheduler waiting.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CodexRouteResolveTiming {
     /// End-to-end candidate resolve time in milliseconds.
     pub total_ms: i64,
@@ -379,6 +434,31 @@ impl CodexRouteResolveTiming {
             }
         })
         .to_string()
+    }
+
+    /// Add a second Codex candidate-load pass (generic then limit-specific)
+    /// so a warmed second call cannot erase the first pass's cost.
+    pub fn accumulate(&mut self, other: &Self) {
+        self.total_ms = self.total_ms.saturating_add(other.total_ms);
+        self.candidate_count = other.candidate_count;
+        if other.route_fallback {
+            self.route_fallback = true;
+            if !other.route_fallback_reason.is_empty() {
+                self.route_fallback_reason = other.route_fallback_reason.clone();
+            }
+            self.route_fallback_ms = self
+                .route_fallback_ms
+                .saturating_add(other.route_fallback_ms);
+            self.route_fallback_account_count = self
+                .route_fallback_account_count
+                .max(other.route_fallback_account_count);
+        }
+    }
+
+    /// Recover a previously recorded Codex resolve from usage diagnostics.
+    pub fn from_diagnostics_json(json: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(json).ok()?;
+        serde_json::from_value(value.get("codex_route_resolve")?.clone()).ok()
     }
 }
 
@@ -622,9 +702,80 @@ mod tests {
             serde_json::from_str(&timing.to_diagnostics_json()).expect("diagnostics json");
         assert_eq!(value["codex_route_resolve"]["route_fallback"], true);
         assert_eq!(value["codex_route_resolve"]["route_fallback_account_count"], 10);
-        assert_eq!(
-            value["codex_route_resolve"]["route_fallback_reason"],
-            "account_view_wait_timeout"
-        );
+    }
+
+    #[test]
+    fn merge_snapshot_preamble_keeps_cold_rebuild_after_later_cache_hit() {
+        let preamble = KiroRouteResolveTiming {
+            generation_ms: 2,
+            snapshot_ms: 40,
+            snapshot_cache_get_ms: 5,
+            snapshot_rebuild_ms: 30,
+            snapshot_cache_set_ms: 5,
+            snapshot_cache_hit: false,
+            route_fallback: true,
+            route_fallback_reason: "snapshot_wait_timeout".to_string(),
+            route_fallback_ms: 8,
+            route_fallback_account_count: 10,
+            ..KiroRouteResolveTiming::default()
+        };
+        let mut later = KiroRouteResolveTiming {
+            total_ms: 12,
+            generation_ms: 1,
+            snapshot_ms: 3,
+            snapshot_cache_get_ms: 3,
+            snapshot_cache_hit: true,
+            candidate_count: 4,
+            ..KiroRouteResolveTiming::default()
+        };
+        later.merge_snapshot_preamble(&preamble);
+        assert_eq!(later.generation_ms, 3);
+        assert_eq!(later.snapshot_ms, 43);
+        assert_eq!(later.snapshot_rebuild_ms, 30);
+        assert_eq!(later.total_ms, 62);
+        assert!(!later.snapshot_cache_hit);
+        assert!(later.route_fallback);
+        assert_eq!(later.route_fallback_reason, "snapshot_wait_timeout");
+        assert_eq!(later.route_fallback_ms, 8);
+        assert_eq!(later.route_fallback_account_count, 10);
+    }
+
+    #[test]
+    fn merge_snapshot_preamble_ignores_empty_preamble() {
+        let mut later = KiroRouteResolveTiming {
+            total_ms: 12,
+            snapshot_cache_hit: true,
+            candidate_count: 4,
+            ..KiroRouteResolveTiming::default()
+        };
+        later.merge_snapshot_preamble(&KiroRouteResolveTiming::default());
+        assert_eq!(later.total_ms, 12);
+        assert!(later.snapshot_cache_hit);
+        assert_eq!(later.candidate_count, 4);
+    }
+
+    #[test]
+    fn codex_route_resolve_timing_accumulate_keeps_first_pass_cost() {
+        let mut first = CodexRouteResolveTiming {
+            total_ms: 40,
+            candidate_count: 8,
+            route_fallback: true,
+            route_fallback_reason: "account_view_wait_timeout".to_string(),
+            route_fallback_ms: 12,
+            route_fallback_account_count: 10,
+        };
+        first.accumulate(&CodexRouteResolveTiming {
+            total_ms: 5,
+            candidate_count: 6,
+            ..CodexRouteResolveTiming::default()
+        });
+        assert_eq!(first.total_ms, 45);
+        assert_eq!(first.candidate_count, 6);
+        assert!(first.route_fallback);
+        assert_eq!(first.route_fallback_reason, "account_view_wait_timeout");
+        assert_eq!(first.route_fallback_ms, 12);
+        let decoded = CodexRouteResolveTiming::from_diagnostics_json(&first.to_diagnostics_json())
+            .expect("round-trip diagnostics");
+        assert_eq!(decoded, first);
     }
 }

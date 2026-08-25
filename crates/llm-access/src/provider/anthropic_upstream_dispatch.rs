@@ -23,7 +23,7 @@ use llm_access_core::{
     provider::{ProtocolFamily, ProviderType},
     store::{
         self as core_store, AnthropicUpstreamChannelUsageDelta, AuthenticatedKey,
-        ProviderAnthropicUpstreamRoute,
+        KiroRouteResolveTiming, ProviderAnthropicUpstreamRoute,
     },
     usage::UsageEvent,
 };
@@ -60,9 +60,24 @@ static DIRECT_ANTHROPIC_SCHEDULER: LazyLock<Mutex<SmoothWeightedRoundRobin>> =
     LazyLock::new(|| Mutex::new(SmoothWeightedRoundRobin::default()));
 const MAX_DIRECT_ANTHROPIC_RESPONSE_BYTES: usize = MAX_PROVIDER_PROXY_BODY_BYTES;
 
+pub(super) struct AnthropicKiroFallback {
+    pub request: Request<Body>,
+    pub kiro_snapshot_timing: KiroRouteResolveTiming,
+}
+
 pub(super) enum AnthropicUpstreamDispatchOutcome {
     Handled(axum::response::Response),
-    Fallback(Request<Body>),
+    Fallback(Box<AnthropicKiroFallback>),
+}
+
+fn kiro_pool_fallback(
+    request: Request<Body>,
+    kiro_snapshot_timing: &KiroRouteResolveTiming,
+) -> AnthropicUpstreamDispatchOutcome {
+    AnthropicUpstreamDispatchOutcome::Fallback(Box::new(AnthropicKiroFallback {
+        request,
+        kiro_snapshot_timing: kiro_snapshot_timing.clone(),
+    }))
 }
 
 #[derive(Clone)]
@@ -158,7 +173,7 @@ pub(super) async fn maybe_dispatch_anthropic_upstream_pool(
     };
     let mode = resolution.pool_mode;
     if mode == core_store::ANTHROPIC_UPSTREAM_POOL_MODE_DISABLED {
-        return AnthropicUpstreamDispatchOutcome::Fallback(request);
+        return kiro_pool_fallback(request, &resolution.kiro_snapshot_timing);
     }
     if mode == core_store::ANTHROPIC_UPSTREAM_POOL_MODE_KIRO_BEFORE_ANTHROPIC {
         // Kiro-first keys still honor exact model->channel preferences: a
@@ -170,6 +185,7 @@ pub(super) async fn maybe_dispatch_anthropic_upstream_pool(
             deps,
             resolution.model_channel_preferences,
             resolution.routes,
+            resolution.kiro_snapshot_timing,
         )
         .await;
     }
@@ -182,7 +198,7 @@ pub(super) async fn maybe_dispatch_anthropic_upstream_pool(
                 "direct Anthropic upstream route is not configured",
             ))
         } else {
-            AnthropicUpstreamDispatchOutcome::Fallback(request)
+            kiro_pool_fallback(request, &resolution.kiro_snapshot_timing)
         };
     }
 
@@ -194,6 +210,7 @@ pub(super) async fn maybe_dispatch_anthropic_upstream_pool(
         resolution.model_channel_preferences,
         routes,
         fallback_to_kiro,
+        resolution.kiro_snapshot_timing,
     )
     .await
 }
@@ -207,9 +224,10 @@ async fn dispatch_model_channel_preference_before_kiro(
     deps: ProviderDispatchDeps,
     model_channel_preferences: std::collections::BTreeMap<String, String>,
     routes: Vec<ProviderAnthropicUpstreamRoute>,
+    kiro_snapshot_timing: KiroRouteResolveTiming,
 ) -> AnthropicUpstreamDispatchOutcome {
     if model_channel_preferences.is_empty() || routes.is_empty() {
-        return AnthropicUpstreamDispatchOutcome::Fallback(request);
+        return kiro_pool_fallback(request, &kiro_snapshot_timing);
     }
     let (parts, body) = request.into_parts();
     let body = match to_bytes(body, MAX_PROVIDER_PROXY_BODY_BYTES).await {
@@ -231,7 +249,7 @@ async fn dispatch_model_channel_preference_before_kiro(
         thinking_guard_diagnostics: None,
     };
     let Some(model) = peek_request_model(&replay.body) else {
-        return AnthropicUpstreamDispatchOutcome::Fallback(replay.rebuild());
+        return kiro_pool_fallback(replay.rebuild(), &kiro_snapshot_timing);
     };
     let managed = deps.kiro_model_registry.resolve(&model);
     if managed.as_ref().is_some_and(|model| !model.enabled) {
@@ -249,7 +267,7 @@ async fn dispatch_model_channel_preference_before_kiro(
     let Some(channel) =
         core_store::kiro_model_channel_preference(&model_channel_preferences, preference_model)
     else {
-        return AnthropicUpstreamDispatchOutcome::Fallback(replay.rebuild());
+        return kiro_pool_fallback(replay.rebuild(), &kiro_snapshot_timing);
     };
     let preferred_routes = routes
         .into_iter()
@@ -262,7 +280,7 @@ async fn dispatch_model_channel_preference_before_kiro(
             channel,
             "model channel preference points at a channel that is not resolvable; using kiro pool"
         );
-        return AnthropicUpstreamDispatchOutcome::Fallback(replay.rebuild());
+        return kiro_pool_fallback(replay.rebuild(), &kiro_snapshot_timing);
     }
     dispatch_anthropic_upstream_routes(
         key,
@@ -271,6 +289,7 @@ async fn dispatch_model_channel_preference_before_kiro(
         model_channel_preferences,
         preferred_routes,
         true,
+        kiro_snapshot_timing,
     )
     .await
 }
@@ -323,6 +342,7 @@ pub(super) async fn dispatch_anthropic_upstream_after_unsupported_kiro_model(
         resolution.model_channel_preferences,
         resolution.routes,
         false,
+        resolution.kiro_snapshot_timing,
     )
     .await
     {
@@ -338,6 +358,7 @@ async fn dispatch_anthropic_upstream_routes(
     model_channel_preferences: std::collections::BTreeMap<String, String>,
     routes: Vec<ProviderAnthropicUpstreamRoute>,
     fallback_to_kiro: bool,
+    kiro_snapshot_timing: KiroRouteResolveTiming,
 ) -> AnthropicUpstreamDispatchOutcome {
     let thinking_guard_diagnostics = request
         .extensions()
@@ -378,6 +399,7 @@ async fn dispatch_anthropic_upstream_routes(
     if let Some(diagnostics) = replay.thinking_guard_diagnostics.as_ref() {
         merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
     }
+    usage_meta.record_route_resolve(&kiro_snapshot_timing);
 
     let Some(public_path) = normalized_kiro_messages_path(replay.uri.path()) else {
         return AnthropicUpstreamDispatchOutcome::Handled(kiro_json_error(
@@ -490,7 +512,7 @@ async fn dispatch_anthropic_upstream_routes(
         .collect::<Vec<_>>();
     if route_queue.is_empty() {
         return if fallback_to_kiro {
-            AnthropicUpstreamDispatchOutcome::Fallback(replay.rebuild())
+            kiro_pool_fallback(replay.rebuild(), &kiro_snapshot_timing)
         } else {
             AnthropicUpstreamDispatchOutcome::Handled(all_channels_cooling_down_response(
                 shortest_cooldown,
@@ -568,7 +590,7 @@ async fn dispatch_anthropic_upstream_routes(
 
     if fallback_to_kiro {
         replay.thinking_guard_diagnostics = thinking_guard_diagnostics;
-        AnthropicUpstreamDispatchOutcome::Fallback(replay.rebuild())
+        kiro_pool_fallback(replay.rebuild(), &kiro_snapshot_timing)
     } else {
         AnthropicUpstreamDispatchOutcome::Handled(
             last_upstream_rate_limit

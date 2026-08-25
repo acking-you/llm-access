@@ -753,6 +753,7 @@ impl ProviderRouteStore for StaticKiroWithAnthropicRouteStore {
             pool_mode: self.anthropic_pool_mode.clone(),
             model_channel_preferences: self.anthropic_model_channel_preferences.clone(),
             routes: self.anthropic_routes.clone(),
+            kiro_snapshot_timing: Default::default(),
         })
     }
 

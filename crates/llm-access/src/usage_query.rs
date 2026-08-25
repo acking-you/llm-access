@@ -151,13 +151,13 @@ pub(crate) struct AdminUsageEventView {
     pub(crate) request_body_read_ms: Option<i32>,
     pub(crate) request_json_parse_ms: Option<i32>,
     pub(crate) pre_handler_ms: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) route_resolve_ms: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) route_snapshot_ms: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) route_account_views_ms: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rpm_normalize_ms: Option<i32>,
     pub(crate) first_sse_write_ms: Option<i32>,
     pub(crate) stream_finish_ms: Option<i32>,

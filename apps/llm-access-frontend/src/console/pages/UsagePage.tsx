@@ -979,26 +979,29 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
     { label: "调度兜底 SQL", value: resolve.route_fallback_ms },
     { label: "过滤组装", value: resolve.filter_build_ms },
     { label: "RPM 归一化", value: props.detail.rpm_normalize_ms },
-  ];
+  ].filter((row) => typeof row.value === "number" && Number.isFinite(row.value));
+  const flags = [
+    presentFlag("Snapshot 缓存命中", resolve.snapshot_cache_hit, { true: "success", false: "warning" }),
+    presentFlag("Snapshot 合并命中", resolve.snapshot_coalesced, { true: "success" }),
+    presentCount("Snapshot 选中账号数", resolve.account_view_selected_count),
+    presentCount("View 缓存缺失数", resolve.account_view_missing_count, numberValue(resolve.account_view_missing_count) > 0 ? "warning" : "success"),
+    presentFlag("View 合并命中", resolve.account_view_coalesced, { true: "success" }),
+    presentFlag("View 全量回填", resolve.account_view_fill_all, { true: "warning" }),
+    presentCount("View 实际加载数", resolve.account_view_loaded_count),
+    presentFlag("走了兜底策略", resolve.route_fallback, { true: "warning", false: "success" }),
+    typeof resolve.route_fallback_reason === "string" && resolve.route_fallback_reason
+      ? { label: "兜底原因", value: resolve.route_fallback_reason }
+      : null,
+    presentCount("兜底账号数", resolve.route_fallback_account_count),
+    presentCount("可调度候选数", resolve.candidate_count),
+  ].filter((item): item is { label: string; value: string; tone?: Tone } => item != null);
   return (
     <section className="console-usage-section">
       <div className="console-section-head"><h3>候选账号加载分解</h3></div>
       <p className="console-muted">
         这是 {isKiro ? "`resolve_kiro_route_candidates`" : "`resolve_codex_route_candidates`"} 的加载路径，不是调度排队。调度等待仍看「调度等待」。
       </p>
-      <KeyValueGrid items={[
-        { label: "Snapshot 缓存命中", value: boolValue(resolve.snapshot_cache_hit) ? "是" : "否", tone: boolValue(resolve.snapshot_cache_hit) ? "success" : "warning" },
-        { label: "Snapshot 合并命中", value: boolValue(resolve.snapshot_coalesced) ? "是" : "否", tone: boolValue(resolve.snapshot_coalesced) ? "success" : undefined },
-        { label: "Snapshot 选中账号数", value: compactNumber(resolve.account_view_selected_count) },
-        { label: "View 缓存缺失数", value: compactNumber(resolve.account_view_missing_count), tone: numberValue(resolve.account_view_missing_count) > 0 ? "warning" : "success" },
-        { label: "View 合并命中", value: boolValue(resolve.account_view_coalesced) ? "是" : "否", tone: boolValue(resolve.account_view_coalesced) ? "success" : undefined },
-        { label: "View 全量回填", value: boolValue(resolve.account_view_fill_all) ? "是" : "否", tone: boolValue(resolve.account_view_fill_all) ? "warning" : undefined },
-        { label: "View 实际加载数", value: compactNumber(resolve.account_view_loaded_count) },
-        { label: "走了兜底策略", value: boolValue(resolve.route_fallback) ? "是" : "否", tone: boolValue(resolve.route_fallback) ? "warning" : "success" },
-        { label: "兜底原因", value: text(resolve.route_fallback_reason) },
-        { label: "兜底账号数", value: compactNumber(resolve.route_fallback_account_count) },
-        { label: "可调度候选数", value: compactNumber(resolve.candidate_count) },
-      ]} />
+      {flags.length > 0 ? <KeyValueGrid items={flags} /> : null}
       <div className="console-timing-list">
         {rows.map((row) => {
           const value = typeof row.value === "number" && Number.isFinite(row.value) ? Math.max(0, row.value) : null;
@@ -1013,6 +1016,24 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
       </div>
     </section>
   );
+}
+
+function presentFlag(
+  label: string,
+  value: unknown,
+  tones: { true?: Tone; false?: Tone },
+): { label: string; value: string; tone?: Tone } | null {
+  if (typeof value !== "boolean") return null;
+  return { label, value: value ? "是" : "否", tone: value ? tones.true : tones.false };
+}
+
+function presentCount(
+  label: string,
+  value: unknown,
+  tone?: Tone,
+): { label: string; value: string; tone?: Tone } | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return { label, value: compactNumber(value), tone };
 }
 
 function DetailSection(props: { title: string; children: ReactNode }) {

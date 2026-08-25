@@ -187,6 +187,118 @@ pub struct JournalUsageEventV1 {
     pub upstream_request: UsageUpstreamRequest,
 }
 
+/// UsageTiming layout before route-resolve fields were inserted ahead of
+/// `first_sse_write_ms`. Postcard is positional, so JSON `serde(default)`
+/// cannot recover this nested sequence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct LegacyUsageTimingV1 {
+    latency_ms: Option<i64>,
+    routing_wait_ms: Option<i64>,
+    upstream_headers_ms: Option<i64>,
+    post_headers_body_ms: Option<i64>,
+    request_body_read_ms: Option<i64>,
+    request_json_parse_ms: Option<i64>,
+    pre_handler_ms: Option<i64>,
+    first_sse_write_ms: Option<i64>,
+    stream_finish_ms: Option<i64>,
+}
+
+impl LegacyUsageTimingV1 {
+    fn into_current(self) -> UsageTiming {
+        UsageTiming {
+            latency_ms: self.latency_ms,
+            routing_wait_ms: self.routing_wait_ms,
+            upstream_headers_ms: self.upstream_headers_ms,
+            post_headers_body_ms: self.post_headers_body_ms,
+            request_body_read_ms: self.request_body_read_ms,
+            request_json_parse_ms: self.request_json_parse_ms,
+            pre_handler_ms: self.pre_handler_ms,
+            first_sse_write_ms: self.first_sse_write_ms,
+            stream_finish_ms: self.stream_finish_ms,
+            ..UsageTiming::default()
+        }
+    }
+
+    #[cfg(test)]
+    fn from_current(timing: &UsageTiming) -> Self {
+        Self {
+            latency_ms: timing.latency_ms,
+            routing_wait_ms: timing.routing_wait_ms,
+            upstream_headers_ms: timing.upstream_headers_ms,
+            post_headers_body_ms: timing.post_headers_body_ms,
+            request_body_read_ms: timing.request_body_read_ms,
+            request_json_parse_ms: timing.request_json_parse_ms,
+            pre_handler_ms: timing.pre_handler_ms,
+            first_sse_write_ms: timing.first_sse_write_ms,
+            stream_finish_ms: timing.stream_finish_ms,
+        }
+    }
+}
+
+/// Current V1 event envelope with the pre-route-resolve timing layout.
+///
+/// Journals written before route-resolve fields were added to `UsageTiming`
+/// still use this nested sequence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct LegacyJournalUsageEventBeforeRouteResolveTimingV1 {
+    schema_version: u16,
+    event_id: String,
+    created_at_ms: i64,
+    provider_type: ProviderType,
+    protocol_family: ProtocolFamily,
+    key_id: String,
+    key_name: String,
+    account_name: Option<String>,
+    account_group_id_at_event: Option<String>,
+    route_strategy_at_event: Option<RouteStrategy>,
+    request_method: String,
+    request_url: String,
+    endpoint: String,
+    model: Option<String>,
+    mapped_model: Option<String>,
+    status_code: i64,
+    request_body_bytes: Option<i64>,
+    quota_failover_count: u64,
+    #[serde(default)]
+    retry: UsageRetryDetails,
+    routing_diagnostics_json: Option<String>,
+    input_uncached_tokens: i64,
+    input_cached_tokens: i64,
+    output_tokens: i64,
+    billable_tokens: i64,
+    credit_usage: Option<String>,
+    usage_missing: bool,
+    credit_usage_missing: bool,
+    client_ip: String,
+    ip_region: String,
+    request_headers_json: String,
+    last_message_content: Option<String>,
+    client_request_body_json: Option<String>,
+    upstream_request_body_json: Option<String>,
+    full_request_json: Option<String>,
+    #[serde(default)]
+    error_message: Option<String>,
+    #[serde(default)]
+    error_class: Option<String>,
+    #[serde(default)]
+    session_blocked: bool,
+    #[serde(default)]
+    response_image_count: Option<i64>,
+    #[serde(default)]
+    error_body: Option<String>,
+    #[serde(default)]
+    response_body: Option<String>,
+    timing: LegacyUsageTimingV1,
+    stream: UsageStreamDetails,
+    #[serde(default)]
+    upstream_request: UsageUpstreamRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct LegacyJournalUsageBatchBeforeRouteResolveTimingV1 {
+    events: Vec<LegacyJournalUsageEventBeforeRouteResolveTimingV1>,
+}
+
 /// Journal event layout used immediately before lightweight upstream request
 /// metadata was appended to schema V1.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -231,7 +343,7 @@ struct LegacyJournalUsageEventBeforeUpstreamRequestV1 {
     response_image_count: Option<i64>,
     error_body: Option<String>,
     response_body: Option<String>,
-    timing: UsageTiming,
+    timing: LegacyUsageTimingV1,
     stream: UsageStreamDetails,
 }
 
@@ -275,7 +387,7 @@ struct LegacyJournalUsageEventV1 {
     client_request_body_json: Option<String>,
     upstream_request_body_json: Option<String>,
     full_request_json: Option<String>,
-    timing: UsageTiming,
+    timing: LegacyUsageTimingV1,
     stream: UsageStreamDetails,
 }
 
@@ -322,13 +434,112 @@ struct LegacyJournalUsageEventWithErrorPayloadsV1 {
     error_message: Option<String>,
     error_body: Option<String>,
     response_body: Option<String>,
-    timing: UsageTiming,
+    timing: LegacyUsageTimingV1,
     stream: UsageStreamDetails,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct LegacyJournalUsageBatchWithErrorPayloadsV1 {
     events: Vec<LegacyJournalUsageEventWithErrorPayloadsV1>,
+}
+
+impl LegacyJournalUsageEventBeforeRouteResolveTimingV1 {
+    fn into_current(self) -> JournalUsageEventV1 {
+        JournalUsageEventV1 {
+            schema_version: self.schema_version,
+            event_id: self.event_id,
+            created_at_ms: self.created_at_ms,
+            provider_type: self.provider_type,
+            protocol_family: self.protocol_family,
+            key_id: self.key_id,
+            key_name: self.key_name,
+            account_name: self.account_name,
+            account_group_id_at_event: self.account_group_id_at_event,
+            route_strategy_at_event: self.route_strategy_at_event,
+            request_method: self.request_method,
+            request_url: self.request_url,
+            endpoint: self.endpoint,
+            model: self.model,
+            mapped_model: self.mapped_model,
+            status_code: self.status_code,
+            request_body_bytes: self.request_body_bytes,
+            quota_failover_count: self.quota_failover_count,
+            retry: self.retry,
+            routing_diagnostics_json: self.routing_diagnostics_json,
+            input_uncached_tokens: self.input_uncached_tokens,
+            input_cached_tokens: self.input_cached_tokens,
+            output_tokens: self.output_tokens,
+            billable_tokens: self.billable_tokens,
+            credit_usage: self.credit_usage,
+            usage_missing: self.usage_missing,
+            credit_usage_missing: self.credit_usage_missing,
+            client_ip: self.client_ip,
+            ip_region: self.ip_region,
+            request_headers_json: self.request_headers_json,
+            last_message_content: self.last_message_content,
+            client_request_body_json: self.client_request_body_json,
+            upstream_request_body_json: self.upstream_request_body_json,
+            full_request_json: self.full_request_json,
+            error_message: self.error_message,
+            error_class: self.error_class,
+            session_blocked: self.session_blocked,
+            response_image_count: self.response_image_count,
+            error_body: self.error_body,
+            response_body: self.response_body,
+            timing: self.timing.into_current(),
+            stream: self.stream,
+            upstream_request: self.upstream_request,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_current(value: &JournalUsageEventV1) -> Self {
+        Self {
+            schema_version: value.schema_version,
+            event_id: value.event_id.clone(),
+            created_at_ms: value.created_at_ms,
+            provider_type: value.provider_type,
+            protocol_family: value.protocol_family,
+            key_id: value.key_id.clone(),
+            key_name: value.key_name.clone(),
+            account_name: value.account_name.clone(),
+            account_group_id_at_event: value.account_group_id_at_event.clone(),
+            route_strategy_at_event: value.route_strategy_at_event,
+            request_method: value.request_method.clone(),
+            request_url: value.request_url.clone(),
+            endpoint: value.endpoint.clone(),
+            model: value.model.clone(),
+            mapped_model: value.mapped_model.clone(),
+            status_code: value.status_code,
+            request_body_bytes: value.request_body_bytes,
+            quota_failover_count: value.quota_failover_count,
+            retry: value.retry.clone(),
+            routing_diagnostics_json: value.routing_diagnostics_json.clone(),
+            input_uncached_tokens: value.input_uncached_tokens,
+            input_cached_tokens: value.input_cached_tokens,
+            output_tokens: value.output_tokens,
+            billable_tokens: value.billable_tokens,
+            credit_usage: value.credit_usage.clone(),
+            usage_missing: value.usage_missing,
+            credit_usage_missing: value.credit_usage_missing,
+            client_ip: value.client_ip.clone(),
+            ip_region: value.ip_region.clone(),
+            request_headers_json: value.request_headers_json.clone(),
+            last_message_content: value.last_message_content.clone(),
+            client_request_body_json: value.client_request_body_json.clone(),
+            upstream_request_body_json: value.upstream_request_body_json.clone(),
+            full_request_json: value.full_request_json.clone(),
+            error_message: value.error_message.clone(),
+            error_class: value.error_class.clone(),
+            session_blocked: value.session_blocked,
+            response_image_count: value.response_image_count,
+            error_body: value.error_body.clone(),
+            response_body: value.response_body.clone(),
+            timing: LegacyUsageTimingV1::from_current(&value.timing),
+            stream: value.stream.clone(),
+            upstream_request: value.upstream_request.clone(),
+        }
+    }
 }
 
 impl JournalUsageEventV1 {
@@ -473,7 +684,7 @@ impl LegacyJournalUsageEventBeforeUpstreamRequestV1 {
             response_image_count: self.response_image_count,
             error_body: self.error_body,
             response_body: self.response_body,
-            timing: self.timing,
+            timing: self.timing.into_current(),
             stream: self.stream,
             upstream_request: UsageUpstreamRequest::default(),
         }
@@ -522,7 +733,7 @@ impl LegacyJournalUsageEventBeforeUpstreamRequestV1 {
             response_image_count: value.response_image_count,
             error_body: value.error_body.clone(),
             response_body: value.response_body.clone(),
-            timing: value.timing.clone(),
+            timing: LegacyUsageTimingV1::from_current(&value.timing),
             stream: value.stream.clone(),
         }
     }
@@ -571,7 +782,7 @@ impl LegacyJournalUsageEventV1 {
             response_image_count: None,
             error_body: None,
             response_body: None,
-            timing: self.timing,
+            timing: self.timing.into_current(),
             stream: self.stream,
             upstream_request: UsageUpstreamRequest::default(),
         }
@@ -621,7 +832,7 @@ impl LegacyJournalUsageEventWithErrorPayloadsV1 {
             response_image_count: None,
             error_body: self.error_body,
             response_body: self.response_body,
-            timing: self.timing,
+            timing: self.timing.into_current(),
             stream: self.stream,
             upstream_request: UsageUpstreamRequest::default(),
         }
@@ -994,6 +1205,17 @@ pub fn decode_journal_usage_batch(bytes: &[u8]) -> Result<JournalUsageBatchV1, p
         Ok(batch) => Ok(batch),
         Err(_) => {
             if let Ok(legacy) =
+                postcard::from_bytes::<LegacyJournalUsageBatchBeforeRouteResolveTimingV1>(bytes)
+            {
+                return Ok(JournalUsageBatchV1 {
+                    events: legacy
+                        .events
+                        .into_iter()
+                        .map(LegacyJournalUsageEventBeforeRouteResolveTimingV1::into_current)
+                        .collect(),
+                });
+            }
+            if let Ok(legacy) =
                 postcard::from_bytes::<LegacyJournalUsageBatchBeforeUpstreamRequestV1>(bytes)
             {
                 return Ok(JournalUsageBatchV1 {
@@ -1045,9 +1267,12 @@ mod tests {
     use super::{
         decode_journal_rollup_batch_block, decode_journal_usage_batch, encode_rollup_batch_v1,
         JournalRollupBatchV1, JournalRollupDeltaV1, JournalRollupLastUsedCountV1,
-        JournalUsageBatchV1, JournalUsageEventV1, LegacyJournalUsageBatchBeforeUpstreamRequestV1,
-        LegacyJournalUsageBatchV1, LegacyJournalUsageEventBeforeUpstreamRequestV1,
-        LegacyJournalUsageEventV1, PreviousJournalRollupBatchBlockV1, PreviousJournalRollupBatchV1,
+        JournalUsageBatchV1, JournalUsageEventV1,
+        LegacyJournalUsageBatchBeforeRouteResolveTimingV1,
+        LegacyJournalUsageBatchBeforeUpstreamRequestV1, LegacyJournalUsageBatchV1,
+        LegacyJournalUsageEventBeforeRouteResolveTimingV1,
+        LegacyJournalUsageEventBeforeUpstreamRequestV1, LegacyJournalUsageEventV1,
+        LegacyUsageTimingV1, PreviousJournalRollupBatchBlockV1, PreviousJournalRollupBatchV1,
     };
 
     #[test]
@@ -1080,6 +1305,43 @@ mod tests {
         assert_eq!(decoded.events[0].error_class, current.error_class);
         assert_eq!(decoded.events[0].response_image_count, current.response_image_count);
         assert_eq!(decoded.events[0].upstream_request, UsageUpstreamRequest::default());
+        assert_eq!(decoded.events[0].timing.first_sse_write_ms, Some(7));
+        assert_eq!(decoded.events[0].timing.route_resolve_ms, None);
+        assert_eq!(decoded.events[0].stream, current.stream);
+    }
+
+    #[test]
+    fn journal_event_decodes_payload_before_route_resolve_timing_fields() {
+        let current = JournalUsageEventV1::from_usage_event(&test_usage_event(
+            "evt-wire-before-route-resolve",
+        ));
+        let mut current = current;
+        current.timing.route_resolve_ms = Some(40);
+        current.timing.route_snapshot_ms = Some(41);
+        current.timing.route_account_views_ms = Some(42);
+        current.timing.rpm_normalize_ms = Some(43);
+        let legacy = LegacyJournalUsageEventBeforeRouteResolveTimingV1::from_current(&current);
+        let bytes = postcard::to_allocvec(&LegacyJournalUsageBatchBeforeRouteResolveTimingV1 {
+            events: vec![legacy],
+        })
+        .expect("encode event without route-resolve timing fields");
+
+        let decoded =
+            decode_journal_usage_batch(&bytes).expect("decode event with legacy usage timing");
+
+        assert_eq!(decoded.events[0].event_id, current.event_id);
+        assert_eq!(decoded.events[0].timing.latency_ms, Some(123));
+        assert_eq!(decoded.events[0].timing.pre_handler_ms, Some(6));
+        assert_eq!(decoded.events[0].timing.first_sse_write_ms, Some(7));
+        assert_eq!(decoded.events[0].timing.stream_finish_ms, Some(8));
+        assert_eq!(decoded.events[0].timing.route_resolve_ms, None);
+        assert_eq!(decoded.events[0].timing.route_snapshot_ms, None);
+        assert_eq!(decoded.events[0].stream.stream_completed_cleanly, Some(true));
+        assert_eq!(decoded.events[0].stream.bytes_streamed, Some(100));
+        assert_eq!(
+            decoded.events[0].upstream_request.url.as_deref(),
+            Some("https://upstream.example.test/v1/messages")
+        );
     }
 
     #[test]
@@ -1131,7 +1393,7 @@ mod tests {
             client_request_body_json: event.client_request_body_json.clone(),
             upstream_request_body_json: event.upstream_request_body_json.clone(),
             full_request_json: event.full_request_json.clone(),
-            timing: event.timing.clone(),
+            timing: LegacyUsageTimingV1::from_current(&event.timing),
             stream: event.stream.clone(),
         };
         let bytes = postcard::to_allocvec(&LegacyJournalUsageBatchV1 {
@@ -1185,7 +1447,7 @@ mod tests {
             error_message: Option<String>,
             error_body: Option<String>,
             response_body: Option<String>,
-            timing: UsageTiming,
+            timing: LegacyUsageTimingV1,
             stream: UsageStreamDetails,
         }
 
@@ -1235,7 +1497,7 @@ mod tests {
             error_message: event.error_message.clone(),
             error_body: event.error_body.clone(),
             response_body: event.response_body.clone(),
-            timing: event.timing.clone(),
+            timing: LegacyUsageTimingV1::from_current(&event.timing),
             stream: event.stream.clone(),
         };
         let bytes = postcard::to_allocvec(&PreviousJournalUsageBatchV1 {

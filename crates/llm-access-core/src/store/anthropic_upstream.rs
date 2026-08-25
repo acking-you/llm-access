@@ -398,7 +398,7 @@ const fn default_anthropic_upstream_rpm_limit() -> u64 {
 }
 
 /// Per-request direct Anthropic routing plan for a Kiro key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProviderAnthropicUpstreamResolution {
     /// Canonical key-level pool mode.
     pub pool_mode: String,
@@ -406,6 +406,10 @@ pub struct ProviderAnthropicUpstreamResolution {
     pub model_channel_preferences: BTreeMap<String, String>,
     /// Eligible direct upstream candidates for this request.
     pub routes: Vec<ProviderAnthropicUpstreamRoute>,
+    /// Snapshot-load timing from the shared Kiro request snapshot used to
+    /// decide pool mode. Kiro dispatch folds this into usage when falling
+    /// back so a disabled-pool pre-check cannot hide a cold cache rebuild.
+    pub kiro_snapshot_timing: super::routes::KiroRouteResolveTiming,
 }
 
 impl ProviderAnthropicUpstreamResolution {
@@ -415,6 +419,7 @@ impl ProviderAnthropicUpstreamResolution {
             pool_mode: default_anthropic_upstream_pool_mode(),
             model_channel_preferences: BTreeMap::new(),
             routes: Vec::new(),
+            kiro_snapshot_timing: super::routes::KiroRouteResolveTiming::default(),
         }
     }
 }

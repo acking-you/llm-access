@@ -13,7 +13,7 @@ use llm_access_core::store::{self as core_store, CodexRouteResolveTiming, KiroRo
 use serde::{de::DeserializeOwned, Serialize};
 
 use super::{
-    cache_coalesce::CoalesceError,
+    cache_coalesce::{CachedSnapshotFill, CoalesceError, Coalesced},
     cache_convert::{cached_authenticated_key_from_bundle, effective_kiro_cache_policy_json},
     elapsed_ms,
     json::{decode_optional_json, non_negative_i64_to_u64},
@@ -74,7 +74,7 @@ impl PostgresControlRepository {
             })
             .await
         {
-            Ok(coalesced) => Ok(coalesced.value),
+            Ok(coalesced) => Ok(coalesced.value.snapshot),
             Err(err) => {
                 self.fallback_codex_request_snapshot(key_id, generation, timing, err)
                     .await
@@ -135,22 +135,11 @@ impl PostgresControlRepository {
             .await
         {
             Ok(coalesced) => {
-                let coalesce_elapsed = elapsed_ms(coalesce_started);
-                if coalesced.joined {
-                    timing.snapshot_coalesced = true;
-                    timing.snapshot_coalesce_wait_ms = coalesce_elapsed;
-                } else {
-                    timing.snapshot_rebuild_ms = coalesce_elapsed;
-                }
-                timing.snapshot_cache_hit = false;
-                timing.snapshot_ms = timing
-                    .snapshot_cache_get_ms
-                    .saturating_add(timing.snapshot_rebuild_ms)
-                    .saturating_add(timing.snapshot_cache_set_ms)
-                    .saturating_add(timing.snapshot_coalesce_wait_ms);
-                Ok(coalesced.value)
+                apply_kiro_snapshot_fill_timing(timing, &coalesced, elapsed_ms(coalesce_started));
+                Ok(coalesced.value.snapshot)
             },
             Err(err) => {
+                record_kiro_snapshot_coalesce_error(timing, &err, elapsed_ms(coalesce_started));
                 self.fallback_kiro_request_snapshot(key_id, generation, timing, err)
                     .await
             },
@@ -357,7 +346,7 @@ impl PostgresControlRepository {
         key_id: &str,
         generation: i64,
         build: F,
-    ) -> anyhow::Result<Option<S>>
+    ) -> anyhow::Result<CachedSnapshotFill<S>>
     where
         S: CachedRequestSnapshot,
         F: FnOnce() -> Fut,
@@ -367,14 +356,22 @@ impl PostgresControlRepository {
             .read_request_snapshot_if_current::<S>(key_id, generation)
             .await?
         {
-            return Ok(Some(snapshot));
+            return Ok(CachedSnapshotFill {
+                snapshot: Some(snapshot),
+                postgres_ms: 0,
+                write_ms: 0,
+            });
         }
         let cache = self.request_cache.as_ref().with_context(|| {
             format!("request cache missing during {} snapshot rebuild", S::PROVIDER)
         })?;
         let cache_key = cache.request_snapshot_key(S::PROVIDER, key_id);
+        let postgres_started = Instant::now();
         let snapshot = build().await?;
+        let postgres_ms = elapsed_ms(postgres_started);
+        let mut write_ms = 0;
         if let Some(snapshot_ref) = snapshot.as_ref() {
+            let write_started = Instant::now();
             if let Err(err) = cache
                 .set_json(&cache_key, snapshot_ref, cache.request_snapshot_ttl(S::PROVIDER, key_id))
                 .await
@@ -386,8 +383,13 @@ impl PostgresControlRepository {
                     "request cache snapshot write failed"
                 );
             }
+            write_ms = elapsed_ms(write_started);
         }
-        Ok(snapshot)
+        Ok(CachedSnapshotFill {
+            snapshot,
+            postgres_ms,
+            write_ms,
+        })
     }
 
     async fn fallback_codex_request_snapshot(
@@ -454,9 +456,7 @@ impl PostgresControlRepository {
             .await?;
         timing.route_fallback_ms = elapsed_ms(started);
         timing.snapshot_cache_hit = false;
-        timing.snapshot_ms = timing
-            .snapshot_cache_get_ms
-            .saturating_add(timing.route_fallback_ms);
+        finish_kiro_snapshot_ms(timing);
         Ok(snapshot)
     }
 
@@ -543,5 +543,136 @@ impl PostgresControlRepository {
                 .collect()),
             _ => Ok(Vec::new()),
         }
+    }
+}
+
+fn apply_kiro_snapshot_fill_timing<S>(
+    timing: &mut KiroRouteResolveTiming,
+    coalesced: &Coalesced<CachedSnapshotFill<S>>,
+    elapsed_ms_total: i64,
+) {
+    if coalesced.joined {
+        timing.snapshot_coalesced = true;
+        timing.snapshot_coalesce_wait_ms = timing
+            .snapshot_coalesce_wait_ms
+            .saturating_add(elapsed_ms_total);
+        timing.snapshot_cache_hit = false;
+    } else {
+        timing.snapshot_rebuild_ms = timing
+            .snapshot_rebuild_ms
+            .saturating_add(coalesced.value.postgres_ms);
+        timing.snapshot_cache_set_ms = timing
+            .snapshot_cache_set_ms
+            .saturating_add(coalesced.value.write_ms);
+        timing.snapshot_cache_hit =
+            coalesced.value.postgres_ms == 0 && coalesced.value.write_ms == 0;
+    }
+    finish_kiro_snapshot_ms(timing);
+}
+
+fn record_kiro_snapshot_coalesce_error(
+    timing: &mut KiroRouteResolveTiming,
+    err: &CoalesceError,
+    elapsed_ms_total: i64,
+) {
+    match err {
+        CoalesceError::WaitTimedOut | CoalesceError::WaitFailed => {
+            timing.snapshot_coalesced = true;
+            timing.snapshot_coalesce_wait_ms = timing
+                .snapshot_coalesce_wait_ms
+                .saturating_add(elapsed_ms_total);
+        },
+        CoalesceError::Rebuild(_) => {
+            timing.snapshot_rebuild_ms =
+                timing.snapshot_rebuild_ms.saturating_add(elapsed_ms_total);
+        },
+    }
+    timing.snapshot_cache_hit = false;
+    finish_kiro_snapshot_ms(timing);
+}
+
+fn finish_kiro_snapshot_ms(timing: &mut KiroRouteResolveTiming) {
+    timing.snapshot_ms = timing
+        .snapshot_cache_get_ms
+        .saturating_add(timing.snapshot_rebuild_ms)
+        .saturating_add(timing.snapshot_cache_set_ms)
+        .saturating_add(timing.snapshot_coalesce_wait_ms);
+}
+
+#[cfg(test)]
+mod tests {
+    use llm_access_core::store::KiroRouteResolveTiming;
+
+    use super::{
+        super::cache_coalesce::{CachedSnapshotFill, CoalesceError, Coalesced},
+        apply_kiro_snapshot_fill_timing, finish_kiro_snapshot_ms,
+        record_kiro_snapshot_coalesce_error,
+    };
+
+    #[test]
+    fn snapshot_fill_timing_splits_leader_postgres_from_cache_set() {
+        let mut timing = KiroRouteResolveTiming {
+            snapshot_cache_get_ms: 4,
+            ..KiroRouteResolveTiming::default()
+        };
+        apply_kiro_snapshot_fill_timing(
+            &mut timing,
+            &Coalesced {
+                value: CachedSnapshotFill {
+                    snapshot: None::<()>,
+                    postgres_ms: 20,
+                    write_ms: 7,
+                },
+                joined: false,
+            },
+            27,
+        );
+        assert!(!timing.snapshot_cache_hit);
+        assert!(!timing.snapshot_coalesced);
+        assert_eq!(timing.snapshot_rebuild_ms, 20);
+        assert_eq!(timing.snapshot_cache_set_ms, 7);
+        assert_eq!(timing.snapshot_coalesce_wait_ms, 0);
+        assert_eq!(timing.snapshot_ms, 31);
+    }
+
+    #[test]
+    fn snapshot_fill_timing_records_waiter_elapsed_as_coalesce_wait() {
+        let mut timing = KiroRouteResolveTiming {
+            snapshot_cache_get_ms: 3,
+            ..KiroRouteResolveTiming::default()
+        };
+        apply_kiro_snapshot_fill_timing(
+            &mut timing,
+            &Coalesced {
+                value: CachedSnapshotFill {
+                    snapshot: None::<()>,
+                    postgres_ms: 40,
+                    write_ms: 8,
+                },
+                joined: true,
+            },
+            41,
+        );
+        assert!(!timing.snapshot_cache_hit);
+        assert!(timing.snapshot_coalesced);
+        assert_eq!(timing.snapshot_rebuild_ms, 0);
+        assert_eq!(timing.snapshot_cache_set_ms, 0);
+        assert_eq!(timing.snapshot_coalesce_wait_ms, 41);
+        assert_eq!(timing.snapshot_ms, 44);
+    }
+
+    #[test]
+    fn snapshot_coalesce_error_records_wait_before_sql_fallback() {
+        let mut timing = KiroRouteResolveTiming {
+            snapshot_cache_get_ms: 2,
+            ..KiroRouteResolveTiming::default()
+        };
+        record_kiro_snapshot_coalesce_error(&mut timing, &CoalesceError::WaitTimedOut, 2_000);
+        assert!(timing.snapshot_coalesced);
+        assert_eq!(timing.snapshot_coalesce_wait_ms, 2_000);
+        assert_eq!(timing.snapshot_rebuild_ms, 0);
+        timing.route_fallback_ms = 15;
+        finish_kiro_snapshot_ms(&mut timing);
+        assert_eq!(timing.snapshot_ms, 2_002);
     }
 }

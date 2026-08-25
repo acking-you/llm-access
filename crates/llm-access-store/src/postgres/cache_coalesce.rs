@@ -35,6 +35,15 @@ pub(super) struct CachedAccountViewFill<V> {
     pub write_ms: i64,
 }
 
+/// Snapshot rebuild shared across coalesced waiters, with Postgres vs cache
+/// write split so usage can attribute Valkey SET time separately.
+#[derive(Debug, Clone)]
+pub(super) struct CachedSnapshotFill<S> {
+    pub snapshot: Option<S>,
+    pub postgres_ms: i64,
+    pub write_ms: i64,
+}
+
 /// Failure from a coalesced rebuild. Waiters never retry the full fill.
 #[derive(Debug)]
 pub(super) enum CoalesceError {
@@ -163,6 +172,7 @@ where
         let shared = Arc::new(result.as_ref().map(T::clone).map_err(format_rebuild_error));
         if let Some(tx) = guard.tx.take() {
             let _ = tx.send(Some(shared));
+            self.lock_map().remove(&guard.key);
         }
         drop(guard);
         result
@@ -311,7 +321,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn later_call_after_completion_reuses_successful_result() {
+    async fn later_call_after_success_starts_a_new_flight() {
         let flight = Singleflight::<u8>::new();
         let first = flight
             .run("again".to_string(), || async { Ok(1_u8) })
@@ -322,9 +332,24 @@ mod tests {
             .await
             .expect("second");
         assert!(!first.joined);
-        assert!(second.joined);
+        assert!(!second.joined);
         assert_eq!(first.value, 1);
-        assert_eq!(second.value, 1);
+        assert_eq!(second.value, 2);
+    }
+
+    #[tokio::test]
+    async fn later_call_after_failure_retries_the_factory() {
+        let flight = Singleflight::<u8>::new();
+        let first = flight
+            .run("retry".to_string(), || async { anyhow::bail!("first failed") })
+            .await;
+        assert!(matches!(first, Err(CoalesceError::Rebuild(_))));
+        let second = flight
+            .run("retry".to_string(), || async { Ok(9_u8) })
+            .await
+            .expect("retry after failure");
+        assert!(!second.joined);
+        assert_eq!(second.value, 9);
     }
 
     #[tokio::test]
