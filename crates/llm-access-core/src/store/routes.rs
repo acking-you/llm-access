@@ -333,6 +333,65 @@ impl KiroRouteResolveReport {
     }
 }
 
+/// Wall-clock breakdown for one Codex candidate-load call.
+///
+/// This is request-path candidate *loading*, not scheduler waiting.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct CodexRouteResolveTiming {
+    /// End-to-end candidate resolve time in milliseconds.
+    pub total_ms: i64,
+    /// Number of dispatchable candidate routes after filtering.
+    pub candidate_count: u64,
+    /// Whether this resolve used the bounded SQL schedulable-account fallback.
+    pub route_fallback: bool,
+    /// Why the resolve left the cached full-candidate path.
+    pub route_fallback_reason: String,
+    /// Time spent loading the bounded SQL fallback accounts.
+    pub route_fallback_ms: i64,
+    /// Number of accounts returned by the SQL fallback.
+    pub route_fallback_account_count: u64,
+}
+
+impl CodexRouteResolveTiming {
+    /// Compact diagnostics object merged into usage `routing_diagnostics_json`.
+    pub fn to_diagnostics_json(&self) -> String {
+        serde_json::json!({
+            "codex_route_resolve": {
+                "total_ms": self.total_ms,
+                "candidate_count": self.candidate_count,
+                "route_fallback": self.route_fallback,
+                "route_fallback_reason": self.route_fallback_reason,
+                "route_fallback_ms": self.route_fallback_ms,
+                "route_fallback_account_count": self.route_fallback_account_count,
+            }
+        })
+        .to_string()
+    }
+}
+
+/// Codex candidate routes plus the load-path timing that produced them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CodexRouteResolveReport {
+    /// Dispatchable Codex account candidates for this key.
+    pub routes: Vec<ProviderCodexRoute>,
+    /// Candidate-load timing for this resolve.
+    pub timing: CodexRouteResolveTiming,
+}
+
+impl CodexRouteResolveReport {
+    /// Wrap already-resolved routes when the caller has no load-path samples.
+    pub fn from_routes(routes: Vec<ProviderCodexRoute>) -> Self {
+        let candidate_count = routes.len() as u64;
+        Self {
+            timing: CodexRouteResolveTiming {
+                candidate_count,
+                ..CodexRouteResolveTiming::default()
+            },
+            routes,
+        }
+    }
+}
+
 /// Resolved Kiro account selected for one provider request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProviderKiroRoute {
@@ -534,5 +593,25 @@ mod tests {
         assert_eq!(value["kiro_route_resolve"]["route_fallback"], false);
         assert_eq!(value["kiro_route_resolve"]["route_fallback_reason"], "");
         assert_eq!(value["kiro_route_resolve"]["route_fallback_account_count"], 0);
+    }
+
+    #[test]
+    fn codex_route_resolve_timing_diagnostics_include_fallback() {
+        let timing = CodexRouteResolveTiming {
+            total_ms: 80,
+            candidate_count: 10,
+            route_fallback: true,
+            route_fallback_reason: "account_view_wait_timeout".to_string(),
+            route_fallback_ms: 12,
+            route_fallback_account_count: 10,
+        };
+        let value: Value =
+            serde_json::from_str(&timing.to_diagnostics_json()).expect("diagnostics json");
+        assert_eq!(value["codex_route_resolve"]["route_fallback"], true);
+        assert_eq!(value["codex_route_resolve"]["route_fallback_account_count"], 10);
+        assert_eq!(
+            value["codex_route_resolve"]["route_fallback_reason"],
+            "account_view_wait_timeout"
+        );
     }
 }

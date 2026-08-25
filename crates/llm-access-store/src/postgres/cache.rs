@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Instant};
 use anyhow::Context;
 use llm_access_core::store::{
     self as core_store, AdminKiroStatusCacheUpdate, AdminProxyBinding, AdminProxyConfig,
-    AuthenticatedKey, CodexRateLimitStatus, KiroRouteResolveTiming,
+    AuthenticatedKey, CodexRateLimitStatus, CodexRouteResolveTiming, KiroRouteResolveTiming,
 };
 use sha2::{Digest, Sha256};
 
@@ -26,7 +26,7 @@ use super::{
 };
 
 const ACCOUNT_VIEW_STAMPEDE_FILL_ALL_THRESHOLD: usize = 16;
-const KIRO_ROUTE_FALLBACK_ACCOUNT_LIMIT: i64 = 10;
+const ROUTE_FALLBACK_ACCOUNT_LIMIT: i64 = 10;
 
 impl PostgresControlRepository {
     pub(super) async fn load_admin_proxy_configs_cached(
@@ -357,6 +357,7 @@ impl PostgresControlRepository {
     pub(super) async fn load_codex_request_snapshot_cached(
         &self,
         key_id: &str,
+        timing: &mut CodexRouteResolveTiming,
     ) -> anyhow::Result<Option<crate::request_cache::CachedCodexRequestSnapshot>> {
         if self.request_cache.is_none() {
             return self.build_codex_request_snapshot(key_id, 0).await;
@@ -370,7 +371,7 @@ impl PostgresControlRepository {
         {
             return Ok(Some(snapshot));
         }
-        let coalesced = self
+        match self
             .rebuilds
             .codex_snapshots
             .clone()
@@ -378,8 +379,14 @@ impl PostgresControlRepository {
                 self.rebuild_and_store_codex_request_snapshot(key_id, generation)
                     .await
             })
-            .await?;
-        Ok(coalesced.value)
+            .await
+        {
+            Ok(coalesced) => Ok(coalesced.value),
+            Err(err) => {
+                self.fallback_codex_request_snapshot(key_id, generation, timing, err)
+                    .await
+            },
+        }
     }
 
     pub(super) async fn load_kiro_request_snapshot_cached(
@@ -478,7 +485,22 @@ impl PostgresControlRepository {
                     .collect(),
             )
             .await?;
-        Ok(Some(crate::request_cache::CachedCodexRequestSnapshot {
+        Ok(Some(self.codex_request_snapshot_from_bundle(
+            bundle,
+            runtime_config,
+            generation,
+            selected_account_names,
+        )))
+    }
+
+    fn codex_request_snapshot_from_bundle(
+        &self,
+        bundle: crate::records::KeyBundle,
+        runtime_config: crate::records::RuntimeConfigRecord,
+        generation: i64,
+        selected_account_names: Vec<String>,
+    ) -> crate::request_cache::CachedCodexRequestSnapshot {
+        crate::request_cache::CachedCodexRequestSnapshot {
             key: cached_authenticated_key_from_bundle(&bundle),
             generation,
             route_strategy: bundle
@@ -510,7 +532,7 @@ impl PostgresControlRepository {
             codex_weight_plus: runtime_config.codex_weight_plus,
             codex_weight_pro5x: runtime_config.codex_weight_pro5x,
             codex_weight_pro20x: runtime_config.codex_weight_pro20x,
-        }))
+        }
     }
 
     async fn build_kiro_request_snapshot(
@@ -644,6 +666,7 @@ impl PostgresControlRepository {
     pub(super) async fn load_codex_account_views_cached(
         &self,
         account_names: &[String],
+        timing: &mut CodexRouteResolveTiming,
     ) -> anyhow::Result<BTreeMap<String, crate::request_cache::CachedCodexAccountView>> {
         if account_names.is_empty() {
             return Ok(BTreeMap::new());
@@ -728,7 +751,7 @@ impl PostgresControlRepository {
             return Ok(views_by_name);
         }
         let fill_all = missing.len() >= ACCOUNT_VIEW_STAMPEDE_FILL_ALL_THRESHOLD;
-        let filled = self
+        match self
             .rebuilds
             .codex_account_views
             .clone()
@@ -749,8 +772,21 @@ impl PostgresControlRepository {
                     .await
                 },
             )
-            .await?;
-        merge_cached_views(&mut views_by_name, &filled.value.views, &missing);
+            .await
+        {
+            Ok(filled) => {
+                merge_cached_views(&mut views_by_name, &filled.value.views, &missing);
+            },
+            Err(err) => {
+                return self
+                    .load_codex_schedulable_account_views_fallback(
+                        Some(missing.as_slice()),
+                        timing,
+                        err.account_view_reason(),
+                    )
+                    .await;
+            },
+        }
         let still_missing = missing
             .iter()
             .filter(|name| !views_by_name.contains_key(*name))
@@ -758,28 +794,13 @@ impl PostgresControlRepository {
             .collect::<Vec<_>>();
         if !still_missing.is_empty() {
             let remainder = self
-                .rebuilds
-                .codex_account_views
-                .clone()
-                .run(
-                    account_view_coalesce_key(
-                        core_store::PROVIDER_CODEX,
-                        scope,
-                        generation,
-                        &still_missing,
-                        false,
-                    ),
-                    || async {
-                        self.rebuild_and_store_codex_account_views(
-                            generation,
-                            scope,
-                            Some(still_missing.as_slice()),
-                        )
-                        .await
-                    },
+                .load_codex_schedulable_account_views_fallback(
+                    Some(still_missing.as_slice()),
+                    timing,
+                    "account_view_incomplete",
                 )
                 .await?;
-            merge_cached_views(&mut views_by_name, &remainder.value.views, &still_missing);
+            merge_cached_views(&mut views_by_name, &remainder, &still_missing);
         }
         Ok(views_by_name)
     }
@@ -1289,6 +1310,77 @@ impl PostgresControlRepository {
         Ok(snapshot)
     }
 
+    async fn fallback_codex_request_snapshot(
+        &self,
+        key_id: &str,
+        generation: i64,
+        timing: &mut CodexRouteResolveTiming,
+        err: CoalesceError,
+    ) -> anyhow::Result<Option<crate::request_cache::CachedCodexRequestSnapshot>> {
+        let started = Instant::now();
+        timing.route_fallback = true;
+        timing.route_fallback_reason = err.snapshot_reason().to_string();
+        let Some(bundle) = self.load_key_bundle_by_id(key_id).await? else {
+            timing.route_fallback_ms = elapsed_ms(started);
+            return Ok(None);
+        };
+        if bundle.key.provider_type != core_store::PROVIDER_CODEX {
+            timing.route_fallback_ms = elapsed_ms(started);
+            return Ok(None);
+        }
+        let scoped_names = self
+            .resolve_route_account_names(core_store::PROVIDER_CODEX, &bundle.route, Vec::new())
+            .await?;
+        let filter = if scoped_names.is_empty() { None } else { Some(scoped_names.as_slice()) };
+        let selected_account_names = self
+            .list_codex_schedulable_route_candidate_rows(filter, ROUTE_FALLBACK_ACCOUNT_LIMIT)
+            .await?
+            .into_iter()
+            .map(|row| row.account_name)
+            .collect::<Vec<_>>();
+        timing.route_fallback_account_count = selected_account_names.len() as u64;
+        let runtime_config = self
+            .load_runtime_config_record_cached()
+            .await?
+            .unwrap_or_default();
+        let snapshot = self.codex_request_snapshot_from_bundle(
+            bundle,
+            runtime_config,
+            generation,
+            selected_account_names,
+        );
+        timing.route_fallback_ms = elapsed_ms(started);
+        Ok(Some(snapshot))
+    }
+
+    async fn load_codex_schedulable_account_views_fallback(
+        &self,
+        account_names: Option<&[String]>,
+        timing: &mut CodexRouteResolveTiming,
+        reason: &str,
+    ) -> anyhow::Result<BTreeMap<String, crate::request_cache::CachedCodexAccountView>> {
+        let started = Instant::now();
+        timing.route_fallback = true;
+        timing.route_fallback_reason = reason.to_string();
+        let rows = self
+            .list_codex_schedulable_route_candidate_rows(
+                account_names,
+                ROUTE_FALLBACK_ACCOUNT_LIMIT,
+            )
+            .await?;
+        let proxy_context = self
+            .load_provider_proxy_resolution_context(core_store::PROVIDER_CODEX)
+            .await?;
+        let mut views = BTreeMap::new();
+        for row in rows {
+            let view = cached_codex_account_view_from_row(&row, 0, &proxy_context)?;
+            views.insert(view.account_name.clone(), view);
+        }
+        timing.route_fallback_account_count = views.len() as u64;
+        timing.route_fallback_ms = elapsed_ms(started);
+        Ok(views)
+    }
+
     async fn fallback_kiro_request_snapshot(
         &self,
         key_id: &str,
@@ -1312,7 +1404,7 @@ impl PostgresControlRepository {
             .await?;
         let filter = if scoped_names.is_empty() { None } else { Some(scoped_names.as_slice()) };
         let selected_account_names = self
-            .list_kiro_schedulable_route_candidate_rows(filter, KIRO_ROUTE_FALLBACK_ACCOUNT_LIMIT)
+            .list_kiro_schedulable_route_candidate_rows(filter, ROUTE_FALLBACK_ACCOUNT_LIMIT)
             .await?
             .into_iter()
             .map(|row| row.account_name)
@@ -1348,10 +1440,7 @@ impl PostgresControlRepository {
         timing.route_fallback = true;
         timing.route_fallback_reason = reason.to_string();
         let rows = self
-            .list_kiro_schedulable_route_candidate_rows(
-                account_names,
-                KIRO_ROUTE_FALLBACK_ACCOUNT_LIMIT,
-            )
+            .list_kiro_schedulable_route_candidate_rows(account_names, ROUTE_FALLBACK_ACCOUNT_LIMIT)
             .await?;
         let names = rows
             .iter()

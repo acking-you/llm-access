@@ -143,15 +143,19 @@ pub async fn dispatch_codex_proxy(
         usage_meta.routing_diagnostics_json =
             Some(structured_review_routing_diagnostics(context).to_string());
     }
-    let mut routes = match route_store.resolve_codex_route_candidates(&key).await {
-        Ok(routes) if !routes.is_empty() => routes,
-        Ok(_) => {
+    let mut routes = match route_store.resolve_codex_route_report(&key).await {
+        Ok(report) if !report.routes.is_empty() => {
+            usage_meta.record_codex_route_resolve(&report.timing);
+            report.routes
+        },
+        Ok(report) => {
+            usage_meta.record_codex_route_resolve(&report.timing);
             return (StatusCode::SERVICE_UNAVAILABLE, "codex route is not configured")
-                .into_response()
+                .into_response();
         },
         Err(_) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, "codex route resolution failed")
-                .into_response()
+                .into_response();
         },
     };
     if let Some(held_account) = structured_review_context
@@ -331,17 +335,21 @@ pub async fn dispatch_codex_proxy(
         resolved_codex_limit_ids_by_account(codex_account_cooldowns.as_ref(), &routes, &prepared);
     if let Some(limit_id) = single_resolved_limit_id(&routes, &limit_ids_by_account) {
         routes = match route_store
-            .resolve_codex_route_candidates_for_limit(&key, Some(&limit_id))
+            .resolve_codex_route_report_for_limit(&key, Some(&limit_id))
             .await
         {
-            Ok(routes) if !routes.is_empty() => routes,
-            Ok(_) => {
+            Ok(report) if !report.routes.is_empty() => {
+                usage_meta.record_codex_route_resolve(&report.timing);
+                report.routes
+            },
+            Ok(report) => {
+                usage_meta.record_codex_route_resolve(&report.timing);
                 return (StatusCode::SERVICE_UNAVAILABLE, "codex route is not configured")
-                    .into_response()
+                    .into_response();
             },
             Err(_) => {
                 return (StatusCode::INTERNAL_SERVER_ERROR, "codex route resolution failed")
-                    .into_response()
+                    .into_response();
             },
         };
         limit_ids_by_account = resolved_codex_limit_ids_by_account(

@@ -12,10 +12,11 @@ use llm_access_core::{
     provider::RouteStrategy,
     store::{
         self as core_store, AdminCodexAccountStore, AdminKiroAccountStore, AdminKiroBalanceView,
-        AdminKiroCacheView, AdminKiroStatusCacheUpdate, AuthenticatedKey, KiroRouteResolveReport,
-        KiroRouteResolveTiming, ProviderAnthropicUpstreamResolution,
-        ProviderAnthropicUpstreamRoute, ProviderCodexAuthUpdate, ProviderCodexRoute,
-        ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderRouteStore,
+        AdminKiroCacheView, AdminKiroStatusCacheUpdate, AuthenticatedKey, CodexRouteResolveReport,
+        CodexRouteResolveTiming, KiroRouteResolveReport, KiroRouteResolveTiming,
+        ProviderAnthropicUpstreamResolution, ProviderAnthropicUpstreamRoute,
+        ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute,
+        ProviderRouteStore,
     },
 };
 
@@ -113,6 +114,68 @@ impl PostgresControlRepository {
             )
             .await
             .context("list postgres codex route candidates by names")?;
+        Ok(rows
+            .into_iter()
+            .map(|row| CodexRouteCandidateRow {
+                account_name: row.get(0),
+                installation_id: row.get(1),
+                account_id: row.get(2),
+                status: row.get(3),
+                settings_json: row.get(4),
+                last_refresh_at_ms: row.get(5),
+                last_error: row.get(6),
+                access_token: row.get(7),
+            })
+            .collect())
+    }
+
+    pub(super) async fn list_codex_schedulable_route_candidate_rows(
+        &self,
+        account_names: Option<&[String]>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<CodexRouteCandidateRow>> {
+        if matches!(account_names, Some(names) if names.is_empty()) || limit <= 0 {
+            return Ok(Vec::new());
+        }
+        self.ensure_connection_alive()?;
+        let limit = limit.max(1);
+        let sql = "SELECT
+                    account_name,
+                    installation_id::text,
+                    account_id,
+                    status,
+                    settings_json::text,
+                    last_refresh_at_ms,
+                    last_error,
+                    COALESCE(
+                        auth_json #>> '{tokens,access_token}',
+                        auth_json #>> '{tokens,accessToken}',
+                        auth_json ->> 'access_token',
+                        auth_json ->> 'accessToken'
+                    )
+                 FROM llm_codex_accounts
+                 WHERE status = 'active'
+                   AND COALESCE(last_error, '') !~* '(401|unauthorized)'
+                   AND NULLIF(
+                       BTRIM(
+                           COALESCE(
+                               auth_json #>> '{tokens,access_token}',
+                               auth_json #>> '{tokens,accessToken}',
+                               auth_json ->> 'access_token',
+                               auth_json ->> 'accessToken'
+                           )
+                       ),
+                       ''
+                   ) IS NOT NULL
+                   AND ($1::text[] IS NULL OR account_name = ANY($1))
+                 ORDER BY last_refresh_at_ms DESC NULLS LAST, account_name
+                 LIMIT $2";
+        let names = account_names.map(<[String]>::to_vec);
+        let rows = self
+            .client
+            .query(sql, &[&names, &limit])
+            .await
+            .context("list schedulable postgres codex route candidates")?;
         Ok(rows
             .into_iter()
             .map(|row| CodexRouteCandidateRow {
@@ -663,8 +726,7 @@ impl ProviderRouteStore for PostgresControlRepository {
         &self,
         key: &AuthenticatedKey,
     ) -> anyhow::Result<Vec<ProviderCodexRoute>> {
-        self.resolve_codex_route_candidates_for_limit(key, None)
-            .await
+        Ok(self.resolve_codex_route_report(key).await?.routes)
     }
 
     async fn resolve_codex_route_candidates_for_limit(
@@ -672,11 +734,42 @@ impl ProviderRouteStore for PostgresControlRepository {
         key: &AuthenticatedKey,
         limit_id: Option<&str>,
     ) -> anyhow::Result<Vec<ProviderCodexRoute>> {
-        let Some(snapshot) = self.load_codex_request_snapshot_cached(&key.key_id).await? else {
-            return Ok(Vec::new());
+        Ok(self
+            .resolve_codex_route_report_for_limit(key, limit_id)
+            .await?
+            .routes)
+    }
+
+    async fn resolve_codex_route_report(
+        &self,
+        key: &AuthenticatedKey,
+    ) -> anyhow::Result<CodexRouteResolveReport> {
+        self.resolve_codex_route_report_for_limit(key, None).await
+    }
+
+    async fn resolve_codex_route_report_for_limit(
+        &self,
+        key: &AuthenticatedKey,
+        limit_id: Option<&str>,
+    ) -> anyhow::Result<CodexRouteResolveReport> {
+        let total_started = Instant::now();
+        let mut timing = CodexRouteResolveTiming::default();
+        let Some(snapshot) = self
+            .load_codex_request_snapshot_cached(&key.key_id, &mut timing)
+            .await?
+        else {
+            timing.total_ms = elapsed_ms(total_started);
+            return Ok(CodexRouteResolveReport {
+                routes: Vec::new(),
+                timing,
+            });
         };
         if snapshot.key.provider_type != core_store::PROVIDER_CODEX {
-            return Ok(Vec::new());
+            timing.total_ms = elapsed_ms(total_started);
+            return Ok(CodexRouteResolveReport {
+                routes: Vec::new(),
+                timing,
+            });
         }
         let route_strategy_at_event = match snapshot.route_strategy.as_str() {
             "fixed" => RouteStrategy::Fixed,
@@ -695,7 +788,7 @@ impl ProviderRouteStore for PostgresControlRepository {
             })
             .unwrap_or_default();
         let views_by_name = self
-            .load_codex_account_views_cached(&snapshot.selected_account_names)
+            .load_codex_account_views_cached(&snapshot.selected_account_names, &mut timing)
             .await?;
         let route_weight_tiers = views_by_name
             .iter()
@@ -765,7 +858,12 @@ impl ProviderRouteStore for PostgresControlRepository {
             &route_weight_tiers,
             limit_id,
         );
-        Ok(routes)
+        timing.candidate_count = routes.len() as u64;
+        timing.total_ms = elapsed_ms(total_started);
+        Ok(CodexRouteResolveReport {
+            routes,
+            timing,
+        })
     }
 
     async fn resolve_codex_account_route(
@@ -776,7 +874,10 @@ impl ProviderRouteStore for PostgresControlRepository {
             return self.resolve_admin_codex_account_route(account_name).await;
         }
         let Some(view) = self
-            .load_codex_account_views_cached(&[account_name.to_string()])
+            .load_codex_account_views_cached(
+                &[account_name.to_string()],
+                &mut CodexRouteResolveTiming::default(),
+            )
             .await?
             .remove(account_name)
         else {

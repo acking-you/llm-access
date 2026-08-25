@@ -186,6 +186,14 @@ impl ProviderUsageMetadata {
         merge_routing_diagnostics_json(self, &timing.to_diagnostics_json());
     }
 
+    pub(super) fn record_codex_route_resolve(
+        &mut self,
+        timing: &llm_access_core::store::CodexRouteResolveTiming,
+    ) {
+        self.route_resolve_ms = Some(timing.total_ms);
+        merge_routing_diagnostics_json(self, &timing.to_diagnostics_json());
+    }
+
     pub(super) fn mark_upstream_headers(&mut self) {
         self.upstream_headers_ms = Some(self.elapsed_ms());
     }

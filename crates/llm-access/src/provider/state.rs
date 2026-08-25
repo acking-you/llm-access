@@ -9,10 +9,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use llm_access_core::store::{
-    AdminConfigStore, AdminKeyStore, AdminKiroStatusCacheUpdate, AuthenticatedKey, ControlStore,
-    EmptyAdminConfigStore, EmptyAdminKeyStore, KiroRouteResolveReport,
-    ProviderAnthropicUpstreamRoute, ProviderCodexAuthUpdate, ProviderCodexRoute,
-    ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderProxyConfig, ProviderRouteStore,
+    AdminConfigStore, AdminKeyStore, AdminKiroStatusCacheUpdate, AuthenticatedKey,
+    CodexRouteResolveReport, ControlStore, EmptyAdminConfigStore, EmptyAdminKeyStore,
+    KiroRouteResolveReport, ProviderAnthropicUpstreamRoute, ProviderCodexAuthUpdate,
+    ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderProxyConfig,
+    ProviderRouteStore,
 };
 use llm_access_kiro::{
     cache_sim::{KiroCacheRuntimeStats, KiroCacheSimulationConfig, KiroCacheSimulator},
@@ -297,6 +298,36 @@ impl ProviderRouteStore for ForcedProxyRouteStore {
             .into_iter()
             .map(|route| self.force_codex_proxy(route))
             .collect())
+    }
+
+    async fn resolve_codex_route_report(
+        &self,
+        key: &AuthenticatedKey,
+    ) -> anyhow::Result<CodexRouteResolveReport> {
+        let mut report = self.inner.resolve_codex_route_report(key).await?;
+        report.routes = report
+            .routes
+            .into_iter()
+            .map(|route| self.force_codex_proxy(route))
+            .collect();
+        Ok(report)
+    }
+
+    async fn resolve_codex_route_report_for_limit(
+        &self,
+        key: &AuthenticatedKey,
+        limit_id: Option<&str>,
+    ) -> anyhow::Result<CodexRouteResolveReport> {
+        let mut report = self
+            .inner
+            .resolve_codex_route_report_for_limit(key, limit_id)
+            .await?;
+        report.routes = report
+            .routes
+            .into_iter()
+            .map(|route| self.force_codex_proxy(route))
+            .collect();
+        Ok(report)
     }
 
     async fn resolve_codex_account_route(

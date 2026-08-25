@@ -59,8 +59,8 @@ use super::{
         PublicAccessKey, PublicAccountContribution, PublicSponsor, PublicUsageLookupKey,
     },
     routes::{
-        AuthenticatedKey, KiroRouteResolveReport, ProviderCodexAuthUpdate, ProviderCodexRoute,
-        ProviderKiroAuthUpdate, ProviderKiroRoute,
+        AuthenticatedKey, CodexRouteResolveReport, KiroRouteResolveReport, ProviderCodexAuthUpdate,
+        ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute,
     },
     usage::{
         AdminLegacyKiroProxyMigration, KiroLatencyRankingQuery, KiroLatencyRankingSnapshot,
@@ -205,6 +205,26 @@ pub trait ProviderRouteStore: Send + Sync {
         _limit_id: Option<&str>,
     ) -> anyhow::Result<Vec<ProviderCodexRoute>> {
         self.resolve_codex_route_candidates(key).await
+    }
+
+    /// Resolve Codex candidates plus candidate-load timing.
+    async fn resolve_codex_route_report(
+        &self,
+        key: &AuthenticatedKey,
+    ) -> anyhow::Result<CodexRouteResolveReport> {
+        Ok(CodexRouteResolveReport::from_routes(self.resolve_codex_route_candidates(key).await?))
+    }
+
+    /// Resolve Codex candidates for an optional quota limit plus load timing.
+    async fn resolve_codex_route_report_for_limit(
+        &self,
+        key: &AuthenticatedKey,
+        limit_id: Option<&str>,
+    ) -> anyhow::Result<CodexRouteResolveReport> {
+        Ok(CodexRouteResolveReport::from_routes(
+            self.resolve_codex_route_candidates_for_limit(key, limit_id)
+                .await?,
+        ))
     }
 
     /// Reload one active Codex account route by account name.

@@ -956,11 +956,15 @@ function TimingBreakdown(props: { detail: JsonObject }) {
 }
 
 function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObject }) {
-  const resolve = asObject(props.diagnostics.kiro_route_resolve);
-  const totalMs = props.detail.route_resolve_ms ?? resolve.total_ms;
-  if (!hasTelemetryValue(totalMs) && !hasTelemetryValue(resolve.account_view_selected_count)) {
+  const kiro = asObject(props.diagnostics.kiro_route_resolve);
+  const codex = asObject(props.diagnostics.codex_route_resolve);
+  const isKiro = hasTelemetryValue(kiro.total_ms) || hasTelemetryValue(kiro.account_view_selected_count);
+  const isCodex = hasTelemetryValue(codex.total_ms) || boolValue(codex.route_fallback);
+  if (!isKiro && !isCodex) {
     return null;
   }
+  const resolve = isKiro ? kiro : codex;
+  const totalMs = props.detail.route_resolve_ms ?? resolve.total_ms;
   const total = Math.max(1, numberValue(totalMs));
   const rows: Array<{ label: string; value: unknown }> = [
     { label: "候选解析合计", value: totalMs },
@@ -980,7 +984,7 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
     <section className="console-usage-section">
       <div className="console-section-head"><h3>候选账号加载分解</h3></div>
       <p className="console-muted">
-        这是 `resolve_kiro_route_candidates` 的加载路径，不是调度排队。调度等待仍看「调度等待」。
+        这是 {isKiro ? "`resolve_kiro_route_candidates`" : "`resolve_codex_route_candidates`"} 的加载路径，不是调度排队。调度等待仍看「调度等待」。
       </p>
       <KeyValueGrid items={[
         { label: "Snapshot 缓存命中", value: boolValue(resolve.snapshot_cache_hit) ? "是" : "否", tone: boolValue(resolve.snapshot_cache_hit) ? "success" : "warning" },

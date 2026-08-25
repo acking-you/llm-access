@@ -159,8 +159,8 @@ pub async fn codex_websocket_entry(
     }
 
     let route_store = state.route_store.clone();
-    let routes = match route_store.resolve_codex_route_candidates(&key).await {
-        Ok(routes) if !routes.is_empty() => routes,
+    let routes = match route_store.resolve_codex_route_report(&key).await {
+        Ok(report) if !report.routes.is_empty() => report.routes,
         Ok(_) => {
             return (StatusCode::SERVICE_UNAVAILABLE, "codex route is not configured")
                 .into_response();
