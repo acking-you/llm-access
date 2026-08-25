@@ -12,7 +12,7 @@ use llm_access_core::store::{
 use sha2::{Digest, Sha256};
 
 use super::{
-    cache_coalesce::{CachedAccountViewFill, Coalesced},
+    cache_coalesce::{CachedAccountViewFill, CoalesceError, Coalesced},
     cache_convert::{
         authenticated_key_from_cached, build_cached_kiro_account_view,
         cached_authenticated_key_from_bundle, cached_authenticated_key_from_value,
@@ -26,6 +26,7 @@ use super::{
 };
 
 const ACCOUNT_VIEW_STAMPEDE_FILL_ALL_THRESHOLD: usize = 16;
+const KIRO_ROUTE_FALLBACK_ACCOUNT_LIMIT: i64 = 10;
 
 impl PostgresControlRepository {
     pub(super) async fn load_admin_proxy_configs_cached(
@@ -417,7 +418,7 @@ impl PostgresControlRepository {
             },
         }
         let coalesce_started = Instant::now();
-        let coalesced = self
+        match self
             .rebuilds
             .kiro_snapshots
             .clone()
@@ -425,21 +426,29 @@ impl PostgresControlRepository {
                 self.rebuild_and_store_kiro_request_snapshot(key_id, generation)
                     .await
             })
-            .await?;
-        let coalesce_elapsed = elapsed_ms(coalesce_started);
-        if coalesced.joined {
-            timing.snapshot_coalesced = true;
-            timing.snapshot_coalesce_wait_ms = coalesce_elapsed;
-        } else {
-            timing.snapshot_rebuild_ms = coalesce_elapsed;
+            .await
+        {
+            Ok(coalesced) => {
+                let coalesce_elapsed = elapsed_ms(coalesce_started);
+                if coalesced.joined {
+                    timing.snapshot_coalesced = true;
+                    timing.snapshot_coalesce_wait_ms = coalesce_elapsed;
+                } else {
+                    timing.snapshot_rebuild_ms = coalesce_elapsed;
+                }
+                timing.snapshot_cache_hit = false;
+                timing.snapshot_ms = timing
+                    .snapshot_cache_get_ms
+                    .saturating_add(timing.snapshot_rebuild_ms)
+                    .saturating_add(timing.snapshot_cache_set_ms)
+                    .saturating_add(timing.snapshot_coalesce_wait_ms);
+                Ok(coalesced.value)
+            },
+            Err(err) => {
+                self.fallback_kiro_request_snapshot(key_id, generation, timing, err)
+                    .await
+            },
         }
-        timing.snapshot_cache_hit = false;
-        timing.snapshot_ms = timing
-            .snapshot_cache_get_ms
-            .saturating_add(timing.snapshot_rebuild_ms)
-            .saturating_add(timing.snapshot_cache_set_ms)
-            .saturating_add(timing.snapshot_coalesce_wait_ms);
-        Ok(coalesced.value)
     }
 
     async fn build_codex_request_snapshot(
@@ -531,6 +540,22 @@ impl PostgresControlRepository {
                     .collect(),
             )
             .await?;
+        self.kiro_request_snapshot_from_bundle(
+            bundle,
+            runtime_config,
+            generation,
+            selected_account_names,
+        )
+        .await
+    }
+
+    async fn kiro_request_snapshot_from_bundle(
+        &self,
+        bundle: crate::records::KeyBundle,
+        runtime_config: crate::records::RuntimeConfigRecord,
+        generation: i64,
+        selected_account_names: Vec<String>,
+    ) -> anyhow::Result<Option<crate::request_cache::CachedKiroRequestSnapshot>> {
         let model_group_preferred_account_names = self
             .resolve_kiro_model_group_preferred_account_names(
                 &bundle.route,
@@ -904,7 +929,7 @@ impl PostgresControlRepository {
         let fill_all = missing.len() >= ACCOUNT_VIEW_STAMPEDE_FILL_ALL_THRESHOLD;
         timing.account_view_fill_all = fill_all;
         let coalesce_started = Instant::now();
-        let filled = self
+        match self
             .rebuilds
             .kiro_account_views
             .clone()
@@ -925,40 +950,36 @@ impl PostgresControlRepository {
                     .await
                 },
             )
-            .await?;
-        apply_account_view_fill_timing(timing, &filled, elapsed_ms(coalesce_started));
-        merge_cached_views(&mut views_by_name, &filled.value.views, &missing);
+            .await
+        {
+            Ok(filled) => {
+                apply_account_view_fill_timing(timing, &filled, elapsed_ms(coalesce_started));
+                merge_cached_views(&mut views_by_name, &filled.value.views, &missing);
+            },
+            Err(err) => {
+                return self
+                    .load_kiro_schedulable_account_views_fallback(
+                        Some(missing.as_slice()),
+                        timing,
+                        err.account_view_reason(),
+                    )
+                    .await;
+            },
+        }
         let still_missing = missing
             .iter()
             .filter(|name| !views_by_name.contains_key(*name))
             .cloned()
             .collect::<Vec<_>>();
         if !still_missing.is_empty() {
-            let remainder_started = Instant::now();
             let remainder = self
-                .rebuilds
-                .kiro_account_views
-                .clone()
-                .run(
-                    account_view_coalesce_key(
-                        core_store::PROVIDER_KIRO,
-                        scope,
-                        generation,
-                        &still_missing,
-                        false,
-                    ),
-                    || async {
-                        self.rebuild_and_store_kiro_account_views(
-                            generation,
-                            scope,
-                            Some(still_missing.as_slice()),
-                        )
-                        .await
-                    },
+                .load_kiro_schedulable_account_views_fallback(
+                    Some(still_missing.as_slice()),
+                    timing,
+                    "account_view_incomplete",
                 )
                 .await?;
-            apply_account_view_fill_timing(timing, &remainder, elapsed_ms(remainder_started));
-            merge_cached_views(&mut views_by_name, &remainder.value.views, &still_missing);
+            merge_cached_views(&mut views_by_name, &remainder, &still_missing);
         }
         timing.account_view_loaded_count = views_by_name.len() as u64;
         timing.account_views_ms = timing
@@ -966,7 +987,8 @@ impl PostgresControlRepository {
             .saturating_add(timing.account_view_mget_ms)
             .saturating_add(timing.account_view_postgres_ms)
             .saturating_add(timing.account_view_cache_write_ms)
-            .saturating_add(timing.account_view_coalesce_wait_ms);
+            .saturating_add(timing.account_view_coalesce_wait_ms)
+            .saturating_add(timing.route_fallback_ms);
         Ok(views_by_name)
     }
 
@@ -1265,6 +1287,100 @@ impl PostgresControlRepository {
             }
         }
         Ok(snapshot)
+    }
+
+    async fn fallback_kiro_request_snapshot(
+        &self,
+        key_id: &str,
+        generation: i64,
+        timing: &mut KiroRouteResolveTiming,
+        err: CoalesceError,
+    ) -> anyhow::Result<Option<crate::request_cache::CachedKiroRequestSnapshot>> {
+        let started = Instant::now();
+        timing.route_fallback = true;
+        timing.route_fallback_reason = err.snapshot_reason().to_string();
+        let Some(bundle) = self.load_key_bundle_by_id(key_id).await? else {
+            timing.route_fallback_ms = elapsed_ms(started);
+            return Ok(None);
+        };
+        if bundle.key.provider_type != core_store::PROVIDER_KIRO {
+            timing.route_fallback_ms = elapsed_ms(started);
+            return Ok(None);
+        }
+        let scoped_names = self
+            .resolve_route_account_names(core_store::PROVIDER_KIRO, &bundle.route, Vec::new())
+            .await?;
+        let filter = if scoped_names.is_empty() { None } else { Some(scoped_names.as_slice()) };
+        let selected_account_names = self
+            .list_kiro_schedulable_route_candidate_rows(filter, KIRO_ROUTE_FALLBACK_ACCOUNT_LIMIT)
+            .await?
+            .into_iter()
+            .map(|row| row.account_name)
+            .collect::<Vec<_>>();
+        timing.route_fallback_account_count = selected_account_names.len() as u64;
+        let runtime_config = self
+            .load_runtime_config_record_cached()
+            .await?
+            .unwrap_or_default();
+        let snapshot = self
+            .kiro_request_snapshot_from_bundle(
+                bundle,
+                runtime_config,
+                generation,
+                selected_account_names,
+            )
+            .await?;
+        timing.route_fallback_ms = elapsed_ms(started);
+        timing.snapshot_cache_hit = false;
+        timing.snapshot_ms = timing
+            .snapshot_cache_get_ms
+            .saturating_add(timing.route_fallback_ms);
+        Ok(snapshot)
+    }
+
+    async fn load_kiro_schedulable_account_views_fallback(
+        &self,
+        account_names: Option<&[String]>,
+        timing: &mut KiroRouteResolveTiming,
+        reason: &str,
+    ) -> anyhow::Result<BTreeMap<String, crate::request_cache::CachedKiroAccountView>> {
+        let started = Instant::now();
+        timing.route_fallback = true;
+        timing.route_fallback_reason = reason.to_string();
+        let rows = self
+            .list_kiro_schedulable_route_candidate_rows(
+                account_names,
+                KIRO_ROUTE_FALLBACK_ACCOUNT_LIMIT,
+            )
+            .await?;
+        let names = rows
+            .iter()
+            .map(|row| row.account_name.clone())
+            .collect::<Vec<_>>();
+        let proxy_context = self
+            .load_provider_proxy_resolution_context(core_store::PROVIDER_KIRO)
+            .await?;
+        let status_by_account = self
+            .list_kiro_cached_status_parts_rows_by_names(&names)
+            .await?;
+        let mut views = BTreeMap::new();
+        for row in rows {
+            let view = build_cached_kiro_account_view(
+                &row,
+                status_by_account.get(&row.account_name).cloned(),
+                &proxy_context,
+                0,
+            )?;
+            views.insert(view.account_name.clone(), view);
+        }
+        timing.route_fallback_account_count = views.len() as u64;
+        timing.route_fallback_ms = elapsed_ms(started);
+        timing.account_view_loaded_count = views.len() as u64;
+        timing.account_views_ms = timing
+            .account_view_generation_ms
+            .saturating_add(timing.account_view_mget_ms)
+            .saturating_add(timing.route_fallback_ms);
+        Ok(views)
     }
 
     async fn rebuild_and_store_kiro_account_views(

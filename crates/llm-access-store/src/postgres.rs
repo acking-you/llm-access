@@ -2195,6 +2195,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn postgres_schedulable_kiro_fallback_query_accepts_limit() {
+        let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let _guard = test_db_guard().await;
+        reset_test_db(&database_url)
+            .await
+            .expect("reset postgres test database");
+        let repo = super::PostgresControlRepository::connect(&database_url, None)
+            .await
+            .expect("connect postgres repository");
+        let rows = repo
+            .list_kiro_schedulable_route_candidate_rows(None, 10)
+            .await
+            .expect("list schedulable kiro accounts");
+        assert!(rows.len() <= 10);
+        let empty = repo
+            .list_kiro_schedulable_route_candidate_rows(Some(&[]), 10)
+            .await
+            .expect("empty name filter");
+        assert!(empty.is_empty());
+    }
+
+    #[tokio::test]
     async fn postgres_repository_resolves_proxy_configs_per_node_scope() {
         let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {
             eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");

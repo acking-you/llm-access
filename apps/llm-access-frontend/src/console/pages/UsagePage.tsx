@@ -972,6 +972,7 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
     { label: "账号 View Postgres", value: resolve.account_view_postgres_ms },
     { label: "账号 View Valkey 写入", value: resolve.account_view_cache_write_ms },
     { label: "账号 View 合并等待", value: resolve.account_view_coalesce_wait_ms },
+    { label: "调度兜底 SQL", value: resolve.route_fallback_ms },
     { label: "过滤组装", value: resolve.filter_build_ms },
     { label: "RPM 归一化", value: props.detail.rpm_normalize_ms },
   ];
@@ -989,6 +990,9 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
         { label: "View 合并命中", value: boolValue(resolve.account_view_coalesced) ? "是" : "否", tone: boolValue(resolve.account_view_coalesced) ? "success" : undefined },
         { label: "View 全量回填", value: boolValue(resolve.account_view_fill_all) ? "是" : "否", tone: boolValue(resolve.account_view_fill_all) ? "warning" : undefined },
         { label: "View 实际加载数", value: compactNumber(resolve.account_view_loaded_count) },
+        { label: "走了兜底策略", value: boolValue(resolve.route_fallback) ? "是" : "否", tone: boolValue(resolve.route_fallback) ? "warning" : "success" },
+        { label: "兜底原因", value: text(resolve.route_fallback_reason) },
+        { label: "兜底账号数", value: compactNumber(resolve.route_fallback_account_count) },
         { label: "可调度候选数", value: compactNumber(resolve.candidate_count) },
       ]} />
       <div className="console-timing-list">

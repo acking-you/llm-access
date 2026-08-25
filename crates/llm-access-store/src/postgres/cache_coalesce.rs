@@ -5,10 +5,9 @@
 //! the cache; the rest share that result instead of repeating the same queries
 //! and writes.
 //!
-//! Waiters are not stuck to the first leader: a cancelled or failed leader
-//! frees the slot so another request can take over, a slow leader can be
-//! overlapped by one fallback fill, and a waiter that still has no result
-//! rebuilds itself as a last resort.
+//! Waiters that fail or exceed the wait timeout do not take over the rebuild.
+//! Callers turn those join errors into the cheap SQL fallback of at most ten
+//! schedulable accounts.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -34,6 +33,54 @@ pub(super) struct CachedAccountViewFill<V> {
     pub views: Arc<BTreeMap<String, V>>,
     pub postgres_ms: i64,
     pub write_ms: i64,
+}
+
+/// Failure from a coalesced rebuild. Waiters never retry the full fill.
+#[derive(Debug)]
+pub(super) enum CoalesceError {
+    /// Leader did not finish before the waiter timeout.
+    WaitTimedOut,
+    /// Leader failed or was cancelled.
+    WaitFailed,
+    /// This caller was the leader and the rebuild itself failed.
+    Rebuild(anyhow::Error),
+}
+
+impl CoalesceError {
+    pub(super) fn snapshot_reason(&self) -> &'static str {
+        match self {
+            Self::WaitTimedOut => "snapshot_wait_timeout",
+            Self::WaitFailed => "snapshot_wait_failed",
+            Self::Rebuild(_) => "snapshot_rebuild_failed",
+        }
+    }
+
+    pub(super) fn account_view_reason(&self) -> &'static str {
+        match self {
+            Self::WaitTimedOut => "account_view_wait_timeout",
+            Self::WaitFailed => "account_view_wait_failed",
+            Self::Rebuild(_) => "account_view_rebuild_failed",
+        }
+    }
+}
+
+impl std::fmt::Display for CoalesceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WaitTimedOut => write!(f, "request cache rebuild wait timed out"),
+            Self::WaitFailed => write!(f, "request cache rebuild failed"),
+            Self::Rebuild(err) => write!(f, "{err:#}"),
+        }
+    }
+}
+
+impl From<CoalesceError> for anyhow::Error {
+    fn from(err: CoalesceError) -> Self {
+        match err {
+            CoalesceError::Rebuild(err) => err,
+            other => anyhow::anyhow!("{other}"),
+        }
+    }
 }
 
 /// Coalesces concurrent async work for the same key into one factory call.
@@ -70,7 +117,11 @@ where
         }
     }
 
-    pub(super) async fn run<F, Fut>(&self, key: String, factory: F) -> anyhow::Result<Coalesced<T>>
+    pub(super) async fn run<F, Fut>(
+        &self,
+        key: String,
+        factory: F,
+    ) -> Result<Coalesced<T>, CoalesceError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<T>>,
@@ -80,40 +131,15 @@ where
                 value,
                 joined: true,
             }),
+            FlightStart::CompletedFailed => Err(CoalesceError::WaitFailed),
             FlightStart::Lead(tx) => self.lead(key, tx, factory).await,
             FlightStart::Wait(rx) => match wait_for_outcome_timed(rx, self.wait_timeout).await {
                 WaitResult::Ready(value) => Ok(Coalesced {
                     value,
                     joined: true,
                 }),
-                WaitResult::Failed => self.run_fallback(key, factory).await,
-                WaitResult::TimedOut => self.run_fallback(format!("{key}:slow"), factory).await,
-            },
-        }
-    }
-
-    async fn run_fallback<F, Fut>(&self, key: String, factory: F) -> anyhow::Result<Coalesced<T>>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = anyhow::Result<T>>,
-    {
-        match self.begin(&key) {
-            FlightStart::Ready(value) => Ok(Coalesced {
-                value,
-                joined: true,
-            }),
-            FlightStart::Lead(tx) => self.lead(key, tx, factory).await,
-            FlightStart::Wait(rx) => match wait_for_outcome_timed(rx, self.wait_timeout).await {
-                WaitResult::Ready(value) => Ok(Coalesced {
-                    value,
-                    joined: true,
-                }),
-                WaitResult::Failed | WaitResult::TimedOut => {
-                    factory().await.map(|value| Coalesced {
-                        value,
-                        joined: false,
-                    })
-                },
+                WaitResult::Failed => Err(CoalesceError::WaitFailed),
+                WaitResult::TimedOut => Err(CoalesceError::WaitTimedOut),
             },
         }
     }
@@ -123,7 +149,7 @@ where
         key: String,
         tx: watch::Sender<Option<SharedOutcome<T>>>,
         factory: F,
-    ) -> anyhow::Result<Coalesced<T>>
+    ) -> Result<Coalesced<T>, CoalesceError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<T>>,
@@ -139,10 +165,12 @@ where
             let _ = tx.send(Some(shared));
         }
         drop(guard);
-        result.map(|value| Coalesced {
-            value,
-            joined: false,
-        })
+        result
+            .map(|value| Coalesced {
+                value,
+                joined: false,
+            })
+            .map_err(CoalesceError::Rebuild)
     }
 
     fn begin(&self, key: &str) -> FlightStart<T> {
@@ -151,12 +179,8 @@ where
             let current = rx.borrow().clone();
             match current {
                 Some(outcome) => match outcome.as_ref() {
-                    Ok(value) => {
-                        return FlightStart::Ready(value.clone());
-                    },
-                    Err(_) => {
-                        map.remove(key);
-                    },
+                    Ok(value) => return FlightStart::Ready(value.clone()),
+                    Err(_) => return FlightStart::CompletedFailed,
                 },
                 None => return FlightStart::Wait(rx),
             }
@@ -175,6 +199,7 @@ where
 
 enum FlightStart<T> {
     Ready(T),
+    CompletedFailed,
     Wait(watch::Receiver<Option<SharedOutcome<T>>>),
     Lead(watch::Sender<Option<SharedOutcome<T>>>),
 }
@@ -244,7 +269,7 @@ mod tests {
         Arc,
     };
 
-    use super::Singleflight;
+    use super::{CoalesceError, Singleflight};
 
     #[tokio::test]
     async fn concurrent_callers_share_one_factory_execution() {
@@ -303,7 +328,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn waiters_take_over_after_leader_error() {
+    async fn waiters_do_not_retry_full_rebuild_after_leader_error() {
         let flight = Arc::new(Singleflight::<u8>::new());
         let calls = Arc::new(AtomicUsize::new(0));
         let mut tasks = Vec::new();
@@ -315,85 +340,35 @@ mod tests {
                     .run("err".to_string(), || {
                         let calls = Arc::clone(&calls);
                         async move {
-                            let call = calls.fetch_add(1, Ordering::SeqCst);
+                            calls.fetch_add(1, Ordering::SeqCst);
                             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                            if call == 0 {
-                                anyhow::bail!("rebuild failed")
-                            }
-                            Ok(9_u8)
+                            anyhow::bail!("rebuild failed")
                         }
                     })
                     .await
             }));
         }
 
-        let mut successes = 0;
-        let mut failures = 0;
+        let mut leader_errors = 0;
+        let mut wait_failed = 0;
         for task in tasks {
             match task.await.expect("join") {
-                Ok(coalesced) => {
-                    assert_eq!(coalesced.value, 9);
-                    successes += 1;
-                },
-                Err(err) => {
+                Err(CoalesceError::Rebuild(err)) => {
                     assert!(err.to_string().contains("rebuild failed"));
-                    failures += 1;
+                    leader_errors += 1;
                 },
+                Err(CoalesceError::WaitFailed) => wait_failed += 1,
+                other => panic!("unexpected coalesce result: {other:?}"),
             }
         }
 
-        assert_eq!(failures, 1);
-        assert_eq!(successes, 7);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(leader_errors, 1);
+        assert_eq!(wait_failed, 7);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn waiters_take_over_after_leader_is_cancelled() {
-        let flight = Arc::new(Singleflight::<u8>::new());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let leader_flight = Arc::clone(&flight);
-        let leader_calls = Arc::clone(&calls);
-        let leader = tokio::spawn(async move {
-            leader_flight
-                .run("cancel".to_string(), || {
-                    let calls = Arc::clone(&leader_calls);
-                    async move {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                        Ok(1_u8)
-                    }
-                })
-                .await
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-
-        let mut waiters = Vec::new();
-        for _ in 0..6 {
-            let flight = Arc::clone(&flight);
-            let calls = Arc::clone(&calls);
-            waiters.push(tokio::spawn(async move {
-                flight
-                    .run("cancel".to_string(), || {
-                        let calls = Arc::clone(&calls);
-                        async move {
-                            calls.fetch_add(1, Ordering::SeqCst);
-                            Ok(4_u8)
-                        }
-                    })
-                    .await
-            }));
-        }
-        leader.abort();
-
-        for waiter in waiters {
-            let coalesced = waiter.await.expect("join").expect("waiter recovered");
-            assert_eq!(coalesced.value, 4);
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn timed_out_waiters_share_one_fallback_fill() {
+    async fn waiters_time_out_without_starting_another_rebuild() {
         let flight =
             Arc::new(Singleflight::<u8>::with_wait_timeout(std::time::Duration::from_millis(30)));
         let calls = Arc::new(AtomicUsize::new(0));
@@ -430,18 +405,13 @@ mod tests {
             }));
         }
 
-        let mut fallback_hits = 0;
         for waiter in waiters {
-            let coalesced = waiter.await.expect("join").expect("fallback");
-            assert_eq!(coalesced.value, 2);
-            if coalesced.joined {
-                fallback_hits += 1;
-            }
+            let err = waiter.await.expect("join").expect_err("waiter timed out");
+            assert!(matches!(err, CoalesceError::WaitTimedOut));
         }
         let leader_result = leader.await.expect("leader join").expect("leader finished");
         assert_eq!(leader_result.value, 1);
         assert!(!leader_result.joined);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(fallback_hits, 7);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

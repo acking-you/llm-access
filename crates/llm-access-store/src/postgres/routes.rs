@@ -305,6 +305,138 @@ impl PostgresControlRepository {
             .collect())
     }
 
+    pub(super) async fn list_kiro_schedulable_route_candidate_rows(
+        &self,
+        account_names: Option<&[String]>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<KiroRouteCandidateRow>> {
+        if matches!(account_names, Some(names) if names.is_empty()) || limit <= 0 {
+            return Ok(Vec::new());
+        }
+        self.ensure_connection_alive()?;
+        let limit = limit.max(1);
+        let sql = "SELECT
+                    a.account_name,
+                    a.profile_arn,
+                    a.user_id,
+                    a.status,
+                    a.max_concurrency,
+                    a.rpm_limit,
+                    a.min_start_interval_ms,
+                    a.proxy_config_id,
+                    a.last_error,
+                    CASE
+                        WHEN jsonb_typeof(a.auth_json -> 'disabled') = 'boolean'
+                        THEN (a.auth_json ->> 'disabled')::boolean
+                        ELSE FALSE
+                    END,
+                    COALESCE(
+                        CASE
+                            WHEN jsonb_typeof(a.auth_json -> 'minimumRemainingCreditsBeforeBlock') \
+                   = 'number'
+                            THEN (a.auth_json ->> 'minimumRemainingCreditsBeforeBlock')::double \
+                   precision
+                        END,
+                        CASE
+                            WHEN jsonb_typeof(a.auth_json -> \
+                   'minimum_remaining_credits_before_block') = 'number'
+                            THEN (a.auth_json ->> \
+                   'minimum_remaining_credits_before_block')::double precision
+                        END,
+                        0.0
+                    ),
+                    CASE
+                        WHEN jsonb_typeof(a.auth_json -> 'manualUsageLimit') = 'number'
+                        THEN (a.auth_json ->> 'manualUsageLimit')::double precision
+                        WHEN jsonb_typeof(a.auth_json -> 'manual_usage_limit') = 'number'
+                        THEN (a.auth_json ->> 'manual_usage_limit')::double precision
+                        ELSE NULL
+                    END,
+                    NULLIF(COALESCE(a.auth_json ->> 'profileArn', a.auth_json ->> 'profile_arn'), \
+                   ''),
+                    NULLIF(COALESCE(a.auth_json ->> 'apiRegion', a.auth_json ->> 'api_region', \
+                   a.auth_json ->> 'region'), ''),
+                    NULLIF(COALESCE(a.auth_json ->> 'poolStrategy', a.auth_json ->> \
+                   'pool_strategy'), ''),
+                    NULLIF(COALESCE(a.auth_json ->> 'proxyMode', a.auth_json ->> 'proxy_mode'), \
+                   ''),
+                    NULLIF(COALESCE(a.auth_json ->> 'proxyConfigId', a.auth_json ->> \
+                   'proxy_config_id'), '')
+                 FROM llm_kiro_accounts a
+                 LEFT JOIN llm_kiro_status_cache s ON s.account_name = a.account_name
+                 WHERE a.status = 'active'
+                   AND NOT CASE
+                       WHEN jsonb_typeof(a.auth_json -> 'disabled') = 'boolean'
+                       THEN (a.auth_json ->> 'disabled')::boolean
+                       ELSE FALSE
+                   END
+                   AND (
+                       s.cache_json IS NULL
+                       OR COALESCE(s.cache_json ->> 'status', '') NOT IN (
+                           'disabled',
+                           'quota_exhausted'
+                       )
+                   )
+                   AND s.balance_json IS NOT NULL
+                   AND s.balance_json <> 'null'::jsonb
+                   AND COALESCE((s.balance_json ->> 'remaining')::double precision, 0) > 0
+                   AND COALESCE((s.balance_json ->> 'remaining')::double precision, 0) > COALESCE(
+                       CASE
+                           WHEN jsonb_typeof(a.auth_json -> 'minimumRemainingCreditsBeforeBlock') \
+                   = 'number'
+                           THEN (a.auth_json ->> 'minimumRemainingCreditsBeforeBlock')::double \
+                   precision
+                       END,
+                       CASE
+                           WHEN jsonb_typeof(a.auth_json -> \
+                   'minimum_remaining_credits_before_block') = 'number'
+                           THEN (a.auth_json ->> 'minimum_remaining_credits_before_block')::double \
+                   precision
+                       END,
+                       0.0
+                   )
+                   AND COALESCE(a.last_error, '') !~* '(401|unauthorized)'
+                   AND COALESCE(s.last_error, '') !~* '(401|unauthorized)'
+                   AND COALESCE(s.cache_json ->> 'error_message', '') !~* '(401|unauthorized)'
+                   AND ($1::text[] IS NULL OR a.account_name = ANY($1))
+                 ORDER BY
+                   COALESCE((s.balance_json ->> 'remaining')::double precision, 0) DESC,
+                   a.account_name
+                 LIMIT $2";
+        let names = account_names.map(<[String]>::to_vec);
+        let rows = self
+            .client
+            .query(sql, &[&names, &limit])
+            .await
+            .context("list schedulable postgres kiro route candidates")?;
+        Ok(rows
+            .into_iter()
+            .map(|row| KiroRouteCandidateRow {
+                account_name: row.get(0),
+                profile_arn: row.get(1),
+                user_id: row.get(2),
+                status: row.get(3),
+                max_concurrency: row.get(4),
+                rpm_limit: row.get(5),
+                min_start_interval_ms: row.get(6),
+                proxy_config_id: row.get(7),
+                last_error: row.get(8),
+                disabled: row.get(9),
+                minimum_remaining_credits_before_block: row.get::<_, f64>(10).max(0.0),
+                manual_usage_limit: row
+                    .get::<_, Option<f64>>(11)
+                    .and_then(normalize_manual_usage_limit),
+                auth_profile_arn: row.get(12),
+                api_region: row.get(13),
+                pool_strategy: core_store::canonical_kiro_pool_strategy(
+                    row.get::<_, Option<String>>(14).as_deref(),
+                ),
+                proxy_mode: row.get(15),
+                auth_proxy_config_id: row.get(16),
+            })
+            .collect())
+    }
+
     pub(super) async fn list_kiro_cached_status_parts_rows(
         &self,
     ) -> anyhow::Result<BTreeMap<String, KiroCachedStatusParts>> {

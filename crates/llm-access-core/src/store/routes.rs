@@ -263,6 +263,14 @@ pub struct KiroRouteResolveTiming {
     pub filter_build_ms: i64,
     /// Number of dispatchable candidate routes after filtering.
     pub candidate_count: u64,
+    /// Whether this resolve used the bounded SQL schedulable-account fallback.
+    pub route_fallback: bool,
+    /// Why the resolve left the cached full-candidate path.
+    pub route_fallback_reason: String,
+    /// Time spent loading the bounded SQL fallback accounts.
+    pub route_fallback_ms: i64,
+    /// Number of accounts returned by the SQL fallback.
+    pub route_fallback_account_count: u64,
 }
 
 impl KiroRouteResolveTiming {
@@ -292,6 +300,10 @@ impl KiroRouteResolveTiming {
                 "account_view_loaded_count": self.account_view_loaded_count,
                 "filter_build_ms": self.filter_build_ms,
                 "candidate_count": self.candidate_count,
+                "route_fallback": self.route_fallback,
+                "route_fallback_reason": self.route_fallback_reason,
+                "route_fallback_ms": self.route_fallback_ms,
+                "route_fallback_account_count": self.route_fallback_account_count,
             }
         })
         .to_string()
@@ -519,5 +531,8 @@ mod tests {
         assert_eq!(value["kiro_route_resolve"]["snapshot_coalesced"], false);
         assert_eq!(value["kiro_route_resolve"]["account_view_coalesced"], false);
         assert_eq!(value["kiro_route_resolve"]["account_view_fill_all"], false);
+        assert_eq!(value["kiro_route_resolve"]["route_fallback"], false);
+        assert_eq!(value["kiro_route_resolve"]["route_fallback_reason"], "");
+        assert_eq!(value["kiro_route_resolve"]["route_fallback_account_count"], 0);
     }
 }
