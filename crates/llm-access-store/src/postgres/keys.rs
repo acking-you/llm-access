@@ -142,7 +142,7 @@ impl PostgresControlRepository {
         row.map(decode_key_bundle_row).transpose()
     }
 
-    async fn list_key_bundles(&self) -> anyhow::Result<Vec<KeyBundle>> {
+    pub(super) async fn list_key_bundles(&self) -> anyhow::Result<Vec<KeyBundle>> {
         self.ensure_connection_alive()?;
         let rows = self
             .client
@@ -1165,11 +1165,13 @@ impl AdminKeyStore for PostgresControlRepository {
             updated_at_ms: key.created_at_ms,
         };
         Self::upsert_key_bundle_client(&self.client, &key_record, &route, &rollup).await?;
-        self.bump_dispatch_generation(&key.provider_type).await;
-        self.load_key_bundle_by_id(&key.id)
+        let created = self
+            .load_key_bundle_by_id(&key.id)
             .await?
-            .map(|bundle| admin_key_from_bundle(&bundle))
-            .context("created postgres admin key disappeared")
+            .context("created postgres admin key disappeared")?;
+        self.apply_local_key_upsert(&created);
+        self.bump_dispatch_generation(&key.provider_type).await;
+        Ok(admin_key_from_bundle(&created))
     }
 
     async fn patch_admin_key(
@@ -1300,8 +1302,13 @@ impl AdminKeyStore for PostgresControlRepository {
         bundle.rollup.updated_at_ms = bundle.rollup.updated_at_ms.max(patch.updated_at_ms);
         Self::upsert_key_bundle_client(&self.client, &bundle.key, &bundle.route, &bundle.rollup)
             .await?;
-        self.invalidate_authenticated_key_cache_by_ids(std::slice::from_ref(&bundle.key.key_id))
-            .await;
+        self.apply_local_key_upsert(&bundle);
+        // The committed bundle already carries the exact hash; avoid an
+        // otherwise redundant lookup before invalidating the bearer entry.
+        self.invalidate_authenticated_key_cache_by_hashes(std::slice::from_ref(
+            &bundle.key.key_hash,
+        ))
+        .await;
         self.invalidate_request_snapshot_cache(&bundle.key.provider_type, &bundle.key.key_id)
             .await;
         self.bump_dispatch_generation(&bundle.key.provider_type)
@@ -1318,8 +1325,13 @@ impl AdminKeyStore for PostgresControlRepository {
             .execute("DELETE FROM llm_keys WHERE key_id = $1", &[&key_id])
             .await
             .context("delete postgres admin key")?;
-        self.invalidate_authenticated_key_cache_by_ids(std::slice::from_ref(&bundle.key.key_id))
-            .await;
+        self.apply_local_key_delete(&bundle);
+        // The row is already gone, so invalidating by id can no longer recover
+        // its hash. Use the pre-delete bundle to remove the bearer lookup.
+        self.invalidate_authenticated_key_cache_by_hashes(std::slice::from_ref(
+            &bundle.key.key_hash,
+        ))
+        .await;
         self.invalidate_request_snapshot_cache(&bundle.key.provider_type, &bundle.key.key_id)
             .await;
         self.bump_dispatch_generation(&bundle.key.provider_type)

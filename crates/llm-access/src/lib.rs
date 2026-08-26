@@ -273,6 +273,8 @@ pub fn router_with_simulator(
     };
     let app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/admin/llm-gateway/dispatch-cache", get(admin::get_admin_dispatch_cache))
         .route("/version", get(version))
         .route(
             "/admin/llm-gateway/config",
@@ -921,6 +923,45 @@ async fn healthz() -> Json<HealthResponse> {
         status: "ok",
         service: "llm-access",
     })
+}
+
+/// Liveness is always ok. Dispatch stats are included when the replica is
+/// attached so operators can see layer fills without the admin UI.
+async fn readyz() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use llm_access_store::local_dispatch_cache::LocalDispatchCache;
+    match LocalDispatchCache::live() {
+        None => Json(serde_json::json!({
+            "status": "ok",
+            "service": "llm-access",
+            "dispatch_cache": "detached",
+        }))
+        .into_response(),
+        Some(cache) => {
+            let stats = cache.stats();
+            Json(serde_json::json!({
+                "status": "ok",
+                "service": "llm-access",
+                "hydrated": stats.hydrated,
+                "algorithm": stats.algorithm,
+                "estimated_bytes": stats.estimated_bytes,
+                "max_bytes": stats.max_bytes,
+                "routing_lag_ms": stats.routing_lag_ms,
+                "auth_hits": stats.auth_hits,
+                "auth_misses": stats.auth_misses,
+                "valkey_fills": stats.valkey_fills,
+                "postgres_fills": stats.postgres_fills,
+                "inventory_lists_local": stats.inventory_lists_local,
+                "inventory_lists_valkey": stats.inventory_lists_valkey,
+                "inventory_lists_postgres": stats.inventory_lists_postgres,
+                "last_fill_layer": stats.last_fill_layer,
+                "hydrate_skips": stats.hydrate_skips,
+                "last_hydrate_source": stats.last_hydrate_source,
+                "last_hydrate_error": stats.last_hydrate_error,
+            }))
+            .into_response()
+        },
+    }
 }
 
 async fn version() -> Json<VersionResponse> {

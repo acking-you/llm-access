@@ -171,7 +171,21 @@ impl PostgresControlRepository {
                 );
             },
         }
+        self.load_authenticated_key_fresh_and_cache(key_hash).await
+    }
+
+    /// Bypass a possibly stale bearer lookup, read Postgres, then refresh the
+    /// positive/negative cache entry. Local dispatch uses this after a Valkey
+    /// slice miss or monotonic-merge rejection.
+    pub(super) async fn load_authenticated_key_fresh_and_cache(
+        &self,
+        key_hash: &str,
+    ) -> anyhow::Result<Option<AuthenticatedKey>> {
         let key = self.load_authenticated_key_by_hash(key_hash).await?;
+        let Some(cache) = self.request_cache.as_ref() else {
+            return Ok(key);
+        };
+        let cache_key = cache.auth_key(key_hash);
         let lookup = crate::request_cache::CachedAuthLookup {
             key: key
                 .clone()
@@ -196,9 +210,9 @@ impl PostgresControlRepository {
         if key_ids.is_empty() {
             return;
         }
-        let Some(cache) = self.request_cache.as_ref() else {
+        if self.request_cache.is_none() {
             return;
-        };
+        }
         let key_hashes = match self.load_key_hashes_by_ids(key_ids).await {
             Ok(value) => value,
             Err(err) => {
@@ -206,8 +220,23 @@ impl PostgresControlRepository {
                 return;
             },
         };
+        self.invalidate_authenticated_key_cache_by_hashes(
+            &key_hashes.into_values().collect::<Vec<_>>(),
+        )
+        .await;
+    }
+
+    /// Invalidate known bearer hashes without re-reading rows that may have
+    /// already been deleted from Postgres.
+    pub(super) async fn invalidate_authenticated_key_cache_by_hashes(&self, key_hashes: &[String]) {
+        if key_hashes.is_empty() {
+            return;
+        }
+        let Some(cache) = self.request_cache.as_ref() else {
+            return;
+        };
         let cache_keys = key_hashes
-            .values()
+            .iter()
             .map(|key_hash| cache.auth_key(key_hash))
             .collect::<Vec<_>>();
         let cache_key_refs = cache_keys.iter().map(String::as_str).collect::<Vec<_>>();
@@ -247,6 +276,55 @@ impl PostgresControlRepository {
                 account_name,
                 error = %err,
                 "failed to invalidate account cache entries"
+            );
+        }
+        if let Err(err) = cache.remove_token_dirty(provider, account_name).await {
+            tracing::warn!(
+                provider,
+                account_name,
+                error = %err,
+                "failed to remove token-dirty zset member"
+            );
+        }
+    }
+
+    /// SET `{prefix}:acct:auth` and ZADD `{prefix}:dispatch:token-dirty`.
+    /// Member is `{provider}:{name}` so a name never stacks duplicate dirties.
+    pub(super) async fn write_through_account_auth(
+        &self,
+        provider: &str,
+        account_name: &str,
+        auth_json: &str,
+        updated_at_ms: i64,
+    ) {
+        let Some(cache) = self.request_cache.as_ref() else {
+            return;
+        };
+        let cache_key = cache.account_auth_key(provider, account_name);
+        let payload = crate::request_cache::CachedAccountAuth {
+            auth_json: auth_json.to_string(),
+            updated_at_ms,
+        };
+        if let Err(err) = cache
+            .set_json(&cache_key, &payload, cache.account_auth_ttl(provider, account_name))
+            .await
+        {
+            tracing::warn!(
+                provider,
+                account_name,
+                error = %err,
+                "request cache account auth write-through failed"
+            );
+        }
+        if let Err(err) = cache
+            .note_token_dirty(provider, account_name, updated_at_ms)
+            .await
+        {
+            tracing::warn!(
+                provider,
+                account_name,
+                error = %err,
+                "request cache token-dirty zadd failed"
             );
         }
     }
@@ -432,22 +510,26 @@ impl PostgresControlRepository {
         provider: &str,
         account_name: &str,
     ) -> anyhow::Result<Option<crate::request_cache::CachedAccountAuth>> {
-        let load_row = async {
-            let auth_json = match provider {
-                core_store::PROVIDER_CODEX => self
-                    .get_codex_account_row(account_name)
-                    .await?
-                    .map(|record| record.auth_json),
-                core_store::PROVIDER_KIRO => self
-                    .get_kiro_account_row(account_name)
-                    .await?
-                    .map(|record| record.auth_json),
-                _ => None,
+        let load_row =
+            async {
+                Ok(match provider {
+                    core_store::PROVIDER_CODEX => self
+                        .get_codex_account_row(account_name)
+                        .await?
+                        .map(|record| crate::request_cache::CachedAccountAuth {
+                            auth_json: record.auth_json,
+                            updated_at_ms: record.updated_at_ms,
+                        }),
+                    core_store::PROVIDER_KIRO => self
+                        .get_kiro_account_row(account_name)
+                        .await?
+                        .map(|record| crate::request_cache::CachedAccountAuth {
+                            auth_json: record.auth_json,
+                            updated_at_ms: record.updated_at_ms,
+                        }),
+                    _ => None,
+                })
             };
-            Ok(auth_json.map(|auth_json| crate::request_cache::CachedAccountAuth {
-                auth_json,
-            }))
-        };
         let Some(cache) = self.request_cache.as_ref() else {
             return load_row.await;
         };

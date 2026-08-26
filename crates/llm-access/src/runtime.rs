@@ -31,7 +31,10 @@ use llm_access_core::store::{
 };
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use llm_access_core::usage::UsageEvent;
-use llm_access_store::postgres::{PostgresControlRepository, ProxyConfigScope};
+use llm_access_store::{
+    local_dispatch_cache::{DispatchCacheConfig, LocalDispatchCache},
+    postgres::{PostgresControlRepository, PostgresDispatchSource, ProxyConfigScope},
+};
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use tokio::{
     sync::{mpsc, watch, Mutex},
@@ -273,6 +276,12 @@ fn image_log_config_from_runtime(
     }
 }
 
+fn attach_local_dispatch(repository: &PostgresControlRepository) -> Arc<LocalDispatchCache> {
+    let cache = LocalDispatchCache::empty();
+    repository.attach_local_dispatch(Arc::clone(&cache));
+    cache
+}
+
 impl LlmAccessRuntime {
     /// Create runtime dependencies from explicit storage adapters.
     pub fn new(control_store: Arc<dyn ControlStore>) -> Self {
@@ -364,15 +373,29 @@ impl LlmAccessRuntime {
             })?;
         let request_cache = resolve_request_cache_config(config)?;
         let proxy_scope = postgres_proxy_config_scope(config);
-        let repository = Arc::new(
-            PostgresControlRepository::connect_with_proxy_scope(
-                &database_url,
-                request_cache,
-                proxy_scope,
-            )
-            .await?,
+        let repository = PostgresControlRepository::connect_with_proxy_scope(
+            &database_url,
+            request_cache,
+            proxy_scope,
+        )
+        .await?;
+        let local_dispatch = attach_local_dispatch(&repository);
+        let repository = Arc::new(repository);
+        local_dispatch.start(
+            Arc::new(PostgresDispatchSource::from_repo(&repository)),
+            DispatchCacheConfig::default(),
         );
-        Self::from_open_repository(config, cluster_state, geoip, email_notifier, repository).await
+        let runtime =
+            Self::from_open_repository(config, cluster_state, geoip, email_notifier, repository)
+                .await?;
+        if let Ok(cfg) = runtime
+            .admin_config_store()
+            .get_admin_runtime_config()
+            .await
+        {
+            local_dispatch.set_max_bytes(cfg.dispatch_cache_max_bytes);
+        }
+        Ok(runtime)
     }
 
     async fn from_open_repository<R>(

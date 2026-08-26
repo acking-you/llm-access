@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     env,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -33,12 +33,25 @@ mod cache;
 mod cache_account_views;
 mod cache_coalesce;
 mod cache_convert;
+pub(crate) use cache_convert::effective_kiro_cache_policy_json;
 mod cache_snapshots;
 mod codex_account;
 mod codex_reset_credit;
-mod codex_routing;
+pub(crate) mod codex_routing;
 mod config;
 mod decode;
+mod dispatch;
+mod dispatch_apply;
+pub use dispatch::PostgresDispatchSource;
+
+/// Compatibility helper for the former startup-wait 503.
+///
+/// The API replica is always attached and lazy-filled; this string is no longer
+/// returned on the request path. HTTP handlers still map it if an old error
+/// bubbles up.
+pub fn is_dispatch_cache_not_ready(err: &anyhow::Error) -> bool {
+    err.to_string() == DISPATCH_CACHE_NOT_READY
+}
 mod groups;
 mod json;
 mod keys;
@@ -114,7 +127,7 @@ const ACCOUNT_VIEW_STAMPEDE_FILL_ALL_THRESHOLD: usize = 16;
 /// Bounded SQL fallback used when a cache rebuild waiter times out or fails.
 const ROUTE_FALLBACK_ACCOUNT_LIMIT: i64 = 10;
 
-fn elapsed_ms(started: Instant) -> i64 {
+pub(crate) fn elapsed_ms(started: Instant) -> i64 {
     started.elapsed().as_millis().min(i64::MAX as u128) as i64
 }
 
@@ -375,9 +388,13 @@ pub struct PostgresControlRepository {
     client: SqlxClient,
     codex_status_cache: Arc<RwLock<Option<CachedCodexRateLimitStatus>>>,
     request_cache: Option<RequestCache>,
+    local_dispatch: OnceLock<Arc<crate::local_dispatch_cache::LocalDispatchCache>>,
     rebuilds: RequestCacheRebuilds,
     proxy_scope: ProxyConfigScope,
 }
+
+/// Legacy error string. The API no longer waits for a full hydrate.
+pub const DISPATCH_CACHE_NOT_READY: &str = "dispatch_cache_not_ready";
 
 /// In-process singleflight maps keyed by generation so a dispatch bump only
 /// rebuilds each snapshot/view once. Waiters that time out do not take over;
@@ -699,6 +716,7 @@ impl PostgresControlRepository {
             client,
             codex_status_cache: Arc::new(RwLock::new(None)),
             request_cache,
+            local_dispatch: OnceLock::new(),
             rebuilds: RequestCacheRebuilds::new(),
             proxy_scope,
         })
@@ -707,6 +725,22 @@ impl PostgresControlRepository {
     async fn connect_fresh_client(&self) -> anyhow::Result<SqlxClient> {
         Ok(self.client.clone())
     }
+
+    /// Attach the always-on in-process replica. `connect*` never attaches this.
+    pub fn attach_local_dispatch(
+        &self,
+        cache: Arc<crate::local_dispatch_cache::LocalDispatchCache>,
+    ) {
+        let _ = self.local_dispatch.set(cache);
+    }
+
+    /// Return the attached replica when the API constructed one.
+    pub(crate) fn local_dispatch(
+        &self,
+    ) -> Option<&Arc<crate::local_dispatch_cache::LocalDispatchCache>> {
+        self.local_dispatch.get()
+    }
+
 
     async fn invalidate_proxy_metadata_cache(&self) {
         let Some(cache) = self.request_cache.as_ref() else {
@@ -746,14 +780,14 @@ impl PostgresControlRepository {
     }
 
     async fn current_dispatch_generation(&self, provider: &str) -> i64 {
-        let Some(cache) = self.request_cache.as_ref() else {
-            return 0;
-        };
-        let key = cache.dispatch_generation_key(provider);
-        match cache.get_i64(&key).await {
-            Ok(Some(value)) => value,
-            Ok(None) => 0,
+        match self.current_dispatch_generation_checked(provider).await {
+            Ok(value) => value,
             Err(err) => {
+                let key = self
+                    .request_cache
+                    .as_ref()
+                    .map(|cache| cache.dispatch_generation_key(provider))
+                    .unwrap_or_default();
                 tracing::warn!(
                     provider,
                     key = %key,
@@ -765,19 +799,31 @@ impl PostgresControlRepository {
         }
     }
 
-    async fn bump_dispatch_generation(&self, provider: &str) {
+    async fn current_dispatch_generation_checked(&self, provider: &str) -> anyhow::Result<i64> {
         let Some(cache) = self.request_cache.as_ref() else {
-            return;
+            return Ok(0);
         };
         let key = cache.dispatch_generation_key(provider);
-        if let Err(err) = cache.incr(&key).await {
-            tracing::warn!(
-                provider,
-                key = %key,
-                error = %err,
-                "request cache generation bump failed"
-            );
+        match cache.get_i64(&key).await {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => Ok(0),
+            Err(err) => Err(err),
         }
+    }
+
+    async fn bump_dispatch_generation(&self, provider: &str) {
+        if let Some(cache) = self.request_cache.as_ref() {
+            let key = cache.dispatch_generation_key(provider);
+            if let Err(err) = cache.incr(&key).await {
+                tracing::warn!(
+                    provider,
+                    key = %key,
+                    error = %err,
+                    "request cache generation bump failed"
+                );
+            }
+        }
+        self.notify_local_hydrate();
     }
 
     async fn count_rows(
@@ -823,8 +869,20 @@ impl ControlStore for PostgresControlRepository {
         &self,
         secret: &str,
     ) -> anyhow::Result<Option<AuthenticatedKey>> {
-        self.load_authenticated_key_cached(&hash_bearer_secret(secret))
-            .await
+        let hash = hash_bearer_secret(secret);
+        if let Some(cache) = self.local_dispatch() {
+            if let Some(key) = cache.authenticate(&hash) {
+                cache.note_auth_hit();
+                return Ok(Some(key));
+            }
+            cache.note_auth_miss();
+            self.lazy_fill_dispatch_key(cache, &hash).await?;
+            if let Some(key) = cache.authenticate(&hash) {
+                return Ok(Some(key));
+            }
+            return Ok(None);
+        }
+        self.load_authenticated_key_cached(&hash).await
     }
 
     async fn apply_usage_rollup(&self, event: &UsageEvent) -> anyhow::Result<()> {
@@ -1594,6 +1652,23 @@ mod tests {
             .context("seed postgres codex account page fixture")?;
         client.close().await;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn connect_without_migrations_does_not_attach_dispatch_cache() {
+        let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let _guard = test_db_guard().await;
+        let repo =
+            super::PostgresControlRepository::connect_without_migrations(&database_url, None)
+                .await
+                .expect("connect postgres without migrations");
+        assert!(
+            repo.local_dispatch().is_none(),
+            "non-API connect path must not attach the in-process dispatch replica"
+        );
     }
 
     #[tokio::test]

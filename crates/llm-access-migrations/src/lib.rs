@@ -348,6 +348,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "kiro_auth_refresh_concurrency",
         sql: include_str!("../migrations/postgres/0066_kiro_auth_refresh_concurrency.sql"),
     },
+    SqlMigration {
+        version: 67,
+        name: "dispatch_cache_budget",
+        sql: include_str!("../migrations/postgres/0067_dispatch_cache_budget.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -1225,5 +1230,17 @@ mod tests {
             .contains("kiro_auth_refresh_per_proxy_max_concurrency"));
         assert!(migration.sql.contains("DEFAULT 8"));
         assert!(migration.sql.contains("DEFAULT 1"));
+    }
+
+    #[test]
+    fn postgres_migration_67_adds_dispatch_cache_budget() {
+        let migrations = super::postgres_migrations();
+        let migration = migrations
+            .iter()
+            .find(|migration| migration.version == 67)
+            .expect("migration 67 registered");
+        assert_eq!(migration.name, "dispatch_cache_budget");
+        assert!(migration.sql.contains("dispatch_cache_max_bytes"));
+        assert!(migration.sql.contains("DEFAULT 67108864"));
     }
 }

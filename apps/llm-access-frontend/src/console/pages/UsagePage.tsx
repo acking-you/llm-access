@@ -980,7 +980,16 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
     { label: "过滤组装", value: resolve.filter_build_ms },
     { label: "RPM 归一化", value: props.detail.rpm_normalize_ms },
   ].filter((row) => typeof row.value === "number" && Number.isFinite(row.value));
+  const layerRows = asArray(resolve.layers).filter(isObject);
   const flags = [
+    typeof resolve.terminal_layer === "string" && resolve.terminal_layer
+      ? { label: "终止层", value: resolve.terminal_layer, tone: resolve.terminal_layer === "postgres" ? "warning" as Tone : resolve.terminal_layer === "valkey" ? "info" as Tone : "success" as Tone }
+      : null,
+    typeof resolve.source === "string" && resolve.source
+      ? { label: "来源", value: resolve.source, tone: resolve.source === "local_memory" ? "success" as Tone : "warning" as Tone }
+      : null,
+    presentCount("routing_epoch", resolve.routing_epoch),
+    presentCount("replica 滞后 ms", resolve.routing_lag_ms, numberValue(resolve.routing_lag_ms) > 180_000 ? "warning" : "success"),
     presentFlag("Snapshot 缓存命中", resolve.snapshot_cache_hit, { true: "success", false: "warning" }),
     presentFlag("Snapshot 合并命中", resolve.snapshot_coalesced, { true: "success" }),
     presentCount("Snapshot 选中账号数", resolve.account_view_selected_count),
@@ -999,9 +1008,27 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
     <section className="console-usage-section">
       <div className="console-section-head"><h3>候选账号加载分解</h3></div>
       <p className="console-muted">
-        这是 {isKiro ? "`resolve_kiro_route_candidates`" : "`resolve_codex_route_candidates`"} 的加载路径，不是调度排队。调度等待仍看「调度等待」。
+        候选加载路径，不是调度排队。API 进程走进程内 replica；`layers` / 终止层表示这次 miss 停在 local_memory、valkey 还是 postgres。调度等待仍看「调度等待」。
       </p>
       {flags.length > 0 ? <KeyValueGrid items={flags} /> : null}
+      {layerRows.length > 0 ? (
+        <div className="console-timing-list">
+          {layerRows.map((layer, index) => {
+            const ms = numberValue(layer.ms);
+            return (
+              <div key={`${text(layer.layer)}-${index}`}>
+                <span>{text(layer.layer)}</span>
+                <div><i style={{ width: `${Math.max(1.5, Math.min(100, ms / total * 100))}%` }} /></div>
+                <span>
+                  <Pill tone={boolValue(layer.hit) ? "success" : "warning"}>{boolValue(layer.hit) ? "hit" : "miss"}</Pill>
+                  {" "}
+                  <LatencyValue value={ms} kind="phase" />
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
       <div className="console-timing-list">
         {rows.map((row) => {
           const value = typeof row.value === "number" && Number.isFinite(row.value) ? Math.max(0, row.value) : null;

@@ -1,10 +1,11 @@
 //! Per-key request snapshots for Codex and Kiro candidate resolution.
 //!
-//! A snapshot is the key's routing config plus the account-name list that
-//! resolution should load views for. It is stored in Valkey under the current
+//! Used by non-API processes (usage-worker, image gateway). The API request
+//! path reads the in-process replica instead. A snapshot is the key's routing
+//! config plus selected account names, stored in Valkey under the current
 //! dispatch generation. A miss coalesces into one Postgres rebuild; a waiter
-//! that times out or sees a failed rebuild uses SQL ≤10 schedulable accounts
-//! instead of a second full rebuild.
+//! that times out uses SQL ≤10 schedulable accounts instead of a second
+//! rebuild.
 
 use std::time::Instant;
 
@@ -175,6 +176,7 @@ impl PostgresControlRepository {
         crate::request_cache::CachedCodexRequestSnapshot {
             key: cached_authenticated_key_from_bundle(&bundle),
             generation,
+            key_updated_at_ms: bundle.key.updated_at_ms,
             route_strategy: bundle
                 .route
                 .route_strategy
@@ -239,6 +241,10 @@ impl PostgresControlRepository {
                 &selected_account_names,
             )
             .await?;
+        let model_group_preference_group_ids = core_store::normalize_kiro_model_group_preferences(
+            decode_optional_json(bundle.route.kiro_model_group_preferences_json.as_deref())
+                .unwrap_or_default(),
+        );
         let model_channel_preferences = core_store::normalize_kiro_model_channel_preferences(
             decode_optional_json(bundle.route.kiro_model_channel_preferences_json.as_deref())
                 .unwrap_or_default(),
@@ -250,6 +256,7 @@ impl PostgresControlRepository {
         Ok(Some(crate::request_cache::CachedKiroRequestSnapshot {
             key: cached_authenticated_key_from_bundle(&bundle),
             generation,
+            key_updated_at_ms: bundle.key.updated_at_ms,
             route_strategy: bundle
                 .route
                 .route_strategy
@@ -262,6 +269,7 @@ impl PostgresControlRepository {
                 &bundle.route.kiro_anthropic_upstream_pool_mode,
             )),
             model_group_preferred_account_names,
+            model_group_preference_group_ids,
             model_channel_preferences,
             request_max_concurrency: bundle
                 .route
@@ -288,6 +296,7 @@ impl PostgresControlRepository {
                 .unwrap_or_else(|| "{}".to_string()),
             cache_kmodels_json: runtime_config.kiro_cache_kmodels_json.clone(),
             cache_policy_json,
+            cache_policy_override_json: bundle.route.kiro_cache_policy_override_json.clone(),
             context_usage_min_request_tokens: runtime_config
                 .kiro_context_usage_min_request_tokens
                 .max(0) as u64,
@@ -311,6 +320,10 @@ impl PostgresControlRepository {
                 .kiro_billable_model_multipliers_override_json
                 .clone()
                 .unwrap_or_else(|| runtime_config.kiro_billable_model_multipliers_json.clone()),
+            billable_model_multipliers_override_json: bundle
+                .route
+                .kiro_billable_model_multipliers_override_json
+                .clone(),
             status_refresh_interval_seconds: runtime_config
                 .kiro_status_refresh_max_interval_seconds
                 .max(0) as u64,
@@ -465,7 +478,7 @@ impl PostgresControlRepository {
     /// `fallback_limit = None` lists every active account and applies the key
     /// route config. `Some(limit)` skips the full list and SQL-filters at most
     /// `limit` currently schedulable accounts in the key's scope.
-    async fn load_snapshot_inputs(
+    pub(super) async fn load_snapshot_inputs(
         &self,
         provider: &str,
         key_id: &str,

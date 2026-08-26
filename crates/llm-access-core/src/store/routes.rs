@@ -284,6 +284,50 @@ pub struct KiroRouteResolveTiming {
     pub route_fallback_ms: i64,
     /// Number of accounts returned by the SQL fallback.
     pub route_fallback_account_count: u64,
+    /// Candidate-load source (`local_memory`, `valkey`, `postgres`, or
+    /// `valkey_legacy` on non-API processes).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// Whether the in-process replica was attached (API always true).
+    #[serde(default)]
+    pub ready: bool,
+    /// Routing-plane epoch at resolve time.
+    #[serde(default)]
+    pub routing_epoch: u64,
+    /// Token-plane epoch at resolve time.
+    #[serde(default)]
+    pub token_epoch: u64,
+    /// Milliseconds since the last successful hydrate.
+    #[serde(default)]
+    pub routing_lag_ms: i64,
+    /// Ordered layer samples for this resolve (`local_memory`, `valkey`,
+    /// `postgres`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<DispatchLayerSample>,
+    /// Last layer that produced the candidate set.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub terminal_layer: String,
+}
+
+/// One dispatch-plane hop recorded on the request path.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DispatchLayerSample {
+    /// `local_memory`, `valkey`, or `postgres`.
+    pub layer: String,
+    /// Whether this hop found usable data.
+    pub hit: bool,
+    /// Time spent in this hop.
+    pub ms: i64,
+    /// Keys requested from Valkey, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keys_tried: Option<u64>,
+    /// Keys that returned a payload, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keys_hit: Option<u64>,
+    /// Postgres rows loaded, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u64>,
 }
 
 impl KiroRouteResolveTiming {
@@ -317,6 +361,13 @@ impl KiroRouteResolveTiming {
                 "route_fallback_reason": self.route_fallback_reason,
                 "route_fallback_ms": self.route_fallback_ms,
                 "route_fallback_account_count": self.route_fallback_account_count,
+                "source": self.source,
+                "ready": self.ready,
+                "routing_epoch": self.routing_epoch,
+                "token_epoch": self.token_epoch,
+                "routing_lag_ms": self.routing_lag_ms,
+                "layers": self.layers,
+                "terminal_layer": self.terminal_layer,
             }
         })
         .to_string()
@@ -418,6 +469,29 @@ pub struct CodexRouteResolveTiming {
     pub route_fallback_ms: i64,
     /// Number of accounts returned by the SQL fallback.
     pub route_fallback_account_count: u64,
+    /// Candidate-load source (`local_memory`, `valkey`, `postgres`, or
+    /// `valkey_legacy` on non-API processes).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// Whether the in-process replica was attached (API always true).
+    #[serde(default)]
+    pub ready: bool,
+    /// Routing-plane epoch at resolve time.
+    #[serde(default)]
+    pub routing_epoch: u64,
+    /// Token-plane epoch at resolve time.
+    #[serde(default)]
+    pub token_epoch: u64,
+    /// Milliseconds since the last successful hydrate.
+    #[serde(default)]
+    pub routing_lag_ms: i64,
+    /// Ordered layer samples for this resolve (`local_memory`, `valkey`,
+    /// `postgres`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<DispatchLayerSample>,
+    /// Last layer that produced the candidate set.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub terminal_layer: String,
 }
 
 impl CodexRouteResolveTiming {
@@ -431,6 +505,13 @@ impl CodexRouteResolveTiming {
                 "route_fallback_reason": self.route_fallback_reason,
                 "route_fallback_ms": self.route_fallback_ms,
                 "route_fallback_account_count": self.route_fallback_account_count,
+                "source": self.source,
+                "ready": self.ready,
+                "routing_epoch": self.routing_epoch,
+                "token_epoch": self.token_epoch,
+                "routing_lag_ms": self.routing_lag_ms,
+                "layers": self.layers,
+                "terminal_layer": self.terminal_layer,
             }
         })
         .to_string()
@@ -697,6 +778,7 @@ mod tests {
             route_fallback_reason: "account_view_wait_timeout".to_string(),
             route_fallback_ms: 12,
             route_fallback_account_count: 10,
+            ..CodexRouteResolveTiming::default()
         };
         let value: Value =
             serde_json::from_str(&timing.to_diagnostics_json()).expect("diagnostics json");
@@ -763,6 +845,7 @@ mod tests {
             route_fallback_reason: "account_view_wait_timeout".to_string(),
             route_fallback_ms: 12,
             route_fallback_account_count: 10,
+            ..CodexRouteResolveTiming::default()
         };
         first.accumulate(&CodexRouteResolveTiming {
             total_ms: 5,

@@ -135,6 +135,9 @@ pub async fn codex_websocket_entry(
     let key = match state.authenticate_bearer_secret(&secret).await {
         Ok(Some(key)) => key,
         Ok(None) => return (StatusCode::UNAUTHORIZED, "invalid bearer token").into_response(),
+        Err(err) if llm_access_store::postgres::is_dispatch_cache_not_ready(&err) => {
+            return super::errors::dispatch_cache_not_ready_response(uri.path());
+        },
         Err(_) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, "authentication backend error")
                 .into_response();

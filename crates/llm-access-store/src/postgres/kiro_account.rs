@@ -1472,9 +1472,27 @@ impl AdminKiroAccountStore for PostgresControlRepository {
         })
     }
 
+    /// Refresh inventory: in-process replica, then Valkey, then Postgres.
     async fn list_kiro_status_refresh_targets(
         &self,
     ) -> anyhow::Result<Vec<KiroStatusRefreshTarget>> {
+        if let Some(cache) = self.local_dispatch() {
+            if cache.hydrated() {
+                let snapshot = cache.kiro_inventory_targets();
+                // An empty hydrated replica is authoritative too. Falling
+                // through would let an old Valkey inventory resurrect deleted
+                // accounts or force an unnecessary Postgres scan.
+                cache.note_inventory("local");
+                return Ok(snapshot);
+            }
+            if let Some(targets) = self.load_valkey_kiro_inventory().await {
+                cache.note_inventory("valkey");
+                return Ok(targets);
+            }
+            cache.note_inventory("postgres");
+        } else if let Some(targets) = self.load_valkey_kiro_inventory().await {
+            return Ok(targets);
+        }
         self.ensure_connection_alive()?;
         let refresh_interval_seconds = self
             .load_runtime_config_record_cached()
@@ -1553,6 +1571,7 @@ impl AdminKiroAccountStore for PostgresControlRepository {
             updated_at_ms: account.created_at_ms,
         };
         self.upsert_kiro_account(&record).await?;
+        self.apply_local_kiro_account(&account.name).await;
         self.invalidate_account_cache(core_store::PROVIDER_KIRO, &account.name)
             .await;
         self.bump_dispatch_generation(core_store::PROVIDER_KIRO)
@@ -1640,6 +1659,7 @@ impl AdminKiroAccountStore for PostgresControlRepository {
             )
             .await?;
         }
+        self.apply_local_kiro_account(&record.account_name).await;
         self.invalidate_account_cache(core_store::PROVIDER_KIRO, &record.account_name)
             .await;
         self.bump_dispatch_generation(core_store::PROVIDER_KIRO)
@@ -1660,6 +1680,7 @@ impl AdminKiroAccountStore for PostgresControlRepository {
             .execute("DELETE FROM llm_kiro_accounts WHERE account_name = $1", &[&name])
             .await
             .context("delete postgres kiro account")?;
+        self.apply_local_account_delete(core_store::PROVIDER_KIRO, &record.account_name);
         self.invalidate_account_cache(core_store::PROVIDER_KIRO, &record.account_name)
             .await;
         self.bump_dispatch_generation(core_store::PROVIDER_KIRO)
@@ -1848,6 +1869,7 @@ impl AdminKiroAccountStore for PostgresControlRepository {
             )
             .await
             .context("upsert postgres kiro status cache")?;
+        self.apply_local_kiro_status(&update);
         self.write_through_kiro_account_status_cache(&update).await;
         Ok(())
     }

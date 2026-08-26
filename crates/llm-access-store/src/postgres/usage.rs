@@ -267,6 +267,11 @@ impl PostgresControlRepository {
         let deltas = aggregate_usage_rollup_deltas(events)?;
         let account_model_deltas = aggregate_account_model_usage_rollup_deltas(events);
         let skipped = self.upsert_usage_rollup_deltas(&deltas).await?;
+        if let Some(cache) = self.local_dispatch() {
+            for delta in &deltas {
+                cache.apply_billable_delta(&delta.key_id, delta.billable_tokens);
+            }
+        }
         if skipped > 0 {
             tracing::warn!(
                 missing_key_delta_count = skipped,

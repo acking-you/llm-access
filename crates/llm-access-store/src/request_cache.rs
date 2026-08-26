@@ -20,6 +20,10 @@ const RUNTIME_CONFIG_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const REQUEST_SNAPSHOT_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const ACCOUNT_VIEW_TTL: Duration = Duration::from_secs(4 * 60 * 60);
 const ACCOUNT_AUTH_TTL: Duration = Duration::from_secs(4 * 60 * 60);
+/// One ZSET member per `{provider}:{account_name}`. ZADD updates the score
+/// in place, so a name never accumulates duplicate dirty entries. The cap is
+/// a safety rail above the live account set, not a history of updates.
+const TOKEN_DIRTY_MAX_MEMBERS: usize = 4096;
 const ACCOUNT_PRINCIPAL_TTL: Duration = Duration::from_secs(4 * 60 * 60);
 const CODEX_STATUS_TTL: Duration = Duration::from_secs(4 * 60 * 60);
 const PROXY_METADATA_TTL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -151,6 +155,10 @@ pub(crate) struct CachedUsageProxyAttributionLookup {
 pub(crate) struct CachedCodexRequestSnapshot {
     pub key: CachedAuthenticatedKey,
     pub generation: i64,
+    /// Durable key-row clock. Legacy payloads decode as zero and will fall
+    /// back to Postgres when a newer local tombstone exists.
+    #[serde(default)]
+    pub key_updated_at_ms: i64,
     pub route_strategy: String,
     pub account_group_id_at_event: Option<String>,
     pub selected_account_names: Vec<String>,
@@ -176,6 +184,9 @@ pub(crate) struct CachedCodexRequestSnapshot {
 pub(crate) struct CachedKiroRequestSnapshot {
     pub key: CachedAuthenticatedKey,
     pub generation: i64,
+    /// Durable key-row clock; required for monotonic lazy-fill merge.
+    #[serde(default)]
+    pub key_updated_at_ms: i64,
     pub route_strategy: String,
     pub account_group_id_at_event: Option<String>,
     pub selected_account_names: Vec<String>,
@@ -190,6 +201,10 @@ pub(crate) struct CachedKiroRequestSnapshot {
     /// Valkey payloads keep legacy affinity/ordering behavior.
     #[serde(default)]
     pub model_group_preferred_account_names: BTreeMap<String, Vec<String>>,
+    /// Source model-to-group mapping used by the local replica to update
+    /// resolved preferences after an account-group mutation.
+    #[serde(default)]
+    pub model_group_preference_group_ids: BTreeMap<String, String>,
     /// Exact request-model to preferred direct-channel names. Defaulted so
     /// older Valkey payloads keep legacy direct-channel ordering behavior.
     #[serde(default)]
@@ -215,6 +230,8 @@ pub(crate) struct CachedKiroRequestSnapshot {
     pub model_name_map_json: String,
     pub cache_kmodels_json: String,
     pub cache_policy_json: String,
+    #[serde(default)]
+    pub cache_policy_override_json: Option<String>,
     #[serde(default = "default_kiro_context_usage_min_request_tokens")]
     pub context_usage_min_request_tokens: u64,
     #[serde(default = "default_kiro_compact_trigger_tokens")]
@@ -229,6 +246,8 @@ pub(crate) struct CachedKiroRequestSnapshot {
     pub conversation_anchor_max_entries: u64,
     pub conversation_anchor_ttl_seconds: u64,
     pub billable_model_multipliers_json: String,
+    #[serde(default)]
+    pub billable_model_multipliers_override_json: Option<String>,
     pub status_refresh_interval_seconds: u64,
 }
 
@@ -270,6 +289,10 @@ pub(crate) struct CachedCodexAccountView {
     pub status: String,
     pub map_gpt53_codex_to_spark: bool,
     pub auth_refresh_enabled: bool,
+    #[serde(default)]
+    pub auto_reset_rate_limit_enabled: bool,
+    #[serde(default = "default_codex_auto_reset_threshold")]
+    pub auto_reset_rate_limit_threshold_percent: u64,
     pub route_weight_tier: Option<String>,
     pub request_max_concurrency: Option<u64>,
     pub request_min_start_interval_ms: Option<u64>,
@@ -331,6 +354,79 @@ const fn default_kiro_channel_rpm_limit() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct CachedAccountAuth {
     pub auth_json: String,
+    /// Postgres `updated_at_ms`. Defaulted so Valkey payloads written before
+    /// write-through still decode.
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+/// One account in `{prefix}:dispatch:token-dirty`. Member is unique per name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TokenDirtyEntry {
+    pub provider: String,
+    pub account_name: String,
+    /// ZSET score and durable account clock. Reconciliation queries this
+    /// watermark inclusively so two writes in one millisecond cannot be lost.
+    pub updated_at_ms: i64,
+}
+
+/// ZSET member for one account. Re-ZADD of the same name only updates score.
+pub(crate) fn token_dirty_member(provider: &str, account_name: &str) -> String {
+    format!("{provider}:{account_name}")
+}
+
+pub(crate) fn parse_token_dirty_member(member: &str) -> Option<(&str, &str)> {
+    let (provider, account_name) = member.split_once(':')?;
+    if provider.is_empty() || account_name.is_empty() {
+        None
+    } else {
+        Some((provider, account_name))
+    }
+}
+
+/// Inclusive stop rank for `ZREMRANGEBYRANK` when cardinality exceeds `max`.
+pub(crate) fn token_dirty_trim_stop_rank(card: usize, max: usize) -> Option<isize> {
+    if card <= max {
+        None
+    } else {
+        Some((card - max - 1) as isize)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct CachedKiroInventoryTarget {
+    pub name: String,
+    pub disabled: bool,
+    pub refresh_interval_seconds: u64,
+    pub last_success_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct CachedKiroInventory {
+    #[serde(default)]
+    pub generation: i64,
+    pub targets: Vec<CachedKiroInventoryTarget>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct CachedCodexInventoryTarget {
+    pub name: String,
+    pub status: String,
+    #[serde(default)]
+    pub auto_reset_rate_limit_enabled: bool,
+    #[serde(default = "default_codex_auto_reset_threshold")]
+    pub auto_reset_rate_limit_threshold_percent: u64,
+}
+
+const fn default_codex_auto_reset_threshold() -> u64 {
+    3
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct CachedCodexInventory {
+    #[serde(default)]
+    pub generation: i64,
+    pub targets: Vec<CachedCodexInventoryTarget>,
 }
 
 #[cfg(test)]
@@ -394,6 +490,8 @@ mod codex_image_cache_tests {
 
         assert!(!view.codex_image_generation_enabled);
         assert_eq!(view.codex_image_generation_max_concurrency, 3);
+        assert!(!view.auto_reset_rate_limit_enabled);
+        assert_eq!(view.auto_reset_rate_limit_threshold_percent, 3);
     }
 
     #[test]
@@ -541,6 +639,18 @@ impl RequestCache {
 
     pub(crate) fn dispatch_generation_key(&self, provider: &str) -> String {
         format!("{}:gen:dispatch:{provider}", self.key_prefix)
+    }
+
+    pub(crate) fn dispatch_inventory_key(&self, provider: &str) -> String {
+        format!("{}:dispatch:inventory:{provider}", self.key_prefix)
+    }
+
+    pub(crate) fn token_dirty_key(&self) -> String {
+        format!("{}:dispatch:token-dirty", self.key_prefix)
+    }
+
+    pub(crate) fn dispatch_inventory_ttl(&self) -> Duration {
+        REQUEST_SNAPSHOT_TTL
     }
 
     pub(crate) fn anthropic_upstream_channels_key(&self, scope: &str) -> String {
@@ -855,6 +965,94 @@ impl RequestCache {
             .with_context(|| format!("redis INCR `{key}`"))
     }
 
+    /// Mark one account dirty. Same member is reused so a name cannot stack
+    /// duplicate entries; only the latest `updated_at_ms` score is kept.
+    pub(crate) async fn note_token_dirty(
+        &self,
+        provider: &str,
+        account_name: &str,
+        updated_at_ms: i64,
+    ) -> anyhow::Result<()> {
+        let key = self.token_dirty_key();
+        let member = token_dirty_member(provider, account_name);
+        let ttl_seconds = duration_to_redis_secs(ACCOUNT_AUTH_TTL);
+        let mut conn = self.connection().await?;
+        let card: i64 = redis::pipe()
+            .cmd("ZADD")
+            .arg(&key)
+            .arg("GT")
+            .arg(updated_at_ms)
+            .arg(&member)
+            .ignore()
+            .cmd("EXPIRE")
+            .arg(&key)
+            .arg(ttl_seconds)
+            .ignore()
+            .cmd("ZCARD")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .with_context(|| format!("redis ZADD `{key}`"))?;
+        if let Some(stop) =
+            token_dirty_trim_stop_rank(card.max(0) as usize, TOKEN_DIRTY_MAX_MEMBERS)
+        {
+            let _: i64 = redis::cmd("ZREMRANGEBYRANK")
+                .arg(&key)
+                .arg(0)
+                .arg(stop)
+                .query_async(&mut conn)
+                .await
+                .with_context(|| format!("redis ZREMRANGEBYRANK `{key}`"))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn list_token_dirty_since(
+        &self,
+        since_ms: i64,
+    ) -> anyhow::Result<Vec<TokenDirtyEntry>> {
+        let key = self.token_dirty_key();
+        // Inclusive replay is intentional. Account updates use millisecond
+        // clocks, so an exclusive cursor can skip a second payload written in
+        // the same millisecond. At most the newest score bucket is replayed.
+        let min = if since_ms <= 0 { "-inf".to_string() } else { since_ms.to_string() };
+        let mut conn = self.connection().await?;
+        let rows: Vec<(String, f64)> = redis::cmd("ZRANGEBYSCORE")
+            .arg(&key)
+            .arg(min)
+            .arg("+inf")
+            .arg("WITHSCORES")
+            .query_async(&mut conn)
+            .await
+            .with_context(|| format!("redis ZRANGEBYSCORE `{key}`"))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(member, score)| {
+                let (provider, account_name) = parse_token_dirty_member(&member)?;
+                Some(TokenDirtyEntry {
+                    provider: provider.to_string(),
+                    account_name: account_name.to_string(),
+                    updated_at_ms: score as i64,
+                })
+            })
+            .collect())
+    }
+
+    pub(crate) async fn remove_token_dirty(
+        &self,
+        provider: &str,
+        account_name: &str,
+    ) -> anyhow::Result<()> {
+        let key = self.token_dirty_key();
+        let member = token_dirty_member(provider, account_name);
+        let mut conn = self.connection().await?;
+        let _: usize = conn
+            .zrem(&key, member)
+            .await
+            .with_context(|| format!("redis ZREM `{key}`"))?;
+        Ok(())
+    }
+
     #[cfg(feature = "duckdb-runtime")]
     pub(crate) fn get_json_blocking<T>(&self, key: &str) -> anyhow::Result<Option<T>>
     where
@@ -1003,6 +1201,7 @@ mod tests {
         let snapshot = super::CachedCodexRequestSnapshot {
             key: cached_key(),
             generation: 7,
+            key_updated_at_ms: 8,
             route_strategy: "single".to_string(),
             account_group_id_at_event: Some("group-a".to_string()),
             selected_account_names: vec!["codex-a".to_string()],
@@ -1100,6 +1299,7 @@ mod tests {
             cache.dispatch_generation_key("kiro"),
             "llma:test:gen:dispatch:kiro".to_string()
         );
+        assert_eq!(cache.token_dirty_key(), "llma:test:dispatch:token-dirty".to_string());
         assert_eq!(
             cache.anthropic_upstream_channels_key("edge-a"),
             "llma:test:anthropic-upstream:scope:edge-a:channels".to_string()
@@ -1248,5 +1448,36 @@ mod tests {
             serde_json::from_str(&json).expect("deserialize codex status payload");
 
         assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn token_dirty_member_is_unique_per_account_name() {
+        assert_eq!(
+            super::token_dirty_member("kiro", "acct-1"),
+            super::token_dirty_member("kiro", "acct-1")
+        );
+        assert_ne!(
+            super::token_dirty_member("kiro", "acct-1"),
+            super::token_dirty_member("kiro", "acct-2")
+        );
+        assert_eq!(super::parse_token_dirty_member("kiro:acct-1"), Some(("kiro", "acct-1")));
+        assert_eq!(
+            super::parse_token_dirty_member("codex:user:with:colons"),
+            Some(("codex", "user:with:colons"))
+        );
+        assert_eq!(super::token_dirty_trim_stop_rank(362, 4096), None);
+        assert_eq!(super::token_dirty_trim_stop_rank(4096, 4096), None);
+        assert_eq!(super::token_dirty_trim_stop_rank(4097, 4096), Some(0));
+        assert_eq!(super::token_dirty_trim_stop_rank(5000, 4096), Some(903));
+    }
+
+    #[test]
+    fn cached_account_auth_defaults_legacy_updated_at_ms() {
+        let decoded: super::CachedAccountAuth = serde_json::from_value(serde_json::json!({
+            "auth_json": "{\"accessToken\":\"x\"}"
+        }))
+        .expect("decode legacy auth");
+        assert_eq!(decoded.updated_at_ms, 0);
+        assert_eq!(decoded.auth_json, "{\"accessToken\":\"x\"}");
     }
 }

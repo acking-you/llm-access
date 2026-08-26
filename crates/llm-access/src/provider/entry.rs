@@ -14,7 +14,8 @@ use llm_access_core::{
 };
 
 use super::{
-    codex_auth::normalized_codex_gateway_path, kiro_error::kiro_json_error, ProviderState,
+    codex_auth::normalized_codex_gateway_path, errors::dispatch_cache_not_ready_response,
+    kiro_error::kiro_json_error, ProviderState,
 };
 
 /// Axum entrypoint for provider requests.
@@ -37,6 +38,9 @@ pub async fn provider_entry(state: ProviderState, request: Request<Body>) -> Res
     {
         Ok(Some(key)) => key,
         Ok(None) => return (StatusCode::UNAUTHORIZED, "invalid bearer token").into_response(),
+        Err(err) if llm_access_store::postgres::is_dispatch_cache_not_ready(&err) => {
+            return dispatch_cache_not_ready_response(request.uri().path());
+        },
         Err(_) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, "authentication backend error")
                 .into_response();

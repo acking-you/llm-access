@@ -201,15 +201,16 @@ impl ProviderRouteStore for PostgresControlRepository {
         self.resolve_codex_route_report_for_limit(key, None).await
     }
 
-    /// Snapshot → account views → active-token filter → quota sort.
-    ///
-    /// This is candidate *loading*. Permit selection happens later in the API
-    /// crate. A cache stampede waiter lands on SQL ≤10 instead of a rebuild.
+    /// API: in-process replica. Other processes: Valkey snapshot/views, then
+    /// a bounded SQL fallback on stampede/timeout. Candidate *loading* only.
     async fn resolve_codex_route_report_for_limit(
         &self,
         key: &AuthenticatedKey,
         limit_id: Option<&str>,
     ) -> anyhow::Result<CodexRouteResolveReport> {
+        if let Some(cache) = self.local_dispatch() {
+            return Ok(cache.resolve_codex(key, limit_id));
+        }
         let total_started = Instant::now();
         let mut timing = CodexRouteResolveTiming::default();
         let Some(snapshot) = self
@@ -328,6 +329,15 @@ impl ProviderRouteStore for PostgresControlRepository {
         &self,
         account_name: &str,
     ) -> anyhow::Result<Option<ProviderCodexRoute>> {
+        if let Some(cache) = self.local_dispatch() {
+            if let Some(route) = cache.direct_codex_route(account_name) {
+                return Ok(Some(route));
+            }
+            // Tokens are the only evictable entries. A point refill also
+            // repairs a cold/missing account view before OAuth or dispatch.
+            self.apply_local_codex_account(account_name).await;
+            return Ok(cache.direct_codex_route(account_name));
+        }
         if self.request_cache.is_none() {
             return self.resolve_admin_codex_account_route(account_name).await;
         }
@@ -408,14 +418,15 @@ impl ProviderRouteStore for PostgresControlRepository {
             .next())
     }
 
-    /// Snapshot → account views → schedulable filter.
-    ///
-    /// This is candidate *loading*. Lease selection happens later in the API
-    /// crate. A cache stampede waiter lands on SQL ≤10 instead of a rebuild.
+    /// API: in-process replica. Other processes: Valkey snapshot/views, then
+    /// a bounded SQL fallback on stampede/timeout. Candidate *loading* only.
     async fn resolve_kiro_route_candidates(
         &self,
         key: &AuthenticatedKey,
     ) -> anyhow::Result<KiroRouteResolveReport> {
+        if let Some(cache) = self.local_dispatch() {
+            return Ok(cache.resolve_kiro(key));
+        }
         let total_started = Instant::now();
         let mut timing = KiroRouteResolveTiming::default();
         let Some(snapshot) = self
@@ -551,6 +562,9 @@ impl ProviderRouteStore for PostgresControlRepository {
         &self,
         key: &AuthenticatedKey,
     ) -> anyhow::Result<ProviderAnthropicUpstreamResolution> {
+        if let Some(cache) = self.local_dispatch() {
+            return Ok(cache.resolve_anthropic(key));
+        }
         let mut kiro_snapshot_timing = KiroRouteResolveTiming::default();
         let Some(snapshot) = self
             .load_kiro_request_snapshot_cached(&key.key_id, &mut kiro_snapshot_timing)
@@ -658,6 +672,11 @@ impl ProviderRouteStore for PostgresControlRepository {
         &self,
         key: &AuthenticatedKey,
     ) -> anyhow::Result<String> {
+        if let Some(cache) = self.local_dispatch() {
+            return Ok(llm_access_core::store::canonical_anthropic_upstream_pool_mode(Some(
+                &cache.resolve_anthropic(key).pool_mode,
+            )));
+        }
         let Some(snapshot) = self
             .load_kiro_request_snapshot_cached(&key.key_id, &mut KiroRouteResolveTiming::default())
             .await?
@@ -676,6 +695,13 @@ impl ProviderRouteStore for PostgresControlRepository {
         &self,
         account_name: &str,
     ) -> anyhow::Result<Option<ProviderKiroRoute>> {
+        if let Some(cache) = self.local_dispatch() {
+            if let Some(route) = cache.direct_kiro_route(account_name) {
+                return Ok(Some(route));
+            }
+            self.apply_local_kiro_account(account_name).await;
+            return Ok(cache.direct_kiro_route(account_name));
+        }
         if self.request_cache.is_none() {
             return self.resolve_admin_kiro_account_route(account_name).await;
         }
@@ -777,8 +803,27 @@ impl ProviderRouteStore for PostgresControlRepository {
         record.last_error = update.last_error.clone();
         record.updated_at_ms = update.refreshed_at_ms;
         self.upsert_kiro_account(&record).await?;
-        self.invalidate_account_cache(core_store::PROVIDER_KIRO, &record.account_name)
-            .await;
+        if let Some(cache) = self.local_dispatch() {
+            cache.apply_token_update(crate::local_dispatch_cache::TokenApply {
+                provider: core_store::PROVIDER_KIRO,
+                account_name: record.account_name.clone(),
+                auth_json: record.auth_json.clone(),
+                updated_at_ms: record.updated_at_ms,
+                status: record.status.clone(),
+                last_error: record.last_error.clone(),
+                last_refresh_at_ms: record.last_refresh_at_ms,
+                profile_arn: record.profile_arn.clone(),
+                user_id: record.user_id.clone(),
+                account_id: record.account_id.clone(),
+            });
+        }
+        self.write_through_account_auth(
+            core_store::PROVIDER_KIRO,
+            &record.account_name,
+            &record.auth_json,
+            record.updated_at_ms,
+        )
+        .await;
         Ok(())
     }
 
@@ -796,13 +841,32 @@ impl ProviderRouteStore for PostgresControlRepository {
         record.last_error = update.last_error.clone();
         record.updated_at_ms = update.refreshed_at_ms;
         self.upsert_codex_account(&record).await?;
+        if let Some(cache) = self.local_dispatch() {
+            cache.apply_token_update(crate::local_dispatch_cache::TokenApply {
+                provider: core_store::PROVIDER_CODEX,
+                account_name: record.account_name.clone(),
+                auth_json: record.auth_json.clone(),
+                updated_at_ms: record.updated_at_ms,
+                status: record.status.clone(),
+                last_error: record.last_error.clone(),
+                last_refresh_at_ms: record.last_refresh_at_ms,
+                profile_arn: None,
+                user_id: None,
+                account_id: record.account_id.clone(),
+            });
+        }
         let mut principal_ids = previous_principal_id.into_iter().collect::<Vec<_>>();
         if let Some(principal_id) = core_store::codex_auth_principal_id(&record.auth_json) {
             principal_ids.push(principal_id);
         }
         self.invalidate_codex_principal_cache(&principal_ids).await;
-        self.invalidate_account_cache(core_store::PROVIDER_CODEX, &record.account_name)
-            .await;
+        self.write_through_account_auth(
+            core_store::PROVIDER_CODEX,
+            &record.account_name,
+            &record.auth_json,
+            record.updated_at_ms,
+        )
+        .await;
         Ok(())
     }
 
@@ -824,6 +888,9 @@ impl ProviderRouteStore for PostgresControlRepository {
             serde_json::to_string(&settings).context("serialize postgres codex settings")?;
         record.updated_at_ms = updated_at_ms;
         self.upsert_codex_account(&record).await?;
+        if let Some(cache) = self.local_dispatch() {
+            cache.apply_codex_auth_refresh_enabled(&record.account_name, enabled, updated_at_ms);
+        }
         self.invalidate_account_cache(core_store::PROVIDER_CODEX, &record.account_name)
             .await;
         self.bump_dispatch_generation(core_store::PROVIDER_CODEX)

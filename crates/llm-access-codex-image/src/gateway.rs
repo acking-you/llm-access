@@ -145,6 +145,9 @@ impl CodexImageGateway {
         let key = match self.control_store.authenticate_bearer_secret(secret).await {
             Ok(Some(key)) => key,
             Ok(None) => return (StatusCode::UNAUTHORIZED, "invalid bearer token").into_response(),
+            Err(err) if llm_access_store::postgres::is_dispatch_cache_not_ready(&err) => {
+                return dispatch_cache_not_ready_json();
+            },
             Err(err) => {
                 tracing::warn!(error = %err, "codex image authentication failed");
                 return (StatusCode::INTERNAL_SERVER_ERROR, "authentication backend error")
@@ -204,6 +207,9 @@ impl CodexImageGateway {
             .await
         {
             Ok(candidates) => candidates,
+            Err(err) if llm_access_store::postgres::is_dispatch_cache_not_ready(&err) => {
+                return dispatch_cache_not_ready_json();
+            },
             Err(err) => {
                 tracing::warn!(error = %err, "codex image route lookup failed");
                 return (StatusCode::INTERNAL_SERVER_ERROR, "route store error").into_response();
@@ -1184,6 +1190,24 @@ fn is_json_request(headers: &HeaderMap) -> bool {
         .and_then(|value| value.to_str().ok())
         .map(|value| value.split(';').next().unwrap_or("").trim())
         .is_some_and(|value| value.eq_ignore_ascii_case("application/json"))
+}
+
+fn dispatch_cache_not_ready_json() -> axum::response::Response {
+    let body = serde_json::json!({
+        "error": {
+            "message": "dispatch cache is not ready",
+            "type": "api_error",
+            "param": serde_json::Value::Null,
+            "code": llm_access_store::postgres::DISPATCH_CACHE_NOT_READY,
+        }
+    });
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap_or_else(|_| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "failed to build error").into_response()
+        })
 }
 
 fn bearer_secret(headers: &HeaderMap) -> Option<&str> {

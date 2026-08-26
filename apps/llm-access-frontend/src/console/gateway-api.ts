@@ -110,6 +110,7 @@ export const gatewayApi = {
     request<JsonObject>(`/admin/kiro-gateway/models/${encodeURIComponent(modelId)}`),
   upstreams: () => request<JsonObject>("/admin/kiro-gateway/anthropic-upstreams"),
   cacheStats: () => request<JsonObject>("/admin/kiro-gateway/cache-stats"),
+  dispatchCache: () => request<JsonObject>("/admin/llm-gateway/dispatch-cache"),
   usage: (query: UsageQuery) => {
     const root = query.provider === "codex" ? "llm" : "kiro";
     return request<JsonObject>(

@@ -1,0 +1,264 @@
+//! Request-path miss fill: Valkey slice first, then a Postgres key slice.
+//!
+//! The resulting `DispatchFillTrace` is consumed by the next resolve so Usage
+//! can show whether the request stopped at `valkey` or `postgres`.
+
+use llm_access_core::store::{DispatchLayerSample, PROVIDER_CODEX, PROVIDER_KIRO};
+
+use super::{
+    super::PostgresControlRepository,
+    convert::{
+        codex_entry_from_view, elapsed_ms, key_entry_from_bundle, key_entry_from_codex_snapshot,
+        key_entry_from_kiro_snapshot, kiro_entry_from_view, layer_sample, token_from_cached_auth,
+    },
+    valkey::mget_account_pair,
+};
+use crate::{
+    local_dispatch_cache::{DispatchFillTrace, LocalDispatchCache},
+    request_cache::{
+        CachedAuthLookup, CachedCodexAccountView, CachedCodexRequestSnapshot,
+        CachedKiroAccountView, CachedKiroRequestSnapshot,
+    },
+};
+
+enum ValkeyFill {
+    Filled(DispatchLayerSample),
+    /// A cached negative bearer lookup is authoritative for its short TTL.
+    Negative(u64),
+    Miss,
+}
+
+impl PostgresControlRepository {
+    pub(crate) async fn lazy_fill_dispatch_key(
+        &self,
+        cache: &LocalDispatchCache,
+        key_hash: &str,
+    ) -> anyhow::Result<()> {
+        let mut layers = vec![layer_sample("local_memory", false, 0, None, None, None)];
+        let valkey_started = std::time::Instant::now();
+        match self.try_fill_from_valkey(cache, key_hash).await {
+            Ok(ValkeyFill::Filled(sample)) => {
+                cache.note_valkey_fill(sample.ms.max(0) as u64);
+                layers.push(sample);
+                record_fill(cache, key_hash, layers, "valkey");
+                return Ok(());
+            },
+            Ok(ValkeyFill::Negative(ms)) => {
+                cache.note_valkey_fill(ms);
+                return Ok(());
+            },
+            Ok(ValkeyFill::Miss) => {
+                layers.push(layer_sample(
+                    "valkey",
+                    false,
+                    elapsed_ms(valkey_started),
+                    None,
+                    None,
+                    None,
+                ));
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "local dispatch valkey fill failed");
+                layers.push(layer_sample(
+                    "valkey",
+                    false,
+                    elapsed_ms(valkey_started),
+                    None,
+                    None,
+                    None,
+                ));
+            },
+        }
+        let started = std::time::Instant::now();
+        // A Valkey miss can mean its auth/snapshot was stale and rejected by
+        // the monotonic local merge. Bypass that same cached auth lookup here,
+        // then replace it with the authoritative positive/negative result.
+        let Some(auth) = self
+            .load_authenticated_key_fresh_and_cache(key_hash)
+            .await?
+        else {
+            return Ok(());
+        };
+        let Some((bundle, runtime, selected)) = self
+            .load_snapshot_inputs(&auth.provider_type, &auth.key_id, None)
+            .await?
+        else {
+            return Ok(());
+        };
+        let groups = cache.runtime_and_groups().1;
+        let rows = selected.len() as u64;
+        cache.apply_key_upsert(key_entry_from_bundle(&bundle, selected.clone(), &runtime, &groups));
+        for name in &selected {
+            if auth.provider_type == PROVIDER_KIRO {
+                self.apply_local_kiro_account(name).await;
+            } else if auth.provider_type == PROVIDER_CODEX {
+                self.apply_local_codex_account(name).await;
+            }
+        }
+        let ms = elapsed_ms(started);
+        cache.note_postgres_fill(ms as u64);
+        layers.push(layer_sample(
+            "postgres",
+            cache.authenticate(key_hash).is_some(),
+            ms,
+            None,
+            None,
+            Some(rows),
+        ));
+        record_fill(cache, key_hash, layers, "postgres");
+        Ok(())
+    }
+
+    async fn try_fill_from_valkey(
+        &self,
+        cache: &LocalDispatchCache,
+        key_hash: &str,
+    ) -> anyhow::Result<ValkeyFill> {
+        let Some(request_cache) = self.request_cache.as_ref() else {
+            return Ok(ValkeyFill::Miss);
+        };
+        let started = std::time::Instant::now();
+        let Ok(Some(lookup)) = request_cache
+            .get_json::<CachedAuthLookup>(&request_cache.auth_key(key_hash))
+            .await
+        else {
+            return Ok(ValkeyFill::Miss);
+        };
+        let Some(auth) = lookup.key else {
+            return Ok(ValkeyFill::Negative(elapsed_ms(started).max(0) as u64));
+        };
+        let provider = auth.provider_type.clone();
+        let snapshot_key = request_cache.request_snapshot_key(&provider, &auth.key_id);
+        let scope = self.proxy_scope.cache_key_segment();
+        if provider == PROVIDER_KIRO {
+            let Ok(Some(snapshot)) = request_cache
+                .get_json::<CachedKiroRequestSnapshot>(&snapshot_key)
+                .await
+            else {
+                return Ok(ValkeyFill::Miss);
+            };
+            let names = snapshot.selected_account_names.clone();
+            let (tried, hit, views, auths) = mget_account_pair::<CachedKiroAccountView>(
+                request_cache,
+                PROVIDER_KIRO,
+                &names,
+                scope,
+            )
+            .await;
+            if hit != tried
+                || views
+                    .iter()
+                    .flatten()
+                    .any(|view| view.generation != snapshot.generation)
+            {
+                return Ok(ValkeyFill::Miss);
+            }
+            let current_generation = self
+                .current_dispatch_generation_checked(PROVIDER_KIRO)
+                .await?;
+            if snapshot.generation != current_generation {
+                return Ok(ValkeyFill::Miss);
+            }
+            let mut kiro = Vec::new();
+            let mut auths = auths.into_iter();
+            for view in views {
+                let auth = auths.next().flatten();
+                let Some(view) = view else {
+                    continue;
+                };
+                let token = auth.map(token_from_cached_auth);
+                kiro.push((kiro_entry_from_view(view), token));
+            }
+            cache.apply_lazy_slice(
+                key_entry_from_kiro_snapshot(snapshot, key_hash),
+                kiro,
+                Vec::new(),
+            );
+            if cache.authenticate(key_hash).is_none() {
+                // A retained deletion clock or newer local key can reject an
+                // otherwise generation-consistent legacy slice. Continue to
+                // Postgres instead of reporting a fill that produced no key.
+                return Ok(ValkeyFill::Miss);
+            }
+            return Ok(ValkeyFill::Filled(layer_sample(
+                "valkey",
+                true,
+                elapsed_ms(started),
+                Some(tried),
+                Some(hit),
+                None,
+            )));
+        }
+        if provider == PROVIDER_CODEX {
+            let Ok(Some(snapshot)) = request_cache
+                .get_json::<CachedCodexRequestSnapshot>(&snapshot_key)
+                .await
+            else {
+                return Ok(ValkeyFill::Miss);
+            };
+            let names = snapshot.selected_account_names.clone();
+            let (tried, hit, views, auths) = mget_account_pair::<CachedCodexAccountView>(
+                request_cache,
+                PROVIDER_CODEX,
+                &names,
+                scope,
+            )
+            .await;
+            if hit != tried
+                || views
+                    .iter()
+                    .flatten()
+                    .any(|view| view.generation != snapshot.generation)
+            {
+                return Ok(ValkeyFill::Miss);
+            }
+            let current_generation = self
+                .current_dispatch_generation_checked(PROVIDER_CODEX)
+                .await?;
+            if snapshot.generation != current_generation {
+                return Ok(ValkeyFill::Miss);
+            }
+            let mut codex = Vec::new();
+            let mut auths = auths.into_iter();
+            for view in views {
+                let auth = auths.next().flatten();
+                let Some(view) = view else {
+                    continue;
+                };
+                let token = auth.map(token_from_cached_auth);
+                codex.push((codex_entry_from_view(view), token));
+            }
+            cache.apply_lazy_slice(
+                key_entry_from_codex_snapshot(snapshot, key_hash),
+                Vec::new(),
+                codex,
+            );
+            if cache.authenticate(key_hash).is_none() {
+                return Ok(ValkeyFill::Miss);
+            }
+            return Ok(ValkeyFill::Filled(layer_sample(
+                "valkey",
+                true,
+                elapsed_ms(started),
+                Some(tried),
+                Some(hit),
+                None,
+            )));
+        }
+        Ok(ValkeyFill::Miss)
+    }
+}
+
+fn record_fill(
+    cache: &LocalDispatchCache,
+    key_hash: &str,
+    layers: Vec<DispatchLayerSample>,
+    terminal_layer: &str,
+) {
+    if let Some(key) = cache.authenticate(key_hash) {
+        cache.record_fill_trace(&key.key_id, DispatchFillTrace {
+            layers,
+            terminal_layer: terminal_layer.to_string(),
+        });
+    }
+}
