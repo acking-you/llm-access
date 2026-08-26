@@ -365,6 +365,29 @@ pub(crate) struct CachedCodexInventory {
     pub targets: Vec<CachedCodexInventoryTarget>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct CachedDispatchKeyRef {
+    pub key_id: String,
+    pub key_hash: String,
+    pub provider: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct CachedDispatchKeyInventory {
+    pub keys: Vec<CachedDispatchKeyRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct CachedDispatchGroupEntry {
+    pub account_names: Vec<String>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct CachedDispatchGroupInventory {
+    pub groups: std::collections::HashMap<String, CachedDispatchGroupEntry>,
+}
+
 #[cfg(test)]
 mod codex_image_cache_tests {
     use serde_json::json;

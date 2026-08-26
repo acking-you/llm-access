@@ -270,7 +270,7 @@ function DispatchCachePanel(props: { payload: JsonObject; loading: boolean; onRe
           { label: "Memory 命中", value: compactNumber(stats.auth_hits), hint: `${compactNumber(stats.auth_misses)} miss` },
           { label: "Valkey fill", value: compactNumber(stats.valkey_fills), hint: `${compactNumber(stats.valkey_fill_ms)} ms` },
           { label: "Postgres fill", value: compactNumber(stats.postgres_fills), hint: `${compactNumber(stats.postgres_fill_ms)} ms`, tone: numberValue(stats.postgres_fills) > 0 ? "warning" : "success" },
-          { label: "Hydrate", value: compactNumber(stats.hydrates), hint: `${compactNumber(stats.last_hydrate_ms)} ms last` },
+          { label: "Hydrate", value: compactNumber(stats.hydrates), hint: `${text(stats.last_hydrate_source, "idle")} · ${compactNumber(stats.hydrate_skips)} skip` },
           { label: "淘汰", value: compactNumber(stats.evictions), hint: text(stats.last_eviction_reason, "—") },
           { label: "Inventory PG", value: compactNumber(postgresInventory), hint: `${compactNumber(stats.inventory_lists_local)} local / ${compactNumber(stats.inventory_lists_valkey)} valkey`, tone: postgresInventory > 0 ? "warning" : "success" },
           { label: "滞后", value: `${compactNumber(stats.routing_lag_ms)} ms`, hint: text(stats.last_hydrate_error, "ok"), tone: numberValue(stats.routing_lag_ms) > 180_000 ? "warning" : "neutral" },

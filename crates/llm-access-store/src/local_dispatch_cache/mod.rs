@@ -104,6 +104,10 @@ pub struct DispatchCacheStats {
     pub postgres_fill_ms: u64,
     /// Successful full hydrates.
     pub hydrates: u64,
+    /// Catch-up ticks skipped because Valkey generation was unchanged.
+    pub hydrate_skips: u64,
+    /// Last catch-up source (`valkey`, `postgres`, `mirror`, or `skipped`).
+    pub last_hydrate_source: Option<String>,
     /// Duration of the last full hydrate.
     pub last_hydrate_ms: u64,
     /// Successful Valkey SET mirrors.
@@ -230,6 +234,10 @@ pub struct LocalDispatchCache {
     valkey_fill_ms: AtomicU64,
     postgres_fill_ms: AtomicU64,
     hydrates: AtomicU64,
+    hydrate_skips: AtomicU64,
+    last_hydrate_source: ArcSwap<Option<String>>,
+    last_kiro_generation: AtomicI64,
+    last_codex_generation: AtomicI64,
     valkey_mirrors: AtomicU64,
     valkey_mirror_errors: AtomicU64,
     inventory_lists_local: AtomicU64,
@@ -273,6 +281,10 @@ impl LocalDispatchCache {
             valkey_fill_ms: AtomicU64::new(0),
             postgres_fill_ms: AtomicU64::new(0),
             hydrates: AtomicU64::new(0),
+            hydrate_skips: AtomicU64::new(0),
+            last_hydrate_source: ArcSwap::from_pointee(None),
+            last_kiro_generation: AtomicI64::new(0),
+            last_codex_generation: AtomicI64::new(0),
             valkey_mirrors: AtomicU64::new(0),
             valkey_mirror_errors: AtomicU64::new(0),
             inventory_lists_local: AtomicU64::new(0),
@@ -371,6 +383,33 @@ impl LocalDispatchCache {
         } else {
             self.valkey_mirror_errors.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn note_hydrate_skip(&self) {
+        self.hydrate_skips.fetch_add(1, Ordering::Relaxed);
+        self.last_hydrate_source
+            .store(Arc::new(Some("skipped".to_string())));
+    }
+
+    pub(crate) fn note_hydrate_source(&self, source: &str) {
+        self.last_hydrate_source
+            .store(Arc::new(Some(source.to_string())));
+    }
+
+    pub(crate) fn last_generations(&self) -> (i64, i64) {
+        (
+            self.last_kiro_generation.load(Ordering::Acquire),
+            self.last_codex_generation.load(Ordering::Acquire),
+        )
+    }
+
+    pub(crate) fn set_last_generations(&self, kiro: i64, codex: i64) {
+        self.last_kiro_generation.store(kiro, Ordering::Release);
+        self.last_codex_generation.store(codex, Ordering::Release);
+    }
+
+    pub(crate) fn should_skip_catchup(&self, generations: (i64, i64)) -> bool {
+        self.hydrated() && self.last_generations() == generations
     }
 
     pub(crate) fn note_job_ok(&self, job: &str, ms: u64) {
@@ -504,6 +543,8 @@ impl LocalDispatchCache {
             valkey_fill_ms: self.valkey_fill_ms.load(Ordering::Relaxed),
             postgres_fill_ms: self.postgres_fill_ms.load(Ordering::Relaxed),
             hydrates: self.hydrates.load(Ordering::Relaxed),
+            hydrate_skips: self.hydrate_skips.load(Ordering::Relaxed),
+            last_hydrate_source: (**self.last_hydrate_source.load()).clone(),
             last_hydrate_ms: self.last_hydrate_ms.load(Ordering::Relaxed),
             valkey_mirrors: self.valkey_mirrors.load(Ordering::Relaxed),
             valkey_mirror_errors: self.valkey_mirror_errors.load(Ordering::Relaxed),

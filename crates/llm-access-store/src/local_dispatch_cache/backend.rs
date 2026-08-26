@@ -36,6 +36,13 @@ pub struct AccountAuthRow {
 pub trait DispatchSource: Send + Sync {
     /// Load a full replica from durable storage.
     async fn load_replica(&self) -> Result<DispatchReplica>;
+    /// Shared Valkey generations `(kiro, codex)`. Missing keys read as `0`.
+    async fn current_generations(&self) -> Result<(i64, i64)>;
+    /// Reconstruct a replica from Valkey. `None` means the shared cache is
+    /// cold.
+    async fn load_shared_replica(&self) -> Result<Option<DispatchReplica>>;
+    /// Reconstruct the token plane from Valkey inventory + auth keys.
+    async fn load_shared_token_plane(&self) -> Result<Option<TokenPlane>>;
     /// Load one account's auth JSON. Used only from `ensure_context_for_route`.
     async fn load_account_auth(
         &self,
@@ -58,6 +65,18 @@ pub struct PanicSource;
 impl DispatchSource for PanicSource {
     async fn load_replica(&self) -> Result<DispatchReplica> {
         panic!("local dispatch request path must not call DispatchSource::load_replica");
+    }
+
+    async fn current_generations(&self) -> Result<(i64, i64)> {
+        panic!("local dispatch request path must not call DispatchSource::current_generations");
+    }
+
+    async fn load_shared_replica(&self) -> Result<Option<DispatchReplica>> {
+        panic!("local dispatch request path must not call DispatchSource::load_shared_replica");
+    }
+
+    async fn load_shared_token_plane(&self) -> Result<Option<TokenPlane>> {
+        panic!("local dispatch request path must not call DispatchSource::load_shared_token_plane");
     }
 
     async fn load_account_auth(

@@ -518,6 +518,17 @@ fn apply_lazy_slice_is_visible_to_authenticate() {
 }
 
 #[test]
+fn skip_catchup_when_generation_unchanged() {
+    let cache = ready_cache_with_kiro(&["a"], 10.0);
+    cache.set_last_generations(3, 4);
+    assert!(cache.should_skip_catchup((3, 4)));
+    assert!(!cache.should_skip_catchup((4, 4)));
+    let cold = LocalDispatchCache::empty();
+    cold.set_last_generations(1, 1);
+    assert!(!cold.should_skip_catchup((1, 1)));
+}
+
+#[test]
 fn job_samples_record_ok_and_error() {
     let cache = ready_cache_with_kiro(&["a"], 10.0);
     cache.note_job_ok("hydrate", 12);

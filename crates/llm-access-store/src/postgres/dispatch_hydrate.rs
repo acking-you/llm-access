@@ -27,8 +27,9 @@ use crate::{
     request_cache::{
         CachedAccountAuth, CachedAuthLookup, CachedAuthenticatedKey, CachedCodexAccountView,
         CachedCodexInventory, CachedCodexInventoryTarget, CachedCodexRequestSnapshot,
-        CachedKiroAccountView, CachedKiroInventory, CachedKiroInventoryTarget,
-        CachedKiroRequestSnapshot,
+        CachedDispatchGroupEntry, CachedDispatchGroupInventory, CachedDispatchKeyInventory,
+        CachedDispatchKeyRef, CachedKiroAccountView, CachedKiroInventory,
+        CachedKiroInventoryTarget, CachedKiroRequestSnapshot, CachedRuntimeConfigLookup,
     },
 };
 
@@ -54,6 +55,30 @@ impl DispatchSource for PostgresDispatchSource {
             .upgrade()
             .context("postgres control repository dropped during dispatch hydrate")?;
         repo.load_dispatch_replica_uncached().await
+    }
+
+    async fn current_generations(&self) -> anyhow::Result<(i64, i64)> {
+        let Some(repo) = self.repo.upgrade() else {
+            return Ok((0, 0));
+        };
+        Ok((
+            repo.current_dispatch_generation(PROVIDER_KIRO).await,
+            repo.current_dispatch_generation(PROVIDER_CODEX).await,
+        ))
+    }
+
+    async fn load_shared_replica(&self) -> anyhow::Result<Option<DispatchReplica>> {
+        let Some(repo) = self.repo.upgrade() else {
+            return Ok(None);
+        };
+        repo.load_dispatch_replica_from_valkey().await
+    }
+
+    async fn load_shared_token_plane(&self) -> anyhow::Result<Option<TokenPlane>> {
+        let Some(repo) = self.repo.upgrade() else {
+            return Ok(None);
+        };
+        repo.load_dispatch_token_plane_from_valkey().await
     }
 
     async fn load_account_auth(
@@ -413,6 +438,138 @@ impl PostgresControlRepository {
         {
             tracing::warn!(error = %err, "local dispatch valkey codex inventory mirror failed");
         }
+        let keys = CachedDispatchKeyInventory {
+            keys: replica
+                .routing
+                .keys_by_id
+                .values()
+                .map(|key| CachedDispatchKeyRef {
+                    key_id: key.key_id.clone(),
+                    key_hash: key.key_hash.clone(),
+                    provider: key.provider_type.clone(),
+                })
+                .collect(),
+        };
+        if let Err(err) = cache
+            .set_json(&cache.dispatch_inventory_key("keys"), &keys, cache.dispatch_inventory_ttl())
+            .await
+        {
+            tracing::warn!(error = %err, "local dispatch valkey key inventory mirror failed");
+        }
+        let groups = CachedDispatchGroupInventory {
+            groups: replica
+                .routing
+                .groups_by_id
+                .iter()
+                .map(|(id, group)| {
+                    (id.clone(), CachedDispatchGroupEntry {
+                        account_names: group.account_names.clone(),
+                        updated_at_ms: group.updated_at_ms,
+                    })
+                })
+                .collect(),
+        };
+        if let Err(err) = cache
+            .set_json(
+                &cache.dispatch_inventory_key("groups"),
+                &groups,
+                cache.dispatch_inventory_ttl(),
+            )
+            .await
+        {
+            tracing::warn!(error = %err, "local dispatch valkey group inventory mirror failed");
+        }
+    }
+
+    pub(super) async fn load_dispatch_replica_from_valkey(
+        &self,
+    ) -> anyhow::Result<Option<DispatchReplica>> {
+        let Some(cache) = self.request_cache.as_ref() else {
+            return Ok(None);
+        };
+        let kiro_inventory = cache
+            .get_json::<CachedKiroInventory>(&cache.dispatch_inventory_key(PROVIDER_KIRO))
+            .await
+            .ok()
+            .flatten();
+        let codex_inventory = cache
+            .get_json::<CachedCodexInventory>(&cache.dispatch_inventory_key(PROVIDER_CODEX))
+            .await
+            .ok()
+            .flatten();
+        let key_inventory = cache
+            .get_json::<CachedDispatchKeyInventory>(&cache.dispatch_inventory_key("keys"))
+            .await
+            .ok()
+            .flatten();
+        if kiro_inventory.is_none() && codex_inventory.is_none() && key_inventory.is_none() {
+            return Ok(None);
+        }
+        let scope = self.proxy_scope.cache_key_segment();
+        let mut replica = DispatchReplica::default();
+        replica.routing.hydrated_at_ms = super::now_ms();
+        if let Ok(Some(lookup)) = cache
+            .get_json::<CachedRuntimeConfigLookup>(&cache.runtime_config_key())
+            .await
+        {
+            if let Some(runtime) = lookup.record {
+                replica.routing.runtime = runtime;
+            }
+        }
+        if let Ok(Some(groups)) = cache
+            .get_json::<CachedDispatchGroupInventory>(&cache.dispatch_inventory_key("groups"))
+            .await
+        {
+            replica.routing.groups_by_id = groups
+                .groups
+                .into_iter()
+                .map(|(id, group)| {
+                    (id, GroupEntry {
+                        account_names: group.account_names,
+                        updated_at_ms: group.updated_at_ms,
+                        apply_seq: 0,
+                    })
+                })
+                .collect();
+        }
+        if let Some(inventory) = kiro_inventory {
+            let names = inventory
+                .targets
+                .into_iter()
+                .map(|target| target.name)
+                .collect::<Vec<_>>();
+            overlay_kiro_from_valkey(cache, &mut replica, &names, scope).await;
+        }
+        if let Some(inventory) = codex_inventory {
+            let names = inventory
+                .targets
+                .into_iter()
+                .map(|target| target.name)
+                .collect::<Vec<_>>();
+            overlay_codex_from_valkey(cache, &mut replica, &names, scope).await;
+        }
+        if let Some(inventory) = key_inventory {
+            overlay_keys_from_valkey(cache, &mut replica, inventory.keys).await;
+        }
+        if replica.routing.keys_by_id.is_empty()
+            && replica.routing.kiro_accounts.is_empty()
+            && replica.routing.codex_accounts.is_empty()
+        {
+            return Ok(None);
+        }
+        Ok(Some(replica))
+    }
+
+    pub(super) async fn load_dispatch_token_plane_from_valkey(
+        &self,
+    ) -> anyhow::Result<Option<TokenPlane>> {
+        let Some(replica) = self.load_dispatch_replica_from_valkey().await? else {
+            return Ok(None);
+        };
+        if replica.tokens.kiro_auth.is_empty() && replica.tokens.codex_auth.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(replica.tokens))
     }
 
     pub(super) async fn load_valkey_kiro_inventory(&self) -> Option<Vec<KiroStatusRefreshTarget>> {
@@ -995,13 +1152,140 @@ fn codex_snapshot_from_entry(
     }
 }
 
+async fn overlay_kiro_from_valkey(
+    cache: &crate::request_cache::RequestCache,
+    replica: &mut DispatchReplica,
+    names: &[String],
+    scope: &str,
+) {
+    if names.is_empty() {
+        return;
+    }
+    let view_keys = names
+        .iter()
+        .map(|name| cache.account_view_key(PROVIDER_KIRO, name, scope))
+        .collect::<Vec<_>>();
+    let auth_keys = names
+        .iter()
+        .map(|name| cache.account_auth_key(PROVIDER_KIRO, name))
+        .collect::<Vec<_>>();
+    let views = cache
+        .mget_json::<CachedKiroAccountView>(&view_keys)
+        .await
+        .unwrap_or_default();
+    let auths = cache
+        .mget_json::<CachedAccountAuth>(&auth_keys)
+        .await
+        .unwrap_or_default();
+    for (index, name) in names.iter().enumerate() {
+        if let Some(view) = views.get(index).and_then(Option::as_ref).cloned() {
+            replica
+                .routing
+                .kiro_accounts
+                .insert(name.clone(), kiro_entry_from_view(view));
+        }
+        if let Some(auth) = auths.get(index).and_then(Option::as_ref) {
+            replica.tokens.kiro_auth.insert(name.clone(), TokenEntry {
+                auth_json: auth.auth_json.clone(),
+                updated_at_ms: 0,
+                apply_seq: 0,
+                last_access_ms: 0,
+            });
+        }
+    }
+}
+
+async fn overlay_codex_from_valkey(
+    cache: &crate::request_cache::RequestCache,
+    replica: &mut DispatchReplica,
+    names: &[String],
+    scope: &str,
+) {
+    if names.is_empty() {
+        return;
+    }
+    let view_keys = names
+        .iter()
+        .map(|name| cache.account_view_key(PROVIDER_CODEX, name, scope))
+        .collect::<Vec<_>>();
+    let auth_keys = names
+        .iter()
+        .map(|name| cache.account_auth_key(PROVIDER_CODEX, name))
+        .collect::<Vec<_>>();
+    let views = cache
+        .mget_json::<CachedCodexAccountView>(&view_keys)
+        .await
+        .unwrap_or_default();
+    let auths = cache
+        .mget_json::<CachedAccountAuth>(&auth_keys)
+        .await
+        .unwrap_or_default();
+    for (index, name) in names.iter().enumerate() {
+        if let Some(view) = views.get(index).and_then(Option::as_ref).cloned() {
+            replica
+                .routing
+                .codex_accounts
+                .insert(name.clone(), codex_entry_from_view(view));
+        }
+        if let Some(auth) = auths.get(index).and_then(Option::as_ref) {
+            replica.tokens.codex_auth.insert(name.clone(), TokenEntry {
+                auth_json: auth.auth_json.clone(),
+                updated_at_ms: 0,
+                apply_seq: 0,
+                last_access_ms: 0,
+            });
+        }
+    }
+}
+
+async fn overlay_keys_from_valkey(
+    cache: &crate::request_cache::RequestCache,
+    replica: &mut DispatchReplica,
+    keys: Vec<CachedDispatchKeyRef>,
+) {
+    for key_ref in keys {
+        if key_ref.provider == PROVIDER_KIRO {
+            let snapshot_key = cache.request_snapshot_key(PROVIDER_KIRO, &key_ref.key_id);
+            if let Ok(Some(snapshot)) = cache
+                .get_json::<CachedKiroRequestSnapshot>(&snapshot_key)
+                .await
+            {
+                let entry = key_entry_from_kiro_snapshot(snapshot, &key_ref.key_hash);
+                replica
+                    .routing
+                    .keys_by_hash
+                    .insert(entry.key_hash.clone(), entry.key_id.clone());
+                replica
+                    .routing
+                    .keys_by_id
+                    .insert(entry.key_id.clone(), entry);
+            }
+        } else if key_ref.provider == PROVIDER_CODEX {
+            let snapshot_key = cache.request_snapshot_key(PROVIDER_CODEX, &key_ref.key_id);
+            if let Ok(Some(snapshot)) = cache
+                .get_json::<CachedCodexRequestSnapshot>(&snapshot_key)
+                .await
+            {
+                let entry = key_entry_from_codex_snapshot(snapshot, &key_ref.key_hash);
+                replica
+                    .routing
+                    .keys_by_hash
+                    .insert(entry.key_hash.clone(), entry.key_id.clone());
+                replica
+                    .routing
+                    .keys_by_id
+                    .insert(entry.key_id.clone(), entry);
+            }
+        }
+    }
+}
+
 impl PostgresControlRepository {
     pub(super) async fn lazy_fill_dispatch_key(
         &self,
         cache: &LocalDispatchCache,
         key_hash: &str,
     ) -> anyhow::Result<()> {
-        cache.notify_hydrate();
         let mut layers = vec![layer_sample("local_memory", false, 0, None, None, None)];
         let valkey_started = std::time::Instant::now();
         match self.try_fill_from_valkey(cache, key_hash).await {

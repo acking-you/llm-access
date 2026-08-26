@@ -39,10 +39,14 @@ async fn run_actor(
     loop {
         tokio::select! {
             _ = cache.hydrate_notify.notified() => {
-                hydrate_once(&cache, &source, &config).await;
+                if cache.hydrated() {
+                    publish_mirror_once(&cache, &source, &config).await;
+                } else {
+                    catchup_once(&cache, &source, &config).await;
+                }
             },
             _ = routing_interval.tick() => {
-                hydrate_once(&cache, &source, &config).await;
+                catchup_once(&cache, &source, &config).await;
             },
             _ = full_scan_interval.tick() => {
                 token_full_scan_once(&cache, &source).await;
@@ -52,46 +56,49 @@ async fn run_actor(
             },
         }
         while cache.needs_hydrate.swap(false, Ordering::AcqRel) {
-            hydrate_once(&cache, &source, &config).await;
+            if cache.hydrated() {
+                publish_mirror_once(&cache, &source, &config).await;
+            } else {
+                catchup_once(&cache, &source, &config).await;
+            }
         }
     }
 }
 
-async fn hydrate_once(
+async fn catchup_once(
     cache: &LocalDispatchCache,
     source: &Arc<dyn DispatchSource>,
     config: &DispatchCacheConfig,
 ) {
     cache.needs_hydrate.store(false, Ordering::Release);
+    let generations = match source.current_generations().await {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!(error = %err, "local dispatch cache generation read failed");
+            (0, 0)
+        },
+    };
+    if cache.should_skip_catchup(generations) {
+        cache.note_hydrate_skip();
+        return;
+    }
     let started_at = super::unix_ms();
     let started = std::time::Instant::now();
+    match source.load_shared_replica().await {
+        Ok(Some(replica)) => {
+            apply_loaded_replica(cache, replica, started_at, started, generations, "valkey");
+            return;
+        },
+        Ok(None) => {},
+        Err(err) => {
+            tracing::warn!(error = %err, "local dispatch cache valkey catch-up failed");
+        },
+    }
     match source.load_replica().await {
         Ok(replica) => {
-            cache.apply_hydrate_full(replica, started_at);
-            cache.last_hydrate_error.store(Arc::new(None));
-            cache.note_job_ok("hydrate", elapsed_ms(started));
-            let stats = cache.stats();
-            tracing::info!(
-                kiro = stats.kiro_accounts,
-                keys = stats.keys,
-                "local dispatch cache hydrate ok"
-            );
+            apply_loaded_replica(cache, replica, started_at, started, generations, "postgres");
             if config.valkey_mirror {
-                let mirror_started = std::time::Instant::now();
-                let snapshot = cache.replica.load_full();
-                let ok = source.mirror_replica(&snapshot).await.is_ok();
-                cache.note_mirror(ok);
-                let mirror_ms = elapsed_ms(mirror_started);
-                if ok {
-                    cache.note_job_ok("valkey_mirror", mirror_ms);
-                } else {
-                    cache.note_job_err(
-                        "valkey_mirror",
-                        mirror_ms,
-                        "valkey SET mirror failed".to_string(),
-                    );
-                    tracing::warn!("local dispatch cache valkey mirror failed");
-                }
+                publish_mirror_once(cache, source, config).await;
             }
         },
         Err(err) => {
@@ -102,6 +109,54 @@ async fn hydrate_once(
                 .store(Arc::new(Some(redacted.clone())));
             cache.note_job_err("hydrate", elapsed_ms(started), redacted);
         },
+    }
+}
+
+fn apply_loaded_replica(
+    cache: &LocalDispatchCache,
+    replica: super::replica::DispatchReplica,
+    started_at: i64,
+    started: std::time::Instant,
+    generations: (i64, i64),
+    source: &'static str,
+) {
+    cache.apply_hydrate_full(replica, started_at);
+    cache.set_last_generations(generations.0, generations.1);
+    cache.last_hydrate_error.store(Arc::new(None));
+    cache.note_hydrate_source(source);
+    cache.note_job_ok("hydrate", elapsed_ms(started));
+    let stats = cache.stats();
+    tracing::info!(
+        kiro = stats.kiro_accounts,
+        keys = stats.keys,
+        source,
+        "local dispatch cache hydrate ok"
+    );
+}
+
+async fn publish_mirror_once(
+    cache: &LocalDispatchCache,
+    source: &Arc<dyn DispatchSource>,
+    config: &DispatchCacheConfig,
+) {
+    if !config.valkey_mirror {
+        cache.note_hydrate_source("mirror");
+        return;
+    }
+    let started = std::time::Instant::now();
+    let snapshot = cache.replica.load_full();
+    let ok = source.mirror_replica(&snapshot).await.is_ok();
+    cache.note_mirror(ok);
+    let mirror_ms = elapsed_ms(started);
+    if ok {
+        if let Ok(generations) = source.current_generations().await {
+            cache.set_last_generations(generations.0, generations.1);
+        }
+        cache.note_hydrate_source("mirror");
+        cache.note_job_ok("valkey_mirror", mirror_ms);
+    } else {
+        cache.note_job_err("valkey_mirror", mirror_ms, "valkey SET mirror failed".to_string());
+        tracing::warn!("local dispatch cache valkey mirror failed");
     }
 }
 
@@ -132,25 +187,52 @@ async fn reconcile_tokens_once(cache: &LocalDispatchCache, source: &Arc<dyn Disp
 
 async fn token_full_scan_once(cache: &LocalDispatchCache, source: &Arc<dyn DispatchSource>) {
     let started = std::time::Instant::now();
+    match source.load_shared_token_plane().await {
+        Ok(Some(plane)) => {
+            apply_token_plane(cache, plane);
+            cache.note_job_ok("token_full_scan", elapsed_ms(started));
+            return;
+        },
+        Ok(None) if cache.hydrated() => {
+            cache.note_job_ok("token_full_scan", elapsed_ms(started));
+            return;
+        },
+        Ok(None) => {},
+        Err(err) => {
+            tracing::warn!(error = %err, "local dispatch cache valkey token scan failed");
+            if cache.hydrated() {
+                cache.note_job_err(
+                    "token_full_scan",
+                    elapsed_ms(started),
+                    redact_hydrate_error(&err),
+                );
+                return;
+            }
+        },
+    }
     match source.load_token_plane().await {
         Ok(plane) => {
-            let newest = plane
-                .kiro_auth
-                .values()
-                .chain(plane.codex_auth.values())
-                .map(|entry| entry.updated_at_ms)
-                .max()
-                .unwrap_or(0);
-            cache.apply_token_full_scan(plane);
-            if newest > 0 {
-                cache.last_token_seen_ms.store(newest, Ordering::Release);
-            }
+            apply_token_plane(cache, plane);
             cache.note_job_ok("token_full_scan", elapsed_ms(started));
         },
         Err(err) => {
             tracing::warn!(error = %err, "local dispatch cache token full scan failed");
             cache.note_job_err("token_full_scan", elapsed_ms(started), redact_hydrate_error(&err));
         },
+    }
+}
+
+fn apply_token_plane(cache: &LocalDispatchCache, plane: super::replica::TokenPlane) {
+    let newest = plane
+        .kiro_auth
+        .values()
+        .chain(plane.codex_auth.values())
+        .map(|entry| entry.updated_at_ms)
+        .max()
+        .unwrap_or(0);
+    cache.apply_token_full_scan(plane);
+    if newest > 0 {
+        cache.last_token_seen_ms.store(newest, Ordering::Release);
     }
 }
 
