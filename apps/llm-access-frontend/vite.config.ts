@@ -98,11 +98,15 @@ function compressJsonResponse(
   }
 }
 
+// Full-chain proxy checks wait up to 120s in llm-access; keep the preview
+// proxy above that plus gzip/buffering overhead.
+const ADMIN_PROXY_TIMEOUT_MS = 180_000;
+
 function bufferedProxy(target: string): ProxyOptions {
   return {
     target,
-    timeout: 30_000,
-    proxyTimeout: 30_000,
+    timeout: ADMIN_PROXY_TIMEOUT_MS,
+    proxyTimeout: ADMIN_PROXY_TIMEOUT_MS,
     selfHandleResponse: true,
     configure(proxy) {
       proxy.on("proxyRes", (proxyResponse, request, response) => {

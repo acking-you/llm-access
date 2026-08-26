@@ -1,6 +1,6 @@
 import type { JsonObject, JsonValue } from "./model";
 import { queryString } from "./model";
-import { fetchWithLifecycle } from "../request-lifecycle";
+import { fetchWithLifecycle, PROXY_CHECK_TIMEOUT_MS } from "../request-lifecycle";
 
 const ADMIN_TOKEN_KEY = "llm-access-console-admin-token";
 
@@ -17,10 +17,14 @@ function adminToken(): string {
   return window.sessionStorage.getItem(ADMIN_TOKEN_KEY)?.trim() ?? "";
 }
 
+function isProxyCheckPath(path: string): boolean {
+  return path.includes("/proxy-configs/") && path.includes("/check/");
+}
+
 async function request<T extends JsonValue>(
   path: string,
   init?: RequestInit,
-  options?: { trackRoute?: boolean },
+  options?: { trackRoute?: boolean; timeoutMs?: number },
 ): Promise<T> {
   const token = adminToken();
   const response = await fetchWithLifecycle(requestUrl(path), {
@@ -31,7 +35,10 @@ async function request<T extends JsonValue>(
       ...(token ? { "x-admin-token": token } : {}),
       ...(init?.headers ?? {}),
     },
-  }, options);
+  }, {
+    ...options,
+    timeoutMs: options?.timeoutMs ?? (isProxyCheckPath(path) ? PROXY_CHECK_TIMEOUT_MS : undefined),
+  });
   if (!response.ok) {
     const body = await response.text();
     let message = body.trim();

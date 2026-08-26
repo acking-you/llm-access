@@ -1,4 +1,6 @@
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+/** Must stay above llm-access `PROXY_FULL_CHAIN_CHECK_TIMEOUT_SECONDS` (120s). */
+export const PROXY_CHECK_TIMEOUT_MS = 130_000;
 
 const pendingRouteRequests = new Set<AbortController>();
 
