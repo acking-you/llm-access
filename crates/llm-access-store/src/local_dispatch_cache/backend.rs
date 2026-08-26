@@ -1,5 +1,6 @@
-//! Hydrate/auth source used by the background actor. Request-path reads never
-//! call this trait.
+//! Catch-up/auth source used by the background actor. Request-path reads never
+//! call this trait. `load_replica` is the Postgres cold path; shared Valkey
+//! methods are the steady-state path.
 
 use anyhow::Result;
 use async_trait::async_trait;

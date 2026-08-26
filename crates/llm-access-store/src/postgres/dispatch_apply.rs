@@ -4,7 +4,7 @@ use llm_access_core::store::{self as core_store, AdminKiroStatusCacheUpdate};
 
 use super::{
     cache_convert::{build_cached_kiro_account_view, cached_codex_account_view_from_row},
-    dispatch_hydrate::{codex_entry_from_view, key_entry_from_bundle, kiro_entry_from_view},
+    dispatch::{codex_entry_from_view, key_entry_from_bundle, kiro_entry_from_view},
     json::decode_optional_json,
     PostgresControlRepository,
 };

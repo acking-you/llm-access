@@ -39,12 +39,15 @@ mod codex_reset_credit;
 pub(crate) mod codex_routing;
 mod config;
 mod decode;
+mod dispatch;
 mod dispatch_apply;
-mod dispatch_hydrate;
-pub use dispatch_hydrate::PostgresDispatchSource;
+pub use dispatch::PostgresDispatchSource;
 
-/// True when a store error is the attached local-dispatch replica not yet
-/// ready.
+/// Compatibility helper for the former startup-wait 503.
+///
+/// The API replica is always attached and lazy-filled; this string is no longer
+/// returned on the request path. HTTP handlers still map it if an old error
+/// bubbles up.
 pub fn is_dispatch_cache_not_ready(err: &anyhow::Error) -> bool {
     err.to_string() == DISPATCH_CACHE_NOT_READY
 }
@@ -389,7 +392,7 @@ pub struct PostgresControlRepository {
     proxy_scope: ProxyConfigScope,
 }
 
-/// Error string returned when the in-process replica is attached but not ready.
+/// Legacy error string. The API no longer waits for a full hydrate.
 pub const DISPATCH_CACHE_NOT_READY: &str = "dispatch_cache_not_ready";
 
 /// In-process singleflight maps keyed by generation so a dispatch bump only
@@ -722,7 +725,7 @@ impl PostgresControlRepository {
         Ok(self.client.clone())
     }
 
-    /// Attach the API-only in-process replica. `connect*` never reads the env.
+    /// Attach the always-on in-process replica. `connect*` never attaches this.
     pub fn attach_local_dispatch(
         &self,
         cache: Arc<crate::local_dispatch_cache::LocalDispatchCache>,
@@ -737,12 +740,6 @@ impl PostgresControlRepository {
         self.local_dispatch.get()
     }
 
-    /// `None` keeps the Valkey legacy path used by non-API processes.
-    pub(crate) fn ensure_local_dispatch_ready(
-        &self,
-    ) -> anyhow::Result<Option<&Arc<crate::local_dispatch_cache::LocalDispatchCache>>> {
-        Ok(self.local_dispatch())
-    }
 
     async fn invalidate_proxy_metadata_cache(&self) {
         let Some(cache) = self.request_cache.as_ref() else {

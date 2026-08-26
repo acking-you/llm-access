@@ -1,4 +1,10 @@
-//! In-process dispatch replica used on the API request path.
+//! Always-on in-process dispatch replica for the API request path.
+//!
+//! Reads never wait on the background actor. Misses lazy-fill from Valkey then
+//! a Postgres key slice. The actor publishes the working set to Valkey and
+//! catches up from that shared plane; Postgres is only the cold path.
+//! Operator stats feed `/readyz`, `GET /admin/llm-gateway/dispatch-cache`,
+//! Monitor, Overview, and Usage `layers` / `terminal_layer`.
 
 use std::{
     collections::HashMap,
@@ -26,25 +32,25 @@ pub use replica::{
     Tombstone, TombstoneKey,
 };
 
-/// Runtime knobs for the background hydrate actor.
+/// Runtime knobs for the background catch-up actor.
+///
+/// The request path does not wait on these intervals. Catch-up skips when the
+/// shared Valkey generation is unchanged.
 #[derive(Debug, Clone)]
 pub struct DispatchCacheConfig {
-    /// How long `serve()` waits for the first hydrate.
-    pub hydrate_timeout: Duration,
-    /// Routing full-hydrate interval.
+    /// Valkey-generation catch-up interval.
     pub routing_refresh: Duration,
-    /// Incremental token reconcile interval.
+    /// Incremental Postgres token delta (`updated_at_ms > since`).
     pub token_reconcile: Duration,
-    /// Full token scan interval.
+    /// Shared-cache token scan interval. Postgres full scan only if cold.
     pub token_full_scan: Duration,
-    /// Whether the actor should mirror Valkey.
+    /// Whether local mutations should SET the replica back to Valkey.
     pub valkey_mirror: bool,
 }
 
 impl Default for DispatchCacheConfig {
     fn default() -> Self {
         Self {
-            hydrate_timeout: Duration::from_secs(10),
             routing_refresh: Duration::from_secs(45),
             token_reconcile: Duration::from_secs(5),
             token_full_scan: Duration::from_secs(5 * 60),
@@ -56,9 +62,9 @@ impl Default for DispatchCacheConfig {
 /// Operator-facing replica counters. No payloads.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DispatchCacheStats {
-    /// Replica is serving reads.
+    /// Replica is serving reads (always true once attached).
     pub ready: bool,
-    /// At least one successful full hydrate completed.
+    /// At least one successful catch-up (Valkey or Postgres) completed.
     pub hydrated: bool,
     /// LRU working-set algorithm name.
     pub algorithm: &'static str,
@@ -106,7 +112,7 @@ pub struct DispatchCacheStats {
     pub hydrates: u64,
     /// Catch-up ticks skipped because Valkey generation was unchanged.
     pub hydrate_skips: u64,
-    /// Last catch-up source (`valkey`, `postgres`, `mirror`, or `skipped`).
+    /// Last catch-up source: `valkey`, `postgres`, `mirror`, or `skipped`.
     pub last_hydrate_source: Option<String>,
     /// Duration of the last full hydrate.
     pub last_hydrate_ms: u64,

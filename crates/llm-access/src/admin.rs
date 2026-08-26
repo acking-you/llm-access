@@ -3646,6 +3646,7 @@ pub(crate) async fn get_admin_kiro_cache_stats(
     .into_response()
 }
 
+/// Live replica stats, background job samples, and LRU snapshot for Monitor.
 pub(crate) async fn get_admin_dispatch_cache(
     State(_state): State<HttpState>,
     headers: HeaderMap,

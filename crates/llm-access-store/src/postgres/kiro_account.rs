@@ -1472,6 +1472,7 @@ impl AdminKiroAccountStore for PostgresControlRepository {
         })
     }
 
+    /// Refresh inventory: in-process replica, then Valkey, then Postgres.
     async fn list_kiro_status_refresh_targets(
         &self,
     ) -> anyhow::Result<Vec<KiroStatusRefreshTarget>> {

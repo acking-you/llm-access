@@ -217,6 +217,7 @@ export function MonitorPage() {
   );
 }
 
+/** Live dispatch replica: working-set budget, layer fills, LRU, and actor jobs. */
 function DispatchCachePanel(props: { payload: JsonObject; loading: boolean; onReload: () => void }) {
   const stats = (pathValue(props.payload, "stats") as JsonObject | undefined) ?? props.payload;
   const algorithm = (pathValue(props.payload, "algorithm") as JsonObject | undefined) ?? {};
@@ -310,7 +311,7 @@ function DispatchCachePanel(props: { payload: JsonObject; loading: boolean; onRe
           />
         </Panel>
       </div>
-      <Panel title="后台任务" meta={<span>hydrate / token reconcile / full scan / valkey mirror</span>}>
+      <Panel title="后台任务" meta={<span>catch-up / token delta / token scan / valkey SET。稳态 last_hydrate_source 应为 skipped 或 mirror</span>}>
         <DataTable
           rows={jobs}
           columns={[

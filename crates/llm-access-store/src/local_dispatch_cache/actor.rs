@@ -1,4 +1,12 @@
-//! Background hydrate loop. Request-path reads never wait on this task.
+//! Background catch-up loop. Request-path reads never wait on this task.
+//!
+//! Cadence after the startup tick is consumed:
+//! - notify (local mutation, replica already live): SET Valkey, no Postgres
+//! - notify while cold: Valkey catch-up, Postgres only if the shared plane is
+//!   empty
+//! - every 45s: skip when generation is unchanged; otherwise same catch-up
+//! - every 5s: incremental token delta (`updated_at_ms > since`)
+//! - every 5min: Valkey token scan; Postgres full auth scan only if still cold
 
 use std::{
     sync::{atomic::Ordering, Arc},
@@ -39,11 +47,7 @@ async fn run_actor(
     loop {
         tokio::select! {
             _ = cache.hydrate_notify.notified() => {
-                if cache.hydrated() {
-                    publish_mirror_once(&cache, &source, &config).await;
-                } else {
-                    catchup_once(&cache, &source, &config).await;
-                }
+                on_local_publish_or_catchup(&cache, &source, &config).await;
             },
             _ = routing_interval.tick() => {
                 catchup_once(&cache, &source, &config).await;
@@ -56,12 +60,20 @@ async fn run_actor(
             },
         }
         while cache.needs_hydrate.swap(false, Ordering::AcqRel) {
-            if cache.hydrated() {
-                publish_mirror_once(&cache, &source, &config).await;
-            } else {
-                catchup_once(&cache, &source, &config).await;
-            }
+            on_local_publish_or_catchup(&cache, &source, &config).await;
         }
+    }
+}
+
+async fn on_local_publish_or_catchup(
+    cache: &LocalDispatchCache,
+    source: &Arc<dyn DispatchSource>,
+    config: &DispatchCacheConfig,
+) {
+    if cache.hydrated() {
+        publish_mirror_once(cache, source, config).await;
+    } else {
+        catchup_once(cache, source, config).await;
     }
 }
 

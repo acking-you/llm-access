@@ -1,10 +1,11 @@
 //! Per-key request snapshots for Codex and Kiro candidate resolution.
 //!
-//! A snapshot is the key's routing config plus the account-name list that
-//! resolution should load views for. It is stored in Valkey under the current
+//! Used by non-API processes (usage-worker, image gateway). The API request
+//! path reads the in-process replica instead. A snapshot is the key's routing
+//! config plus selected account names, stored in Valkey under the current
 //! dispatch generation. A miss coalesces into one Postgres rebuild; a waiter
-//! that times out or sees a failed rebuild uses SQL ≤10 schedulable accounts
-//! instead of a second full rebuild.
+//! that times out uses SQL ≤10 schedulable accounts instead of a second
+//! rebuild.
 
 use std::time::Instant;
 

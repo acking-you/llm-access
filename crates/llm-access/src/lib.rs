@@ -925,6 +925,8 @@ async fn healthz() -> Json<HealthResponse> {
     })
 }
 
+/// Liveness is always ok. Dispatch stats are included when the replica is
+/// attached so operators can see layer fills without the admin UI.
 async fn readyz() -> axum::response::Response {
     use axum::response::IntoResponse;
     use llm_access_store::local_dispatch_cache::LocalDispatchCache;

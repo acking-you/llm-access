@@ -1008,7 +1008,7 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
     <section className="console-usage-section">
       <div className="console-section-head"><h3>候选账号加载分解</h3></div>
       <p className="console-muted">
-        这是 {isKiro ? "`resolve_kiro_route_candidates`" : "`resolve_codex_route_candidates`"} 的加载路径，不是调度排队。调度等待仍看「调度等待」。
+        候选加载路径，不是调度排队。API 进程走进程内 replica；`layers` / 终止层表示这次 miss 停在 local_memory、valkey 还是 postgres。调度等待仍看「调度等待」。
       </p>
       {flags.length > 0 ? <KeyValueGrid items={flags} /> : null}
       {layerRows.length > 0 ? (

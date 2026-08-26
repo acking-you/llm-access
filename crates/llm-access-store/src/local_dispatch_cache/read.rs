@@ -1,4 +1,8 @@
 //! Synchronous request-path reads. Never await and never call `DispatchSource`.
+//!
+//! A pending `DispatchFillTrace` from the last lazy fill is consumed once so
+//! Usage can show `layers` / `terminal_layer` (`local_memory`, `valkey`,
+//! `postgres`).
 
 use std::time::Instant;
 

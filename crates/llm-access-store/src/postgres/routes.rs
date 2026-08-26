@@ -201,16 +201,14 @@ impl ProviderRouteStore for PostgresControlRepository {
         self.resolve_codex_route_report_for_limit(key, None).await
     }
 
-    /// Snapshot → account views → active-token filter → quota sort.
-    ///
-    /// This is candidate *loading*. Permit selection happens later in the API
-    /// crate. A cache stampede waiter lands on SQL ≤10 instead of a rebuild.
+    /// API: in-process replica. Other processes: Valkey snapshot/views, then
+    /// a bounded SQL fallback on stampede/timeout. Candidate *loading* only.
     async fn resolve_codex_route_report_for_limit(
         &self,
         key: &AuthenticatedKey,
         limit_id: Option<&str>,
     ) -> anyhow::Result<CodexRouteResolveReport> {
-        if let Some(cache) = self.ensure_local_dispatch_ready()? {
+        if let Some(cache) = self.local_dispatch() {
             return Ok(cache.resolve_codex(key));
         }
         let total_started = Instant::now();
@@ -411,15 +409,13 @@ impl ProviderRouteStore for PostgresControlRepository {
             .next())
     }
 
-    /// Snapshot → account views → schedulable filter.
-    ///
-    /// This is candidate *loading*. Lease selection happens later in the API
-    /// crate. A cache stampede waiter lands on SQL ≤10 instead of a rebuild.
+    /// API: in-process replica. Other processes: Valkey snapshot/views, then
+    /// a bounded SQL fallback on stampede/timeout. Candidate *loading* only.
     async fn resolve_kiro_route_candidates(
         &self,
         key: &AuthenticatedKey,
     ) -> anyhow::Result<KiroRouteResolveReport> {
-        if let Some(cache) = self.ensure_local_dispatch_ready()? {
+        if let Some(cache) = self.local_dispatch() {
             return Ok(cache.resolve_kiro(key));
         }
         let total_started = Instant::now();
@@ -557,7 +553,7 @@ impl ProviderRouteStore for PostgresControlRepository {
         &self,
         key: &AuthenticatedKey,
     ) -> anyhow::Result<ProviderAnthropicUpstreamResolution> {
-        if let Some(cache) = self.ensure_local_dispatch_ready()? {
+        if let Some(cache) = self.local_dispatch() {
             return Ok(cache.resolve_anthropic(key));
         }
         let mut kiro_snapshot_timing = KiroRouteResolveTiming::default();
@@ -667,7 +663,7 @@ impl ProviderRouteStore for PostgresControlRepository {
         &self,
         key: &AuthenticatedKey,
     ) -> anyhow::Result<String> {
-        if let Some(cache) = self.ensure_local_dispatch_ready()? {
+        if let Some(cache) = self.local_dispatch() {
             return Ok(llm_access_core::store::canonical_anthropic_upstream_pool_mode(Some(
                 &cache.resolve_anthropic(key).pool_mode,
             )));
@@ -690,7 +686,7 @@ impl ProviderRouteStore for PostgresControlRepository {
         &self,
         account_name: &str,
     ) -> anyhow::Result<Option<ProviderKiroRoute>> {
-        if let Some(cache) = self.ensure_local_dispatch_ready()? {
+        if let Some(cache) = self.local_dispatch() {
             let dummy = ProviderKiroRoute {
                 account_name: account_name.to_string(),
                 account_group_id_at_event: None,

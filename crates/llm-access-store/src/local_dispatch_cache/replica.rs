@@ -974,34 +974,6 @@ pub fn drop_account_from_selected_names(
     fanout_selected_account_names(routing, provider);
 }
 
-/// Delta merge for routing maps used by incremental reconcile of accounts.
-#[allow(dead_code, reason = "used by later incremental routing reconcile")]
-pub fn merge_delta_routing(current: &mut DispatchReplica, incoming: RoutingPlane) {
-    for (_, key) in incoming.keys_by_id {
-        apply_incoming_key(
-            &mut current.routing.keys_by_id,
-            &mut current.routing.keys_by_hash,
-            &current.routing.tombstones,
-            key,
-        );
-    }
-    for (_, account) in incoming.kiro_accounts {
-        apply_incoming_kiro(
-            &mut current.routing.kiro_accounts,
-            &current.routing.tombstones,
-            account,
-        );
-    }
-    for (_, account) in incoming.codex_accounts {
-        apply_incoming_codex(
-            &mut current.routing.codex_accounts,
-            &current.routing.tombstones,
-            account,
-        );
-    }
-    current.routing.routing_epoch = current.routing.routing_epoch.saturating_add(1);
-}
-
 pub(crate) fn provider_is_kiro(provider: &str) -> bool {
     provider == PROVIDER_KIRO
 }

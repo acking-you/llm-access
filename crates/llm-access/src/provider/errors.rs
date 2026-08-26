@@ -329,6 +329,7 @@ pub fn codex_surface_error_response_with_code(
         codex_json_error_with_code(status, message, code)
     }
 }
+/// Legacy 503 mapper. The API replica is always attached and lazy-filled.
 pub fn dispatch_cache_not_ready_response(path: &str) -> Response {
     const MESSAGE: &str = "dispatch cache is not ready";
     const CODE: &str = llm_access_store::postgres::DISPATCH_CACHE_NOT_READY;

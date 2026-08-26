@@ -284,10 +284,11 @@ pub struct KiroRouteResolveTiming {
     pub route_fallback_ms: i64,
     /// Number of accounts returned by the SQL fallback.
     pub route_fallback_account_count: u64,
-    /// Candidate-load source (`local_memory` or `valkey_legacy`).
+    /// Candidate-load source (`local_memory`, `valkey`, `postgres`, or
+    /// `valkey_legacy` on non-API processes).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
-    /// Whether the in-process replica was ready.
+    /// Whether the in-process replica was attached (API always true).
     #[serde(default)]
     pub ready: bool,
     /// Routing-plane epoch at resolve time.
@@ -468,10 +469,11 @@ pub struct CodexRouteResolveTiming {
     pub route_fallback_ms: i64,
     /// Number of accounts returned by the SQL fallback.
     pub route_fallback_account_count: u64,
-    /// Candidate-load source (`local_memory` or `valkey_legacy`).
+    /// Candidate-load source (`local_memory`, `valkey`, `postgres`, or
+    /// `valkey_legacy` on non-API processes).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
-    /// Whether the in-process replica was ready.
+    /// Whether the in-process replica was attached (API always true).
     #[serde(default)]
     pub ready: bool,
     /// Routing-plane epoch at resolve time.
