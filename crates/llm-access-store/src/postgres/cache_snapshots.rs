@@ -528,7 +528,7 @@ impl PostgresControlRepository {
                 .list_kiro_route_candidate_rows()
                 .await?
                 .into_iter()
-                .filter(|row| row.status == core_store::KEY_STATUS_ACTIVE)
+                .filter(|row| row.status == core_store::KEY_STATUS_ACTIVE && !row.disabled)
                 .map(|row| row.account_name)
                 .collect()),
             _ => Ok(Vec::new()),

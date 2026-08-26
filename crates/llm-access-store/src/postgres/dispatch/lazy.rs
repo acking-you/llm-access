@@ -14,7 +14,9 @@ use super::{
     valkey::mget_account_pair,
 };
 use crate::{
-    local_dispatch_cache::{DispatchFillTrace, LocalDispatchCache},
+    local_dispatch_cache::{
+        CodexRoutingEntry, DispatchFillTrace, KiroRoutingEntry, LocalDispatchCache, TokenEntry,
+    },
     request_cache::{
         CachedAuthLookup, CachedCodexAccountView, CachedCodexRequestSnapshot,
         CachedKiroAccountView, CachedKiroRequestSnapshot,
@@ -88,15 +90,15 @@ impl PostgresControlRepository {
             return Ok(());
         };
         let groups = cache.runtime_and_groups().1;
-        let rows = selected.len() as u64;
-        cache.apply_key_upsert(key_entry_from_bundle(&bundle, selected.clone(), &runtime, &groups));
-        for name in &selected {
-            if auth.provider_type == PROVIDER_KIRO {
-                self.apply_local_kiro_account(name).await;
-            } else if auth.provider_type == PROVIDER_CODEX {
-                self.apply_local_codex_account(name).await;
-            }
-        }
+        let key = key_entry_from_bundle(&bundle, selected.clone(), &runtime, &groups);
+        let (kiro, codex) = self
+            .load_postgres_dispatch_slice(&auth.provider_type, &selected)
+            .await?;
+        let rows = kiro.len().saturating_add(codex.len()) as u64;
+        // Publish the key, views, and tokens in one RCU update. Besides making
+        // the slice atomic, the batch loader avoids the former O(accounts)
+        // sequence of point queries on a cold/default-pool key.
+        cache.apply_lazy_slice(key, kiro, codex);
         let us = elapsed_us(started);
         cache.note_postgres_fill(us);
         layers.push(layer_sample(
@@ -109,6 +111,55 @@ impl PostgresControlRepository {
         ));
         record_fill(cache, key_hash, layers, "postgres");
         Ok(())
+    }
+
+    async fn load_postgres_dispatch_slice(
+        &self,
+        provider: &str,
+        selected: &[String],
+    ) -> anyhow::Result<(
+        Vec<(KiroRoutingEntry, Option<TokenEntry>)>,
+        Vec<(CodexRoutingEntry, Option<TokenEntry>)>,
+    )> {
+        match provider {
+            PROVIDER_KIRO => {
+                let (views, mut tokens) = tokio::try_join!(
+                    self.build_kiro_account_views(0, Some(selected)),
+                    self.load_dispatch_token_delta_for_names(selected, &[]),
+                )?;
+                let entries = views
+                    .into_values()
+                    .map(|view| {
+                        let mut entry = kiro_entry_from_view(view);
+                        let token = tokens.kiro_auth.remove(&entry.account_name);
+                        if let Some(token) = token.as_ref() {
+                            entry.account_updated_at_ms = token.updated_at_ms;
+                        }
+                        (entry, token)
+                    })
+                    .collect();
+                Ok((entries, Vec::new()))
+            },
+            PROVIDER_CODEX => {
+                let (views, mut tokens) = tokio::try_join!(
+                    self.build_codex_account_views(0, Some(selected)),
+                    self.load_dispatch_token_delta_for_names(&[], selected),
+                )?;
+                let entries = views
+                    .into_values()
+                    .map(|view| {
+                        let mut entry = codex_entry_from_view(view);
+                        let token = tokens.codex_auth.remove(&entry.account_name);
+                        if let Some(token) = token.as_ref() {
+                            entry.account_updated_at_ms = token.updated_at_ms;
+                        }
+                        (entry, token)
+                    })
+                    .collect();
+                Ok((Vec::new(), entries))
+            },
+            _ => Ok((Vec::new(), Vec::new())),
+        }
     }
 
     async fn try_fill_from_valkey(

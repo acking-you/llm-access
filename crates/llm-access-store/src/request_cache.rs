@@ -983,7 +983,10 @@ impl RequestCache {
         let member = token_dirty_member(provider, account_name);
         let ttl_seconds = duration_to_redis_secs(ACCOUNT_AUTH_TTL);
         let mut conn = self.connection().await?;
-        let card: i64 = redis::pipe()
+        // Pipelines always decode their non-ignored replies as an array, even
+        // when only ZCARD contributes a value. A one-element tuple mirrors
+        // that wire shape; asking Redis 1.x for a bare i64 rejects `[card]`.
+        let (card,): (i64,) = redis::pipe()
             .cmd("ZADD")
             .arg(&key)
             .arg("GT")
@@ -1266,6 +1269,46 @@ mod tests {
             .set_json_many::<serde_json::Value>(&[])
             .await
             .expect("empty pipeline must not connect");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires LLM_ACCESS_TEST_VALKEY_URL"]
+    async fn live_valkey_token_dirty_pipeline_round_trips() {
+        let url = std::env::var("LLM_ACCESS_TEST_VALKEY_URL")
+            .expect("LLM_ACCESS_TEST_VALKEY_URL must be set");
+        let prefix = format!(
+            "llma:test:{}:{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        );
+        let cache = super::RequestCache::new(super::RequestCacheConfig {
+            url,
+            key_prefix: prefix,
+        })
+        .expect("build request cache");
+
+        cache
+            .note_token_dirty("kiro", "account-a", 42)
+            .await
+            .expect("write token-dirty member");
+        assert_eq!(
+            cache
+                .list_token_dirty_since(0)
+                .await
+                .expect("read token-dirty member"),
+            vec![super::TokenDirtyEntry {
+                provider: "kiro".to_string(),
+                account_name: "account-a".to_string(),
+                updated_at_ms: 42,
+            }]
+        );
+        cache
+            .remove_token_dirty("kiro", "account-a")
+            .await
+            .expect("remove token-dirty member");
     }
 
     #[test]

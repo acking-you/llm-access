@@ -92,6 +92,28 @@ fn disabled_token_update_does_not_reinsert_auth_payload() {
 }
 
 #[test]
+fn lazy_slice_removes_disabled_accounts_from_key_membership() {
+    let cache = LocalDispatchCache::empty();
+    let mut disabled = kiro_account("a", 10.0);
+    disabled.disabled = true;
+    let enabled = kiro_account("b", 10.0);
+
+    cache.apply_lazy_slice(
+        kiro_key("lazy-key", "lazy-hash", vec!["a", "b"]),
+        vec![(disabled, None), (enabled, None)],
+        Vec::new(),
+    );
+
+    let replica = cache.replica.load();
+    assert!(!replica.routing.kiro_accounts.contains_key("a"));
+    assert!(replica.routing.kiro_accounts.contains_key("b"));
+    assert_eq!(
+        replica.routing.keys_by_id["lazy-key"].selected_account_names,
+        vec!["b".to_string()]
+    );
+}
+
+#[test]
 fn fill_traces_for_the_same_key_are_queued() {
     let cache = ready_cache_with_kiro(&["a"], 10.0);
     for layer in ["first", "second"] {

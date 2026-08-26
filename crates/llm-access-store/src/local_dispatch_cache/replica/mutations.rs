@@ -17,6 +17,8 @@ pub(in crate::local_dispatch_cache) fn merge_lazy_slice(
     kiro: Vec<(KiroRoutingEntry, Option<TokenEntry>)>,
     codex: Vec<(CodexRoutingEntry, Option<TokenEntry>)>,
 ) {
+    let key_id = key.key_id.clone();
+    let provider = key.provider_type.clone();
     apply_incoming_key(
         &mut current.routing.keys_by_id,
         &mut current.routing.keys_by_hash,
@@ -43,6 +45,36 @@ pub(in crate::local_dispatch_cache) fn merge_lazy_slice(
         }
     }
     merge_delta_tokens(current, tokens);
+    // Stale Valkey slices and authoritative Postgres slices use this same
+    // publication boundary. Resolve membership against the final monotonic
+    // maps, not merely the incoming slice: a stale disabled row must not hide
+    // a newer active write-through account, while a genuinely disabled row
+    // must not make every later resolve look incomplete and refill again.
+    let available = if provider == PROVIDER_KIRO {
+        current
+            .routing
+            .kiro_accounts
+            .iter()
+            .filter(|(_, entry)| {
+                entry.status == llm_access_core::store::KEY_STATUS_ACTIVE && !entry.disabled
+            })
+            .map(|(name, _)| name.clone())
+            .collect::<hashbrown::HashSet<_>>()
+    } else if provider == PROVIDER_CODEX {
+        current
+            .routing
+            .codex_accounts
+            .iter()
+            .filter(|(_, entry)| entry.status == llm_access_core::store::KEY_STATUS_ACTIVE)
+            .map(|(name, _)| name.clone())
+            .collect::<hashbrown::HashSet<_>>()
+    } else {
+        hashbrown::HashSet::new()
+    };
+    if let Some(key) = current.routing.keys_by_id.get_mut(&key_id) {
+        key.selected_account_names
+            .retain(|name| available.contains(name));
+    }
     current.routing.routing_epoch = current.routing.routing_epoch.saturating_add(1);
 }
 

@@ -368,18 +368,9 @@ impl PostgresControlRepository {
         account_names: Option<&[String]>,
     ) -> anyhow::Result<CachedAccountViewFill<crate::request_cache::CachedCodexAccountView>> {
         let postgres_started = Instant::now();
-        let proxy_context = self
-            .load_provider_proxy_resolution_context(core_store::PROVIDER_CODEX)
+        let views = self
+            .build_codex_account_views(generation, account_names)
             .await?;
-        let rows = match account_names {
-            Some(names) => self.list_codex_route_candidate_rows_by_names(names).await?,
-            None => self.list_codex_route_candidate_rows().await?,
-        };
-        let mut views = BTreeMap::new();
-        for row in rows {
-            let view = cached_codex_account_view_from_row(&row, generation, &proxy_context)?;
-            views.insert(view.account_name.clone(), view);
-        }
         self.write_account_view_fill(
             core_store::PROVIDER_CODEX,
             scope,
@@ -389,7 +380,32 @@ impl PostgresControlRepository {
         .await
     }
 
-    async fn build_kiro_account_views(
+    /// Build one authoritative Codex account-view batch without Valkey.
+    ///
+    /// Dispatch lazy fill reuses this boundary so a key selecting many
+    /// accounts performs one candidate query and one proxy-context load.
+    pub(super) async fn build_codex_account_views(
+        &self,
+        generation: i64,
+        account_names: Option<&[String]>,
+    ) -> anyhow::Result<BTreeMap<String, crate::request_cache::CachedCodexAccountView>> {
+        let proxy_context = self
+            .load_provider_proxy_resolution_context(core_store::PROVIDER_CODEX)
+            .await?;
+        let rows = match account_names {
+            Some(names) => self.list_codex_route_candidate_rows_by_names(names).await?,
+            None => self.list_codex_route_candidate_rows().await?,
+        };
+        rows.into_iter()
+            .map(|row| {
+                let view = cached_codex_account_view_from_row(&row, generation, &proxy_context)?;
+                Ok((view.account_name.clone(), view))
+            })
+            .collect()
+    }
+
+    /// Build one authoritative Kiro account-view batch without Valkey.
+    pub(super) async fn build_kiro_account_views(
         &self,
         generation: i64,
         account_names: Option<&[String]>,
