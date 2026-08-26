@@ -21,7 +21,7 @@ use super::{
 };
 
 fn kiro_schedulable(view: &KiroRoutingEntry) -> bool {
-    if view.status != KEY_STATUS_ACTIVE || view.disabled {
+    if view.status != KEY_STATUS_ACTIVE || view.disabled || view.routing_error.is_some() {
         return false;
     }
     if let Some(cache_view) = &view.cached_cache {
@@ -297,7 +297,7 @@ impl LocalDispatchCache {
                 continue;
             };
             loaded = loaded.saturating_add(1);
-            if view.status != KEY_STATUS_ACTIVE {
+            if view.status != KEY_STATUS_ACTIVE || view.routing_error.is_some() {
                 continue;
             }
             let auth_json = replica
@@ -401,7 +401,10 @@ impl LocalDispatchCache {
         };
         let mut routes = Vec::new();
         for channel in replica.routing.anthropic_channels.values() {
-            if channel.status != KEY_STATUS_ACTIVE || channel.weight <= 0 {
+            if channel.status != KEY_STATUS_ACTIVE
+                || channel.weight <= 0
+                || channel.routing_error.is_some()
+            {
                 continue;
             }
             let Some(api_key) = channel
@@ -448,7 +451,7 @@ impl LocalDispatchCache {
     pub fn direct_codex_route(&self, account_name: &str) -> Option<ProviderCodexRoute> {
         let replica = self.replica.load();
         let view = replica.routing.codex_accounts.get(account_name)?;
-        if view.status != KEY_STATUS_ACTIVE {
+        if view.status != KEY_STATUS_ACTIVE || view.routing_error.is_some() {
             return None;
         }
         let token = replica
@@ -490,6 +493,9 @@ impl LocalDispatchCache {
     pub fn direct_kiro_route(&self, account_name: &str) -> Option<ProviderKiroRoute> {
         let replica = self.replica.load();
         let view = replica.routing.kiro_accounts.get(account_name)?;
+        if view.routing_error.is_some() {
+            return None;
+        }
         let token = replica
             .tokens
             .kiro_auth

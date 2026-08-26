@@ -653,6 +653,7 @@ mod tests {
             request_rpm_limit: 5,
             request_min_start_interval_ms: Some(100),
             last_error: None,
+            routing_error: Some("proxy configuration invalid".to_string()),
             disabled: false,
             minimum_remaining_credits_before_block: 5.0,
             manual_usage_limit: Some(90.0),
@@ -699,6 +700,7 @@ mod tests {
         assert_eq!(view.profile_arn, original.profile_arn);
         assert_eq!(view.status, original.status);
         assert_eq!(view.proxy, original.proxy);
+        assert_eq!(view.routing_error, original.routing_error);
         assert_eq!(view.routing_identity, "user-from-status");
     }
 }

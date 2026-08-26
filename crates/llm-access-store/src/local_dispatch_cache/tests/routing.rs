@@ -24,6 +24,24 @@ fn resolve_filters_exhausted_and_disabled() {
 }
 
 #[test]
+fn invalid_kiro_routing_config_is_fail_closed_and_observable() {
+    let cache = ready_cache_with_kiro(&["bad-proxy"], 10.0);
+    cache.rcu_for_test(|replica| {
+        replica
+            .routing
+            .kiro_accounts
+            .get_mut("bad-proxy")
+            .expect("account")
+            .routing_error = Some("proxy configuration invalid".to_string());
+    });
+
+    let key = cache.authenticate("hash-1").expect("key");
+    assert!(cache.resolve_kiro(&key).routes.is_empty());
+    assert!(cache.direct_kiro_route("bad-proxy").is_none());
+    assert_eq!(cache.stats().kiro_routing_errors, 1);
+}
+
+#[test]
 fn two_hundred_eighty_three_name_filter() {
     let names: Vec<String> = (0..283).map(|i| format!("acc-{i}")).collect();
     let mut replica = DispatchReplica::default();
@@ -90,6 +108,59 @@ fn terminal_codex_error_skips_account() {
     let cache = LocalDispatchCache::from_ready_replica(replica);
     let key = cache.authenticate("ch").expect("key");
     assert!(cache.resolve_codex(&key, None).routes.is_empty());
+}
+
+#[test]
+fn invalid_codex_routing_config_is_fail_closed_and_observable() {
+    let mut replica = DispatchReplica::default();
+    replica.routing.hydrated_at_ms = 1;
+    replica
+        .routing
+        .codex_accounts
+        .insert("bad-proxy".to_string(), CodexRoutingEntry {
+            account_name: "bad-proxy".to_string(),
+            routing_error: Some("proxy configuration invalid".to_string()),
+            ..CodexRoutingEntry::default()
+        });
+    replica
+        .tokens
+        .codex_auth
+        .insert("bad-proxy".to_string(), TokenEntry {
+            auth_json: "token".into(),
+            updated_at_ms: 1,
+            apply_seq: 0,
+        });
+    let key = KeyDispatchEntry {
+        key_id: "ck".to_string(),
+        key_hash: "ch".to_string(),
+        key_name: "ck".to_string(),
+        provider_type: PROVIDER_CODEX.to_string(),
+        protocol_family: "openai".to_string(),
+        status: KEY_STATUS_ACTIVE.to_string(),
+        quota_billable_limit: 1,
+        billable_tokens_used: 0,
+        codex_responses_lite_enabled: true,
+        codex_full_request_logging_enabled: false,
+        kiro_thinking_guard_enabled: false,
+        route_strategy: "auto".to_string(),
+        account_group_id: None,
+        selected_account_names: vec!["bad-proxy".to_string()],
+        uses_default_account_pool: false,
+        key_updated_at_ms: 1,
+        apply_seq: 0,
+        policy: super::KeyRoutePolicy::default(),
+    };
+    replica
+        .routing
+        .keys_by_hash
+        .insert(key.key_hash.clone(), key.key_id.clone());
+    replica.routing.keys_by_id.insert(key.key_id.clone(), key);
+    let cache = LocalDispatchCache::from_ready_replica(replica);
+
+    let key = cache.authenticate("ch").expect("key");
+    assert!(cache.resolve_codex(&key, None).routes.is_empty());
+    assert!(cache.direct_codex_route("bad-proxy").is_none());
+    assert_eq!(cache.stats().codex_routing_errors, 1);
 }
 
 #[test]

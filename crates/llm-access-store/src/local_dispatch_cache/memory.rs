@@ -251,6 +251,7 @@ pub(super) fn estimate_bytes(replica: &DispatchReplica) -> u64 {
                 + option_string_bytes(&account.user_id)
                 + account.status.capacity()
                 + option_string_bytes(&account.last_error)
+                + option_string_bytes(&account.routing_error)
                 + account.pool_strategy.capacity()
                 + account.api_region.capacity()
                 + proxy_dynamic_bytes(account.proxy.as_ref())
@@ -277,6 +278,7 @@ pub(super) fn estimate_bytes(replica: &DispatchReplica) -> u64 {
                 + account.status.capacity()
                 + option_string_bytes(&account.route_weight_tier)
                 + option_string_bytes(&account.last_error)
+                + option_string_bytes(&account.routing_error)
                 + proxy_dynamic_bytes(account.proxy.as_ref())
         })
         .sum::<usize>();
@@ -309,6 +311,7 @@ pub(super) fn estimate_bytes(replica: &DispatchReplica) -> u64 {
                 + channel.status.capacity()
                 + channel.base_url.capacity()
                 + option_string_bytes(&channel.api_key)
+                + option_string_bytes(&channel.routing_error)
                 + channel
                     .cache_hit_rate_limits
                     .capacity()

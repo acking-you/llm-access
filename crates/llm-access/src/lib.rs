@@ -947,6 +947,9 @@ async fn readyz() -> axum::response::Response {
                 "estimated_bytes": stats.estimated_bytes,
                 "max_bytes": stats.max_bytes,
                 "routing_lag_ms": stats.routing_lag_ms,
+                "routing_errors": stats.kiro_routing_errors
+                    .saturating_add(stats.codex_routing_errors)
+                    .saturating_add(stats.anthropic_routing_errors),
                 "auth_hits": stats.auth_hits,
                 "auth_misses": stats.auth_misses,
                 "valkey_fills": stats.valkey_fills,

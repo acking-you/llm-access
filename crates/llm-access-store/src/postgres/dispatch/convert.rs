@@ -41,6 +41,7 @@ pub(crate) fn kiro_entry_from_view(
         request_rpm_limit: view.request_rpm_limit,
         request_min_start_interval_ms: view.request_min_start_interval_ms,
         last_error: view.last_error,
+        routing_error: view.routing_error,
         disabled: view.disabled,
         minimum_remaining_credits_before_block: view.minimum_remaining_credits_before_block,
         manual_usage_limit: view.manual_usage_limit,
@@ -78,6 +79,7 @@ pub(crate) fn codex_entry_from_view(
         codex_image_generation_max_concurrency: view.codex_image_generation_max_concurrency,
         last_refresh_at_ms: view.last_refresh_at_ms,
         last_error: view.last_error,
+        routing_error: view.routing_error,
         access_expires_at_ms: view
             .access_token
             .as_deref()
@@ -394,6 +396,7 @@ pub(super) fn kiro_view_from_entry(
         request_rpm_limit: account.request_rpm_limit,
         request_min_start_interval_ms: account.request_min_start_interval_ms,
         last_error: account.last_error.clone(),
+        routing_error: account.routing_error.clone(),
         disabled: account.disabled,
         minimum_remaining_credits_before_block: account.minimum_remaining_credits_before_block,
         manual_usage_limit: account.manual_usage_limit,
@@ -429,6 +432,7 @@ pub(super) fn codex_view_from_entry(
         codex_image_generation_max_concurrency: account.codex_image_generation_max_concurrency,
         last_refresh_at_ms: account.last_refresh_at_ms,
         last_error: account.last_error.clone(),
+        routing_error: account.routing_error.clone(),
         access_token,
         proxy: cached_proxy_from_option(account.proxy.clone()),
     }

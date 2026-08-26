@@ -226,14 +226,22 @@ impl PostgresControlRepository {
     ) -> anyhow::Result<hashbrown::HashMap<String, AnthropicChannelEntry>> {
         let mut channels = hashbrown::HashMap::new();
         for row in self.list_anthropic_upstream_channel_rows(false).await? {
-            let proxy = super::super::proxy_support::resolve_provider_proxy_config_from_context(
-                &row.proxy_mode,
-                row.proxy_config_id.as_deref(),
-                proxy_context,
-            )
-            .with_context(|| {
-                format!("resolve dispatch proxy for Anthropic channel {}", row.channel_name)
-            })?;
+            let (proxy, routing_error) =
+                match super::super::proxy_support::resolve_provider_proxy_config_from_context(
+                    &row.proxy_mode,
+                    row.proxy_config_id.as_deref(),
+                    proxy_context,
+                ) {
+                    Ok(proxy) => (proxy, None),
+                    Err(error) => {
+                        tracing::warn!(
+                            channel = %row.channel_name,
+                            error = %error,
+                            "dispatch cache channel is unroutable"
+                        );
+                        (None, Some(format!("proxy configuration invalid: {error}")))
+                    },
+                };
             channels.insert(row.channel_name.clone(), AnthropicChannelEntry {
                 channel_name: row.channel_name,
                 status: row.status,
@@ -245,6 +253,7 @@ impl PostgresControlRepository {
                 min_start_interval_ms: row.min_start_interval_ms,
                 cache_hit_rate_limits: row.cache_hit_rate_limits,
                 proxy,
+                routing_error,
                 updated_at_ms: row.updated_at_ms,
                 apply_seq: 0,
             });

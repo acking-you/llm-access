@@ -79,6 +79,9 @@ pub struct AnthropicChannelEntry {
     pub cache_hit_rate_limits: Vec<AnthropicCacheHitRateLimit>,
     /// Resolved proxy.
     pub proxy: Option<ProviderProxyConfig>,
+    /// Invalid proxy/binding state. Such a channel remains observable but is
+    /// never schedulable.
+    pub routing_error: Option<String>,
     /// Channel-row clock.
     pub updated_at_ms: i64,
     /// In-process apply sequence.
@@ -328,6 +331,9 @@ pub struct KiroRoutingEntry {
     pub request_min_start_interval_ms: Option<u64>,
     /// Last account-row error.
     pub last_error: Option<String>,
+    /// Invalid proxy/binding state, kept separate so auth refreshes cannot
+    /// accidentally make an unroutable account schedulable.
+    pub routing_error: Option<String>,
     /// Disabled flag.
     pub disabled: bool,
     /// Credit floor.
@@ -369,6 +375,7 @@ impl Default for KiroRoutingEntry {
             request_rpm_limit: DEFAULT_KIRO_CHANNEL_RPM_LIMIT,
             request_min_start_interval_ms: None,
             last_error: None,
+            routing_error: None,
             disabled: false,
             minimum_remaining_credits_before_block: 0.0,
             manual_usage_limit: None,
@@ -428,6 +435,8 @@ pub struct CodexRoutingEntry {
     pub last_refresh_at_ms: Option<i64>,
     /// Last error.
     pub last_error: Option<String>,
+    /// Invalid proxy/binding state, kept separate from provider auth errors.
+    pub routing_error: Option<String>,
     /// Access-token expiry when known.
     pub access_expires_at_ms: Option<i64>,
     /// Proxy.
@@ -458,6 +467,7 @@ impl Default for CodexRoutingEntry {
                 llm_access_core::store::DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,
             last_refresh_at_ms: None,
             last_error: None,
+            routing_error: None,
             access_expires_at_ms: None,
             proxy: None,
             account_updated_at_ms: 0,

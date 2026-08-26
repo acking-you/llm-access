@@ -69,6 +69,14 @@ pub struct DispatchCacheStats {
     pub tokens: u64,
     /// Key count.
     pub keys: u64,
+    /// Kiro accounts kept fail-closed because routing configuration is invalid.
+    pub kiro_routing_errors: u64,
+    /// Codex accounts kept fail-closed because routing configuration is
+    /// invalid.
+    pub codex_routing_errors: u64,
+    /// Anthropic channels kept fail-closed because routing configuration is
+    /// invalid.
+    pub anthropic_routing_errors: u64,
     /// Last hydrate error summary, bounded for operator output.
     pub last_hydrate_error: Option<String>,
     /// Rough RSS contribution estimate.

@@ -304,6 +304,9 @@ pub(crate) struct CachedCodexAccountView {
     pub codex_image_generation_max_concurrency: u64,
     pub last_refresh_at_ms: Option<i64>,
     pub last_error: Option<String>,
+    /// Fail-closed routing error, separate from provider auth/refresh errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_error: Option<String>,
     pub access_token: Option<String>,
     pub proxy: Option<CachedProxyConfig>,
 }
@@ -329,6 +332,9 @@ pub(crate) struct CachedKiroAccountView {
     pub request_min_start_interval_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Fail-closed routing error, separate from provider auth/refresh errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_error: Option<String>,
     pub disabled: bool,
     pub minimum_remaining_credits_before_block: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -415,6 +415,24 @@ impl LocalDispatchCache {
             codex_accounts: replica.routing.codex_accounts.len() as u64,
             tokens: (replica.tokens.kiro_auth.len() + replica.tokens.codex_auth.len()) as u64,
             keys: replica.routing.keys_by_id.len() as u64,
+            kiro_routing_errors: replica
+                .routing
+                .kiro_accounts
+                .values()
+                .filter(|account| account.routing_error.is_some())
+                .count() as u64,
+            codex_routing_errors: replica
+                .routing
+                .codex_accounts
+                .values()
+                .filter(|account| account.routing_error.is_some())
+                .count() as u64,
+            anthropic_routing_errors: replica
+                .routing
+                .anthropic_channels
+                .values()
+                .filter(|channel| channel.routing_error.is_some())
+                .count() as u64,
             last_hydrate_error: (**self.last_hydrate_error.load()).clone(),
             estimated_bytes: estimate_bytes(&replica),
             max_bytes: self.max_bytes.load(Ordering::Acquire),

@@ -12,6 +12,17 @@ use super::{
 };
 use crate::records::KeyBundle;
 
+fn resolve_account_proxy(
+    proxy_mode: &str,
+    proxy_config_id: Option<&str>,
+    proxy_context: &ProviderProxyResolutionContext,
+) -> (Option<ProviderProxyConfig>, Option<String>) {
+    match resolve_provider_proxy_config_from_context(proxy_mode, proxy_config_id, proxy_context) {
+        Ok(proxy) => (proxy, None),
+        Err(error) => (None, Some(format!("proxy configuration invalid: {error}"))),
+    }
+}
+
 pub fn cached_authenticated_key_from_value(
     key: &AuthenticatedKey,
 ) -> crate::request_cache::CachedAuthenticatedKey {
@@ -99,11 +110,8 @@ pub fn build_cached_kiro_account_view(
         .proxy_config_id
         .clone()
         .or_else(|| row.auth_proxy_config_id.clone());
-    let proxy = resolve_provider_proxy_config_from_context(
-        &proxy_mode,
-        proxy_config_id.as_deref(),
-        proxy_context,
-    )?;
+    let (proxy, routing_error) =
+        resolve_account_proxy(&proxy_mode, proxy_config_id.as_deref(), proxy_context);
     Ok(crate::request_cache::CachedKiroAccountView {
         account_name: row.account_name.clone(),
         generation,
@@ -114,6 +122,7 @@ pub fn build_cached_kiro_account_view(
         request_rpm_limit: row.rpm_limit.max(1) as u64,
         request_min_start_interval_ms: row.min_start_interval_ms.and_then(non_negative_i64_to_u64),
         last_error: row.last_error.clone(),
+        routing_error,
         disabled: row.disabled,
         minimum_remaining_credits_before_block: row.minimum_remaining_credits_before_block,
         manual_usage_limit: row.manual_usage_limit,
@@ -139,11 +148,11 @@ pub fn cached_codex_account_view_from_row(
     proxy_context: &ProviderProxyResolutionContext,
 ) -> anyhow::Result<crate::request_cache::CachedCodexAccountView> {
     let settings = decode_codex_account_settings(&row.settings_json)?;
-    let proxy = resolve_provider_proxy_config_from_context(
+    let (proxy, routing_error) = resolve_account_proxy(
         &settings.proxy_mode,
         settings.proxy_config_id.as_deref(),
         proxy_context,
-    )?;
+    );
     Ok(crate::request_cache::CachedCodexAccountView {
         account_name: row.account_name.clone(),
         installation_id: row.installation_id.clone(),
@@ -162,6 +171,7 @@ pub fn cached_codex_account_view_from_row(
         codex_image_generation_max_concurrency: settings.codex_image_generation_max_concurrency,
         last_refresh_at_ms: row.last_refresh_at_ms,
         last_error: row.last_error.clone(),
+        routing_error,
         access_token: row.access_token.clone(),
         proxy: cached_proxy_from_option(proxy),
     })
@@ -176,4 +186,87 @@ pub fn effective_kiro_cache_policy_json(
     let effective_policy = resolve_effective_kiro_cache_policy(&runtime_policy, override_json)
         .context("resolve effective kiro cache policy")?;
     serde_json::to_string(&effective_policy).context("serialize effective kiro cache policy")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use llm_access_core::store::{
+        default_proxy_bindings, KEY_STATUS_ACTIVE, PROVIDER_CODEX, PROVIDER_KIRO,
+    };
+
+    use super::{build_cached_kiro_account_view, cached_codex_account_view_from_row};
+    use crate::postgres::{
+        CodexRouteCandidateRow, KiroRouteCandidateRow, ProviderProxyResolutionContext,
+    };
+
+    fn proxy_context(provider: &str) -> ProviderProxyResolutionContext {
+        ProviderProxyResolutionContext {
+            proxy_configs_by_id: BTreeMap::new(),
+            binding: default_proxy_bindings()
+                .into_iter()
+                .find(|binding| binding.provider_type == provider)
+                .expect("supported provider binding"),
+        }
+    }
+
+    #[test]
+    fn kiro_missing_fixed_proxy_keeps_account_fail_closed() {
+        let row = KiroRouteCandidateRow {
+            account_name: "kiro-invalid-proxy".to_string(),
+            profile_arn: None,
+            user_id: None,
+            status: KEY_STATUS_ACTIVE.to_string(),
+            max_concurrency: None,
+            rpm_limit: 1,
+            min_start_interval_ms: None,
+            proxy_config_id: Some("missing-proxy".to_string()),
+            last_error: None,
+            disabled: false,
+            minimum_remaining_credits_before_block: 0.0,
+            manual_usage_limit: None,
+            auth_profile_arn: None,
+            api_region: None,
+            pool_strategy: "default".to_string(),
+            proxy_mode: Some("fixed".to_string()),
+            auth_proxy_config_id: None,
+        };
+
+        let view = build_cached_kiro_account_view(&row, None, &proxy_context(PROVIDER_KIRO), 1)
+            .expect("invalid routing config should not abort the snapshot");
+
+        assert!(view.proxy.is_none());
+        assert!(view
+            .routing_error
+            .as_deref()
+            .is_some_and(|error| error.contains("missing-proxy")));
+    }
+
+    #[test]
+    fn codex_missing_fixed_proxy_keeps_account_fail_closed() {
+        let row = CodexRouteCandidateRow {
+            account_name: "codex-invalid-proxy".to_string(),
+            installation_id: "installation".to_string(),
+            account_id: None,
+            status: KEY_STATUS_ACTIVE.to_string(),
+            settings_json: serde_json::json!({
+                "proxy_mode": "fixed",
+                "proxy_config_id": "missing-proxy"
+            })
+            .to_string(),
+            last_refresh_at_ms: None,
+            last_error: None,
+            access_token: None,
+        };
+
+        let view = cached_codex_account_view_from_row(&row, 1, &proxy_context(PROVIDER_CODEX))
+            .expect("invalid routing config should not abort the snapshot");
+
+        assert!(view.proxy.is_none());
+        assert!(view
+            .routing_error
+            .as_deref()
+            .is_some_and(|error| error.contains("missing-proxy")));
+    }
 }

@@ -259,7 +259,7 @@ impl ProviderRouteStore for PostgresControlRepository {
             let Some(view) = views_by_name.get(&account_name).cloned() else {
                 continue;
             };
-            if view.status != core_store::KEY_STATUS_ACTIVE {
+            if view.status != core_store::KEY_STATUS_ACTIVE || view.routing_error.is_some() {
                 continue;
             }
             let minimal_auth_json =
@@ -351,7 +351,7 @@ impl ProviderRouteStore for PostgresControlRepository {
         else {
             return Ok(None);
         };
-        if view.status != core_store::KEY_STATUS_ACTIVE {
+        if view.status != core_store::KEY_STATUS_ACTIVE || view.routing_error.is_some() {
             return Ok(None);
         }
         let Some(auth) = self.load_codex_account_auth_cached(account_name).await? else {
@@ -460,7 +460,7 @@ impl ProviderRouteStore for PostgresControlRepository {
             let Some(view) = views_by_name.get(&account_name).cloned() else {
                 continue;
             };
-            if view.status != core_store::KEY_STATUS_ACTIVE {
+            if view.status != core_store::KEY_STATUS_ACTIVE || view.routing_error.is_some() {
                 continue;
             }
             if view.disabled {
@@ -715,7 +715,7 @@ impl ProviderRouteStore for PostgresControlRepository {
         else {
             return Ok(None);
         };
-        if view.status != core_store::KEY_STATUS_ACTIVE {
+        if view.status != core_store::KEY_STATUS_ACTIVE || view.routing_error.is_some() {
             return Ok(None);
         }
         let Some(auth) = self.load_kiro_account_auth_cached(account_name).await? else {
