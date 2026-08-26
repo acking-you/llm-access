@@ -79,26 +79,60 @@ pub struct DispatchCacheStats {
     pub anthropic_routing_errors: u64,
     /// Last hydrate error summary, bounded for operator output.
     pub last_hydrate_error: Option<String>,
-    /// Rough RSS contribution estimate.
+    /// Approximate dispatch-replica allocation estimate.
     pub estimated_bytes: u64,
+    /// Highest sampled working-set estimate since process start.
+    pub peak_estimated_bytes: u64,
     /// Live budget.
     pub max_bytes: u64,
+    /// Estimated bytes split by replica object family.
+    pub memory: DispatchMemoryBreakdown,
     /// Bearer lookups served from memory.
     pub auth_hits: u64,
     /// Bearer lookups that missed memory.
     pub auth_misses: u64,
+    /// In-process bearer lookup cumulative time at microsecond precision.
+    pub auth_lookup_total_us: u64,
+    /// Average bearer lookup time.
+    pub auth_lookup_avg_us: u64,
+    /// Slowest bearer lookup.
+    pub auth_lookup_max_us: u64,
+    /// Most recent bearer lookup time.
+    pub auth_lookup_last_us: u64,
     /// Candidate resolves served from memory.
     pub resolve_hits: u64,
     /// Candidate resolves that missed selected views.
     pub resolve_misses: u64,
+    /// Candidate resolve cumulative time at microsecond precision.
+    pub resolve_total_us: u64,
+    /// Average candidate resolve time.
+    pub resolve_avg_us: u64,
+    /// Slowest candidate resolve.
+    pub resolve_max_us: u64,
+    /// Most recent candidate resolve time.
+    pub resolve_last_us: u64,
+    /// Per-layer visit, hit, terminal, and latency counters.
+    pub resolve_layers: Vec<DispatchLayerStats>,
     /// Lazy fills completed from Valkey.
     pub valkey_fills: u64,
     /// Lazy fills completed from Postgres.
     pub postgres_fills: u64,
     /// Cumulative Valkey fill time.
     pub valkey_fill_ms: u64,
+    /// Cumulative Valkey fill time without millisecond rounding.
+    pub valkey_fill_us: u64,
+    /// Slowest Valkey fill.
+    pub valkey_fill_max_us: u64,
+    /// Most recent Valkey fill.
+    pub valkey_fill_last_us: u64,
     /// Cumulative Postgres fill time.
     pub postgres_fill_ms: u64,
+    /// Cumulative Postgres fill time without millisecond rounding.
+    pub postgres_fill_us: u64,
+    /// Slowest Postgres fill.
+    pub postgres_fill_max_us: u64,
+    /// Most recent Postgres fill.
+    pub postgres_fill_last_us: u64,
     /// Successful full hydrates.
     pub hydrates: u64,
     /// Catch-up ticks skipped because configured Valkey generations were
@@ -132,6 +166,132 @@ pub struct DispatchCacheStats {
     pub last_fill_layer: Option<String>,
     /// When the last lazy fill ran, Unix ms.
     pub last_fill_at_ms: i64,
+}
+
+/// Approximate heap allocation split for the immutable replica. The sum is
+/// intentionally an estimate, but every category uses the same allocation
+/// model as the LRU budget decision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DispatchMemoryBreakdown {
+    /// Fixed `DispatchReplica` value size.
+    pub base_bytes: u64,
+    /// Kiro and Codex auth token maps.
+    pub token_bytes: u64,
+    /// Key routing records.
+    pub key_bytes: u64,
+    /// Bearer-hash to key-id index.
+    pub key_hash_index_bytes: u64,
+    /// Kiro routing account records.
+    pub kiro_account_bytes: u64,
+    /// Codex routing account records.
+    pub codex_account_bytes: u64,
+    /// Account group records.
+    pub group_bytes: u64,
+    /// Direct Anthropic channel records.
+    pub anthropic_channel_bytes: u64,
+    /// Mutation tombstones retained against stale fills.
+    pub tombstone_bytes: u64,
+    /// Runtime configuration and dynamic policy values.
+    pub runtime_bytes: u64,
+    /// Codex rate-limit status snapshot.
+    pub codex_rate_limit_bytes: u64,
+}
+
+impl DispatchMemoryBreakdown {
+    pub(crate) fn total_bytes(self) -> u64 {
+        self.base_bytes
+            .saturating_add(self.token_bytes)
+            .saturating_add(self.key_bytes)
+            .saturating_add(self.key_hash_index_bytes)
+            .saturating_add(self.kiro_account_bytes)
+            .saturating_add(self.codex_account_bytes)
+            .saturating_add(self.group_bytes)
+            .saturating_add(self.anthropic_channel_bytes)
+            .saturating_add(self.tombstone_bytes)
+            .saturating_add(self.runtime_bytes)
+            .saturating_add(self.codex_rate_limit_bytes)
+    }
+}
+
+/// Aggregate request-path measurements for one dispatch storage layer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DispatchLayerStats {
+    /// Storage layer name.
+    pub layer: &'static str,
+    /// Number of requests that visited this layer.
+    pub visits: u64,
+    /// Visits that returned usable data.
+    pub hits: u64,
+    /// Visits that continued to the next layer.
+    pub misses: u64,
+    /// Requests whose deepest successful visit was this layer.
+    pub terminal_hits: u64,
+    /// Cumulative time spent in this layer.
+    pub total_us: u64,
+    /// Average time per visit.
+    pub avg_us: u64,
+    /// Slowest visit.
+    pub max_us: u64,
+    /// Most recent visit.
+    pub last_us: u64,
+}
+
+pub(super) struct LayerCounters {
+    layer: &'static str,
+    visits: AtomicU64,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    terminal_hits: AtomicU64,
+    total_us: AtomicU64,
+    max_us: AtomicU64,
+    last_us: AtomicU64,
+}
+
+impl LayerCounters {
+    pub(super) fn new(layer: &'static str) -> Self {
+        Self {
+            layer,
+            visits: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            terminal_hits: AtomicU64::new(0),
+            total_us: AtomicU64::new(0),
+            max_us: AtomicU64::new(0),
+            last_us: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn note(&self, sample: &DispatchLayerSample, terminal_layer: &str) {
+        let us = sample.us.unwrap_or_else(|| sample.ms.max(0) as u64 * 1_000);
+        self.visits.fetch_add(1, Ordering::Relaxed);
+        if sample.hit {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        if sample.hit && sample.layer == terminal_layer {
+            self.terminal_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        self.total_us.fetch_add(us, Ordering::Relaxed);
+        self.max_us.fetch_max(us, Ordering::Relaxed);
+        self.last_us.store(us, Ordering::Relaxed);
+    }
+
+    pub(super) fn sample(&self) -> DispatchLayerStats {
+        let visits = self.visits.load(Ordering::Relaxed);
+        let total_us = self.total_us.load(Ordering::Relaxed);
+        DispatchLayerStats {
+            layer: self.layer,
+            visits,
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            terminal_hits: self.terminal_hits.load(Ordering::Relaxed),
+            total_us,
+            avg_us: total_us.checked_div(visits).unwrap_or(0),
+            max_us: self.max_us.load(Ordering::Relaxed),
+            last_us: self.last_us.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// One background actor job sample. No payloads.

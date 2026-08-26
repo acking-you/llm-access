@@ -21,6 +21,7 @@ import {
   compactNumber,
   formatBytes,
   formatDuration,
+  formatMicroseconds,
   formatTime,
   isObject,
   listAt,
@@ -65,6 +66,14 @@ interface ModelPresentation {
   effective: string;
   profile: string;
   mapped: boolean;
+}
+
+interface DispatchTracePresentation {
+  terminalLayer: string;
+  terminalLabel: string;
+  path: string;
+  totalUs: number;
+  tone: Tone;
 }
 
 interface ReviewPresentation {
@@ -424,6 +433,47 @@ function parseJsonObject(value: unknown): JsonObject {
   } catch {
     return {};
   }
+}
+
+function dispatchLayerLabel(layer: unknown): string {
+  const value = text(layer, "unknown");
+  if (value === "local_memory") return "本地内存";
+  if (value === "valkey") return "Valkey";
+  if (value === "postgres") return "PostgreSQL";
+  return value;
+}
+
+function microseconds(value: JsonObject): number {
+  if (typeof value.us === "number" && Number.isFinite(value.us)) return Math.max(0, value.us);
+  return Math.max(0, numberValue(value.ms) * 1_000);
+}
+
+function dispatchTraceFromResolve(resolve: JsonObject): DispatchTracePresentation | null {
+  const passes = asArray(resolve.passes).filter(isObject);
+  const passLayers = passes.map((pass) => asArray(pass.layers).filter(isObject));
+  const layers = asArray(resolve.layers).filter(isObject);
+  const effectiveLayers = layers.length > 0 ? layers : passLayers.flat();
+  if (effectiveLayers.length === 0) return null;
+  const terminalLayer = text(resolve.terminal_layer, text(effectiveLayers.slice().reverse().find((layer) => boolValue(layer.hit))?.layer, "unknown"));
+  const totalUs = effectiveLayers.reduce((sum, layer) => sum + microseconds(layer), 0);
+  const layerPath = (items: JsonObject[]) => items
+    .map((layer) => `${dispatchLayerLabel(layer.layer)} ${boolValue(layer.hit) ? "hit" : "miss"}`)
+    .join(" → ");
+  const path = passLayers.length > 1 ? passLayers.map((items, index) => `P${index + 1} ${layerPath(items)}`).join(" ｜ ") : layerPath(effectiveLayers);
+  return {
+    terminalLayer,
+    terminalLabel: dispatchLayerLabel(terminalLayer),
+    path,
+    totalUs,
+    tone: terminalLayer === "local_memory" ? "success" : terminalLayer === "valkey" ? "info" : "warning",
+  };
+}
+
+function dispatchTrace(row: JsonObject): DispatchTracePresentation | null {
+  const diagnostics = parseJsonObject(row.routing_diagnostics_json);
+  const kiro = asObject(diagnostics.kiro_route_resolve);
+  const codex = asObject(diagnostics.codex_route_resolve);
+  return dispatchTraceFromResolve(Object.keys(kiro).length > 0 ? kiro : codex);
 }
 
 function stringList(value: unknown): string[] {
@@ -981,6 +1031,7 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
     { label: "RPM 归一化", value: props.detail.rpm_normalize_ms },
   ].filter((row) => typeof row.value === "number" && Number.isFinite(row.value));
   const layerRows = asArray(resolve.layers).filter(isObject);
+  const passes = asArray(resolve.passes).filter(isObject);
   const flags = [
     typeof resolve.terminal_layer === "string" && resolve.terminal_layer
       ? { label: "终止层", value: resolve.terminal_layer, tone: resolve.terminal_layer === "postgres" ? "warning" as Tone : resolve.terminal_layer === "valkey" ? "info" as Tone : "success" as Tone }
@@ -1011,10 +1062,26 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
         候选加载路径，不是调度排队。API 进程走进程内 replica；`layers` / 终止层表示这次 miss 停在 local_memory、valkey 还是 postgres。调度等待仍看「调度等待」。
       </p>
       {flags.length > 0 ? <KeyValueGrid items={flags} /> : null}
+      {passes.length > 1 ? (
+        <div className="usage-dispatch-passes">
+          {passes.map((pass, index) => {
+            const trace = dispatchTraceFromResolve(pass);
+            return trace ? (
+              <div key={`dispatch-pass-${index}`}>
+                <span>Pass {index + 1}</span>
+                <Pill tone={trace.tone}>{trace.terminalLabel}</Pill>
+                <strong>{trace.path}</strong>
+                <b>{formatMicroseconds(pass.total_us ?? trace.totalUs)}</b>
+              </div>
+            ) : null;
+          })}
+        </div>
+      ) : null}
       {layerRows.length > 0 ? (
         <div className="console-timing-list">
           {layerRows.map((layer, index) => {
-            const ms = numberValue(layer.ms);
+            const us = microseconds(layer);
+            const ms = us / 1_000;
             return (
               <div key={`${text(layer.layer)}-${index}`}>
                 <span>{text(layer.layer)}</span>
@@ -1022,7 +1089,7 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
                 <span>
                   <Pill tone={boolValue(layer.hit) ? "success" : "warning"}>{boolValue(layer.hit) ? "hit" : "miss"}</Pill>
                   {" "}
-                  <LatencyValue value={ms} kind="phase" />
+                  {formatMicroseconds(us)}
                 </span>
               </div>
             );
@@ -1453,6 +1520,14 @@ export function UsagePage() {
   };
 
   const events = listAt(snapshot, "events");
+  const cacheTraces = events.map(dispatchTrace).filter((trace): trace is DispatchTracePresentation => trace != null);
+  const cacheLayerCounts = cacheTraces.reduce<Record<string, number>>((counts, trace) => {
+    counts[trace.terminalLayer] = (counts[trace.terminalLayer] ?? 0) + 1;
+    return counts;
+  }, {});
+  const cacheTraceTotalUs = cacheTraces.reduce((sum, trace) => sum + trace.totalUs, 0);
+  const cacheTraceAvgUs = cacheTraceTotalUs / Math.max(1, cacheTraces.length);
+  const cacheTraceMaxUs = Math.max(0, ...cacheTraces.map((trace) => trace.totalUs));
   const total = numberValue(snapshot.total);
   const modelOptions = optionValues(filterOptions.models);
   const accountOptions = optionValues(filterOptions.accounts);
@@ -1521,6 +1596,17 @@ export function UsagePage() {
         { label: "Credits", value: numberValue(pathValue(snapshot, "totals.credit_total")).toFixed(4), hint: `${compactNumber(pathValue(snapshot, "totals.credit_missing_events"))} missing`, tone: numberValue(pathValue(snapshot, "totals.credit_missing_events")) > 0 ? "warning" : "neutral" },
       ]} />
 
+      <Panel title="本页 Dispatch 缓存路径" meta={<span>逐请求读取 routing diagnostics；统计范围仅为当前页 {events.length} 条</span>}>
+        <StatStrip loading={loading} items={[
+          { label: "本地内存终止", value: compactNumber(cacheLayerCounts.local_memory), hint: `${cacheTraces.length > 0 ? ((numberValue(cacheLayerCounts.local_memory) / cacheTraces.length) * 100).toFixed(1) : "0.0"}%`, tone: "success" },
+          { label: "Valkey 终止", value: compactNumber(cacheLayerCounts.valkey), hint: "内存 miss 后命中", tone: "info" },
+          { label: "PostgreSQL 终止", value: compactNumber(cacheLayerCounts.postgres), hint: "穿透共享缓存", tone: numberValue(cacheLayerCounts.postgres) > 0 ? "warning" : "success" },
+          { label: "有链路记录", value: compactNumber(cacheTraces.length), hint: `${events.length - cacheTraces.length} 条无记录` },
+          { label: "平均穿透耗时", value: formatMicroseconds(cacheTraceAvgUs), hint: "各层耗时之和" },
+          { label: "最大穿透耗时", value: formatMicroseconds(cacheTraceMaxUs), hint: "当前页", tone: cacheTraceMaxUs >= 100_000 ? "warning" : "neutral" },
+        ]} />
+      </Panel>
+
       <section className="console-usage-filter-shell" aria-label="筛选 Usage 日志">
         <form className="console-usage-filter" onSubmit={applyFilters}>
           <div className="console-usage-filter-primary">
@@ -1571,7 +1657,7 @@ export function UsagePage() {
           </div>
           <div className="console-table-wrap console-usage-table-wrap">
             <table className="console-table console-usage-table">
-              <thead><tr><th>时间 / ID</th><th>Key / 账号</th><th>模型</th><th>状态与特殊标记</th><th>请求形态 / 结束</th><th>延迟</th><th>Input / Cached / Output</th><th>Billable / Credits</th></tr></thead>
+              <thead><tr><th>时间 / ID</th><th>Key / 账号</th><th>模型</th><th>状态与特殊标记</th><th>Dispatch 缓存</th><th>请求形态 / 结束</th><th>延迟</th><th>Input / Cached / Output</th><th>Billable / Credits</th></tr></thead>
               <tbody>
                 {events.map((row, index) => {
                   const badges = rowBadges(row);
@@ -1580,12 +1666,14 @@ export function UsagePage() {
                   const errorSummary = bedrockErrorText(row.error_message, text(row.error_class, ""));
                   const tps = numberValue(row.latency_ms) > 0 && numberValue(row.output_tokens) > 0 ? numberValue(row.output_tokens) / (numberValue(row.latency_ms) / 1_000) : 0;
                   const stream = streamPresentation(row);
+                  const cacheTrace = dispatchTrace(row);
                   return (
                     <tr key={text(row.id, String(index))} className={`clickable ${selectedRow ? "selected" : ""}`} tabIndex={0} onClick={() => void openDetail(row)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void openDetail(row); } }}>
                       <td data-label="时间 / ID"><strong className="usage-time">{formatTime(row.created_at)}</strong><span className="mono usage-id" title={text(row.id)}>{text(row.id)}</span></td>
                       <td data-label="Key / 账号"><strong title={text(row.key_id)}>{text(row.key_name)}</strong><span title={text(row.account_name)}>{text(row.account_name)}</span></td>
                       <td data-label="模型"><strong className="mono" title={model.requested}>{model.requested || "—"}</strong><span title={model.mapped ? model.effective : undefined}>{model.mapped ? `→ ${model.effective} · ` : ""}{text(row.endpoint)}</span></td>
                       <td data-label="状态与特殊标记"><div className="console-usage-badges">{badges.map((badge, badgeIndex) => <Pill key={`${badge.label}-${badgeIndex}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>{errorSummary ? <span className="usage-error-summary" title={errorSummary}>{errorSummary}</span> : null}</td>
+                      <td data-label="Dispatch 缓存">{cacheTrace ? <div className="usage-cache-path"><Pill tone={cacheTrace.tone}>{cacheTrace.terminalLabel}</Pill><strong title={cacheTrace.path}>{cacheTrace.path}</strong><span>{formatMicroseconds(cacheTrace.totalUs)}</span></div> : <span>无链路记录</span>}</td>
                       <td data-label="请求形态 / 结束"><div className="usage-stream-state"><Pill tone={stream.shapeTone}>{stream.shape}</Pill><Pill tone={stream.outcomeTone}>{stream.outcome}</Pill></div><span title={stream.evidence}>{stream.evidence}</span></td>
                       <td data-label="延迟"><div className="usage-latencies"><LatencyValue value={row.latency_ms} kind="total" label="整体" /><LatencyValue value={row.first_sse_write_ms} kind="first" label="首字" /><LatencyValue value={row.stream_finish_ms} kind="total" label="完成" /></div>{tps > 0 ? <span>{tps.toFixed(1)} t/s</span> : null}</td>
                       <td data-label="Input / Cached / Output"><div className="usage-token-triplet"><span><i>I</i>{compactNumber(row.input_uncached_tokens)}</span><span><i>C</i>{compactNumber(row.input_cached_tokens)}</span><span><i>O</i>{compactNumber(row.output_tokens)}</span></div></td>

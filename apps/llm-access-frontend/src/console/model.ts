@@ -72,6 +72,13 @@ export function formatDuration(value: unknown): string {
   return `${(ms / 3_600_000).toFixed(1)} h`;
 }
 
+export function formatMicroseconds(value: unknown): string {
+  const us = Math.max(0, numberValue(value));
+  if (us < 1_000) return `${Math.round(us)} µs`;
+  if (us < 1_000_000) return `${(us / 1_000).toFixed(us < 10_000 ? 2 : 1)} ms`;
+  return `${(us / 1_000_000).toFixed(2)} s`;
+}
+
 export function formatTime(value: unknown): string {
   const timestamp = numberValue(value);
   if (!timestamp) return "—";

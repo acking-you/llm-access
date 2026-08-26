@@ -5,9 +5,9 @@ use std::sync::{atomic::Ordering, Arc};
 use lru::LruCache;
 
 use super::{
-    unix_ms, AnthropicChannelEntry, CodexRoutingEntry, DispatchReplica, GroupEntry,
-    KeyDispatchEntry, KeyRoutePolicy, KiroRoutingEntry, LocalDispatchCache, TokenEntry, TokenPlane,
-    Tombstone, TombstoneKey,
+    unix_ms, AnthropicChannelEntry, CodexRoutingEntry, DispatchMemoryBreakdown, DispatchReplica,
+    GroupEntry, KeyDispatchEntry, KeyRoutePolicy, KiroRoutingEntry, LocalDispatchCache, TokenEntry,
+    TokenPlane, Tombstone, TombstoneKey,
 };
 
 pub(super) struct TokenAccessTracker {
@@ -85,7 +85,7 @@ impl LocalDispatchCache {
         // point delete. Keep the auxiliary LRU bounded to live token names.
         access.prune_stale(&replica.tokens);
         let cap = self.max_bytes.load(Ordering::Acquire);
-        let estimated = estimate_bytes(replica);
+        let estimated = estimate_memory(replica).total_bytes();
         if estimated <= cap {
             return Vec::new();
         }
@@ -208,7 +208,7 @@ fn remove_token(
     }
 }
 
-pub(super) fn estimate_bytes(replica: &DispatchReplica) -> u64 {
+pub(super) fn estimate_memory(replica: &DispatchReplica) -> DispatchMemoryBreakdown {
     // This is an allocation estimate, not serialized payload length. Count
     // container slots plus owned heap capacities so a large policy JSON or
     // status error cannot hide behind a fixed per-row constant.
@@ -328,18 +328,21 @@ pub(super) fn estimate_bytes(replica: &DispatchReplica) -> u64 {
         .map(|key| std::mem::size_of::<(TombstoneKey, Tombstone)>() + tombstone_dynamic_bytes(key))
         .sum::<usize>();
 
-    std::mem::size_of::<DispatchReplica>()
-        .saturating_add(token_bytes)
-        .saturating_add(key_bytes)
-        .saturating_add(hash_index_bytes)
-        .saturating_add(kiro_bytes)
-        .saturating_add(codex_bytes)
-        .saturating_add(group_bytes)
-        .saturating_add(channel_bytes)
-        .saturating_add(tombstone_bytes)
-        .saturating_add(runtime_dynamic_bytes(&replica.routing.runtime))
-        .saturating_add(codex_status_dynamic_bytes(replica.routing.codex_rate_limit.as_ref()))
-        as u64
+    DispatchMemoryBreakdown {
+        base_bytes: std::mem::size_of::<DispatchReplica>() as u64,
+        token_bytes: token_bytes as u64,
+        key_bytes: key_bytes as u64,
+        key_hash_index_bytes: hash_index_bytes as u64,
+        kiro_account_bytes: kiro_bytes as u64,
+        codex_account_bytes: codex_bytes as u64,
+        group_bytes: group_bytes as u64,
+        anthropic_channel_bytes: channel_bytes as u64,
+        tombstone_bytes: tombstone_bytes as u64,
+        runtime_bytes: runtime_dynamic_bytes(&replica.routing.runtime) as u64,
+        codex_rate_limit_bytes: codex_status_dynamic_bytes(
+            replica.routing.codex_rate_limit.as_ref(),
+        ) as u64,
+    }
 }
 
 fn key_dynamic_bytes(key: &KeyDispatchEntry) -> usize {

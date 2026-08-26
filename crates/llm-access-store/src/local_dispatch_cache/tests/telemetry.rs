@@ -15,6 +15,7 @@ fn resolve_consumes_fill_trace_once() {
                 layer: "valkey".to_string(),
                 hit: true,
                 ms: 4,
+                us: Some(4_000),
                 keys_tried: Some(1),
                 keys_hit: Some(1),
                 rows: None,
@@ -27,10 +28,67 @@ fn resolve_consumes_fill_trace_once() {
     assert_eq!(report.timing.terminal_layer, "valkey");
     assert_eq!(report.timing.source, "valkey");
     assert_eq!(report.timing.layers.len(), 2);
-    assert_eq!(cache.stats().last_fill_layer.as_deref(), Some("valkey"));
+    assert_eq!(report.timing.passes[0].total_us, 4_000);
+    let stats = cache.stats();
+    assert_eq!(stats.last_fill_layer.as_deref(), Some("valkey"));
+    assert_eq!(stats.resolve_layers[0].misses, 1);
+    assert_eq!(stats.resolve_layers[1].terminal_hits, 1);
+    assert_eq!(stats.resolve_layers[1].last_us, 4_000);
+    assert_eq!(stats.memory.total_bytes(), stats.estimated_bytes);
     let again = cache.resolve_kiro(&key);
     assert_eq!(again.timing.terminal_layer, "local_memory");
     assert_eq!(again.timing.layers.len(), 1);
+}
+
+#[test]
+fn auth_latency_tracks_average_max_and_last_at_microsecond_precision() {
+    let cache = ready_cache_with_kiro(&["a"], 10.0);
+    cache.note_auth(true, 12);
+    cache.note_auth(false, 48);
+
+    let stats = cache.stats();
+    assert_eq!(stats.auth_hits, 1);
+    assert_eq!(stats.auth_misses, 1);
+    assert_eq!(stats.auth_lookup_total_us, 60);
+    assert_eq!(stats.auth_lookup_avg_us, 30);
+    assert_eq!(stats.auth_lookup_max_us, 48);
+    assert_eq!(stats.auth_lookup_last_us, 48);
+}
+
+#[test]
+fn disabled_account_upsert_removes_route_token_and_key_membership() {
+    let cache = ready_cache_with_kiro(&["a", "b"], 10.0);
+    let mut disabled = kiro_account("a", 10.0);
+    disabled.disabled = true;
+    disabled.account_updated_at_ms = 2;
+
+    cache.apply_kiro_account_upsert(disabled, None);
+
+    let replica = cache.replica.load();
+    assert!(!replica.routing.kiro_accounts.contains_key("a"));
+    assert!(!replica.tokens.kiro_auth.contains_key("a"));
+    assert_eq!(replica.routing.keys_by_id["key-1"].selected_account_names, vec!["b".to_string()]);
+}
+
+#[test]
+fn disabled_token_update_does_not_reinsert_auth_payload() {
+    let cache = ready_cache_with_kiro(&["a"], 10.0);
+    cache.apply_token_update(TokenApply {
+        provider: PROVIDER_KIRO,
+        account_name: "a".to_string(),
+        auth_json: r#"{"disabled":true,"token":"secret"}"#.to_string(),
+        updated_at_ms: 3,
+        status: KEY_STATUS_ACTIVE.to_string(),
+        last_error: None,
+        last_refresh_at_ms: None,
+        profile_arn: None,
+        user_id: None,
+        account_id: None,
+    });
+
+    let replica = cache.replica.load();
+    assert!(!replica.routing.kiro_accounts.contains_key("a"));
+    assert!(!replica.tokens.kiro_auth.contains_key("a"));
 }
 
 #[test]

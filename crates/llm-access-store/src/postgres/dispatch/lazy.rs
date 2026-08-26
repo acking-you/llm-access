@@ -8,7 +8,7 @@ use llm_access_core::store::{DispatchLayerSample, PROVIDER_CODEX, PROVIDER_KIRO}
 use super::{
     super::PostgresControlRepository,
     convert::{
-        codex_entry_from_view, elapsed_ms, key_entry_from_bundle, key_entry_from_codex_snapshot,
+        codex_entry_from_view, elapsed_us, key_entry_from_bundle, key_entry_from_codex_snapshot,
         key_entry_from_kiro_snapshot, kiro_entry_from_view, layer_sample, token_from_cached_auth,
     },
     valkey::mget_account_pair,
@@ -33,25 +33,27 @@ impl PostgresControlRepository {
         &self,
         cache: &LocalDispatchCache,
         key_hash: &str,
+        local_lookup_us: u64,
     ) -> anyhow::Result<()> {
-        let mut layers = vec![layer_sample("local_memory", false, 0, None, None, None)];
+        let mut layers =
+            vec![layer_sample("local_memory", false, local_lookup_us, None, None, None)];
         let valkey_started = std::time::Instant::now();
         match self.try_fill_from_valkey(cache, key_hash).await {
             Ok(ValkeyFill::Filled(sample)) => {
-                cache.note_valkey_fill(sample.ms.max(0) as u64);
+                cache.note_valkey_fill(sample.us.unwrap_or(sample.ms.max(0) as u64 * 1_000));
                 layers.push(sample);
                 record_fill(cache, key_hash, layers, "valkey");
                 return Ok(());
             },
-            Ok(ValkeyFill::Negative(ms)) => {
-                cache.note_valkey_fill(ms);
+            Ok(ValkeyFill::Negative(us)) => {
+                cache.note_valkey_fill(us);
                 return Ok(());
             },
             Ok(ValkeyFill::Miss) => {
                 layers.push(layer_sample(
                     "valkey",
                     false,
-                    elapsed_ms(valkey_started),
+                    elapsed_us(valkey_started),
                     None,
                     None,
                     None,
@@ -62,7 +64,7 @@ impl PostgresControlRepository {
                 layers.push(layer_sample(
                     "valkey",
                     false,
-                    elapsed_ms(valkey_started),
+                    elapsed_us(valkey_started),
                     None,
                     None,
                     None,
@@ -95,12 +97,12 @@ impl PostgresControlRepository {
                 self.apply_local_codex_account(name).await;
             }
         }
-        let ms = elapsed_ms(started);
-        cache.note_postgres_fill(ms as u64);
+        let us = elapsed_us(started);
+        cache.note_postgres_fill(us);
         layers.push(layer_sample(
             "postgres",
             cache.authenticate(key_hash).is_some(),
-            ms,
+            us,
             None,
             None,
             Some(rows),
@@ -125,7 +127,7 @@ impl PostgresControlRepository {
             return Ok(ValkeyFill::Miss);
         };
         let Some(auth) = lookup.key else {
-            return Ok(ValkeyFill::Negative(elapsed_ms(started).max(0) as u64));
+            return Ok(ValkeyFill::Negative(elapsed_us(started)));
         };
         let provider = auth.provider_type.clone();
         let snapshot_key = request_cache.request_snapshot_key(&provider, &auth.key_id);
@@ -183,7 +185,7 @@ impl PostgresControlRepository {
             return Ok(ValkeyFill::Filled(layer_sample(
                 "valkey",
                 true,
-                elapsed_ms(started),
+                elapsed_us(started),
                 Some(tried),
                 Some(hit),
                 None,
@@ -239,7 +241,7 @@ impl PostgresControlRepository {
             return Ok(ValkeyFill::Filled(layer_sample(
                 "valkey",
                 true,
-                elapsed_ms(started),
+                elapsed_us(started),
                 Some(tried),
                 Some(hit),
                 None,

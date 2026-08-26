@@ -3,6 +3,12 @@
 //! A pending `DispatchFillTrace` from the last lazy fill is consumed once so
 //! Usage can show `layers` / `terminal_layer` (`local_memory`, `valkey`,
 //! `postgres`).
+//!
+//! ```text
+//! local_memory hit  ───────────────────────────────> terminal
+//! local_memory miss ─> Valkey hit ─────────────────> terminal
+//! local_memory miss ─> Valkey miss ─> Postgres hit ─> terminal
+//! ```
 
 use std::time::Instant;
 
@@ -54,7 +60,7 @@ fn has_terminal_kiro_auth_error(account_error: Option<&str>, cache_error: Option
 
 fn resolve_layers(
     fill: Option<DispatchFillTrace>,
-    total_ms: i64,
+    total_us: u64,
 ) -> (String, String, Vec<llm_access_core::store::DispatchLayerSample>) {
     if let Some(fill) = fill {
         return (fill.terminal_layer.clone(), fill.terminal_layer, fill.layers);
@@ -63,7 +69,8 @@ fn resolve_layers(
         llm_access_core::store::DispatchLayerSample {
             layer: "local_memory".to_string(),
             hit: true,
-            ms: total_ms,
+            ms: (total_us / 1_000).min(i64::MAX as u64) as i64,
+            us: Some(total_us),
             keys_tried: None,
             keys_hit: None,
             rows: None,
@@ -71,13 +78,19 @@ fn resolve_layers(
     ])
 }
 
+fn layers_total_us(layers: &[llm_access_core::store::DispatchLayerSample]) -> u64 {
+    layers.iter().fold(0u64, |total, layer| {
+        total.saturating_add(layer.us.unwrap_or_else(|| layer.ms.max(0) as u64 * 1_000))
+    })
+}
+
 fn memory_kiro_timing(
     cache: &LocalDispatchCache,
     selected: u64,
     loaded: u64,
     candidates: u64,
-    filter_build_ms: i64,
-    total_ms: i64,
+    filter_build_us: u64,
+    total_us: u64,
     fill: Option<DispatchFillTrace>,
 ) -> KiroRouteResolveTiming {
     let replica = cache.replica.load();
@@ -85,20 +98,29 @@ fn memory_kiro_timing(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0);
-    let (source, terminal_layer, layers) = resolve_layers(fill, total_ms);
+    let (source, terminal_layer, layers) = resolve_layers(fill, total_us);
+    cache.note_resolve_trace(&layers, &terminal_layer, total_us);
+    let pass_total_us = layers_total_us(&layers);
     KiroRouteResolveTiming {
-        total_ms,
+        total_ms: (total_us / 1_000).min(i64::MAX as u64) as i64,
+        total_us,
         snapshot_cache_hit: terminal_layer == "local_memory",
         account_view_selected_count: selected,
         account_view_missing_count: 0,
         account_view_loaded_count: loaded,
-        filter_build_ms,
+        filter_build_ms: (filter_build_us / 1_000).min(i64::MAX as u64) as i64,
+        filter_build_us,
         candidate_count: candidates,
         source,
         ready: cache.ready(),
         routing_epoch: replica.routing.routing_epoch,
         token_epoch: replica.tokens.token_epoch,
         routing_lag_ms: now_ms.saturating_sub(replica.routing.hydrated_at_ms),
+        passes: vec![llm_access_core::store::DispatchResolvePass {
+            total_us: pass_total_us,
+            layers: layers.clone(),
+            terminal_layer: terminal_layer.clone(),
+        }],
         terminal_layer,
         layers,
         ..KiroRouteResolveTiming::default()
@@ -108,7 +130,7 @@ fn memory_kiro_timing(
 fn memory_codex_timing(
     cache: &LocalDispatchCache,
     candidates: u64,
-    total_ms: i64,
+    total_us: u64,
     fill: Option<DispatchFillTrace>,
 ) -> CodexRouteResolveTiming {
     let replica = cache.replica.load();
@@ -116,15 +138,23 @@ fn memory_codex_timing(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0);
-    let (source, terminal_layer, layers) = resolve_layers(fill, total_ms);
+    let (source, terminal_layer, layers) = resolve_layers(fill, total_us);
+    cache.note_resolve_trace(&layers, &terminal_layer, total_us);
+    let pass_total_us = layers_total_us(&layers);
     CodexRouteResolveTiming {
-        total_ms,
+        total_ms: (total_us / 1_000).min(i64::MAX as u64) as i64,
+        total_us,
         candidate_count: candidates,
         source,
         ready: cache.ready(),
         routing_epoch: replica.routing.routing_epoch,
         token_epoch: replica.tokens.token_epoch,
         routing_lag_ms: now_ms.saturating_sub(replica.routing.hydrated_at_ms),
+        passes: vec![llm_access_core::store::DispatchResolvePass {
+            total_us: pass_total_us,
+            layers: layers.clone(),
+            terminal_layer: terminal_layer.clone(),
+        }],
         terminal_layer,
         layers,
         ..CodexRouteResolveTiming::default()
@@ -201,7 +231,7 @@ impl LocalDispatchCache {
                     0,
                     0,
                     0,
-                    elapsed_ms(started),
+                    elapsed_us(started),
                     self.take_fill_trace(&key.key_id),
                 ),
             };
@@ -215,7 +245,7 @@ impl LocalDispatchCache {
                     0,
                     0,
                     0,
-                    elapsed_ms(started),
+                    elapsed_us(started),
                     self.take_fill_trace(&key.key_id),
                 ),
             };
@@ -241,7 +271,7 @@ impl LocalDispatchCache {
         } else {
             self.note_resolve_miss();
         }
-        let filter_build_ms = elapsed_ms(filter_started);
+        let filter_build_us = elapsed_us(filter_started);
         let candidate_count = routes.len() as u64;
         KiroRouteResolveReport {
             routes,
@@ -250,8 +280,8 @@ impl LocalDispatchCache {
                 selected,
                 loaded,
                 candidate_count,
-                filter_build_ms,
-                elapsed_ms(started),
+                filter_build_us,
+                elapsed_us(started),
                 fill,
             ),
         }
@@ -272,7 +302,7 @@ impl LocalDispatchCache {
                 timing: memory_codex_timing(
                     self,
                     0,
-                    elapsed_ms(started),
+                    elapsed_us(started),
                     self.take_fill_trace(&key.key_id),
                 ),
             };
@@ -283,7 +313,7 @@ impl LocalDispatchCache {
                 timing: memory_codex_timing(
                     self,
                     0,
-                    elapsed_ms(started),
+                    elapsed_us(started),
                     self.take_fill_trace(&key.key_id),
                 ),
             };
@@ -340,7 +370,7 @@ impl LocalDispatchCache {
         }
         CodexRouteResolveReport {
             routes,
-            timing: memory_codex_timing(self, candidate_count, elapsed_ms(started), fill),
+            timing: memory_codex_timing(self, candidate_count, elapsed_us(started), fill),
         }
     }
 
@@ -356,7 +386,7 @@ impl LocalDispatchCache {
                     0,
                     0,
                     0,
-                    elapsed_ms(started),
+                    elapsed_us(started),
                     None,
                 ),
                 ..ProviderAnthropicUpstreamResolution::disabled()
@@ -370,7 +400,7 @@ impl LocalDispatchCache {
                     0,
                     0,
                     0,
-                    elapsed_ms(started),
+                    elapsed_us(started),
                     None,
                 ),
                 ..ProviderAnthropicUpstreamResolution::disabled()
@@ -390,7 +420,7 @@ impl LocalDispatchCache {
                     0,
                     0,
                     0,
-                    elapsed_ms(started),
+                    elapsed_us(started),
                     None,
                 ),
             };
@@ -442,7 +472,7 @@ impl LocalDispatchCache {
             pool_mode,
             model_channel_preferences: entry.policy.model_channel_preferences.clone(),
             routes,
-            kiro_snapshot_timing: memory_kiro_timing(self, 0, 0, 0, 0, elapsed_ms(started), None),
+            kiro_snapshot_timing: memory_kiro_timing(self, 0, 0, 0, 0, elapsed_us(started), None),
         }
     }
 
@@ -522,8 +552,8 @@ fn codex_account_status<'a>(
         .find(|status| status.name == account_name)
 }
 
-fn elapsed_ms(started: Instant) -> i64 {
-    started.elapsed().as_millis().min(i64::MAX as u128) as i64
+fn elapsed_us(started: Instant) -> u64 {
+    started.elapsed().as_micros().min(u64::MAX as u128) as u64
 }
 
 fn build_kiro_route(key: &KeyDispatchEntry, view: &KiroRoutingEntry) -> ProviderKiroRoute {

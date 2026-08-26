@@ -231,6 +231,10 @@ fn jwt_payload_json(token: &str) -> Option<Value> {
 pub struct KiroRouteResolveTiming {
     /// End-to-end candidate resolve time in milliseconds.
     pub total_ms: i64,
+    /// End-to-end candidate resolve time in microseconds. New request paths
+    /// populate this because an in-memory lookup commonly rounds to `0 ms`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_us: u64,
     /// Time spent reading dispatch generation from the request cache.
     pub generation_ms: i64,
     /// Time spent loading the key request snapshot, including cache rebuild.
@@ -274,6 +278,9 @@ pub struct KiroRouteResolveTiming {
     pub account_view_loaded_count: u64,
     /// Time spent filtering loaded views into dispatchable routes.
     pub filter_build_ms: i64,
+    /// Microsecond form of `filter_build_ms` for local-replica reads.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub filter_build_us: u64,
     /// Number of dispatchable candidate routes after filtering.
     pub candidate_count: u64,
     /// Whether this resolve used the bounded SQL schedulable-account fallback.
@@ -304,6 +311,9 @@ pub struct KiroRouteResolveTiming {
     /// `postgres`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<DispatchLayerSample>,
+    /// Individual candidate-load passes. Kiro normally records one pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<DispatchResolvePass>,
     /// Last layer that produced the candidate set.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub terminal_layer: String,
@@ -319,6 +329,9 @@ pub struct DispatchLayerSample {
     pub hit: bool,
     /// Time spent in this hop.
     pub ms: i64,
+    /// Time spent in this hop at microsecond precision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub us: Option<u64>,
     /// Keys requested from Valkey, when applicable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keys_tried: Option<u64>,
@@ -330,12 +343,30 @@ pub struct DispatchLayerSample {
     pub rows: Option<u64>,
 }
 
+/// One candidate-resolution pass within a request. Keeping passes separate
+/// prevents a later warm lookup from hiding an earlier Valkey/Postgres fill.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DispatchResolvePass {
+    /// End-to-end pass time at microsecond precision.
+    pub total_us: u64,
+    /// Ordered cache/database hops.
+    pub layers: Vec<DispatchLayerSample>,
+    /// Deepest layer that produced usable data.
+    pub terminal_layer: String,
+}
+
+const fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 impl KiroRouteResolveTiming {
     /// Compact diagnostics object merged into usage `routing_diagnostics_json`.
     pub fn to_diagnostics_json(&self) -> String {
         serde_json::json!({
             "kiro_route_resolve": {
                 "total_ms": self.total_ms,
+                "total_us": self.total_us,
                 "generation_ms": self.generation_ms,
                 "snapshot_ms": self.snapshot_ms,
                 "snapshot_cache_hit": self.snapshot_cache_hit,
@@ -356,6 +387,7 @@ impl KiroRouteResolveTiming {
                 "account_view_missing_count": self.account_view_missing_count,
                 "account_view_loaded_count": self.account_view_loaded_count,
                 "filter_build_ms": self.filter_build_ms,
+                "filter_build_us": self.filter_build_us,
                 "candidate_count": self.candidate_count,
                 "route_fallback": self.route_fallback,
                 "route_fallback_reason": self.route_fallback_reason,
@@ -367,6 +399,7 @@ impl KiroRouteResolveTiming {
                 "token_epoch": self.token_epoch,
                 "routing_lag_ms": self.routing_lag_ms,
                 "layers": self.layers,
+                "passes": self.passes,
                 "terminal_layer": self.terminal_layer,
             }
         })
@@ -459,6 +492,9 @@ impl KiroRouteResolveReport {
 pub struct CodexRouteResolveTiming {
     /// End-to-end candidate resolve time in milliseconds.
     pub total_ms: i64,
+    /// End-to-end candidate resolve time in microseconds.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_us: u64,
     /// Number of dispatchable candidate routes after filtering.
     pub candidate_count: u64,
     /// Whether this resolve used the bounded SQL schedulable-account fallback.
@@ -489,6 +525,9 @@ pub struct CodexRouteResolveTiming {
     /// `postgres`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<DispatchLayerSample>,
+    /// Individual candidate-load passes for this request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<DispatchResolvePass>,
     /// Last layer that produced the candidate set.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub terminal_layer: String,
@@ -500,6 +539,7 @@ impl CodexRouteResolveTiming {
         serde_json::json!({
             "codex_route_resolve": {
                 "total_ms": self.total_ms,
+                "total_us": self.total_us,
                 "candidate_count": self.candidate_count,
                 "route_fallback": self.route_fallback,
                 "route_fallback_reason": self.route_fallback_reason,
@@ -511,6 +551,7 @@ impl CodexRouteResolveTiming {
                 "token_epoch": self.token_epoch,
                 "routing_lag_ms": self.routing_lag_ms,
                 "layers": self.layers,
+                "passes": self.passes,
                 "terminal_layer": self.terminal_layer,
             }
         })
@@ -521,7 +562,31 @@ impl CodexRouteResolveTiming {
     /// so a warmed second call cannot erase the first pass's cost.
     pub fn accumulate(&mut self, other: &Self) {
         self.total_ms = self.total_ms.saturating_add(other.total_ms);
+        self.total_us = self.total_us.saturating_add(other.total_us);
         self.candidate_count = other.candidate_count;
+        if self.passes.is_empty() && !self.layers.is_empty() {
+            self.passes.push(DispatchResolvePass {
+                total_us: self.total_us.saturating_sub(other.total_us),
+                layers: self.layers.clone(),
+                terminal_layer: self.terminal_layer.clone(),
+            });
+        }
+        if other.passes.is_empty() {
+            if !other.layers.is_empty() {
+                self.passes.push(DispatchResolvePass {
+                    total_us: other.total_us,
+                    layers: other.layers.clone(),
+                    terminal_layer: other.terminal_layer.clone(),
+                });
+            }
+        } else {
+            self.passes.extend(other.passes.clone());
+        }
+        self.layers.extend(other.layers.clone());
+        if dispatch_layer_rank(&other.terminal_layer) > dispatch_layer_rank(&self.terminal_layer) {
+            self.terminal_layer = other.terminal_layer.clone();
+            self.source = other.source.clone();
+        }
         if other.route_fallback {
             self.route_fallback = true;
             if !other.route_fallback_reason.is_empty() {
@@ -540,6 +605,15 @@ impl CodexRouteResolveTiming {
     pub fn from_diagnostics_json(json: &str) -> Option<Self> {
         let value: Value = serde_json::from_str(json).ok()?;
         serde_json::from_value(value.get("codex_route_resolve")?.clone()).ok()
+    }
+}
+
+fn dispatch_layer_rank(layer: &str) -> u8 {
+    match layer {
+        "postgres" => 3,
+        "valkey" => 2,
+        "local_memory" => 1,
+        _ => 0,
     }
 }
 
@@ -840,7 +914,17 @@ mod tests {
     fn codex_route_resolve_timing_accumulate_keeps_first_pass_cost() {
         let mut first = CodexRouteResolveTiming {
             total_ms: 40,
+            total_us: 40_250,
             candidate_count: 8,
+            source: "postgres".to_string(),
+            terminal_layer: "postgres".to_string(),
+            layers: vec![DispatchLayerSample {
+                layer: "postgres".to_string(),
+                hit: true,
+                ms: 40,
+                us: Some(40_250),
+                ..DispatchLayerSample::default()
+            }],
             route_fallback: true,
             route_fallback_reason: "account_view_wait_timeout".to_string(),
             route_fallback_ms: 12,
@@ -849,11 +933,25 @@ mod tests {
         };
         first.accumulate(&CodexRouteResolveTiming {
             total_ms: 5,
+            total_us: 5_125,
             candidate_count: 6,
+            source: "local_memory".to_string(),
+            terminal_layer: "local_memory".to_string(),
+            layers: vec![DispatchLayerSample {
+                layer: "local_memory".to_string(),
+                hit: true,
+                ms: 5,
+                us: Some(5_125),
+                ..DispatchLayerSample::default()
+            }],
             ..CodexRouteResolveTiming::default()
         });
         assert_eq!(first.total_ms, 45);
+        assert_eq!(first.total_us, 45_375);
         assert_eq!(first.candidate_count, 6);
+        assert_eq!(first.terminal_layer, "postgres");
+        assert_eq!(first.passes.len(), 2);
+        assert_eq!(first.layers.len(), 2);
         assert!(first.route_fallback);
         assert_eq!(first.route_fallback_reason, "account_view_wait_timeout");
         assert_eq!(first.route_fallback_ms, 12);

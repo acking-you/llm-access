@@ -22,7 +22,7 @@ pub(in crate::local_dispatch_cache) fn expand_selected_account_names(
         Vec::new()
     };
     default_pool.sort_unstable();
-    match strategy {
+    let selected = match strategy {
         "fixed" => {
             if let Some(group_id) = group_id.filter(|value| !value.is_empty()) {
                 routing
@@ -43,16 +43,17 @@ pub(in crate::local_dispatch_cache) fn expand_selected_account_names(
             if let Some(group_id) = group_id.filter(|value| !value.is_empty()) {
                 if let Some(group) = routing.groups_by_id.get(group_id) {
                     if !group.account_names.is_empty() {
-                        return group.account_names.clone();
+                        return filter_active_names(routing, provider, group.account_names.clone());
                     }
                 }
             }
             if !auto_account_names.is_empty() {
-                return auto_account_names.to_vec();
+                return filter_active_names(routing, provider, auto_account_names.to_vec());
             }
             default_pool
         },
-    }
+    };
+    filter_active_names(routing, provider, selected)
 }
 
 /// Recompute selected names for default-pool and grouped keys of one provider.
@@ -68,13 +69,19 @@ pub(in crate::local_dispatch_cache) fn fanout_selected_account_names(
         return;
     };
     default_pool.sort_unstable();
+    let active_names = default_pool.iter().cloned().collect::<HashSet<_>>();
     for key in routing.keys_by_id.values_mut() {
         if key.provider_type != provider {
             continue;
         }
         if let Some(group_id) = key.account_group_id.as_deref() {
             if let Some(group) = routing.groups_by_id.get(group_id) {
-                key.selected_account_names = group.account_names.clone();
+                key.selected_account_names = group
+                    .account_names
+                    .iter()
+                    .filter(|name| active_names.contains(*name))
+                    .cloned()
+                    .collect();
                 refresh_model_group_preferences(key, &routing.groups_by_id);
                 continue;
             }
@@ -84,6 +91,23 @@ pub(in crate::local_dispatch_cache) fn fanout_selected_account_names(
         }
         refresh_model_group_preferences(key, &routing.groups_by_id);
     }
+}
+
+fn filter_active_names(
+    routing: &RoutingPlane,
+    provider: &str,
+    mut names: Vec<String>,
+) -> Vec<String> {
+    names.retain(|name| {
+        if provider_is_kiro(provider) {
+            routing.kiro_accounts.contains_key(name)
+        } else if provider_is_codex(provider) {
+            routing.codex_accounts.contains_key(name)
+        } else {
+            false
+        }
+    });
+    names
 }
 
 pub(super) fn refresh_all_model_group_preferences(routing: &mut RoutingPlane) {

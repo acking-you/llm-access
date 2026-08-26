@@ -522,14 +522,14 @@ pub(super) fn token_from_cached_auth(auth: CachedAccountAuth) -> TokenEntry {
     }
 }
 
-pub(super) fn elapsed_ms(started: std::time::Instant) -> i64 {
-    started.elapsed().as_millis().min(i64::MAX as u128) as i64
+pub(super) fn elapsed_us(started: std::time::Instant) -> u64 {
+    started.elapsed().as_micros().min(u64::MAX as u128) as u64
 }
 
 pub(super) fn layer_sample(
     layer: &str,
     hit: bool,
-    ms: i64,
+    us: u64,
     keys_tried: Option<u64>,
     keys_hit: Option<u64>,
     rows: Option<u64>,
@@ -537,7 +537,8 @@ pub(super) fn layer_sample(
     DispatchLayerSample {
         layer: layer.to_string(),
         hit,
-        ms,
+        ms: (us / 1_000).min(i64::MAX as u64) as i64,
+        us: Some(us),
         keys_tried,
         keys_hit,
         rows,

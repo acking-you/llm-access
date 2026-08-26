@@ -24,7 +24,15 @@ impl PostgresControlRepository {
         let proxy_context = self
             .load_provider_proxy_resolution_context(PROVIDER_KIRO)
             .await?;
-        let kiro_rows = self.list_kiro_route_candidate_rows().await?;
+        // Disabled rows remain queryable in the control plane, but never enter
+        // the request-path replica. Filtering before view conversion also
+        // prevents an irrelevant broken proxy from becoming a routing error.
+        let kiro_rows = self
+            .list_kiro_route_candidate_rows()
+            .await?
+            .into_iter()
+            .filter(|row| row.status == llm_access_core::store::KEY_STATUS_ACTIVE && !row.disabled)
+            .collect::<Vec<_>>();
         let kiro_status = self.list_kiro_cached_status_parts_rows().await?;
         let mut replica = DispatchReplica::default();
         replica.routing.last_hydrate_started_at_ms = started_at_ms;
@@ -46,7 +54,12 @@ impl PostgresControlRepository {
         let codex_proxy = self
             .load_provider_proxy_resolution_context(PROVIDER_CODEX)
             .await?;
-        for row in self.list_codex_route_candidate_rows().await? {
+        for row in self
+            .list_codex_route_candidate_rows()
+            .await?
+            .into_iter()
+            .filter(|row| row.status == llm_access_core::store::KEY_STATUS_ACTIVE)
+        {
             let view = cached_codex_account_view_from_row(&row, 0, &codex_proxy)?;
             replica
                 .routing
@@ -73,12 +86,19 @@ impl PostgresControlRepository {
             } else {
                 codex_names.clone()
             };
-            let selected = self
+            let mut selected = self
                 .resolve_route_account_names(&bundle.key.provider_type, &bundle.route, defaults)
                 .await
                 .with_context(|| {
                     format!("resolve dispatch accounts for key {}", bundle.key.key_id)
                 })?;
+            selected.retain(|name| {
+                if bundle.key.provider_type == PROVIDER_KIRO {
+                    replica.routing.kiro_accounts.contains_key(name)
+                } else {
+                    replica.routing.codex_accounts.contains_key(name)
+                }
+            });
             let entry = key_entry_from_bundle(
                 &bundle,
                 selected,
@@ -109,9 +129,14 @@ impl PostgresControlRepository {
         let kiro_rows = self
             .client
             .query(
-                "SELECT account_name, auth_json::text, updated_at_ms
-                 FROM llm_kiro_accounts
-                 WHERE updated_at_ms >= $1",
+                &format!(
+                    "SELECT account_name, auth_json::text, updated_at_ms
+                     FROM llm_kiro_accounts a
+                     WHERE updated_at_ms >= $1
+                       AND a.status = 'active'
+                       AND NOT {}",
+                    super::super::route_candidates::KIRO_DISABLED_SQL
+                ),
                 &[&since_ms],
             )
             .await
@@ -132,7 +157,7 @@ impl PostgresControlRepository {
             .query(
                 "SELECT account_name, auth_json::text, updated_at_ms
                  FROM llm_codex_accounts
-                 WHERE updated_at_ms >= $1",
+                 WHERE updated_at_ms >= $1 AND status = 'active'",
                 &[&since_ms],
             )
             .await
@@ -161,9 +186,14 @@ impl PostgresControlRepository {
             let rows = self
                 .client
                 .query(
-                    "SELECT account_name, auth_json::text, updated_at_ms
-                     FROM llm_kiro_accounts
-                     WHERE account_name = ANY($1)",
+                    &format!(
+                        "SELECT account_name, auth_json::text, updated_at_ms
+                         FROM llm_kiro_accounts a
+                         WHERE account_name = ANY($1)
+                           AND a.status = 'active'
+                           AND NOT {}",
+                        super::super::route_candidates::KIRO_DISABLED_SQL
+                    ),
                     &[&kiro_names],
                 )
                 .await
@@ -186,7 +216,7 @@ impl PostgresControlRepository {
                 .query(
                     "SELECT account_name, auth_json::text, updated_at_ms
                      FROM llm_codex_accounts
-                     WHERE account_name = ANY($1)",
+                     WHERE account_name = ANY($1) AND status = 'active'",
                     &[&codex_names],
                 )
                 .await
@@ -303,8 +333,15 @@ impl PostgresControlRepository {
     ) -> anyhow::Result<()> {
         let kiro_rows = self
             .client
-            .query("SELECT account_name, auth_json::text, updated_at_ms FROM llm_kiro_accounts", &[
-            ])
+            .query(
+                &format!(
+                    "SELECT account_name, auth_json::text, updated_at_ms
+                     FROM llm_kiro_accounts a
+                     WHERE a.status = 'active' AND NOT {}",
+                    super::super::route_candidates::KIRO_DISABLED_SQL
+                ),
+                &[],
+            )
             .await
             .context("load kiro auth plane")?;
         for row in kiro_rows {
@@ -321,7 +358,8 @@ impl PostgresControlRepository {
         let codex_rows = self
             .client
             .query(
-                "SELECT account_name, auth_json::text, updated_at_ms FROM llm_codex_accounts",
+                "SELECT account_name, auth_json::text, updated_at_ms
+                 FROM llm_codex_accounts WHERE status = 'active'",
                 &[],
             )
             .await

@@ -2382,7 +2382,7 @@ html.console-sidebar-collapsed {
 }
 
 .console-usage-table {
-  min-width: 1280px;
+  min-width: 1480px;
 }
 
 .console-usage-table thead {
@@ -2442,6 +2442,60 @@ html.console-sidebar-collapsed {
 .usage-error-summary {
   color: var(--destructive) !important;
   max-width: 260px !important;
+}
+
+.usage-cache-path {
+  display: grid;
+  gap: 4px;
+  max-width: 230px;
+}
+
+.usage-cache-path .console-pill {
+  justify-self: start;
+}
+
+.usage-cache-path strong {
+  font-size: 10px;
+  font-weight: 620;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.usage-cache-path > span:last-child {
+  color: var(--muted-foreground);
+  font-family: var(--font-mono);
+  font-size: 9px;
+}
+
+.usage-dispatch-passes {
+  display: grid;
+  gap: 6px;
+  margin: 10px 0;
+}
+
+.usage-dispatch-passes > div {
+  align-items: center;
+  background: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  display: grid;
+  gap: 8px;
+  grid-template-columns: 54px auto minmax(0, 1fr) auto;
+  padding: 7px 9px;
+}
+
+.usage-dispatch-passes strong {
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.usage-dispatch-passes b {
+  font-family: var(--font-mono);
+  font-size: 10px;
 }
 
 .usage-stream-state {

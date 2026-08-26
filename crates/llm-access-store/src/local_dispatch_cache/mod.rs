@@ -31,17 +31,17 @@ mod telemetry;
 
 pub(crate) use apply::stamp_key_runtime_policy;
 pub use backend::{AccountAuthRow, DispatchSource};
-use memory::{estimate_bytes, TokenAccessTracker};
+use memory::{estimate_memory, TokenAccessTracker};
 pub use replica::{
     AnthropicChannelEntry, CodexRoutingEntry, DispatchReplica, GroupEntry, KeyDispatchEntry,
     KeyRoutePolicy, KiroRoutingEntry, TokenEntry, TokenPlane,
 };
 use replica::{Tombstone, TombstoneKey};
-use telemetry::JobCounters;
 pub use telemetry::{
     DispatchAlgorithmSnapshot, DispatchCacheConfig, DispatchCacheStats, DispatchFillTrace,
-    DispatchJobSample, TokenApply,
+    DispatchJobSample, DispatchLayerStats, DispatchMemoryBreakdown, TokenApply,
 };
+use telemetry::{JobCounters, LayerCounters};
 
 // The repository can be rebuilt in the same process (notably in tests and
 // embedded workers). A replaceable handle avoids pinning the first runtime
@@ -76,14 +76,31 @@ pub struct LocalDispatchCache {
     needs_hydrate: AtomicBool,
     last_token_seen_ms: AtomicI64,
     last_hydrate_ms: AtomicU64,
+    peak_estimated_bytes: AtomicU64,
     auth_hits: AtomicU64,
     auth_misses: AtomicU64,
+    auth_lookup_total_us: AtomicU64,
+    auth_lookup_max_us: AtomicU64,
+    auth_lookup_last_us: AtomicU64,
     resolve_hits: AtomicU64,
     resolve_misses: AtomicU64,
+    resolve_samples: AtomicU64,
+    resolve_total_us: AtomicU64,
+    resolve_max_us: AtomicU64,
+    resolve_last_us: AtomicU64,
+    local_layer: LayerCounters,
+    valkey_layer: LayerCounters,
+    postgres_layer: LayerCounters,
     valkey_fills: AtomicU64,
     postgres_fills: AtomicU64,
     valkey_fill_ms: AtomicU64,
     postgres_fill_ms: AtomicU64,
+    valkey_fill_us: AtomicU64,
+    valkey_fill_max_us: AtomicU64,
+    valkey_fill_last_us: AtomicU64,
+    postgres_fill_us: AtomicU64,
+    postgres_fill_max_us: AtomicU64,
+    postgres_fill_last_us: AtomicU64,
     hydrates: AtomicU64,
     hydrate_skips: AtomicU64,
     last_hydrate_source: ArcSwap<Option<String>>,
@@ -126,14 +143,31 @@ impl LocalDispatchCache {
             needs_hydrate: AtomicBool::new(false),
             last_token_seen_ms: AtomicI64::new(0),
             last_hydrate_ms: AtomicU64::new(0),
+            peak_estimated_bytes: AtomicU64::new(0),
             auth_hits: AtomicU64::new(0),
             auth_misses: AtomicU64::new(0),
+            auth_lookup_total_us: AtomicU64::new(0),
+            auth_lookup_max_us: AtomicU64::new(0),
+            auth_lookup_last_us: AtomicU64::new(0),
             resolve_hits: AtomicU64::new(0),
             resolve_misses: AtomicU64::new(0),
+            resolve_samples: AtomicU64::new(0),
+            resolve_total_us: AtomicU64::new(0),
+            resolve_max_us: AtomicU64::new(0),
+            resolve_last_us: AtomicU64::new(0),
+            local_layer: LayerCounters::new("local_memory"),
+            valkey_layer: LayerCounters::new("valkey"),
+            postgres_layer: LayerCounters::new("postgres"),
             valkey_fills: AtomicU64::new(0),
             postgres_fills: AtomicU64::new(0),
             valkey_fill_ms: AtomicU64::new(0),
             postgres_fill_ms: AtomicU64::new(0),
+            valkey_fill_us: AtomicU64::new(0),
+            valkey_fill_max_us: AtomicU64::new(0),
+            valkey_fill_last_us: AtomicU64::new(0),
+            postgres_fill_us: AtomicU64::new(0),
+            postgres_fill_max_us: AtomicU64::new(0),
+            postgres_fill_last_us: AtomicU64::new(0),
             hydrates: AtomicU64::new(0),
             hydrate_skips: AtomicU64::new(0),
             last_hydrate_source: ArcSwap::from_pointee(None),
@@ -199,12 +233,18 @@ impl LocalDispatchCache {
         }
     }
 
-    pub(crate) fn note_auth_hit(&self) {
-        self.auth_hits.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn note_auth_miss(&self) {
-        self.auth_misses.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn note_auth(&self, hit: bool, elapsed_us: u64) {
+        if hit {
+            self.auth_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.auth_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        self.auth_lookup_total_us
+            .fetch_add(elapsed_us, Ordering::Relaxed);
+        self.auth_lookup_max_us
+            .fetch_max(elapsed_us, Ordering::Relaxed);
+        self.auth_lookup_last_us
+            .store(elapsed_us, Ordering::Relaxed);
     }
 
     pub(crate) fn note_resolve_hit(&self) {
@@ -215,14 +255,41 @@ impl LocalDispatchCache {
         self.resolve_misses.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn note_valkey_fill(&self, ms: u64) {
-        self.valkey_fills.fetch_add(1, Ordering::Relaxed);
-        self.valkey_fill_ms.fetch_add(ms, Ordering::Relaxed);
+    pub(crate) fn note_resolve_trace(
+        &self,
+        layers: &[llm_access_core::store::DispatchLayerSample],
+        terminal_layer: &str,
+        total_us: u64,
+    ) {
+        self.resolve_samples.fetch_add(1, Ordering::Relaxed);
+        self.resolve_total_us.fetch_add(total_us, Ordering::Relaxed);
+        self.resolve_max_us.fetch_max(total_us, Ordering::Relaxed);
+        self.resolve_last_us.store(total_us, Ordering::Relaxed);
+        for layer in layers {
+            match layer.layer.as_str() {
+                "local_memory" => self.local_layer.note(layer, terminal_layer),
+                "valkey" => self.valkey_layer.note(layer, terminal_layer),
+                "postgres" => self.postgres_layer.note(layer, terminal_layer),
+                _ => {},
+            }
+        }
     }
 
-    pub(crate) fn note_postgres_fill(&self, ms: u64) {
+    pub(crate) fn note_valkey_fill(&self, us: u64) {
+        self.valkey_fills.fetch_add(1, Ordering::Relaxed);
+        self.valkey_fill_ms.fetch_add(us / 1_000, Ordering::Relaxed);
+        self.valkey_fill_us.fetch_add(us, Ordering::Relaxed);
+        self.valkey_fill_max_us.fetch_max(us, Ordering::Relaxed);
+        self.valkey_fill_last_us.store(us, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_postgres_fill(&self, us: u64) {
         self.postgres_fills.fetch_add(1, Ordering::Relaxed);
-        self.postgres_fill_ms.fetch_add(ms, Ordering::Relaxed);
+        self.postgres_fill_ms
+            .fetch_add(us / 1_000, Ordering::Relaxed);
+        self.postgres_fill_us.fetch_add(us, Ordering::Relaxed);
+        self.postgres_fill_max_us.fetch_max(us, Ordering::Relaxed);
+        self.postgres_fill_last_us.store(us, Ordering::Relaxed);
     }
 
     pub(crate) fn note_inventory(&self, layer: &str) {
@@ -402,6 +469,17 @@ impl LocalDispatchCache {
     pub fn stats(&self) -> DispatchCacheStats {
         let replica = self.replica.load();
         let now_ms = unix_ms();
+        let memory = estimate_memory(&replica);
+        let estimated_bytes = memory.total_bytes();
+        self.peak_estimated_bytes
+            .fetch_max(estimated_bytes, Ordering::Relaxed);
+        let auth_samples = self
+            .auth_hits
+            .load(Ordering::Relaxed)
+            .saturating_add(self.auth_misses.load(Ordering::Relaxed));
+        let auth_lookup_total_us = self.auth_lookup_total_us.load(Ordering::Relaxed);
+        let resolve_samples = self.resolve_samples.load(Ordering::Relaxed);
+        let resolve_total_us = self.resolve_total_us.load(Ordering::Relaxed);
         DispatchCacheStats {
             ready: self.ready(),
             hydrated: self.hydrated(),
@@ -434,16 +512,37 @@ impl LocalDispatchCache {
                 .filter(|channel| channel.routing_error.is_some())
                 .count() as u64,
             last_hydrate_error: (**self.last_hydrate_error.load()).clone(),
-            estimated_bytes: estimate_bytes(&replica),
+            estimated_bytes,
+            peak_estimated_bytes: self.peak_estimated_bytes.load(Ordering::Relaxed),
             max_bytes: self.max_bytes.load(Ordering::Acquire),
+            memory,
             auth_hits: self.auth_hits.load(Ordering::Relaxed),
             auth_misses: self.auth_misses.load(Ordering::Relaxed),
+            auth_lookup_total_us,
+            auth_lookup_avg_us: auth_lookup_total_us.checked_div(auth_samples).unwrap_or(0),
+            auth_lookup_max_us: self.auth_lookup_max_us.load(Ordering::Relaxed),
+            auth_lookup_last_us: self.auth_lookup_last_us.load(Ordering::Relaxed),
             resolve_hits: self.resolve_hits.load(Ordering::Relaxed),
             resolve_misses: self.resolve_misses.load(Ordering::Relaxed),
+            resolve_total_us,
+            resolve_avg_us: resolve_total_us.checked_div(resolve_samples).unwrap_or(0),
+            resolve_max_us: self.resolve_max_us.load(Ordering::Relaxed),
+            resolve_last_us: self.resolve_last_us.load(Ordering::Relaxed),
+            resolve_layers: vec![
+                self.local_layer.sample(),
+                self.valkey_layer.sample(),
+                self.postgres_layer.sample(),
+            ],
             valkey_fills: self.valkey_fills.load(Ordering::Relaxed),
             postgres_fills: self.postgres_fills.load(Ordering::Relaxed),
             valkey_fill_ms: self.valkey_fill_ms.load(Ordering::Relaxed),
+            valkey_fill_us: self.valkey_fill_us.load(Ordering::Relaxed),
+            valkey_fill_max_us: self.valkey_fill_max_us.load(Ordering::Relaxed),
+            valkey_fill_last_us: self.valkey_fill_last_us.load(Ordering::Relaxed),
             postgres_fill_ms: self.postgres_fill_ms.load(Ordering::Relaxed),
+            postgres_fill_us: self.postgres_fill_us.load(Ordering::Relaxed),
+            postgres_fill_max_us: self.postgres_fill_max_us.load(Ordering::Relaxed),
+            postgres_fill_last_us: self.postgres_fill_last_us.load(Ordering::Relaxed),
             hydrates: self.hydrates.load(Ordering::Relaxed),
             hydrate_skips: self.hydrate_skips.load(Ordering::Relaxed),
             last_hydrate_source: (**self.last_hydrate_source.load()).clone(),

@@ -871,12 +871,17 @@ impl ControlStore for PostgresControlRepository {
     ) -> anyhow::Result<Option<AuthenticatedKey>> {
         let hash = hash_bearer_secret(secret);
         if let Some(cache) = self.local_dispatch() {
+            let lookup_started = Instant::now();
             if let Some(key) = cache.authenticate(&hash) {
-                cache.note_auth_hit();
+                cache.note_auth(
+                    true,
+                    lookup_started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+                );
                 return Ok(Some(key));
             }
-            cache.note_auth_miss();
-            self.lazy_fill_dispatch_key(cache, &hash).await?;
+            let lookup_us = lookup_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            cache.note_auth(false, lookup_us);
+            self.lazy_fill_dispatch_key(cache, &hash, lookup_us).await?;
             if let Some(key) = cache.authenticate(&hash) {
                 return Ok(Some(key));
             }

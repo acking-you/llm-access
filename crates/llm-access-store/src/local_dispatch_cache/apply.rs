@@ -14,6 +14,14 @@ use crate::records::RuntimeConfigRecord;
 impl LocalDispatchCache {
     /// Push a token+routing-field update from `save_*_auth_update`.
     pub fn apply_token_update(&self, update: TokenApply) {
+        if update.status != llm_access_core::store::KEY_STATUS_ACTIVE
+            || (super::replica::provider_is_kiro(update.provider)
+                && kiro_auth_disabled(&update.auth_json))
+        {
+            self.apply_account_delete(update.provider, &update.account_name, update.updated_at_ms);
+            self.advance_last_token_seen_ms(update.updated_at_ms);
+            return;
+        }
         self.touch_tokens(update.provider, std::slice::from_ref(&update.account_name));
         let auth_json: std::sync::Arc<str> = update.auth_json.into();
         let mut route_missing = false;
@@ -171,9 +179,15 @@ impl LocalDispatchCache {
     pub fn apply_lazy_slice(
         &self,
         key: KeyDispatchEntry,
-        kiro: Vec<(KiroRoutingEntry, Option<TokenEntry>)>,
-        codex: Vec<(CodexRoutingEntry, Option<TokenEntry>)>,
+        mut kiro: Vec<(KiroRoutingEntry, Option<TokenEntry>)>,
+        mut codex: Vec<(CodexRoutingEntry, Option<TokenEntry>)>,
     ) {
+        // A stale shared-cache payload may predate an account disable. Enforce
+        // the same hard boundary at the final in-process publication point.
+        kiro.retain(|(entry, _)| {
+            entry.status == llm_access_core::store::KEY_STATUS_ACTIVE && !entry.disabled
+        });
+        codex.retain(|(entry, _)| entry.status == llm_access_core::store::KEY_STATUS_ACTIVE);
         let kiro_tokens = kiro
             .iter()
             .filter(|(_, token)| token.is_some())
@@ -211,6 +225,14 @@ impl LocalDispatchCache {
         mut entry: KiroRoutingEntry,
         mut token: Option<TokenEntry>,
     ) {
+        if entry.status != llm_access_core::store::KEY_STATUS_ACTIVE || entry.disabled {
+            self.apply_account_delete(
+                llm_access_core::store::PROVIDER_KIRO,
+                &entry.account_name,
+                entry.account_updated_at_ms,
+            );
+            return;
+        }
         if token.is_some() {
             self.touch_tokens(
                 llm_access_core::store::PROVIDER_KIRO,
@@ -232,6 +254,14 @@ impl LocalDispatchCache {
         mut entry: CodexRoutingEntry,
         mut token: Option<TokenEntry>,
     ) {
+        if entry.status != llm_access_core::store::KEY_STATUS_ACTIVE {
+            self.apply_account_delete(
+                llm_access_core::store::PROVIDER_CODEX,
+                &entry.account_name,
+                entry.account_updated_at_ms,
+            );
+            return;
+        }
         if token.is_some() {
             self.touch_tokens(
                 llm_access_core::store::PROVIDER_CODEX,
@@ -494,6 +524,13 @@ impl LocalDispatchCache {
         });
         self.advance_last_token_seen_ms(newest);
     }
+}
+
+fn kiro_auth_disabled(auth_json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(auth_json)
+        .ok()
+        .and_then(|value| value.get("disabled").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
 }
 
 fn newest_token_ms(plane: &TokenPlane) -> i64 {

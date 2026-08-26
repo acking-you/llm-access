@@ -43,7 +43,7 @@ const CODEX_REFRESH_TOKEN_SQL: &str = "COALESCE(
 const CODEX_CANDIDATE_COLUMNS: &str = "account_name, installation_id::text, account_id, status,
                     settings_json::text, last_refresh_at_ms, last_error";
 
-const KIRO_DISABLED_SQL: &str = "CASE
+pub(super) const KIRO_DISABLED_SQL: &str = "CASE
                         WHEN jsonb_typeof(a.auth_json -> 'disabled') = 'boolean'
                         THEN (a.auth_json ->> 'disabled')::boolean
                         ELSE FALSE

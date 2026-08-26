@@ -4,6 +4,7 @@ import type { JsonObject } from "../model";
 import {
   compactNumber,
   formatBytes,
+  formatMicroseconds,
   formatTime,
   listAt,
   numberValue,
@@ -225,6 +226,23 @@ function DispatchCachePanel(props: { payload: JsonObject; loading: boolean; onRe
   const bytes = numberValue(stats.estimated_bytes);
   const cap = numberValue(stats.max_bytes);
   const pct = cap > 0 ? (bytes / cap) * 100 : 0;
+  const peakBytes = numberValue(stats.peak_estimated_bytes);
+  const peakPct = cap > 0 ? (peakBytes / cap) * 100 : 0;
+  const memory = (stats.memory as JsonObject | undefined) ?? {};
+  const memoryRows: JsonObject[] = [
+    ["Token / auth JSON", "token_bytes"],
+    ["Key 路由对象", "key_bytes"],
+    ["Key hash 索引", "key_hash_index_bytes"],
+    ["Kiro 账号视图", "kiro_account_bytes"],
+    ["Codex 账号视图", "codex_account_bytes"],
+    ["账号组", "group_bytes"],
+    ["Anthropic channels", "anthropic_channel_bytes"],
+    ["Tombstones", "tombstone_bytes"],
+    ["Runtime config", "runtime_bytes"],
+    ["Codex rate limit", "codex_rate_limit_bytes"],
+    ["Replica 固定结构", "base_bytes"],
+  ].map(([label, key]) => ({ label, bytes: numberValue(memory[key]) }));
+  const resolveLayers = listAt(stats, "resolve_layers");
   const postgresInventory = numberValue(stats.inventory_lists_postgres);
   const attached = props.payload.attached !== false && Boolean(text(stats.algorithm, ""));
   const [budgetMiB, setBudgetMiB] = useState("");
@@ -267,10 +285,12 @@ function DispatchCachePanel(props: { payload: JsonObject; loading: boolean; onRe
       <StatStrip
         loading={props.loading}
         items={[
-          { label: "工作集", value: formatBytes(bytes), hint: `of ${formatBytes(cap)}`, tone: pct > 85 ? "warning" : "info" },
+          { label: "缓存估算内存", value: formatBytes(bytes), hint: `${pct.toFixed(1)}% of budget`, tone: pct > 85 ? "warning" : "info" },
+          { label: "内存预算", value: formatBytes(cap), hint: `剩余 ${formatBytes(Math.max(0, cap - bytes))}` },
+          { label: "工作集峰值", value: formatBytes(peakBytes), hint: `${peakPct.toFixed(1)}% of budget`, tone: peakPct > 85 ? "warning" : "neutral" },
           { label: "Memory 命中", value: compactNumber(stats.auth_hits), hint: `${compactNumber(stats.auth_misses)} miss` },
-          { label: "Valkey fill", value: compactNumber(stats.valkey_fills), hint: `${compactNumber(stats.valkey_fill_ms)} ms` },
-          { label: "Postgres fill", value: compactNumber(stats.postgres_fills), hint: `${compactNumber(stats.postgres_fill_ms)} ms`, tone: numberValue(stats.postgres_fills) > 0 ? "warning" : "success" },
+          { label: "Valkey fill", value: compactNumber(stats.valkey_fills), hint: `avg ${formatMicroseconds(numberValue(stats.valkey_fill_us) / Math.max(1, numberValue(stats.valkey_fills)))}` },
+          { label: "Postgres fill", value: compactNumber(stats.postgres_fills), hint: `avg ${formatMicroseconds(numberValue(stats.postgres_fill_us) / Math.max(1, numberValue(stats.postgres_fills)))}`, tone: numberValue(stats.postgres_fills) > 0 ? "warning" : "success" },
           { label: "Hydrate", value: compactNumber(stats.hydrates), hint: `${text(stats.last_hydrate_source, "idle")} · ${compactNumber(stats.hydrate_skips)} skip` },
           { label: "淘汰", value: compactNumber(stats.evictions), hint: text(stats.last_eviction_reason, "—") },
           { label: "Inventory PG", value: compactNumber(postgresInventory), hint: `${compactNumber(stats.inventory_lists_local)} local / ${compactNumber(stats.inventory_lists_valkey)} valkey`, tone: postgresInventory > 0 ? "warning" : "success" },
@@ -285,16 +305,35 @@ function DispatchCachePanel(props: { payload: JsonObject; loading: boolean; onRe
           </div>
           <ProgressBar value={pct} tone={pct > 85 ? "warning" : "info"} />
         </div>
+        <div>
+          <div className="console-progress-label">
+            <span>工作集峰值</span>
+            <strong>{peakPct.toFixed(1)}%</strong>
+          </div>
+          <ProgressBar value={peakPct} tone={peakPct > 85 ? "warning" : "neutral"} />
+        </div>
       </div>
       <div className="console-dashboard-grid" style={{ marginTop: 16 }}>
         <Panel title="查询层" meta={<span>上次穿透 {text(stats.last_fill_layer, "local_memory")}</span>}>
           <KeyValueGrid
             items={[
               { label: "Auth hit / miss", value: `${compactNumber(stats.auth_hits)} / ${compactNumber(stats.auth_misses)}` },
+              { label: "Auth lookup avg / max / last", value: `${formatMicroseconds(stats.auth_lookup_avg_us)} / ${formatMicroseconds(stats.auth_lookup_max_us)} / ${formatMicroseconds(stats.auth_lookup_last_us)}` },
               { label: "Resolve hit / miss", value: `${compactNumber(stats.resolve_hits)} / ${compactNumber(stats.resolve_misses)}` },
-              { label: "Valkey fill", value: `${compactNumber(stats.valkey_fills)} · ${compactNumber(stats.valkey_fill_ms)} ms`, tone: numberValue(stats.valkey_fills) > 0 ? "info" : "neutral" },
-              { label: "Postgres fill", value: `${compactNumber(stats.postgres_fills)} · ${compactNumber(stats.postgres_fill_ms)} ms`, tone: numberValue(stats.postgres_fills) > 0 ? "warning" : "success" },
+              { label: "Resolve avg / max / last", value: `${formatMicroseconds(stats.resolve_avg_us)} / ${formatMicroseconds(stats.resolve_max_us)} / ${formatMicroseconds(stats.resolve_last_us)}` },
+              { label: "Valkey fill", value: `${compactNumber(stats.valkey_fills)} · avg ${formatMicroseconds(numberValue(stats.valkey_fill_us) / Math.max(1, numberValue(stats.valkey_fills)))} · max ${formatMicroseconds(stats.valkey_fill_max_us)}`, tone: numberValue(stats.valkey_fills) > 0 ? "info" : "neutral" },
+              { label: "Postgres fill", value: `${compactNumber(stats.postgres_fills)} · avg ${formatMicroseconds(numberValue(stats.postgres_fill_us) / Math.max(1, numberValue(stats.postgres_fills)))} · max ${formatMicroseconds(stats.postgres_fill_max_us)}`, tone: numberValue(stats.postgres_fills) > 0 ? "warning" : "success" },
               { label: "上次 fill", value: formatTime(stats.last_fill_at_ms) },
+            ]}
+          />
+        </Panel>
+        <Panel title="内存构成" meta={<span>与 LRU 预算使用同一估算口径</span>}>
+          <DataTable
+            rows={memoryRows}
+            columns={[
+              { key: "label", label: "对象", className: "strong" },
+              { key: "bytes", label: "估算占用", render: (row) => formatBytes(row.bytes) },
+              { key: "share", label: "占当前工作集", render: (row) => `${bytes > 0 ? (numberValue(row.bytes) / bytes * 100).toFixed(1) : "0.0"}%` },
             ]}
           />
         </Panel>
@@ -311,6 +350,23 @@ function DispatchCachePanel(props: { payload: JsonObject; loading: boolean; onRe
           />
         </Panel>
       </div>
+      <Panel title="请求穿透层指标" meta={<span>每次 resolve 的逐层访问；terminal 表示请求最终在哪一层得到可用数据</span>}>
+        <DataTable
+          rows={resolveLayers}
+          columns={[
+            { key: "layer", label: "层", className: "strong", render: (row) => text(row.layer) === "local_memory" ? "本地内存" : text(row.layer) === "postgres" ? "PostgreSQL" : text(row.layer) },
+            { key: "visits", label: "访问", render: (row) => compactNumber(row.visits) },
+            { key: "hits", label: "Hit", render: (row) => compactNumber(row.hits) },
+            { key: "misses", label: "Miss", render: (row) => compactNumber(row.misses) },
+            { key: "terminal_hits", label: "终止于此", render: (row) => compactNumber(row.terminal_hits) },
+            { key: "avg_us", label: "平均", render: (row) => formatMicroseconds(row.avg_us) },
+            { key: "max_us", label: "最大", render: (row) => formatMicroseconds(row.max_us) },
+            { key: "last_us", label: "最近", render: (row) => formatMicroseconds(row.last_us) },
+          ]}
+          emptyTitle="还没有请求穿透样本"
+          emptyDescription="新请求完成候选解析后会按层累计。"
+        />
+      </Panel>
       <Panel title="后台任务" meta={<span>catch-up 2min / token dirty ZSET 15s（每个账号一条）/ token scan 15min / valkey SET。稳态 last_hydrate_source 应为 skipped 或 mirror</span>}>
         <DataTable
           rows={jobs}

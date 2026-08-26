@@ -43,7 +43,9 @@ impl PostgresControlRepository {
         };
         match self.load_local_kiro_account_apply(name).await {
             Ok(Some((entry, token))) => cache.apply_kiro_account_upsert(entry, token),
-            Ok(None) => cache.notify_hydrate(),
+            Ok(None) => {
+                cache.apply_account_delete(core_store::PROVIDER_KIRO, name, super::now_ms())
+            },
             Err(err) => {
                 tracing::warn!(account = %name, error = %err, "local dispatch kiro apply failed");
                 cache.notify_hydrate();
@@ -57,7 +59,9 @@ impl PostgresControlRepository {
         };
         match self.load_local_codex_account_apply(name).await {
             Ok(Some((entry, token))) => cache.apply_codex_account_upsert(entry, token),
-            Ok(None) => cache.notify_hydrate(),
+            Ok(None) => {
+                cache.apply_account_delete(core_store::PROVIDER_CODEX, name, super::now_ms())
+            },
             Err(err) => {
                 tracing::warn!(account = %name, error = %err, "local dispatch codex apply failed");
                 cache.notify_hydrate();
@@ -125,6 +129,9 @@ impl PostgresControlRepository {
         else {
             return Ok(None);
         };
+        if row.status != core_store::KEY_STATUS_ACTIVE || row.disabled {
+            return Ok(None);
+        }
         let status = self.get_kiro_cached_status_parts_row(name).await?;
         let proxy_context = self
             .load_provider_proxy_resolution_context(core_store::PROVIDER_KIRO)
@@ -164,6 +171,9 @@ impl PostgresControlRepository {
         else {
             return Ok(None);
         };
+        if row.status != core_store::KEY_STATUS_ACTIVE {
+            return Ok(None);
+        }
         let proxy_context = self
             .load_provider_proxy_resolution_context(core_store::PROVIDER_CODEX)
             .await?;
