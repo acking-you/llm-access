@@ -852,8 +852,13 @@ impl ProviderRouteStore for PostgresControlRepository {
                 account_id: record.account_id.clone(),
             });
         }
-        self.invalidate_account_cache(core_store::PROVIDER_KIRO, &record.account_name)
-            .await;
+        self.write_through_account_auth(
+            core_store::PROVIDER_KIRO,
+            &record.account_name,
+            &record.auth_json,
+            record.updated_at_ms,
+        )
+        .await;
         Ok(())
     }
 
@@ -890,8 +895,13 @@ impl ProviderRouteStore for PostgresControlRepository {
             principal_ids.push(principal_id);
         }
         self.invalidate_codex_principal_cache(&principal_ids).await;
-        self.invalidate_account_cache(core_store::PROVIDER_CODEX, &record.account_name)
-            .await;
+        self.write_through_account_auth(
+            core_store::PROVIDER_CODEX,
+            &record.account_name,
+            &record.auth_json,
+            record.updated_at_ms,
+        )
+        .await;
         Ok(())
     }
 

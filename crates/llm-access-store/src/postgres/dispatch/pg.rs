@@ -94,6 +94,8 @@ impl PostgresControlRepository {
         Ok(replica)
     }
 
+    /// Cold path used only when Valkey is not configured. Prefer
+    /// `load_dispatch_token_delta_from_valkey`.
     pub(super) async fn load_dispatch_token_delta(
         &self,
         since_ms: i64,
@@ -140,6 +142,61 @@ impl PostgresControlRepository {
                 apply_seq: 0,
                 last_access_ms: 0,
             });
+        }
+        Ok(plane)
+    }
+
+    pub(super) async fn load_dispatch_token_delta_for_names(
+        &self,
+        kiro_names: &[String],
+        codex_names: &[String],
+    ) -> anyhow::Result<TokenPlane> {
+        let mut plane = TokenPlane::default();
+        if !kiro_names.is_empty() {
+            let rows = self
+                .client
+                .query(
+                    "SELECT account_name, auth_json::text, updated_at_ms
+                     FROM llm_kiro_accounts
+                     WHERE account_name = ANY($1)",
+                    &[&kiro_names],
+                )
+                .await
+                .context("load kiro token delta by names")?;
+            for row in rows {
+                let name: String = row.get("account_name");
+                plane.kiro_auth.insert(name, TokenEntry {
+                    auth_json: row
+                        .get::<_, Option<String>>("auth_json")
+                        .unwrap_or_default(),
+                    updated_at_ms: row.get("updated_at_ms"),
+                    apply_seq: 0,
+                    last_access_ms: 0,
+                });
+            }
+        }
+        if !codex_names.is_empty() {
+            let rows = self
+                .client
+                .query(
+                    "SELECT account_name, auth_json::text, updated_at_ms
+                     FROM llm_codex_accounts
+                     WHERE account_name = ANY($1)",
+                    &[&codex_names],
+                )
+                .await
+                .context("load codex token delta by names")?;
+            for row in rows {
+                let name: String = row.get("account_name");
+                plane.codex_auth.insert(name, TokenEntry {
+                    auth_json: row
+                        .get::<_, Option<String>>("auth_json")
+                        .unwrap_or_default(),
+                    updated_at_ms: row.get("updated_at_ms"),
+                    apply_seq: 0,
+                    last_access_ms: 0,
+                });
+            }
         }
         Ok(plane)
     }

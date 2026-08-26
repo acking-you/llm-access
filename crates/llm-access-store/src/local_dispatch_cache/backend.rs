@@ -51,8 +51,12 @@ pub trait DispatchSource: Send + Sync {
         account: &str,
     ) -> Result<Option<AccountAuthRow>>;
     /// Incremental token rows with `updated_at_ms > since_ms`.
+    ///
+    /// Prefers the Valkey dirty ZSET (one member per account name) plus MGET
+    /// of `acct:auth`. Postgres is only the no-Valkey path, or a point GET
+    /// for MGET misses.
     async fn load_token_delta(&self, since_ms: i64) -> Result<TokenPlane>;
-    /// Full token plane used by the 5-minute scan.
+    /// Full token plane used by the 15-minute scan.
     async fn load_token_plane(&self) -> Result<TokenPlane>;
     /// Best-effort Valkey SET of the current replica. Never INCR.
     async fn mirror_replica(&self, replica: &DispatchReplica) -> Result<()>;

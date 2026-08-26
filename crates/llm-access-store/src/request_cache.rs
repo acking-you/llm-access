@@ -20,6 +20,10 @@ const RUNTIME_CONFIG_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const REQUEST_SNAPSHOT_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const ACCOUNT_VIEW_TTL: Duration = Duration::from_secs(4 * 60 * 60);
 const ACCOUNT_AUTH_TTL: Duration = Duration::from_secs(4 * 60 * 60);
+/// One ZSET member per `{provider}:{account_name}`. ZADD updates the score
+/// in place, so a name never accumulates duplicate dirty entries. The cap is
+/// a safety rail above the live account set, not a history of updates.
+const TOKEN_DIRTY_MAX_MEMBERS: usize = 4096;
 const ACCOUNT_PRINCIPAL_TTL: Duration = Duration::from_secs(4 * 60 * 60);
 const CODEX_STATUS_TTL: Duration = Duration::from_secs(4 * 60 * 60);
 const PROXY_METADATA_TTL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -331,6 +335,41 @@ const fn default_kiro_channel_rpm_limit() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct CachedAccountAuth {
     pub auth_json: String,
+    /// Postgres `updated_at_ms`. Defaulted so Valkey payloads written before
+    /// write-through still decode.
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+/// One account in `{prefix}:dispatch:token-dirty`. Member is unique per name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TokenDirtyEntry {
+    pub provider: String,
+    pub account_name: String,
+    pub updated_at_ms: i64,
+}
+
+/// ZSET member for one account. Re-ZADD of the same name only updates score.
+pub(crate) fn token_dirty_member(provider: &str, account_name: &str) -> String {
+    format!("{provider}:{account_name}")
+}
+
+pub(crate) fn parse_token_dirty_member(member: &str) -> Option<(&str, &str)> {
+    let (provider, account_name) = member.split_once(':')?;
+    if provider.is_empty() || account_name.is_empty() {
+        None
+    } else {
+        Some((provider, account_name))
+    }
+}
+
+/// Inclusive stop rank for `ZREMRANGEBYRANK` when cardinality exceeds `max`.
+pub(crate) fn token_dirty_trim_stop_rank(card: usize, max: usize) -> Option<isize> {
+    if card <= max {
+        None
+    } else {
+        Some((card - max - 1) as isize)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -600,6 +639,10 @@ impl RequestCache {
 
     pub(crate) fn dispatch_inventory_key(&self, provider: &str) -> String {
         format!("{}:dispatch:inventory:{provider}", self.key_prefix)
+    }
+
+    pub(crate) fn token_dirty_key(&self) -> String {
+        format!("{}:dispatch:token-dirty", self.key_prefix)
     }
 
     pub(crate) fn dispatch_inventory_ttl(&self) -> Duration {
@@ -918,6 +961,90 @@ impl RequestCache {
             .with_context(|| format!("redis INCR `{key}`"))
     }
 
+    /// Mark one account dirty. Same member is reused so a name cannot stack
+    /// duplicate entries; only the latest `updated_at_ms` score is kept.
+    pub(crate) async fn note_token_dirty(
+        &self,
+        provider: &str,
+        account_name: &str,
+        updated_at_ms: i64,
+    ) -> anyhow::Result<()> {
+        let key = self.token_dirty_key();
+        let member = token_dirty_member(provider, account_name);
+        let ttl_seconds = duration_to_redis_secs(ACCOUNT_AUTH_TTL);
+        let mut conn = self.connection().await?;
+        let card: i64 = redis::pipe()
+            .cmd("ZADD")
+            .arg(&key)
+            .arg(updated_at_ms)
+            .arg(&member)
+            .ignore()
+            .cmd("EXPIRE")
+            .arg(&key)
+            .arg(ttl_seconds)
+            .ignore()
+            .cmd("ZCARD")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .with_context(|| format!("redis ZADD `{key}`"))?;
+        if let Some(stop) =
+            token_dirty_trim_stop_rank(card.max(0) as usize, TOKEN_DIRTY_MAX_MEMBERS)
+        {
+            let _: i64 = redis::cmd("ZREMRANGEBYRANK")
+                .arg(&key)
+                .arg(0)
+                .arg(stop)
+                .query_async(&mut conn)
+                .await
+                .with_context(|| format!("redis ZREMRANGEBYRANK `{key}`"))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn list_token_dirty_since(
+        &self,
+        since_ms: i64,
+    ) -> anyhow::Result<Vec<TokenDirtyEntry>> {
+        let key = self.token_dirty_key();
+        let min = if since_ms <= 0 { "-inf".to_string() } else { format!("({since_ms}") };
+        let mut conn = self.connection().await?;
+        let rows: Vec<(String, f64)> = redis::cmd("ZRANGEBYSCORE")
+            .arg(&key)
+            .arg(min)
+            .arg("+inf")
+            .arg("WITHSCORES")
+            .query_async(&mut conn)
+            .await
+            .with_context(|| format!("redis ZRANGEBYSCORE `{key}`"))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(member, score)| {
+                let (provider, account_name) = parse_token_dirty_member(&member)?;
+                Some(TokenDirtyEntry {
+                    provider: provider.to_string(),
+                    account_name: account_name.to_string(),
+                    updated_at_ms: score as i64,
+                })
+            })
+            .collect())
+    }
+
+    pub(crate) async fn remove_token_dirty(
+        &self,
+        provider: &str,
+        account_name: &str,
+    ) -> anyhow::Result<()> {
+        let key = self.token_dirty_key();
+        let member = token_dirty_member(provider, account_name);
+        let mut conn = self.connection().await?;
+        let _: usize = conn
+            .zrem(&key, member)
+            .await
+            .with_context(|| format!("redis ZREM `{key}`"))?;
+        Ok(())
+    }
+
     #[cfg(feature = "duckdb-runtime")]
     pub(crate) fn get_json_blocking<T>(&self, key: &str) -> anyhow::Result<Option<T>>
     where
@@ -1163,6 +1290,7 @@ mod tests {
             cache.dispatch_generation_key("kiro"),
             "llma:test:gen:dispatch:kiro".to_string()
         );
+        assert_eq!(cache.token_dirty_key(), "llma:test:dispatch:token-dirty".to_string());
         assert_eq!(
             cache.anthropic_upstream_channels_key("edge-a"),
             "llma:test:anthropic-upstream:scope:edge-a:channels".to_string()
@@ -1311,5 +1439,36 @@ mod tests {
             serde_json::from_str(&json).expect("deserialize codex status payload");
 
         assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn token_dirty_member_is_unique_per_account_name() {
+        assert_eq!(
+            super::token_dirty_member("kiro", "acct-1"),
+            super::token_dirty_member("kiro", "acct-1")
+        );
+        assert_ne!(
+            super::token_dirty_member("kiro", "acct-1"),
+            super::token_dirty_member("kiro", "acct-2")
+        );
+        assert_eq!(super::parse_token_dirty_member("kiro:acct-1"), Some(("kiro", "acct-1")));
+        assert_eq!(
+            super::parse_token_dirty_member("codex:user:with:colons"),
+            Some(("codex", "user:with:colons"))
+        );
+        assert_eq!(super::token_dirty_trim_stop_rank(362, 4096), None);
+        assert_eq!(super::token_dirty_trim_stop_rank(4096, 4096), None);
+        assert_eq!(super::token_dirty_trim_stop_rank(4097, 4096), Some(0));
+        assert_eq!(super::token_dirty_trim_stop_rank(5000, 4096), Some(903));
+    }
+
+    #[test]
+    fn cached_account_auth_defaults_legacy_updated_at_ms() {
+        let decoded: super::CachedAccountAuth = serde_json::from_value(serde_json::json!({
+            "auth_json": "{\"accessToken\":\"x\"}"
+        }))
+        .expect("decode legacy auth");
+        assert_eq!(decoded.updated_at_ms, 0);
+        assert_eq!(decoded.auth_json, "{\"accessToken\":\"x\"}");
     }
 }

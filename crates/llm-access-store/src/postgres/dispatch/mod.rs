@@ -3,7 +3,8 @@
 //! Request path: in-process replica, lazy-filled from Valkey then a Postgres
 //! key slice. Background actor: skip when Valkey generation is unchanged,
 //! otherwise catch up from Valkey and only scan Postgres when the shared plane
-//! is cold. Refresh inventory uses the same Valkey keys.
+//! is cold. Token catch-up reads the dirty ZSET (one member per account) then
+//! MGET `acct:auth`. Refresh inventory uses the same Valkey keys.
 
 mod convert;
 mod lazy;

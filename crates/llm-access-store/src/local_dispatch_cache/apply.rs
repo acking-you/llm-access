@@ -73,6 +73,7 @@ impl LocalDispatchCache {
             }
             super::replica::merge_delta_tokens(replica, delta);
         });
+        self.advance_last_token_seen_ms(update.updated_at_ms);
     }
 
     /// Patch Kiro cached balance/status using the status-cache clock.
@@ -479,6 +480,7 @@ impl LocalDispatchCache {
     /// Full-scan token plane: merge incoming, drop PG-missing rows without
     /// local seq.
     pub fn apply_token_full_scan(&self, incoming: TokenPlane) {
+        let newest = newest_token_ms(&incoming);
         self.rcu(|replica| {
             let incoming_kiro: Vec<String> = incoming.kiro_auth.keys().cloned().collect();
             let incoming_codex: Vec<String> = incoming.codex_auth.keys().cloned().collect();
@@ -496,6 +498,7 @@ impl LocalDispatchCache {
                     || entry.apply_seq > 0
             });
         });
+        self.advance_last_token_seen_ms(newest);
     }
 
     /// Merge a full hydrate snapshot.
@@ -520,14 +523,38 @@ impl LocalDispatchCache {
             now.saturating_sub(hydrate_started_at_ms).max(0) as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
+        let newest = {
+            let replica = self.replica.load();
+            replica
+                .tokens
+                .kiro_auth
+                .values()
+                .chain(replica.tokens.codex_auth.values())
+                .map(|entry| entry.updated_at_ms)
+                .max()
+                .unwrap_or(0)
+        };
+        self.advance_last_token_seen_ms(newest);
     }
 
     /// Merge an incremental token delta.
     pub fn apply_token_delta(&self, incoming: TokenPlane) {
+        let newest = newest_token_ms(&incoming);
         self.rcu(|replica| {
             super::replica::merge_delta_tokens(replica, incoming);
         });
+        self.advance_last_token_seen_ms(newest);
     }
+}
+
+fn newest_token_ms(plane: &TokenPlane) -> i64 {
+    plane
+        .kiro_auth
+        .values()
+        .chain(plane.codex_auth.values())
+        .map(|entry| entry.updated_at_ms)
+        .max()
+        .unwrap_or(0)
 }
 
 fn stamp_runtime_policy(

@@ -490,7 +490,7 @@ pub(super) fn codex_snapshot_from_entry(
 pub(super) fn token_from_cached_auth(auth: &CachedAccountAuth, last_access_ms: i64) -> TokenEntry {
     TokenEntry {
         auth_json: auth.auth_json.clone(),
-        updated_at_ms: 0,
+        updated_at_ms: auth.updated_at_ms,
         apply_seq: 0,
         last_access_ms,
     }

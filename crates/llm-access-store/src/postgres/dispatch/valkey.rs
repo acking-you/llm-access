@@ -2,6 +2,12 @@
 //!
 //! Refresh lists and actor catch-up read this plane first. Postgres is only
 //! used when the inventory keys are missing (cold shared cache).
+//!
+//! Token catch-up reads `{prefix}:dispatch:token-dirty` (one member per
+//! account name, score = latest `updated_at_ms`) then MGET `acct:auth`.
+//! Full-table Postgres auth scans are the no-Valkey fallback only.
+
+use std::collections::HashMap;
 
 use llm_access_core::store::{
     CodexStatusRefreshTarget, KiroStatusRefreshTarget, PROVIDER_CODEX, PROVIDER_KIRO,
@@ -18,7 +24,7 @@ use super::{
     },
 };
 use crate::{
-    local_dispatch_cache::{DispatchReplica, GroupEntry, TokenPlane},
+    local_dispatch_cache::{DispatchReplica, GroupEntry, TokenEntry, TokenPlane},
     request_cache::{
         CachedAccountAuth, CachedCodexAccountView, CachedCodexInventory,
         CachedCodexInventoryTarget, CachedCodexRequestSnapshot, CachedDispatchGroupEntry,
@@ -44,6 +50,7 @@ impl PostgresControlRepository {
                 cache.account_auth_key(PROVIDER_KIRO, name),
                 CachedAccountAuth {
                     auth_json: token.auth_json.clone(),
+                    updated_at_ms: token.updated_at_ms,
                 },
                 cache.account_auth_ttl(PROVIDER_KIRO, name),
             ));
@@ -53,6 +60,7 @@ impl PostgresControlRepository {
                 cache.account_auth_key(PROVIDER_CODEX, name),
                 CachedAccountAuth {
                     auth_json: token.auth_json.clone(),
+                    updated_at_ms: token.updated_at_ms,
                 },
                 cache.account_auth_ttl(PROVIDER_CODEX, name),
             ));
@@ -295,6 +303,61 @@ impl PostgresControlRepository {
         Ok(Some(replica))
     }
 
+    pub(super) async fn load_dispatch_token_delta_from_valkey(
+        &self,
+        since_ms: i64,
+    ) -> anyhow::Result<Option<TokenPlane>> {
+        let Some(cache) = self.request_cache.as_ref() else {
+            return Ok(None);
+        };
+        let dirty = cache.list_token_dirty_since(since_ms).await?;
+        if dirty.is_empty() {
+            return Ok(Some(TokenPlane::default()));
+        }
+        let mut kiro_names = Vec::new();
+        let mut codex_names = Vec::new();
+        let mut kiro_scores = HashMap::new();
+        let mut codex_scores = HashMap::new();
+        for entry in dirty {
+            if entry.provider == PROVIDER_KIRO {
+                kiro_scores.insert(entry.account_name.clone(), entry.updated_at_ms);
+                kiro_names.push(entry.account_name);
+            } else if entry.provider == PROVIDER_CODEX {
+                codex_scores.insert(entry.account_name.clone(), entry.updated_at_ms);
+                codex_names.push(entry.account_name);
+            }
+        }
+        let mut plane = TokenPlane::default();
+        overlay_auth_tokens(cache, PROVIDER_KIRO, &kiro_names, &kiro_scores, &mut plane.kiro_auth)
+            .await?;
+        overlay_auth_tokens(
+            cache,
+            PROVIDER_CODEX,
+            &codex_names,
+            &codex_scores,
+            &mut plane.codex_auth,
+        )
+        .await?;
+        let missing_kiro = missing_names(&kiro_names, &plane.kiro_auth);
+        let missing_codex = missing_names(&codex_names, &plane.codex_auth);
+        if !missing_kiro.is_empty() || !missing_codex.is_empty() {
+            let filled = self
+                .load_dispatch_token_delta_for_names(&missing_kiro, &missing_codex)
+                .await?;
+            seed_auth_from_plane(cache, PROVIDER_KIRO, &filled.kiro_auth).await;
+            seed_auth_from_plane(cache, PROVIDER_CODEX, &filled.codex_auth).await;
+            plane.kiro_auth.extend(filled.kiro_auth);
+            plane.codex_auth.extend(filled.codex_auth);
+            for name in missing_names(&missing_kiro, &plane.kiro_auth) {
+                let _ = cache.remove_token_dirty(PROVIDER_KIRO, &name).await;
+            }
+            for name in missing_names(&missing_codex, &plane.codex_auth) {
+                let _ = cache.remove_token_dirty(PROVIDER_CODEX, &name).await;
+            }
+        }
+        Ok(Some(plane))
+    }
+
     pub(super) async fn load_dispatch_token_plane_from_valkey(
         &self,
     ) -> anyhow::Result<Option<TokenPlane>> {
@@ -429,6 +492,74 @@ async fn overlay_codex_from_valkey(
                 .codex_auth
                 .insert(name.clone(), token_from_cached_auth(auth, 0));
         }
+    }
+}
+
+fn missing_names(names: &[String], present: &HashMap<String, TokenEntry>) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| !present.contains_key(*name))
+        .cloned()
+        .collect()
+}
+
+async fn overlay_auth_tokens(
+    cache: &RequestCache,
+    provider: &str,
+    names: &[String],
+    scores: &HashMap<String, i64>,
+    dest: &mut HashMap<String, TokenEntry>,
+) -> anyhow::Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let keys = names
+        .iter()
+        .map(|name| cache.account_auth_key(provider, name))
+        .collect::<Vec<_>>();
+    let auths = cache.mget_json::<CachedAccountAuth>(&keys).await?;
+    for (index, name) in names.iter().enumerate() {
+        let Some(auth) = auths.get(index).and_then(Option::as_ref) else {
+            continue;
+        };
+        let updated_at_ms = if auth.updated_at_ms > 0 {
+            auth.updated_at_ms
+        } else {
+            scores.get(name).copied().unwrap_or(0)
+        };
+        dest.insert(name.clone(), TokenEntry {
+            auth_json: auth.auth_json.clone(),
+            updated_at_ms,
+            apply_seq: 0,
+            last_access_ms: 0,
+        });
+    }
+    Ok(())
+}
+
+async fn seed_auth_from_plane(
+    cache: &RequestCache,
+    provider: &str,
+    tokens: &HashMap<String, TokenEntry>,
+) {
+    if tokens.is_empty() {
+        return;
+    }
+    let entries = tokens
+        .iter()
+        .map(|(name, token)| {
+            (
+                cache.account_auth_key(provider, name),
+                CachedAccountAuth {
+                    auth_json: token.auth_json.clone(),
+                    updated_at_ms: token.updated_at_ms,
+                },
+                cache.account_auth_ttl(provider, name),
+            )
+        })
+        .collect::<Vec<_>>();
+    if let Err(err) = cache.set_json_many(&entries).await {
+        tracing::warn!(provider, error = %err, "token dirty miss fill SET failed");
     }
 }
 

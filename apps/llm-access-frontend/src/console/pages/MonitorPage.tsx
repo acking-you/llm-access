@@ -311,7 +311,7 @@ function DispatchCachePanel(props: { payload: JsonObject; loading: boolean; onRe
           />
         </Panel>
       </div>
-      <Panel title="后台任务" meta={<span>catch-up / token delta / token scan / valkey SET。稳态 last_hydrate_source 应为 skipped 或 mirror</span>}>
+      <Panel title="后台任务" meta={<span>catch-up 2min / token dirty ZSET 15s（每个账号一条）/ token scan 15min / valkey SET。稳态 last_hydrate_source 应为 skipped 或 mirror</span>}>
         <DataTable
           rows={jobs}
           columns={[

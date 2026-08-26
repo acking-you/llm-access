@@ -74,7 +74,11 @@ impl DispatchSource for PostgresDispatchSource {
             .repo
             .upgrade()
             .context("postgres control repository dropped during token reconcile")?;
-        repo.load_dispatch_token_delta(since_ms).await
+        match repo.load_dispatch_token_delta_from_valkey(since_ms).await {
+            Ok(Some(plane)) => Ok(plane),
+            Ok(None) => repo.load_dispatch_token_delta(since_ms).await,
+            Err(err) => Err(err).context("token dirty zset read failed"),
+        }
     }
 
     async fn load_token_plane(&self) -> anyhow::Result<TokenPlane> {

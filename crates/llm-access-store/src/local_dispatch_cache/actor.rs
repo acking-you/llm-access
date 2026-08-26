@@ -4,9 +4,10 @@
 //! - notify (local mutation, replica already live): SET Valkey, no Postgres
 //! - notify while cold: Valkey catch-up, Postgres only if the shared plane is
 //!   empty
-//! - every 45s: skip when generation is unchanged; otherwise same catch-up
-//! - every 5s: incremental token delta (`updated_at_ms > since`)
-//! - every 5min: Valkey token scan; Postgres full auth scan only if still cold
+//! - every 2min: skip when generation is unchanged; otherwise same catch-up
+//! - every 15s: Valkey dirty ZSET (`score > last_token_seen_ms`) then MGET
+//!   `acct:auth`. One member per account name. Skipped until first hydrate.
+//! - every 15min: Valkey token scan; Postgres full auth scan only if still cold
 
 use std::{
     sync::{atomic::Ordering, Arc},
@@ -173,21 +174,14 @@ async fn publish_mirror_once(
 }
 
 async fn reconcile_tokens_once(cache: &LocalDispatchCache, source: &Arc<dyn DispatchSource>) {
+    if !cache.hydrated() {
+        return;
+    }
     let since_ms = cache.last_token_seen_ms.load(Ordering::Acquire);
     let started = std::time::Instant::now();
     match source.load_token_delta(since_ms).await {
         Ok(delta) => {
-            let newest = delta
-                .kiro_auth
-                .values()
-                .chain(delta.codex_auth.values())
-                .map(|entry| entry.updated_at_ms)
-                .max()
-                .unwrap_or(since_ms);
             cache.apply_token_delta(delta);
-            if newest > since_ms {
-                cache.last_token_seen_ms.store(newest, Ordering::Release);
-            }
             cache.note_job_ok("token_reconcile", elapsed_ms(started));
         },
         Err(err) => {
@@ -235,17 +229,7 @@ async fn token_full_scan_once(cache: &LocalDispatchCache, source: &Arc<dyn Dispa
 }
 
 fn apply_token_plane(cache: &LocalDispatchCache, plane: super::replica::TokenPlane) {
-    let newest = plane
-        .kiro_auth
-        .values()
-        .chain(plane.codex_auth.values())
-        .map(|entry| entry.updated_at_ms)
-        .max()
-        .unwrap_or(0);
     cache.apply_token_full_scan(plane);
-    if newest > 0 {
-        cache.last_token_seen_ms.store(newest, Ordering::Release);
-    }
 }
 
 fn elapsed_ms(started: std::time::Instant) -> u64 {

@@ -249,6 +249,55 @@ impl PostgresControlRepository {
                 "failed to invalidate account cache entries"
             );
         }
+        if let Err(err) = cache.remove_token_dirty(provider, account_name).await {
+            tracing::warn!(
+                provider,
+                account_name,
+                error = %err,
+                "failed to remove token-dirty zset member"
+            );
+        }
+    }
+
+    /// SET `{prefix}:acct:auth` and ZADD `{prefix}:dispatch:token-dirty`.
+    /// Member is `{provider}:{name}` so a name never stacks duplicate dirties.
+    pub(super) async fn write_through_account_auth(
+        &self,
+        provider: &str,
+        account_name: &str,
+        auth_json: &str,
+        updated_at_ms: i64,
+    ) {
+        let Some(cache) = self.request_cache.as_ref() else {
+            return;
+        };
+        let cache_key = cache.account_auth_key(provider, account_name);
+        let payload = crate::request_cache::CachedAccountAuth {
+            auth_json: auth_json.to_string(),
+            updated_at_ms,
+        };
+        if let Err(err) = cache
+            .set_json(&cache_key, &payload, cache.account_auth_ttl(provider, account_name))
+            .await
+        {
+            tracing::warn!(
+                provider,
+                account_name,
+                error = %err,
+                "request cache account auth write-through failed"
+            );
+        }
+        if let Err(err) = cache
+            .note_token_dirty(provider, account_name, updated_at_ms)
+            .await
+        {
+            tracing::warn!(
+                provider,
+                account_name,
+                error = %err,
+                "request cache token-dirty zadd failed"
+            );
+        }
     }
 
     pub(super) async fn write_through_kiro_account_status_cache(
@@ -432,22 +481,26 @@ impl PostgresControlRepository {
         provider: &str,
         account_name: &str,
     ) -> anyhow::Result<Option<crate::request_cache::CachedAccountAuth>> {
-        let load_row = async {
-            let auth_json = match provider {
-                core_store::PROVIDER_CODEX => self
-                    .get_codex_account_row(account_name)
-                    .await?
-                    .map(|record| record.auth_json),
-                core_store::PROVIDER_KIRO => self
-                    .get_kiro_account_row(account_name)
-                    .await?
-                    .map(|record| record.auth_json),
-                _ => None,
+        let load_row =
+            async {
+                Ok(match provider {
+                    core_store::PROVIDER_CODEX => self
+                        .get_codex_account_row(account_name)
+                        .await?
+                        .map(|record| crate::request_cache::CachedAccountAuth {
+                            auth_json: record.auth_json,
+                            updated_at_ms: record.updated_at_ms,
+                        }),
+                    core_store::PROVIDER_KIRO => self
+                        .get_kiro_account_row(account_name)
+                        .await?
+                        .map(|record| crate::request_cache::CachedAccountAuth {
+                            auth_json: record.auth_json,
+                            updated_at_ms: record.updated_at_ms,
+                        }),
+                    _ => None,
+                })
             };
-            Ok(auth_json.map(|auth_json| crate::request_cache::CachedAccountAuth {
-                auth_json,
-            }))
-        };
         let Some(cache) = self.request_cache.as_ref() else {
             return load_row.await;
         };

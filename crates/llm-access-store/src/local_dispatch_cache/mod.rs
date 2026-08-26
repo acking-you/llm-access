@@ -35,12 +35,13 @@ pub use replica::{
 /// Runtime knobs for the background catch-up actor.
 ///
 /// The request path does not wait on these intervals. Catch-up skips when the
-/// shared Valkey generation is unchanged.
+/// shared Valkey generation is unchanged. Token reconcile reads the dirty
+/// ZSET (one member per account) rather than scanning Postgres.
 #[derive(Debug, Clone)]
 pub struct DispatchCacheConfig {
     /// Valkey-generation catch-up interval.
     pub routing_refresh: Duration,
-    /// Incremental Postgres token delta (`updated_at_ms > since`).
+    /// Incremental token catch-up from the Valkey dirty ZSET.
     pub token_reconcile: Duration,
     /// Shared-cache token scan interval. Postgres full scan only if cold.
     pub token_full_scan: Duration,
@@ -51,9 +52,9 @@ pub struct DispatchCacheConfig {
 impl Default for DispatchCacheConfig {
     fn default() -> Self {
         Self {
-            routing_refresh: Duration::from_secs(45),
-            token_reconcile: Duration::from_secs(5),
-            token_full_scan: Duration::from_secs(5 * 60),
+            routing_refresh: Duration::from_secs(2 * 60),
+            token_reconcile: Duration::from_secs(15),
+            token_full_scan: Duration::from_secs(15 * 60),
             valkey_mirror: true,
         }
     }
@@ -395,6 +396,19 @@ impl LocalDispatchCache {
         self.hydrate_skips.fetch_add(1, Ordering::Relaxed);
         self.last_hydrate_source
             .store(Arc::new(Some("skipped".to_string())));
+    }
+
+    pub(crate) fn advance_last_token_seen_ms(&self, candidate: i64) {
+        if candidate <= 0 {
+            return;
+        }
+        self.last_token_seen_ms
+            .fetch_max(candidate, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_token_seen_ms(&self) -> i64 {
+        self.last_token_seen_ms.load(Ordering::Acquire)
     }
 
     pub(crate) fn note_hydrate_source(&self, source: &str) {

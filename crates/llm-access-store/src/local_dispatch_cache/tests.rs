@@ -8,7 +8,7 @@ use super::{
         merge_delta_tokens, merge_hydrate_full, CodexRoutingEntry, DispatchReplica,
         KeyDispatchEntry, KiroRoutingEntry, TokenEntry, TokenPlane,
     },
-    DispatchFillTrace, LocalDispatchCache, PanicSource, TokenApply,
+    DispatchCacheConfig, DispatchFillTrace, LocalDispatchCache, PanicSource, TokenApply,
 };
 
 fn kiro_account(name: &str, remaining: f64) -> KiroRoutingEntry {
@@ -546,4 +546,42 @@ fn job_samples_record_ok_and_error() {
     assert_eq!(hydrate.last_ms, 12);
     assert_eq!(reconcile.errors, 1);
     assert_eq!(reconcile.last_error.as_deref(), Some("pg timeout"));
+}
+
+#[test]
+fn dispatch_cache_config_defaults_are_slow() {
+    let config = DispatchCacheConfig::default();
+    assert_eq!(config.routing_refresh, std::time::Duration::from_secs(2 * 60));
+    assert_eq!(config.token_reconcile, std::time::Duration::from_secs(15));
+    assert_eq!(config.token_full_scan, std::time::Duration::from_secs(15 * 60));
+}
+
+#[test]
+fn token_clocks_advance_last_seen_and_do_not_go_backwards() {
+    let cache = ready_cache_with_kiro(&["a"], 10.0);
+    cache.apply_token_update(TokenApply {
+        provider: PROVIDER_KIRO,
+        account_name: "a".to_string(),
+        auth_json: "t2".to_string(),
+        updated_at_ms: 200,
+        status: KEY_STATUS_ACTIVE.to_string(),
+        last_error: None,
+        last_refresh_at_ms: Some(200),
+        profile_arn: None,
+        user_id: None,
+        account_id: None,
+    });
+    assert_eq!(cache.last_token_seen_ms(), 200);
+    let mut incoming = hydrate_snapshot_keeping_keys(&cache);
+    incoming
+        .tokens
+        .kiro_auth
+        .insert("a".to_string(), TokenEntry {
+            auth_json: "t1".to_string(),
+            updated_at_ms: 100,
+            apply_seq: 0,
+            last_access_ms: 0,
+        });
+    cache.apply_hydrate_full(incoming, 150);
+    assert_eq!(cache.last_token_seen_ms(), 200);
 }
