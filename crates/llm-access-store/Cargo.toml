@@ -18,6 +18,7 @@ duckdb-runtime = ["dep:duckdb"]
 
 [dependencies]
 anyhow = { workspace = true }
+arc-swap = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 duckdb = { version = "1.10505.0", optional = true }

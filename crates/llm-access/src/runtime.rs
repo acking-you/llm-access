@@ -31,7 +31,10 @@ use llm_access_core::store::{
 };
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use llm_access_core::usage::UsageEvent;
-use llm_access_store::postgres::{PostgresControlRepository, ProxyConfigScope};
+use llm_access_store::{
+    local_dispatch_cache::{DispatchCacheConfig, LocalDispatchCache},
+    postgres::{PostgresControlRepository, PostgresDispatchSource, ProxyConfigScope},
+};
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use tokio::{
     sync::{mpsc, watch, Mutex},
@@ -273,6 +276,35 @@ fn image_log_config_from_runtime(
     }
 }
 
+fn local_dispatch_cache_enabled() -> anyhow::Result<bool> {
+    match std::env::var("LLM_ACCESS_LOCAL_DISPATCH_CACHE") {
+        Err(_) => Ok(false),
+        Ok(value) => match value.trim() {
+            "" | "0" | "off" | "false" | "FALSE" => Ok(false),
+            "1" | "on" | "true" | "TRUE" => Ok(true),
+            other => anyhow::bail!("invalid LLM_ACCESS_LOCAL_DISPATCH_CACHE `{other}`"),
+        },
+    }
+}
+
+async fn attach_local_dispatch_if_enabled(
+    repository: &PostgresControlRepository,
+) -> anyhow::Result<Option<Arc<LocalDispatchCache>>> {
+    if !local_dispatch_cache_enabled()? {
+        return Ok(None);
+    }
+    let cache = LocalDispatchCache::empty();
+    repository.attach_local_dispatch(Arc::clone(&cache));
+    Ok(Some(cache))
+}
+
+async fn wait_for_dispatch_ready(cache: &LocalDispatchCache) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cache.ready() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 impl LlmAccessRuntime {
     /// Create runtime dependencies from explicit storage adapters.
     pub fn new(control_store: Arc<dyn ControlStore>) -> Self {
@@ -364,14 +396,21 @@ impl LlmAccessRuntime {
             })?;
         let request_cache = resolve_request_cache_config(config)?;
         let proxy_scope = postgres_proxy_config_scope(config);
-        let repository = Arc::new(
-            PostgresControlRepository::connect_with_proxy_scope(
-                &database_url,
-                request_cache,
-                proxy_scope,
-            )
-            .await?,
-        );
+        let repository = PostgresControlRepository::connect_with_proxy_scope(
+            &database_url,
+            request_cache,
+            proxy_scope,
+        )
+        .await?;
+        let local_dispatch = attach_local_dispatch_if_enabled(&repository).await?;
+        let repository = Arc::new(repository);
+        if let Some(cache) = &local_dispatch {
+            cache.start(
+                Arc::new(PostgresDispatchSource::from_repo(&repository)),
+                DispatchCacheConfig::default(),
+            );
+            wait_for_dispatch_ready(cache).await;
+        }
         Self::from_open_repository(config, cluster_state, geoip, email_notifier, repository).await
     }
 

@@ -210,6 +210,9 @@ impl ProviderRouteStore for PostgresControlRepository {
         key: &AuthenticatedKey,
         limit_id: Option<&str>,
     ) -> anyhow::Result<CodexRouteResolveReport> {
+        if let Some(cache) = self.ensure_local_dispatch_ready()? {
+            return Ok(cache.resolve_codex(key));
+        }
         let total_started = Instant::now();
         let mut timing = CodexRouteResolveTiming::default();
         let Some(snapshot) = self
@@ -416,6 +419,9 @@ impl ProviderRouteStore for PostgresControlRepository {
         &self,
         key: &AuthenticatedKey,
     ) -> anyhow::Result<KiroRouteResolveReport> {
+        if let Some(cache) = self.ensure_local_dispatch_ready()? {
+            return Ok(cache.resolve_kiro(key));
+        }
         let total_started = Instant::now();
         let mut timing = KiroRouteResolveTiming::default();
         let Some(snapshot) = self
@@ -676,6 +682,57 @@ impl ProviderRouteStore for PostgresControlRepository {
         &self,
         account_name: &str,
     ) -> anyhow::Result<Option<ProviderKiroRoute>> {
+        if let Some(cache) = self.ensure_local_dispatch_ready()? {
+            let dummy = ProviderKiroRoute {
+                account_name: account_name.to_string(),
+                account_group_id_at_event: None,
+                route_strategy_at_event: RouteStrategy::Auto,
+                auth_json: String::new(),
+                pool_strategy: String::new(),
+                profile_arn: None,
+                api_region: String::new(),
+                upstream_headers_timeout_ms: 0,
+                stream_idle_timeout_ms: 0,
+                moderation_enabled: true,
+                request_validation_enabled: true,
+                cache_estimation_enabled: true,
+                zero_cache_debug_enabled: false,
+                full_request_logging_enabled: false,
+                policy_fallback_enabled: false,
+                policy_fallback_model: core_store::default_kiro_policy_fallback_model(),
+                remote_media_resolution_enabled: false,
+                latency_routing_enabled: true,
+                thinking_guard_enabled: false,
+                model_name_map_json: "{}".to_string(),
+                model_group_preferred_account_names: BTreeMap::new(),
+                cache_kmodels_json: "{}".to_string(),
+                cache_policy_json: "{}".to_string(),
+                context_usage_min_request_tokens: 0,
+                compact_trigger_tokens: 0,
+                prefix_cache_mode: "off".to_string(),
+                prefix_cache_max_tokens: 0,
+                prefix_cache_entry_ttl_seconds: 0,
+                conversation_anchor_max_entries: 0,
+                conversation_anchor_ttl_seconds: 0,
+                billable_model_multipliers_json: "{}".to_string(),
+                request_max_concurrency: None,
+                request_min_start_interval_ms: None,
+                preferred_pool_strategy: core_store::default_kiro_pool_strategy(),
+                account_request_max_concurrency: None,
+                account_request_rpm_limit: 0,
+                account_request_min_start_interval_ms: None,
+                proxy: None,
+                routing_identity: account_name.to_string(),
+                cached_status: None,
+                cached_remaining_credits: None,
+                cached_balance: None,
+                cached_cache: None,
+                status_refresh_interval_seconds: 0,
+                minimum_remaining_credits_before_block: 0.0,
+                manual_usage_limit: None,
+            };
+            return Ok(cache.overlay_kiro_route(dummy));
+        }
         if self.request_cache.is_none() {
             return self.resolve_admin_kiro_account_route(account_name).await;
         }
@@ -777,6 +834,20 @@ impl ProviderRouteStore for PostgresControlRepository {
         record.last_error = update.last_error.clone();
         record.updated_at_ms = update.refreshed_at_ms;
         self.upsert_kiro_account(&record).await?;
+        if let Some(cache) = self.local_dispatch() {
+            cache.apply_token_update(crate::local_dispatch_cache::TokenApply {
+                provider: core_store::PROVIDER_KIRO,
+                account_name: record.account_name.clone(),
+                auth_json: record.auth_json.clone(),
+                updated_at_ms: record.updated_at_ms,
+                status: record.status.clone(),
+                last_error: record.last_error.clone(),
+                last_refresh_at_ms: record.last_refresh_at_ms,
+                profile_arn: record.profile_arn.clone(),
+                user_id: record.user_id.clone(),
+                account_id: record.account_id.clone(),
+            });
+        }
         self.invalidate_account_cache(core_store::PROVIDER_KIRO, &record.account_name)
             .await;
         Ok(())
@@ -796,6 +867,20 @@ impl ProviderRouteStore for PostgresControlRepository {
         record.last_error = update.last_error.clone();
         record.updated_at_ms = update.refreshed_at_ms;
         self.upsert_codex_account(&record).await?;
+        if let Some(cache) = self.local_dispatch() {
+            cache.apply_token_update(crate::local_dispatch_cache::TokenApply {
+                provider: core_store::PROVIDER_CODEX,
+                account_name: record.account_name.clone(),
+                auth_json: record.auth_json.clone(),
+                updated_at_ms: record.updated_at_ms,
+                status: record.status.clone(),
+                last_error: record.last_error.clone(),
+                last_refresh_at_ms: record.last_refresh_at_ms,
+                profile_arn: None,
+                user_id: None,
+                account_id: record.account_id.clone(),
+            });
+        }
         let mut principal_ids = previous_principal_id.into_iter().collect::<Vec<_>>();
         if let Some(principal_id) = core_store::codex_auth_principal_id(&record.auth_json) {
             principal_ids.push(principal_id);

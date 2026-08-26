@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 /// DuckDB analytics writer helpers.
 pub mod duckdb;
+/// In-process request-path dispatch replica.
+pub mod local_dispatch_cache;
 /// Postgres control-plane repository.
 pub mod postgres;
 /// Shared record types reused by active storage backends.

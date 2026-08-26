@@ -473,6 +473,7 @@ mod tests {
             route_fallback_reason: "account_view_wait_timeout".to_string(),
             route_fallback_ms: 12,
             route_fallback_account_count: 10,
+            ..CodexRouteResolveTiming::default()
         });
         meta.record_codex_route_resolve(&CodexRouteResolveTiming {
             total_ms: 5,

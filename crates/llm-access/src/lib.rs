@@ -273,6 +273,7 @@ pub fn router_with_simulator(
     };
     let app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/version", get(version))
         .route(
             "/admin/llm-gateway/config",
@@ -921,6 +922,47 @@ async fn healthz() -> Json<HealthResponse> {
         status: "ok",
         service: "llm-access",
     })
+}
+
+async fn readyz() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use llm_access_store::local_dispatch_cache::LocalDispatchCache;
+    match LocalDispatchCache::live() {
+        None => Json(serde_json::json!({
+            "status": "disabled",
+            "service": "llm-access",
+        }))
+        .into_response(),
+        Some(cache) if cache.ready() => {
+            let stats = cache.stats();
+            Json(serde_json::json!({
+                "status": "ok",
+                "service": "llm-access",
+                "routing_epoch": stats.routing_epoch,
+                "token_epoch": stats.token_epoch,
+                "hydrated_at_ms": stats.hydrated_at_ms,
+                "routing_lag_ms": stats.routing_lag_ms,
+                "kiro_accounts": stats.kiro_accounts,
+                "codex_accounts": stats.codex_accounts,
+                "keys": stats.keys,
+            }))
+            .into_response()
+        },
+        Some(cache) => {
+            let stats = cache.stats();
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "status": "not_ready",
+                    "service": "llm-access",
+                    "code": "dispatch_cache_not_ready",
+                    "routing_epoch": stats.routing_epoch,
+                    "last_hydrate_error": stats.last_hydrate_error,
+                })),
+            )
+                .into_response()
+        },
+    }
 }
 
 async fn version() -> Json<VersionResponse> {

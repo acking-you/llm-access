@@ -4808,6 +4808,7 @@ name = "llm-access-store"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "async-trait",
  "chrono",
  "duckdb",

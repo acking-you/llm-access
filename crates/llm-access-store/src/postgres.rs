@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     env,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -36,9 +36,11 @@ mod cache_convert;
 mod cache_snapshots;
 mod codex_account;
 mod codex_reset_credit;
-mod codex_routing;
+pub(crate) mod codex_routing;
 mod config;
 mod decode;
+mod dispatch_hydrate;
+pub use dispatch_hydrate::PostgresDispatchSource;
 mod groups;
 mod json;
 mod keys;
@@ -114,7 +116,7 @@ const ACCOUNT_VIEW_STAMPEDE_FILL_ALL_THRESHOLD: usize = 16;
 /// Bounded SQL fallback used when a cache rebuild waiter times out or fails.
 const ROUTE_FALLBACK_ACCOUNT_LIMIT: i64 = 10;
 
-fn elapsed_ms(started: Instant) -> i64 {
+pub(crate) fn elapsed_ms(started: Instant) -> i64 {
     started.elapsed().as_millis().min(i64::MAX as u128) as i64
 }
 
@@ -375,9 +377,13 @@ pub struct PostgresControlRepository {
     client: SqlxClient,
     codex_status_cache: Arc<RwLock<Option<CachedCodexRateLimitStatus>>>,
     request_cache: Option<RequestCache>,
+    local_dispatch: OnceLock<Arc<crate::local_dispatch_cache::LocalDispatchCache>>,
     rebuilds: RequestCacheRebuilds,
     proxy_scope: ProxyConfigScope,
 }
+
+/// Error string returned when the in-process replica is attached but not ready.
+pub const DISPATCH_CACHE_NOT_READY: &str = "dispatch_cache_not_ready";
 
 /// In-process singleflight maps keyed by generation so a dispatch bump only
 /// rebuilds each snapshot/view once. Waiters that time out do not take over;
@@ -699,6 +705,7 @@ impl PostgresControlRepository {
             client,
             codex_status_cache: Arc::new(RwLock::new(None)),
             request_cache,
+            local_dispatch: OnceLock::new(),
             rebuilds: RequestCacheRebuilds::new(),
             proxy_scope,
         })
@@ -706,6 +713,35 @@ impl PostgresControlRepository {
 
     async fn connect_fresh_client(&self) -> anyhow::Result<SqlxClient> {
         Ok(self.client.clone())
+    }
+
+    /// Attach the API-only in-process replica. `connect*` never reads the env.
+    pub fn attach_local_dispatch(
+        &self,
+        cache: Arc<crate::local_dispatch_cache::LocalDispatchCache>,
+    ) {
+        let _ = self.local_dispatch.set(cache);
+    }
+
+    /// Return the attached replica when the API constructed one.
+    pub(crate) fn local_dispatch(
+        &self,
+    ) -> Option<&Arc<crate::local_dispatch_cache::LocalDispatchCache>> {
+        self.local_dispatch.get()
+    }
+
+    /// `None` keeps the Valkey path. `Some` is a ready replica. Not-ready is an
+    /// error.
+    pub(crate) fn ensure_local_dispatch_ready(
+        &self,
+    ) -> anyhow::Result<Option<&Arc<crate::local_dispatch_cache::LocalDispatchCache>>> {
+        let Some(cache) = self.local_dispatch() else {
+            return Ok(None);
+        };
+        if !cache.ready() {
+            anyhow::bail!(DISPATCH_CACHE_NOT_READY);
+        }
+        Ok(Some(cache))
     }
 
     async fn invalidate_proxy_metadata_cache(&self) {
@@ -823,8 +859,11 @@ impl ControlStore for PostgresControlRepository {
         &self,
         secret: &str,
     ) -> anyhow::Result<Option<AuthenticatedKey>> {
-        self.load_authenticated_key_cached(&hash_bearer_secret(secret))
-            .await
+        let hash = hash_bearer_secret(secret);
+        if let Some(cache) = self.ensure_local_dispatch_ready()? {
+            return Ok(cache.authenticate(&hash));
+        }
+        self.load_authenticated_key_cached(&hash).await
     }
 
     async fn apply_usage_rollup(&self, event: &UsageEvent) -> anyhow::Result<()> {

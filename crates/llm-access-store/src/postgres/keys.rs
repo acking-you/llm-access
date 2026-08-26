@@ -142,7 +142,7 @@ impl PostgresControlRepository {
         row.map(decode_key_bundle_row).transpose()
     }
 
-    async fn list_key_bundles(&self) -> anyhow::Result<Vec<KeyBundle>> {
+    pub(super) async fn list_key_bundles(&self) -> anyhow::Result<Vec<KeyBundle>> {
         self.ensure_connection_alive()?;
         let rows = self
             .client

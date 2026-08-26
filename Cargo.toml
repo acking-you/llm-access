@@ -17,6 +17,7 @@ members = [
 [workspace.dependencies]
 aho-corasick = "1.1"
 anyhow = "1.0"
+arc-swap = "1.7"
 async-trait = "0.1.92"
 axum = "0.8"
 better_mimalloc_rs = { version = "0.1.2", features = ["config"] }

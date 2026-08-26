@@ -981,6 +981,11 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
     { label: "RPM 归一化", value: props.detail.rpm_normalize_ms },
   ].filter((row) => typeof row.value === "number" && Number.isFinite(row.value));
   const flags = [
+    typeof resolve.source === "string" && resolve.source
+      ? { label: "来源", value: resolve.source, tone: resolve.source === "local_memory" ? "success" as Tone : "warning" as Tone }
+      : null,
+    presentCount("routing_epoch", resolve.routing_epoch),
+    presentCount("replica 滞后 ms", resolve.routing_lag_ms, numberValue(resolve.routing_lag_ms) > 180_000 ? "warning" : "success"),
     presentFlag("Snapshot 缓存命中", resolve.snapshot_cache_hit, { true: "success", false: "warning" }),
     presentFlag("Snapshot 合并命中", resolve.snapshot_coalesced, { true: "success" }),
     presentCount("Snapshot 选中账号数", resolve.account_view_selected_count),
