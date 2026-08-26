@@ -1007,6 +1007,7 @@ impl AdminCodexAccountStore for PostgresControlRepository {
             updated_at_ms: account.created_at_ms,
         };
         self.upsert_codex_account(&record).await?;
+        self.apply_local_codex_account(&account.name).await;
         if let Some(principal_id) = core_store::codex_auth_principal_id(&record.auth_json) {
             let principal_ids = [principal_id];
             self.invalidate_codex_principal_cache(&principal_ids).await;
@@ -1092,6 +1093,7 @@ impl AdminCodexAccountStore for PostgresControlRepository {
             )
             .await
             .context("patch postgres codex account")?;
+        self.apply_local_codex_account(&record.account_name).await;
         self.invalidate_account_cache(core_store::PROVIDER_CODEX, &record.account_name)
             .await;
         self.bump_dispatch_generation(core_store::PROVIDER_CODEX)
@@ -1113,6 +1115,7 @@ impl AdminCodexAccountStore for PostgresControlRepository {
             .execute("DELETE FROM llm_codex_accounts WHERE account_name = $1", &[&name])
             .await
             .context("delete postgres codex account")?;
+        self.apply_local_account_delete(core_store::PROVIDER_CODEX, name);
         if let Some(principal_id) = principal_id {
             let principal_ids = [principal_id];
             self.invalidate_codex_principal_cache(&principal_ids).await;
@@ -1136,6 +1139,9 @@ impl AdminCodexAccountStore for PostgresControlRepository {
         record.last_error = None;
         record.updated_at_ms = refreshed_at_ms;
         self.upsert_codex_account(&record).await?;
+        if let Some(cache) = self.local_dispatch() {
+            cache.apply_codex_admin_refresh(&record.account_name, refreshed_at_ms, refreshed_at_ms);
+        }
         self.invalidate_account_cache(core_store::PROVIDER_CODEX, &record.account_name)
             .await;
         Ok(Some(self.admin_codex_account_from_record(&record).await?))

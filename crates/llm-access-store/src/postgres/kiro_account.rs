@@ -1553,6 +1553,7 @@ impl AdminKiroAccountStore for PostgresControlRepository {
             updated_at_ms: account.created_at_ms,
         };
         self.upsert_kiro_account(&record).await?;
+        self.apply_local_kiro_account(&account.name).await;
         self.invalidate_account_cache(core_store::PROVIDER_KIRO, &account.name)
             .await;
         self.bump_dispatch_generation(core_store::PROVIDER_KIRO)
@@ -1640,6 +1641,7 @@ impl AdminKiroAccountStore for PostgresControlRepository {
             )
             .await?;
         }
+        self.apply_local_kiro_account(&record.account_name).await;
         self.invalidate_account_cache(core_store::PROVIDER_KIRO, &record.account_name)
             .await;
         self.bump_dispatch_generation(core_store::PROVIDER_KIRO)
@@ -1660,6 +1662,7 @@ impl AdminKiroAccountStore for PostgresControlRepository {
             .execute("DELETE FROM llm_kiro_accounts WHERE account_name = $1", &[&name])
             .await
             .context("delete postgres kiro account")?;
+        self.apply_local_account_delete(core_store::PROVIDER_KIRO, &record.account_name);
         self.invalidate_account_cache(core_store::PROVIDER_KIRO, &record.account_name)
             .await;
         self.bump_dispatch_generation(core_store::PROVIDER_KIRO)
@@ -1848,6 +1851,7 @@ impl AdminKiroAccountStore for PostgresControlRepository {
             )
             .await
             .context("upsert postgres kiro status cache")?;
+        self.apply_local_kiro_status(&update);
         self.write_through_kiro_account_status_cache(&update).await;
         Ok(())
     }

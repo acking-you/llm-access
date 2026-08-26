@@ -4,11 +4,13 @@ use llm_access_core::store::AdminKiroStatusCacheUpdate;
 
 use super::{
     replica::{
-        CodexRoutingEntry, KeyDispatchEntry, KiroRoutingEntry, TokenEntry, TokenPlane, Tombstone,
-        TombstoneKey,
+        drop_account_from_selected_names, fanout_selected_account_names, AnthropicChannelEntry,
+        CodexRoutingEntry, GroupEntry, KeyDispatchEntry, KeyRoutePolicy, KiroRoutingEntry,
+        TokenEntry, TokenPlane, Tombstone, TombstoneKey,
     },
     LocalDispatchCache, TokenApply,
 };
+use crate::records::RuntimeConfigRecord;
 
 impl LocalDispatchCache {
     /// Push a token+routing-field update from `save_*_auth_update`.
@@ -102,7 +104,9 @@ impl LocalDispatchCache {
     }
 
     /// Insert or replace a key. Clears any tombstone for that id/hash.
-    pub fn apply_key_upsert(&self, entry: KeyDispatchEntry) {
+    pub fn apply_key_upsert(&self, mut entry: KeyDispatchEntry) {
+        let seq = self.next_seq();
+        entry.apply_seq = seq;
         self.rcu(|replica| {
             replica
                 .routing
@@ -152,7 +156,16 @@ impl LocalDispatchCache {
     }
 
     /// Insert or replace a Kiro account and clear tombstones.
-    pub fn apply_kiro_account_upsert(&self, entry: KiroRoutingEntry, token: Option<TokenEntry>) {
+    pub fn apply_kiro_account_upsert(
+        &self,
+        mut entry: KiroRoutingEntry,
+        mut token: Option<TokenEntry>,
+    ) {
+        let seq = self.next_seq();
+        entry.account_apply_seq = seq;
+        if let Some(token) = token.as_mut() {
+            token.apply_seq = seq;
+        }
         self.rcu(|replica| {
             replica
                 .routing
@@ -168,12 +181,25 @@ impl LocalDispatchCache {
                 replica.tokens.kiro_auth.insert(name, token);
                 replica.tokens.token_epoch = replica.tokens.token_epoch.saturating_add(1);
             }
+            fanout_selected_account_names(
+                &mut replica.routing,
+                llm_access_core::store::PROVIDER_KIRO,
+            );
             replica.routing.routing_epoch = replica.routing.routing_epoch.saturating_add(1);
         });
     }
 
     /// Insert or replace a Codex account and clear tombstones.
-    pub fn apply_codex_account_upsert(&self, entry: CodexRoutingEntry, token: Option<TokenEntry>) {
+    pub fn apply_codex_account_upsert(
+        &self,
+        mut entry: CodexRoutingEntry,
+        mut token: Option<TokenEntry>,
+    ) {
+        let seq = self.next_seq();
+        entry.apply_seq = seq;
+        if let Some(token) = token.as_mut() {
+            token.apply_seq = seq;
+        }
         self.rcu(|replica| {
             replica
                 .routing
@@ -189,6 +215,10 @@ impl LocalDispatchCache {
                 replica.tokens.codex_auth.insert(name, token);
                 replica.tokens.token_epoch = replica.tokens.token_epoch.saturating_add(1);
             }
+            fanout_selected_account_names(
+                &mut replica.routing,
+                llm_access_core::store::PROVIDER_CODEX,
+            );
             replica.routing.routing_epoch = replica.routing.routing_epoch.saturating_add(1);
         });
     }
@@ -224,8 +254,167 @@ impl LocalDispatchCache {
                     .tombstones
                     .insert(TombstoneKey::CodexAuth(account_name.to_string()), tombstone);
             }
+            drop_account_from_selected_names(&mut replica.routing, provider, account_name);
             replica.routing.routing_epoch = replica.routing.routing_epoch.saturating_add(1);
             replica.tokens.token_epoch = replica.tokens.token_epoch.saturating_add(1);
+        });
+    }
+
+    /// Insert or replace an account group and fan-out selected names.
+    pub fn apply_group_upsert(
+        &self,
+        group_id: String,
+        account_names: Vec<String>,
+        updated_at_ms: i64,
+    ) {
+        let seq = self.next_seq();
+        self.rcu(|replica| {
+            replica
+                .routing
+                .tombstones
+                .remove(&TombstoneKey::Group(group_id.clone()));
+            replica
+                .routing
+                .groups_by_id
+                .insert(group_id.clone(), GroupEntry {
+                    account_names: account_names.clone(),
+                    updated_at_ms,
+                    apply_seq: seq,
+                });
+            for key in replica.routing.keys_by_id.values_mut() {
+                if key.account_group_id.as_deref() == Some(group_id.as_str()) {
+                    key.selected_account_names = account_names.clone();
+                }
+            }
+            replica.routing.routing_epoch = replica.routing.routing_epoch.saturating_add(1);
+        });
+    }
+
+    /// Drop a group, tombstone it, and fan-out keys that pointed at it.
+    pub fn apply_group_delete(&self, provider: &str, group_id: &str, deleted_at_ms: i64) {
+        let seq = self.next_seq();
+        self.rcu(|replica| {
+            replica.routing.groups_by_id.remove(group_id);
+            replica.routing.tombstones.insert(
+                TombstoneKey::Group(group_id.to_string()),
+                Tombstone {
+                    deleted_at_ms,
+                    apply_seq: seq,
+                },
+            );
+            for key in replica.routing.keys_by_id.values_mut() {
+                if key.account_group_id.as_deref() == Some(group_id) {
+                    key.account_group_id = None;
+                    if key.route_strategy != "fixed" {
+                        key.uses_default_account_pool = true;
+                    } else {
+                        key.selected_account_names.clear();
+                    }
+                }
+            }
+            fanout_selected_account_names(&mut replica.routing, provider);
+            replica.routing.routing_epoch = replica.routing.routing_epoch.saturating_add(1);
+        });
+    }
+
+    /// Insert or replace a direct Anthropic channel.
+    pub fn apply_anthropic_channel_upsert(&self, mut entry: AnthropicChannelEntry) {
+        let seq = self.next_seq();
+        entry.apply_seq = seq;
+        self.rcu(|replica| {
+            replica
+                .routing
+                .tombstones
+                .remove(&TombstoneKey::Channel(entry.channel_name.clone()));
+            replica
+                .routing
+                .anthropic_channels
+                .insert(entry.channel_name.clone(), entry);
+            replica.routing.routing_epoch = replica.routing.routing_epoch.saturating_add(1);
+        });
+    }
+
+    /// Drop a direct Anthropic channel.
+    pub fn apply_anthropic_channel_delete(&self, channel_name: &str, deleted_at_ms: i64) {
+        let seq = self.next_seq();
+        self.rcu(|replica| {
+            replica.routing.anthropic_channels.remove(channel_name);
+            replica.routing.tombstones.insert(
+                TombstoneKey::Channel(channel_name.to_string()),
+                Tombstone {
+                    deleted_at_ms,
+                    apply_seq: seq,
+                },
+            );
+            replica.routing.routing_epoch = replica.routing.routing_epoch.saturating_add(1);
+        });
+    }
+
+    /// Replace runtime config and restamp key policy timeouts / kmodels.
+    pub fn apply_runtime_config(&self, runtime: RuntimeConfigRecord) {
+        self.rcu(|replica| {
+            stamp_runtime_policy(&mut replica.routing.keys_by_id, &runtime);
+            replica.routing.runtime = runtime;
+            replica.routing.routing_epoch = replica.routing.routing_epoch.saturating_add(1);
+        });
+    }
+
+    /// Patch Codex `auth_refresh_enabled` without touching Token Plane.
+    pub fn apply_codex_auth_refresh_enabled(
+        &self,
+        account_name: &str,
+        enabled: bool,
+        updated_at_ms: i64,
+    ) {
+        let seq = self.next_seq();
+        self.rcu(|replica| {
+            if let Some(account) = replica.routing.codex_accounts.get_mut(account_name) {
+                account.auth_refresh_enabled = enabled;
+                account.account_updated_at_ms = updated_at_ms;
+                account.apply_seq = seq;
+                replica.routing.routing_epoch = replica.routing.routing_epoch.saturating_add(1);
+            }
+        });
+    }
+
+    /// Admin Codex refresh: clear routing last_error, write last_refresh.
+    pub fn apply_codex_admin_refresh(
+        &self,
+        account_name: &str,
+        last_refresh_at_ms: i64,
+        updated_at_ms: i64,
+    ) {
+        let seq = self.next_seq();
+        self.rcu(|replica| {
+            if let Some(account) = replica.routing.codex_accounts.get_mut(account_name) {
+                account.last_error = None;
+                account.last_refresh_at_ms = Some(last_refresh_at_ms);
+                account.account_updated_at_ms = updated_at_ms;
+                account.apply_seq = seq;
+                replica.routing.routing_epoch = replica.routing.routing_epoch.saturating_add(1);
+            }
+        });
+    }
+
+    /// Full-scan token plane: merge incoming, drop PG-missing rows without
+    /// local seq.
+    pub fn apply_token_full_scan(&self, incoming: TokenPlane) {
+        self.rcu(|replica| {
+            let incoming_kiro: Vec<String> = incoming.kiro_auth.keys().cloned().collect();
+            let incoming_codex: Vec<String> = incoming.codex_auth.keys().cloned().collect();
+            super::replica::merge_delta_tokens(replica, incoming);
+            replica.tokens.kiro_auth.retain(|name, entry| {
+                incoming_kiro
+                    .iter()
+                    .any(|incoming_name| incoming_name == name)
+                    || entry.apply_seq > 0
+            });
+            replica.tokens.codex_auth.retain(|name, entry| {
+                incoming_codex
+                    .iter()
+                    .any(|incoming_name| incoming_name == name)
+                    || entry.apply_seq > 0
+            });
         });
     }
 
@@ -247,4 +436,35 @@ impl LocalDispatchCache {
             super::replica::merge_delta_tokens(replica, incoming);
         });
     }
+}
+
+fn stamp_runtime_policy(
+    keys: &mut std::collections::HashMap<String, KeyDispatchEntry>,
+    runtime: &RuntimeConfigRecord,
+) {
+    for key in keys.values_mut() {
+        stamp_key_runtime_policy(&mut key.policy, runtime);
+    }
+}
+
+pub(crate) fn stamp_key_runtime_policy(policy: &mut KeyRoutePolicy, runtime: &RuntimeConfigRecord) {
+    policy.upstream_headers_timeout_ms = runtime.kiro_upstream_headers_timeout_ms.max(0) as u64;
+    policy.stream_idle_timeout_ms = runtime.kiro_stream_idle_timeout_ms.max(0) as u64;
+    policy.cache_kmodels_json = runtime.kiro_cache_kmodels_json.clone();
+    if policy.cache_policy_json.is_empty() || policy.cache_policy_json == "{}" {
+        policy.cache_policy_json = runtime.kiro_cache_policy_json.clone();
+    }
+    policy.context_usage_min_request_tokens =
+        runtime.kiro_context_usage_min_request_tokens.max(0) as u64;
+    policy.compact_trigger_tokens = runtime.kiro_compact_trigger_tokens.max(0) as u64;
+    policy.prefix_cache_mode = runtime.kiro_prefix_cache_mode.clone();
+    policy.prefix_cache_max_tokens = runtime.kiro_prefix_cache_max_tokens.max(0) as u64;
+    policy.prefix_cache_entry_ttl_seconds =
+        runtime.kiro_prefix_cache_entry_ttl_seconds.max(0) as u64;
+    policy.conversation_anchor_max_entries =
+        runtime.kiro_conversation_anchor_max_entries.max(0) as u64;
+    policy.conversation_anchor_ttl_seconds =
+        runtime.kiro_conversation_anchor_ttl_seconds.max(0) as u64;
+    policy.status_refresh_interval_seconds =
+        runtime.kiro_status_refresh_max_interval_seconds.max(0) as u64;
 }

@@ -65,6 +65,25 @@ pub(crate) async fn ensure_context_for_route(
 
     let refresh_lock = refresh_lock_for_account(&route.account_name)?;
     let _guard = refresh_lock.lock().await;
+    if let Some(cache) = llm_access_store::local_dispatch_cache::LocalDispatchCache::live() {
+        if let Ok(Some(row)) = cache
+            .reload_account_auth(llm_access_core::store::PROVIDER_CODEX, &route.account_name)
+            .await
+        {
+            cache.apply_token_update(llm_access_store::local_dispatch_cache::TokenApply {
+                provider: llm_access_core::store::PROVIDER_CODEX,
+                account_name: row.account_name,
+                auth_json: row.auth_json,
+                updated_at_ms: row.updated_at_ms,
+                status: row.status,
+                last_error: row.last_error,
+                last_refresh_at_ms: row.last_refresh_at_ms,
+                profile_arn: row.profile_arn,
+                user_id: row.user_id,
+                account_id: row.account_id,
+            });
+        }
+    }
     let latest_route = store
         .resolve_codex_account_route(&route.account_name)
         .await?

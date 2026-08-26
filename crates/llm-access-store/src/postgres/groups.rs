@@ -10,7 +10,7 @@ use llm_access_core::store::{
 use super::{decode::decode_admin_account_group_row, PostgresControlRepository};
 
 impl PostgresControlRepository {
-    async fn list_admin_account_groups_rows(
+    pub(super) async fn list_admin_account_groups_rows(
         &self,
         provider_type: &str,
     ) -> anyhow::Result<Vec<AdminAccountGroup>> {
@@ -179,6 +179,11 @@ impl AdminAccountGroupStore for PostgresControlRepository {
             )
             .await
             .context("create postgres account group")?;
+        self.apply_local_group_upsert(
+            group.id.clone(),
+            group.account_names.clone(),
+            group.created_at_ms,
+        );
         self.bump_dispatch_generation(&group.provider_type).await;
         self.get_admin_account_group_row(&group.id)
             .await?
@@ -212,6 +217,11 @@ impl AdminAccountGroupStore for PostgresControlRepository {
             )
             .await
             .context("patch postgres account group")?;
+        self.apply_local_group_upsert(
+            group.id.clone(),
+            group.account_names.clone(),
+            group.updated_at,
+        );
         self.bump_dispatch_generation(&group.provider_type).await;
         Ok(Some(group))
     }
@@ -228,6 +238,7 @@ impl AdminAccountGroupStore for PostgresControlRepository {
             .execute("DELETE FROM llm_account_groups WHERE group_id = $1", &[&group_id])
             .await
             .context("delete postgres account group")?;
+        self.apply_local_group_delete(&group.provider_type, group_id);
         self.bump_dispatch_generation(&group.provider_type).await;
         Ok(Some(group))
     }

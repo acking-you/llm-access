@@ -2,9 +2,13 @@
 
 use std::time::Instant;
 
-use llm_access_core::store::{
-    AuthenticatedKey, CodexRouteResolveReport, CodexRouteResolveTiming, KiroRouteResolveReport,
-    KiroRouteResolveTiming, ProviderCodexRoute, ProviderKiroRoute, KEY_STATUS_ACTIVE,
+use llm_access_core::{
+    provider::RouteStrategy,
+    store::{
+        AuthenticatedKey, CodexRouteResolveReport, CodexRouteResolveTiming, KiroRouteResolveReport,
+        KiroRouteResolveTiming, ProviderAnthropicUpstreamResolution,
+        ProviderAnthropicUpstreamRoute, ProviderCodexRoute, ProviderKiroRoute, KEY_STATUS_ACTIVE,
+    },
 };
 
 use super::{
@@ -170,6 +174,7 @@ impl LocalDispatchCache {
             };
         }
         let mut routes = Vec::new();
+        let mut route_weight_tiers = std::collections::BTreeMap::new();
         for name in &entry.selected_account_names {
             let Some(view) = replica.routing.codex_accounts.get(name) else {
                 continue;
@@ -177,19 +182,115 @@ impl LocalDispatchCache {
             if view.status != KEY_STATUS_ACTIVE {
                 continue;
             }
-            let cached_error_message = view.last_error.clone();
+            let auth_json = replica
+                .tokens
+                .codex_auth
+                .get(name)
+                .map(|token| token.auth_json.as_str())
+                .unwrap_or("");
+            let cached_error_message = crate::postgres::codex_routing::codex_cached_error_message(
+                name,
+                view.last_error.as_deref(),
+                view.last_refresh_at_ms,
+                view.auth_refresh_enabled,
+                auth_json,
+                &Default::default(),
+            );
             if cached_error_message
                 .as_deref()
                 .is_some_and(llm_access_core::store::is_terminal_codex_auth_error)
             {
                 continue;
             }
+            route_weight_tiers.insert(name.clone(), view.route_weight_tier.clone());
             routes.push(build_codex_route(entry, view, cached_error_message));
         }
+        crate::postgres::codex_routing::sort_codex_routes_by_cached_quota(
+            &mut routes,
+            replica.routing.codex_rate_limit.as_ref(),
+            &replica.routing.runtime,
+            &route_weight_tiers,
+            None,
+        );
         let candidate_count = routes.len() as u64;
         CodexRouteResolveReport {
             routes,
             timing: memory_codex_timing(self, candidate_count, elapsed_ms(started)),
+        }
+    }
+
+    /// Resolve direct Anthropic channels from the replica.
+    pub fn resolve_anthropic(&self, key: &AuthenticatedKey) -> ProviderAnthropicUpstreamResolution {
+        let started = Instant::now();
+        let replica = self.replica.load();
+        let Some(entry) = replica.routing.keys_by_id.get(&key.key_id) else {
+            return ProviderAnthropicUpstreamResolution {
+                kiro_snapshot_timing: memory_kiro_timing(self, 0, 0, 0, 0, elapsed_ms(started)),
+                ..ProviderAnthropicUpstreamResolution::disabled()
+            };
+        };
+        if entry.provider_type != llm_access_core::store::PROVIDER_KIRO {
+            return ProviderAnthropicUpstreamResolution {
+                kiro_snapshot_timing: memory_kiro_timing(self, 0, 0, 0, 0, elapsed_ms(started)),
+                ..ProviderAnthropicUpstreamResolution::disabled()
+            };
+        }
+        let pool_mode = llm_access_core::store::canonical_anthropic_upstream_pool_mode(Some(
+            &entry.policy.anthropic_upstream_pool_mode,
+        ));
+        if pool_mode == llm_access_core::store::ANTHROPIC_UPSTREAM_POOL_MODE_DISABLED {
+            return ProviderAnthropicUpstreamResolution {
+                pool_mode,
+                model_channel_preferences: Default::default(),
+                routes: Vec::new(),
+                kiro_snapshot_timing: memory_kiro_timing(self, 0, 0, 0, 0, elapsed_ms(started)),
+            };
+        }
+        let route_strategy_at_event = match entry.route_strategy.as_str() {
+            "fixed" => RouteStrategy::Fixed,
+            _ => RouteStrategy::Auto,
+        };
+        let mut routes = Vec::new();
+        for channel in replica.routing.anthropic_channels.values() {
+            if channel.status != KEY_STATUS_ACTIVE || channel.weight <= 0 {
+                continue;
+            }
+            let Some(api_key) = channel
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            routes.push(ProviderAnthropicUpstreamRoute {
+                channel_name: channel.channel_name.clone(),
+                pool_mode_at_event: pool_mode.clone(),
+                account_group_id_at_event: entry.account_group_id.clone(),
+                route_strategy_at_event,
+                base_url: channel.base_url.clone(),
+                api_key: api_key.to_string(),
+                weight: channel.weight.max(0) as u64,
+                request_max_concurrency: entry.policy.request_max_concurrency,
+                request_min_start_interval_ms: entry.policy.request_min_start_interval_ms,
+                moderation_enabled: entry.policy.moderation_enabled,
+                channel_max_concurrency: channel.max_concurrency.max(1) as u64,
+                channel_rpm_limit: channel.rpm_limit.max(1) as u64,
+                channel_min_start_interval_ms: channel.min_start_interval_ms.max(0) as u64,
+                cache_hit_rate_limits: channel.cache_hit_rate_limits.clone(),
+                model_name_map_json: entry.policy.model_name_map_json.clone(),
+                billable_model_multipliers_json: entry
+                    .policy
+                    .billable_model_multipliers_json
+                    .clone(),
+                proxy: channel.proxy.clone(),
+            });
+        }
+        ProviderAnthropicUpstreamResolution {
+            pool_mode,
+            model_channel_preferences: entry.policy.model_channel_preferences.clone(),
+            routes,
+            kiro_snapshot_timing: memory_kiro_timing(self, 0, 0, 0, 0, elapsed_ms(started)),
         }
     }
 

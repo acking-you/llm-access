@@ -4,7 +4,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 
-use super::replica::DispatchReplica;
+use super::replica::{DispatchReplica, TokenPlane};
 
 /// One-account auth row loaded from Postgres before OAuth.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +42,12 @@ pub trait DispatchSource: Send + Sync {
         provider: &str,
         account: &str,
     ) -> Result<Option<AccountAuthRow>>;
+    /// Incremental token rows with `updated_at_ms > since_ms`.
+    async fn load_token_delta(&self, since_ms: i64) -> Result<TokenPlane>;
+    /// Full token plane used by the 5-minute scan.
+    async fn load_token_plane(&self) -> Result<TokenPlane>;
+    /// Best-effort Valkey SET of the current replica. Never INCR.
+    async fn mirror_replica(&self, replica: &DispatchReplica) -> Result<()>;
 }
 
 /// Source that panics if the request path ever hydrates.
@@ -63,5 +69,20 @@ impl DispatchSource for PanicSource {
             "local dispatch request path must not call DispatchSource::load_account_auth \
              ({provider}/{account})"
         );
+    }
+
+    async fn load_token_delta(&self, since_ms: i64) -> Result<TokenPlane> {
+        panic!(
+            "local dispatch request path must not call DispatchSource::load_token_delta \
+             ({since_ms})"
+        );
+    }
+
+    async fn load_token_plane(&self) -> Result<TokenPlane> {
+        panic!("local dispatch request path must not call DispatchSource::load_token_plane");
+    }
+
+    async fn mirror_replica(&self, _replica: &DispatchReplica) -> Result<()> {
+        panic!("local dispatch request path must not call DispatchSource::mirror_replica");
     }
 }

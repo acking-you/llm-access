@@ -557,6 +557,9 @@ impl ProviderRouteStore for PostgresControlRepository {
         &self,
         key: &AuthenticatedKey,
     ) -> anyhow::Result<ProviderAnthropicUpstreamResolution> {
+        if let Some(cache) = self.ensure_local_dispatch_ready()? {
+            return Ok(cache.resolve_anthropic(key));
+        }
         let mut kiro_snapshot_timing = KiroRouteResolveTiming::default();
         let Some(snapshot) = self
             .load_kiro_request_snapshot_cached(&key.key_id, &mut kiro_snapshot_timing)
@@ -664,6 +667,11 @@ impl ProviderRouteStore for PostgresControlRepository {
         &self,
         key: &AuthenticatedKey,
     ) -> anyhow::Result<String> {
+        if let Some(cache) = self.ensure_local_dispatch_ready()? {
+            return Ok(llm_access_core::store::canonical_anthropic_upstream_pool_mode(Some(
+                &cache.resolve_anthropic(key).pool_mode,
+            )));
+        }
         let Some(snapshot) = self
             .load_kiro_request_snapshot_cached(&key.key_id, &mut KiroRouteResolveTiming::default())
             .await?
@@ -909,6 +917,9 @@ impl ProviderRouteStore for PostgresControlRepository {
             serde_json::to_string(&settings).context("serialize postgres codex settings")?;
         record.updated_at_ms = updated_at_ms;
         self.upsert_codex_account(&record).await?;
+        if let Some(cache) = self.local_dispatch() {
+            cache.apply_codex_auth_refresh_enabled(&record.account_name, enabled, updated_at_ms);
+        }
         self.invalidate_account_cache(core_store::PROVIDER_CODEX, &record.account_name)
             .await;
         self.bump_dispatch_generation(core_store::PROVIDER_CODEX)

@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -16,10 +16,12 @@ mod backend;
 mod read;
 mod replica;
 
+pub(crate) use apply::stamp_key_runtime_policy;
 pub use backend::{AccountAuthRow, DispatchSource, PanicSource};
 pub use replica::{
-    CodexRoutingEntry, DispatchReplica, KeyDispatchEntry, KeyRoutePolicy, KiroRoutingEntry,
-    TokenEntry, TokenPlane, Tombstone, TombstoneKey,
+    expand_selected_account_names, AnthropicChannelEntry, CodexRoutingEntry, DispatchReplica,
+    GroupEntry, KeyDispatchEntry, KeyRoutePolicy, KiroRoutingEntry, TokenEntry, TokenPlane,
+    Tombstone, TombstoneKey,
 };
 
 /// Runtime knobs for the background hydrate actor.
@@ -108,6 +110,9 @@ pub struct LocalDispatchCache {
     apply_seq: AtomicU64,
     last_hydrate_error: ArcSwap<Option<String>>,
     source: std::sync::OnceLock<Arc<dyn DispatchSource>>,
+    hydrate_notify: tokio::sync::Notify,
+    needs_hydrate: AtomicBool,
+    last_token_seen_ms: AtomicI64,
 }
 
 impl LocalDispatchCache {
@@ -119,6 +124,9 @@ impl LocalDispatchCache {
             apply_seq: AtomicU64::new(1),
             last_hydrate_error: ArcSwap::from_pointee(None),
             source: std::sync::OnceLock::new(),
+            hydrate_notify: tokio::sync::Notify::new(),
+            needs_hydrate: AtomicBool::new(false),
+            last_token_seen_ms: AtomicI64::new(0),
         })
     }
 
@@ -130,6 +138,9 @@ impl LocalDispatchCache {
             apply_seq: AtomicU64::new(1),
             last_hydrate_error: ArcSwap::from_pointee(None),
             source: std::sync::OnceLock::new(),
+            hydrate_notify: tokio::sync::Notify::new(),
+            needs_hydrate: AtomicBool::new(false),
+            last_token_seen_ms: AtomicI64::new(0),
         })
     }
 
@@ -153,6 +164,41 @@ impl LocalDispatchCache {
             return Ok(None);
         };
         source.load_account_auth(provider, account).await
+    }
+
+    /// Wake the background actor for a full hydrate. Admin apply failures use
+    /// this as a safety net; it is not the request-path miss path.
+    pub fn notify_hydrate(&self) {
+        self.needs_hydrate.store(true, Ordering::Release);
+        self.hydrate_notify.notify_one();
+    }
+
+    /// Expand selected account names using the live replica maps.
+    pub fn expand_selected_account_names_for(
+        &self,
+        provider: &str,
+        strategy: &str,
+        group_id: Option<&str>,
+        fixed_account_name: Option<&str>,
+        auto_account_names: &[String],
+    ) -> Vec<String> {
+        let replica = self.replica.load();
+        replica::expand_selected_account_names(
+            &replica.routing,
+            provider,
+            strategy,
+            group_id,
+            fixed_account_name,
+            auto_account_names,
+        )
+    }
+
+    /// Runtime config plus groups used when converting a committed key bundle.
+    pub fn runtime_and_groups(
+        &self,
+    ) -> (crate::records::RuntimeConfigRecord, std::collections::HashMap<String, GroupEntry>) {
+        let replica = self.replica.load();
+        (replica.routing.runtime.clone(), replica.routing.groups_by_id.clone())
     }
 
     /// Snapshot operator stats.

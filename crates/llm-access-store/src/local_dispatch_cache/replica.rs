@@ -5,11 +5,14 @@ use std::{collections::HashMap, fmt};
 use llm_access_core::{
     provider::RouteStrategy,
     store::{
-        default_kiro_pool_strategy, AdminKiroBalanceView, AdminKiroCacheView, AuthenticatedKey,
-        ProviderProxyConfig, DEFAULT_KIRO_CHANNEL_RPM_LIMIT, DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS,
+        default_kiro_pool_strategy, AdminKiroBalanceView, AdminKiroCacheView,
+        AnthropicCacheHitRateLimit, AuthenticatedKey, CodexRateLimitStatus, ProviderProxyConfig,
+        DEFAULT_KIRO_CHANNEL_RPM_LIMIT, DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS,
         DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS, PROVIDER_CODEX, PROVIDER_KIRO,
     },
 };
+
+use crate::records::RuntimeConfigRecord;
 
 /// Tombstone identity for a deleted live row.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -38,6 +41,46 @@ pub struct Tombstone {
     /// Deletion time in Unix milliseconds.
     pub deleted_at_ms: i64,
     /// In-process apply sequence at deletion.
+    pub apply_seq: u64,
+}
+
+/// Account-group membership used to expand `selected_account_names`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupEntry {
+    /// Member account names.
+    pub account_names: Vec<String>,
+    /// Group-row `updated_at_ms`.
+    pub updated_at_ms: i64,
+    /// In-process apply sequence.
+    pub apply_seq: u64,
+}
+
+/// Direct Anthropic upstream channel copied onto the routing plane.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnthropicChannelEntry {
+    /// Channel name.
+    pub channel_name: String,
+    /// Channel status.
+    pub status: String,
+    /// Anthropic-compatible base URL.
+    pub base_url: String,
+    /// API key sent as `x-api-key`.
+    pub api_key: Option<String>,
+    /// Manual scheduler weight.
+    pub weight: i64,
+    /// Channel concurrency cap.
+    pub max_concurrency: i64,
+    /// Channel RPM.
+    pub rpm_limit: i64,
+    /// Channel min-start interval.
+    pub min_start_interval_ms: i64,
+    /// Cache hit-rate caps.
+    pub cache_hit_rate_limits: Vec<AnthropicCacheHitRateLimit>,
+    /// Resolved proxy.
+    pub proxy: Option<ProviderProxyConfig>,
+    /// Channel-row clock.
+    pub updated_at_ms: i64,
+    /// In-process apply sequence.
     pub apply_seq: u64,
 }
 
@@ -121,6 +164,8 @@ pub struct KeyDispatchEntry {
     pub account_group_id: Option<String>,
     /// Selected account names for this key.
     pub selected_account_names: Vec<String>,
+    /// True when auto-routing with no group and no explicit account list.
+    pub uses_default_account_pool: bool,
     /// Key-row `updated_at_ms`.
     pub key_updated_at_ms: i64,
     /// In-process apply sequence for routing fields.
@@ -436,8 +481,14 @@ pub struct RoutingPlane {
     pub kiro_accounts: HashMap<String, KiroRoutingEntry>,
     /// Codex accounts.
     pub codex_accounts: HashMap<String, CodexRoutingEntry>,
-    /// Group id → member names.
-    pub groups_by_id: HashMap<String, Vec<String>>,
+    /// Group id → membership.
+    pub groups_by_id: HashMap<String, GroupEntry>,
+    /// Direct Anthropic channels.
+    pub anthropic_channels: HashMap<String, AnthropicChannelEntry>,
+    /// Latest runtime config used to stamp key policy.
+    pub runtime: RuntimeConfigRecord,
+    /// Optional Codex rate-limit snapshot used to sort candidates.
+    pub codex_rate_limit: Option<CodexRateLimitStatus>,
     /// Merge-only tombstones.
     pub tombstones: HashMap<TombstoneKey, Tombstone>,
 }
@@ -568,6 +619,60 @@ fn apply_incoming_codex(
     }
 }
 
+fn apply_incoming_group(
+    groups: &mut HashMap<String, GroupEntry>,
+    tombstones: &HashMap<TombstoneKey, Tombstone>,
+    id: String,
+    incoming: GroupEntry,
+) {
+    if tombstone_blocks(
+        tombstones.get(&TombstoneKey::Group(id.clone())),
+        incoming.updated_at_ms,
+        incoming.apply_seq,
+    ) {
+        return;
+    }
+    match groups.get(&id) {
+        Some(existing)
+            if clock_ge(
+                existing.updated_at_ms,
+                existing.apply_seq,
+                incoming.updated_at_ms,
+                incoming.apply_seq,
+            ) => {},
+        _ => {
+            groups.insert(id, incoming);
+        },
+    }
+}
+
+fn apply_incoming_channel(
+    channels: &mut HashMap<String, AnthropicChannelEntry>,
+    tombstones: &HashMap<TombstoneKey, Tombstone>,
+    incoming: AnthropicChannelEntry,
+) {
+    let name = incoming.channel_name.clone();
+    if tombstone_blocks(
+        tombstones.get(&TombstoneKey::Channel(name.clone())),
+        incoming.updated_at_ms,
+        incoming.apply_seq,
+    ) {
+        return;
+    }
+    match channels.get(&name) {
+        Some(existing)
+            if clock_ge(
+                existing.updated_at_ms,
+                existing.apply_seq,
+                incoming.updated_at_ms,
+                incoming.apply_seq,
+            ) => {},
+        _ => {
+            channels.insert(name, incoming);
+        },
+    }
+}
+
 fn apply_incoming_key(
     keys_by_id: &mut HashMap<String, KeyDispatchEntry>,
     keys_by_hash: &mut HashMap<String, String>,
@@ -672,7 +777,46 @@ pub fn merge_hydrate_full(
             || entry.apply_seq > 0
     });
 
-    current.routing.groups_by_id = incoming.routing.groups_by_id;
+    let incoming_groups: Vec<String> = incoming.routing.groups_by_id.keys().cloned().collect();
+    for (id, group) in incoming.routing.groups_by_id {
+        apply_incoming_group(
+            &mut current.routing.groups_by_id,
+            &current.routing.tombstones,
+            id,
+            group,
+        );
+    }
+    current.routing.groups_by_id.retain(|id, entry| {
+        incoming_groups.iter().any(|incoming_id| incoming_id == id) || entry.apply_seq > 0
+    });
+
+    let incoming_channels: Vec<String> = incoming
+        .routing
+        .anthropic_channels
+        .keys()
+        .cloned()
+        .collect();
+    for (_, channel) in incoming.routing.anthropic_channels {
+        apply_incoming_channel(
+            &mut current.routing.anthropic_channels,
+            &current.routing.tombstones,
+            channel,
+        );
+    }
+    current.routing.anthropic_channels.retain(|name, entry| {
+        incoming_channels
+            .iter()
+            .any(|incoming_name| incoming_name == name)
+            || entry.apply_seq > 0
+    });
+
+    if incoming.routing.runtime.updated_at_ms >= current.routing.runtime.updated_at_ms {
+        current.routing.runtime = incoming.routing.runtime;
+    }
+    if incoming.routing.codex_rate_limit.is_some() {
+        current.routing.codex_rate_limit = incoming.routing.codex_rate_limit;
+    }
+
     gc_tombstones(&mut current.routing.tombstones, hydrate_started_at_ms);
     current.routing.hydrated_at_ms = incoming
         .routing
@@ -701,6 +845,23 @@ pub fn merge_delta_tokens(current: &mut DispatchReplica, incoming: TokenPlane) {
         );
     }
     for (name, entry) in incoming.codex_auth {
+        let token_wins = current.tokens.codex_auth.get(&name).is_none_or(|existing| {
+            !clock_ge(
+                existing.updated_at_ms,
+                existing.apply_seq,
+                entry.updated_at_ms,
+                entry.apply_seq,
+            )
+        });
+        if token_wins {
+            if let Some(account) = current.routing.codex_accounts.get_mut(&name) {
+                if let Some(expires) =
+                    llm_access_core::store::codex_auth_access_token_expires_at_ms(&entry.auth_json)
+                {
+                    account.access_expires_at_ms = Some(expires);
+                }
+            }
+        }
         apply_incoming_token(
             &mut current.tokens.codex_auth,
             &current.routing.tombstones,
@@ -712,6 +873,96 @@ pub fn merge_delta_tokens(current: &mut DispatchReplica, incoming: TokenPlane) {
     if had_change {
         current.tokens.token_epoch = current.tokens.token_epoch.saturating_add(1);
     }
+}
+
+/// Expand a key's selected account names from the live replica maps.
+pub fn expand_selected_account_names(
+    routing: &RoutingPlane,
+    provider: &str,
+    strategy: &str,
+    group_id: Option<&str>,
+    fixed_account_name: Option<&str>,
+    auto_account_names: &[String],
+) -> Vec<String> {
+    let default_pool = if provider_is_kiro(provider) {
+        routing.kiro_accounts.keys().cloned().collect::<Vec<_>>()
+    } else if provider_is_codex(provider) {
+        routing.codex_accounts.keys().cloned().collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    match strategy {
+        "fixed" => {
+            if let Some(group_id) = group_id.filter(|value| !value.is_empty()) {
+                routing
+                    .groups_by_id
+                    .get(group_id)
+                    .map(|group| group.account_names.clone())
+                    .filter(|names| names.len() == 1)
+                    .unwrap_or_default()
+            } else {
+                fixed_account_name
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| vec![value.to_string()])
+                    .unwrap_or_default()
+            }
+        },
+        _ => {
+            if let Some(group_id) = group_id.filter(|value| !value.is_empty()) {
+                if let Some(group) = routing.groups_by_id.get(group_id) {
+                    if !group.account_names.is_empty() {
+                        return group.account_names.clone();
+                    }
+                }
+            }
+            if !auto_account_names.is_empty() {
+                return auto_account_names.to_vec();
+            }
+            default_pool
+        },
+    }
+}
+
+/// Recompute selected names for default-pool and grouped keys of one provider.
+pub fn fanout_selected_account_names(routing: &mut RoutingPlane, provider: &str) {
+    let default_pool = if provider_is_kiro(provider) {
+        routing.kiro_accounts.keys().cloned().collect::<Vec<_>>()
+    } else if provider_is_codex(provider) {
+        routing.codex_accounts.keys().cloned().collect::<Vec<_>>()
+    } else {
+        return;
+    };
+    for key in routing.keys_by_id.values_mut() {
+        if key.provider_type != provider {
+            continue;
+        }
+        if let Some(group_id) = key.account_group_id.as_deref() {
+            if let Some(group) = routing.groups_by_id.get(group_id) {
+                key.selected_account_names = group.account_names.clone();
+                continue;
+            }
+        }
+        if key.uses_default_account_pool {
+            key.selected_account_names = default_pool.clone();
+        }
+    }
+}
+
+/// Drop a deleted account name from every key's selected set, then fan-out.
+pub fn drop_account_from_selected_names(
+    routing: &mut RoutingPlane,
+    provider: &str,
+    account_name: &str,
+) {
+    for key in routing.keys_by_id.values_mut() {
+        if key.provider_type != provider {
+            continue;
+        }
+        key.selected_account_names
+            .retain(|name| name != account_name);
+    }
+    fanout_selected_account_names(routing, provider);
 }
 
 /// Delta merge for routing maps used by incremental reconcile of accounts.

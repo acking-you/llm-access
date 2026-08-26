@@ -39,8 +39,15 @@ mod codex_reset_credit;
 pub(crate) mod codex_routing;
 mod config;
 mod decode;
+mod dispatch_apply;
 mod dispatch_hydrate;
 pub use dispatch_hydrate::PostgresDispatchSource;
+
+/// True when a store error is the attached local-dispatch replica not yet
+/// ready.
+pub fn is_dispatch_cache_not_ready(err: &anyhow::Error) -> bool {
+    err.to_string() == DISPATCH_CACHE_NOT_READY
+}
 mod groups;
 mod json;
 mod keys;
@@ -802,18 +809,18 @@ impl PostgresControlRepository {
     }
 
     async fn bump_dispatch_generation(&self, provider: &str) {
-        let Some(cache) = self.request_cache.as_ref() else {
-            return;
-        };
-        let key = cache.dispatch_generation_key(provider);
-        if let Err(err) = cache.incr(&key).await {
-            tracing::warn!(
-                provider,
-                key = %key,
-                error = %err,
-                "request cache generation bump failed"
-            );
+        if let Some(cache) = self.request_cache.as_ref() {
+            let key = cache.dispatch_generation_key(provider);
+            if let Err(err) = cache.incr(&key).await {
+                tracing::warn!(
+                    provider,
+                    key = %key,
+                    error = %err,
+                    "request cache generation bump failed"
+                );
+            }
         }
+        self.notify_local_hydrate();
     }
 
     async fn count_rows(
@@ -1633,6 +1640,29 @@ mod tests {
             .context("seed postgres codex account page fixture")?;
         client.close().await;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn connect_without_migrations_ignores_local_dispatch_env() {
+        let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let previous = std::env::var("LLM_ACCESS_LOCAL_DISPATCH_CACHE").ok();
+        std::env::set_var("LLM_ACCESS_LOCAL_DISPATCH_CACHE", "on");
+        let _guard = test_db_guard().await;
+        let repo =
+            super::PostgresControlRepository::connect_without_migrations(&database_url, None)
+                .await
+                .expect("connect postgres without migrations");
+        match previous {
+            Some(value) => std::env::set_var("LLM_ACCESS_LOCAL_DISPATCH_CACHE", value),
+            None => std::env::remove_var("LLM_ACCESS_LOCAL_DISPATCH_CACHE"),
+        }
+        assert!(
+            repo.local_dispatch().is_none(),
+            "image-gateway connect path must not attach local dispatch from env"
+        );
     }
 
     #[tokio::test]

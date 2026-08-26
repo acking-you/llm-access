@@ -1165,11 +1165,13 @@ impl AdminKeyStore for PostgresControlRepository {
             updated_at_ms: key.created_at_ms,
         };
         Self::upsert_key_bundle_client(&self.client, &key_record, &route, &rollup).await?;
-        self.bump_dispatch_generation(&key.provider_type).await;
-        self.load_key_bundle_by_id(&key.id)
+        let created = self
+            .load_key_bundle_by_id(&key.id)
             .await?
-            .map(|bundle| admin_key_from_bundle(&bundle))
-            .context("created postgres admin key disappeared")
+            .context("created postgres admin key disappeared")?;
+        self.apply_local_key_upsert(&created);
+        self.bump_dispatch_generation(&key.provider_type).await;
+        Ok(admin_key_from_bundle(&created))
     }
 
     async fn patch_admin_key(
@@ -1300,6 +1302,7 @@ impl AdminKeyStore for PostgresControlRepository {
         bundle.rollup.updated_at_ms = bundle.rollup.updated_at_ms.max(patch.updated_at_ms);
         Self::upsert_key_bundle_client(&self.client, &bundle.key, &bundle.route, &bundle.rollup)
             .await?;
+        self.apply_local_key_upsert(&bundle);
         self.invalidate_authenticated_key_cache_by_ids(std::slice::from_ref(&bundle.key.key_id))
             .await;
         self.invalidate_request_snapshot_cache(&bundle.key.provider_type, &bundle.key.key_id)
@@ -1318,6 +1321,7 @@ impl AdminKeyStore for PostgresControlRepository {
             .execute("DELETE FROM llm_keys WHERE key_id = $1", &[&key_id])
             .await
             .context("delete postgres admin key")?;
+        self.apply_local_key_delete(&bundle);
         self.invalidate_authenticated_key_cache_by_ids(std::slice::from_ref(&bundle.key.key_id))
             .await;
         self.invalidate_request_snapshot_cache(&bundle.key.provider_type, &bundle.key.key_id)

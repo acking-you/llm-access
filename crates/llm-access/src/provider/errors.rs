@@ -171,16 +171,40 @@ fn kiro_error_reason(body: &str) -> Option<String> {
         .map(str::to_string)
 }
 pub fn anthropic_json_error_body(error_type: &str, message: &str) -> String {
-    serde_json::json!({
-        "error": {
-            "type": error_type,
-            "message": message,
-        }
-    })
+    anthropic_json_error_body_with_code(error_type, message, None)
+}
+pub fn anthropic_json_error_body_with_code(
+    error_type: &str,
+    message: &str,
+    code: Option<&str>,
+) -> String {
+    match code {
+        Some(code) => serde_json::json!({
+            "error": {
+                "type": error_type,
+                "message": message,
+                "code": code,
+            }
+        }),
+        None => serde_json::json!({
+            "error": {
+                "type": error_type,
+                "message": message,
+            }
+        }),
+    }
     .to_string()
 }
 pub fn anthropic_json_error(status: StatusCode, error_type: &str, message: &str) -> Response {
-    let body = anthropic_json_error_body(error_type, message);
+    anthropic_json_error_with_code(status, error_type, message, None)
+}
+pub fn anthropic_json_error_with_code(
+    status: StatusCode,
+    error_type: &str,
+    message: &str,
+    code: Option<&str>,
+) -> Response {
+    let body = anthropic_json_error_body_with_code(error_type, message, code);
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
@@ -211,7 +235,11 @@ fn codex_json_error_body_with_code(
     })
     .to_string()
 }
-fn codex_json_error_with_code(status: StatusCode, message: &str, code: Option<&str>) -> Response {
+pub(crate) fn codex_json_error_with_code(
+    status: StatusCode,
+    message: &str,
+    code: Option<&str>,
+) -> Response {
     let body = codex_json_error_body_with_code(status, message, code);
     Response::builder()
         .status(status)
@@ -301,6 +329,26 @@ pub fn codex_surface_error_response_with_code(
         codex_json_error_with_code(status, message, code)
     }
 }
+pub fn dispatch_cache_not_ready_response(path: &str) -> Response {
+    const MESSAGE: &str = "dispatch cache is not ready";
+    const CODE: &str = llm_access_store::postgres::DISPATCH_CACHE_NOT_READY;
+    if path == "/v1/messages"
+        || path.starts_with("/v1/messages?")
+        || path.contains("/kiro-gateway/")
+        || path == "/v1/models"
+        || path.starts_with("/v1/models?")
+    {
+        anthropic_json_error_with_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "api_error",
+            MESSAGE,
+            Some(CODE),
+        )
+    } else {
+        codex_json_error_with_code(StatusCode::SERVICE_UNAVAILABLE, MESSAGE, Some(CODE))
+    }
+}
+
 pub fn extract_error_message_from_json_value(value: &Value) -> Option<String> {
     if let Some(message) = value.get("error").and_then(Value::as_str) {
         return Some(message.to_string());

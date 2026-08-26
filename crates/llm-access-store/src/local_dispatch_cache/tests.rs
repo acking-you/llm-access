@@ -52,6 +52,7 @@ fn kiro_key(id: &str, hash: &str, names: Vec<&str>) -> KeyDispatchEntry {
         route_strategy: "auto".to_string(),
         account_group_id: None,
         selected_account_names: names.into_iter().map(str::to_string).collect(),
+        uses_default_account_pool: true,
         key_updated_at_ms: 1,
         apply_seq: 0,
         policy: super::KeyRoutePolicy::default(),
@@ -81,17 +82,7 @@ type ArcCache = std::sync::Arc<LocalDispatchCache>;
 fn hydrate_snapshot_keeping_keys(cache: &LocalDispatchCache) -> DispatchReplica {
     let current = cache.replica.load();
     DispatchReplica {
-        routing: super::replica::RoutingPlane {
-            keys_by_id: current.routing.keys_by_id.clone(),
-            keys_by_hash: current.routing.keys_by_hash.clone(),
-            kiro_accounts: current.routing.kiro_accounts.clone(),
-            codex_accounts: current.routing.codex_accounts.clone(),
-            groups_by_id: current.routing.groups_by_id.clone(),
-            tombstones: current.routing.tombstones.clone(),
-            routing_epoch: 0,
-            hydrated_at_ms: current.routing.hydrated_at_ms,
-            last_hydrate_started_at_ms: 0,
-        },
+        routing: current.routing.clone(),
         tokens: TokenPlane::default(),
     }
 }
@@ -352,6 +343,7 @@ fn terminal_codex_error_skips_account() {
         route_strategy: "auto".to_string(),
         account_group_id: None,
         selected_account_names: vec!["bad".to_string()],
+        uses_default_account_pool: false,
         key_updated_at_ms: 1,
         apply_seq: 0,
         policy: super::KeyRoutePolicy::default(),
@@ -370,6 +362,37 @@ impl LocalDispatchCache {
     fn rcu_for_test(&self, update: impl FnOnce(&mut DispatchReplica)) {
         self.rcu(update);
     }
+}
+
+#[test]
+fn apply_key_upsert_is_visible_before_hydrate() {
+    let cache = ready_cache_with_kiro(&["a"], 10.0);
+    let mut key = kiro_key("key-2", "hash-2", vec!["a"]);
+    key.uses_default_account_pool = true;
+    cache.apply_key_upsert(key);
+    let created = cache.authenticate("hash-2").expect("created key");
+    assert_eq!(created.key_id, "key-2");
+}
+
+#[test]
+fn group_upsert_fans_out_selected_names() {
+    let cache = ready_cache_with_kiro(&["a", "b"], 10.0);
+    cache.apply_group_upsert("g1".to_string(), vec!["b".to_string()], 10);
+    cache.rcu_for_test(|replica| {
+        if let Some(key) = replica.routing.keys_by_id.get_mut("key-1") {
+            key.account_group_id = Some("g1".to_string());
+            key.uses_default_account_pool = false;
+        }
+    });
+    cache.apply_group_upsert("g1".to_string(), vec!["a".to_string()], 11);
+    let key = cache.authenticate("hash-1").expect("key");
+    let names: Vec<_> = cache
+        .resolve_kiro(&key)
+        .routes
+        .into_iter()
+        .map(|route| route.account_name)
+        .collect();
+    assert_eq!(names, vec!["a".to_string()]);
 }
 
 #[test]

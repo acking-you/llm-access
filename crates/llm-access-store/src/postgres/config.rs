@@ -8,7 +8,9 @@ use super::{decode::decode_runtime_config_row, PostgresControlRepository};
 use crate::records::RuntimeConfigRecord;
 
 impl PostgresControlRepository {
-    async fn load_runtime_config_record(&self) -> anyhow::Result<Option<RuntimeConfigRecord>> {
+    pub(super) async fn load_runtime_config_record(
+        &self,
+    ) -> anyhow::Result<Option<RuntimeConfigRecord>> {
         self.ensure_connection_alive()?;
         let row = self
             .client
@@ -427,6 +429,7 @@ impl PostgresControlRepository {
             )
             .await
             .context("upsert postgres runtime config")?;
+        self.apply_local_runtime_config(record.clone());
         self.store_runtime_config_record_cached(Some(record)).await;
         self.bump_dispatch_generation(core_store::PROVIDER_CODEX)
             .await;
