@@ -1,6 +1,7 @@
 //! In-process dispatch replica used on the API request path.
 
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
         Arc,
@@ -9,6 +10,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
+use llm_access_core::store::DispatchLayerSample;
 
 mod actor;
 mod apply;
@@ -124,6 +126,56 @@ pub struct DispatchCacheStats {
     pub last_evicted_kind: Option<String>,
     /// When the last eviction ran, Unix ms.
     pub last_eviction_at_ms: i64,
+    /// Last lazy-fill terminal layer (`valkey` / `postgres`).
+    pub last_fill_layer: Option<String>,
+    /// When the last lazy fill ran, Unix ms.
+    pub last_fill_at_ms: i64,
+}
+
+/// One background actor job sample. No payloads.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DispatchJobSample {
+    /// `hydrate`, `token_reconcile`, `token_full_scan`, or `valkey_mirror`.
+    pub name: &'static str,
+    /// Successful runs.
+    pub ok: u64,
+    /// Failed runs.
+    pub errors: u64,
+    /// Last success, Unix ms.
+    pub last_ok_at_ms: i64,
+    /// Last failure, Unix ms.
+    pub last_error_at_ms: i64,
+    /// Duration of the last run.
+    pub last_ms: u64,
+    /// Last error, redacted.
+    pub last_error: Option<String>,
+}
+
+/// LRU working-set description for the operator UI.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DispatchAlgorithmSnapshot {
+    /// Algorithm name.
+    pub name: &'static str,
+    /// Entries the LRU will not drop.
+    pub pinned: &'static str,
+    /// Entry kinds the LRU may drop, coldest first among equals.
+    pub evicts: &'static [&'static str],
+    /// Why the last eviction ran.
+    pub last_eviction_reason: Option<String>,
+    /// What the last eviction dropped.
+    pub last_evicted_kind: Option<String>,
+    /// When the last eviction ran, Unix ms.
+    pub last_eviction_at_ms: i64,
+}
+
+/// Per-request miss stack recorded on lazy fill and consumed by the next
+/// resolve.
+#[derive(Debug, Clone)]
+pub struct DispatchFillTrace {
+    /// Ordered hops including the local miss that triggered the fill.
+    pub layers: Vec<DispatchLayerSample>,
+    /// Last hop that produced usable rows.
+    pub terminal_layer: String,
 }
 
 /// Auth + routing fields applied together from `save_*_auth_update`.
@@ -185,6 +237,13 @@ pub struct LocalDispatchCache {
     inventory_lists_postgres: AtomicU64,
     applies: AtomicU64,
     evictions: AtomicU64,
+    last_fill_layer: ArcSwap<Option<String>>,
+    last_fill_at_ms: AtomicI64,
+    pending_fills: ArcSwap<HashMap<String, DispatchFillTrace>>,
+    job_hydrate: JobCounters,
+    job_token_reconcile: JobCounters,
+    job_token_full_scan: JobCounters,
+    job_valkey_mirror: JobCounters,
 }
 
 impl LocalDispatchCache {
@@ -221,6 +280,13 @@ impl LocalDispatchCache {
             inventory_lists_postgres: AtomicU64::new(0),
             applies: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
+            last_fill_layer: ArcSwap::from_pointee(None),
+            last_fill_at_ms: AtomicI64::new(0),
+            pending_fills: ArcSwap::from_pointee(HashMap::new()),
+            job_hydrate: JobCounters::new(),
+            job_token_reconcile: JobCounters::new(),
+            job_token_full_scan: JobCounters::new(),
+            job_valkey_mirror: JobCounters::new(),
         })
     }
 
@@ -274,7 +340,6 @@ impl LocalDispatchCache {
         self.resolve_misses.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[allow(dead_code, reason = "Valkey-first lazy fill lands after Postgres slice fill")]
     pub(crate) fn note_valkey_fill(&self, ms: u64) {
         self.valkey_fills.fetch_add(1, Ordering::Relaxed);
         self.valkey_fill_ms.fetch_add(ms, Ordering::Relaxed);
@@ -305,6 +370,61 @@ impl LocalDispatchCache {
             self.valkey_mirrors.fetch_add(1, Ordering::Relaxed);
         } else {
             self.valkey_mirror_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn note_job_ok(&self, job: &str, ms: u64) {
+        self.job_counters(job).note_ok(ms);
+    }
+
+    pub(crate) fn note_job_err(&self, job: &str, ms: u64, error: String) {
+        self.job_counters(job).note_err(ms, error);
+    }
+
+    fn job_counters(&self, job: &str) -> &JobCounters {
+        match job {
+            "token_reconcile" => &self.job_token_reconcile,
+            "token_full_scan" => &self.job_token_full_scan,
+            "valkey_mirror" => &self.job_valkey_mirror,
+            _ => &self.job_hydrate,
+        }
+    }
+
+    pub(crate) fn record_fill_trace(&self, key_id: &str, trace: DispatchFillTrace) {
+        self.last_fill_layer
+            .store(Arc::new(Some(trace.terminal_layer.clone())));
+        self.last_fill_at_ms.store(unix_ms(), Ordering::Relaxed);
+        let mut next = (*self.pending_fills.load_full()).clone();
+        next.insert(key_id.to_string(), trace);
+        self.pending_fills.store(Arc::new(next));
+    }
+
+    pub(crate) fn take_fill_trace(&self, key_id: &str) -> Option<DispatchFillTrace> {
+        let mut next = (*self.pending_fills.load_full()).clone();
+        let trace = next.remove(key_id);
+        self.pending_fills.store(Arc::new(next));
+        trace
+    }
+
+    /// Background job samples for the admin snapshot.
+    pub fn job_samples(&self) -> Vec<DispatchJobSample> {
+        vec![
+            self.job_hydrate.sample("hydrate"),
+            self.job_token_reconcile.sample("token_reconcile"),
+            self.job_token_full_scan.sample("token_full_scan"),
+            self.job_valkey_mirror.sample("valkey_mirror"),
+        ]
+    }
+
+    /// LRU description for the admin snapshot.
+    pub fn algorithm_snapshot(&self) -> DispatchAlgorithmSnapshot {
+        DispatchAlgorithmSnapshot {
+            name: "lru_tokens_and_views",
+            pinned: "key_hashes",
+            evicts: &["kiro_token", "codex_token", "kiro_view", "codex_view"],
+            last_eviction_reason: (**self.last_eviction_reason.load()).clone(),
+            last_evicted_kind: (**self.last_evicted_kind.load()).clone(),
+            last_eviction_at_ms: self.last_eviction_at_ms.load(Ordering::Relaxed),
         }
     }
 
@@ -395,6 +515,8 @@ impl LocalDispatchCache {
             last_eviction_reason: (**self.last_eviction_reason.load()).clone(),
             last_evicted_kind: (**self.last_evicted_kind.load()).clone(),
             last_eviction_at_ms: self.last_eviction_at_ms.load(Ordering::Relaxed),
+            last_fill_layer: (**self.last_fill_layer.load()).clone(),
+            last_fill_at_ms: self.last_fill_at_ms.load(Ordering::Relaxed),
         }
     }
 
@@ -522,6 +644,54 @@ fn estimate_bytes(replica: &DispatchReplica) -> u64 {
         .saturating_add(key_bytes)
         .saturating_add(replica.routing.kiro_accounts.len().saturating_mul(1536))
         .saturating_add(replica.routing.codex_accounts.len().saturating_mul(1536))) as u64
+}
+
+struct JobCounters {
+    ok: AtomicU64,
+    errors: AtomicU64,
+    last_ok_at_ms: AtomicI64,
+    last_error_at_ms: AtomicI64,
+    last_ms: AtomicU64,
+    last_error: ArcSwap<Option<String>>,
+}
+
+impl JobCounters {
+    fn new() -> Self {
+        Self {
+            ok: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            last_ok_at_ms: AtomicI64::new(0),
+            last_error_at_ms: AtomicI64::new(0),
+            last_ms: AtomicU64::new(0),
+            last_error: ArcSwap::from_pointee(None),
+        }
+    }
+
+    fn note_ok(&self, ms: u64) {
+        self.ok.fetch_add(1, Ordering::Relaxed);
+        self.last_ms.store(ms, Ordering::Relaxed);
+        self.last_ok_at_ms.store(unix_ms(), Ordering::Relaxed);
+        self.last_error.store(Arc::new(None));
+    }
+
+    fn note_err(&self, ms: u64, error: String) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        self.last_ms.store(ms, Ordering::Relaxed);
+        self.last_error_at_ms.store(unix_ms(), Ordering::Relaxed);
+        self.last_error.store(Arc::new(Some(error)));
+    }
+
+    fn sample(&self, name: &'static str) -> DispatchJobSample {
+        DispatchJobSample {
+            name,
+            ok: self.ok.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+            last_ok_at_ms: self.last_ok_at_ms.load(Ordering::Relaxed),
+            last_error_at_ms: self.last_error_at_ms.load(Ordering::Relaxed),
+            last_ms: self.last_ms.load(Ordering::Relaxed),
+            last_error: (**self.last_error.load()).clone(),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ use llm_access_core::{
 
 use super::{
     replica::{KeyDispatchEntry, KiroRoutingEntry, TokenEntry},
-    LocalDispatchCache,
+    DispatchFillTrace, LocalDispatchCache,
 };
 
 fn kiro_schedulable(view: &KiroRoutingEntry) -> bool {
@@ -48,6 +48,25 @@ fn has_terminal_kiro_auth_error(account_error: Option<&str>, cache_error: Option
         .any(llm_access_core::store::kiro_error_is_auth_401)
 }
 
+fn resolve_layers(
+    fill: Option<DispatchFillTrace>,
+    total_ms: i64,
+) -> (String, String, Vec<llm_access_core::store::DispatchLayerSample>) {
+    if let Some(fill) = fill {
+        return (fill.terminal_layer.clone(), fill.terminal_layer, fill.layers);
+    }
+    ("local_memory".to_string(), "local_memory".to_string(), vec![
+        llm_access_core::store::DispatchLayerSample {
+            layer: "local_memory".to_string(),
+            hit: true,
+            ms: total_ms,
+            keys_tried: None,
+            keys_hit: None,
+            rows: None,
+        },
+    ])
+}
+
 fn memory_kiro_timing(
     cache: &LocalDispatchCache,
     selected: u64,
@@ -55,34 +74,29 @@ fn memory_kiro_timing(
     candidates: u64,
     filter_build_ms: i64,
     total_ms: i64,
+    fill: Option<DispatchFillTrace>,
 ) -> KiroRouteResolveTiming {
     let replica = cache.replica.load();
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0);
+    let (source, terminal_layer, layers) = resolve_layers(fill, total_ms);
     KiroRouteResolveTiming {
         total_ms,
-        snapshot_cache_hit: true,
+        snapshot_cache_hit: terminal_layer == "local_memory",
         account_view_selected_count: selected,
         account_view_missing_count: 0,
         account_view_loaded_count: loaded,
         filter_build_ms,
         candidate_count: candidates,
-        source: "local_memory".to_string(),
+        source,
         ready: cache.ready(),
         routing_epoch: replica.routing.routing_epoch,
         token_epoch: replica.tokens.token_epoch,
         routing_lag_ms: now_ms.saturating_sub(replica.routing.hydrated_at_ms),
-        terminal_layer: "local_memory".to_string(),
-        layers: vec![llm_access_core::store::DispatchLayerSample {
-            layer: "local_memory".to_string(),
-            hit: true,
-            ms: total_ms,
-            keys_tried: None,
-            keys_hit: None,
-            rows: None,
-        }],
+        terminal_layer,
+        layers,
         ..KiroRouteResolveTiming::default()
     }
 }
@@ -91,29 +105,24 @@ fn memory_codex_timing(
     cache: &LocalDispatchCache,
     candidates: u64,
     total_ms: i64,
+    fill: Option<DispatchFillTrace>,
 ) -> CodexRouteResolveTiming {
     let replica = cache.replica.load();
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0);
+    let (source, terminal_layer, layers) = resolve_layers(fill, total_ms);
     CodexRouteResolveTiming {
         total_ms,
         candidate_count: candidates,
-        source: "local_memory".to_string(),
+        source,
         ready: cache.ready(),
         routing_epoch: replica.routing.routing_epoch,
         token_epoch: replica.tokens.token_epoch,
         routing_lag_ms: now_ms.saturating_sub(replica.routing.hydrated_at_ms),
-        terminal_layer: "local_memory".to_string(),
-        layers: vec![llm_access_core::store::DispatchLayerSample {
-            layer: "local_memory".to_string(),
-            hit: true,
-            ms: total_ms,
-            keys_tried: None,
-            keys_hit: None,
-            rows: None,
-        }],
+        terminal_layer,
+        layers,
         ..CodexRouteResolveTiming::default()
     }
 }
@@ -159,6 +168,22 @@ impl LocalDispatchCache {
             .collect()
     }
 
+    /// Codex refresh inventory when the replica is fully hydrated.
+    pub fn codex_inventory_targets(&self) -> Vec<llm_access_core::store::CodexStatusRefreshTarget> {
+        let replica = self.replica.load();
+        replica
+            .routing
+            .codex_accounts
+            .values()
+            .map(|account| llm_access_core::store::CodexStatusRefreshTarget {
+                name: account.account_name.clone(),
+                status: account.status.clone(),
+                auto_reset_rate_limit_enabled: false,
+                auto_reset_rate_limit_threshold_percent: 3,
+            })
+            .collect()
+    }
+
     /// Look up a key by secret hash. Tombstones are not consulted.
     pub fn authenticate(&self, key_hash: &str) -> Option<AuthenticatedKey> {
         let replica = self.replica.load();
@@ -178,13 +203,29 @@ impl LocalDispatchCache {
             self.note_resolve_miss();
             return KiroRouteResolveReport {
                 routes: Vec::new(),
-                timing: memory_kiro_timing(self, 0, 0, 0, 0, elapsed_ms(started)),
+                timing: memory_kiro_timing(
+                    self,
+                    0,
+                    0,
+                    0,
+                    0,
+                    elapsed_ms(started),
+                    self.take_fill_trace(&key.key_id),
+                ),
             };
         };
         if entry.provider_type != llm_access_core::store::PROVIDER_KIRO {
             return KiroRouteResolveReport {
                 routes: Vec::new(),
-                timing: memory_kiro_timing(self, 0, 0, 0, 0, elapsed_ms(started)),
+                timing: memory_kiro_timing(
+                    self,
+                    0,
+                    0,
+                    0,
+                    0,
+                    elapsed_ms(started),
+                    self.take_fill_trace(&key.key_id),
+                ),
             };
         }
         let selected = entry.selected_account_names.len() as u64;
@@ -202,6 +243,7 @@ impl LocalDispatchCache {
             routes.push(build_kiro_route(entry, view));
         }
         let names = entry.selected_account_names.clone();
+        let fill = self.take_fill_trace(&key.key_id);
         drop(replica);
         self.touch_kiro_accounts(&names);
         self.note_resolve_hit();
@@ -216,6 +258,7 @@ impl LocalDispatchCache {
                 candidate_count,
                 filter_build_ms,
                 elapsed_ms(started),
+                fill,
             ),
         }
     }
@@ -225,15 +268,26 @@ impl LocalDispatchCache {
         let started = Instant::now();
         let replica = self.replica.load();
         let Some(entry) = replica.routing.keys_by_id.get(&key.key_id) else {
+            self.note_resolve_miss();
             return CodexRouteResolveReport {
                 routes: Vec::new(),
-                timing: memory_codex_timing(self, 0, elapsed_ms(started)),
+                timing: memory_codex_timing(
+                    self,
+                    0,
+                    elapsed_ms(started),
+                    self.take_fill_trace(&key.key_id),
+                ),
             };
         };
         if entry.provider_type != llm_access_core::store::PROVIDER_CODEX {
             return CodexRouteResolveReport {
                 routes: Vec::new(),
-                timing: memory_codex_timing(self, 0, elapsed_ms(started)),
+                timing: memory_codex_timing(
+                    self,
+                    0,
+                    elapsed_ms(started),
+                    self.take_fill_trace(&key.key_id),
+                ),
             };
         }
         let mut routes = Vec::new();
@@ -275,10 +329,12 @@ impl LocalDispatchCache {
             &route_weight_tiers,
             None,
         );
+        let fill = self.take_fill_trace(&key.key_id);
         let candidate_count = routes.len() as u64;
+        self.note_resolve_hit();
         CodexRouteResolveReport {
             routes,
-            timing: memory_codex_timing(self, candidate_count, elapsed_ms(started)),
+            timing: memory_codex_timing(self, candidate_count, elapsed_ms(started), fill),
         }
     }
 
@@ -288,13 +344,29 @@ impl LocalDispatchCache {
         let replica = self.replica.load();
         let Some(entry) = replica.routing.keys_by_id.get(&key.key_id) else {
             return ProviderAnthropicUpstreamResolution {
-                kiro_snapshot_timing: memory_kiro_timing(self, 0, 0, 0, 0, elapsed_ms(started)),
+                kiro_snapshot_timing: memory_kiro_timing(
+                    self,
+                    0,
+                    0,
+                    0,
+                    0,
+                    elapsed_ms(started),
+                    None,
+                ),
                 ..ProviderAnthropicUpstreamResolution::disabled()
             };
         };
         if entry.provider_type != llm_access_core::store::PROVIDER_KIRO {
             return ProviderAnthropicUpstreamResolution {
-                kiro_snapshot_timing: memory_kiro_timing(self, 0, 0, 0, 0, elapsed_ms(started)),
+                kiro_snapshot_timing: memory_kiro_timing(
+                    self,
+                    0,
+                    0,
+                    0,
+                    0,
+                    elapsed_ms(started),
+                    None,
+                ),
                 ..ProviderAnthropicUpstreamResolution::disabled()
             };
         }
@@ -306,7 +378,15 @@ impl LocalDispatchCache {
                 pool_mode,
                 model_channel_preferences: Default::default(),
                 routes: Vec::new(),
-                kiro_snapshot_timing: memory_kiro_timing(self, 0, 0, 0, 0, elapsed_ms(started)),
+                kiro_snapshot_timing: memory_kiro_timing(
+                    self,
+                    0,
+                    0,
+                    0,
+                    0,
+                    elapsed_ms(started),
+                    None,
+                ),
             };
         }
         let route_strategy_at_event = match entry.route_strategy.as_str() {
@@ -353,7 +433,7 @@ impl LocalDispatchCache {
             pool_mode,
             model_channel_preferences: entry.policy.model_channel_preferences.clone(),
             routes,
-            kiro_snapshot_timing: memory_kiro_timing(self, 0, 0, 0, 0, elapsed_ms(started)),
+            kiro_snapshot_timing: memory_kiro_timing(self, 0, 0, 0, 0, elapsed_ms(started), None),
         }
     }
 

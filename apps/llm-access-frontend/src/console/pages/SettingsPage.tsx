@@ -12,7 +12,7 @@ import { gatewayApi } from "../gateway-api";
 import type { JsonObject, JsonValue } from "../model";
 import { isEmptyObject, isObject, sparsePatch, text } from "../model";
 
-type SectionKey = "core" | "review" | "codex" | "kiro" | "usage";
+type SectionKey = "core" | "dispatch" | "review" | "codex" | "kiro" | "usage";
 
 interface FieldMetadata {
   label: string;
@@ -101,6 +101,7 @@ const FIELD_METADATA: Record<string, FieldMetadata> = {
 
 const SECTIONS: Record<SectionKey, { title: string }> = {
   core: { title: "核心运行参数" },
+  dispatch: { title: "Dispatch 本地 replica" },
   review: { title: "统一 Review Transport" },
   codex: { title: "Codex" },
   kiro: { title: "Kiro" },
@@ -108,6 +109,7 @@ const SECTIONS: Record<SectionKey, { title: string }> = {
 };
 
 function sectionFor(key: string): SectionKey {
+  if (key === "dispatch_cache_max_bytes") return "dispatch";
   if (key === "kiro_thinking_guard_codex_key_id" || key === "kiro_thinking_guard_timeout_ms") return "review";
   if (key.startsWith("codex_")) return "codex";
   if (key.startsWith("kiro_")) return "kiro";
@@ -203,7 +205,7 @@ export function SettingsPage() {
   useEffect(() => void load(), [load]);
 
   const grouped = useMemo(() => {
-    const result: Record<SectionKey, Array<[string, JsonValue]>> = { core: [], review: [], codex: [], kiro: [], usage: [] };
+    const result: Record<SectionKey, Array<[string, JsonValue]>> = { core: [], dispatch: [], review: [], codex: [], kiro: [], usage: [] };
     Object.entries(draft).forEach(([key, value]) => {
       if (key !== THINKING_GUARD_KEYWORDS_KEY) result[sectionFor(key)].push([key, value]);
     });

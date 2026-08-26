@@ -4,7 +4,10 @@ use std::sync::{Arc, Weak};
 
 use anyhow::Context;
 use async_trait::async_trait;
-use llm_access_core::store::{self as core_store, PROVIDER_CODEX, PROVIDER_KIRO};
+use llm_access_core::store::{
+    self as core_store, CodexStatusRefreshTarget, DispatchLayerSample, KiroStatusRefreshTarget,
+    PROVIDER_CODEX, PROVIDER_KIRO,
+};
 
 use super::{
     cache_convert::{
@@ -16,14 +19,16 @@ use super::{
 };
 use crate::{
     local_dispatch_cache::{
-        AccountAuthRow, AnthropicChannelEntry, CodexRoutingEntry, DispatchReplica, DispatchSource,
-        GroupEntry, KeyDispatchEntry, KeyRoutePolicy, KiroRoutingEntry, LocalDispatchCache,
-        TokenEntry, TokenPlane,
+        AccountAuthRow, AnthropicChannelEntry, CodexRoutingEntry, DispatchFillTrace,
+        DispatchReplica, DispatchSource, GroupEntry, KeyDispatchEntry, KeyRoutePolicy,
+        KiroRoutingEntry, LocalDispatchCache, TokenEntry, TokenPlane,
     },
     records::{KeyBundle, KeyRouteConfig, RuntimeConfigRecord},
     request_cache::{
-        CachedAccountAuth, CachedAuthenticatedKey, CachedCodexAccountView,
-        CachedCodexRequestSnapshot, CachedKiroAccountView, CachedKiroRequestSnapshot,
+        CachedAccountAuth, CachedAuthLookup, CachedAuthenticatedKey, CachedCodexAccountView,
+        CachedCodexInventory, CachedCodexInventoryTarget, CachedCodexRequestSnapshot,
+        CachedKiroAccountView, CachedKiroInventory, CachedKiroInventoryTarget,
+        CachedKiroRequestSnapshot,
     },
 };
 
@@ -354,6 +359,107 @@ impl PostgresControlRepository {
         {
             tracing::warn!(error = %err, "local dispatch valkey runtime mirror failed");
         }
+        let refresh_interval_seconds = replica
+            .routing
+            .runtime
+            .kiro_status_refresh_max_interval_seconds
+            .max(0) as u64;
+        let kiro_inventory = CachedKiroInventory {
+            targets: replica
+                .routing
+                .kiro_accounts
+                .values()
+                .map(|account| CachedKiroInventoryTarget {
+                    name: account.account_name.clone(),
+                    disabled: account.disabled,
+                    refresh_interval_seconds,
+                    last_success_at: account
+                        .cached_cache
+                        .as_ref()
+                        .and_then(|cache| cache.last_success_at),
+                })
+                .collect(),
+        };
+        if let Err(err) = cache
+            .set_json(
+                &cache.dispatch_inventory_key(PROVIDER_KIRO),
+                &kiro_inventory,
+                cache.dispatch_inventory_ttl(),
+            )
+            .await
+        {
+            tracing::warn!(error = %err, "local dispatch valkey kiro inventory mirror failed");
+        }
+        let codex_inventory = CachedCodexInventory {
+            targets: replica
+                .routing
+                .codex_accounts
+                .values()
+                .map(|account| CachedCodexInventoryTarget {
+                    name: account.account_name.clone(),
+                    status: account.status.clone(),
+                    auto_reset_rate_limit_enabled: false,
+                    auto_reset_rate_limit_threshold_percent: 3,
+                })
+                .collect(),
+        };
+        if let Err(err) = cache
+            .set_json(
+                &cache.dispatch_inventory_key(PROVIDER_CODEX),
+                &codex_inventory,
+                cache.dispatch_inventory_ttl(),
+            )
+            .await
+        {
+            tracing::warn!(error = %err, "local dispatch valkey codex inventory mirror failed");
+        }
+    }
+
+    pub(super) async fn load_valkey_kiro_inventory(&self) -> Option<Vec<KiroStatusRefreshTarget>> {
+        let cache = self.request_cache.as_ref()?;
+        match cache
+            .get_json::<CachedKiroInventory>(&cache.dispatch_inventory_key(PROVIDER_KIRO))
+            .await
+        {
+            Ok(Some(inventory)) => Some(
+                inventory
+                    .targets
+                    .into_iter()
+                    .map(|target| KiroStatusRefreshTarget {
+                        name: target.name,
+                        disabled: target.disabled,
+                        refresh_interval_seconds: target.refresh_interval_seconds,
+                        last_success_at: target.last_success_at,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    pub(super) async fn load_valkey_codex_inventory(
+        &self,
+    ) -> Option<Vec<CodexStatusRefreshTarget>> {
+        let cache = self.request_cache.as_ref()?;
+        match cache
+            .get_json::<CachedCodexInventory>(&cache.dispatch_inventory_key(PROVIDER_CODEX))
+            .await
+        {
+            Ok(Some(inventory)) => Some(
+                inventory
+                    .targets
+                    .into_iter()
+                    .map(|target| CodexStatusRefreshTarget {
+                        name: target.name,
+                        status: target.status,
+                        auto_reset_rate_limit_enabled: target.auto_reset_rate_limit_enabled,
+                        auto_reset_rate_limit_threshold_percent: target
+                            .auto_reset_rate_limit_threshold_percent,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        }
     }
 
     pub(super) async fn load_dispatch_account_auth(
@@ -584,6 +690,101 @@ pub(super) fn key_entry_from_bundle(
     }
 }
 
+fn key_entry_from_kiro_snapshot(
+    snapshot: CachedKiroRequestSnapshot,
+    key_hash: &str,
+) -> KeyDispatchEntry {
+    KeyDispatchEntry {
+        key_id: snapshot.key.key_id,
+        key_hash: key_hash.to_string(),
+        key_name: snapshot.key.key_name,
+        provider_type: snapshot.key.provider_type,
+        protocol_family: snapshot.key.protocol_family,
+        status: snapshot.key.status,
+        quota_billable_limit: snapshot.key.quota_billable_limit,
+        billable_tokens_used: snapshot.key.billable_tokens_used,
+        codex_responses_lite_enabled: snapshot.key.codex_responses_lite_enabled,
+        codex_full_request_logging_enabled: snapshot.key.codex_full_request_logging_enabled,
+        kiro_thinking_guard_enabled: snapshot.key.kiro_thinking_guard_enabled,
+        route_strategy: snapshot.route_strategy.clone(),
+        account_group_id: snapshot.account_group_id_at_event.clone(),
+        uses_default_account_pool: snapshot.account_group_id_at_event.is_none()
+            && snapshot.route_strategy != "fixed",
+        selected_account_names: snapshot.selected_account_names,
+        key_updated_at_ms: 0,
+        apply_seq: 0,
+        policy: KeyRoutePolicy {
+            upstream_headers_timeout_ms: snapshot.upstream_headers_timeout_ms,
+            stream_idle_timeout_ms: snapshot.stream_idle_timeout_ms,
+            moderation_enabled: snapshot.moderation_enabled,
+            request_validation_enabled: snapshot.request_validation_enabled,
+            cache_estimation_enabled: snapshot.cache_estimation_enabled,
+            zero_cache_debug_enabled: snapshot.zero_cache_debug_enabled,
+            full_request_logging_enabled: snapshot.full_request_logging_enabled,
+            policy_fallback_enabled: snapshot.policy_fallback_enabled,
+            policy_fallback_model: snapshot.policy_fallback_model,
+            remote_media_resolution_enabled: snapshot.remote_media_resolution_enabled,
+            latency_routing_enabled: snapshot.latency_routing_enabled,
+            thinking_guard_enabled: snapshot.thinking_guard_enabled,
+            model_name_map_json: snapshot.model_name_map_json,
+            model_group_preferred_account_names: snapshot.model_group_preferred_account_names,
+            cache_kmodels_json: snapshot.cache_kmodels_json,
+            cache_policy_json: snapshot.cache_policy_json,
+            context_usage_min_request_tokens: snapshot.context_usage_min_request_tokens,
+            compact_trigger_tokens: snapshot.compact_trigger_tokens,
+            prefix_cache_mode: snapshot.prefix_cache_mode,
+            prefix_cache_max_tokens: snapshot.prefix_cache_max_tokens,
+            prefix_cache_entry_ttl_seconds: snapshot.prefix_cache_entry_ttl_seconds,
+            conversation_anchor_max_entries: snapshot.conversation_anchor_max_entries,
+            conversation_anchor_ttl_seconds: snapshot.conversation_anchor_ttl_seconds,
+            billable_model_multipliers_json: snapshot.billable_model_multipliers_json,
+            request_max_concurrency: snapshot.request_max_concurrency,
+            request_min_start_interval_ms: snapshot.request_min_start_interval_ms,
+            preferred_pool_strategy: snapshot.preferred_pool_strategy,
+            status_refresh_interval_seconds: snapshot.status_refresh_interval_seconds,
+            anthropic_upstream_pool_mode: snapshot.anthropic_upstream_pool_mode,
+            model_channel_preferences: snapshot.model_channel_preferences,
+            ..KeyRoutePolicy::default()
+        },
+    }
+}
+
+fn key_entry_from_codex_snapshot(
+    snapshot: CachedCodexRequestSnapshot,
+    key_hash: &str,
+) -> KeyDispatchEntry {
+    KeyDispatchEntry {
+        key_id: snapshot.key.key_id,
+        key_hash: key_hash.to_string(),
+        key_name: snapshot.key.key_name,
+        provider_type: snapshot.key.provider_type,
+        protocol_family: snapshot.key.protocol_family,
+        status: snapshot.key.status,
+        quota_billable_limit: snapshot.key.quota_billable_limit,
+        billable_tokens_used: snapshot.key.billable_tokens_used,
+        codex_responses_lite_enabled: snapshot.key.codex_responses_lite_enabled,
+        codex_full_request_logging_enabled: snapshot.key.codex_full_request_logging_enabled,
+        kiro_thinking_guard_enabled: snapshot.key.kiro_thinking_guard_enabled,
+        route_strategy: snapshot.route_strategy.clone(),
+        account_group_id: snapshot.account_group_id_at_event.clone(),
+        uses_default_account_pool: snapshot.account_group_id_at_event.is_none()
+            && snapshot.route_strategy != "fixed",
+        selected_account_names: snapshot.selected_account_names,
+        key_updated_at_ms: 0,
+        apply_seq: 0,
+        policy: KeyRoutePolicy {
+            moderation_enabled: snapshot.moderation_enabled,
+            request_max_concurrency: snapshot.request_max_concurrency,
+            request_min_start_interval_ms: snapshot.request_min_start_interval_ms,
+            codex_fast_enabled: snapshot.codex_fast_enabled,
+            codex_strict_session_rejection_enabled: snapshot.codex_strict_session_rejection_enabled,
+            codex_image_generation_enabled: snapshot.codex_image_generation_enabled,
+            codex_image_direct_generation_enabled: snapshot.codex_image_direct_generation_enabled,
+            ..KeyRoutePolicy::default()
+        },
+    }
+}
+
 pub(super) fn route_uses_default_pool(route: &KeyRouteConfig) -> bool {
     route.route_strategy.as_deref().unwrap_or("auto") != "fixed"
         && route
@@ -801,6 +1002,42 @@ impl PostgresControlRepository {
         key_hash: &str,
     ) -> anyhow::Result<()> {
         cache.notify_hydrate();
+        let mut layers = vec![layer_sample("local_memory", false, 0, None, None, None)];
+        let valkey_started = std::time::Instant::now();
+        match self.try_fill_from_valkey(cache, key_hash).await {
+            Ok(Some(sample)) => {
+                cache.note_valkey_fill(sample.ms.max(0) as u64);
+                layers.push(sample);
+                if let Some(key) = cache.authenticate(key_hash) {
+                    cache.record_fill_trace(&key.key_id, DispatchFillTrace {
+                        layers,
+                        terminal_layer: "valkey".to_string(),
+                    });
+                }
+                return Ok(());
+            },
+            Ok(None) => {
+                layers.push(layer_sample(
+                    "valkey",
+                    false,
+                    elapsed_ms(valkey_started),
+                    None,
+                    None,
+                    None,
+                ));
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "local dispatch valkey fill failed");
+                layers.push(layer_sample(
+                    "valkey",
+                    false,
+                    elapsed_ms(valkey_started),
+                    None,
+                    None,
+                    None,
+                ));
+            },
+        }
         let started = std::time::Instant::now();
         let Some(auth) = self.load_authenticated_key_by_hash(key_hash).await? else {
             return Ok(());
@@ -812,6 +1049,7 @@ impl PostgresControlRepository {
             return Ok(());
         };
         let groups = cache.runtime_and_groups().1;
+        let rows = selected.len() as u64;
         cache.apply_key_upsert(key_entry_from_bundle(&bundle, selected.clone(), &runtime, &groups));
         for name in &selected {
             if auth.provider_type == PROVIDER_KIRO {
@@ -820,7 +1058,180 @@ impl PostgresControlRepository {
                 self.apply_local_codex_account(name).await;
             }
         }
-        cache.note_postgres_fill(started.elapsed().as_millis() as u64);
+        let ms = elapsed_ms(started);
+        cache.note_postgres_fill(ms as u64);
+        layers.push(layer_sample(
+            "postgres",
+            cache.authenticate(key_hash).is_some(),
+            ms,
+            None,
+            None,
+            Some(rows),
+        ));
+        if let Some(key) = cache.authenticate(key_hash) {
+            cache.record_fill_trace(&key.key_id, DispatchFillTrace {
+                layers,
+                terminal_layer: "postgres".to_string(),
+            });
+        }
         Ok(())
+    }
+
+    async fn try_fill_from_valkey(
+        &self,
+        cache: &LocalDispatchCache,
+        key_hash: &str,
+    ) -> anyhow::Result<Option<DispatchLayerSample>> {
+        let Some(request_cache) = self.request_cache.as_ref() else {
+            return Ok(None);
+        };
+        let started = std::time::Instant::now();
+        let Ok(Some(lookup)) = request_cache
+            .get_json::<CachedAuthLookup>(&request_cache.auth_key(key_hash))
+            .await
+        else {
+            return Ok(None);
+        };
+        let Some(auth) = lookup.key else {
+            return Ok(None);
+        };
+        let provider = auth.provider_type.clone();
+        let snapshot_key = request_cache.request_snapshot_key(&provider, &auth.key_id);
+        let scope = self.proxy_scope.cache_key_segment();
+        if provider == PROVIDER_KIRO {
+            let Ok(Some(snapshot)) = request_cache
+                .get_json::<CachedKiroRequestSnapshot>(&snapshot_key)
+                .await
+            else {
+                return Ok(None);
+            };
+            let names = snapshot.selected_account_names.clone();
+            let view_keys = names
+                .iter()
+                .map(|name| request_cache.account_view_key(PROVIDER_KIRO, name, scope))
+                .collect::<Vec<_>>();
+            let views = request_cache
+                .mget_json::<CachedKiroAccountView>(&view_keys)
+                .await
+                .unwrap_or_default();
+            let auth_keys = names
+                .iter()
+                .map(|name| request_cache.account_auth_key(PROVIDER_KIRO, name))
+                .collect::<Vec<_>>();
+            let auths = request_cache
+                .mget_json::<CachedAccountAuth>(&auth_keys)
+                .await
+                .unwrap_or_default();
+            let keys_tried = names.len() as u64;
+            let keys_hit = views.iter().filter(|view| view.is_some()).count() as u64;
+            if !names.is_empty() && keys_hit == 0 {
+                return Ok(None);
+            }
+            let key_entry = key_entry_from_kiro_snapshot(snapshot, key_hash);
+            let mut kiro = Vec::new();
+            for (index, _name) in names.iter().enumerate() {
+                let Some(view) = views.get(index).and_then(Option::as_ref).cloned() else {
+                    continue;
+                };
+                let token = auths
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .map(|auth| TokenEntry {
+                        auth_json: auth.auth_json.clone(),
+                        updated_at_ms: 0,
+                        apply_seq: 0,
+                        last_access_ms: crate::local_dispatch_cache::unix_ms(),
+                    });
+                kiro.push((kiro_entry_from_view(view), token));
+            }
+            cache.apply_lazy_slice(key_entry, kiro, Vec::new());
+            return Ok(Some(layer_sample(
+                "valkey",
+                true,
+                elapsed_ms(started),
+                Some(keys_tried),
+                Some(keys_hit),
+                None,
+            )));
+        }
+        if provider == PROVIDER_CODEX {
+            let Ok(Some(snapshot)) = request_cache
+                .get_json::<CachedCodexRequestSnapshot>(&snapshot_key)
+                .await
+            else {
+                return Ok(None);
+            };
+            let names = snapshot.selected_account_names.clone();
+            let view_keys = names
+                .iter()
+                .map(|name| request_cache.account_view_key(PROVIDER_CODEX, name, scope))
+                .collect::<Vec<_>>();
+            let views = request_cache
+                .mget_json::<CachedCodexAccountView>(&view_keys)
+                .await
+                .unwrap_or_default();
+            let auth_keys = names
+                .iter()
+                .map(|name| request_cache.account_auth_key(PROVIDER_CODEX, name))
+                .collect::<Vec<_>>();
+            let auths = request_cache
+                .mget_json::<CachedAccountAuth>(&auth_keys)
+                .await
+                .unwrap_or_default();
+            let keys_tried = names.len() as u64;
+            let keys_hit = views.iter().filter(|view| view.is_some()).count() as u64;
+            if !names.is_empty() && keys_hit == 0 {
+                return Ok(None);
+            }
+            let key_entry = key_entry_from_codex_snapshot(snapshot, key_hash);
+            let mut codex = Vec::new();
+            for (index, _name) in names.iter().enumerate() {
+                let Some(view) = views.get(index).and_then(Option::as_ref).cloned() else {
+                    continue;
+                };
+                let token = auths
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .map(|auth| TokenEntry {
+                        auth_json: auth.auth_json.clone(),
+                        updated_at_ms: 0,
+                        apply_seq: 0,
+                        last_access_ms: crate::local_dispatch_cache::unix_ms(),
+                    });
+                codex.push((codex_entry_from_view(view), token));
+            }
+            cache.apply_lazy_slice(key_entry, Vec::new(), codex);
+            return Ok(Some(layer_sample(
+                "valkey",
+                true,
+                elapsed_ms(started),
+                Some(keys_tried),
+                Some(keys_hit),
+                None,
+            )));
+        }
+        Ok(None)
+    }
+}
+
+fn elapsed_ms(started: std::time::Instant) -> i64 {
+    started.elapsed().as_millis().min(i64::MAX as u128) as i64
+}
+
+fn layer_sample(
+    layer: &str,
+    hit: bool,
+    ms: i64,
+    keys_tried: Option<u64>,
+    keys_hit: Option<u64>,
+    rows: Option<u64>,
+) -> DispatchLayerSample {
+    DispatchLayerSample {
+        layer: layer.to_string(),
+        hit,
+        ms,
+        keys_tried,
+        keys_hit,
+        rows,
     }
 }

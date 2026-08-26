@@ -4,6 +4,7 @@ import type { JsonObject } from "../model";
 import {
   compactNumber,
   formatBytes,
+  formatTime,
   listAt,
   numberValue,
   pathValue,
@@ -13,11 +14,13 @@ import {
   type Column,
   DataTable,
   ErrorNotice,
+  KeyValueGrid,
   LatencyValue,
   LineChart,
   PageHeader,
   Panel,
   Pill,
+  ProgressBar,
   RefreshButton,
   StatStrip,
   Toolbar,
@@ -173,30 +176,7 @@ export function MonitorPage() {
         ]}
       />
 
-      {(() => {
-        const stats = (pathValue(dispatchCache, "stats") as JsonObject | undefined) ?? dispatchCache;
-        const bytes = numberValue(stats.estimated_bytes);
-        const cap = numberValue(stats.max_bytes);
-        const pct = cap > 0 ? (bytes / cap) * 100 : 0;
-        const postgresInventory = numberValue(stats.inventory_lists_postgres);
-        return (
-          <Panel title="Dispatch cache" meta={<><Pill tone={text(stats.algorithm) ? "info" : "neutral"}>{text(stats.algorithm, "detached")}</Pill><span>{text(stats.pinned, "key_hashes")} pinned</span></>}>
-            <StatStrip
-              loading={loading}
-              items={[
-                { label: "工作集", value: formatBytes(bytes), hint: `of ${formatBytes(cap)}`, tone: pct > 85 ? "warning" : "info" },
-                { label: "Memory 命中", value: compactNumber(stats.auth_hits), hint: `${compactNumber(stats.auth_misses)} miss` },
-                { label: "Valkey fill", value: compactNumber(stats.valkey_fills), hint: `${compactNumber(stats.valkey_fill_ms)} ms` },
-                { label: "Postgres fill", value: compactNumber(stats.postgres_fills), hint: `${compactNumber(stats.postgres_fill_ms)} ms`, tone: numberValue(stats.postgres_fills) > 0 ? "warning" : "success" },
-                { label: "Hydrate", value: compactNumber(stats.hydrates), hint: `${compactNumber(stats.last_hydrate_ms)} ms last` },
-                { label: "淘汰", value: compactNumber(stats.evictions), hint: text(stats.last_eviction_reason, "—") },
-                { label: "Inventory PG", value: compactNumber(postgresInventory), hint: "should stay 0 on API", tone: postgresInventory > 0 ? "warning" : "success" },
-                { label: "滞后", value: `${compactNumber(stats.routing_lag_ms)} ms`, hint: text(stats.last_hydrate_error, "ok"), tone: numberValue(stats.routing_lag_ms) > 180_000 ? "warning" : "neutral" },
-              ]}
-            />
-          </Panel>
-        );
-      })()}
+      <DispatchCachePanel payload={dispatchCache} loading={loading} onReload={() => void load()} />
 
       <div className="console-dashboard-grid wide-left">
         <Panel title="代理流量趋势" meta={`${formatBytes(pathValue(traffic, "totals.total_bytes"))} total · ${compactNumber(pathValue(traffic, "totals.event_count"))} events`}>
@@ -234,5 +214,134 @@ export function MonitorPage() {
         ))}
       </div>
     </div>
+  );
+}
+
+function DispatchCachePanel(props: { payload: JsonObject; loading: boolean; onReload: () => void }) {
+  const stats = (pathValue(props.payload, "stats") as JsonObject | undefined) ?? props.payload;
+  const algorithm = (pathValue(props.payload, "algorithm") as JsonObject | undefined) ?? {};
+  const jobs = listAt(props.payload, "jobs");
+  const bytes = numberValue(stats.estimated_bytes);
+  const cap = numberValue(stats.max_bytes);
+  const pct = cap > 0 ? (bytes / cap) * 100 : 0;
+  const postgresInventory = numberValue(stats.inventory_lists_postgres);
+  const attached = props.payload.attached !== false && Boolean(text(stats.algorithm, ""));
+  const [budgetMiB, setBudgetMiB] = useState("");
+  const [budgetSaving, setBudgetSaving] = useState(false);
+  const [budgetError, setBudgetError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (cap > 0) setBudgetMiB(String(Math.round(cap / (1024 * 1024))));
+  }, [cap]);
+
+  const saveBudget = async () => {
+    const mib = Number(budgetMiB);
+    if (!Number.isFinite(mib)) {
+      setBudgetError("预算必须是数字，单位 MiB。");
+      return;
+    }
+    const bytesValue = Math.round(mib * 1024 * 1024);
+    setBudgetSaving(true);
+    setBudgetError(null);
+    try {
+      await gatewayApi.updateConfig({ dispatch_cache_max_bytes: bytesValue });
+      props.onReload();
+    } catch (error) {
+      setBudgetError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBudgetSaving(false);
+    }
+  };
+
+  return (
+    <Panel
+      title="Dispatch cache"
+      meta={
+        <>
+          <Pill tone={attached ? "info" : "neutral"}>{text(stats.algorithm, "detached")}</Pill>
+          <span>{text(algorithm.pinned ?? stats.pinned, "key_hashes")} pinned</span>
+        </>
+      }
+    >
+      <StatStrip
+        loading={props.loading}
+        items={[
+          { label: "工作集", value: formatBytes(bytes), hint: `of ${formatBytes(cap)}`, tone: pct > 85 ? "warning" : "info" },
+          { label: "Memory 命中", value: compactNumber(stats.auth_hits), hint: `${compactNumber(stats.auth_misses)} miss` },
+          { label: "Valkey fill", value: compactNumber(stats.valkey_fills), hint: `${compactNumber(stats.valkey_fill_ms)} ms` },
+          { label: "Postgres fill", value: compactNumber(stats.postgres_fills), hint: `${compactNumber(stats.postgres_fill_ms)} ms`, tone: numberValue(stats.postgres_fills) > 0 ? "warning" : "success" },
+          { label: "Hydrate", value: compactNumber(stats.hydrates), hint: `${compactNumber(stats.last_hydrate_ms)} ms last` },
+          { label: "淘汰", value: compactNumber(stats.evictions), hint: text(stats.last_eviction_reason, "—") },
+          { label: "Inventory PG", value: compactNumber(postgresInventory), hint: `${compactNumber(stats.inventory_lists_local)} local / ${compactNumber(stats.inventory_lists_valkey)} valkey`, tone: postgresInventory > 0 ? "warning" : "success" },
+          { label: "滞后", value: `${compactNumber(stats.routing_lag_ms)} ms`, hint: text(stats.last_hydrate_error, "ok"), tone: numberValue(stats.routing_lag_ms) > 180_000 ? "warning" : "neutral" },
+        ]}
+      />
+      <div className="console-progress-stack" style={{ marginTop: 12 }}>
+        <div>
+          <div className="console-progress-label">
+            <span>工作集占用</span>
+            <strong>{pct.toFixed(1)}%</strong>
+          </div>
+          <ProgressBar value={pct} tone={pct > 85 ? "warning" : "info"} />
+        </div>
+      </div>
+      <div className="console-dashboard-grid" style={{ marginTop: 16 }}>
+        <Panel title="查询层" meta={<span>上次穿透 {text(stats.last_fill_layer, "local_memory")}</span>}>
+          <KeyValueGrid
+            items={[
+              { label: "Auth hit / miss", value: `${compactNumber(stats.auth_hits)} / ${compactNumber(stats.auth_misses)}` },
+              { label: "Resolve hit / miss", value: `${compactNumber(stats.resolve_hits)} / ${compactNumber(stats.resolve_misses)}` },
+              { label: "Valkey fill", value: `${compactNumber(stats.valkey_fills)} · ${compactNumber(stats.valkey_fill_ms)} ms`, tone: numberValue(stats.valkey_fills) > 0 ? "info" : "neutral" },
+              { label: "Postgres fill", value: `${compactNumber(stats.postgres_fills)} · ${compactNumber(stats.postgres_fill_ms)} ms`, tone: numberValue(stats.postgres_fills) > 0 ? "warning" : "success" },
+              { label: "上次 fill", value: formatTime(stats.last_fill_at_ms) },
+            ]}
+          />
+        </Panel>
+        <Panel title="LRU 算法" meta={<Pill tone="info">{text(algorithm.name, "lru_tokens_and_views")}</Pill>}>
+          <KeyValueGrid
+            items={[
+              { label: "Pinned", value: text(algorithm.pinned, "key_hashes") },
+              { label: "可淘汰", value: Array.isArray(algorithm.evicts) ? algorithm.evicts.join(" / ") : "kiro_token / codex_token / kiro_view / codex_view" },
+              { label: "上次淘汰", value: text(algorithm.last_evicted_kind ?? stats.last_evicted_kind, "—") },
+              { label: "淘汰原因", value: text(algorithm.last_eviction_reason ?? stats.last_eviction_reason, "—") },
+              { label: "淘汰时间", value: formatTime(algorithm.last_eviction_at_ms ?? stats.last_eviction_at_ms) },
+              { label: "keys / kiro / codex / tokens", value: `${compactNumber(stats.keys)} / ${compactNumber(stats.kiro_accounts)} / ${compactNumber(stats.codex_accounts)} / ${compactNumber(stats.tokens)}` },
+            ]}
+          />
+        </Panel>
+      </div>
+      <Panel title="后台任务" meta={<span>hydrate / token reconcile / full scan / valkey mirror</span>}>
+        <DataTable
+          rows={jobs}
+          columns={[
+            { key: "name", label: "任务", className: "strong" },
+            { key: "ok", label: "成功", render: (row) => compactNumber(row.ok) },
+            { key: "errors", label: "失败", render: (row) => compactNumber(row.errors) },
+            { key: "last_ms", label: "上次耗时", render: (row) => <LatencyValue value={row.last_ms} kind="phase" /> },
+            { key: "last_ok_at_ms", label: "上次成功", render: (row) => formatTime(row.last_ok_at_ms) },
+            { key: "last_error", label: "上次错误", render: (row) => text(row.last_error, "—") },
+          ]}
+          emptyTitle="还没有后台任务样本"
+          emptyDescription="进程启动后 hydrate / token reconcile 会写到这里。"
+        />
+      </Panel>
+      <div className="console-compact-field" style={{ marginTop: 12, maxWidth: 280 }}>
+        <span>工作集预算（MiB）</span>
+        <div style={{ display: "flex", gap: 8 }}>
+          <input
+            value={budgetMiB}
+            onChange={(event) => setBudgetMiB(event.target.value)}
+            inputMode="numeric"
+            min={8}
+            max={1024}
+            step={1}
+          />
+          <button type="button" className="primary" disabled={budgetSaving || !budgetMiB} onClick={() => void saveBudget()}>
+            {budgetSaving ? "保存中…" : "立即生效"}
+          </button>
+        </div>
+        {budgetError ? <ErrorNotice error={budgetError} /> : <span className="console-muted">8–1024 MiB，保存后立即按 LRU 淘汰。Valkey 仍保存完整共享面。</span>}
+      </div>
+    </Panel>
   );
 }

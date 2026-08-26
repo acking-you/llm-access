@@ -1,6 +1,6 @@
 use llm_access_core::store::{
-    AdminKiroBalanceView, AdminKiroCacheView, AdminKiroStatusCacheUpdate, KEY_STATUS_ACTIVE,
-    PROVIDER_CODEX, PROVIDER_KIRO,
+    AdminKiroBalanceView, AdminKiroCacheView, AdminKiroStatusCacheUpdate, DispatchLayerSample,
+    KEY_STATUS_ACTIVE, PROVIDER_CODEX, PROVIDER_KIRO,
 };
 
 use super::{
@@ -8,7 +8,7 @@ use super::{
         merge_delta_tokens, merge_hydrate_full, CodexRoutingEntry, DispatchReplica,
         KeyDispatchEntry, KiroRoutingEntry, TokenEntry, TokenPlane,
     },
-    LocalDispatchCache, PanicSource, TokenApply,
+    DispatchFillTrace, LocalDispatchCache, PanicSource, TokenApply,
 };
 
 fn kiro_account(name: &str, remaining: f64) -> KiroRoutingEntry {
@@ -455,4 +455,84 @@ fn lowering_cap_evicts_cold_tokens() {
     let stats = cache.stats();
     assert_eq!(stats.algorithm, "lru_tokens_and_views");
     assert!(stats.estimated_bytes <= stats.max_bytes);
+    let algorithm = cache.algorithm_snapshot();
+    assert_eq!(algorithm.pinned, "key_hashes");
+    assert!(algorithm.evicts.contains(&"kiro_token"));
+}
+
+#[test]
+fn resolve_consumes_fill_trace_once() {
+    let cache = ready_cache_with_kiro(&["a"], 10.0);
+    cache.record_fill_trace("key-1", DispatchFillTrace {
+        layers: vec![
+            DispatchLayerSample {
+                layer: "local_memory".to_string(),
+                hit: false,
+                ms: 0,
+                ..DispatchLayerSample::default()
+            },
+            DispatchLayerSample {
+                layer: "valkey".to_string(),
+                hit: true,
+                ms: 4,
+                keys_tried: Some(1),
+                keys_hit: Some(1),
+                rows: None,
+            },
+        ],
+        terminal_layer: "valkey".to_string(),
+    });
+    let key = cache.authenticate("hash-1").expect("key");
+    let report = cache.resolve_kiro(&key);
+    assert_eq!(report.timing.terminal_layer, "valkey");
+    assert_eq!(report.timing.source, "valkey");
+    assert_eq!(report.timing.layers.len(), 2);
+    assert_eq!(cache.stats().last_fill_layer.as_deref(), Some("valkey"));
+    let again = cache.resolve_kiro(&key);
+    assert_eq!(again.timing.terminal_layer, "local_memory");
+    assert_eq!(again.timing.layers.len(), 1);
+}
+
+#[test]
+fn apply_lazy_slice_is_visible_to_authenticate() {
+    let cache = LocalDispatchCache::empty();
+    let mut key = kiro_key("key-lazy", "hash-lazy", vec!["acc"]);
+    key.uses_default_account_pool = false;
+    cache.apply_lazy_slice(
+        key,
+        vec![(
+            kiro_account("acc", 8.0),
+            Some(TokenEntry {
+                auth_json: "{}".to_string(),
+                updated_at_ms: 1,
+                apply_seq: 0,
+                last_access_ms: 0,
+            }),
+        )],
+        Vec::new(),
+    );
+    let authenticated = cache.authenticate("hash-lazy").expect("lazy key");
+    let report = cache.resolve_kiro(&authenticated);
+    assert_eq!(report.routes.len(), 1);
+    assert_eq!(report.routes[0].account_name, "acc");
+}
+
+#[test]
+fn job_samples_record_ok_and_error() {
+    let cache = ready_cache_with_kiro(&["a"], 10.0);
+    cache.note_job_ok("hydrate", 12);
+    cache.note_job_err("token_reconcile", 3, "pg timeout".to_string());
+    let jobs = cache.job_samples();
+    let hydrate = jobs
+        .iter()
+        .find(|job| job.name == "hydrate")
+        .expect("hydrate");
+    let reconcile = jobs
+        .iter()
+        .find(|job| job.name == "token_reconcile")
+        .expect("reconcile");
+    assert_eq!(hydrate.ok, 1);
+    assert_eq!(hydrate.last_ms, 12);
+    assert_eq!(reconcile.errors, 1);
+    assert_eq!(reconcile.last_error.as_deref(), Some("pg timeout"));
 }

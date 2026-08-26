@@ -333,6 +333,38 @@ pub(crate) struct CachedAccountAuth {
     pub auth_json: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct CachedKiroInventoryTarget {
+    pub name: String,
+    pub disabled: bool,
+    pub refresh_interval_seconds: u64,
+    pub last_success_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct CachedKiroInventory {
+    pub targets: Vec<CachedKiroInventoryTarget>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct CachedCodexInventoryTarget {
+    pub name: String,
+    pub status: String,
+    #[serde(default)]
+    pub auto_reset_rate_limit_enabled: bool,
+    #[serde(default = "default_codex_auto_reset_threshold")]
+    pub auto_reset_rate_limit_threshold_percent: u64,
+}
+
+const fn default_codex_auto_reset_threshold() -> u64 {
+    3
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct CachedCodexInventory {
+    pub targets: Vec<CachedCodexInventoryTarget>,
+}
+
 #[cfg(test)]
 mod codex_image_cache_tests {
     use serde_json::json;
@@ -541,6 +573,14 @@ impl RequestCache {
 
     pub(crate) fn dispatch_generation_key(&self, provider: &str) -> String {
         format!("{}:gen:dispatch:{provider}", self.key_prefix)
+    }
+
+    pub(crate) fn dispatch_inventory_key(&self, provider: &str) -> String {
+        format!("{}:dispatch:inventory:{provider}", self.key_prefix)
+    }
+
+    pub(crate) fn dispatch_inventory_ttl(&self) -> Duration {
+        REQUEST_SNAPSHOT_TTL
     }
 
     pub(crate) fn anthropic_upstream_channels_key(&self, scope: &str) -> String {

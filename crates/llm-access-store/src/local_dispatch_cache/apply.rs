@@ -134,6 +134,82 @@ impl LocalDispatchCache {
         });
     }
 
+    /// Apply one key plus its selected account views/tokens in a single RCU.
+    pub fn apply_lazy_slice(
+        &self,
+        mut key: KeyDispatchEntry,
+        kiro: Vec<(KiroRoutingEntry, Option<TokenEntry>)>,
+        codex: Vec<(CodexRoutingEntry, Option<TokenEntry>)>,
+    ) {
+        let seq = self.next_seq();
+        key.apply_seq = seq;
+        self.rcu(|replica| {
+            replica
+                .routing
+                .tombstones
+                .remove(&TombstoneKey::KeyId(key.key_id.clone()));
+            replica
+                .routing
+                .tombstones
+                .remove(&TombstoneKey::KeyHash(key.key_hash.clone()));
+            if let Some(previous) = replica.routing.keys_by_id.get(&key.key_id) {
+                if previous.key_hash != key.key_hash {
+                    replica.routing.keys_by_hash.remove(&previous.key_hash);
+                }
+            }
+            replica
+                .routing
+                .keys_by_hash
+                .insert(key.key_hash.clone(), key.key_id.clone());
+            replica.routing.keys_by_id.insert(key.key_id.clone(), key);
+            let mut token_changed = false;
+            for (mut entry, mut token) in kiro {
+                entry.account_apply_seq = seq;
+                replica
+                    .routing
+                    .tombstones
+                    .remove(&TombstoneKey::KiroAccount(entry.account_name.clone()));
+                replica
+                    .routing
+                    .tombstones
+                    .remove(&TombstoneKey::KiroAuth(entry.account_name.clone()));
+                let name = entry.account_name.clone();
+                replica.routing.kiro_accounts.insert(name.clone(), entry);
+                if let Some(token) = token.as_mut() {
+                    token.apply_seq = seq;
+                }
+                if let Some(token) = token {
+                    replica.tokens.kiro_auth.insert(name, token);
+                    token_changed = true;
+                }
+            }
+            for (mut entry, mut token) in codex {
+                entry.apply_seq = seq;
+                replica
+                    .routing
+                    .tombstones
+                    .remove(&TombstoneKey::CodexAccount(entry.account_name.clone()));
+                replica
+                    .routing
+                    .tombstones
+                    .remove(&TombstoneKey::CodexAuth(entry.account_name.clone()));
+                let name = entry.account_name.clone();
+                replica.routing.codex_accounts.insert(name.clone(), entry);
+                if let Some(token) = token.as_mut() {
+                    token.apply_seq = seq;
+                }
+                if let Some(token) = token {
+                    replica.tokens.codex_auth.insert(name, token);
+                    token_changed = true;
+                }
+            }
+            if token_changed {
+                replica.tokens.token_epoch = replica.tokens.token_epoch.saturating_add(1);
+            }
+            replica.routing.routing_epoch = replica.routing.routing_epoch.saturating_add(1);
+        });
+    }
+
     /// Drop a key and write tombstones.
     pub fn apply_key_delete(&self, key_id: &str, key_hash: &str, deleted_at_ms: i64) {
         let seq = self.next_seq();

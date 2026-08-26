@@ -980,9 +980,10 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
     { label: "过滤组装", value: resolve.filter_build_ms },
     { label: "RPM 归一化", value: props.detail.rpm_normalize_ms },
   ].filter((row) => typeof row.value === "number" && Number.isFinite(row.value));
+  const layerRows = asArray(resolve.layers).filter(isObject);
   const flags = [
     typeof resolve.terminal_layer === "string" && resolve.terminal_layer
-      ? { label: "终止层", value: resolve.terminal_layer, tone: resolve.terminal_layer === "postgres" ? "warning" as Tone : "success" as Tone }
+      ? { label: "终止层", value: resolve.terminal_layer, tone: resolve.terminal_layer === "postgres" ? "warning" as Tone : resolve.terminal_layer === "valkey" ? "info" as Tone : "success" as Tone }
       : null,
     typeof resolve.source === "string" && resolve.source
       ? { label: "来源", value: resolve.source, tone: resolve.source === "local_memory" ? "success" as Tone : "warning" as Tone }
@@ -1010,6 +1011,24 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
         这是 {isKiro ? "`resolve_kiro_route_candidates`" : "`resolve_codex_route_candidates`"} 的加载路径，不是调度排队。调度等待仍看「调度等待」。
       </p>
       {flags.length > 0 ? <KeyValueGrid items={flags} /> : null}
+      {layerRows.length > 0 ? (
+        <div className="console-timing-list">
+          {layerRows.map((layer, index) => {
+            const ms = numberValue(layer.ms);
+            return (
+              <div key={`${text(layer.layer)}-${index}`}>
+                <span>{text(layer.layer)}</span>
+                <div><i style={{ width: `${Math.max(1.5, Math.min(100, ms / total * 100))}%` }} /></div>
+                <span>
+                  <Pill tone={boolValue(layer.hit) ? "success" : "warning"}>{boolValue(layer.hit) ? "hit" : "miss"}</Pill>
+                  {" "}
+                  <LatencyValue value={ms} kind="phase" />
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
       <div className="console-timing-list">
         {rows.map((row) => {
           const value = typeof row.value === "number" && Number.isFinite(row.value) ? Math.max(0, row.value) : null;

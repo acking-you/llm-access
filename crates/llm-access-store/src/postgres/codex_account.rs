@@ -915,6 +915,22 @@ impl AdminCodexAccountStore for PostgresControlRepository {
     async fn list_codex_status_refresh_targets(
         &self,
     ) -> anyhow::Result<Vec<CodexStatusRefreshTarget>> {
+        if let Some(cache) = self.local_dispatch() {
+            if cache.hydrated() {
+                let snapshot = cache.codex_inventory_targets();
+                if !snapshot.is_empty() {
+                    cache.note_inventory("local");
+                    return Ok(snapshot);
+                }
+            }
+            if let Some(targets) = self.load_valkey_codex_inventory().await {
+                cache.note_inventory("valkey");
+                return Ok(targets);
+            }
+            cache.note_inventory("postgres");
+        } else if let Some(targets) = self.load_valkey_codex_inventory().await {
+            return Ok(targets);
+        }
         self.ensure_connection_alive()?;
         let rows = self
             .client

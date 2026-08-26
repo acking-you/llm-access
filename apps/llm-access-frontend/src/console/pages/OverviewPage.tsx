@@ -43,6 +43,7 @@ interface Snapshot {
   metrics: JsonObject;
   cache: JsonObject;
   journal: JsonObject;
+  dispatchCache: JsonObject;
   aiReviewHealthy: boolean;
 }
 
@@ -55,6 +56,7 @@ const EMPTY: Snapshot = {
   metrics: {},
   cache: {},
   journal: {},
+  dispatchCache: {},
   aiReviewHealthy: false,
 };
 
@@ -83,6 +85,7 @@ export function OverviewPage(props: OverviewPageProps) {
       gatewayApi.metrics("all", "all", "1h"),
       gatewayApi.cacheStats(),
       gatewayApi.journalStatus(),
+      gatewayApi.dispatchCache(),
       fetchWithLifecycle("/api/ai-review/health").then(async (response) => {
         if (!response.ok) throw new Error("AI Review unavailable");
         return (await response.json()) as JsonObject;
@@ -98,7 +101,8 @@ export function OverviewPage(props: OverviewPageProps) {
       metrics: settledObject(results[5]),
       cache: settledObject(results[6]),
       journal: settledObject(results[7]),
-      aiReviewHealthy: results[8].status === "fulfilled",
+      dispatchCache: settledObject(results[8]),
+      aiReviewHealthy: results[9].status === "fulfilled",
     });
     if (failures.length > 0) {
       setError(`有 ${failures.length} 个数据源暂时不可用，其余区域仍显示最新结果。`);
@@ -119,6 +123,11 @@ export function OverviewPage(props: OverviewPageProps) {
   const residentTokens = numberValue(pathValue(snapshot.cache, "prefix_tree.resident_tokens"));
   const maxTokens = numberValue(pathValue(snapshot.cache, "prefix_tree.max_tokens"));
   const cachePercent = maxTokens > 0 ? (residentTokens / maxTokens) * 100 : 0;
+  const dispatchStats = (pathValue(snapshot.dispatchCache, "stats") as JsonObject | undefined) ?? snapshot.dispatchCache;
+  const dispatchBytes = numberValue(dispatchStats.estimated_bytes);
+  const dispatchCap = numberValue(dispatchStats.max_bytes);
+  const dispatchPercent = dispatchCap > 0 ? (dispatchBytes / dispatchCap) * 100 : 0;
+  const dispatchPostgres = numberValue(dispatchStats.inventory_lists_postgres);
 
   const healthSignals = useMemo(
     () => [
@@ -142,8 +151,13 @@ export function OverviewPage(props: OverviewPageProps) {
         value: text(pathValue(snapshot.journal, "cluster.runtime_role")),
         tone: "info" as const,
       },
+      {
+        label: "Dispatch cache",
+        value: text(dispatchStats.algorithm, snapshot.dispatchCache.attached === false ? "detached" : "unknown"),
+        tone: dispatchPostgres > 0 || numberValue(dispatchStats.postgres_fills) > 0 ? ("warning" as const) : ("success" as const),
+      },
     ],
-    [snapshot],
+    [dispatchPostgres, dispatchStats.algorithm, dispatchStats.postgres_fills, snapshot],
   );
 
   const workspaces = [
@@ -245,6 +259,13 @@ export function OverviewPage(props: OverviewPageProps) {
               </div>
               <ProgressBar value={cachePercent} tone={cachePercent > 85 ? "warning" : "info"} />
             </div>
+            <div>
+              <div className="console-progress-label">
+                <span>Dispatch replica</span>
+                <strong>{dispatchPercent.toFixed(1)}%</strong>
+              </div>
+              <ProgressBar value={dispatchPercent} tone={dispatchPercent > 85 ? "warning" : "info"} />
+            </div>
           </div>
           <KeyValueGrid
             items={[
@@ -255,6 +276,8 @@ export function OverviewPage(props: OverviewPageProps) {
               { label: "Processed events", value: compactNumber(pathValue(snapshot.journal, "worker.processed_events")) },
               { label: "Prefix nodes", value: compactNumber(pathValue(snapshot.cache, "prefix_tree.node_count")) },
               { label: "Anchors", value: compactNumber(pathValue(snapshot.cache, "conversation_anchors.entries")) },
+              { label: "Dispatch working set", value: `${formatBytes(dispatchBytes)} / ${formatBytes(dispatchCap)}` },
+              { label: "Dispatch PG fill", value: compactNumber(dispatchStats.postgres_fills) },
             ]}
           />
         </Panel>

@@ -1477,15 +1477,19 @@ impl AdminKiroAccountStore for PostgresControlRepository {
     ) -> anyhow::Result<Vec<KiroStatusRefreshTarget>> {
         if let Some(cache) = self.local_dispatch() {
             if cache.hydrated() {
-                cache.note_inventory("local");
-                let replica = cache.stats();
-                let _ = replica;
                 let snapshot = cache.kiro_inventory_targets();
                 if !snapshot.is_empty() {
+                    cache.note_inventory("local");
                     return Ok(snapshot);
                 }
             }
+            if let Some(targets) = self.load_valkey_kiro_inventory().await {
+                cache.note_inventory("valkey");
+                return Ok(targets);
+            }
             cache.note_inventory("postgres");
+        } else if let Some(targets) = self.load_valkey_kiro_inventory().await {
+            return Ok(targets);
         }
         self.ensure_connection_alive()?;
         let refresh_interval_seconds = self

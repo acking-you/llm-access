@@ -3663,6 +3663,8 @@ pub(crate) async fn get_admin_dispatch_cache(
     Json(serde_json::json!({
         "attached": true,
         "stats": cache.stats(),
+        "jobs": cache.job_samples(),
+        "algorithm": cache.algorithm_snapshot(),
         "generated_at": now_ms(),
     }))
     .into_response()

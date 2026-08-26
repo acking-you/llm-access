@@ -949,7 +949,10 @@ async fn readyz() -> axum::response::Response {
                 "auth_misses": stats.auth_misses,
                 "valkey_fills": stats.valkey_fills,
                 "postgres_fills": stats.postgres_fills,
+                "inventory_lists_local": stats.inventory_lists_local,
+                "inventory_lists_valkey": stats.inventory_lists_valkey,
                 "inventory_lists_postgres": stats.inventory_lists_postgres,
+                "last_fill_layer": stats.last_fill_layer,
                 "last_hydrate_error": stats.last_hydrate_error,
             }))
             .into_response()

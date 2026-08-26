@@ -64,10 +64,12 @@ async fn hydrate_once(
 ) {
     cache.needs_hydrate.store(false, Ordering::Release);
     let started_at = super::unix_ms();
+    let started = std::time::Instant::now();
     match source.load_replica().await {
         Ok(replica) => {
             cache.apply_hydrate_full(replica, started_at);
             cache.last_hydrate_error.store(Arc::new(None));
+            cache.note_job_ok("hydrate", elapsed_ms(started));
             let stats = cache.stats();
             tracing::info!(
                 kiro = stats.kiro_accounts,
@@ -75,25 +77,37 @@ async fn hydrate_once(
                 "local dispatch cache hydrate ok"
             );
             if config.valkey_mirror {
+                let mirror_started = std::time::Instant::now();
                 let snapshot = cache.replica.load_full();
                 let ok = source.mirror_replica(&snapshot).await.is_ok();
                 cache.note_mirror(ok);
-                if !ok {
+                let mirror_ms = elapsed_ms(mirror_started);
+                if ok {
+                    cache.note_job_ok("valkey_mirror", mirror_ms);
+                } else {
+                    cache.note_job_err(
+                        "valkey_mirror",
+                        mirror_ms,
+                        "valkey SET mirror failed".to_string(),
+                    );
                     tracing::warn!("local dispatch cache valkey mirror failed");
                 }
             }
         },
         Err(err) => {
             tracing::error!(error = %err, "local dispatch cache hydrate failed");
+            let redacted = redact_hydrate_error(&err);
             cache
                 .last_hydrate_error
-                .store(Arc::new(Some(redact_hydrate_error(&err))));
+                .store(Arc::new(Some(redacted.clone())));
+            cache.note_job_err("hydrate", elapsed_ms(started), redacted);
         },
     }
 }
 
 async fn reconcile_tokens_once(cache: &LocalDispatchCache, source: &Arc<dyn DispatchSource>) {
     let since_ms = cache.last_token_seen_ms.load(Ordering::Acquire);
+    let started = std::time::Instant::now();
     match source.load_token_delta(since_ms).await {
         Ok(delta) => {
             let newest = delta
@@ -107,14 +121,17 @@ async fn reconcile_tokens_once(cache: &LocalDispatchCache, source: &Arc<dyn Disp
             if newest > since_ms {
                 cache.last_token_seen_ms.store(newest, Ordering::Release);
             }
+            cache.note_job_ok("token_reconcile", elapsed_ms(started));
         },
         Err(err) => {
             tracing::warn!(error = %err, "local dispatch cache token reconcile failed");
+            cache.note_job_err("token_reconcile", elapsed_ms(started), redact_hydrate_error(&err));
         },
     }
 }
 
 async fn token_full_scan_once(cache: &LocalDispatchCache, source: &Arc<dyn DispatchSource>) {
+    let started = std::time::Instant::now();
     match source.load_token_plane().await {
         Ok(plane) => {
             let newest = plane
@@ -128,11 +145,17 @@ async fn token_full_scan_once(cache: &LocalDispatchCache, source: &Arc<dyn Dispa
             if newest > 0 {
                 cache.last_token_seen_ms.store(newest, Ordering::Release);
             }
+            cache.note_job_ok("token_full_scan", elapsed_ms(started));
         },
         Err(err) => {
             tracing::warn!(error = %err, "local dispatch cache token full scan failed");
+            cache.note_job_err("token_full_scan", elapsed_ms(started), redact_hydrate_error(&err));
         },
     }
+}
+
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    started.elapsed().as_millis().min(u64::MAX as u128) as u64
 }
 
 fn redact_hydrate_error(err: &anyhow::Error) -> String {
