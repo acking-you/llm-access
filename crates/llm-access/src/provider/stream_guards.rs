@@ -642,9 +642,7 @@ pub async fn stream_kiro_upstream_response(
                     return kiro_json_error(status, "api_error", &message);
                 },
             };
-            if let Some(fallback) =
-                fallback.filter(|_| ctx.usage_meta.kiro_same_account_retry_available())
-            {
+            if let Some(fallback) = fallback {
                 record_kiro_policy_fallback_attempt(&mut ctx.usage_meta, &fallback, &refusal);
                 if ctx.route.full_request_logging_enabled {
                     capture_upstream_request_body_json(
@@ -965,14 +963,12 @@ pub async fn stream_kiro_upstream_response(
                                         return;
                                     },
                                 };
-                                if let Some(fallback) = fallback.filter(|_| {
-                                    guard.usage_meta.kiro_same_account_retry_available()
-                                }) {
+                                if let Some(fallback) = fallback {
                                     record_kiro_policy_fallback_attempt(
-                                    &mut guard.usage_meta,
-                                    &fallback,
-                                    &refusal,
-                                );
+                                        &mut guard.usage_meta,
+                                        &fallback,
+                                        &refusal,
+                                    );
                                 if guard.route.full_request_logging_enabled {
                                     capture_upstream_request_body_json(
                                         &mut guard.usage_meta,
@@ -1766,9 +1762,7 @@ pub async fn non_stream_kiro_response(
                         );
                     },
                 };
-                if let Some(fallback) =
-                    fallback.filter(|_| usage_meta.kiro_same_account_retry_available())
-                {
+                if let Some(fallback) = fallback {
                     record_kiro_policy_fallback_attempt(&mut usage_meta, &fallback, refusal);
                     if ctx.route.full_request_logging_enabled {
                         capture_upstream_request_body_json(

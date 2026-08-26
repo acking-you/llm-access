@@ -589,9 +589,12 @@ struct WebsearchResponseInput {
 }
 
 const KIRO_EMPTY_STREAM_MAX_RETRIES: usize = 2;
-/// All retry causes share this request-wide budget. Once two same-account
-/// retries have been used, route establishment must fail over to another
-/// account instead of resetting a fresh budget in each protocol phase.
+/// All timeout/transport retry causes share this request-wide budget. Once two
+/// same-account retries have been used, route establishment must fail over to
+/// another account instead of resetting a fresh budget in each protocol phase.
+/// Cyber/policy model fallback is not charged against this budget: a CYBER
+/// refusal must still try the configured fallback model before the session is
+/// banned.
 const KIRO_SAME_ACCOUNT_RETRY_LIMIT: u64 = 2;
 
 struct KiroPeekedStream {

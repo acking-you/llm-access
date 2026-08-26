@@ -2972,6 +2972,18 @@ fn kiro_same_account_retry_budget_is_shared_across_reasons() {
         Duration::ZERO,
     );
     assert!(!meta.kiro_same_account_retry_available());
+
+    meta.record_same_account_retry(
+        super::SameAccountRetryReason::PolicyModelFallback,
+        Duration::ZERO,
+    );
+    assert!(!meta.kiro_same_account_retry_available());
+    assert_eq!(meta.retry.same_account_retry_count, 3);
+    assert_eq!(meta.retry.same_account_retry_reasons, vec![
+        "upstream_headers_timeout".to_string(),
+        "stream_token_idle_timeout".to_string(),
+        "policy_model_fallback".to_string(),
+    ]);
 }
 
 #[test]
@@ -6243,6 +6255,80 @@ async fn fake_kiro_generate_refusal_then_model_success(
         .expect("upstream response")
 }
 
+async fn fake_kiro_generate_empty_then_refusal_then_model_success(
+    State(captured): State<Arc<CapturedKiroUpstream>>,
+    headers: HeaderMap,
+    request: Request<Body>,
+) -> Response {
+    let path = request.uri().path().to_string();
+    let body = to_bytes(request.into_body(), usize::MAX)
+        .await
+        .expect("upstream request body");
+    let body = serde_json::from_slice::<serde_json::Value>(&body).expect("upstream json");
+    let model_id = body
+        .pointer("/conversationState/currentMessage/userInputMessage/modelId")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let generate_count = {
+        let mut requests = captured.requests.lock().expect("captured requests");
+        requests.push(CapturedKiroRequest {
+            path,
+            authorization: super::header_value(&headers, header::AUTHORIZATION.as_str()),
+            user_agent: super::header_value(&headers, header::USER_AGENT.as_str()),
+            x_amz_user_agent: super::header_value(&headers, "x-amz-user-agent"),
+            host: super::header_value(&headers, "host"),
+            token_type: super::header_value(&headers, "TokenType"),
+            redirect_for_internal: super::header_value(&headers, "redirect-for-internal"),
+            agent_mode: super::header_value(&headers, "x-amzn-kiro-agent-mode"),
+            opt_out: super::header_value(&headers, "x-amzn-codewhisperer-optout"),
+            body,
+        });
+        requests
+            .iter()
+            .filter(|request| request.path == "/generateAssistantResponse")
+            .count()
+    };
+    if model_id == "claude-opus-4.6" {
+        let frames = vec![
+            kiro_event_frame("assistantResponseEvent", &json!({"content":"fallback ok"})),
+            kiro_event_frame("contextUsageEvent", &json!({"contextUsagePercentage":0.01})),
+            kiro_event_frame("meteringEvent", &json!({"unit":"credit","usage":0.10})),
+        ];
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")
+            .body(Body::from(kiro_eventstream_body(frames)))
+            .expect("fallback upstream response");
+    }
+    if generate_count <= 2 {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")
+            .body(Body::empty())
+            .expect("empty upstream response");
+    }
+    let frames = vec![
+        kiro_event_frame(
+            "metadataEvent",
+            &json!({
+                "stopReason": "REFUSAL",
+                "stopDetails": {"refusal": {
+                    "category": "policy",
+                    "explanation": "Request blocked by upstream policy",
+                    "recommendedModel": "claude-opus-4.6"
+                }}
+            }),
+        ),
+        kiro_event_frame("meteringEvent", &json!({"unit":"credit","usage":0.25})),
+    ];
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")
+        .body(Body::from(kiro_eventstream_body(frames)))
+        .expect("refusal upstream response")
+}
+
 async fn fake_kiro_generate_validation_exception(
     State(captured): State<Arc<CapturedKiroUpstream>>,
     headers: HeaderMap,
@@ -7027,6 +7113,29 @@ async fn spawn_fake_kiro_refusal_then_model_success_upstream(
 ) -> String {
     let app = Router::new()
         .route("/generateAssistantResponse", post(fake_kiro_generate_refusal_then_model_success))
+        .route("/List-Available-Models", get(fake_kiro_available_models))
+        .route("/getUsageLimits", get(fake_kiro_usage_limits))
+        .with_state(captured);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake upstream");
+    let upstream_base = format!("http://{}", listener.local_addr().expect("local addr"));
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve fake upstream");
+    });
+    upstream_base
+}
+
+async fn spawn_fake_kiro_empty_then_refusal_then_model_success_upstream(
+    captured: Arc<CapturedKiroUpstream>,
+) -> String {
+    let app = Router::new()
+        .route(
+            "/generateAssistantResponse",
+            post(fake_kiro_generate_empty_then_refusal_then_model_success),
+        )
         .route("/List-Available-Models", get(fake_kiro_available_models))
         .route("/getUsageLimits", get(fake_kiro_usage_limits))
         .with_state(captured);
@@ -13976,6 +14085,184 @@ async fn kiro_stream_policy_refusal_falls_back_before_writing_content() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 200);
     assert_eq!(events[0].model.as_deref(), Some("claude-opus-4-6"));
+    let diagnostics = events[0]
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+        .expect("routing diagnostics");
+    assert_eq!(diagnostics["kiro_policy_fallback"]["result"], "succeeded");
+}
+
+#[tokio::test]
+async fn kiro_non_stream_policy_fallback_survives_exhausted_same_account_retry_budget() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream_base =
+        spawn_fake_kiro_empty_then_refusal_then_model_success_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", &upstream_base);
+    std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &upstream_base);
+
+    let store = Arc::new(RecordingControlStore::default());
+    let gate = crate::moderation::ModerationGate::new(store.clone());
+    gate.reload().await.expect("load moderation gate");
+    let mut state = super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store());
+    state.set_moderation_gate(gate);
+    let response = super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header("x-api-key", "valid-secret")
+            .header("x-session-id", "6c8a1f2e-3b44-4d55-9e66-778899aabbcc")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{
+                    "model": "claude-opus-5",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": false
+                }"#,
+            ))
+            .expect("request"),
+    )
+    .await;
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
+
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    let body = serde_json::from_slice::<serde_json::Value>(&body).expect("json response");
+    assert_eq!(status, StatusCode::OK, "response body: {body}");
+    assert!(
+        body["content"].as_array().is_some_and(|blocks| blocks
+            .iter()
+            .any(|block| block["type"] == "text" && block["text"] == "fallback ok")),
+        "response body: {body}"
+    );
+    let requests = captured.requests.lock().expect("captured requests");
+    let generate_requests = requests
+        .iter()
+        .filter(|request| request.path == "/generateAssistantResponse")
+        .collect::<Vec<_>>();
+    assert_eq!(generate_requests.len(), 4);
+    assert_eq!(
+        generate_requests[3]
+            .body
+            .pointer("/conversationState/currentMessage/userInputMessage/modelId")
+            .and_then(serde_json::Value::as_str),
+        Some("claude-opus-4.6")
+    );
+    drop(requests);
+    assert!(store
+        .moderation_records
+        .lock()
+        .expect("moderation records")
+        .is_empty());
+    let events = store.usage_events.lock().expect("usage events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].status_code, 200);
+    assert!(!events[0].session_blocked);
+    assert_eq!(events[0].model.as_deref(), Some("claude-opus-4-6"));
+    assert!(events[0].retry.same_account_retry_count >= 3);
+    assert!(events[0]
+        .retry
+        .same_account_retry_reasons
+        .iter()
+        .any(|reason| reason == "empty_stream"));
+    assert!(events[0]
+        .retry
+        .same_account_retry_reasons
+        .iter()
+        .any(|reason| reason == "policy_model_fallback"));
+    let diagnostics = events[0]
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+        .expect("routing diagnostics");
+    assert_eq!(diagnostics["kiro_policy_fallback"]["result"], "succeeded");
+}
+
+#[tokio::test]
+async fn kiro_stream_policy_fallback_survives_exhausted_same_account_retry_budget() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream_base =
+        spawn_fake_kiro_empty_then_refusal_then_model_success_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", &upstream_base);
+    std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &upstream_base);
+
+    let store = Arc::new(RecordingControlStore::default());
+    let gate = crate::moderation::ModerationGate::new(store.clone());
+    gate.reload().await.expect("load moderation gate");
+    let mut state = super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store());
+    state.set_moderation_gate(gate);
+    let response = super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header("x-api-key", "valid-secret")
+            .header("x-session-id", "7d9b2e3f-4c55-4e66-af77-8899aabbccdd")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{
+                    "model": "claude-opus-5",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": true
+                }"#,
+            ))
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("stream response body");
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
+    let body = String::from_utf8(body.to_vec()).expect("utf8 response");
+    assert!(body.contains("allback ok"), "stream body: {body}");
+    assert!(body.contains(r#""model":"claude-opus-4-6""#));
+    assert!(!body.contains("permission_error"));
+    assert!(store
+        .moderation_records
+        .lock()
+        .expect("moderation records")
+        .is_empty());
+    let requests = captured.requests.lock().expect("captured requests");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path == "/generateAssistantResponse")
+            .count(),
+        4
+    );
+    drop(requests);
+    let events = store.usage_events.lock().expect("usage events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].status_code, 200);
+    assert!(!events[0].session_blocked);
+    assert_eq!(events[0].model.as_deref(), Some("claude-opus-4-6"));
+    assert!(events[0].retry.same_account_retry_count >= 3);
+    assert!(events[0]
+        .retry
+        .same_account_retry_reasons
+        .iter()
+        .any(|reason| reason == "empty_stream"));
+    assert!(events[0]
+        .retry
+        .same_account_retry_reasons
+        .iter()
+        .any(|reason| reason == "policy_model_fallback"));
     let diagnostics = events[0]
         .routing_diagnostics_json
         .as_deref()
