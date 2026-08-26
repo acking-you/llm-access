@@ -1479,10 +1479,11 @@ impl AdminKiroAccountStore for PostgresControlRepository {
         if let Some(cache) = self.local_dispatch() {
             if cache.hydrated() {
                 let snapshot = cache.kiro_inventory_targets();
-                if !snapshot.is_empty() {
-                    cache.note_inventory("local");
-                    return Ok(snapshot);
-                }
+                // An empty hydrated replica is authoritative too. Falling
+                // through would let an old Valkey inventory resurrect deleted
+                // accounts or force an unnecessary Postgres scan.
+                cache.note_inventory("local");
+                return Ok(snapshot);
             }
             if let Some(targets) = self.load_valkey_kiro_inventory().await {
                 cache.note_inventory("valkey");

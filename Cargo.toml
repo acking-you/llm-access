@@ -25,9 +25,11 @@ bytes = "1.12"
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 http = "1"
+hashbrown = "0.17"
 icu_segmenter = "2.3"
 jieba-rs = { git = "https://github.com/StaticFlow-AI/jieba-rs.git", rev = "551eab4d40140c2dbd71f88b769a14ea658ba184" }
 lru = "0.18"
+parking_lot = "0.12"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "charset", "http2", "system-proxy", "json", "query", "socks"] }
 redis = { version = "1.6", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
 serde = { version = "1.0", features = ["derive"] }

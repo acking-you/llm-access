@@ -1,22 +1,27 @@
 //! Always-on in-process dispatch replica for the API request path.
 //!
 //! Reads never wait on the background actor. Misses lazy-fill from Valkey then
-//! a Postgres key slice. The actor publishes the working set to Valkey and
-//! catches up from that shared plane; Postgres is only the cold path.
+//! a Postgres key slice. The actor hydrates authoritative routing state from
+//! Postgres and uses Valkey only for generations, token-dirty signals, and
+//! request-cache seeding.
 //! Operator stats feed `/readyz`, `GET /admin/llm-gateway/dispatch-cache`,
 //! Monitor, Overview, and Usage `layers` / `terminal_layer`.
 
 use std::{
-    collections::HashMap,
+    collections::VecDeque,
+    num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
-        Arc,
+        Arc, LazyLock,
     },
     time::Duration,
 };
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
+use hashbrown::HashMap;
 use llm_access_core::store::DispatchLayerSample;
+use lru::LruCache;
+use parking_lot::Mutex;
 
 mod actor;
 mod apply;
@@ -35,17 +40,18 @@ pub use replica::{
 /// Runtime knobs for the background catch-up actor.
 ///
 /// The request path does not wait on these intervals. Catch-up skips when the
-/// shared Valkey generation is unchanged. Token reconcile reads the dirty
-/// ZSET (one member per account) rather than scanning Postgres.
+/// shared Valkey generation is unchanged. Token reconcile uses the dirty ZSET
+/// as a bounded account-name index rather than scanning Postgres.
 #[derive(Debug, Clone)]
 pub struct DispatchCacheConfig {
     /// Valkey-generation catch-up interval.
     pub routing_refresh: Duration,
     /// Incremental token catch-up from the Valkey dirty ZSET.
     pub token_reconcile: Duration,
-    /// Shared-cache token scan interval. Postgres full scan only if cold.
+    /// Authoritative Postgres token full-scan interval.
     pub token_full_scan: Duration,
-    /// Whether local mutations should SET the replica back to Valkey.
+    /// Whether a successful durable hydrate should seed request-cache entries
+    /// and refresh inventories in Valkey.
     pub valkey_mirror: bool,
 }
 
@@ -65,7 +71,7 @@ impl Default for DispatchCacheConfig {
 pub struct DispatchCacheStats {
     /// Replica is serving reads (always true once attached).
     pub ready: bool,
-    /// At least one successful catch-up (Valkey or Postgres) completed.
+    /// At least one successful Postgres hydrate completed.
     pub hydrated: bool,
     /// LRU working-set algorithm name.
     pub algorithm: &'static str,
@@ -87,7 +93,7 @@ pub struct DispatchCacheStats {
     pub tokens: u64,
     /// Key count.
     pub keys: u64,
-    /// Last hydrate error, redacted.
+    /// Last hydrate error summary, bounded for operator output.
     pub last_hydrate_error: Option<String>,
     /// Rough RSS contribution estimate.
     pub estimated_bytes: u64,
@@ -111,9 +117,10 @@ pub struct DispatchCacheStats {
     pub postgres_fill_ms: u64,
     /// Successful full hydrates.
     pub hydrates: u64,
-    /// Catch-up ticks skipped because Valkey generation was unchanged.
+    /// Catch-up ticks skipped because configured Valkey generations were
+    /// unchanged.
     pub hydrate_skips: u64,
-    /// Last catch-up source: `valkey`, `postgres`, `mirror`, or `skipped`.
+    /// Last actor action: `postgres`, `mirror`, or `skipped`.
     pub last_hydrate_source: Option<String>,
     /// Duration of the last full hydrate.
     pub last_hydrate_ms: u64,
@@ -127,7 +134,7 @@ pub struct DispatchCacheStats {
     pub inventory_lists_valkey: u64,
     /// Refresh inventory lists that scanned Postgres.
     pub inventory_lists_postgres: u64,
-    /// Replica apply/RCU operations.
+    /// Serialized copy-on-write replica publications.
     pub applies: u64,
     /// LRU evictions.
     pub evictions: u64,
@@ -158,11 +165,13 @@ pub struct DispatchJobSample {
     pub last_error_at_ms: i64,
     /// Duration of the last run.
     pub last_ms: u64,
-    /// Last error, redacted.
+    /// Last error summary, bounded for operator output.
     pub last_error: Option<String>,
 }
 
-/// LRU working-set description for the operator UI.
+/// LRU working-set description for the operator UI. Routing metadata is
+/// pinned because request-path token misses have a safe point-refill path,
+/// while missing routing views do not.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DispatchAlgorithmSnapshot {
     /// Algorithm name.
@@ -190,7 +199,7 @@ pub struct DispatchFillTrace {
 }
 
 /// Auth + routing fields applied together from `save_*_auth_update`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TokenApply {
     /// `kiro` or `codex`.
     pub provider: &'static str,
@@ -214,11 +223,83 @@ pub struct TokenApply {
     pub account_id: Option<String>,
 }
 
-static LIVE: std::sync::OnceLock<Arc<LocalDispatchCache>> = std::sync::OnceLock::new();
+// The repository can be rebuilt in the same process (notably in tests and
+// embedded workers). A replaceable handle avoids pinning the first runtime
+// forever, while readers still get an owned Arc without taking a lock.
+static LIVE: LazyLock<ArcSwapOption<LocalDispatchCache>> = LazyLock::new(ArcSwapOption::empty);
+
+struct TokenAccessTracker {
+    recency: LruCache<String, ()>,
+}
+
+impl Default for TokenAccessTracker {
+    fn default() -> Self {
+        Self {
+            // The byte budget, not an entry count, is authoritative. This
+            // index is therefore unbounded and entries are removed alongside
+            // token eviction/deletion.
+            recency: LruCache::unbounded(),
+        }
+    }
+}
+
+impl TokenAccessTracker {
+    fn key(provider: &str, account_name: &str) -> String {
+        format!("{provider}:{account_name}")
+    }
+
+    fn touch(&mut self, provider: &str, account_names: &[String]) {
+        for account_name in account_names {
+            self.recency.put(Self::key(provider, account_name), ());
+        }
+    }
+
+    fn contains(&self, provider: &str, account_name: &str) -> bool {
+        self.recency.contains(&Self::key(provider, account_name))
+    }
+
+    fn remove(&mut self, provider: &str, account_name: &str) {
+        self.recency.pop(&Self::key(provider, account_name));
+    }
+
+    fn pop_lru(&mut self) -> Option<String> {
+        self.recency.pop_lru().map(|(key, ())| key)
+    }
+
+    fn prune_stale(&mut self, tokens: &TokenPlane) {
+        let mut previous = std::mem::replace(&mut self.recency, LruCache::unbounded());
+        while let Some((key, ())) = previous.pop_lru() {
+            let present = key.split_once(':').is_some_and(|(provider, account_name)| {
+                if provider == "kiro" {
+                    tokens.kiro_auth.contains_key(account_name)
+                } else if provider == "codex" {
+                    tokens.codex_auth.contains_key(account_name)
+                } else {
+                    false
+                }
+            });
+            if present {
+                // Reinsert oldest to newest so the original ordering survives.
+                self.recency.put(key, ());
+            }
+        }
+    }
+}
+
+const MAX_PENDING_FILL_KEYS: usize = 4096;
+const MAX_PENDING_FILLS_PER_KEY: usize = 64;
 
 /// Process-local dispatch replica.
 pub struct LocalDispatchCache {
     replica: ArcSwap<DispatchReplica>,
+    /// Serializes copy-on-write publication. ArcSwap makes reads lock-free,
+    /// but writers still need one commit point or concurrent clones can lose
+    /// each other's updates.
+    write_lock: Mutex<()>,
+    /// Hot-path recency lives outside the immutable replica. A route read
+    /// therefore does not clone every key, account, and token merely to move
+    /// one LRU entry.
+    token_access: Mutex<TokenAccessTracker>,
     ready: AtomicBool,
     hydrated: AtomicBool,
     apply_seq: AtomicU64,
@@ -228,6 +309,7 @@ pub struct LocalDispatchCache {
     last_evicted_kind: ArcSwap<Option<String>>,
     last_eviction_at_ms: AtomicI64,
     source: std::sync::OnceLock<Arc<dyn DispatchSource>>,
+    actor_started: AtomicBool,
     hydrate_notify: tokio::sync::Notify,
     needs_hydrate: AtomicBool,
     last_token_seen_ms: AtomicI64,
@@ -254,7 +336,7 @@ pub struct LocalDispatchCache {
     evictions: AtomicU64,
     last_fill_layer: ArcSwap<Option<String>>,
     last_fill_at_ms: AtomicI64,
-    pending_fills: ArcSwap<HashMap<String, DispatchFillTrace>>,
+    pending_fills: Mutex<LruCache<String, VecDeque<DispatchFillTrace>>>,
     job_hydrate: JobCounters,
     job_token_reconcile: JobCounters,
     job_token_full_scan: JobCounters,
@@ -266,6 +348,8 @@ impl LocalDispatchCache {
     pub fn from_ready_replica(replica: DispatchReplica) -> Arc<Self> {
         Arc::new(Self {
             replica: ArcSwap::from_pointee(replica),
+            write_lock: Mutex::new(()),
+            token_access: Mutex::new(TokenAccessTracker::default()),
             ready: AtomicBool::new(true),
             hydrated: AtomicBool::new(true),
             apply_seq: AtomicU64::new(1),
@@ -275,6 +359,7 @@ impl LocalDispatchCache {
             last_evicted_kind: ArcSwap::from_pointee(None),
             last_eviction_at_ms: AtomicI64::new(0),
             source: std::sync::OnceLock::new(),
+            actor_started: AtomicBool::new(false),
             hydrate_notify: tokio::sync::Notify::new(),
             needs_hydrate: AtomicBool::new(false),
             last_token_seen_ms: AtomicI64::new(0),
@@ -301,7 +386,10 @@ impl LocalDispatchCache {
             evictions: AtomicU64::new(0),
             last_fill_layer: ArcSwap::from_pointee(None),
             last_fill_at_ms: AtomicI64::new(0),
-            pending_fills: ArcSwap::from_pointee(HashMap::new()),
+            pending_fills: Mutex::new(LruCache::new(
+                NonZeroUsize::new(MAX_PENDING_FILL_KEYS)
+                    .expect("dispatch fill trace capacity is non-zero"),
+            )),
             job_hydrate: JobCounters::new(),
             job_token_reconcile: JobCounters::new(),
             job_token_full_scan: JobCounters::new(),
@@ -311,14 +399,20 @@ impl LocalDispatchCache {
 
     /// Empty cache that is already serving (lazy fill on miss).
     pub fn empty() -> Arc<Self> {
-        let cache = Self::from_ready_replica(DispatchReplica::default());
+        let mut replica = DispatchReplica::default();
+        // RuntimeConfigRecord::default() is timestamped at construction for
+        // normal persistence flows. An empty replica is different: it has not
+        // observed any durable config, so its merge clock must start at zero
+        // or an older persisted row would lose to this synthetic default.
+        replica.routing.runtime.updated_at_ms = 0;
+        let cache = Self::from_ready_replica(replica);
         cache.hydrated.store(false, Ordering::Release);
         cache
     }
 
     /// Process-wide replica when the API constructed one.
     pub fn live() -> Option<Arc<Self>> {
-        LIVE.get().cloned()
+        LIVE.load_full()
     }
 
     /// Whether reads may proceed.
@@ -453,15 +547,23 @@ impl LocalDispatchCache {
         self.last_fill_layer
             .store(Arc::new(Some(trace.terminal_layer.clone())));
         self.last_fill_at_ms.store(unix_ms(), Ordering::Relaxed);
-        let mut next = (*self.pending_fills.load_full()).clone();
-        next.insert(key_id.to_string(), trace);
-        self.pending_fills.store(Arc::new(next));
+        let mut pending = self.pending_fills.lock();
+        if let Some(queue) = pending.get_mut(key_id) {
+            if queue.len() == MAX_PENDING_FILLS_PER_KEY {
+                queue.pop_front();
+            }
+            queue.push_back(trace);
+        } else {
+            pending.put(key_id.to_string(), VecDeque::from([trace]));
+        }
     }
 
     pub(crate) fn take_fill_trace(&self, key_id: &str) -> Option<DispatchFillTrace> {
-        let mut next = (*self.pending_fills.load_full()).clone();
-        let trace = next.remove(key_id);
-        self.pending_fills.store(Arc::new(next));
+        let mut pending = self.pending_fills.lock();
+        let trace = pending.get_mut(key_id).and_then(VecDeque::pop_front);
+        if pending.peek(key_id).is_some_and(VecDeque::is_empty) {
+            pending.pop(key_id);
+        }
         trace
     }
 
@@ -478,9 +580,9 @@ impl LocalDispatchCache {
     /// LRU description for the admin snapshot.
     pub fn algorithm_snapshot(&self) -> DispatchAlgorithmSnapshot {
         DispatchAlgorithmSnapshot {
-            name: "lru_tokens_and_views",
-            pinned: "key_hashes",
-            evicts: &["kiro_token", "codex_token", "kiro_view", "codex_view"],
+            name: "lru_tokens",
+            pinned: "routing_metadata",
+            evicts: &["kiro_token", "codex_token"],
             last_eviction_reason: (**self.last_eviction_reason.load()).clone(),
             last_evicted_kind: (**self.last_evicted_kind.load()).clone(),
             last_eviction_at_ms: self.last_eviction_at_ms.load(Ordering::Relaxed),
@@ -529,7 +631,7 @@ impl LocalDispatchCache {
     /// Runtime config plus groups used when converting a committed key bundle.
     pub fn runtime_and_groups(
         &self,
-    ) -> (crate::records::RuntimeConfigRecord, std::collections::HashMap<String, GroupEntry>) {
+    ) -> (crate::records::RuntimeConfigRecord, HashMap<String, GroupEntry>) {
         let replica = self.replica.load();
         (replica.routing.runtime.clone(), replica.routing.groups_by_id.clone())
     }
@@ -541,8 +643,8 @@ impl LocalDispatchCache {
         DispatchCacheStats {
             ready: self.ready(),
             hydrated: self.hydrated(),
-            algorithm: "lru_tokens_and_views",
-            pinned: "key_hashes",
+            algorithm: "lru_tokens",
+            pinned: "routing_metadata",
             routing_epoch: replica.routing.routing_epoch,
             token_epoch: replica.tokens.token_epoch,
             hydrated_at_ms: replica.routing.hydrated_at_ms,
@@ -587,90 +689,172 @@ impl LocalDispatchCache {
             .saturating_add(1)
     }
 
-    fn rcu_quiet(&self, update: impl FnOnce(&mut DispatchReplica)) {
-        let current = self.replica.load_full();
-        let mut next = (*current).clone();
-        update(&mut next);
-        self.replica.store(Arc::new(next));
+    pub(crate) fn apply_watermark(&self) -> u64 {
+        // Sequence allocation and publication share `write_lock`. Taking the
+        // same lock here gives hydrate a real publication boundary:
+        //
+        //   committed before watermark | hydrate I/O | preserve after watermark
+        //
+        // Without this lock, hydrate could observe a reserved sequence whose
+        // replica publication had not completed yet and later discard it.
+        let _write = self.write_lock.lock();
+        self.apply_seq.load(Ordering::Acquire)
+    }
+
+    fn rcu_with_seq(&self, update: impl FnOnce(&mut DispatchReplica, u64)) {
+        self.rcu(|replica| {
+            let seq = self.next_seq();
+            update(replica, seq);
+        });
     }
 
     fn rcu(&self, update: impl FnOnce(&mut DispatchReplica)) {
+        let _write = self.write_lock.lock();
         let current = self.replica.load_full();
         let mut next = (*current).clone();
         update(&mut next);
+        let evicted = self.evict_replica_to_cap(&mut next);
         self.replica.store(Arc::new(next));
         self.applies.fetch_add(1, Ordering::Relaxed);
-        self.evict_until_under_cap("over_cap");
+        self.note_evictions(evicted, "over_cap");
     }
 
     fn evict_until_under_cap(&self, reason: &str) {
-        let cap = self.max_bytes.load(Ordering::Acquire);
-        loop {
-            let current = self.replica.load_full();
-            if estimate_bytes(&current) <= cap {
-                return;
-            }
-            let mut next = (*current).clone();
-            let Some(kind) = evict_coldest(&mut next) else {
-                return;
-            };
+        let _write = self.write_lock.lock();
+        let current = self.replica.load_full();
+        let mut next = (*current).clone();
+        let evicted = self.evict_replica_to_cap(&mut next);
+        if !evicted.is_empty() {
             self.replica.store(Arc::new(next));
-            self.evictions.fetch_add(1, Ordering::Relaxed);
-            self.last_eviction_reason
-                .store(Arc::new(Some(reason.to_string())));
-            self.last_evicted_kind
-                .store(Arc::new(Some(kind.to_string())));
-            self.last_eviction_at_ms.store(unix_ms(), Ordering::Relaxed);
         }
+        self.note_evictions(evicted, reason);
+    }
+
+    fn evict_replica_to_cap(&self, replica: &mut DispatchReplica) -> Vec<&'static str> {
+        let mut access = self.token_access.lock();
+        // Full hydrates and scans can remove tokens without going through a
+        // point delete. Keep the auxiliary LRU bounded to live token names.
+        access.prune_stale(&replica.tokens);
+        let cap = self.max_bytes.load(Ordering::Acquire);
+        let estimated = estimate_bytes(replica);
+        if estimated <= cap {
+            return Vec::new();
+        }
+        let evicted = evict_cold_tokens(replica, &mut access, estimated - cap);
+        if !evicted.is_empty() {
+            replica.tokens.token_epoch = replica.tokens.token_epoch.saturating_add(1);
+        }
+        evicted
+    }
+
+    fn note_evictions(&self, evicted: Vec<&'static str>, reason: &str) {
+        let Some(last_kind) = evicted.last() else {
+            return;
+        };
+        self.evictions
+            .fetch_add(evicted.len() as u64, Ordering::Relaxed);
+        self.last_eviction_reason
+            .store(Arc::new(Some(reason.to_string())));
+        self.last_evicted_kind
+            .store(Arc::new(Some((*last_kind).to_string())));
+        self.last_eviction_at_ms.store(unix_ms(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn touch_tokens(&self, provider: &str, account_names: &[String]) {
+        if account_names.is_empty() {
+            return;
+        }
+        self.token_access.lock().touch(provider, account_names);
+    }
+
+    pub(crate) fn forget_token(&self, provider: &str, account_name: &str) {
+        self.token_access.lock().remove(provider, account_name);
     }
 }
 
-fn evict_coldest(replica: &mut DispatchReplica) -> Option<&'static str> {
-    #[derive(Clone, Copy)]
-    enum Kind {
-        KiroToken,
-        CodexToken,
-        KiroView,
-        CodexView,
-    }
-    let mut best: Option<(i64, Kind, String)> = None;
-    let consider = |best: &mut Option<(i64, Kind, String)>, access: i64, kind: Kind, name: &str| {
-        if best
-            .as_ref()
-            .is_none_or(|(best_access, _, _)| access <= *best_access)
-        {
-            *best = Some((access, kind, name.to_string()));
-        }
-    };
+#[derive(Clone, Copy)]
+enum TokenKind {
+    Kiro,
+    Codex,
+}
+
+fn evict_cold_tokens(
+    replica: &mut DispatchReplica,
+    access: &mut TokenAccessTracker,
+    bytes_to_reclaim: u64,
+) -> Vec<&'static str> {
+    // Never-touched tokens are colder than every tracked token. Remove those
+    // first, then consume the existing `lru` crate's exact recency order.
+    let mut never_touched = Vec::new();
     for (name, entry) in &replica.tokens.kiro_auth {
-        consider(&mut best, entry.last_access_ms, Kind::KiroToken, name);
+        if !access.contains("kiro", name) {
+            never_touched.push((TokenKind::Kiro, name.clone(), token_estimated_bytes(name, entry)));
+        }
     }
     for (name, entry) in &replica.tokens.codex_auth {
-        consider(&mut best, entry.last_access_ms, Kind::CodexToken, name);
+        if !access.contains("codex", name) {
+            never_touched.push((
+                TokenKind::Codex,
+                name.clone(),
+                token_estimated_bytes(name, entry),
+            ));
+        }
     }
-    for (name, entry) in &replica.routing.kiro_accounts {
-        consider(&mut best, entry.last_access_ms, Kind::KiroView, name);
+    let mut reclaimed = 0u64;
+    let mut evicted = Vec::new();
+    for (kind, name, bytes) in never_touched {
+        if reclaimed >= bytes_to_reclaim {
+            break;
+        }
+        let (provider, label) = remove_token(replica, kind, &name);
+        access.remove(provider, &name);
+        reclaimed = reclaimed.saturating_add(bytes);
+        evicted.push(label);
     }
-    for (name, entry) in &replica.routing.codex_accounts {
-        consider(&mut best, entry.last_access_ms, Kind::CodexView, name);
+    while reclaimed < bytes_to_reclaim {
+        let Some(key) = access.pop_lru() else {
+            break;
+        };
+        let Some((provider, name)) = key.split_once(':') else {
+            continue;
+        };
+        let (kind, bytes) = match provider {
+            "kiro" => replica
+                .tokens
+                .kiro_auth
+                .get(name)
+                .map(|entry| (TokenKind::Kiro, token_estimated_bytes(name, entry))),
+            "codex" => replica
+                .tokens
+                .codex_auth
+                .get(name)
+                .map(|entry| (TokenKind::Codex, token_estimated_bytes(name, entry))),
+            _ => None,
+        }
+        .unwrap_or((TokenKind::Kiro, 0));
+        if bytes == 0 {
+            continue;
+        }
+        let (_, label) = remove_token(replica, kind, name);
+        reclaimed = reclaimed.saturating_add(bytes);
+        evicted.push(label);
     }
-    let (_, kind, name) = best?;
+    evicted
+}
+
+fn remove_token(
+    replica: &mut DispatchReplica,
+    kind: TokenKind,
+    name: &str,
+) -> (&'static str, &'static str) {
     match kind {
-        Kind::KiroToken => {
-            replica.tokens.kiro_auth.remove(&name);
-            Some("kiro_token")
+        TokenKind::Kiro => {
+            replica.tokens.kiro_auth.remove(name);
+            ("kiro", "kiro_token")
         },
-        Kind::CodexToken => {
-            replica.tokens.codex_auth.remove(&name);
-            Some("codex_token")
-        },
-        Kind::KiroView => {
-            replica.routing.kiro_accounts.remove(&name);
-            Some("kiro_view")
-        },
-        Kind::CodexView => {
-            replica.routing.codex_accounts.remove(&name);
-            Some("codex_view")
+        TokenKind::Codex => {
+            replica.tokens.codex_auth.remove(name);
+            ("codex", "codex_token")
         },
     }
 }
@@ -683,28 +867,285 @@ pub(crate) fn unix_ms() -> i64 {
 }
 
 fn estimate_bytes(replica: &DispatchReplica) -> u64 {
+    // This is an allocation estimate, not serialized payload length. Count
+    // container slots plus owned heap capacities so a large policy JSON or
+    // status error cannot hide behind a fixed per-row constant.
     let token_bytes = replica
         .tokens
         .kiro_auth
-        .values()
-        .chain(replica.tokens.codex_auth.values())
-        .map(|entry| entry.auth_json.len())
+        .iter()
+        .chain(replica.tokens.codex_auth.iter())
+        .map(|(name, entry)| {
+            std::mem::size_of::<(String, TokenEntry)>() + name.capacity() + entry.auth_json.len()
+        })
         .sum::<usize>();
     let key_bytes = replica
         .routing
         .keys_by_id
-        .values()
-        .map(|key| {
-            key.selected_account_names
-                .iter()
-                .map(String::len)
-                .sum::<usize>()
+        .iter()
+        .map(|(map_key, key)| {
+            std::mem::size_of::<(String, KeyDispatchEntry)>()
+                + map_key.capacity()
+                + key_dynamic_bytes(key)
         })
         .sum::<usize>();
-    (token_bytes
+    let hash_index_bytes = replica
+        .routing
+        .keys_by_hash
+        .iter()
+        .map(|(hash, key_id)| {
+            std::mem::size_of::<(String, String)>() + hash.capacity() + key_id.capacity()
+        })
+        .sum::<usize>();
+    let kiro_bytes = replica
+        .routing
+        .kiro_accounts
+        .iter()
+        .map(|(map_key, account)| {
+            std::mem::size_of::<(String, KiroRoutingEntry)>()
+                + map_key.capacity()
+                + account.account_name.capacity()
+                + option_string_bytes(&account.profile_arn)
+                + option_string_bytes(&account.user_id)
+                + account.status.capacity()
+                + option_string_bytes(&account.last_error)
+                + account.pool_strategy.capacity()
+                + account.api_region.capacity()
+                + proxy_dynamic_bytes(account.proxy.as_ref())
+                + account.routing_identity.capacity()
+                + account.cached_balance.as_ref().map_or(0, |balance| {
+                    option_string_bytes(&balance.subscription_title)
+                        + option_string_bytes(&balance.user_id)
+                })
+                + account.cached_cache.as_ref().map_or(0, |cache| {
+                    cache.status.capacity() + option_string_bytes(&cache.error_message)
+                })
+        })
+        .sum::<usize>();
+    let codex_bytes = replica
+        .routing
+        .codex_accounts
+        .iter()
+        .map(|(map_key, account)| {
+            std::mem::size_of::<(String, CodexRoutingEntry)>()
+                + map_key.capacity()
+                + account.account_name.capacity()
+                + account.installation_id.capacity()
+                + option_string_bytes(&account.account_id)
+                + account.status.capacity()
+                + option_string_bytes(&account.route_weight_tier)
+                + option_string_bytes(&account.last_error)
+                + proxy_dynamic_bytes(account.proxy.as_ref())
+        })
+        .sum::<usize>();
+    let group_bytes = replica
+        .routing
+        .groups_by_id
+        .iter()
+        .map(|(group_id, group)| {
+            std::mem::size_of::<(String, GroupEntry)>()
+                + group_id.capacity()
+                + group
+                    .account_names
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>())
+                + group
+                    .account_names
+                    .iter()
+                    .map(String::capacity)
+                    .sum::<usize>()
+        })
+        .sum::<usize>();
+    let channel_bytes = replica
+        .routing
+        .anthropic_channels
+        .iter()
+        .map(|(map_key, channel)| {
+            std::mem::size_of::<(String, AnthropicChannelEntry)>()
+                + map_key.capacity()
+                + channel.channel_name.capacity()
+                + channel.status.capacity()
+                + channel.base_url.capacity()
+                + option_string_bytes(&channel.api_key)
+                + channel
+                    .cache_hit_rate_limits
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<
+                        llm_access_core::store::AnthropicCacheHitRateLimit,
+                    >())
+                + proxy_dynamic_bytes(channel.proxy.as_ref())
+        })
+        .sum::<usize>();
+    let tombstone_bytes = replica
+        .routing
+        .tombstones
+        .keys()
+        .map(|key| std::mem::size_of::<(TombstoneKey, Tombstone)>() + tombstone_dynamic_bytes(key))
+        .sum::<usize>();
+
+    std::mem::size_of::<DispatchReplica>()
+        .saturating_add(token_bytes)
         .saturating_add(key_bytes)
-        .saturating_add(replica.routing.kiro_accounts.len().saturating_mul(1536))
-        .saturating_add(replica.routing.codex_accounts.len().saturating_mul(1536))) as u64
+        .saturating_add(hash_index_bytes)
+        .saturating_add(kiro_bytes)
+        .saturating_add(codex_bytes)
+        .saturating_add(group_bytes)
+        .saturating_add(channel_bytes)
+        .saturating_add(tombstone_bytes)
+        .saturating_add(runtime_dynamic_bytes(&replica.routing.runtime))
+        .saturating_add(codex_status_dynamic_bytes(replica.routing.codex_rate_limit.as_ref()))
+        as u64
+}
+
+fn key_dynamic_bytes(key: &KeyDispatchEntry) -> usize {
+    key.key_id.capacity()
+        + key.key_hash.capacity()
+        + key.key_name.capacity()
+        + key.provider_type.capacity()
+        + key.protocol_family.capacity()
+        + key.status.capacity()
+        + key.route_strategy.capacity()
+        + option_string_bytes(&key.account_group_id)
+        + key
+            .selected_account_names
+            .capacity()
+            .saturating_mul(std::mem::size_of::<String>())
+        + key
+            .selected_account_names
+            .iter()
+            .map(String::capacity)
+            .sum::<usize>()
+        + policy_dynamic_bytes(&key.policy)
+}
+
+fn policy_dynamic_bytes(policy: &KeyRoutePolicy) -> usize {
+    let preferred_accounts = policy
+        .model_group_preferred_account_names
+        .iter()
+        .map(|(model, accounts)| {
+            64 + model.capacity()
+                + accounts
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>())
+                + accounts.iter().map(String::capacity).sum::<usize>()
+        })
+        .sum::<usize>();
+    let channel_preferences = policy
+        .model_channel_preferences
+        .iter()
+        .map(|(model, channel)| 64 + model.capacity() + channel.capacity())
+        .sum::<usize>();
+    let preference_group_ids = policy
+        .model_group_preference_group_ids
+        .iter()
+        .map(|(model, group_id)| 64 + model.capacity() + group_id.capacity())
+        .sum::<usize>();
+    policy.policy_fallback_model.capacity()
+        + policy.model_name_map_json.capacity()
+        + preferred_accounts
+        + preference_group_ids
+        + policy.cache_kmodels_json.capacity()
+        + policy.cache_policy_json.capacity()
+        + option_string_bytes(&policy.cache_policy_override_json)
+        + policy.prefix_cache_mode.capacity()
+        + policy.billable_model_multipliers_json.capacity()
+        + option_string_bytes(&policy.billable_model_multipliers_override_json)
+        + policy.preferred_pool_strategy.capacity()
+        + policy.anthropic_upstream_pool_mode.capacity()
+        + channel_preferences
+}
+
+fn runtime_dynamic_bytes(runtime: &crate::records::RuntimeConfigRecord) -> usize {
+    runtime.id.capacity()
+        + runtime.codex_client_version.capacity()
+        + runtime.usage_query_bind_addr.capacity()
+        + runtime.usage_query_base_url.capacity()
+        + runtime.kiro_cache_kmodels_json.capacity()
+        + runtime.kiro_billable_model_multipliers_json.capacity()
+        + runtime.kiro_cache_policy_json.capacity()
+        + runtime.kiro_prefix_cache_mode.capacity()
+        + option_string_bytes(&runtime.kiro_thinking_guard_codex_key_id)
+        + runtime.kiro_thinking_guard_keywords_json.capacity()
+        + runtime.kiro_thinking_guard_identity_response_zh.capacity()
+        + runtime.kiro_thinking_guard_identity_response_en.capacity()
+        + runtime.kiro_thinking_guard_refusal_response_zh.capacity()
+        + runtime.kiro_thinking_guard_refusal_response_en.capacity()
+}
+
+fn proxy_dynamic_bytes(proxy: Option<&llm_access_core::store::ProviderProxyConfig>) -> usize {
+    proxy.map_or(0, |proxy| {
+        proxy.proxy_url.capacity()
+            + option_string_bytes(&proxy.proxy_username)
+            + option_string_bytes(&proxy.proxy_password)
+    })
+}
+
+fn codex_status_dynamic_bytes(
+    status: Option<&llm_access_core::store::CodexRateLimitStatus>,
+) -> usize {
+    status.map_or(0, |status| {
+        status.status.capacity()
+            + status.source_url.capacity()
+            + option_string_bytes(&status.error_message)
+            + status
+                .accounts
+                .capacity()
+                .saturating_mul(
+                    std::mem::size_of::<llm_access_core::store::CodexPublicAccountStatus>(),
+                )
+            + status
+                .accounts
+                .iter()
+                .map(|account| {
+                    account.name.capacity()
+                        + account.status.capacity()
+                        + option_string_bytes(&account.plan_type)
+                        + option_string_bytes(&account.usage_error_message)
+                })
+                .sum::<usize>()
+            + status
+                .buckets
+                .capacity()
+                .saturating_mul(std::mem::size_of::<llm_access_core::store::CodexRateLimitBucket>())
+            + status
+                .buckets
+                .iter()
+                .map(|bucket| {
+                    bucket.limit_id.capacity()
+                        + option_string_bytes(&bucket.limit_name)
+                        + bucket.display_name.capacity()
+                        + option_string_bytes(&bucket.plan_type)
+                        + option_string_bytes(&bucket.account_name)
+                        + bucket
+                            .credits
+                            .as_ref()
+                            .map_or(0, |credits| option_string_bytes(&credits.balance))
+                })
+                .sum::<usize>()
+    })
+}
+
+fn tombstone_dynamic_bytes(key: &TombstoneKey) -> usize {
+    match key {
+        TombstoneKey::KeyId(value)
+        | TombstoneKey::KeyHash(value)
+        | TombstoneKey::KiroAccount(value)
+        | TombstoneKey::CodexAccount(value)
+        | TombstoneKey::Group(value)
+        | TombstoneKey::Channel(value)
+        | TombstoneKey::KiroAuth(value)
+        | TombstoneKey::CodexAuth(value) => value.capacity(),
+    }
+}
+
+fn option_string_bytes(value: &Option<String>) -> usize {
+    value.as_ref().map_or(0, String::capacity)
+}
+
+fn token_estimated_bytes(name: &str, entry: &TokenEntry) -> u64 {
+    std::mem::size_of::<(String, TokenEntry)>()
+        .saturating_add(name.len())
+        .saturating_add(entry.auth_json.len()) as u64
 }
 
 struct JobCounters {

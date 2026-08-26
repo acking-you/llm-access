@@ -132,27 +132,10 @@ fn memory_codex_timing(
 }
 
 impl LocalDispatchCache {
-    fn touch_kiro_accounts(&self, names: &[String]) {
-        if names.is_empty() {
-            return;
-        }
-        let now = super::unix_ms();
-        self.rcu_quiet(|replica| {
-            for name in names {
-                if let Some(account) = replica.routing.kiro_accounts.get_mut(name) {
-                    account.last_access_ms = now;
-                }
-                if let Some(token) = replica.tokens.kiro_auth.get_mut(name) {
-                    token.last_access_ms = now;
-                }
-            }
-        });
-    }
-
     /// Account names for background refresh when the replica is fully hydrated.
     pub fn kiro_inventory_targets(&self) -> Vec<llm_access_core::store::KiroStatusRefreshTarget> {
         let replica = self.replica.load();
-        replica
+        let mut targets = replica
             .routing
             .kiro_accounts
             .values()
@@ -169,23 +152,28 @@ impl LocalDispatchCache {
                     .as_ref()
                     .and_then(|cache| cache.last_success_at),
             })
-            .collect()
+            .collect::<Vec<_>>();
+        targets.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        targets
     }
 
     /// Codex refresh inventory when the replica is fully hydrated.
     pub fn codex_inventory_targets(&self) -> Vec<llm_access_core::store::CodexStatusRefreshTarget> {
         let replica = self.replica.load();
-        replica
+        let mut targets = replica
             .routing
             .codex_accounts
             .values()
             .map(|account| llm_access_core::store::CodexStatusRefreshTarget {
                 name: account.account_name.clone(),
                 status: account.status.clone(),
-                auto_reset_rate_limit_enabled: false,
-                auto_reset_rate_limit_threshold_percent: 3,
+                auto_reset_rate_limit_enabled: account.auto_reset_rate_limit_enabled,
+                auto_reset_rate_limit_threshold_percent: account
+                    .auto_reset_rate_limit_threshold_percent,
             })
-            .collect()
+            .collect::<Vec<_>>();
+        targets.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        targets
     }
 
     /// Look up a key by secret hash. Tombstones are not consulted.
@@ -246,11 +234,13 @@ impl LocalDispatchCache {
             }
             routes.push(build_kiro_route(entry, view));
         }
-        let names = entry.selected_account_names.clone();
         let fill = self.take_fill_trace(&key.key_id);
         drop(replica);
-        self.touch_kiro_accounts(&names);
-        self.note_resolve_hit();
+        if loaded == selected {
+            self.note_resolve_hit();
+        } else {
+            self.note_resolve_miss();
+        }
         let filter_build_ms = elapsed_ms(filter_started);
         let candidate_count = routes.len() as u64;
         KiroRouteResolveReport {
@@ -268,7 +258,11 @@ impl LocalDispatchCache {
     }
 
     /// Filter selected Codex accounts from the live maps.
-    pub fn resolve_codex(&self, key: &AuthenticatedKey) -> CodexRouteResolveReport {
+    pub fn resolve_codex(
+        &self,
+        key: &AuthenticatedKey,
+        limit_id: Option<&str>,
+    ) -> CodexRouteResolveReport {
         let started = Instant::now();
         let replica = self.replica.load();
         let Some(entry) = replica.routing.keys_by_id.get(&key.key_id) else {
@@ -294,12 +288,15 @@ impl LocalDispatchCache {
                 ),
             };
         }
+        let selected = entry.selected_account_names.len() as u64;
+        let mut loaded = 0u64;
         let mut routes = Vec::new();
         let mut route_weight_tiers = std::collections::BTreeMap::new();
         for name in &entry.selected_account_names {
             let Some(view) = replica.routing.codex_accounts.get(name) else {
                 continue;
             };
+            loaded = loaded.saturating_add(1);
             if view.status != KEY_STATUS_ACTIVE {
                 continue;
             }
@@ -307,16 +304,17 @@ impl LocalDispatchCache {
                 .tokens
                 .codex_auth
                 .get(name)
-                .map(|token| token.auth_json.as_str())
+                .map(|token| token.auth_json.as_ref())
                 .unwrap_or("");
-            let cached_error_message = crate::postgres::codex_routing::codex_cached_error_message(
-                name,
-                view.last_error.as_deref(),
-                view.last_refresh_at_ms,
-                view.auth_refresh_enabled,
-                auth_json,
-                &Default::default(),
-            );
+            let status = codex_account_status(replica.routing.codex_rate_limit.as_ref(), name);
+            let cached_error_message =
+                crate::postgres::codex_routing::codex_cached_error_message_for_status(
+                    view.last_error.as_deref(),
+                    view.last_refresh_at_ms,
+                    view.auth_refresh_enabled,
+                    auth_json,
+                    status,
+                );
             if cached_error_message
                 .as_deref()
                 .is_some_and(llm_access_core::store::is_terminal_codex_auth_error)
@@ -331,11 +329,15 @@ impl LocalDispatchCache {
             replica.routing.codex_rate_limit.as_ref(),
             &replica.routing.runtime,
             &route_weight_tiers,
-            None,
+            limit_id,
         );
         let fill = self.take_fill_trace(&key.key_id);
         let candidate_count = routes.len() as u64;
-        self.note_resolve_hit();
+        if loaded == selected {
+            self.note_resolve_hit();
+        } else {
+            self.note_resolve_miss();
+        }
         CodexRouteResolveReport {
             routes,
             timing: memory_codex_timing(self, candidate_count, elapsed_ms(started), fill),
@@ -445,19 +447,89 @@ impl LocalDispatchCache {
     pub fn overlay_kiro_route(&self, mut route: ProviderKiroRoute) -> Option<ProviderKiroRoute> {
         let replica = self.replica.load();
         let view = replica.routing.kiro_accounts.get(&route.account_name)?;
-        let token = replica.tokens.kiro_auth.get(&route.account_name);
-        overlay_kiro_from_memory(&mut route, view, token);
+        let token = replica
+            .tokens
+            .kiro_auth
+            .get(&route.account_name)
+            .filter(|token| !token.auth_json.trim().is_empty())?;
+        overlay_kiro_from_memory(&mut route, view, Some(token));
+        let account_name = route.account_name.clone();
+        drop(replica);
+        self.touch_tokens(llm_access_core::store::PROVIDER_KIRO, &[account_name]);
         Some(route)
     }
 
-    /// Overlay auth/proxy/caps onto a selected Codex route.
-    pub fn overlay_codex_route(&self, mut route: ProviderCodexRoute) -> Option<ProviderCodexRoute> {
+    /// Build a direct-account Codex route from the same account view and
+    /// status snapshot used by key-based candidate resolution.
+    pub fn direct_codex_route(&self, account_name: &str) -> Option<ProviderCodexRoute> {
         let replica = self.replica.load();
-        let view = replica.routing.codex_accounts.get(&route.account_name)?;
-        let token = replica.tokens.codex_auth.get(&route.account_name);
-        overlay_codex_from_memory(&mut route, view, token);
+        let view = replica.routing.codex_accounts.get(account_name)?;
+        if view.status != KEY_STATUS_ACTIVE {
+            return None;
+        }
+        let token = replica
+            .tokens
+            .codex_auth
+            .get(account_name)
+            .filter(|token| !token.auth_json.trim().is_empty())?;
+        let status = codex_account_status(replica.routing.codex_rate_limit.as_ref(), account_name);
+        let cached_error_message =
+            crate::postgres::codex_routing::codex_cached_error_message_for_status(
+                view.last_error.as_deref(),
+                view.last_refresh_at_ms,
+                view.auth_refresh_enabled,
+                &token.auth_json,
+                status,
+            );
+        if cached_error_message
+            .as_deref()
+            .is_some_and(llm_access_core::store::is_terminal_codex_auth_error)
+        {
+            return None;
+        }
+        let mut route = build_codex_route_with_policy(
+            view,
+            None,
+            RouteStrategy::Auto,
+            &super::replica::KeyRoutePolicy::default(),
+            cached_error_message,
+        );
+        route.auth_json = token.auth_json.to_string();
+        let name = account_name.to_string();
+        drop(replica);
+        self.touch_tokens(llm_access_core::store::PROVIDER_CODEX, &[name]);
         Some(route)
     }
+
+    /// Build a direct-account Kiro route and hydrate runtime-derived policy
+    /// from the same replica snapshot.
+    pub fn direct_kiro_route(&self, account_name: &str) -> Option<ProviderKiroRoute> {
+        let replica = self.replica.load();
+        let view = replica.routing.kiro_accounts.get(account_name)?;
+        let token = replica
+            .tokens
+            .kiro_auth
+            .get(account_name)
+            .filter(|token| !token.auth_json.trim().is_empty())?;
+        let mut policy = super::replica::KeyRoutePolicy::default();
+        super::stamp_key_runtime_policy(&mut policy, &replica.routing.runtime);
+        let mut route = build_kiro_route_with_policy(view, None, RouteStrategy::Auto, &policy);
+        route.auth_json = token.auth_json.to_string();
+        let name = account_name.to_string();
+        drop(replica);
+        self.touch_tokens(llm_access_core::store::PROVIDER_KIRO, &[name]);
+        Some(route)
+    }
+}
+
+fn codex_account_status<'a>(
+    status: Option<&'a llm_access_core::store::CodexRateLimitStatus>,
+    account_name: &str,
+) -> Option<&'a llm_access_core::store::CodexPublicAccountStatus> {
+    status?
+        .accounts
+        .iter()
+        .find(|status| status.name == account_name)
 }
 
 fn elapsed_ms(started: Instant) -> i64 {
@@ -465,41 +537,55 @@ fn elapsed_ms(started: Instant) -> i64 {
 }
 
 fn build_kiro_route(key: &KeyDispatchEntry, view: &KiroRoutingEntry) -> ProviderKiroRoute {
+    build_kiro_route_with_policy(
+        view,
+        key.account_group_id.clone(),
+        key.route_strategy(),
+        &key.policy,
+    )
+}
+
+fn build_kiro_route_with_policy(
+    view: &KiroRoutingEntry,
+    account_group_id_at_event: Option<String>,
+    route_strategy_at_event: RouteStrategy,
+    policy: &super::replica::KeyRoutePolicy,
+) -> ProviderKiroRoute {
     ProviderKiroRoute {
         account_name: view.account_name.clone(),
-        account_group_id_at_event: key.account_group_id.clone(),
-        route_strategy_at_event: key.route_strategy(),
+        account_group_id_at_event,
+        route_strategy_at_event,
         auth_json: String::new(),
         pool_strategy: view.pool_strategy.clone(),
         profile_arn: view.profile_arn.clone(),
         api_region: view.api_region.clone(),
-        upstream_headers_timeout_ms: key.policy.upstream_headers_timeout_ms,
-        stream_idle_timeout_ms: key.policy.stream_idle_timeout_ms,
-        moderation_enabled: key.policy.moderation_enabled,
-        request_validation_enabled: key.policy.request_validation_enabled,
-        cache_estimation_enabled: key.policy.cache_estimation_enabled,
-        zero_cache_debug_enabled: key.policy.zero_cache_debug_enabled,
-        full_request_logging_enabled: key.policy.full_request_logging_enabled,
-        policy_fallback_enabled: key.policy.policy_fallback_enabled,
-        policy_fallback_model: key.policy.policy_fallback_model.clone(),
-        remote_media_resolution_enabled: key.policy.remote_media_resolution_enabled,
-        latency_routing_enabled: key.policy.latency_routing_enabled,
-        thinking_guard_enabled: key.policy.thinking_guard_enabled,
-        model_name_map_json: key.policy.model_name_map_json.clone(),
-        model_group_preferred_account_names: key.policy.model_group_preferred_account_names.clone(),
-        cache_kmodels_json: key.policy.cache_kmodels_json.clone(),
-        cache_policy_json: key.policy.cache_policy_json.clone(),
-        context_usage_min_request_tokens: key.policy.context_usage_min_request_tokens,
-        compact_trigger_tokens: key.policy.compact_trigger_tokens,
-        prefix_cache_mode: key.policy.prefix_cache_mode.clone(),
-        prefix_cache_max_tokens: key.policy.prefix_cache_max_tokens,
-        prefix_cache_entry_ttl_seconds: key.policy.prefix_cache_entry_ttl_seconds,
-        conversation_anchor_max_entries: key.policy.conversation_anchor_max_entries,
-        conversation_anchor_ttl_seconds: key.policy.conversation_anchor_ttl_seconds,
-        billable_model_multipliers_json: key.policy.billable_model_multipliers_json.clone(),
-        request_max_concurrency: key.policy.request_max_concurrency,
-        request_min_start_interval_ms: key.policy.request_min_start_interval_ms,
-        preferred_pool_strategy: key.policy.preferred_pool_strategy.clone(),
+        upstream_headers_timeout_ms: policy.upstream_headers_timeout_ms,
+        stream_idle_timeout_ms: policy.stream_idle_timeout_ms,
+        moderation_enabled: policy.moderation_enabled,
+        request_validation_enabled: policy.request_validation_enabled,
+        cache_estimation_enabled: policy.cache_estimation_enabled,
+        zero_cache_debug_enabled: policy.zero_cache_debug_enabled,
+        full_request_logging_enabled: policy.full_request_logging_enabled,
+        policy_fallback_enabled: policy.policy_fallback_enabled,
+        policy_fallback_model: policy.policy_fallback_model.clone(),
+        remote_media_resolution_enabled: policy.remote_media_resolution_enabled,
+        latency_routing_enabled: policy.latency_routing_enabled,
+        thinking_guard_enabled: policy.thinking_guard_enabled,
+        model_name_map_json: policy.model_name_map_json.clone(),
+        model_group_preferred_account_names: policy.model_group_preferred_account_names.clone(),
+        cache_kmodels_json: policy.cache_kmodels_json.clone(),
+        cache_policy_json: policy.cache_policy_json.clone(),
+        context_usage_min_request_tokens: policy.context_usage_min_request_tokens,
+        compact_trigger_tokens: policy.compact_trigger_tokens,
+        prefix_cache_mode: policy.prefix_cache_mode.clone(),
+        prefix_cache_max_tokens: policy.prefix_cache_max_tokens,
+        prefix_cache_entry_ttl_seconds: policy.prefix_cache_entry_ttl_seconds,
+        conversation_anchor_max_entries: policy.conversation_anchor_max_entries,
+        conversation_anchor_ttl_seconds: policy.conversation_anchor_ttl_seconds,
+        billable_model_multipliers_json: policy.billable_model_multipliers_json.clone(),
+        request_max_concurrency: policy.request_max_concurrency,
+        request_min_start_interval_ms: policy.request_min_start_interval_ms,
+        preferred_pool_strategy: policy.preferred_pool_strategy.clone(),
         account_request_max_concurrency: view.request_max_concurrency,
         account_request_rpm_limit: view.request_rpm_limit,
         account_request_min_start_interval_ms: view.request_min_start_interval_ms,
@@ -512,7 +598,7 @@ fn build_kiro_route(key: &KeyDispatchEntry, view: &KiroRoutingEntry) -> Provider
             .map(|balance| balance.remaining),
         cached_balance: view.cached_balance.clone(),
         cached_cache: view.cached_cache.clone(),
-        status_refresh_interval_seconds: key.policy.status_refresh_interval_seconds,
+        status_refresh_interval_seconds: policy.status_refresh_interval_seconds,
         minimum_remaining_credits_before_block: view.minimum_remaining_credits_before_block,
         manual_usage_limit: view.manual_usage_limit,
     }
@@ -523,6 +609,22 @@ fn build_codex_route(
     view: &super::replica::CodexRoutingEntry,
     cached_error_message: Option<String>,
 ) -> ProviderCodexRoute {
+    build_codex_route_with_policy(
+        view,
+        key.account_group_id.clone(),
+        key.route_strategy(),
+        &key.policy,
+        cached_error_message,
+    )
+}
+
+fn build_codex_route_with_policy(
+    view: &super::replica::CodexRoutingEntry,
+    account_group_id_at_event: Option<String>,
+    route_strategy_at_event: RouteStrategy,
+    policy: &super::replica::KeyRoutePolicy,
+    cached_error_message: Option<String>,
+) -> ProviderCodexRoute {
     ProviderCodexRoute {
         rpm_identity: view
             .account_id
@@ -530,18 +632,18 @@ fn build_codex_route(
             .unwrap_or_else(|| view.account_name.clone()),
         account_name: view.account_name.clone(),
         installation_id: view.installation_id.clone(),
-        account_group_id_at_event: key.account_group_id.clone(),
-        route_strategy_at_event: key.route_strategy(),
+        account_group_id_at_event,
+        route_strategy_at_event,
         auth_json: String::new(),
         map_gpt53_codex_to_spark: view.map_gpt53_codex_to_spark,
         auth_refresh_enabled: view.auth_refresh_enabled,
-        moderation_enabled: key.policy.moderation_enabled,
-        codex_fast_enabled: key.policy.codex_fast_enabled,
-        codex_strict_session_rejection_enabled: key.policy.codex_strict_session_rejection_enabled,
-        codex_image_generation_enabled: key.policy.codex_image_generation_enabled,
-        codex_image_direct_generation_enabled: key.policy.codex_image_direct_generation_enabled,
-        request_max_concurrency: key.policy.request_max_concurrency,
-        request_min_start_interval_ms: key.policy.request_min_start_interval_ms,
+        moderation_enabled: policy.moderation_enabled,
+        codex_fast_enabled: policy.codex_fast_enabled,
+        codex_strict_session_rejection_enabled: policy.codex_strict_session_rejection_enabled,
+        codex_image_generation_enabled: policy.codex_image_generation_enabled,
+        codex_image_direct_generation_enabled: policy.codex_image_direct_generation_enabled,
+        request_max_concurrency: policy.request_max_concurrency,
+        request_min_start_interval_ms: policy.request_min_start_interval_ms,
         account_request_max_concurrency: view.request_max_concurrency,
         account_request_min_start_interval_ms: view.request_min_start_interval_ms,
         account_request_rpm_limit: view.request_rpm_limit,
@@ -558,7 +660,7 @@ fn overlay_kiro_from_memory(
     token: Option<&TokenEntry>,
 ) {
     if let Some(token) = token {
-        route.auth_json = token.auth_json.clone();
+        route.auth_json = token.auth_json.to_string();
     }
     route.profile_arn = view.profile_arn.clone();
     route.api_region = view.api_region.clone();
@@ -567,21 +669,4 @@ fn overlay_kiro_from_memory(
     route.proxy = view.proxy.clone();
     route.cached_balance = view.cached_balance.clone();
     route.cached_cache = view.cached_cache.clone();
-}
-
-fn overlay_codex_from_memory(
-    route: &mut ProviderCodexRoute,
-    view: &super::replica::CodexRoutingEntry,
-    token: Option<&TokenEntry>,
-) {
-    if let Some(token) = token {
-        route.auth_json = token.auth_json.clone();
-    }
-    route.installation_id = view.installation_id.clone();
-    route.map_gpt53_codex_to_spark = view.map_gpt53_codex_to_spark;
-    route.auth_refresh_enabled = view.auth_refresh_enabled;
-    route.account_codex_image_generation_enabled = view.codex_image_generation_enabled;
-    route.account_codex_image_generation_max_concurrency =
-        view.codex_image_generation_max_concurrency;
-    route.proxy = view.proxy.clone();
 }

@@ -1303,8 +1303,12 @@ impl AdminKeyStore for PostgresControlRepository {
         Self::upsert_key_bundle_client(&self.client, &bundle.key, &bundle.route, &bundle.rollup)
             .await?;
         self.apply_local_key_upsert(&bundle);
-        self.invalidate_authenticated_key_cache_by_ids(std::slice::from_ref(&bundle.key.key_id))
-            .await;
+        // The committed bundle already carries the exact hash; avoid an
+        // otherwise redundant lookup before invalidating the bearer entry.
+        self.invalidate_authenticated_key_cache_by_hashes(std::slice::from_ref(
+            &bundle.key.key_hash,
+        ))
+        .await;
         self.invalidate_request_snapshot_cache(&bundle.key.provider_type, &bundle.key.key_id)
             .await;
         self.bump_dispatch_generation(&bundle.key.provider_type)
@@ -1322,8 +1326,12 @@ impl AdminKeyStore for PostgresControlRepository {
             .await
             .context("delete postgres admin key")?;
         self.apply_local_key_delete(&bundle);
-        self.invalidate_authenticated_key_cache_by_ids(std::slice::from_ref(&bundle.key.key_id))
-            .await;
+        // The row is already gone, so invalidating by id can no longer recover
+        // its hash. Use the pre-delete bundle to remove the bearer lookup.
+        self.invalidate_authenticated_key_cache_by_hashes(std::slice::from_ref(
+            &bundle.key.key_hash,
+        ))
+        .await;
         self.invalidate_request_snapshot_cache(&bundle.key.provider_type, &bundle.key.key_id)
             .await;
         self.bump_dispatch_generation(&bundle.key.provider_type)

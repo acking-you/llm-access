@@ -152,6 +152,8 @@ pub fn cached_codex_account_view_from_row(
         status: row.status.clone(),
         map_gpt53_codex_to_spark: settings.map_gpt53_codex_to_spark,
         auth_refresh_enabled: settings.auth_refresh_enabled,
+        auto_reset_rate_limit_enabled: settings.auto_reset_rate_limit_enabled,
+        auto_reset_rate_limit_threshold_percent: settings.auto_reset_rate_limit_threshold_percent,
         route_weight_tier: settings.route_weight_tier.clone(),
         request_max_concurrency: settings.request_max_concurrency,
         request_min_start_interval_ms: settings.request_min_start_interval_ms,

@@ -33,28 +33,19 @@ impl DispatchSource for PostgresDispatchSource {
         repo.load_dispatch_replica_uncached().await
     }
 
-    async fn current_generations(&self) -> anyhow::Result<(i64, i64)> {
-        let Some(repo) = self.repo.upgrade() else {
-            return Ok((0, 0));
-        };
-        Ok((
-            repo.current_dispatch_generation(PROVIDER_KIRO).await,
-            repo.current_dispatch_generation(PROVIDER_CODEX).await,
-        ))
-    }
-
-    async fn load_shared_replica(&self) -> anyhow::Result<Option<DispatchReplica>> {
+    async fn current_generations(&self) -> anyhow::Result<Option<(i64, i64)>> {
         let Some(repo) = self.repo.upgrade() else {
             return Ok(None);
         };
-        repo.load_dispatch_replica_from_valkey().await
-    }
-
-    async fn load_shared_token_plane(&self) -> anyhow::Result<Option<TokenPlane>> {
-        let Some(repo) = self.repo.upgrade() else {
+        if repo.request_cache.is_none() {
             return Ok(None);
-        };
-        repo.load_dispatch_token_plane_from_valkey().await
+        }
+        Ok(Some((
+            repo.current_dispatch_generation_checked(PROVIDER_KIRO)
+                .await?,
+            repo.current_dispatch_generation_checked(PROVIDER_CODEX)
+                .await?,
+        )))
     }
 
     async fn load_account_auth(
@@ -91,11 +82,14 @@ impl DispatchSource for PostgresDispatchSource {
         Ok(replica.tokens)
     }
 
-    async fn mirror_replica(&self, replica: &DispatchReplica) -> anyhow::Result<()> {
+    async fn mirror_replica(
+        &self,
+        replica: &DispatchReplica,
+        generations: (i64, i64),
+    ) -> anyhow::Result<()> {
         let Some(repo) = self.repo.upgrade() else {
             return Ok(());
         };
-        repo.mirror_dispatch_replica(replica).await;
-        Ok(())
+        repo.mirror_dispatch_replica(replica, generations).await
     }
 }

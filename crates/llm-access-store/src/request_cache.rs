@@ -155,6 +155,10 @@ pub(crate) struct CachedUsageProxyAttributionLookup {
 pub(crate) struct CachedCodexRequestSnapshot {
     pub key: CachedAuthenticatedKey,
     pub generation: i64,
+    /// Durable key-row clock. Legacy payloads decode as zero and will fall
+    /// back to Postgres when a newer local tombstone exists.
+    #[serde(default)]
+    pub key_updated_at_ms: i64,
     pub route_strategy: String,
     pub account_group_id_at_event: Option<String>,
     pub selected_account_names: Vec<String>,
@@ -180,6 +184,9 @@ pub(crate) struct CachedCodexRequestSnapshot {
 pub(crate) struct CachedKiroRequestSnapshot {
     pub key: CachedAuthenticatedKey,
     pub generation: i64,
+    /// Durable key-row clock; required for monotonic lazy-fill merge.
+    #[serde(default)]
+    pub key_updated_at_ms: i64,
     pub route_strategy: String,
     pub account_group_id_at_event: Option<String>,
     pub selected_account_names: Vec<String>,
@@ -194,6 +201,10 @@ pub(crate) struct CachedKiroRequestSnapshot {
     /// Valkey payloads keep legacy affinity/ordering behavior.
     #[serde(default)]
     pub model_group_preferred_account_names: BTreeMap<String, Vec<String>>,
+    /// Source model-to-group mapping used by the local replica to update
+    /// resolved preferences after an account-group mutation.
+    #[serde(default)]
+    pub model_group_preference_group_ids: BTreeMap<String, String>,
     /// Exact request-model to preferred direct-channel names. Defaulted so
     /// older Valkey payloads keep legacy direct-channel ordering behavior.
     #[serde(default)]
@@ -219,6 +230,8 @@ pub(crate) struct CachedKiroRequestSnapshot {
     pub model_name_map_json: String,
     pub cache_kmodels_json: String,
     pub cache_policy_json: String,
+    #[serde(default)]
+    pub cache_policy_override_json: Option<String>,
     #[serde(default = "default_kiro_context_usage_min_request_tokens")]
     pub context_usage_min_request_tokens: u64,
     #[serde(default = "default_kiro_compact_trigger_tokens")]
@@ -233,6 +246,8 @@ pub(crate) struct CachedKiroRequestSnapshot {
     pub conversation_anchor_max_entries: u64,
     pub conversation_anchor_ttl_seconds: u64,
     pub billable_model_multipliers_json: String,
+    #[serde(default)]
+    pub billable_model_multipliers_override_json: Option<String>,
     pub status_refresh_interval_seconds: u64,
 }
 
@@ -274,6 +289,10 @@ pub(crate) struct CachedCodexAccountView {
     pub status: String,
     pub map_gpt53_codex_to_spark: bool,
     pub auth_refresh_enabled: bool,
+    #[serde(default)]
+    pub auto_reset_rate_limit_enabled: bool,
+    #[serde(default = "default_codex_auto_reset_threshold")]
+    pub auto_reset_rate_limit_threshold_percent: u64,
     pub route_weight_tier: Option<String>,
     pub request_max_concurrency: Option<u64>,
     pub request_min_start_interval_ms: Option<u64>,
@@ -346,6 +365,8 @@ pub(crate) struct CachedAccountAuth {
 pub(crate) struct TokenDirtyEntry {
     pub provider: String,
     pub account_name: String,
+    /// ZSET score and durable account clock. Reconciliation queries this
+    /// watermark inclusively so two writes in one millisecond cannot be lost.
     pub updated_at_ms: i64,
 }
 
@@ -382,6 +403,8 @@ pub(crate) struct CachedKiroInventoryTarget {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct CachedKiroInventory {
+    #[serde(default)]
+    pub generation: i64,
     pub targets: Vec<CachedKiroInventoryTarget>,
 }
 
@@ -401,30 +424,9 @@ const fn default_codex_auto_reset_threshold() -> u64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct CachedCodexInventory {
+    #[serde(default)]
+    pub generation: i64,
     pub targets: Vec<CachedCodexInventoryTarget>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct CachedDispatchKeyRef {
-    pub key_id: String,
-    pub key_hash: String,
-    pub provider: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct CachedDispatchKeyInventory {
-    pub keys: Vec<CachedDispatchKeyRef>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct CachedDispatchGroupEntry {
-    pub account_names: Vec<String>,
-    pub updated_at_ms: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct CachedDispatchGroupInventory {
-    pub groups: std::collections::HashMap<String, CachedDispatchGroupEntry>,
 }
 
 #[cfg(test)]
@@ -488,6 +490,8 @@ mod codex_image_cache_tests {
 
         assert!(!view.codex_image_generation_enabled);
         assert_eq!(view.codex_image_generation_max_concurrency, 3);
+        assert!(!view.auto_reset_rate_limit_enabled);
+        assert_eq!(view.auto_reset_rate_limit_threshold_percent, 3);
     }
 
     #[test]
@@ -976,6 +980,7 @@ impl RequestCache {
         let card: i64 = redis::pipe()
             .cmd("ZADD")
             .arg(&key)
+            .arg("GT")
             .arg(updated_at_ms)
             .arg(&member)
             .ignore()
@@ -1007,7 +1012,10 @@ impl RequestCache {
         since_ms: i64,
     ) -> anyhow::Result<Vec<TokenDirtyEntry>> {
         let key = self.token_dirty_key();
-        let min = if since_ms <= 0 { "-inf".to_string() } else { format!("({since_ms}") };
+        // Inclusive replay is intentional. Account updates use millisecond
+        // clocks, so an exclusive cursor can skip a second payload written in
+        // the same millisecond. At most the newest score bucket is replayed.
+        let min = if since_ms <= 0 { "-inf".to_string() } else { since_ms.to_string() };
         let mut conn = self.connection().await?;
         let rows: Vec<(String, f64)> = redis::cmd("ZRANGEBYSCORE")
             .arg(&key)
@@ -1193,6 +1201,7 @@ mod tests {
         let snapshot = super::CachedCodexRequestSnapshot {
             key: cached_key(),
             generation: 7,
+            key_updated_at_ms: 8,
             route_strategy: "single".to_string(),
             account_group_id_at_event: Some("group-a".to_string()),
             selected_account_names: vec!["codex-a".to_string()],

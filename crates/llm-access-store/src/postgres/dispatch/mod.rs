@@ -1,10 +1,10 @@
 //! Dispatch replica loaders used by the API process.
 //!
-//! Request path: in-process replica, lazy-filled from Valkey then a Postgres
-//! key slice. Background actor: skip when Valkey generation is unchanged,
-//! otherwise catch up from Valkey and only scan Postgres when the shared plane
-//! is cold. Token catch-up reads the dirty ZSET (one member per account) then
-//! MGET `acct:auth`. Refresh inventory uses the same Valkey keys.
+//! Request path: in-process replica, lazy-filled from a generation-consistent
+//! Valkey slice then a Postgres key slice. Background actor: skip when Valkey
+//! generations are unchanged, otherwise load an authoritative Postgres
+//! snapshot. Token catch-up uses the dirty ZSET as a bounded name index and
+//! point-loads those durable rows.
 
 mod convert;
 mod lazy;

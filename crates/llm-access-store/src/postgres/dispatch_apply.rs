@@ -131,14 +131,13 @@ impl PostgresControlRepository {
             .await?;
         let view = build_cached_kiro_account_view(&row, status, &proxy_context, 0)?;
         let mut entry = kiro_entry_from_view(view);
-        let auth = self
+        let mut auth = self
             .load_dispatch_account_auth(core_store::PROVIDER_KIRO, name)
             .await?;
-        let token = auth.as_ref().map(|row| TokenEntry {
-            auth_json: row.auth_json.clone(),
+        let token = auth.as_mut().map(|row| TokenEntry {
+            auth_json: std::mem::take(&mut row.auth_json).into(),
             updated_at_ms: row.updated_at_ms,
             apply_seq: 0,
-            last_access_ms: 0,
         });
         if let Some(auth) = auth {
             entry.account_updated_at_ms = auth.updated_at_ms;
@@ -170,14 +169,13 @@ impl PostgresControlRepository {
             .await?;
         let view = cached_codex_account_view_from_row(&row, 0, &proxy_context)?;
         let mut entry = codex_entry_from_view(view);
-        let auth = self
+        let mut auth = self
             .load_dispatch_account_auth(core_store::PROVIDER_CODEX, name)
             .await?;
-        let token = auth.as_ref().map(|row| TokenEntry {
-            auth_json: row.auth_json.clone(),
+        let token = auth.as_mut().map(|row| TokenEntry {
+            auth_json: std::mem::take(&mut row.auth_json).into(),
             updated_at_ms: row.updated_at_ms,
             apply_seq: 0,
-            last_access_ms: 0,
         });
         if let Some(auth) = auth {
             entry.account_updated_at_ms = auth.updated_at_ms;

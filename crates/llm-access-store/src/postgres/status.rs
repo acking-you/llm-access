@@ -58,8 +58,12 @@ impl PublicStatusStore for PostgresControlRepository {
                 );
             }
         }
+        let local_snapshot = snapshot.clone();
         self.store_cached_codex_rate_limit_status(Some(snapshot))
             .await;
+        if let Some(cache) = self.local_dispatch() {
+            cache.apply_codex_rate_limit_status(local_snapshot);
+        }
         Ok(())
     }
 }

@@ -919,10 +919,10 @@ impl AdminCodexAccountStore for PostgresControlRepository {
         if let Some(cache) = self.local_dispatch() {
             if cache.hydrated() {
                 let snapshot = cache.codex_inventory_targets();
-                if !snapshot.is_empty() {
-                    cache.note_inventory("local");
-                    return Ok(snapshot);
-                }
+                // Empty is a valid authoritative inventory; do not revive an
+                // older Valkey list or issue a redundant durable scan.
+                cache.note_inventory("local");
+                return Ok(snapshot);
             }
             if let Some(targets) = self.load_valkey_codex_inventory().await {
                 cache.note_inventory("valkey");

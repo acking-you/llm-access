@@ -33,6 +33,7 @@ mod cache;
 mod cache_account_views;
 mod cache_coalesce;
 mod cache_convert;
+pub(crate) use cache_convert::effective_kiro_cache_policy_json;
 mod cache_snapshots;
 mod codex_account;
 mod codex_reset_credit;
@@ -779,14 +780,14 @@ impl PostgresControlRepository {
     }
 
     async fn current_dispatch_generation(&self, provider: &str) -> i64 {
-        let Some(cache) = self.request_cache.as_ref() else {
-            return 0;
-        };
-        let key = cache.dispatch_generation_key(provider);
-        match cache.get_i64(&key).await {
-            Ok(Some(value)) => value,
-            Ok(None) => 0,
+        match self.current_dispatch_generation_checked(provider).await {
+            Ok(value) => value,
             Err(err) => {
+                let key = self
+                    .request_cache
+                    .as_ref()
+                    .map(|cache| cache.dispatch_generation_key(provider))
+                    .unwrap_or_default();
                 tracing::warn!(
                     provider,
                     key = %key,
@@ -795,6 +796,18 @@ impl PostgresControlRepository {
                 );
                 0
             },
+        }
+    }
+
+    async fn current_dispatch_generation_checked(&self, provider: &str) -> anyhow::Result<i64> {
+        let Some(cache) = self.request_cache.as_ref() else {
+            return Ok(0);
+        };
+        let key = cache.dispatch_generation_key(provider);
+        match cache.get_i64(&key).await {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => Ok(0),
+            Err(err) => Err(err),
         }
     }
 

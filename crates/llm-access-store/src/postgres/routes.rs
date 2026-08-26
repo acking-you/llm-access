@@ -209,7 +209,7 @@ impl ProviderRouteStore for PostgresControlRepository {
         limit_id: Option<&str>,
     ) -> anyhow::Result<CodexRouteResolveReport> {
         if let Some(cache) = self.local_dispatch() {
-            return Ok(cache.resolve_codex(key));
+            return Ok(cache.resolve_codex(key, limit_id));
         }
         let total_started = Instant::now();
         let mut timing = CodexRouteResolveTiming::default();
@@ -329,6 +329,15 @@ impl ProviderRouteStore for PostgresControlRepository {
         &self,
         account_name: &str,
     ) -> anyhow::Result<Option<ProviderCodexRoute>> {
+        if let Some(cache) = self.local_dispatch() {
+            if let Some(route) = cache.direct_codex_route(account_name) {
+                return Ok(Some(route));
+            }
+            // Tokens are the only evictable entries. A point refill also
+            // repairs a cold/missing account view before OAuth or dispatch.
+            self.apply_local_codex_account(account_name).await;
+            return Ok(cache.direct_codex_route(account_name));
+        }
         if self.request_cache.is_none() {
             return self.resolve_admin_codex_account_route(account_name).await;
         }
@@ -687,55 +696,11 @@ impl ProviderRouteStore for PostgresControlRepository {
         account_name: &str,
     ) -> anyhow::Result<Option<ProviderKiroRoute>> {
         if let Some(cache) = self.local_dispatch() {
-            let dummy = ProviderKiroRoute {
-                account_name: account_name.to_string(),
-                account_group_id_at_event: None,
-                route_strategy_at_event: RouteStrategy::Auto,
-                auth_json: String::new(),
-                pool_strategy: String::new(),
-                profile_arn: None,
-                api_region: String::new(),
-                upstream_headers_timeout_ms: 0,
-                stream_idle_timeout_ms: 0,
-                moderation_enabled: true,
-                request_validation_enabled: true,
-                cache_estimation_enabled: true,
-                zero_cache_debug_enabled: false,
-                full_request_logging_enabled: false,
-                policy_fallback_enabled: false,
-                policy_fallback_model: core_store::default_kiro_policy_fallback_model(),
-                remote_media_resolution_enabled: false,
-                latency_routing_enabled: true,
-                thinking_guard_enabled: false,
-                model_name_map_json: "{}".to_string(),
-                model_group_preferred_account_names: BTreeMap::new(),
-                cache_kmodels_json: "{}".to_string(),
-                cache_policy_json: "{}".to_string(),
-                context_usage_min_request_tokens: 0,
-                compact_trigger_tokens: 0,
-                prefix_cache_mode: "off".to_string(),
-                prefix_cache_max_tokens: 0,
-                prefix_cache_entry_ttl_seconds: 0,
-                conversation_anchor_max_entries: 0,
-                conversation_anchor_ttl_seconds: 0,
-                billable_model_multipliers_json: "{}".to_string(),
-                request_max_concurrency: None,
-                request_min_start_interval_ms: None,
-                preferred_pool_strategy: core_store::default_kiro_pool_strategy(),
-                account_request_max_concurrency: None,
-                account_request_rpm_limit: 0,
-                account_request_min_start_interval_ms: None,
-                proxy: None,
-                routing_identity: account_name.to_string(),
-                cached_status: None,
-                cached_remaining_credits: None,
-                cached_balance: None,
-                cached_cache: None,
-                status_refresh_interval_seconds: 0,
-                minimum_remaining_credits_before_block: 0.0,
-                manual_usage_limit: None,
-            };
-            return Ok(cache.overlay_kiro_route(dummy));
+            if let Some(route) = cache.direct_kiro_route(account_name) {
+                return Ok(Some(route));
+            }
+            self.apply_local_kiro_account(account_name).await;
+            return Ok(cache.direct_kiro_route(account_name));
         }
         if self.request_cache.is_none() {
             return self.resolve_admin_kiro_account_route(account_name).await;

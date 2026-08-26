@@ -1,5 +1,5 @@
-//! Replica converters shared by Postgres hydrate, Valkey catch-up, and lazy
-//! fill.
+//! Replica converters shared by authoritative Postgres hydrate, Valkey
+//! request-cache seeding, and lazy fill.
 //!
 //! These keep routing/token entries, request snapshots, and layer samples in
 //! one place so Monitor/Usage `terminal_layer` values stay consistent.
@@ -55,7 +55,6 @@ pub(crate) fn kiro_entry_from_view(
         cached_cache: view.cached_cache,
         status_refreshed_at_ms,
         status_apply_seq: 0,
-        last_access_ms: 0,
     }
 }
 
@@ -69,6 +68,8 @@ pub(crate) fn codex_entry_from_view(
         status: view.status,
         map_gpt53_codex_to_spark: view.map_gpt53_codex_to_spark,
         auth_refresh_enabled: view.auth_refresh_enabled,
+        auto_reset_rate_limit_enabled: view.auto_reset_rate_limit_enabled,
+        auto_reset_rate_limit_threshold_percent: view.auto_reset_rate_limit_threshold_percent,
         route_weight_tier: view.route_weight_tier,
         request_max_concurrency: view.request_max_concurrency,
         request_min_start_interval_ms: view.request_min_start_interval_ms,
@@ -84,7 +85,6 @@ pub(crate) fn codex_entry_from_view(
         proxy: proxy_from_cached_option(view.proxy),
         account_updated_at_ms: 0,
         apply_seq: 0,
-        last_access_ms: 0,
     }
 }
 
@@ -92,7 +92,7 @@ pub(crate) fn key_entry_from_bundle(
     bundle: &KeyBundle,
     selected: Vec<String>,
     runtime: &RuntimeConfigRecord,
-    groups: &std::collections::HashMap<String, GroupEntry>,
+    groups: &hashbrown::HashMap<String, GroupEntry>,
 ) -> KeyDispatchEntry {
     let cache_policy_json = effective_kiro_cache_policy_json(
         &runtime.kiro_cache_policy_json,
@@ -103,6 +103,9 @@ pub(crate) fn key_entry_from_bundle(
         decode_optional_json(bundle.route.kiro_model_channel_preferences_json.as_deref())
             .unwrap_or_default(),
     );
+    let model_group_preference_group_ids = model_group_ids_from_route(&bundle.route);
+    let model_group_preferred_account_names =
+        resolve_model_group_prefs(&model_group_preference_group_ids, &selected, groups);
     let mut policy = KeyRoutePolicy {
         moderation_enabled: bundle.route.moderation_enabled,
         request_validation_enabled: bundle.route.kiro_request_validation_enabled,
@@ -119,18 +122,20 @@ pub(crate) fn key_entry_from_bundle(
             .model_name_map_json
             .clone()
             .unwrap_or_else(|| "{}".to_string()),
-        model_group_preferred_account_names: model_group_prefs_from_route(
-            &bundle.route,
-            &selected,
-            groups,
-        ),
+        model_group_preferred_account_names,
+        model_group_preference_group_ids,
         cache_kmodels_json: runtime.kiro_cache_kmodels_json.clone(),
         cache_policy_json,
+        cache_policy_override_json: bundle.route.kiro_cache_policy_override_json.clone(),
         billable_model_multipliers_json: bundle
             .route
             .kiro_billable_model_multipliers_override_json
             .clone()
             .unwrap_or_else(|| runtime.kiro_billable_model_multipliers_json.clone()),
+        billable_model_multipliers_override_json: bundle
+            .route
+            .kiro_billable_model_multipliers_override_json
+            .clone(),
         request_max_concurrency: bundle
             .route
             .request_max_concurrency
@@ -196,7 +201,7 @@ pub(super) fn key_entry_from_kiro_snapshot(
         uses_default_account_pool: snapshot.account_group_id_at_event.is_none()
             && snapshot.route_strategy != "fixed",
         selected_account_names: snapshot.selected_account_names,
-        key_updated_at_ms: 0,
+        key_updated_at_ms: snapshot.key_updated_at_ms,
         apply_seq: 0,
         policy: KeyRoutePolicy {
             upstream_headers_timeout_ms: snapshot.upstream_headers_timeout_ms,
@@ -213,8 +218,10 @@ pub(super) fn key_entry_from_kiro_snapshot(
             thinking_guard_enabled: snapshot.thinking_guard_enabled,
             model_name_map_json: snapshot.model_name_map_json,
             model_group_preferred_account_names: snapshot.model_group_preferred_account_names,
+            model_group_preference_group_ids: snapshot.model_group_preference_group_ids,
             cache_kmodels_json: snapshot.cache_kmodels_json,
             cache_policy_json: snapshot.cache_policy_json,
+            cache_policy_override_json: snapshot.cache_policy_override_json,
             context_usage_min_request_tokens: snapshot.context_usage_min_request_tokens,
             compact_trigger_tokens: snapshot.compact_trigger_tokens,
             prefix_cache_mode: snapshot.prefix_cache_mode,
@@ -223,6 +230,8 @@ pub(super) fn key_entry_from_kiro_snapshot(
             conversation_anchor_max_entries: snapshot.conversation_anchor_max_entries,
             conversation_anchor_ttl_seconds: snapshot.conversation_anchor_ttl_seconds,
             billable_model_multipliers_json: snapshot.billable_model_multipliers_json,
+            billable_model_multipliers_override_json: snapshot
+                .billable_model_multipliers_override_json,
             request_max_concurrency: snapshot.request_max_concurrency,
             request_min_start_interval_ms: snapshot.request_min_start_interval_ms,
             preferred_pool_strategy: snapshot.preferred_pool_strategy,
@@ -255,7 +264,7 @@ pub(super) fn key_entry_from_codex_snapshot(
         uses_default_account_pool: snapshot.account_group_id_at_event.is_none()
             && snapshot.route_strategy != "fixed",
         selected_account_names: snapshot.selected_account_names,
-        key_updated_at_ms: 0,
+        key_updated_at_ms: snapshot.key_updated_at_ms,
         apply_seq: 0,
         policy: KeyRoutePolicy {
             moderation_enabled: snapshot.moderation_enabled,
@@ -283,23 +292,28 @@ pub(super) fn route_uses_default_pool(route: &KeyRouteConfig) -> bool {
             .unwrap_or(true)
 }
 
-fn model_group_prefs_from_route(
+fn model_group_ids_from_route(
     route: &KeyRouteConfig,
-    selected: &[String],
-    groups: &std::collections::HashMap<String, GroupEntry>,
-) -> std::collections::BTreeMap<String, Vec<String>> {
+) -> std::collections::BTreeMap<String, String> {
     let raw = decode_optional_json::<std::collections::BTreeMap<String, String>>(
         route.kiro_model_group_preferences_json.as_deref(),
     )
     .unwrap_or_default();
-    let preferences = core_store::normalize_kiro_model_group_preferences(raw);
+    core_store::normalize_kiro_model_group_preferences(raw)
+}
+
+fn resolve_model_group_prefs(
+    preferences: &std::collections::BTreeMap<String, String>,
+    selected: &[String],
+    groups: &hashbrown::HashMap<String, GroupEntry>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
     let selected = selected
         .iter()
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
     let mut resolved = std::collections::BTreeMap::new();
     for (model, group_id) in preferences {
-        let Some(group) = groups.get(&group_id) else {
+        let Some(group) = groups.get(group_id) else {
             continue;
         };
         let names = group
@@ -308,7 +322,7 @@ fn model_group_prefs_from_route(
             .filter(|name| selected.contains(*name))
             .cloned()
             .collect::<Vec<_>>();
-        resolved.insert(model, names);
+        resolved.insert(model.clone(), names);
     }
     resolved
 }
@@ -405,6 +419,8 @@ pub(super) fn codex_view_from_entry(
         status: account.status.clone(),
         map_gpt53_codex_to_spark: account.map_gpt53_codex_to_spark,
         auth_refresh_enabled: account.auth_refresh_enabled,
+        auto_reset_rate_limit_enabled: account.auto_reset_rate_limit_enabled,
+        auto_reset_rate_limit_threshold_percent: account.auto_reset_rate_limit_threshold_percent,
         route_weight_tier: account.route_weight_tier.clone(),
         request_max_concurrency: account.request_max_concurrency,
         request_min_start_interval_ms: account.request_min_start_interval_ms,
@@ -425,12 +441,14 @@ pub(super) fn kiro_snapshot_from_entry(
     CachedKiroRequestSnapshot {
         key: authenticated_key_from_entry(key),
         generation,
+        key_updated_at_ms: key.key_updated_at_ms,
         route_strategy: key.route_strategy.clone(),
         account_group_id_at_event: key.account_group_id.clone(),
         selected_account_names: key.selected_account_names.clone(),
         preferred_pool_strategy: key.policy.preferred_pool_strategy.clone(),
         anthropic_upstream_pool_mode: key.policy.anthropic_upstream_pool_mode.clone(),
         model_group_preferred_account_names: key.policy.model_group_preferred_account_names.clone(),
+        model_group_preference_group_ids: key.policy.model_group_preference_group_ids.clone(),
         model_channel_preferences: key.policy.model_channel_preferences.clone(),
         request_max_concurrency: key.policy.request_max_concurrency,
         request_min_start_interval_ms: key.policy.request_min_start_interval_ms,
@@ -447,6 +465,7 @@ pub(super) fn kiro_snapshot_from_entry(
         model_name_map_json: key.policy.model_name_map_json.clone(),
         cache_kmodels_json: key.policy.cache_kmodels_json.clone(),
         cache_policy_json: key.policy.cache_policy_json.clone(),
+        cache_policy_override_json: key.policy.cache_policy_override_json.clone(),
         context_usage_min_request_tokens: key.policy.context_usage_min_request_tokens,
         compact_trigger_tokens: key.policy.compact_trigger_tokens,
         upstream_headers_timeout_ms: key.policy.upstream_headers_timeout_ms,
@@ -457,6 +476,10 @@ pub(super) fn kiro_snapshot_from_entry(
         conversation_anchor_max_entries: key.policy.conversation_anchor_max_entries,
         conversation_anchor_ttl_seconds: key.policy.conversation_anchor_ttl_seconds,
         billable_model_multipliers_json: key.policy.billable_model_multipliers_json.clone(),
+        billable_model_multipliers_override_json: key
+            .policy
+            .billable_model_multipliers_override_json
+            .clone(),
         status_refresh_interval_seconds: key.policy.status_refresh_interval_seconds,
     }
 }
@@ -469,6 +492,7 @@ pub(super) fn codex_snapshot_from_entry(
     CachedCodexRequestSnapshot {
         key: authenticated_key_from_entry(key),
         generation,
+        key_updated_at_ms: key.key_updated_at_ms,
         route_strategy: key.route_strategy.clone(),
         account_group_id_at_event: key.account_group_id.clone(),
         selected_account_names: key.selected_account_names.clone(),
@@ -486,13 +510,11 @@ pub(super) fn codex_snapshot_from_entry(
     }
 }
 
-
-pub(super) fn token_from_cached_auth(auth: &CachedAccountAuth, last_access_ms: i64) -> TokenEntry {
+pub(super) fn token_from_cached_auth(auth: CachedAccountAuth) -> TokenEntry {
     TokenEntry {
-        auth_json: auth.auth_json.clone(),
+        auth_json: auth.auth_json.into(),
         updated_at_ms: auth.updated_at_ms,
         apply_seq: 0,
-        last_access_ms,
     }
 }
 

@@ -250,9 +250,28 @@ pub fn codex_cached_error_message(
     auth_json: &str,
     status_by_account: &BTreeMap<String, CodexPublicAccountStatus>,
 ) -> Option<String> {
+    codex_cached_error_message_for_status(
+        record_last_error,
+        record_last_refresh_at_ms,
+        auth_refresh_enabled,
+        auth_json,
+        status_by_account.get(account_name),
+    )
+}
+
+/// Resolve the effective Codex error from one already-selected status entry.
+/// The local replica uses this form to avoid cloning/indexing every account
+/// status on each request; map-backed callers retain the wrapper above.
+pub fn codex_cached_error_message_for_status(
+    record_last_error: Option<&str>,
+    record_last_refresh_at_ms: Option<i64>,
+    auth_refresh_enabled: bool,
+    auth_json: &str,
+    status: Option<&CodexPublicAccountStatus>,
+) -> Option<String> {
     let local_auth_error =
         codex_local_auth_error_message(record_last_error, auth_refresh_enabled, auth_json);
-    match status_by_account.get(account_name) {
+    match status {
         Some(status) => {
             if status.usage_error_message.is_some() {
                 return status.usage_error_message.clone();

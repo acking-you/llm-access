@@ -1,4 +1,5 @@
-//! Cold Postgres loads used only when the shared Valkey plane is empty.
+//! Authoritative Postgres loads for full routing/auth snapshots and the
+//! no-Valkey incremental-token fallback.
 
 use anyhow::Context;
 use llm_access_core::store::{PROVIDER_CODEX, PROVIDER_KIRO};
@@ -52,18 +53,20 @@ impl PostgresControlRepository {
                 .codex_accounts
                 .insert(view.account_name.clone(), codex_entry_from_view(view));
         }
-        let kiro_names = replica
+        let mut kiro_names = replica
             .routing
             .kiro_accounts
             .keys()
             .cloned()
             .collect::<Vec<_>>();
-        let codex_names = replica
+        let mut codex_names = replica
             .routing
             .codex_accounts
             .keys()
             .cloned()
             .collect::<Vec<_>>();
+        kiro_names.sort_unstable();
+        codex_names.sort_unstable();
         for bundle in self.list_key_bundles().await? {
             let defaults = if bundle.key.provider_type == PROVIDER_KIRO {
                 kiro_names.clone()
@@ -73,7 +76,9 @@ impl PostgresControlRepository {
             let selected = self
                 .resolve_route_account_names(&bundle.key.provider_type, &bundle.route, defaults)
                 .await
-                .unwrap_or_default();
+                .with_context(|| {
+                    format!("resolve dispatch accounts for key {}", bundle.key.key_id)
+                })?;
             let entry = key_entry_from_bundle(
                 &bundle,
                 selected,
@@ -94,7 +99,7 @@ impl PostgresControlRepository {
         Ok(replica)
     }
 
-    /// Cold path used only when Valkey is not configured. Prefer
+    /// Incremental path used only when Valkey is not configured. Prefer
     /// `load_dispatch_token_delta_from_valkey`.
     pub(super) async fn load_dispatch_token_delta(
         &self,
@@ -106,7 +111,7 @@ impl PostgresControlRepository {
             .query(
                 "SELECT account_name, auth_json::text, updated_at_ms
                  FROM llm_kiro_accounts
-                 WHERE updated_at_ms > $1",
+                 WHERE updated_at_ms >= $1",
                 &[&since_ms],
             )
             .await
@@ -116,10 +121,10 @@ impl PostgresControlRepository {
             plane.kiro_auth.insert(name, TokenEntry {
                 auth_json: row
                     .get::<_, Option<String>>("auth_json")
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    .into(),
                 updated_at_ms: row.get("updated_at_ms"),
                 apply_seq: 0,
-                last_access_ms: 0,
             });
         }
         let codex_rows = self
@@ -127,7 +132,7 @@ impl PostgresControlRepository {
             .query(
                 "SELECT account_name, auth_json::text, updated_at_ms
                  FROM llm_codex_accounts
-                 WHERE updated_at_ms > $1",
+                 WHERE updated_at_ms >= $1",
                 &[&since_ms],
             )
             .await
@@ -137,10 +142,10 @@ impl PostgresControlRepository {
             plane.codex_auth.insert(name, TokenEntry {
                 auth_json: row
                     .get::<_, Option<String>>("auth_json")
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    .into(),
                 updated_at_ms: row.get("updated_at_ms"),
                 apply_seq: 0,
-                last_access_ms: 0,
             });
         }
         Ok(plane)
@@ -168,10 +173,10 @@ impl PostgresControlRepository {
                 plane.kiro_auth.insert(name, TokenEntry {
                     auth_json: row
                         .get::<_, Option<String>>("auth_json")
-                        .unwrap_or_default(),
+                        .unwrap_or_default()
+                        .into(),
                     updated_at_ms: row.get("updated_at_ms"),
                     apply_seq: 0,
-                    last_access_ms: 0,
                 });
             }
         }
@@ -191,20 +196,18 @@ impl PostgresControlRepository {
                 plane.codex_auth.insert(name, TokenEntry {
                     auth_json: row
                         .get::<_, Option<String>>("auth_json")
-                        .unwrap_or_default(),
+                        .unwrap_or_default()
+                        .into(),
                     updated_at_ms: row.get("updated_at_ms"),
                     apply_seq: 0,
-                    last_access_ms: 0,
                 });
             }
         }
         Ok(plane)
     }
 
-    async fn load_dispatch_groups(
-        &self,
-    ) -> anyhow::Result<std::collections::HashMap<String, GroupEntry>> {
-        let mut groups = std::collections::HashMap::new();
+    async fn load_dispatch_groups(&self) -> anyhow::Result<hashbrown::HashMap<String, GroupEntry>> {
+        let mut groups = hashbrown::HashMap::new();
         for provider in [PROVIDER_KIRO, PROVIDER_CODEX] {
             for group in self.list_admin_account_groups_rows(provider).await? {
                 groups.insert(group.id, GroupEntry {
@@ -220,16 +223,17 @@ impl PostgresControlRepository {
     async fn load_dispatch_anthropic_channels(
         &self,
         proxy_context: &super::super::ProviderProxyResolutionContext,
-    ) -> anyhow::Result<std::collections::HashMap<String, AnthropicChannelEntry>> {
-        let mut channels = std::collections::HashMap::new();
+    ) -> anyhow::Result<hashbrown::HashMap<String, AnthropicChannelEntry>> {
+        let mut channels = hashbrown::HashMap::new();
         for row in self.list_anthropic_upstream_channel_rows(false).await? {
             let proxy = super::super::proxy_support::resolve_provider_proxy_config_from_context(
                 &row.proxy_mode,
                 row.proxy_config_id.as_deref(),
                 proxy_context,
             )
-            .ok()
-            .flatten();
+            .with_context(|| {
+                format!("resolve dispatch proxy for Anthropic channel {}", row.channel_name)
+            })?;
             channels.insert(row.channel_name.clone(), AnthropicChannelEntry {
                 channel_name: row.channel_name,
                 status: row.status,
@@ -299,10 +303,10 @@ impl PostgresControlRepository {
             replica.tokens.kiro_auth.insert(name, TokenEntry {
                 auth_json: row
                     .get::<_, Option<String>>("auth_json")
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    .into(),
                 updated_at_ms: row.get("updated_at_ms"),
                 apply_seq: 0,
-                last_access_ms: 0,
             });
         }
         let codex_rows = self
@@ -318,10 +322,10 @@ impl PostgresControlRepository {
             replica.tokens.codex_auth.insert(name, TokenEntry {
                 auth_json: row
                     .get::<_, Option<String>>("auth_json")
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    .into(),
                 updated_at_ms: row.get("updated_at_ms"),
                 apply_seq: 0,
-                last_access_ms: 0,
             });
         }
         Ok(())
