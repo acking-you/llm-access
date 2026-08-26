@@ -17,15 +17,15 @@ use super::{
     DEFAULT_CODEX_STATUS_REFRESH_MIN_INTERVAL_SECONDS,
     DEFAULT_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS, DEFAULT_CODEX_WEIGHT_FREE,
     DEFAULT_CODEX_WEIGHT_PLUS, DEFAULT_CODEX_WEIGHT_PRO20X, DEFAULT_CODEX_WEIGHT_PRO5X,
-    DEFAULT_DUCKDB_USAGE_CHECKPOINT_THRESHOLD_MIB, DEFAULT_DUCKDB_USAGE_MEMORY_LIMIT_MIB,
-    DEFAULT_KIRO_AUTH_REFRESH_MAX_CONCURRENCY, DEFAULT_KIRO_AUTH_REFRESH_PER_PROXY_MAX_CONCURRENCY,
-    DEFAULT_KIRO_CACHE_SNAPSHOT_ENABLED, DEFAULT_KIRO_CACHE_SNAPSHOT_INTERVAL_SECONDS,
-    DEFAULT_KIRO_CACHE_SNAPSHOT_MAX_ANCHOR_ENTRIES, DEFAULT_KIRO_CACHE_SNAPSHOT_MAX_TOKENS,
-    DEFAULT_KIRO_CACHE_SNAPSHOT_TTL_SECONDS, DEFAULT_KIRO_COMPACT_TRIGGER_TOKENS,
-    DEFAULT_KIRO_CONTEXT_USAGE_MIN_REQUEST_TOKENS, DEFAULT_KIRO_CONVERSATION_ANCHOR_MAX_ENTRIES,
-    DEFAULT_KIRO_CONVERSATION_ANCHOR_TTL_SECONDS, DEFAULT_KIRO_PREFIX_CACHE_ENTRY_TTL_SECONDS,
-    DEFAULT_KIRO_PREFIX_CACHE_MAX_TOKENS, DEFAULT_KIRO_PREFIX_CACHE_MODE,
-    DEFAULT_KIRO_STATUS_ACCOUNT_JITTER_MAX_SECONDS,
+    DEFAULT_DISPATCH_CACHE_MAX_BYTES, DEFAULT_DUCKDB_USAGE_CHECKPOINT_THRESHOLD_MIB,
+    DEFAULT_DUCKDB_USAGE_MEMORY_LIMIT_MIB, DEFAULT_KIRO_AUTH_REFRESH_MAX_CONCURRENCY,
+    DEFAULT_KIRO_AUTH_REFRESH_PER_PROXY_MAX_CONCURRENCY, DEFAULT_KIRO_CACHE_SNAPSHOT_ENABLED,
+    DEFAULT_KIRO_CACHE_SNAPSHOT_INTERVAL_SECONDS, DEFAULT_KIRO_CACHE_SNAPSHOT_MAX_ANCHOR_ENTRIES,
+    DEFAULT_KIRO_CACHE_SNAPSHOT_MAX_TOKENS, DEFAULT_KIRO_CACHE_SNAPSHOT_TTL_SECONDS,
+    DEFAULT_KIRO_COMPACT_TRIGGER_TOKENS, DEFAULT_KIRO_CONTEXT_USAGE_MIN_REQUEST_TOKENS,
+    DEFAULT_KIRO_CONVERSATION_ANCHOR_MAX_ENTRIES, DEFAULT_KIRO_CONVERSATION_ANCHOR_TTL_SECONDS,
+    DEFAULT_KIRO_PREFIX_CACHE_ENTRY_TTL_SECONDS, DEFAULT_KIRO_PREFIX_CACHE_MAX_TOKENS,
+    DEFAULT_KIRO_PREFIX_CACHE_MODE, DEFAULT_KIRO_STATUS_ACCOUNT_JITTER_MAX_SECONDS,
     DEFAULT_KIRO_STATUS_REFRESH_MAX_INTERVAL_SECONDS,
     DEFAULT_KIRO_STATUS_REFRESH_MIN_INTERVAL_SECONDS, DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS,
     DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS, DEFAULT_MAX_REQUEST_BODY_BYTES,
@@ -188,6 +188,9 @@ pub struct AdminRuntimeConfig {
     /// English prompt-exfiltration refusal.
     #[serde(default = "default_kiro_thinking_guard_refusal_response_en")]
     pub kiro_thinking_guard_refusal_response_en: String,
+    /// In-process dispatch replica budget in bytes.
+    #[serde(default = "default_dispatch_cache_max_bytes")]
+    pub dispatch_cache_max_bytes: u64,
 }
 
 fn default_codex_upstream_error_cooldown_seconds() -> u64 {
@@ -274,6 +277,7 @@ impl Default for AdminRuntimeConfig {
                 default_kiro_thinking_guard_refusal_response_zh(),
             kiro_thinking_guard_refusal_response_en:
                 default_kiro_thinking_guard_refusal_response_en(),
+            dispatch_cache_max_bytes: default_dispatch_cache_max_bytes(),
         }
     }
 }
@@ -479,6 +483,9 @@ pub struct UpdateAdminRuntimeConfig {
     /// English prompt-exfiltration refusal.
     #[serde(default)]
     pub kiro_thinking_guard_refusal_response_en: Option<String>,
+    /// In-process dispatch replica budget in bytes.
+    #[serde(default)]
+    pub dispatch_cache_max_bytes: Option<u64>,
 }
 
 /// Default Kiro thinking-guard review timeout.
@@ -504,6 +511,11 @@ pub const fn default_kiro_auth_refresh_max_concurrency() -> u64 {
 /// Default AWS Bedrock authentication refresh concurrency per proxy egress.
 pub const fn default_kiro_auth_refresh_per_proxy_max_concurrency() -> u64 {
     DEFAULT_KIRO_AUTH_REFRESH_PER_PROXY_MAX_CONCURRENCY
+}
+
+/// Default in-process dispatch replica budget.
+pub const fn default_dispatch_cache_max_bytes() -> u64 {
+    DEFAULT_DISPATCH_CACHE_MAX_BYTES
 }
 
 /// Default classified trigger vocabulary for the Kiro thinking guard.

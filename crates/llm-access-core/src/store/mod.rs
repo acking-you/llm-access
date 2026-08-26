@@ -141,7 +141,7 @@ pub use public::{
 pub use routes::{
     codex_access_token_expires_at_ms, codex_auth_access_token_expires_at_ms,
     codex_auth_principal_id, is_terminal_codex_auth_error, jwt_expiry_unix_ms, AuthenticatedKey,
-    CodexRouteResolveReport, CodexRouteResolveTiming, KiroRouteResolveReport,
+    CodexRouteResolveReport, CodexRouteResolveTiming, DispatchLayerSample, KiroRouteResolveReport,
     KiroRouteResolveTiming, ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderKiroAuthUpdate,
     ProviderKiroRoute, ProviderProxyConfig,
 };
@@ -224,6 +224,12 @@ pub const DEFAULT_KIRO_STATUS_REFRESH_MAX_INTERVAL_SECONDS: u64 = 240;
 pub const DEFAULT_KIRO_STATUS_ACCOUNT_JITTER_MAX_SECONDS: u64 = 10;
 /// Default process-wide AWS Bedrock authentication refresh concurrency.
 pub const DEFAULT_KIRO_AUTH_REFRESH_MAX_CONCURRENCY: u64 = 8;
+/// Default in-process dispatch replica budget.
+pub const DEFAULT_DISPATCH_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Minimum live dispatch replica budget.
+pub const MIN_DISPATCH_CACHE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum live dispatch replica budget.
+pub const MAX_DISPATCH_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 /// Default authentication refresh concurrency for one proxy egress.
 pub const DEFAULT_KIRO_AUTH_REFRESH_PER_PROXY_MAX_CONCURRENCY: u64 = 1;
 /// Default deadline for receiving Kiro upstream HTTP response headers.

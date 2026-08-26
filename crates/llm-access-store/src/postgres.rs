@@ -737,18 +737,11 @@ impl PostgresControlRepository {
         self.local_dispatch.get()
     }
 
-    /// `None` keeps the Valkey path. `Some` is a ready replica. Not-ready is an
-    /// error.
+    /// `None` keeps the Valkey legacy path used by non-API processes.
     pub(crate) fn ensure_local_dispatch_ready(
         &self,
     ) -> anyhow::Result<Option<&Arc<crate::local_dispatch_cache::LocalDispatchCache>>> {
-        let Some(cache) = self.local_dispatch() else {
-            return Ok(None);
-        };
-        if !cache.ready() {
-            anyhow::bail!(DISPATCH_CACHE_NOT_READY);
-        }
-        Ok(Some(cache))
+        Ok(self.local_dispatch())
     }
 
     async fn invalidate_proxy_metadata_cache(&self) {
@@ -867,8 +860,17 @@ impl ControlStore for PostgresControlRepository {
         secret: &str,
     ) -> anyhow::Result<Option<AuthenticatedKey>> {
         let hash = hash_bearer_secret(secret);
-        if let Some(cache) = self.ensure_local_dispatch_ready()? {
-            return Ok(cache.authenticate(&hash));
+        if let Some(cache) = self.local_dispatch() {
+            if let Some(key) = cache.authenticate(&hash) {
+                cache.note_auth_hit();
+                return Ok(Some(key));
+            }
+            cache.note_auth_miss();
+            self.lazy_fill_dispatch_key(cache, &hash).await?;
+            if let Some(key) = cache.authenticate(&hash) {
+                return Ok(Some(key));
+            }
+            return Ok(None);
         }
         self.load_authenticated_key_cached(&hash).await
     }
@@ -1643,25 +1645,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_without_migrations_ignores_local_dispatch_env() {
+    async fn connect_without_migrations_does_not_attach_dispatch_cache() {
         let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {
             eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
             return;
         };
-        let previous = std::env::var("LLM_ACCESS_LOCAL_DISPATCH_CACHE").ok();
-        std::env::set_var("LLM_ACCESS_LOCAL_DISPATCH_CACHE", "on");
         let _guard = test_db_guard().await;
         let repo =
             super::PostgresControlRepository::connect_without_migrations(&database_url, None)
                 .await
                 .expect("connect postgres without migrations");
-        match previous {
-            Some(value) => std::env::set_var("LLM_ACCESS_LOCAL_DISPATCH_CACHE", value),
-            None => std::env::remove_var("LLM_ACCESS_LOCAL_DISPATCH_CACHE"),
-        }
         assert!(
             repo.local_dispatch().is_none(),
-            "image-gateway connect path must not attach local dispatch from env"
+            "non-API connect path must not attach the in-process dispatch replica"
         );
     }
 

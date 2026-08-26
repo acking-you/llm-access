@@ -104,6 +104,8 @@ pub struct TokenEntry {
     pub updated_at_ms: i64,
     /// In-process apply sequence.
     pub apply_seq: u64,
+    /// Last authenticate/resolve touch, Unix ms. Used by LRU eviction.
+    pub last_access_ms: i64,
 }
 
 impl fmt::Debug for TokenEntry {
@@ -111,6 +113,7 @@ impl fmt::Debug for TokenEntry {
         f.debug_struct("TokenEntry")
             .field("updated_at_ms", &self.updated_at_ms)
             .field("apply_seq", &self.apply_seq)
+            .field("last_access_ms", &self.last_access_ms)
             .field("auth_json_len", &self.auth_json.len())
             .finish()
     }
@@ -360,6 +363,8 @@ pub struct KiroRoutingEntry {
     pub status_refreshed_at_ms: i64,
     /// Status-cache apply sequence.
     pub status_apply_seq: u64,
+    /// Last resolve touch, Unix ms.
+    pub last_access_ms: i64,
 }
 
 impl Default for KiroRoutingEntry {
@@ -387,6 +392,7 @@ impl Default for KiroRoutingEntry {
             cached_cache: None,
             status_refreshed_at_ms: 0,
             status_apply_seq: 0,
+            last_access_ms: 0,
         }
     }
 }
@@ -436,6 +442,8 @@ pub struct CodexRoutingEntry {
     pub account_updated_at_ms: i64,
     /// Apply sequence.
     pub apply_seq: u64,
+    /// Last resolve touch, Unix ms.
+    pub last_access_ms: i64,
 }
 
 impl Default for CodexRoutingEntry {
@@ -460,6 +468,7 @@ impl Default for CodexRoutingEntry {
             proxy: None,
             account_updated_at_ms: 0,
             apply_seq: 0,
+            last_access_ms: 0,
         }
     }
 }

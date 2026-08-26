@@ -981,6 +981,9 @@ function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObj
     { label: "RPM 归一化", value: props.detail.rpm_normalize_ms },
   ].filter((row) => typeof row.value === "number" && Number.isFinite(row.value));
   const flags = [
+    typeof resolve.terminal_layer === "string" && resolve.terminal_layer
+      ? { label: "终止层", value: resolve.terminal_layer, tone: resolve.terminal_layer === "postgres" ? "warning" as Tone : "success" as Tone }
+      : null,
     typeof resolve.source === "string" && resolve.source
       ? { label: "来源", value: resolve.source, tone: resolve.source === "local_memory" ? "success" as Tone : "warning" as Tone }
       : null,

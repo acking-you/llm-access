@@ -95,7 +95,9 @@ fn request_path_does_not_call_panic_source() {
     let report = cache.resolve_kiro(&key);
     assert_eq!(report.routes.len(), 1);
     assert_eq!(report.timing.source, "local_memory");
+    assert_eq!(report.timing.terminal_layer, "local_memory");
     assert!(!report.timing.route_fallback);
+    assert_eq!(cache.stats().algorithm, "lru_tokens_and_views");
     cache
         .overlay_kiro_route(report.routes[0].clone())
         .expect("overlay");
@@ -174,6 +176,7 @@ fn token_push_wins_over_stale_hydrate() {
             auth_json: "t1".to_string(),
             updated_at_ms: 100,
             apply_seq: 0,
+            last_access_ms: 0,
         });
     cache.apply_hydrate_full(incoming, 150);
     let key = cache.authenticate("hash-1").expect("key");
@@ -215,6 +218,7 @@ fn merge_delta_does_not_drop_missing_accounts() {
             auth_json: "a".to_string(),
             updated_at_ms: 1,
             apply_seq: 0,
+            last_access_ms: 0,
         });
     current
         .tokens
@@ -223,12 +227,14 @@ fn merge_delta_does_not_drop_missing_accounts() {
             auth_json: "b".to_string(),
             updated_at_ms: 1,
             apply_seq: 0,
+            last_access_ms: 0,
         });
     let mut incoming = TokenPlane::default();
     incoming.kiro_auth.insert("a".to_string(), TokenEntry {
         auth_json: "a-prime".to_string(),
         updated_at_ms: 2,
         apply_seq: 0,
+        last_access_ms: 0,
     });
     merge_delta_tokens(&mut current, incoming);
     assert_eq!(current.tokens.kiro_auth["a"].auth_json, "a-prime");
@@ -414,4 +420,39 @@ fn hydrate_full_drops_pg_deleted_row_without_local_apply_seq() {
     merge_hydrate_full(&mut current, incoming, 10);
     assert!(!current.routing.kiro_accounts.contains_key("gone"));
     assert!(current.routing.kiro_accounts.contains_key("kept"));
+}
+
+#[test]
+fn lowering_cap_evicts_cold_tokens() {
+    let cache = ready_cache_with_kiro(&["hot", "cold"], 10.0);
+    cache.apply_token_update(TokenApply {
+        provider: PROVIDER_KIRO,
+        account_name: "hot".to_string(),
+        auth_json: "h".repeat(4096),
+        updated_at_ms: 2,
+        status: KEY_STATUS_ACTIVE.to_string(),
+        last_error: None,
+        last_refresh_at_ms: None,
+        profile_arn: None,
+        user_id: None,
+        account_id: None,
+    });
+    cache.apply_token_update(TokenApply {
+        provider: PROVIDER_KIRO,
+        account_name: "cold".to_string(),
+        auth_json: "c".repeat(4096),
+        updated_at_ms: 2,
+        status: KEY_STATUS_ACTIVE.to_string(),
+        last_error: None,
+        last_refresh_at_ms: None,
+        profile_arn: None,
+        user_id: None,
+        account_id: None,
+    });
+    let _ = cache.authenticate("hash-1");
+    cache.resolve_kiro(&cache.authenticate("hash-1").expect("key"));
+    cache.set_max_bytes(8 * 1024 * 1024);
+    let stats = cache.stats();
+    assert_eq!(stats.algorithm, "lru_tokens_and_views");
+    assert!(stats.estimated_bytes <= stats.max_bytes);
 }

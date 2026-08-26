@@ -36,7 +36,6 @@ async fn run_actor(
     routing_interval.tick().await;
     token_interval.tick().await;
     full_scan_interval.tick().await;
-    hydrate_once(&cache, &source, &config).await;
     loop {
         tokio::select! {
             _ = cache.hydrate_notify.notified() => {
@@ -77,8 +76,10 @@ async fn hydrate_once(
             );
             if config.valkey_mirror {
                 let snapshot = cache.replica.load_full();
-                if let Err(err) = source.mirror_replica(&snapshot).await {
-                    tracing::warn!(error = %err, "local dispatch cache valkey mirror failed");
+                let ok = source.mirror_replica(&snapshot).await.is_ok();
+                cache.note_mirror(ok);
+                if !ok {
+                    tracing::warn!("local dispatch cache valkey mirror failed");
                 }
             }
         },

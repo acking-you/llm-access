@@ -311,6 +311,9 @@ pub struct RuntimeConfigRecord {
     /// English prompt-exfiltration refusal.
     #[serde(default = "core_store::default_kiro_thinking_guard_refusal_response_en")]
     pub kiro_thinking_guard_refusal_response_en: String,
+    /// In-process dispatch replica budget in bytes.
+    #[serde(default = "default_dispatch_cache_max_bytes_i64")]
+    pub dispatch_cache_max_bytes: i64,
     /// Update timestamp in Unix milliseconds.
     pub updated_at_ms: i64,
 }
@@ -406,6 +409,10 @@ fn default_kiro_auth_refresh_max_concurrency_i64() -> i64 {
 
 fn default_kiro_auth_refresh_per_proxy_max_concurrency_i64() -> i64 {
     core_store::DEFAULT_KIRO_AUTH_REFRESH_PER_PROXY_MAX_CONCURRENCY as i64
+}
+
+fn default_dispatch_cache_max_bytes_i64() -> i64 {
+    core_store::DEFAULT_DISPATCH_CACHE_MAX_BYTES as i64
 }
 
 fn default_kiro_cache_snapshot_enabled() -> bool {
@@ -576,6 +583,7 @@ impl Default for RuntimeConfigRecord {
                 core_store::default_kiro_thinking_guard_refusal_response_zh(),
             kiro_thinking_guard_refusal_response_en:
                 core_store::default_kiro_thinking_guard_refusal_response_en(),
+            dispatch_cache_max_bytes: default_dispatch_cache_max_bytes_i64(),
             updated_at_ms: now_ms(),
         }
     }
@@ -679,6 +687,7 @@ impl RuntimeConfigRecord {
             kiro_thinking_guard_refusal_response_en: self
                 .kiro_thinking_guard_refusal_response_en
                 .clone(),
+            dispatch_cache_max_bytes: self.dispatch_cache_max_bytes.max(0) as u64,
         }
     }
 
@@ -777,6 +786,7 @@ impl RuntimeConfigRecord {
             config.kiro_thinking_guard_refusal_response_zh.clone();
         self.kiro_thinking_guard_refusal_response_en =
             config.kiro_thinking_guard_refusal_response_en.clone();
+        self.dispatch_cache_max_bytes = config.dispatch_cache_max_bytes as i64;
         self.updated_at_ms = now_ms();
     }
 }

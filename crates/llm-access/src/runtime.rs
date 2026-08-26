@@ -276,33 +276,10 @@ fn image_log_config_from_runtime(
     }
 }
 
-fn local_dispatch_cache_enabled() -> anyhow::Result<bool> {
-    match std::env::var("LLM_ACCESS_LOCAL_DISPATCH_CACHE") {
-        Err(_) => Ok(false),
-        Ok(value) => match value.trim() {
-            "" | "0" | "off" | "false" | "FALSE" => Ok(false),
-            "1" | "on" | "true" | "TRUE" => Ok(true),
-            other => anyhow::bail!("invalid LLM_ACCESS_LOCAL_DISPATCH_CACHE `{other}`"),
-        },
-    }
-}
-
-async fn attach_local_dispatch_if_enabled(
-    repository: &PostgresControlRepository,
-) -> anyhow::Result<Option<Arc<LocalDispatchCache>>> {
-    if !local_dispatch_cache_enabled()? {
-        return Ok(None);
-    }
+fn attach_local_dispatch(repository: &PostgresControlRepository) -> Arc<LocalDispatchCache> {
     let cache = LocalDispatchCache::empty();
     repository.attach_local_dispatch(Arc::clone(&cache));
-    Ok(Some(cache))
-}
-
-async fn wait_for_dispatch_ready(cache: &LocalDispatchCache) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !cache.ready() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    cache
 }
 
 impl LlmAccessRuntime {
@@ -402,16 +379,23 @@ impl LlmAccessRuntime {
             proxy_scope,
         )
         .await?;
-        let local_dispatch = attach_local_dispatch_if_enabled(&repository).await?;
+        let local_dispatch = attach_local_dispatch(&repository);
         let repository = Arc::new(repository);
-        if let Some(cache) = &local_dispatch {
-            cache.start(
-                Arc::new(PostgresDispatchSource::from_repo(&repository)),
-                DispatchCacheConfig::default(),
-            );
-            wait_for_dispatch_ready(cache).await;
+        local_dispatch.start(
+            Arc::new(PostgresDispatchSource::from_repo(&repository)),
+            DispatchCacheConfig::default(),
+        );
+        let runtime =
+            Self::from_open_repository(config, cluster_state, geoip, email_notifier, repository)
+                .await?;
+        if let Ok(cfg) = runtime
+            .admin_config_store()
+            .get_admin_runtime_config()
+            .await
+        {
+            local_dispatch.set_max_bytes(cfg.dispatch_cache_max_bytes);
         }
-        Self::from_open_repository(config, cluster_state, geoip, email_notifier, repository).await
+        Ok(runtime)
     }
 
     async fn from_open_repository<R>(

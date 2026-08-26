@@ -90,6 +90,13 @@ const FIELD_METADATA: Record<string, FieldMetadata> = {
     max: 120_000,
     step: 1_000,
   },
+  dispatch_cache_max_bytes: {
+    label: "Dispatch 本地 replica 预算（bytes）",
+    description: "进程内选路工作集上限。保存后立即按 LRU 淘汰账号 view 和 token；key hash 不会被淘汰。Valkey 仍保存完整共享面。",
+    min: 8 * 1024 * 1024,
+    max: 1024 * 1024 * 1024,
+    step: 1024 * 1024,
+  },
 };
 
 const SECTIONS: Record<SectionKey, { title: string }> = {

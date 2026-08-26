@@ -74,6 +74,15 @@ fn memory_kiro_timing(
         routing_epoch: replica.routing.routing_epoch,
         token_epoch: replica.tokens.token_epoch,
         routing_lag_ms: now_ms.saturating_sub(replica.routing.hydrated_at_ms),
+        terminal_layer: "local_memory".to_string(),
+        layers: vec![llm_access_core::store::DispatchLayerSample {
+            layer: "local_memory".to_string(),
+            hit: true,
+            ms: total_ms,
+            keys_tried: None,
+            keys_hit: None,
+            rows: None,
+        }],
         ..KiroRouteResolveTiming::default()
     }
 }
@@ -96,11 +105,60 @@ fn memory_codex_timing(
         routing_epoch: replica.routing.routing_epoch,
         token_epoch: replica.tokens.token_epoch,
         routing_lag_ms: now_ms.saturating_sub(replica.routing.hydrated_at_ms),
+        terminal_layer: "local_memory".to_string(),
+        layers: vec![llm_access_core::store::DispatchLayerSample {
+            layer: "local_memory".to_string(),
+            hit: true,
+            ms: total_ms,
+            keys_tried: None,
+            keys_hit: None,
+            rows: None,
+        }],
         ..CodexRouteResolveTiming::default()
     }
 }
 
 impl LocalDispatchCache {
+    fn touch_kiro_accounts(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let now = super::unix_ms();
+        self.rcu_quiet(|replica| {
+            for name in names {
+                if let Some(account) = replica.routing.kiro_accounts.get_mut(name) {
+                    account.last_access_ms = now;
+                }
+                if let Some(token) = replica.tokens.kiro_auth.get_mut(name) {
+                    token.last_access_ms = now;
+                }
+            }
+        });
+    }
+
+    /// Account names for background refresh when the replica is fully hydrated.
+    pub fn kiro_inventory_targets(&self) -> Vec<llm_access_core::store::KiroStatusRefreshTarget> {
+        let replica = self.replica.load();
+        replica
+            .routing
+            .kiro_accounts
+            .values()
+            .map(|account| llm_access_core::store::KiroStatusRefreshTarget {
+                name: account.account_name.clone(),
+                disabled: account.disabled,
+                refresh_interval_seconds: replica
+                    .routing
+                    .runtime
+                    .kiro_status_refresh_max_interval_seconds
+                    .max(0) as u64,
+                last_success_at: account
+                    .cached_cache
+                    .as_ref()
+                    .and_then(|cache| cache.last_success_at),
+            })
+            .collect()
+    }
+
     /// Look up a key by secret hash. Tombstones are not consulted.
     pub fn authenticate(&self, key_hash: &str) -> Option<AuthenticatedKey> {
         let replica = self.replica.load();
@@ -117,6 +175,7 @@ impl LocalDispatchCache {
         let started = Instant::now();
         let replica = self.replica.load();
         let Some(entry) = replica.routing.keys_by_id.get(&key.key_id) else {
+            self.note_resolve_miss();
             return KiroRouteResolveReport {
                 routes: Vec::new(),
                 timing: memory_kiro_timing(self, 0, 0, 0, 0, elapsed_ms(started)),
@@ -142,6 +201,10 @@ impl LocalDispatchCache {
             }
             routes.push(build_kiro_route(entry, view));
         }
+        let names = entry.selected_account_names.clone();
+        drop(replica);
+        self.touch_kiro_accounts(&names);
+        self.note_resolve_hit();
         let filter_build_ms = elapsed_ms(filter_started);
         let candidate_count = routes.len() as u64;
         KiroRouteResolveReport {

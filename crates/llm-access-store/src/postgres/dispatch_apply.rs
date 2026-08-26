@@ -138,6 +138,7 @@ impl PostgresControlRepository {
             auth_json: row.auth_json.clone(),
             updated_at_ms: row.updated_at_ms,
             apply_seq: 0,
+            last_access_ms: 0,
         });
         if let Some(auth) = auth {
             entry.account_updated_at_ms = auth.updated_at_ms;
@@ -176,6 +177,7 @@ impl PostgresControlRepository {
             auth_json: row.auth_json.clone(),
             updated_at_ms: row.updated_at_ms,
             apply_seq: 0,
+            last_access_ms: 0,
         });
         if let Some(auth) = auth {
             entry.account_updated_at_ms = auth.updated_at_ms;

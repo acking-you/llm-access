@@ -3646,6 +3646,28 @@ pub(crate) async fn get_admin_kiro_cache_stats(
     .into_response()
 }
 
+pub(crate) async fn get_admin_dispatch_cache(
+    State(_state): State<HttpState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    let Some(cache) = llm_access_store::local_dispatch_cache::LocalDispatchCache::live() else {
+        return Json(serde_json::json!({
+            "attached": false,
+            "generated_at": now_ms(),
+        }))
+        .into_response();
+    };
+    Json(serde_json::json!({
+        "attached": true,
+        "stats": cache.stats(),
+        "generated_at": now_ms(),
+    }))
+    .into_response()
+}
+
 pub(crate) async fn list_admin_anthropic_upstream_channels(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -5274,6 +5296,15 @@ fn apply_runtime_config_update(
         1,
         MAX_RUNTIME_KIRO_AUTH_REFRESH_CONCURRENCY,
     )?;
+    let dispatch_cache_max_bytes = request
+        .dispatch_cache_max_bytes
+        .unwrap_or(current.dispatch_cache_max_bytes);
+    validate_range(
+        "dispatch_cache_max_bytes",
+        dispatch_cache_max_bytes,
+        llm_access_core::store::MIN_DISPATCH_CACHE_MAX_BYTES,
+        llm_access_core::store::MAX_DISPATCH_CACHE_MAX_BYTES,
+    )?;
     let kiro_upstream_headers_timeout_ms = request
         .kiro_upstream_headers_timeout_ms
         .unwrap_or(current.kiro_upstream_headers_timeout_ms);
@@ -5614,6 +5645,7 @@ fn apply_runtime_config_update(
         kiro_status_account_jitter_max_seconds,
         kiro_auth_refresh_max_concurrency,
         kiro_auth_refresh_per_proxy_max_concurrency,
+        dispatch_cache_max_bytes,
         kiro_upstream_headers_timeout_ms,
         kiro_stream_idle_timeout_ms,
         usage_event_flush_batch_size,

@@ -274,6 +274,7 @@ pub fn router_with_simulator(
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/admin/llm-gateway/dispatch-cache", get(admin::get_admin_dispatch_cache))
         .route("/version", get(version))
         .route(
             "/admin/llm-gateway/config",
@@ -929,38 +930,29 @@ async fn readyz() -> axum::response::Response {
     use llm_access_store::local_dispatch_cache::LocalDispatchCache;
     match LocalDispatchCache::live() {
         None => Json(serde_json::json!({
-            "status": "disabled",
+            "status": "ok",
             "service": "llm-access",
+            "dispatch_cache": "detached",
         }))
         .into_response(),
-        Some(cache) if cache.ready() => {
+        Some(cache) => {
             let stats = cache.stats();
             Json(serde_json::json!({
                 "status": "ok",
                 "service": "llm-access",
-                "routing_epoch": stats.routing_epoch,
-                "token_epoch": stats.token_epoch,
-                "hydrated_at_ms": stats.hydrated_at_ms,
+                "hydrated": stats.hydrated,
+                "algorithm": stats.algorithm,
+                "estimated_bytes": stats.estimated_bytes,
+                "max_bytes": stats.max_bytes,
                 "routing_lag_ms": stats.routing_lag_ms,
-                "kiro_accounts": stats.kiro_accounts,
-                "codex_accounts": stats.codex_accounts,
-                "keys": stats.keys,
+                "auth_hits": stats.auth_hits,
+                "auth_misses": stats.auth_misses,
+                "valkey_fills": stats.valkey_fills,
+                "postgres_fills": stats.postgres_fills,
+                "inventory_lists_postgres": stats.inventory_lists_postgres,
+                "last_hydrate_error": stats.last_hydrate_error,
             }))
             .into_response()
-        },
-        Some(cache) => {
-            let stats = cache.stats();
-            (
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "status": "not_ready",
-                    "service": "llm-access",
-                    "code": "dispatch_cache_not_ready",
-                    "routing_epoch": stats.routing_epoch,
-                    "last_hydrate_error": stats.last_hydrate_error,
-                })),
-            )
-                .into_response()
         },
     }
 }

@@ -71,6 +71,7 @@ export function MonitorPage() {
   const [proxyConfigId, setProxyConfigId] = useState("");
   const [metrics, setMetrics] = useState<JsonObject>({});
   const [traffic, setTraffic] = useState<JsonObject>({});
+  const [dispatchCache, setDispatchCache] = useState<JsonObject>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -90,9 +91,11 @@ export function MonitorPage() {
         bucketMs,
         proxyConfigId: proxyConfigId.trim() || undefined,
       }),
+      gatewayApi.dispatchCache(),
     ]);
     if (results[0].status === "fulfilled") setMetrics(results[0].value);
     if (results[1].status === "fulfilled") setTraffic(results[1].value);
+    if (results[2].status === "fulfilled") setDispatchCache(results[2].value);
     const errors = results.filter((result) => result.status === "rejected");
     if (errors.length > 0) {
       const first = errors[0] as PromiseRejectedResult;
@@ -169,6 +172,31 @@ export function MonitorPage() {
           { label: "Credit 缺失", value: compactNumber(summary?.credit_usage_missing_count), hint: `${compactNumber(summary?.distinct_proxies)} proxies`, tone: numberValue(summary?.credit_usage_missing_count) > 0 ? "warning" : "success" },
         ]}
       />
+
+      {(() => {
+        const stats = (pathValue(dispatchCache, "stats") as JsonObject | undefined) ?? dispatchCache;
+        const bytes = numberValue(stats.estimated_bytes);
+        const cap = numberValue(stats.max_bytes);
+        const pct = cap > 0 ? (bytes / cap) * 100 : 0;
+        const postgresInventory = numberValue(stats.inventory_lists_postgres);
+        return (
+          <Panel title="Dispatch cache" meta={<><Pill tone={text(stats.algorithm) ? "info" : "neutral"}>{text(stats.algorithm, "detached")}</Pill><span>{text(stats.pinned, "key_hashes")} pinned</span></>}>
+            <StatStrip
+              loading={loading}
+              items={[
+                { label: "工作集", value: formatBytes(bytes), hint: `of ${formatBytes(cap)}`, tone: pct > 85 ? "warning" : "info" },
+                { label: "Memory 命中", value: compactNumber(stats.auth_hits), hint: `${compactNumber(stats.auth_misses)} miss` },
+                { label: "Valkey fill", value: compactNumber(stats.valkey_fills), hint: `${compactNumber(stats.valkey_fill_ms)} ms` },
+                { label: "Postgres fill", value: compactNumber(stats.postgres_fills), hint: `${compactNumber(stats.postgres_fill_ms)} ms`, tone: numberValue(stats.postgres_fills) > 0 ? "warning" : "success" },
+                { label: "Hydrate", value: compactNumber(stats.hydrates), hint: `${compactNumber(stats.last_hydrate_ms)} ms last` },
+                { label: "淘汰", value: compactNumber(stats.evictions), hint: text(stats.last_eviction_reason, "—") },
+                { label: "Inventory PG", value: compactNumber(postgresInventory), hint: "should stay 0 on API", tone: postgresInventory > 0 ? "warning" : "success" },
+                { label: "滞后", value: `${compactNumber(stats.routing_lag_ms)} ms`, hint: text(stats.last_hydrate_error, "ok"), tone: numberValue(stats.routing_lag_ms) > 180_000 ? "warning" : "neutral" },
+              ]}
+            />
+          </Panel>
+        );
+      })()}
 
       <div className="console-dashboard-grid wide-left">
         <Panel title="代理流量趋势" meta={`${formatBytes(pathValue(traffic, "totals.total_bytes"))} total · ${compactNumber(pathValue(traffic, "totals.event_count"))} events`}>

@@ -1475,6 +1475,18 @@ impl AdminKiroAccountStore for PostgresControlRepository {
     async fn list_kiro_status_refresh_targets(
         &self,
     ) -> anyhow::Result<Vec<KiroStatusRefreshTarget>> {
+        if let Some(cache) = self.local_dispatch() {
+            if cache.hydrated() {
+                cache.note_inventory("local");
+                let replica = cache.stats();
+                let _ = replica;
+                let snapshot = cache.kiro_inventory_targets();
+                if !snapshot.is_empty() {
+                    return Ok(snapshot);
+                }
+            }
+            cache.note_inventory("postgres");
+        }
         self.ensure_connection_alive()?;
         let refresh_interval_seconds = self
             .load_runtime_config_record_cached()

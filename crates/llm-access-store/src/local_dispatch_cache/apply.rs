@@ -21,6 +21,7 @@ impl LocalDispatchCache {
                 auth_json: update.auth_json.clone(),
                 updated_at_ms: update.updated_at_ms,
                 apply_seq: seq,
+                last_access_ms: 0,
             };
             let mut delta = TokenPlane::default();
             if super::replica::provider_is_kiro(update.provider) {
@@ -352,6 +353,9 @@ impl LocalDispatchCache {
 
     /// Replace runtime config and restamp key policy timeouts / kmodels.
     pub fn apply_runtime_config(&self, runtime: RuntimeConfigRecord) {
+        if runtime.dispatch_cache_max_bytes > 0 {
+            self.set_max_bytes(runtime.dispatch_cache_max_bytes.max(0) as u64);
+        }
         self.rcu(|replica| {
             stamp_runtime_policy(&mut replica.routing.keys_by_id, &runtime);
             replica.routing.runtime = runtime;
@@ -428,6 +432,18 @@ impl LocalDispatchCache {
             super::replica::merge_hydrate_full(replica, incoming, hydrate_started_at_ms);
         });
         self.ready.store(true, std::sync::atomic::Ordering::Release);
+        self.hydrated
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.hydrates
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_millis().min(i64::MAX as u128) as i64)
+            .unwrap_or(0);
+        self.last_hydrate_ms.store(
+            now.saturating_sub(hydrate_started_at_ms).max(0) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Merge an incremental token delta.

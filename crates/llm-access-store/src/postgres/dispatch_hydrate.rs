@@ -17,7 +17,8 @@ use super::{
 use crate::{
     local_dispatch_cache::{
         AccountAuthRow, AnthropicChannelEntry, CodexRoutingEntry, DispatchReplica, DispatchSource,
-        GroupEntry, KeyDispatchEntry, KeyRoutePolicy, KiroRoutingEntry, TokenEntry, TokenPlane,
+        GroupEntry, KeyDispatchEntry, KeyRoutePolicy, KiroRoutingEntry, LocalDispatchCache,
+        TokenEntry, TokenPlane,
     },
     records::{KeyBundle, KeyRouteConfig, RuntimeConfigRecord},
     request_cache::{
@@ -189,6 +190,7 @@ impl PostgresControlRepository {
                     .unwrap_or_default(),
                 updated_at_ms: row.get("updated_at_ms"),
                 apply_seq: 0,
+                last_access_ms: 0,
             });
         }
         let codex_rows = self
@@ -209,6 +211,7 @@ impl PostgresControlRepository {
                     .unwrap_or_default(),
                 updated_at_ms: row.get("updated_at_ms"),
                 apply_seq: 0,
+                last_access_ms: 0,
             });
         }
         Ok(plane)
@@ -404,6 +407,7 @@ impl PostgresControlRepository {
                     .unwrap_or_default(),
                 updated_at_ms: row.get("updated_at_ms"),
                 apply_seq: 0,
+                last_access_ms: 0,
             });
         }
         let codex_rows = self
@@ -422,6 +426,7 @@ impl PostgresControlRepository {
                     .unwrap_or_default(),
                 updated_at_ms: row.get("updated_at_ms"),
                 apply_seq: 0,
+                last_access_ms: 0,
             });
         }
         Ok(())
@@ -459,6 +464,7 @@ pub(super) fn kiro_entry_from_view(
         cached_cache: view.cached_cache,
         status_refreshed_at_ms,
         status_apply_seq: 0,
+        last_access_ms: 0,
     }
 }
 
@@ -487,6 +493,7 @@ pub(super) fn codex_entry_from_view(
         proxy: proxy_from_cached_option(view.proxy),
         account_updated_at_ms: 0,
         apply_seq: 0,
+        last_access_ms: 0,
     }
 }
 
@@ -784,5 +791,36 @@ fn codex_snapshot_from_entry(
         codex_weight_plus: runtime.codex_weight_plus,
         codex_weight_pro5x: runtime.codex_weight_pro5x,
         codex_weight_pro20x: runtime.codex_weight_pro20x,
+    }
+}
+
+impl PostgresControlRepository {
+    pub(super) async fn lazy_fill_dispatch_key(
+        &self,
+        cache: &LocalDispatchCache,
+        key_hash: &str,
+    ) -> anyhow::Result<()> {
+        cache.notify_hydrate();
+        let started = std::time::Instant::now();
+        let Some(auth) = self.load_authenticated_key_by_hash(key_hash).await? else {
+            return Ok(());
+        };
+        let Some((bundle, runtime, selected)) = self
+            .load_snapshot_inputs(&auth.provider_type, &auth.key_id, None)
+            .await?
+        else {
+            return Ok(());
+        };
+        let groups = cache.runtime_and_groups().1;
+        cache.apply_key_upsert(key_entry_from_bundle(&bundle, selected.clone(), &runtime, &groups));
+        for name in &selected {
+            if auth.provider_type == PROVIDER_KIRO {
+                self.apply_local_kiro_account(name).await;
+            } else if auth.provider_type == PROVIDER_CODEX {
+                self.apply_local_codex_account(name).await;
+            }
+        }
+        cache.note_postgres_fill(started.elapsed().as_millis() as u64);
+        Ok(())
     }
 }

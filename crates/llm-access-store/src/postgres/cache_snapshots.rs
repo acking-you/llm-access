@@ -465,7 +465,7 @@ impl PostgresControlRepository {
     /// `fallback_limit = None` lists every active account and applies the key
     /// route config. `Some(limit)` skips the full list and SQL-filters at most
     /// `limit` currently schedulable accounts in the key's scope.
-    async fn load_snapshot_inputs(
+    pub(super) async fn load_snapshot_inputs(
         &self,
         provider: &str,
         key_id: &str,
