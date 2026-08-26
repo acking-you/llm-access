@@ -16,7 +16,7 @@ use llm_access_core::{
 };
 
 use super::{
-    replica::{KeyDispatchEntry, KiroRoutingEntry, TokenEntry},
+    replica::{KeyDispatchEntry, KiroRoutingEntry},
     DispatchFillTrace, LocalDispatchCache,
 };
 
@@ -443,22 +443,6 @@ impl LocalDispatchCache {
         }
     }
 
-    /// Overlay auth/proxy/caps onto a selected Kiro route.
-    pub fn overlay_kiro_route(&self, mut route: ProviderKiroRoute) -> Option<ProviderKiroRoute> {
-        let replica = self.replica.load();
-        let view = replica.routing.kiro_accounts.get(&route.account_name)?;
-        let token = replica
-            .tokens
-            .kiro_auth
-            .get(&route.account_name)
-            .filter(|token| !token.auth_json.trim().is_empty())?;
-        overlay_kiro_from_memory(&mut route, view, Some(token));
-        let account_name = route.account_name.clone();
-        drop(replica);
-        self.touch_tokens(llm_access_core::store::PROVIDER_KIRO, &[account_name]);
-        Some(route)
-    }
-
     /// Build a direct-account Codex route from the same account view and
     /// status snapshot used by key-based candidate resolution.
     pub fn direct_codex_route(&self, account_name: &str) -> Option<ProviderCodexRoute> {
@@ -652,21 +636,4 @@ fn build_codex_route_with_policy(
         cached_error_message,
         proxy: view.proxy.clone(),
     }
-}
-
-fn overlay_kiro_from_memory(
-    route: &mut ProviderKiroRoute,
-    view: &KiroRoutingEntry,
-    token: Option<&TokenEntry>,
-) {
-    if let Some(token) = token {
-        route.auth_json = token.auth_json.to_string();
-    }
-    route.profile_arn = view.profile_arn.clone();
-    route.api_region = view.api_region.clone();
-    route.account_request_max_concurrency = view.request_max_concurrency;
-    route.account_request_min_start_interval_ms = view.request_min_start_interval_ms;
-    route.proxy = view.proxy.clone();
-    route.cached_balance = view.cached_balance.clone();
-    route.cached_cache = view.cached_cache.clone();
 }
