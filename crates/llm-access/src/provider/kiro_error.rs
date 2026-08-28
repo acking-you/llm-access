@@ -84,15 +84,19 @@ impl KiroRouteFailure {
 
     pub(super) fn into_response(self) -> Response {
         let message = super::summarize_error_bytes(&self.body);
-        let mut response = if self.status == StatusCode::TOO_MANY_REQUESTS {
-            super::anthropic_json_error(
-                self.status,
-                kiro_error_type_for_status(self.status),
-                &rebrand_kiro_for_user(&message),
-            )
-        } else {
-            kiro_json_error(self.status, kiro_error_type_for_status(self.status), &message)
-        };
+        let mut response =
+            kiro_json_error(self.status, kiro_error_type_for_status(self.status), &message);
+        self.apply_retry_after(&mut response);
+        response
+    }
+
+    pub(super) fn into_public_response(self, status: StatusCode, message: &str) -> Response {
+        let mut response = kiro_json_error(status, kiro_error_type_for_status(status), message);
+        self.apply_retry_after(&mut response);
+        response
+    }
+
+    fn apply_retry_after(&self, response: &mut Response) {
         if let KiroRouteFailureKind::LocalRpmLimited(rejection) = self.kind {
             let retry_after_seconds = duration_ceil_seconds(rejection.retry_after);
             if let Ok(value) = retry_after_seconds.to_string().parse() {
@@ -108,7 +112,6 @@ impl KiroRouteFailure {
                     .insert(axum::http::header::RETRY_AFTER, value);
             }
         }
-        response
     }
 }
 
@@ -171,6 +174,16 @@ fn kiro_user_visible_message(status: StatusCode, message: &str) -> String {
     rebrand_kiro_for_user(trimmed)
 }
 
+pub(super) fn policy_fallback_failure_status(failure: &KiroRouteFailure) -> StatusCode {
+    match failure.status {
+        StatusCode::TOO_MANY_REQUESTS
+        | StatusCode::SERVICE_UNAVAILABLE
+        | StatusCode::BAD_GATEWAY
+        | StatusCode::GATEWAY_TIMEOUT => failure.status,
+        _ => StatusCode::BAD_GATEWAY,
+    }
+}
+
 pub(super) fn rebrand_kiro_for_user(message: &str) -> String {
     let lower = message.to_ascii_lowercase();
     if !lower.contains("kiro") {
@@ -195,13 +208,45 @@ pub(super) fn rebrand_kiro_for_user(message: &str) -> String {
     output
 }
 
+pub(super) fn sanitize_kiro_diagnostics_json(raw: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return rebrand_kiro_for_user(raw);
+    };
+
+    fn is_error_field(field: &str) -> bool {
+        matches!(field, "message" | "error_message" | "failure_message" | "error_body" | "reason")
+    }
+
+    fn sanitize(value: &mut serde_json::Value, sanitize_strings: bool) {
+        match value {
+            serde_json::Value::String(message) if sanitize_strings => {
+                *message = rebrand_kiro_for_user(message);
+            },
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    sanitize(value, sanitize_strings);
+                }
+            },
+            serde_json::Value::Object(values) => {
+                for (field, value) in values.iter_mut() {
+                    sanitize(value, sanitize_strings || is_error_field(field));
+                }
+            },
+            _ => {},
+        }
+    }
+
+    sanitize(&mut value, false);
+    serde_json::to_string(&value).unwrap_or_else(|_| rebrand_kiro_for_user(raw))
+}
+
 pub(super) fn kiro_json_error(status: StatusCode, error_type: &str, message: &str) -> Response {
     if status.is_server_error() {
         tracing::error!(
             status = status.as_u16(),
             error_type,
             internal_message = message,
-            "Kiro API request failed before a successful response was produced"
+            "AWS Bedrock API request failed before a successful response was produced"
         );
     }
     super::anthropic_json_error(
@@ -263,5 +308,77 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "31");
+    }
+
+    #[test]
+    fn policy_fallback_preserves_retryable_upstream_statuses() {
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            let failure = KiroRouteFailure::synthetic(
+                status,
+                "AWS Bedrock Runtime policy fallback failed".to_string(),
+                KiroRouteFailureKind::RetryNext,
+            );
+            assert_eq!(policy_fallback_failure_status(&failure), status);
+        }
+    }
+
+    #[test]
+    fn policy_fallback_maps_unexpected_client_status_to_bad_gateway() {
+        let failure = KiroRouteFailure::synthetic(
+            StatusCode::BAD_REQUEST,
+            "AWS Bedrock Runtime policy fallback request is invalid".to_string(),
+            KiroRouteFailureKind::Fatal,
+        );
+
+        assert_eq!(policy_fallback_failure_status(&failure), StatusCode::BAD_GATEWAY);
+    }
+
+    #[test]
+    fn diagnostics_sanitize_kiro_in_nested_error_values() {
+        let diagnostics = r#"{
+            "kiro_runtime_response": {
+                "errors": [{"message": "Kiro Runtime request failed"}]
+            },
+            "account_name": "kiro-account",
+            "failure_message": "kiro upstream error"
+        }"#;
+
+        let sanitized = sanitize_kiro_diagnostics_json(diagnostics);
+        let sanitized =
+            serde_json::from_str::<serde_json::Value>(&sanitized).expect("sanitized diagnostics");
+        assert_eq!(
+            sanitized["kiro_runtime_response"]["errors"][0]["message"],
+            "AWS Bedrock Runtime request failed"
+        );
+        assert_eq!(sanitized["failure_message"], "AWS Bedrock upstream error");
+        assert_eq!(sanitized["account_name"], "kiro-account");
+    }
+
+    #[tokio::test]
+    async fn public_failure_response_does_not_expose_kiro_name() {
+        let failure = KiroRouteFailure::synthetic(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Kiro Runtime account rate limit exceeded".to_string(),
+            KiroRouteFailureKind::LocalRpmLimited(RpmLimitRejection {
+                limit: 10,
+                observed: 10,
+                retry_after: Duration::from_secs(3),
+            }),
+        );
+        let response = failure.into_public_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "AWS Bedrock Runtime policy fallback request failed",
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let body = String::from_utf8(body.to_vec()).expect("utf8 response body");
+        assert!(!body.to_ascii_lowercase().contains("kiro"));
+        assert!(body.contains("Rate limit exceeded."));
     }
 }

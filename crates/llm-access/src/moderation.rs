@@ -100,7 +100,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
         Arc, RwLock,
     },
     time::Duration,
@@ -173,12 +173,14 @@ struct ModerationGateState {
 pub(crate) struct ModerationGateStats {
     pub loaded: bool,
     pub loaded_at_ms: Option<i64>,
+    pub snapshot_stale: bool,
     pub keyword_count: usize,
     pub allowlist_keyword_count: usize,
     pub banned_session_count: usize,
     pub suppressed_hit_count: usize,
     pub blocked_requests_total: u64,
     pub persist_failures_total: u64,
+    pub refresh_failures_total: u64,
 }
 
 /// Shared keyword moderation gate. See module docs for the caching contract.
@@ -188,6 +190,8 @@ pub struct ModerationGate {
     recording_enabled: bool,
     blocked_requests_total: AtomicU64,
     persist_failures_total: Arc<AtomicU64>,
+    refresh_failures_total: AtomicU64,
+    last_refresh_failure_at_ms: AtomicI64,
 }
 
 impl ModerationGate {
@@ -200,6 +204,8 @@ impl ModerationGate {
             recording_enabled: true,
             blocked_requests_total: AtomicU64::new(0),
             persist_failures_total: Arc::new(AtomicU64::new(0)),
+            refresh_failures_total: AtomicU64::new(0),
+            last_refresh_failure_at_ms: AtomicI64::new(0),
         })
     }
 
@@ -211,6 +217,8 @@ impl ModerationGate {
             recording_enabled: false,
             blocked_requests_total: AtomicU64::new(0),
             persist_failures_total: Arc::new(AtomicU64::new(0)),
+            refresh_failures_total: AtomicU64::new(0),
+            last_refresh_failure_at_ms: AtomicI64::new(0),
         });
         {
             let mut state = gate.state.write().expect("moderation gate lock poisoned");
@@ -221,6 +229,25 @@ impl ModerationGate {
 
     /// Reload the keyword automaton and session sets from the store.
     pub async fn reload(&self) -> anyhow::Result<()> {
+        let result = self.reload_inner().await;
+        match result {
+            Ok(()) => {
+                self.last_refresh_failure_at_ms.store(0, Ordering::Relaxed);
+                Ok(())
+            },
+            Err(err) => {
+                self.refresh_failures_total.fetch_add(1, Ordering::Relaxed);
+                self.last_refresh_failure_at_ms
+                    .store(now_ms(), Ordering::Relaxed);
+                // `reload_inner` publishes only after the complete snapshot is
+                // built, so an error leaves the previous successful snapshot
+                // serving requests unchanged.
+                Err(err)
+            },
+        }
+    }
+
+    async fn reload_inner(&self) -> anyhow::Result<()> {
         let snapshot = self.store.load_moderation_runtime_snapshot().await?;
         let keyword_set_hash =
             moderation_policy_set_hash(&snapshot.keywords, &snapshot.allowlist_keywords);
@@ -441,6 +468,8 @@ impl ModerationGate {
         ModerationGateStats {
             loaded: state.loaded,
             loaded_at_ms: state.loaded_at_ms,
+            snapshot_stale: state.loaded
+                && self.last_refresh_failure_at_ms.load(Ordering::Relaxed) != 0,
             keyword_count: state.keyword_count,
             allowlist_keyword_count: state.allowlist_keyword_count,
             banned_session_count: state.banned.len(),
@@ -451,6 +480,7 @@ impl ModerationGate {
                 .sum(),
             blocked_requests_total: self.blocked_requests_total.load(Ordering::Relaxed),
             persist_failures_total: self.persist_failures_total.load(Ordering::Relaxed),
+            refresh_failures_total: self.refresh_failures_total.load(Ordering::Relaxed),
         }
     }
 }
@@ -938,7 +968,10 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    };
 
     use async_trait::async_trait;
     use axum::http::{HeaderMap, HeaderValue};
@@ -959,6 +992,7 @@ mod tests {
     struct MemoryModerationStore {
         snapshot: Mutex<ModerationRuntimeSnapshot>,
         records: Mutex<Vec<NewModerationBannedSession>>,
+        fail_load: AtomicBool,
     }
 
     impl MemoryModerationStore {
@@ -966,6 +1000,7 @@ mod tests {
             Self {
                 snapshot: Mutex::new(snapshot),
                 records: Mutex::new(Vec::new()),
+                fail_load: AtomicBool::new(false),
             }
         }
 
@@ -979,6 +1014,9 @@ mod tests {
         async fn load_moderation_runtime_snapshot(
             &self,
         ) -> anyhow::Result<ModerationRuntimeSnapshot> {
+            if self.fail_load.load(Ordering::Relaxed) {
+                anyhow::bail!("simulated moderation snapshot failure");
+            }
             Ok(self.snapshot.lock().expect("snapshot lock").clone())
         }
 
@@ -1275,6 +1313,28 @@ mod tests {
         // matcher, not here.
         let text = moderation_text_for_json_body(body.as_bytes()).expect("some text");
         assert_eq!(text, "Hello  World");
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_keeps_last_successful_snapshot_and_marks_it_stale() {
+        let store = Arc::new(MemoryModerationStore::with_snapshot(ModerationRuntimeSnapshot {
+            keywords: vec![moderation_keyword_with_categories(1, "blocked", &["other"])],
+            allowlist_keywords: Vec::new(),
+            banned_sessions: Vec::new(),
+            suppressed_hits: Vec::new(),
+        }));
+        let gate = ModerationGate::new(store.clone());
+        gate.reload().await.expect("initial moderation snapshot");
+        assert!(gate.is_active());
+
+        store.fail_load.store(true, Ordering::Relaxed);
+        assert!(gate.reload().await.is_err());
+        assert!(gate.is_active());
+        let stats = gate.stats();
+        assert!(stats.loaded);
+        assert!(stats.snapshot_stale);
+        assert_eq!(stats.keyword_count, 1);
+        assert_eq!(stats.refresh_failures_total, 1);
     }
 
     #[tokio::test]

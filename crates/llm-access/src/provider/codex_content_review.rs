@@ -201,34 +201,56 @@ pub(super) struct CodexContentReviewInput<'a> {
     pub excluded_codex_account_name: Option<&'a str>,
 }
 
-pub(super) async fn apply_codex_content_review(
-    screening: ModerationScreening,
+/// Apply at most one semantic review to all keyword signals found in a single
+/// request. The ordinary request scan and the generated-tool scan can both
+/// match the same request; reviewing their combined evidence avoids charging
+/// and routing two nested Codex calls for one user request.
+pub(super) async fn apply_codex_content_reviews(
+    screenings: impl IntoIterator<Item = ModerationScreening>,
     gate: &ModerationGate,
     source_key: &AuthenticatedKey,
     input: CodexContentReviewInput<'_>,
     deps: &ProviderDispatchDeps,
 ) -> CodexContentGate {
-    let candidate = match screening {
-        ModerationScreening::Allow => {
-            return CodexContentGate::Allow {
-                diagnostics: None,
-            };
-        },
-        ModerationScreening::ExistingBlock {
-            review_id,
-        } => {
-            return CodexContentGate::Block {
+    let mut candidates = Vec::new();
+    for screening in screenings {
+        match screening {
+            ModerationScreening::Allow => {
+                continue;
+            },
+            ModerationScreening::ExistingBlock {
                 review_id,
-                diagnostics: None,
-            };
-        },
-        ModerationScreening::Review(candidate) => candidate,
+            } => {
+                return CodexContentGate::Block {
+                    review_id,
+                    diagnostics: None,
+                };
+            },
+            ModerationScreening::Review(candidate) => candidates.push(candidate),
+        }
+    }
+    let Some(primary_index) = candidates
+        .iter()
+        .position(|candidate| {
+            candidate
+                .matched_categories
+                .iter()
+                .any(|category| category == "cyber")
+        })
+        .or_else(|| (!candidates.is_empty()).then_some(0))
+    else {
+        return CodexContentGate::Allow {
+            diagnostics: None,
+        };
     };
+    let candidate = candidates.remove(primary_index);
+    let evidence = ReviewEvidence::from_candidates(&candidate, &candidates);
     let started = std::time::Instant::now();
-    match review_codex_content(source_key, &candidate, input, deps).await {
+    match review_codex_content(source_key, &candidate, &evidence, input, deps).await {
         Ok(decision) => {
-            let mut diagnostics = diagnostics_json(
+            let diagnostics = diagnostics_json(
                 &candidate,
+                &evidence,
                 &decision,
                 started.elapsed().as_millis().min(u64::MAX as u128) as u64,
             );
@@ -242,6 +264,7 @@ pub(super) async fn apply_codex_content_review(
                     diagnostics: Some(diagnostics),
                 }
             } else {
+                let mut diagnostics = diagnostics;
                 if let Some(review) = diagnostics
                     .get_mut("codex_content_review")
                     .and_then(Value::as_object_mut)
@@ -270,12 +293,14 @@ pub(super) async fn apply_codex_content_review(
                     .await;
                 }
             }
-            let diagnostics = json!({
+            let mut diagnostics = json!({
                 "codex_content_review": {
                     "matched": true,
                     "matched_keyword": candidate.matched_keyword,
-                    "matched_categories": candidate.matched_categories,
+                    "matched_keywords": evidence.keywords,
+                    "matched_categories": evidence.categories,
                     "matched_context": candidate.matched_context,
+                    "matched_contexts": evidence.contexts,
                     "review_id": candidate.review_id,
                     "review_model": super::structured_review::review_model(),
                     "review_attempted": true,
@@ -287,8 +312,30 @@ pub(super) async fn apply_codex_content_review(
                     "codex_upstream_allowed": false
                 }
             });
+            // A matched keyword is the explicit local policy fallback when the
+            // semantic reviewer is unavailable. Keep the request fail-closed,
+            // but return the normal policy block instead of a transient 503.
+            let review_id = candidate.review_id.clone();
+            if allows_policy_fallback(failure.kind) {
+                if let Some(review_id) = commit_reviewed_moderation_block(gate, *candidate) {
+                    if let Some(review) = diagnostics
+                        .get_mut("codex_content_review")
+                        .and_then(Value::as_object_mut)
+                    {
+                        review.insert(
+                            "review_action".to_string(),
+                            Value::String("block".to_string()),
+                        );
+                        review.insert("review_fallback".to_string(), Value::Bool(true));
+                    }
+                    return CodexContentGate::Block {
+                        review_id,
+                        diagnostics: Some(diagnostics),
+                    };
+                }
+            }
             CodexContentGate::ReviewFailed {
-                review_id: candidate.review_id,
+                review_id,
                 kind: failure.kind,
                 message: failure.message,
                 diagnostics,
@@ -297,9 +344,60 @@ pub(super) async fn apply_codex_content_review(
     }
 }
 
+fn allows_policy_fallback(kind: &str) -> bool {
+    matches!(kind, "review_non_success_status" | "review_response_read_failed" | "review_timeout")
+}
+
+struct ReviewEvidence {
+    keywords: Vec<String>,
+    categories: Vec<String>,
+    contexts: Vec<String>,
+}
+
+impl ReviewEvidence {
+    fn from_candidates(
+        primary: &ModerationReviewCandidate,
+        additional: &[Box<ModerationReviewCandidate>],
+    ) -> Self {
+        let mut keywords = Vec::with_capacity(additional.len() + 1);
+        let mut categories = Vec::new();
+        let mut contexts = Vec::with_capacity(additional.len() + 1);
+        let mut add = |candidate: &ModerationReviewCandidate| {
+            if !keywords
+                .iter()
+                .any(|value| value == &candidate.matched_keyword)
+            {
+                keywords.push(candidate.matched_keyword.clone());
+            }
+            for category in &candidate.matched_categories {
+                if !categories.iter().any(|value| value == category) {
+                    categories.push(category.clone());
+                }
+            }
+            if !candidate.matched_context.is_empty()
+                && !contexts
+                    .iter()
+                    .any(|value| value == &candidate.matched_context)
+            {
+                contexts.push(candidate.matched_context.clone());
+            }
+        };
+        add(primary);
+        for candidate in additional {
+            add(candidate);
+        }
+        Self {
+            keywords,
+            categories,
+            contexts,
+        }
+    }
+}
+
 async fn review_codex_content(
     source_key: &AuthenticatedKey,
     candidate: &ModerationReviewCandidate,
+    evidence: &ReviewEvidence,
     input: CodexContentReviewInput<'_>,
     deps: &ProviderDispatchDeps,
 ) -> Result<CodexContentDecision, ReviewFailure> {
@@ -314,7 +412,7 @@ async fn review_codex_content(
         })?;
     let category_definitions = deps
         .moderation_gate
-        .review_category_definitions(&candidate.matched_categories)
+        .review_category_definitions(&evidence.categories)
         .await
         .map_err(|err| ReviewFailure {
             kind: "review_category_lookup_failed",
@@ -333,10 +431,11 @@ async fn review_codex_content(
             source_identity,
             transcript: ReviewTranscript::codex(input.client_body, input.normalized_body),
             signals: ReviewSignals {
-                keywords: vec![candidate.matched_keyword.clone()],
-                categories: candidate.matched_categories.clone(),
+                keywords: evidence.keywords.clone(),
+                categories: evidence.categories.clone(),
                 category_definitions,
-                matched_context: Some(candidate.matched_context.clone()),
+                matched_context: (!evidence.contexts.is_empty())
+                    .then(|| evidence.contexts.join("\n---\n")),
             },
             excluded_codex_account_name: input.excluded_codex_account_name,
         },
@@ -349,6 +448,7 @@ async fn review_codex_content(
 
 fn diagnostics_json(
     candidate: &ModerationReviewCandidate,
+    evidence: &ReviewEvidence,
     decision: &CodexContentDecision,
     latency_ms: u64,
 ) -> Value {
@@ -356,8 +456,11 @@ fn diagnostics_json(
         "codex_content_review": {
             "matched": true,
             "matched_keyword": candidate.matched_keyword,
+            "matched_keywords": evidence.keywords,
             "matched_categories": candidate.matched_categories,
+            "matched_category_codes": evidence.categories,
             "matched_context": candidate.matched_context,
+            "matched_contexts": evidence.contexts,
             "review_id": candidate.review_id,
             "review_model": super::structured_review::review_model(),
             "review_attempted": true,

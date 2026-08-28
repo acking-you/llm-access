@@ -182,8 +182,10 @@ pub const DEFAULT_CODEX_ACCOUNT_RPM_LIMIT: u64 = 20;
 pub const DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT: u64 = 3;
 /// Largest accepted automatic reset-credit threshold percentage.
 pub const MAX_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT: u64 = 100;
-/// Default Codex client version sent to upstream requests.
-pub const DEFAULT_CODEX_CLIENT_VERSION: &str = "0.149.0";
+/// Default Codex client version sent to upstream requests. Keep this aligned
+/// with the newest released `codex-cli` tag; the upstream development branch
+/// intentionally uses `0.0.0` and is not a wire version.
+pub const DEFAULT_CODEX_CLIENT_VERSION: &str = "0.151.0-alpha.10";
 /// Minimum account cooldown after a real Codex upstream error.
 pub const DEFAULT_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS: u64 = 10 * 60;
 /// Default lower bound for randomized Codex status refresh.

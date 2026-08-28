@@ -28,7 +28,7 @@ use super::{
         prepare_kiro_policy_fallback_request, prepare_kiro_stream_response_for_route,
         strip_kiro_reasoning_content, KiroStreamPrepareContext,
     },
-    kiro_error::{kiro_json_error, rebrand_kiro_for_user},
+    kiro_error::{kiro_json_error, policy_fallback_failure_status, rebrand_kiro_for_user},
     kiro_model::decode_kiro_events_from_bytes,
     kiro_policy::{kiro_refusal_message, record_kiro_upstream_refusal, KiroRefusalRecord},
     kiro_stream_retry::{KiroStreamRetryBudget, StreamErrorRetryInput},
@@ -124,7 +124,7 @@ fn record_kiro_policy_fallback_prepare_failure(
             "result": "failed",
             "failure_stage": "prepare",
             "failure_status": StatusCode::BAD_GATEWAY.as_u16(),
-            "failure_message": message,
+            "failure_message": rebrand_kiro_for_user(message),
         }),
     );
     meta.routing_diagnostics_json = Some(serde_json::Value::Object(diagnostics).to_string());
@@ -662,7 +662,7 @@ pub async fn stream_kiro_upstream_response(
                 {
                     Ok(response) => response,
                     Err(failure) => {
-                        let status = StatusCode::BAD_GATEWAY;
+                        let status = policy_fallback_failure_status(&failure);
                         let message = "AWS Bedrock Runtime policy fallback request failed";
                         ctx.model = fallback.model;
                         ctx.cache_ctx = fallback.cache_ctx;
@@ -670,12 +670,12 @@ pub async fn stream_kiro_upstream_response(
                         finish_kiro_policy_fallback_diagnostics(
                             &mut ctx.usage_meta,
                             "failed",
-                            Some(failure.status),
+                            Some(status),
                         );
                         capture_error_message(&mut ctx.usage_meta, message);
                         capture_error_bytes(&mut ctx.usage_meta, &failure.body);
                         record_kiro_pre_response_stream_failure(&mut ctx, status).await;
-                        return kiro_json_error(status, "api_error", message);
+                        return failure.into_public_response(status, message);
                     },
                 };
                 let fallback_stream = match prepare_kiro_stream_response_for_route(
@@ -696,7 +696,7 @@ pub async fn stream_kiro_upstream_response(
                 {
                     Ok(response) => response,
                     Err(failure) => {
-                        let status = StatusCode::BAD_GATEWAY;
+                        let status = policy_fallback_failure_status(&failure);
                         let message =
                             "AWS Bedrock Runtime policy fallback returned no usable stream";
                         ctx.model = fallback.model;
@@ -705,12 +705,12 @@ pub async fn stream_kiro_upstream_response(
                         finish_kiro_policy_fallback_diagnostics(
                             &mut ctx.usage_meta,
                             "failed",
-                            Some(failure.status),
+                            Some(status),
                         );
                         capture_error_message(&mut ctx.usage_meta, message);
                         capture_error_bytes(&mut ctx.usage_meta, &failure.body);
                         record_kiro_pre_response_stream_failure(&mut ctx, status).await;
-                        return kiro_json_error(status, "api_error", message);
+                        return failure.into_public_response(status, message);
                     },
                 };
                 ctx.model = fallback.model;
@@ -991,11 +991,12 @@ pub async fn stream_kiro_upstream_response(
                                             "AWS Bedrock Runtime policy fallback request failed";
                                         guard.model = fallback.model.clone();
                                         guard.cache_ctx = fallback.cache_ctx;
-                                        guard.status = StatusCode::BAD_GATEWAY;
+                                        let status = policy_fallback_failure_status(&failure);
+                                        guard.status = status;
                                         finish_kiro_policy_fallback_diagnostics(
                                             &mut guard.usage_meta,
                                             "failed",
-                                            Some(failure.status),
+                                            Some(status),
                                         );
                                         capture_error_message(&mut guard.usage_meta, message);
                                         capture_error_bytes(
@@ -1036,11 +1037,12 @@ pub async fn stream_kiro_upstream_response(
                                         let message = "AWS Bedrock Runtime policy fallback returned no usable stream";
                                         guard.model = fallback.model.clone();
                                         guard.cache_ctx = fallback.cache_ctx;
-                                        guard.status = StatusCode::BAD_GATEWAY;
+                                        let status = policy_fallback_failure_status(&failure);
+                                        guard.status = status;
                                         finish_kiro_policy_fallback_diagnostics(
                                             &mut guard.usage_meta,
                                             "failed",
-                                            Some(failure.status),
+                                            Some(status),
                                         );
                                         capture_error_message(&mut guard.usage_meta, message);
                                         capture_error_bytes(
@@ -1800,12 +1802,12 @@ pub async fn non_stream_kiro_response(
                     {
                         Ok(response) => response,
                         Err(failure) => {
-                            let status = StatusCode::BAD_GATEWAY;
+                            let status = policy_fallback_failure_status(&failure);
                             let message = "AWS Bedrock Runtime policy fallback request failed";
                             finish_kiro_policy_fallback_diagnostics(
                                 &mut usage_meta,
                                 "failed",
-                                Some(failure.status),
+                                Some(status),
                             );
                             capture_error_message(&mut usage_meta, message);
                             capture_error_bytes(&mut usage_meta, &failure.body);
@@ -1844,11 +1846,7 @@ pub async fn non_stream_kiro_response(
                                     "failed to record Kiro policy fallback failure"
                                 );
                             }
-                            return anthropic_json_error(
-                                status,
-                                "api_error",
-                                &rebrand_kiro_for_user(message),
-                            );
+                            return failure.into_public_response(status, message);
                         },
                     };
                     continue;

@@ -52,7 +52,9 @@ use super::{
         codex_upstream_base_url, codex_websocket_upstream_headers, compute_codex_upstream_url,
         load_codex_dispatch_runtime_config,
     },
-    codex_content_review::{apply_codex_content_review, CodexContentGate, CodexContentReviewInput},
+    codex_content_review::{
+        apply_codex_content_reviews, CodexContentGate, CodexContentReviewInput,
+    },
     codex_dispatch::{codex_status_for_error_class, maybe_record_codex_upstream_policy_ban},
     codex_sse::{missing_codex_usage, record_codex_usage},
     codex_upstream_error::classify_codex_sse_event_failure,
@@ -83,6 +85,7 @@ use crate::{
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const UPSTREAM_TRANSPORT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 
 trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -115,6 +118,10 @@ impl UpstreamConnectFailure {
 
     fn is_auth_failure(&self) -> bool {
         matches!(self.status, Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN))
+    }
+
+    fn is_transport_failure(&self) -> bool {
+        self.status.is_none()
     }
 }
 
@@ -442,6 +449,29 @@ async fn connect_upstream(
     }
 }
 
+/// A proxy tunnel can be reset between TCP connect and the WebSocket upgrade.
+/// Retry one transport-only failure so a transient egress blip does not become
+/// a user-visible 502. HTTP handshake responses are returned immediately so
+/// authentication and upstream status semantics remain unchanged.
+async fn connect_upstream_with_transport_retry(
+    url: &str,
+    headers: HeaderMap,
+    proxy: Option<&ProviderProxyConfig>,
+) -> Result<ConnectedUpstream, UpstreamConnectFailure> {
+    match connect_upstream(url, headers.clone(), proxy).await {
+        Ok(upstream) => Ok(upstream),
+        Err(failure) if failure.is_transport_failure() => {
+            tracing::debug!(
+                error = %failure.message,
+                "retrying Codex websocket upstream transport failure"
+            );
+            tokio::time::sleep(UPSTREAM_TRANSPORT_RETRY_DELAY).await;
+            connect_upstream(url, headers, proxy).await
+        },
+        Err(failure) => Err(failure),
+    }
+}
+
 fn upstream_websocket_config() -> WebSocketConfig {
     let mut extensions = ExtensionsConfig::default();
     extensions.permessage_deflate = Some(DeflateConfig::default());
@@ -471,11 +501,14 @@ async fn connect_upstream_with_auth_recovery(
         responses_protocol,
         prepared,
     );
-    let first_failure = match connect_upstream(url, upstream_headers, route.proxy.as_ref()).await {
-        Ok(upstream) => return Ok((upstream, auth)),
-        Err(failure) if failure.is_auth_failure() => failure,
-        Err(failure) => return Err(failure),
-    };
+    let first_failure =
+        match connect_upstream_with_transport_retry(url, upstream_headers, route.proxy.as_ref())
+            .await
+        {
+            Ok(upstream) => return Ok((upstream, auth)),
+            Err(failure) if failure.is_auth_failure() => failure,
+            Err(failure) => return Err(failure),
+        };
 
     let refreshed = match codex_refresh::ensure_context_for_route(route, route_store, true).await {
         Ok(context) => context,
@@ -494,7 +527,8 @@ async fn connect_upstream_with_auth_recovery(
         responses_protocol,
         prepared,
     );
-    let result = connect_upstream(url, upstream_headers, route.proxy.as_ref()).await;
+    let result =
+        connect_upstream_with_transport_retry(url, upstream_headers, route.proxy.as_ref()).await;
     if let Err(failure) = &result {
         if failure.is_auth_failure() {
             if let Some(status) = failure.status {
@@ -1574,27 +1608,13 @@ async fn websocket_content_review(input: WebsocketReviewInput<'_>) -> CodexConte
         screen_key_moderation(route.moderation_enabled, gate, moderation_request(), || {
             moderation_text_for_json_body(body).unwrap_or_default()
         });
-    let ordinary = apply_codex_content_review(ordinary, gate, key, review_input(), deps).await;
-    let ordinary_diagnostics = match ordinary {
-        CodexContentGate::Allow {
-            diagnostics,
-        } => diagnostics,
-        terminal => return terminal,
-    };
     let dynamic = screen_key_codex_dynamic_cyber_moderation(
         route.moderation_enabled,
         gate,
         moderation_request(),
         || moderation_text_for_codex_dynamic_body(&prepared.request_body).unwrap_or_default(),
     );
-    match apply_codex_content_review(dynamic, gate, key, review_input(), deps).await {
-        CodexContentGate::Allow {
-            diagnostics: None,
-        } => CodexContentGate::Allow {
-            diagnostics: ordinary_diagnostics,
-        },
-        result => result,
-    }
+    apply_codex_content_reviews([ordinary, dynamic], gate, key, review_input(), deps).await
 }
 
 fn append_websocket_review_id(text: &str, review_id: &str) -> Option<String> {
@@ -1806,6 +1826,55 @@ mod tests {
         assert_eq!(failure.status, Some(StatusCode::GONE));
         assert_eq!(failure.body.as_deref(), Some(br#"{"error":"session ended"}"#.as_slice()));
         assert_eq!(failure.headers["x-request-id"], "request-1");
+    }
+
+    #[tokio::test]
+    async fn upstream_transport_retry_recovers_after_proxy_like_disconnect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind websocket retry server");
+        let address = listener.local_addr().expect("websocket retry address");
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept websocket client");
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).await.expect("read handshake");
+                    assert!(read > 0, "websocket handshake ended before its headers");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                if attempt == 0 {
+                    continue;
+                }
+                let request = String::from_utf8(request).expect("handshake should be UTF-8");
+                let key = request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                    .expect("websocket key");
+                let accept = tungstenite::handshake::derive_accept_key(key.trim().as_bytes());
+                let response = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: \
+                     Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write websocket handshake");
+            }
+        });
+
+        let upstream = connect_upstream_with_transport_retry(
+            &format!("ws://{address}/v1/live/call-1"),
+            HeaderMap::new(),
+            None,
+        )
+        .await
+        .expect("transport retry should recover");
+        drop(upstream);
+        server.await.expect("retry server task");
     }
 
     #[test]

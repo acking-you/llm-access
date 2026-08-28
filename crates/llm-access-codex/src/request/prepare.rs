@@ -49,7 +49,7 @@ use crate::{
     models::{codex_model_is_version_compatible, codex_model_transport_profile},
     types::{GatewayResponseAdapter, PreparedGatewayRequest},
 };
-const DEFAULT_PREPARE_CLIENT_VERSION: &str = "0.149.0";
+const DEFAULT_PREPARE_CLIENT_VERSION: &str = "0.151.0-alpha.10";
 
 /// Align generated Responses Lite prefix IDs after the gateway has resolved
 /// the same upstream thread identity used for CPA session affinity.

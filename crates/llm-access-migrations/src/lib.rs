@@ -358,6 +358,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_usage_pre_subtraction",
         sql: include_str!("../migrations/postgres/0068_codex_usage_pre_subtraction.sql"),
     },
+    SqlMigration {
+        version: 69,
+        name: "codex_client_version_0151",
+        sql: include_str!("../migrations/postgres/0069_codex_client_version_0151.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -853,6 +858,23 @@ mod tests {
         assert!(migration
             .sql
             .contains("WHERE codex_client_version = '0.148.0'"));
+    }
+
+    #[test]
+    fn postgres_migrations_include_codex_client_version_0151() {
+        let migrations = super::postgres_migrations();
+        let migration = migrations
+            .iter()
+            .find(|migration| migration.name == "codex_client_version_0151")
+            .expect("Codex 0.151 client version migration exists");
+
+        assert_eq!(migration.version, 69);
+        assert!(migration
+            .sql
+            .contains("codex_client_version = '0.151.0-alpha.10'"));
+        assert!(migration
+            .sql
+            .contains("WHERE codex_client_version = '0.149.0'"));
     }
 
     #[test]

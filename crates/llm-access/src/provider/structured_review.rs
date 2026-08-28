@@ -63,6 +63,7 @@ const MAX_MESSAGE_ENTRY_TOKENS: usize = 2_000;
 const MAX_TOOL_ENTRY_TOKENS: usize = 1_000;
 const RECENT_NON_USER_ENTRY_LIMIT: usize = 40;
 const BYTES_PER_APPROX_TOKEN: usize = 4;
+const STRUCTURED_REVIEW_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub(super) struct ReviewSignals {
@@ -288,35 +289,14 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
             }
         }
     });
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri("/v1/responses")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("session-id", review.source_identity.session_id)
-        .header("thread-id", &reviewer_thread_id)
-        .header("x-codex-parent-thread-id", review.source_identity.parent_thread_id)
-        .header("x-openai-subagent", "guardian")
-        .header("x-codex-turn-metadata", &turn_metadata)
-        .body(Body::from(body.to_string()));
-    let mut request = match request {
-        Ok(request) => request,
-        Err(err) => {
-            deps.structured_review_sessions
-                .invalidate(&reviewer_session);
-            return Err(ReviewFailure {
-                kind: "review_request_build_failed",
-                message: err.to_string(),
-                should_record_synthetic_usage: true,
-            });
-        },
-    };
+    let request_body = body.to_string();
     let review_context = StructuredReviewContext {
         kind,
         review_id: review.review_id.to_string(),
         source_key_id: review.source_key.key_id.clone(),
         source_session_id: review.source_identity.session_id.to_string(),
         source_parent_thread_id: review.source_identity.parent_thread_id.to_string(),
-        reviewer_thread_id,
+        reviewer_thread_id: reviewer_thread_id.clone(),
         prompt_cache_key,
         matched_keywords: review.signals.keywords,
         matched_categories: review.signals.categories,
@@ -324,26 +304,56 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
         excluded_codex_account_name: review.excluded_codex_account_name.map(ToString::to_string),
         usage_recorded: Arc::new(AtomicBool::new(false)),
     };
-    request.extensions_mut().insert(review_context.clone());
-
     let timeout = std::time::Duration::from_millis(config.kiro_thinking_guard_timeout_ms);
     let response = tokio::time::timeout(timeout, async {
-        // `dispatch_codex_proxy` can itself reach a review adapter. Boxing the
-        // nested future gives the recursive async call graph a finite size;
-        // the context extension below also makes nested reviews bypass source
-        // moderation, preventing policy recursion at runtime.
-        let response = Box::pin(dispatch_codex_proxy(review_key, request, deps.clone())).await;
-        let status = response.status();
-        let bytes = to_bytes(response.into_body(), MAX_REVIEW_RESPONSE_BYTES)
-            .await
-            .map_err(|err| {
-                ReviewFailure::with_usage_state(
-                    "review_response_read_failed",
-                    err.to_string(),
-                    &review_context,
-                )
-            })?;
-        Ok::<_, ReviewFailure>((status, bytes))
+        let mut attempt = 0_u8;
+        loop {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("session-id", review.source_identity.session_id)
+                .header("thread-id", &reviewer_thread_id)
+                .header("x-codex-parent-thread-id", review.source_identity.parent_thread_id)
+                .header("x-openai-subagent", "guardian")
+                .header("x-codex-turn-metadata", &turn_metadata)
+                .body(Body::from(request_body.clone()))
+                .map_err(|err| ReviewFailure {
+                    kind: "review_request_build_failed",
+                    message: err.to_string(),
+                    should_record_synthetic_usage: !review_context.usage_recorded(),
+                })?;
+            request.extensions_mut().insert(review_context.clone());
+
+            // `dispatch_codex_proxy` can itself reach a review adapter. Boxing
+            // the nested future gives the recursive async call graph a finite
+            // size; the context extension below also makes nested reviews
+            // bypass source moderation, preventing policy recursion at runtime.
+            let response =
+                Box::pin(dispatch_codex_proxy(review_key.clone(), request, deps.clone())).await;
+            let status = response.status();
+            let bytes = match to_bytes(response.into_body(), MAX_REVIEW_RESPONSE_BYTES).await {
+                Ok(bytes) => bytes,
+                Err(_err) if attempt == 0 => {
+                    attempt = 1;
+                    tokio::time::sleep(STRUCTURED_REVIEW_RETRY_DELAY).await;
+                    continue;
+                },
+                Err(err) => {
+                    return Err(ReviewFailure::with_usage_state(
+                        "review_response_read_failed",
+                        err.to_string(),
+                        &review_context,
+                    ));
+                },
+            };
+            if attempt == 0 && is_transient_review_status(status) {
+                attempt = 1;
+                tokio::time::sleep(STRUCTURED_REVIEW_RETRY_DELAY).await;
+                continue;
+            }
+            break Ok::<_, ReviewFailure>((status, bytes));
+        }
     })
     .await
     .map_err(|_| {
@@ -403,6 +413,13 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
     // review for the same parent receives an ephemeral reviewer thread.
     drop(reviewer_session);
     result
+}
+
+fn is_transient_review_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+    )
 }
 
 pub(super) fn review_model() -> &'static str {
@@ -1089,6 +1106,15 @@ mod tests {
         let parent = "019c8d86-8ff0-7b21-849d-0dc6c47e7e46";
         assert_eq!(guardian_prompt_cache_key(parent), format!("guardian:{parent}"));
         assert!(guardian_prompt_cache_key(&"x".repeat(256)).len() <= 64);
+    }
+
+    #[test]
+    fn structured_review_retries_only_transient_gateway_statuses() {
+        assert!(is_transient_review_status(StatusCode::BAD_GATEWAY));
+        assert!(is_transient_review_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(is_transient_review_status(StatusCode::GATEWAY_TIMEOUT));
+        assert!(!is_transient_review_status(StatusCode::BAD_REQUEST));
+        assert!(!is_transient_review_status(StatusCode::TOO_MANY_REQUESTS));
     }
 
     #[test]

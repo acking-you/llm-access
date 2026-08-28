@@ -20,7 +20,7 @@ use llm_access_kiro::{
 };
 
 use super::{
-    kiro_error::rebrand_kiro_for_user,
+    kiro_error::{rebrand_kiro_for_user, sanitize_kiro_diagnostics_json},
     kiro_model::{build_kiro_cache_context, parse_kiro_billable_model_multipliers_json},
     usage_meta::captured_body_json,
     util::{clamp_u64_to_i64, now_millis},
@@ -55,7 +55,10 @@ fn kiro_usage_event_from_meta(
         request_body_bytes: meta.request_body_bytes,
         quota_failover_count: meta.quota_failover_count,
         retry: meta.retry.clone(),
-        routing_diagnostics_json: meta.routing_diagnostics_json.clone(),
+        routing_diagnostics_json: meta
+            .routing_diagnostics_json
+            .as_deref()
+            .map(sanitize_kiro_diagnostics_json),
         client_ip: meta.client_ip.clone(),
         ip_region: meta.ip_region.clone(),
         request_headers_json: meta.request_headers_json.clone(),

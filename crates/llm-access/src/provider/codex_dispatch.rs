@@ -52,7 +52,9 @@ use super::{
         is_codex_invalid_encrypted_content_response, load_codex_dispatch_runtime_config,
         normalized_codex_gateway_path, retry_codex_without_encrypted_reasoning,
     },
-    codex_content_review::{apply_codex_content_review, CodexContentGate, CodexContentReviewInput},
+    codex_content_review::{
+        apply_codex_content_reviews, CodexContentGate, CodexContentReviewInput,
+    },
     codex_error_disposition::{codex_error_disposition, CodexErrorDisposition},
     codex_models::codex_openai_models_response,
     codex_session_rejection::CodexSessionRejectionEntry,
@@ -453,62 +455,6 @@ pub async fn dispatch_codex_proxy(
             },
             || moderation_text_for_json_body(&body).unwrap_or_default(),
         );
-        match apply_codex_content_review(
-            ordinary,
-            &moderation_gate,
-            &key,
-            CodexContentReviewInput {
-                client_body: &body,
-                normalized_body: &prepared.request_body,
-                source_identity: codex_review_source_identity,
-                excluded_codex_account_name: None,
-            },
-            &review_deps,
-        )
-        .await
-        {
-            CodexContentGate::Allow {
-                diagnostics,
-            } => content_review_diagnostics = diagnostics,
-            CodexContentGate::Block {
-                review_id,
-                diagnostics,
-            } => {
-                if let Some(diagnostics) = diagnostics {
-                    tracing::info!(review_id, diagnostics = %diagnostics, "Codex content review blocked request");
-                }
-                usage_meta.mark_session_blocked();
-                let message = moderation_blocked_message(&review_id);
-                return codex_surface_error_response(
-                    &gateway_path,
-                    StatusCode::FORBIDDEN,
-                    &message,
-                );
-            },
-            CodexContentGate::ReviewFailed {
-                review_id,
-                kind,
-                message,
-                diagnostics,
-            } => {
-                return reject_codex_content_review_failure(
-                    control_store.as_ref(),
-                    &key,
-                    &prepared,
-                    &gateway_path,
-                    &body,
-                    &mut usage_meta,
-                    CodexReviewFailureRejection {
-                        review_id: &review_id,
-                        kind,
-                        message: &message,
-                        diagnostics,
-                    },
-                )
-                .await;
-            },
-        }
-
         let dynamic = screen_key_codex_dynamic_cyber_moderation(
             routes[0].moderation_enabled,
             &moderation_gate,
@@ -524,8 +470,8 @@ pub async fn dispatch_codex_proxy(
             },
             || moderation_text_for_codex_dynamic_body(&prepared.request_body).unwrap_or_default(),
         );
-        match apply_codex_content_review(
-            dynamic,
+        match apply_codex_content_reviews(
+            [ordinary, dynamic],
             &moderation_gate,
             &key,
             CodexContentReviewInput {
@@ -549,7 +495,7 @@ pub async fn dispatch_codex_proxy(
                 diagnostics,
             } => {
                 if let Some(diagnostics) = diagnostics {
-                    tracing::info!(review_id, diagnostics = %diagnostics, "Codex dynamic content review blocked request");
+                    tracing::info!(review_id, diagnostics = %diagnostics, "Codex content review blocked request");
                 }
                 usage_meta.mark_session_blocked();
                 let message = moderation_blocked_message(&review_id);

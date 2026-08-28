@@ -10274,8 +10274,8 @@ async fn codex_dispatch_adapts_non_streaming_anthropic_messages_from_responses_s
     assert_eq!(body["content"][0]["type"], "text");
     assert_eq!(body["content"][0]["text"], "hello back");
     assert_eq!(body["stop_reason"], "end_turn");
-    assert_eq!(body["usage"]["input_tokens"], 10);
-    assert_eq!(body["usage"]["cache_read_input_tokens"], 2);
+    assert_eq!(body["usage"]["input_tokens"], 0);
+    assert_eq!(body["usage"]["cache_read_input_tokens"], 0);
     assert_eq!(body["usage"]["output_tokens"], 3);
 
     let requests = captured.requests.lock().expect("captured requests");
@@ -13890,6 +13890,72 @@ async fn kiro_non_stream_policy_refusal_falls_back_to_configured_model() {
     assert_eq!(diagnostics["kiro_policy_fallback"]["result"], "succeeded");
     assert_eq!(diagnostics["kiro_policy_fallback"]["source_model"], "claude-opus-5");
     assert_eq!(diagnostics["kiro_policy_fallback"]["target_model"], "claude-opus-4-6");
+}
+
+#[tokio::test]
+async fn kiro_policy_fallback_preserves_local_rpm_limit_and_bedrock_error_branding() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream_base = spawn_fake_kiro_refusal_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", &upstream_base);
+    std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &upstream_base);
+
+    let mut route = static_kiro_route();
+    route.policy_fallback_enabled = true;
+    route.policy_fallback_model = "claude-opus-4-6".to_string();
+    route.account_request_rpm_limit = 1;
+    let store = Arc::new(RecordingControlStore::default());
+    let route_store: Arc<dyn ProviderRouteStore> = Arc::new(StaticRouteStore {
+        codex_route: codex_route_for_account("codex-a", "upstream-token"),
+        kiro_route: route,
+    });
+    let mut state = super::ProviderState::new(store.clone(), route_store);
+    let gate = crate::moderation::ModerationGate::new(store.clone());
+    gate.reload().await.expect("load moderation gate");
+    state.set_moderation_gate(gate);
+
+    let response = super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header("x-api-key", "valid-secret")
+            .header("x-session-id", "f09f45bf-c5ad-4d8b-9e6d-e64fcba90b26")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{
+                    "model": "claude-opus-5",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "hello"}]
+                }"#,
+            ))
+            .expect("request"),
+    )
+    .await;
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
+
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(response.headers().get(header::RETRY_AFTER).is_some());
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    let body = String::from_utf8(body.to_vec()).expect("utf8 response body");
+    assert!(body.contains("Rate limit exceeded."), "body: {body}");
+    assert!(!body.to_ascii_lowercase().contains("kiro"), "body: {body}");
+
+    let events = store.usage_events.lock().expect("usage events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].status_code, 429);
+    let diagnostics = events[0]
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+        .expect("routing diagnostics");
+    assert_eq!(diagnostics["kiro_policy_fallback"]["failure_status"], 429);
 }
 
 #[tokio::test]

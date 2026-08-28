@@ -53,8 +53,8 @@ use super::{
     kiro_capabilities::{resolve_kiro_runtime_capabilities, resolve_kiro_runtime_features},
     kiro_error::{
         kiro_conversion_error_response, kiro_json_error, kiro_upstream_error_response,
-        KiroRouteFailure, KiroRouteFailureKind, AWS_BEDROCK_ALL_ACCOUNTS_COOLING_DOWN_MESSAGE,
-        AWS_BEDROCK_ROUTE_SELECTION_FAILED_MESSAGE,
+        rebrand_kiro_for_user, KiroRouteFailure, KiroRouteFailureKind,
+        AWS_BEDROCK_ALL_ACCOUNTS_COOLING_DOWN_MESSAGE, AWS_BEDROCK_ROUTE_SELECTION_FAILED_MESSAGE,
     },
     kiro_media::{resolve_kiro_remote_media_sources, strip_kiro_remote_media_sources},
     kiro_model::{
@@ -2786,7 +2786,7 @@ fn record_kiro_auth_refresh_failure_diagnostics(
             "aws_bedrock_auth_refresh_failure": {
                 "account_name": &route.account_name,
                 "egress": kiro_refresh::refresh_egress_diagnostic(route),
-                "reason": super::summarize_error_bytes(&failure.body),
+                "reason": rebrand_kiro_for_user(&super::summarize_error_bytes(&failure.body)),
                 "retry_after_ms": retry_after.as_millis().min(u128::from(u64::MAX)) as u64,
             }
         })
