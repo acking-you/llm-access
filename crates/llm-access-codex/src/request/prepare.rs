@@ -21,11 +21,11 @@ use super::{
     extract_non_empty_string,
     last_message::extract_last_message_content_from_value,
     native_responses::{
-        apply_codex_model_transport_profile, normalize_native_responses_request,
-        set_codex_default_instructions, strip_responses_input_item_namespaces,
-        validate_native_responses_contract, validate_native_responses_request,
-        validate_responses_context_window, validate_responses_media_urls,
-        validate_responses_websocket_request,
+        align_responses_lite_prefix_item_ids, apply_codex_model_transport_profile,
+        normalize_native_responses_request, set_codex_default_instructions,
+        strip_responses_input_item_namespaces, validate_native_responses_contract,
+        validate_native_responses_request, validate_responses_context_window,
+        validate_responses_media_urls, validate_responses_websocket_request,
     },
     normalization::{
         filter_responses_request_fields, normalize_codex_public_model, normalize_responses_request,
@@ -50,6 +50,36 @@ use crate::{
     types::{GatewayResponseAdapter, PreparedGatewayRequest},
 };
 const DEFAULT_PREPARE_CLIENT_VERSION: &str = "0.149.0";
+
+/// Align generated Responses Lite prefix IDs after the gateway has resolved
+/// the same upstream thread identity used for CPA session affinity.
+pub fn align_responses_lite_prefix_ids(prepared: &mut PreparedGatewayRequest) -> bool {
+    if !prepared.use_responses_lite {
+        return false;
+    }
+    let Some(thread_id) = prepared
+        .thread_anchor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    let Ok(mut value) = serde_json::from_slice::<Value>(&prepared.request_body) else {
+        return false;
+    };
+    let Some(root) = value.as_object_mut() else {
+        return false;
+    };
+    if !align_responses_lite_prefix_item_ids(root, thread_id) {
+        return false;
+    }
+    let Ok(request_body) = serde_json::to_vec(&value) else {
+        return false;
+    };
+    prepared.request_body = request_body.into();
+    true
+}
 
 /// Return the number of text characters contained in a prompt-like JSON
 /// value. Character count is intentionally used here instead of tokenizing;

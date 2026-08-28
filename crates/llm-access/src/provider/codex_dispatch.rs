@@ -20,8 +20,8 @@ use llm_access_codex::{
         AnthropicStreamMetadata,
     },
     request::{
-        align_responses_store_with_upstream, apply_codex_fast_policy, apply_cpa_request_identity,
-        apply_gpt53_codex_spark_mapping,
+        align_responses_lite_prefix_ids, align_responses_store_with_upstream,
+        apply_codex_fast_policy, apply_cpa_request_identity, apply_gpt53_codex_spark_mapping,
         extract_last_message_content as extract_codex_last_message_content,
         force_account_installation_id, is_codex_usage_pre_subtraction_candidate,
         prepare_gateway_request_from_bytes_with_policy, CodexRequestPolicy,
@@ -825,6 +825,10 @@ pub async fn dispatch_codex_proxy(
                 return codex_surface_error_response(&gateway_path, err.status, &err.message);
             },
         };
+        // Store alignment strips provider-specific item ids for non-Azure
+        // routes. Rebuild the Responses Lite prefix ids afterwards so the
+        // request still matches Codex's deterministic prompt identity.
+        align_responses_lite_prefix_ids(&mut prepared);
         if let Err(err) =
             force_account_installation_id(&mut prepared, &request_headers, &route.installation_id)
         {

@@ -16,10 +16,10 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use llm_access_codex::{
     request::{
-        apply_cpa_execution_request_identity, extract_last_message_content,
-        force_account_installation_id, is_codex_usage_pre_subtraction_candidate,
-        prepare_responses_websocket_request, resolve_codex_session,
-        validate_codex_identity_headers, CodexRequestPolicy,
+        align_responses_lite_prefix_ids, apply_cpa_execution_request_identity,
+        extract_last_message_content, force_account_installation_id,
+        is_codex_usage_pre_subtraction_candidate, prepare_responses_websocket_request,
+        resolve_codex_session, validate_codex_identity_headers, CodexRequestPolicy,
     },
     response::{extract_usage_from_bytes, subtract_openai_usage_in_value},
     types::{CodexResolvedSessionSource, GatewayResponseAdapter, PreparedGatewayRequest},
@@ -733,6 +733,7 @@ async fn relay_websocket(
                             .await;
                         return;
                     }
+                    align_responses_lite_prefix_ids(&mut prepared);
                     let websocket_affinity_id = build_codex_affinity_id(
                         &key.key_id,
                         prepared.resolved_session_id.as_deref(),
@@ -1077,6 +1078,7 @@ async fn relay_websocket(
                                     continue;
                                 }
                             }
+                            align_responses_lite_prefix_ids(&mut prepared);
                             if let Err(error) =
                                 force_account_installation_id(
                                     &mut prepared,
@@ -1909,6 +1911,7 @@ mod tests {
                     "role": "user",
                     "content": [{"type": "input_text", "text": "hello"}]
                 }],
+                "access_programs": {"cyber": "daybreak_blue"},
                 "client_metadata": {
                     "source": "test",
                     "ws_request_header_x_openai_internal_codex_responses_lite": "true"
@@ -1935,6 +1938,7 @@ mod tests {
                 "true"
             );
             assert_eq!(enabled["client_metadata"]["source"], "test");
+            assert_eq!(enabled["access_programs"], json!({"cyber": "daybreak_blue"}));
 
             let (disabled, use_responses_lite) =
                 validate_client_frame(&frame, true, "0.146.0", false)
@@ -1945,6 +1949,7 @@ mod tests {
                 .get("ws_request_header_x_openai_internal_codex_responses_lite")
                 .is_none());
             assert_eq!(disabled["client_metadata"]["source"], "test");
+            assert_eq!(disabled["access_programs"], json!({"cyber": "daybreak_blue"}));
             assert!(disabled["input"]
                 .as_array()
                 .is_some_and(|input| input.iter().all(|item| item["type"] != "additional_tools")));

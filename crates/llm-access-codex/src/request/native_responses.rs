@@ -3,6 +3,7 @@
 
 
 use serde_json::{json, Map, Value};
+use uuid::Uuid;
 
 use super::{
     normalize_reasoning_effort, tools::normalize_strict_output_format,
@@ -248,6 +249,65 @@ fn prepend_responses_lite_prefix(
     Ok(())
 }
 
+/// Give the generated Responses Lite prefix items the same deterministic IDs
+/// as the Codex client. The namespace is derived from the upstream thread
+/// identity, while each suffix is derived from the visible item payload.
+pub(super) fn align_responses_lite_prefix_item_ids(
+    root: &mut Map<String, Value>,
+    thread_id: &str,
+) -> bool {
+    let thread_id = thread_id.trim();
+    if thread_id.is_empty() {
+        return false;
+    }
+    let Some(input) = root.get_mut("input").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let Some(tools) = input
+        .first()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
+        .and_then(|item| item.get("tools"))
+    else {
+        return false;
+    };
+    let Ok(tools_payload) = serde_json::to_vec(tools) else {
+        return false;
+    };
+    let prefix_namespace = Uuid::new_v5(&Uuid::NAMESPACE_OID, thread_id.as_bytes());
+    let tools_id = format!("at_{}", Uuid::new_v5(&prefix_namespace, &tools_payload));
+    let mut changed = false;
+    if input[0].get("id").and_then(Value::as_str) != Some(tools_id.as_str()) {
+        input[0]
+            .as_object_mut()
+            .expect("additional_tools is an object")
+            .insert("id".to_string(), Value::String(tools_id));
+        changed = true;
+    }
+
+    let instruction_text = input.get(1).and_then(|item| {
+        if !is_responses_lite_instruction_item(item) {
+            return None;
+        }
+        item.get("content")
+            .and_then(Value::as_array)
+            .and_then(|content| content.first())
+            .and_then(|content| content.get("text"))
+            .and_then(Value::as_str)
+    });
+    if let Some(instruction_text) = instruction_text {
+        let instruction_id =
+            format!("msg_{}", Uuid::new_v5(&prefix_namespace, instruction_text.as_bytes()));
+        if input[1].get("id").and_then(Value::as_str) != Some(instruction_id.as_str()) {
+            input[1]
+                .as_object_mut()
+                .expect("Responses Lite instruction is an object")
+                .insert("id".to_string(), Value::String(instruction_id));
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn take_responses_lite_instructions(
     root: &mut Map<String, Value>,
 ) -> CodexGatewayResult<Option<String>> {
@@ -468,6 +528,7 @@ pub fn validate_native_responses_contract(
             "prompt_cache_key",
             "text",
             "client_metadata",
+            "access_programs",
             "max_output_tokens", // OpenAI compatibility; stripped before upstream dispatch.
         ],
         "/v1/responses/compact" => &[
@@ -480,6 +541,7 @@ pub fn validate_native_responses_contract(
             "service_tier",
             "prompt_cache_key",
             "text",
+            "access_programs",
         ],
         _ => return Ok(()),
     };
@@ -575,6 +637,7 @@ pub fn validate_responses_websocket_request(
         "text",
         "generate",
         "client_metadata",
+        "access_programs",
     ];
     let mut unknown = root
         .keys()
@@ -867,6 +930,7 @@ fn retain_native_compact_fields(root: &mut Map<String, Value>) {
                 | "prompt_cache_key"
                 | "text"
                 | "stream_options"
+                | "access_programs"
         )
     });
 }

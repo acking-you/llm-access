@@ -47,8 +47,8 @@ pub use policy::{
     align_responses_store_with_upstream, apply_codex_fast_policy, apply_gpt53_codex_spark_mapping,
 };
 pub use prepare::{
-    is_codex_usage_pre_subtraction_candidate, prepare_gateway_request_from_bytes,
-    prepare_gateway_request_from_bytes_for_client_version,
+    align_responses_lite_prefix_ids, is_codex_usage_pre_subtraction_candidate,
+    prepare_gateway_request_from_bytes, prepare_gateway_request_from_bytes_for_client_version,
     prepare_gateway_request_from_bytes_with_policy, prepare_responses_websocket_request,
     CodexRequestPolicy,
 };
@@ -105,7 +105,8 @@ mod tests {
             apply_gpt53_codex_spark_mapping,
         },
         prepare::{
-            prepare_gateway_request, prepare_gateway_request_from_bytes_for_client_version,
+            align_responses_lite_prefix_ids, prepare_gateway_request,
+            prepare_gateway_request_from_bytes_for_client_version,
             prepare_gateway_request_from_bytes_with_policy, CodexRequestPolicy,
         },
     };
@@ -503,6 +504,76 @@ mod tests {
         assert_eq!(upstream["input"][2]["type"], "message");
         assert_eq!(upstream["input"][2]["role"], "user");
         assert_eq!(upstream["input"][2]["content"][0]["text"], "hello sol shorthand");
+    }
+
+    #[tokio::test]
+    async fn native_responses_lite_keeps_access_programs_and_aligns_prefix_ids() {
+        let headers = axum::http::HeaderMap::new();
+        let body = Body::from(
+            r#"{"model":"gpt-5.6-sol","input":"hello","prompt_cache_key":"thread-1","access_programs":{"cyber":"daybreak_blue"}}"#,
+        );
+
+        let mut prepared = prepare_gateway_request(
+            "/v1/responses",
+            "",
+            axum::http::Method::POST,
+            &headers,
+            body,
+            1024 * 1024,
+        )
+        .await
+        .expect("Responses Lite request should keep access programs");
+        assert!(prepared.use_responses_lite);
+        let before: serde_json::Value =
+            serde_json::from_slice(&prepared.request_body).expect("normalized body json");
+        assert_eq!(before["access_programs"], json!({"cyber": "daybreak_blue"}));
+        assert!(before["input"][0].get("id").is_none());
+        assert!(before["input"][1].get("id").is_none());
+
+        prepared.thread_anchor = Some("thread-1".to_string());
+        assert!(align_responses_lite_prefix_ids(&mut prepared));
+        let aligned: serde_json::Value =
+            serde_json::from_slice(&prepared.request_body).expect("aligned body json");
+        let additional_tools_id = aligned["input"][0]["id"]
+            .as_str()
+            .expect("additional tools id")
+            .to_string();
+        let instructions_id = aligned["input"][1]["id"]
+            .as_str()
+            .expect("instructions id")
+            .to_string();
+        assert!(additional_tools_id.starts_with("at_"));
+        assert!(instructions_id.starts_with("msg_"));
+        assert_eq!(aligned["access_programs"], before["access_programs"]);
+        let stripped =
+            align_responses_store_with_upstream(&prepared, "https://chatgpt.com/backend-api/codex")
+                .expect("route-specific store alignment should succeed");
+        let stripped_body: serde_json::Value =
+            serde_json::from_slice(&stripped.request_body).expect("store-aligned body json");
+        assert!(stripped_body["input"][0].get("id").is_none());
+        assert!(stripped_body["input"][1].get("id").is_none());
+        prepared = stripped;
+        assert!(align_responses_lite_prefix_ids(&mut prepared));
+        assert!(!align_responses_lite_prefix_ids(&mut prepared));
+
+        let mut repeated = prepare_gateway_request(
+            "/v1/responses",
+            "",
+            axum::http::Method::POST,
+            &headers,
+            Body::from(
+                r#"{"model":"gpt-5.6-sol","input":"hello","prompt_cache_key":"thread-1","access_programs":{"cyber":"daybreak_blue"}}"#,
+            ),
+            1024 * 1024,
+        )
+        .await
+        .expect("repeated Responses Lite request should normalize");
+        repeated.thread_anchor = Some("thread-1".to_string());
+        assert!(align_responses_lite_prefix_ids(&mut repeated));
+        let repeated_body: serde_json::Value =
+            serde_json::from_slice(&repeated.request_body).expect("repeated body json");
+        assert_eq!(repeated_body["input"][0]["id"], additional_tools_id);
+        assert_eq!(repeated_body["input"][1]["id"], instructions_id);
     }
 
     #[tokio::test]

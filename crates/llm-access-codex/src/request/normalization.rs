@@ -145,6 +145,7 @@ pub fn filter_responses_request_fields(path: &str, root: &mut Map<String, Value>
                 | "text"
                 | "stream_options"
                 | "client_metadata"
+                | "access_programs"
         ),
         "/v1/responses/compact" => matches!(
             key.as_str(),
@@ -158,6 +159,7 @@ pub fn filter_responses_request_fields(path: &str, root: &mut Map<String, Value>
                 | "prompt_cache_key"
                 | "text"
                 | "stream_options"
+                | "access_programs"
         ),
         _ => true,
     });
