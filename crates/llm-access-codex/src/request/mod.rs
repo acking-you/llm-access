@@ -507,7 +507,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_responses_lite_keeps_access_programs_and_aligns_prefix_ids() {
+    async fn native_responses_lite_forces_default_access_program_and_aligns_prefix_ids() {
         let headers = axum::http::HeaderMap::new();
         let body = Body::from(
             r#"{"model":"gpt-5.6-sol","input":"hello","prompt_cache_key":"thread-1","access_programs":{"cyber":"daybreak_blue"}}"#,
@@ -526,7 +526,7 @@ mod tests {
         assert!(prepared.use_responses_lite);
         let before: serde_json::Value =
             serde_json::from_slice(&prepared.request_body).expect("normalized body json");
-        assert_eq!(before["access_programs"], json!({"cyber": "daybreak_blue"}));
+        assert_eq!(before["access_programs"], json!({"cyber": "standard"}));
         assert!(before["input"][0].get("id").is_none());
         assert!(before["input"][1].get("id").is_none());
 
@@ -544,7 +544,7 @@ mod tests {
             .to_string();
         assert!(additional_tools_id.starts_with("at_"));
         assert!(instructions_id.starts_with("msg_"));
-        assert_eq!(aligned["access_programs"], before["access_programs"]);
+        assert_eq!(aligned["access_programs"], json!({"cyber": "standard"}));
         let stripped =
             align_responses_store_with_upstream(&prepared, "https://chatgpt.com/backend-api/codex")
                 .expect("route-specific store alignment should succeed");
@@ -562,7 +562,7 @@ mod tests {
             axum::http::Method::POST,
             &headers,
             Body::from(
-                r#"{"model":"gpt-5.6-sol","input":"hello","prompt_cache_key":"thread-1","access_programs":{"cyber":"daybreak_blue"}}"#,
+                r#"{"model":"gpt-5.6-sol","input":"hello","prompt_cache_key":"thread-1","access_programs":{"cyber":"daybreak_red"}}"#,
             ),
             1024 * 1024,
         )
@@ -579,7 +579,9 @@ mod tests {
     #[tokio::test]
     async fn native_responses_compact_expands_string_input() {
         let headers = axum::http::HeaderMap::new();
-        let body = Body::from(r#"{"model":"gpt-5.5","input":"compact shorthand"}"#);
+        let body = Body::from(
+            r#"{"model":"gpt-5.5","input":"compact shorthand","access_programs":{"cyber":"daybreak_red"}}"#,
+        );
 
         let prepared = prepare_gateway_request(
             "/v1/responses/compact",
@@ -599,6 +601,7 @@ mod tests {
         assert_eq!(upstream["input"][0]["role"], "user");
         assert_eq!(upstream["input"][0]["content"][0]["type"], "input_text");
         assert_eq!(upstream["input"][0]["content"][0]["text"], "compact shorthand");
+        assert_eq!(upstream["access_programs"], json!({"cyber": "standard"}));
     }
 
     #[tokio::test]

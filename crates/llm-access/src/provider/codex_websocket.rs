@@ -1938,7 +1938,7 @@ mod tests {
                 "true"
             );
             assert_eq!(enabled["client_metadata"]["source"], "test");
-            assert_eq!(enabled["access_programs"], json!({"cyber": "daybreak_blue"}));
+            assert_eq!(enabled["access_programs"], json!({"cyber": "standard"}));
 
             let (disabled, use_responses_lite) =
                 validate_client_frame(&frame, true, "0.146.0", false)
@@ -1949,7 +1949,7 @@ mod tests {
                 .get("ws_request_header_x_openai_internal_codex_responses_lite")
                 .is_none());
             assert_eq!(disabled["client_metadata"]["source"], "test");
-            assert_eq!(disabled["access_programs"], json!({"cyber": "daybreak_blue"}));
+            assert_eq!(disabled["access_programs"], json!({"cyber": "standard"}));
             assert!(disabled["input"]
                 .as_array()
                 .is_some_and(|input| input.iter().all(|item| item["type"] != "additional_tools")));

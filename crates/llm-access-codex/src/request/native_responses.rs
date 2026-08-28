@@ -17,6 +17,18 @@ use crate::{
         CodexModelTransportProfile,
     },
 };
+
+const DEFAULT_CODEX_ACCESS_PROGRAM: &str = "standard";
+
+/// Keep access selection server-owned for every Codex request surface.
+///
+/// The upstream field is part of the wire contract, but callers must not be
+/// able to select an alternate treatment. Always replacing the complete value
+/// also handles malformed or otherwise unexpected client input safely.
+pub fn force_default_access_programs(root: &mut Map<String, Value>) {
+    root.insert("access_programs".to_string(), json!({"cyber": DEFAULT_CODEX_ACCESS_PROGRAM}));
+}
+
 /// Set the native Codex instructions used by the upstream model preset.
 ///
 /// The upstream Codex client resolves this text from model metadata rather than
@@ -489,6 +501,7 @@ pub fn normalize_native_responses_request(
     path: &str,
     root: &mut Map<String, Value>,
 ) -> CodexGatewayResult<()> {
+    force_default_access_programs(root);
     normalize_native_responses_string_input(root);
     normalize_native_responses_text_format(root)?;
     if path == "/v1/responses" {
