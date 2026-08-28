@@ -200,6 +200,11 @@ pub const DEFAULT_CODEX_WEIGHT_PLUS: u64 = 10;
 pub const DEFAULT_CODEX_WEIGHT_PRO5X: u64 = 50;
 /// Default weighted auto-routing multiplier for Pro 20x Codex accounts.
 pub const DEFAULT_CODEX_WEIGHT_PRO20X: u64 = 200;
+/// Whether eligible Codex usage responses subtract the managed prompt
+/// allowance.
+pub const DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_ENABLED: bool = true;
+/// Default managed Codex prompt allowance exposed to downstream OpenAI usage.
+pub const DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_TOKENS: u64 = 3_560;
 /// Whether Codex account affinity is enabled by default.
 pub const DEFAULT_CODEX_SESSION_AFFINITY_ENABLED: bool = true;
 /// Default in-process Codex account affinity LRU capacity.

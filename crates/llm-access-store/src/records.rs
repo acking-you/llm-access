@@ -314,6 +314,12 @@ pub struct RuntimeConfigRecord {
     /// In-process dispatch replica budget in bytes.
     #[serde(default = "default_dispatch_cache_max_bytes_i64")]
     pub dispatch_cache_max_bytes: i64,
+    /// Whether eligible Codex usage responses subtract the prompt allowance.
+    #[serde(default = "default_codex_usage_pre_subtraction_enabled")]
+    pub codex_usage_pre_subtraction_enabled: bool,
+    /// Number of input tokens to subtract from eligible Codex usage responses.
+    #[serde(default = "default_codex_usage_pre_subtraction_tokens_i64")]
+    pub codex_usage_pre_subtraction_tokens: i64,
     /// Update timestamp in Unix milliseconds.
     pub updated_at_ms: i64,
 }
@@ -413,6 +419,14 @@ fn default_kiro_auth_refresh_per_proxy_max_concurrency_i64() -> i64 {
 
 fn default_dispatch_cache_max_bytes_i64() -> i64 {
     core_store::DEFAULT_DISPATCH_CACHE_MAX_BYTES as i64
+}
+
+fn default_codex_usage_pre_subtraction_enabled() -> bool {
+    core_store::DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_ENABLED
+}
+
+fn default_codex_usage_pre_subtraction_tokens_i64() -> i64 {
+    core_store::DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_TOKENS as i64
 }
 
 fn default_kiro_cache_snapshot_enabled() -> bool {
@@ -584,6 +598,8 @@ impl Default for RuntimeConfigRecord {
             kiro_thinking_guard_refusal_response_en:
                 core_store::default_kiro_thinking_guard_refusal_response_en(),
             dispatch_cache_max_bytes: default_dispatch_cache_max_bytes_i64(),
+            codex_usage_pre_subtraction_enabled: default_codex_usage_pre_subtraction_enabled(),
+            codex_usage_pre_subtraction_tokens: default_codex_usage_pre_subtraction_tokens_i64(),
             updated_at_ms: now_ms(),
         }
     }
@@ -688,6 +704,9 @@ impl RuntimeConfigRecord {
                 .kiro_thinking_guard_refusal_response_en
                 .clone(),
             dispatch_cache_max_bytes: self.dispatch_cache_max_bytes.max(0) as u64,
+            codex_usage_pre_subtraction_enabled: self.codex_usage_pre_subtraction_enabled,
+            codex_usage_pre_subtraction_tokens: self.codex_usage_pre_subtraction_tokens.max(0)
+                as u64,
         }
     }
 
@@ -787,6 +806,8 @@ impl RuntimeConfigRecord {
         self.kiro_thinking_guard_refusal_response_en =
             config.kiro_thinking_guard_refusal_response_en.clone();
         self.dispatch_cache_max_bytes = config.dispatch_cache_max_bytes as i64;
+        self.codex_usage_pre_subtraction_enabled = config.codex_usage_pre_subtraction_enabled;
+        self.codex_usage_pre_subtraction_tokens = config.codex_usage_pre_subtraction_tokens as i64;
         self.updated_at_ms = now_ms();
     }
 }

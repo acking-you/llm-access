@@ -97,6 +97,17 @@ const FIELD_METADATA: Record<string, FieldMetadata> = {
     max: 1024 * 1024 * 1024,
     step: 1024 * 1024,
   },
+  codex_usage_pre_subtraction_enabled: {
+    label: "Codex Usage 预减",
+    description: "仅当请求没有系统提示词，或用户提示词长度与内置 Codex 提示词相差悬殊时，从标准 OpenAI usage 的输入与总 Token 中预减。不会改变发往上游的提示词。",
+  },
+  codex_usage_pre_subtraction_tokens: {
+    label: "Codex Usage 预减 Token 数",
+    description: "符合条件的 Codex 请求默认预减 3560；只影响下游看到的标准 OpenAI usage，Usage 日志仍保留真实输入 Token。",
+    min: 0,
+    max: 1_000_000,
+    step: 1,
+  },
 };
 
 const SECTIONS: Record<SectionKey, { title: string }> = {

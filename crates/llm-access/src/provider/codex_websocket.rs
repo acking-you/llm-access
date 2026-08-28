@@ -17,10 +17,11 @@ use futures_util::{SinkExt, StreamExt};
 use llm_access_codex::{
     request::{
         apply_cpa_execution_request_identity, extract_last_message_content,
-        force_account_installation_id, prepare_responses_websocket_request, resolve_codex_session,
+        force_account_installation_id, is_codex_usage_pre_subtraction_candidate,
+        prepare_responses_websocket_request, resolve_codex_session,
         validate_codex_identity_headers, CodexRequestPolicy,
     },
-    response::extract_usage_from_bytes,
+    response::{extract_usage_from_bytes, subtract_openai_usage_in_value},
     types::{CodexResolvedSessionSource, GatewayResponseAdapter, PreparedGatewayRequest},
 };
 use llm_access_core::store::{
@@ -309,6 +310,8 @@ pub async fn codex_websocket_entry(
                 auth,
                 responses_protocol,
                 runtime_config.client_version,
+                runtime_config.usage_pre_subtraction_enabled,
+                runtime_config.usage_pre_subtraction_tokens,
                 route,
                 rpm_limiter,
                 key,
@@ -625,6 +628,8 @@ async fn relay_websocket(
     mut auth: CodexAuthSnapshot,
     responses_protocol: bool,
     client_version: String,
+    usage_pre_subtraction_enabled: bool,
+    usage_pre_subtraction_tokens: u64,
     mut route: ProviderCodexRoute,
     rpm_limiter: Arc<RpmLimiter>,
     key: AuthenticatedKey,
@@ -687,6 +692,25 @@ async fn relay_websocket(
                     )
                     .await
                     .with_request_body(&body, 0);
+                    if usage_pre_subtraction_enabled
+                        && usage_pre_subtraction_tokens > 0
+                        && is_codex_usage_pre_subtraction_candidate(
+                            "/v1/responses",
+                            text.as_bytes(),
+                            value.get("model").and_then(Value::as_str),
+                        )
+                    {
+                        merge_routing_diagnostics_json(
+                            &mut meta,
+                            &json!({
+                                "codex_usage_pre_subtraction": {
+                                    "eligible": true,
+                                    "configured_tokens": usage_pre_subtraction_tokens,
+                                }
+                            })
+                            .to_string(),
+                        );
+                    }
                     meta.last_message_content = extract_last_message_content(&body).ok().flatten();
                     let mut prepared = websocket_prepared_request(
                         &value,
@@ -1011,6 +1035,25 @@ async fn relay_websocket(
                             )
                             .await
                             .with_request_body(&body, 0);
+                            if usage_pre_subtraction_enabled
+                                && usage_pre_subtraction_tokens > 0
+                                && is_codex_usage_pre_subtraction_candidate(
+                                    "/v1/responses",
+                                    text.as_bytes(),
+                                    value.get("model").and_then(Value::as_str),
+                                )
+                            {
+                                merge_routing_diagnostics_json(
+                                    &mut meta,
+                                    &json!({
+                                        "codex_usage_pre_subtraction": {
+                                            "eligible": true,
+                                            "configured_tokens": usage_pre_subtraction_tokens,
+                                        }
+                                    })
+                                    .to_string(),
+                                );
+                            }
                             meta.last_message_content =
                                 extract_last_message_content(&body).ok().flatten();
                             let mut prepared = websocket_prepared_request(
@@ -1155,12 +1198,27 @@ async fn relay_websocket(
                                 )
                             })
                         });
-                        let outbound_text = review_id
+                        let outbound_text = adjust_websocket_usage_text(
+                            text.as_str(),
+                            terminal.is_some(),
+                            usage_pre_subtraction_tokens_from_meta(
+                                pending_usage.as_ref().map(|pending| &pending.meta),
+                            ),
+                        )
+                        .and_then(|text| {
+                            review_id
+                                .as_deref()
+                                .and_then(|review_id| append_websocket_review_id(&text, review_id))
+                                .or(Some(text))
+                        })
+                        .unwrap_or_else(|| {
+                            review_id
                             .as_deref()
                             .and_then(|review_id| {
                                 append_websocket_review_id(text.as_str(), review_id)
                             })
-                            .unwrap_or_else(|| text.to_string());
+                            .unwrap_or_else(|| text.to_string())
+                        });
                         if terminal.is_some() {
                             response_in_flight = false;
                         }
@@ -1545,6 +1603,25 @@ fn append_websocket_review_id(text: &str, review_id: &str) -> Option<String> {
     let message = value.pointer(pointer)?.as_str()?.trim();
     let replacement = format!("{message} Moderation review id: {review_id}.");
     *value.pointer_mut(pointer)? = Value::String(replacement);
+    serde_json::to_string(&value).ok()
+}
+
+fn usage_pre_subtraction_tokens_from_meta(meta: Option<&ProviderUsageMetadata>) -> u64 {
+    meta.and_then(|meta| meta.routing_diagnostics_json.as_deref())
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| value.get("codex_usage_pre_subtraction").cloned())
+        .and_then(|value| value.get("configured_tokens").and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
+fn adjust_websocket_usage_text(text: &str, terminal: bool, amount: u64) -> Option<String> {
+    if !terminal || amount == 0 {
+        return Some(text.to_string());
+    }
+    let mut value = serde_json::from_str::<Value>(text).ok()?;
+    if subtract_openai_usage_in_value(&mut value, amount) == 0 {
+        return Some(text.to_string());
+    }
     serde_json::to_string(&value).ok()
 }
 

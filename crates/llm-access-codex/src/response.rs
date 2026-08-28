@@ -46,6 +46,71 @@ fn maybe_apply_model_alias(
     value
 }
 
+fn subtract_usage_field(object: &mut Map<String, Value>, amount: u64) -> u64 {
+    let input_key = if object.contains_key("input_tokens") {
+        "input_tokens"
+    } else if object.contains_key("prompt_tokens") {
+        "prompt_tokens"
+    } else {
+        return 0;
+    };
+    let input = object.get(input_key).and_then(Value::as_u64).unwrap_or(0);
+    let subtracted = input.min(amount);
+    object.insert(input_key.to_string(), Value::from(input - subtracted));
+    if let Some(total) = object.get("total_tokens").and_then(Value::as_u64) {
+        object.insert("total_tokens".to_string(), Value::from(total.saturating_sub(subtracted)));
+    }
+    for details_key in ["input_tokens_details", "prompt_tokens_details"] {
+        if let Some(details) = object.get_mut(details_key).and_then(Value::as_object_mut) {
+            if let Some(cached) = details.get("cached_tokens").and_then(Value::as_u64) {
+                details.insert(
+                    "cached_tokens".to_string(),
+                    Value::from(cached.min(input - subtracted)),
+                );
+            }
+        }
+    }
+    subtracted
+}
+
+/// Subtract a fixed allowance from a client-visible OpenAI usage object.
+/// Raw usage used for internal accounting is never changed. The function
+/// accepts a complete response or an SSE event and returns the amount applied.
+pub fn subtract_openai_usage_in_value(value: &mut Value, amount: u64) -> u64 {
+    match value {
+        Value::Object(object) => {
+            let mut applied = object
+                .get_mut("usage")
+                .and_then(Value::as_object_mut)
+                .map(|usage| subtract_usage_field(usage, amount))
+                .unwrap_or(0);
+            for (key, child) in object.iter_mut() {
+                if key != "usage" {
+                    applied = applied.saturating_add(subtract_openai_usage_in_value(child, amount));
+                }
+            }
+            applied
+        },
+        Value::Array(items) => items
+            .iter_mut()
+            .map(|item| subtract_openai_usage_in_value(item, amount))
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// Whether an SSE event is the terminal response event carrying final usage.
+pub fn is_terminal_usage_event(event: &SseEvent) -> bool {
+    serde_json::from_str::<Value>(&event.data)
+        .ok()
+        .is_some_and(|value| {
+            matches!(
+                value.get("type").and_then(Value::as_str),
+                Some("response.completed" | "response.incomplete")
+            )
+        })
+}
+
 /// Flatten text-like content fragments from a responses payload.
 fn map_response_content_text(content: &Value, out: &mut String) {
     match content {
@@ -1668,5 +1733,59 @@ mod sse_usage_collector_tests {
         });
 
         assert!(!collector.completed_cleanly());
+    }
+}
+
+#[cfg(test)]
+mod usage_adjustment_tests {
+    use eventsource_stream::Event;
+    use serde_json::json;
+
+    use super::{is_terminal_usage_event, subtract_openai_usage_in_value};
+
+    #[test]
+    fn subtracts_input_and_total_without_changing_output() {
+        let mut value = json!({
+            "usage": {
+                "input_tokens": 5000,
+                "input_tokens_details": {"cached_tokens": 4500},
+                "output_tokens": 12,
+                "total_tokens": 5012
+            }
+        });
+        assert_eq!(subtract_openai_usage_in_value(&mut value, 3560), 3560);
+        assert_eq!(value["usage"]["input_tokens"], json!(1440));
+        assert_eq!(value["usage"]["total_tokens"], json!(1452));
+        assert_eq!(value["usage"]["output_tokens"], json!(12));
+        assert_eq!(value["usage"]["input_tokens_details"]["cached_tokens"], json!(1440));
+    }
+
+    #[test]
+    fn subtracts_chat_prompt_tokens_without_leaving_invalid_cache_details() {
+        let mut value = json!({
+            "usage": {
+                "prompt_tokens": 8,
+                "prompt_tokens_details": {"cached_tokens": 10},
+                "completion_tokens": 2,
+                "total_tokens": 10
+            }
+        });
+        assert_eq!(subtract_openai_usage_in_value(&mut value, 3560), 8);
+        assert_eq!(value["usage"]["prompt_tokens"], json!(0));
+        assert_eq!(value["usage"]["total_tokens"], json!(2));
+        assert_eq!(value["usage"]["prompt_tokens_details"]["cached_tokens"], json!(0));
+    }
+
+    #[test]
+    fn terminal_usage_event_detection_is_lifecycle_specific() {
+        let event = Event {
+            event: "response.completed".to_string(),
+            data:
+                json!({"type": "response.completed", "response": {"usage": {"input_tokens": 10}}})
+                    .to_string(),
+            id: String::new(),
+            retry: None,
+        };
+        assert!(is_terminal_usage_event(&event));
     }
 }

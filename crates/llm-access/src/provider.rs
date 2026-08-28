@@ -163,6 +163,8 @@ struct CodexDispatchRuntimeConfig {
     client_version: String,
     account_attempt_limit: usize,
     max_request_body_bytes: usize,
+    usage_pre_subtraction_enabled: bool,
+    usage_pre_subtraction_tokens: u64,
     affinity: CodexAffinityRuntimeConfig,
 }
 

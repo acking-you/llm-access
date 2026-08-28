@@ -353,8 +353,11 @@ pub async fn record_codex_usage(
             captured_body_json(&meta.full_request_json).or_else(|| client_request_body_json.clone())
         })
         .flatten();
-    let routing_diagnostics_json =
-        codex_usage_routing_diagnostics(meta.routing_diagnostics_json.as_deref(), &usage);
+    let routing_diagnostics_json = codex_usage_routing_diagnostics(
+        meta.routing_diagnostics_json.as_deref(),
+        &usage,
+        configured_pre_subtraction_tokens(meta.routing_diagnostics_json.as_deref()),
+    );
     let event = UsageEvent {
         event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
         created_at_ms: now_millis(),
@@ -426,8 +429,12 @@ fn should_capture_request_details(
 fn codex_usage_routing_diagnostics(
     existing: Option<&str>,
     usage: &UsageBreakdown,
+    pre_subtraction_tokens: u64,
 ) -> Option<String> {
-    if usage.cache_write_input_tokens == 0 && usage.codex_rollout_budget_units.is_none() {
+    if usage.cache_write_input_tokens == 0
+        && usage.codex_rollout_budget_units.is_none()
+        && pre_subtraction_tokens == 0
+    {
         return existing.map(ToString::to_string);
     }
     let mut diagnostics = existing
@@ -445,8 +452,32 @@ fn codex_usage_routing_diagnostics(
     if let Some(units) = usage.codex_rollout_budget_units.as_ref() {
         codex_usage.insert("codex_rollout_budget_units".to_string(), Value::Number(units.clone()));
     }
+    if pre_subtraction_tokens > 0 {
+        codex_usage.insert(
+            "pre_subtraction_configured_tokens".to_string(),
+            Value::from(pre_subtraction_tokens),
+        );
+        codex_usage.insert(
+            "pre_subtraction_applied_tokens".to_string(),
+            Value::from(
+                pre_subtraction_tokens.min(
+                    usage
+                        .input_uncached_tokens
+                        .saturating_add(usage.input_cached_tokens),
+                ),
+            ),
+        );
+    }
     diagnostics.insert("codex_usage".to_string(), Value::Object(codex_usage));
     Some(Value::Object(diagnostics).to_string())
+}
+
+fn configured_pre_subtraction_tokens(existing: Option<&str>) -> u64 {
+    existing
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| value.get("codex_usage_pre_subtraction").cloned())
+        .and_then(|value| value.get("configured_tokens").and_then(Value::as_u64))
+        .unwrap_or(0)
 }
 
 fn non_empty_body_json(body: &[u8]) -> Option<String> {
@@ -477,6 +508,7 @@ mod tests {
         let diagnostics = codex_usage_routing_diagnostics(
             Some(r#"{"route":{"strategy":"affinity"},"codex_usage":{"source":"upstream"}}"#),
             &usage,
+            0,
         )
         .expect("diagnostics should be present");
         let diagnostics: Value = serde_json::from_str(&diagnostics).expect("valid diagnostics");

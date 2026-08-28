@@ -5215,6 +5215,17 @@ fn apply_runtime_config_update(
     validate_max("codex_weight_plus", codex_weight_plus, u64::MAX)?;
     validate_max("codex_weight_pro5x", codex_weight_pro5x, u64::MAX)?;
     validate_max("codex_weight_pro20x", codex_weight_pro20x, u64::MAX)?;
+    let codex_usage_pre_subtraction_enabled = request
+        .codex_usage_pre_subtraction_enabled
+        .unwrap_or(current.codex_usage_pre_subtraction_enabled);
+    let codex_usage_pre_subtraction_tokens = request
+        .codex_usage_pre_subtraction_tokens
+        .unwrap_or(current.codex_usage_pre_subtraction_tokens);
+    validate_max(
+        "codex_usage_pre_subtraction_tokens",
+        codex_usage_pre_subtraction_tokens,
+        1_000_000,
+    )?;
 
     let codex_session_affinity_enabled = request
         .codex_session_affinity_enabled
@@ -5636,6 +5647,8 @@ fn apply_runtime_config_update(
         codex_weight_plus,
         codex_weight_pro5x,
         codex_weight_pro20x,
+        codex_usage_pre_subtraction_enabled,
+        codex_usage_pre_subtraction_tokens,
         codex_session_affinity_enabled,
         codex_session_affinity_max_entries,
         codex_session_affinity_ttl_seconds,

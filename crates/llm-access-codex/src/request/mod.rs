@@ -47,7 +47,8 @@ pub use policy::{
     align_responses_store_with_upstream, apply_codex_fast_policy, apply_gpt53_codex_spark_mapping,
 };
 pub use prepare::{
-    prepare_gateway_request_from_bytes, prepare_gateway_request_from_bytes_for_client_version,
+    is_codex_usage_pre_subtraction_candidate, prepare_gateway_request_from_bytes,
+    prepare_gateway_request_from_bytes_for_client_version,
     prepare_gateway_request_from_bytes_with_policy, prepare_responses_websocket_request,
     CodexRequestPolicy,
 };
@@ -98,6 +99,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
+        is_codex_usage_pre_subtraction_candidate,
         policy::{
             align_responses_store_with_upstream, apply_codex_fast_policy,
             apply_gpt53_codex_spark_mapping,
@@ -3148,5 +3150,35 @@ mod tests {
 
         assert_eq!(prepared.upstream_path, "/v1/alpha/search");
         assert_eq!(upstream, body);
+    }
+
+    #[test]
+    fn usage_pre_subtraction_candidate_requires_missing_or_substantially_different_prompt() {
+        let missing = json!({"model": "gpt-5.5", "input": "hello"});
+        assert!(is_codex_usage_pre_subtraction_candidate(
+            "/v1/responses",
+            missing.to_string().as_bytes(),
+            Some("gpt-5.5"),
+        ));
+        assert!(is_codex_usage_pre_subtraction_candidate(
+            "/v1/responses",
+            missing.to_string().as_bytes(),
+            Some("unknown-codex-model"),
+        ));
+
+        let builtin = model_instructions("gpt-5.5");
+        let comparable = json!({"model": "gpt-5.5", "instructions": builtin});
+        assert!(!is_codex_usage_pre_subtraction_candidate(
+            "/v1/responses",
+            comparable.to_string().as_bytes(),
+            Some("gpt-5.5"),
+        ));
+
+        let short = json!({"model": "gpt-5.5", "instructions": "be concise"});
+        assert!(is_codex_usage_pre_subtraction_candidate(
+            "/v1/responses",
+            short.to_string().as_bytes(),
+            Some("gpt-5.5"),
+        ));
     }
 }

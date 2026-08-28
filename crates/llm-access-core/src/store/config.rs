@@ -15,7 +15,8 @@ use super::{
     DEFAULT_CODEX_STATUS_ACCOUNT_JITTER_MAX_SECONDS,
     DEFAULT_CODEX_STATUS_REFRESH_MAX_INTERVAL_SECONDS,
     DEFAULT_CODEX_STATUS_REFRESH_MIN_INTERVAL_SECONDS,
-    DEFAULT_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS, DEFAULT_CODEX_WEIGHT_FREE,
+    DEFAULT_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS, DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_ENABLED,
+    DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_TOKENS, DEFAULT_CODEX_WEIGHT_FREE,
     DEFAULT_CODEX_WEIGHT_PLUS, DEFAULT_CODEX_WEIGHT_PRO20X, DEFAULT_CODEX_WEIGHT_PRO5X,
     DEFAULT_DISPATCH_CACHE_MAX_BYTES, DEFAULT_DUCKDB_USAGE_CHECKPOINT_THRESHOLD_MIB,
     DEFAULT_DUCKDB_USAGE_MEMORY_LIMIT_MIB, DEFAULT_KIRO_AUTH_REFRESH_MAX_CONCURRENCY,
@@ -67,6 +68,12 @@ pub struct AdminRuntimeConfig {
     pub codex_weight_pro5x: u64,
     /// Weight multiplier applied to Pro 20x Codex accounts during auto routing.
     pub codex_weight_pro20x: u64,
+    /// Whether eligible Codex usage responses use the prompt allowance.
+    #[serde(default = "default_codex_usage_pre_subtraction_enabled")]
+    pub codex_usage_pre_subtraction_enabled: bool,
+    /// Number of input tokens to subtract from eligible Codex usage responses.
+    #[serde(default = "default_codex_usage_pre_subtraction_tokens")]
+    pub codex_usage_pre_subtraction_tokens: u64,
     /// Whether Codex account affinity is enabled.
     pub codex_session_affinity_enabled: bool,
     /// In-process Codex account affinity LRU capacity.
@@ -197,6 +204,14 @@ fn default_codex_upstream_error_cooldown_seconds() -> u64 {
     DEFAULT_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS
 }
 
+fn default_codex_usage_pre_subtraction_enabled() -> bool {
+    DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_ENABLED
+}
+
+fn default_codex_usage_pre_subtraction_tokens() -> u64 {
+    DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_TOKENS
+}
+
 impl Default for AdminRuntimeConfig {
     fn default() -> Self {
         Self {
@@ -215,6 +230,8 @@ impl Default for AdminRuntimeConfig {
             codex_weight_plus: DEFAULT_CODEX_WEIGHT_PLUS,
             codex_weight_pro5x: DEFAULT_CODEX_WEIGHT_PRO5X,
             codex_weight_pro20x: DEFAULT_CODEX_WEIGHT_PRO20X,
+            codex_usage_pre_subtraction_enabled: DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_ENABLED,
+            codex_usage_pre_subtraction_tokens: DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_TOKENS,
             codex_session_affinity_enabled: DEFAULT_CODEX_SESSION_AFFINITY_ENABLED,
             codex_session_affinity_max_entries: DEFAULT_CODEX_SESSION_AFFINITY_MAX_ENTRIES,
             codex_session_affinity_ttl_seconds: DEFAULT_CODEX_SESSION_AFFINITY_TTL_SECONDS,
@@ -321,6 +338,12 @@ pub struct UpdateAdminRuntimeConfig {
     /// Pro 20x Codex routing weight.
     #[serde(default)]
     pub codex_weight_pro20x: Option<u64>,
+    /// Codex usage prompt pre-subtraction toggle.
+    #[serde(default)]
+    pub codex_usage_pre_subtraction_enabled: Option<bool>,
+    /// Codex usage prompt pre-subtraction allowance.
+    #[serde(default)]
+    pub codex_usage_pre_subtraction_tokens: Option<u64>,
     /// Codex account-affinity toggle.
     #[serde(default)]
     pub codex_session_affinity_enabled: Option<bool>,

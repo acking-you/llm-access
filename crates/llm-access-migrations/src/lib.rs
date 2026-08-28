@@ -353,6 +353,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "dispatch_cache_budget",
         sql: include_str!("../migrations/postgres/0067_dispatch_cache_budget.sql"),
     },
+    SqlMigration {
+        version: 68,
+        name: "codex_usage_pre_subtraction",
+        sql: include_str!("../migrations/postgres/0068_codex_usage_pre_subtraction.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -1242,5 +1247,19 @@ mod tests {
         assert_eq!(migration.name, "dispatch_cache_budget");
         assert!(migration.sql.contains("dispatch_cache_max_bytes"));
         assert!(migration.sql.contains("DEFAULT 67108864"));
+    }
+
+    #[test]
+    fn postgres_migration_68_adds_codex_usage_pre_subtraction() {
+        let migrations = super::postgres_migrations();
+        let migration = migrations
+            .iter()
+            .find(|migration| migration.version == 68)
+            .expect("migration 68 registered");
+        assert_eq!(migration.name, "codex_usage_pre_subtraction");
+        assert!(migration
+            .sql
+            .contains("codex_usage_pre_subtraction_enabled"));
+        assert!(migration.sql.contains("DEFAULT 3560"));
     }
 }

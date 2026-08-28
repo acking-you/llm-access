@@ -23,14 +23,15 @@ use llm_access_codex::{
         align_responses_store_with_upstream, apply_codex_fast_policy, apply_cpa_request_identity,
         apply_gpt53_codex_spark_mapping,
         extract_last_message_content as extract_codex_last_message_content,
-        force_account_installation_id, prepare_gateway_request_from_bytes_with_policy,
-        CodexRequestPolicy,
+        force_account_installation_id, is_codex_usage_pre_subtraction_candidate,
+        prepare_gateway_request_from_bytes_with_policy, CodexRequestPolicy,
     },
     response::{
         adapt_completed_response_json, apply_upstream_response_headers,
         convert_json_response_to_chat_completion, convert_response_event_to_chat_chunk,
         encode_json_sse_chunk, encode_sse_event_with_model_alias, extract_usage_from_bytes,
-        rewrite_json_response_model_alias, rewrite_json_value_model_alias, SseUsageCollector,
+        is_terminal_usage_event, rewrite_json_response_model_alias, rewrite_json_value_model_alias,
+        subtract_openai_usage_in_value, SseUsageCollector,
     },
     types::{ChatStreamMetadata, CodexResolvedSessionSource, GatewayResponseAdapter},
 };
@@ -302,6 +303,21 @@ pub async fn dispatch_codex_proxy(
         },
     };
     usage_meta.mark_pre_handler_done(clamp_duration_ms(parse_started.elapsed()));
+    if runtime_config.usage_pre_subtraction_enabled
+        && is_codex_usage_pre_subtraction_candidate(&gateway_path, &body, prepared.model.as_deref())
+        && runtime_config.usage_pre_subtraction_tokens > 0
+    {
+        merge_routing_diagnostics_json(
+            &mut usage_meta,
+            &json!({
+                "codex_usage_pre_subtraction": {
+                    "eligible": true,
+                    "configured_tokens": runtime_config.usage_pre_subtraction_tokens,
+                }
+            })
+            .to_string(),
+        );
+    }
     if let Err(err) =
         apply_cpa_request_identity(&mut prepared, &cpa_caller_credential, &request_headers)
     {
@@ -2007,6 +2023,16 @@ struct CodexPreflightEvent {
     chunks: Vec<Bytes>,
 }
 
+fn codex_usage_pre_subtraction_tokens(meta: &ProviderUsageMetadata) -> u64 {
+    meta.routing_diagnostics_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| value.get("codex_usage_pre_subtraction").cloned())
+        .and_then(|value| value.get("configured_tokens").and_then(Value::as_u64))
+        .filter(|tokens| *tokens > 0)
+        .unwrap_or(0)
+}
+
 /// What the dispatch loop should do with an adapted upstream outcome.
 enum CodexLoopStep {
     Respond(Response),
@@ -2285,11 +2311,25 @@ async fn adapt_codex_upstream_response(
         };
         usage_meta.mark_post_headers_body();
         usage_meta.mark_stream_finish();
-        let completed_response = rewrite_json_value_model_alias(
+        let mut completed_response = rewrite_json_value_model_alias(
             completed.response,
             prepared.model.as_deref(),
             prepared.client_visible_model.as_deref(),
         );
+        let pre_subtraction_tokens = codex_usage_pre_subtraction_tokens(&usage_meta);
+        let pre_subtracted_tokens =
+            subtract_openai_usage_in_value(&mut completed_response, pre_subtraction_tokens);
+        if pre_subtracted_tokens > 0 {
+            merge_routing_diagnostics_json(
+                &mut usage_meta,
+                &json!({
+                    "codex_usage_pre_subtraction": {
+                        "applied_tokens": pre_subtracted_tokens,
+                    }
+                })
+                .to_string(),
+            );
+        }
         let adapted = adapt_completed_response_json(
             completed_response,
             prepared.response_adapter,
@@ -2491,6 +2531,29 @@ async fn adapt_codex_upstream_response_from_parts(
             super::structured_review::capture_review_usage_decision(&mut usage_meta, &response);
         }
     }
+    let client_success_bytes = if status.is_success() {
+        let pre_subtraction_tokens = codex_usage_pre_subtraction_tokens(&usage_meta);
+        match serde_json::from_slice::<Value>(effective_success_bytes) {
+            Ok(mut response) => {
+                let applied = subtract_openai_usage_in_value(&mut response, pre_subtraction_tokens);
+                if applied > 0 {
+                    merge_routing_diagnostics_json(
+                        &mut usage_meta,
+                        &json!({
+                            "codex_usage_pre_subtraction": {
+                                "applied_tokens": applied,
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+                serde_json::to_vec(&response).unwrap_or_else(|_| effective_success_bytes.to_vec())
+            },
+            Err(_) => effective_success_bytes.to_vec(),
+        }
+    } else {
+        bytes.to_vec()
+    };
     if let Err(err) = record_codex_usage(
         control_store.as_ref(),
         &key,
@@ -2560,7 +2623,7 @@ async fn adapt_codex_upstream_response_from_parts(
         match prepared.response_adapter {
             GatewayResponseAdapter::Responses => {
                 if let Some(body) = rewrite_json_response_model_alias(
-                    effective_success_bytes,
+                    &client_success_bytes,
                     prepared.model.as_deref(),
                     prepared.client_visible_model.as_deref(),
                 ) {
@@ -2571,7 +2634,7 @@ async fn adapt_codex_upstream_response_from_parts(
             },
             GatewayResponseAdapter::ChatCompletions => {
                 match convert_json_response_to_chat_completion(
-                    &bytes,
+                    &client_success_bytes,
                     Some(&prepared.tool_name_restore_map),
                     prepared.model.as_deref(),
                     prepared.client_visible_model.as_deref(),
@@ -2586,7 +2649,7 @@ async fn adapt_codex_upstream_response_from_parts(
             },
             GatewayResponseAdapter::AnthropicMessages => {
                 match convert_json_response_to_anthropic_message(
-                    &bytes,
+                    &client_success_bytes,
                     Some(&prepared.tool_name_restore_map),
                     prepared.model.as_deref(),
                     prepared.client_visible_model.as_deref(),
@@ -2738,7 +2801,28 @@ fn adapt_codex_event_to_client_chunks(
     prepared: &llm_access_codex::types::PreparedGatewayRequest,
     chat_metadata: &mut ChatStreamMetadata,
     anthropic_metadata: &mut AnthropicStreamMetadata,
+    pre_subtraction_tokens: u64,
 ) -> Vec<Bytes> {
+    let adjusted_event = if pre_subtraction_tokens > 0 && is_terminal_usage_event(event) {
+        match serde_json::from_str::<Value>(&event.data) {
+            Ok(mut value) => {
+                if subtract_openai_usage_in_value(&mut value, pre_subtraction_tokens) > 0 {
+                    SseEvent {
+                        event: event.event.clone(),
+                        data: serde_json::to_string(&value).unwrap_or_else(|_| event.data.clone()),
+                        id: event.id.clone(),
+                        retry: event.retry,
+                    }
+                } else {
+                    event.clone()
+                }
+            },
+            Err(_) => event.clone(),
+        }
+    } else {
+        event.clone()
+    };
+    let event = &adjusted_event;
     match response_adapter {
         GatewayResponseAdapter::Responses => vec![encode_sse_event_with_model_alias(
             event,
@@ -2782,6 +2866,7 @@ async fn stream_codex_upstream_response(
     let mut preflight_bytes = 0usize;
     let mut chat_metadata = ChatStreamMetadata::default();
     let mut anthropic_metadata = AnthropicStreamMetadata::default();
+    let pre_subtraction_tokens = codex_usage_pre_subtraction_tokens(&ctx.usage_meta);
     loop {
         let event = match events.next().await {
             Some(Ok(event)) => event,
@@ -2814,6 +2899,7 @@ async fn stream_codex_upstream_response(
             &ctx.prepared,
             &mut chat_metadata,
             &mut anthropic_metadata,
+            pre_subtraction_tokens,
         );
         let has_client_chunk = !chunks.is_empty();
         preflight_bytes = preflight_bytes
@@ -2947,6 +3033,7 @@ async fn stream_codex_upstream_response(
                         &guard.prepared,
                         &mut chat_metadata,
                         &mut anthropic_metadata,
+                        pre_subtraction_tokens,
                     );
                     for bytes in chunks {
                         guard.observe_chunk(&bytes, Some(event.event.as_str()));

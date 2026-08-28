@@ -110,6 +110,8 @@ pub async fn load_codex_dispatch_runtime_config(
             max_request_body_bytes: super::resolve_max_request_body_bytes(
                 config.max_request_body_bytes,
             ),
+            usage_pre_subtraction_enabled: config.codex_usage_pre_subtraction_enabled,
+            usage_pre_subtraction_tokens: config.codex_usage_pre_subtraction_tokens,
             affinity: CodexAffinityRuntimeConfig::from_admin_config(&config),
         }),
         Err(_) => {

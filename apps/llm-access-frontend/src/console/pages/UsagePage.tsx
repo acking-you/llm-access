@@ -892,7 +892,32 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
       title: codes,
     });
   }
+  const codexUsage = asObject(diagnostics.codex_usage);
+  const preSubtraction = asObject(diagnostics.codex_usage_pre_subtraction);
+  const configured = numberValue(
+    codexUsage.pre_subtraction_configured_tokens,
+    numberValue(preSubtraction.configured_tokens),
+  );
+  const applied = numberValue(codexUsage.pre_subtraction_applied_tokens);
+  if (applied > 0) {
+    badges.push({
+      label: `Usage 预减 −${compactNumber(applied)}`,
+      tone: "info",
+      title: `真实输入 ${compactNumber(numberValue(row.input_uncached_tokens) + numberValue(row.input_cached_tokens))} · 下游报告少 ${compactNumber(applied)}${configured > 0 ? `（设置 ${compactNumber(configured)}）` : ""}`,
+    });
+  }
   return badges;
+}
+
+function codexUsagePreSubtraction(row: JsonObject): { rawInput: number; applied: number; reportedInput: number } {
+  const diagnostics = parseJsonObject(row.routing_diagnostics_json);
+  const codexUsage = asObject(diagnostics.codex_usage);
+  const applied = Math.max(0, numberValue(codexUsage.pre_subtraction_applied_tokens));
+  const rawInput = Math.max(
+    0,
+    numberValue(row.input_uncached_tokens) + numberValue(row.input_cached_tokens),
+  );
+  return { rawInput, applied, reportedInput: Math.max(0, rawInput - applied) };
 }
 
 function rowBadges(row: JsonObject): UsageBadge[] {
@@ -1341,6 +1366,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
     : 0;
   const stream = streamPresentation(detail);
   const diagnostics = parseJsonObject(detail.routing_diagnostics_json);
+  const usageAdjustment = codexUsagePreSubtraction(detail);
   const timeouts = kiroTimeoutPresentation(detail);
   const headerTimeouts = timeouts.filter((timeout) => timeout.reason === "upstream_headers_timeout");
   const latestHeaderTimeout = headerTimeouts[headerTimeouts.length - 1];
@@ -1392,10 +1418,12 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
 
       <DetailSection title="Token、Credit 与特殊状态">
         <div className="console-token-grid">
-          <div><span>Input uncached</span><strong>{compactNumber(detail.input_uncached_tokens)}</strong></div>
+          <div><span>真实 Input</span><strong>{compactNumber(usageAdjustment.rawInput)}</strong></div>
+          <div><span>下游报告 Input</span><strong>{compactNumber(usageAdjustment.reportedInput)}</strong></div>
           <div><span>Input cached</span><strong>{compactNumber(detail.input_cached_tokens)}</strong></div>
           <div><span>Output</span><strong>{compactNumber(detail.output_tokens)}</strong></div>
           <div><span>Billable</span><strong>{compactNumber(detail.billable_tokens)}</strong></div>
+          <div><span>Usage 预减</span><strong>{usageAdjustment.applied > 0 ? `−${compactNumber(usageAdjustment.applied)}` : "—"}</strong></div>
           <div><span>Credit</span><strong>{typeof detail.credit_usage === "number" ? detail.credit_usage.toFixed(4) : "—"}</strong></div>
           <div><span>Output 速度</span><strong>{tps > 0 ? `${tps.toFixed(1)} t/s` : "—"}</strong></div>
         </div>
@@ -1654,6 +1682,7 @@ export function UsagePage() {
           <div className="console-usage-legend">
             <span>请求形态</span><Pill tone="info">流式请求</Pill><Pill tone="neutral">非流式请求</Pill>
             <span>结束方式</span><Pill tone="success">正常结束</Pill><Pill tone="danger">用户中途断开</Pill><Pill tone="danger">上游 / 传输中断</Pill><Pill tone="warning">结束未标记</Pill>
+            <span>Token</span><Pill tone="info">Usage 预减只改下游报告，I/C/O 保留真实值</Pill>
           </div>
           <div className="console-table-wrap console-usage-table-wrap">
             <table className="console-table console-usage-table">

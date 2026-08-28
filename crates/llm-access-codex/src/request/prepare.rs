@@ -51,6 +51,91 @@ use crate::{
 };
 const DEFAULT_PREPARE_CLIENT_VERSION: &str = "0.149.0";
 
+/// Return the number of text characters contained in a prompt-like JSON
+/// value. Character count is intentionally used here instead of tokenizing;
+/// this is only the conservative eligibility check for the fixed allowance.
+fn prompt_text_chars(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.chars().count(),
+        Value::Array(items) => items.iter().map(prompt_text_chars).sum(),
+        Value::Object(object) => object
+            .get("text")
+            .or_else(|| object.get("content"))
+            .map(prompt_text_chars)
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn prompt_chars_from_messages(messages: &Value) -> Option<usize> {
+    let items = messages.as_array()?;
+    let mut found = false;
+    let mut chars = 0usize;
+    for item in items {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let role = object.get("role").and_then(Value::as_str);
+        if matches!(role, Some("system" | "developer")) {
+            found = true;
+            if let Some(content) = object.get("content") {
+                chars = chars.saturating_add(prompt_text_chars(content));
+            }
+        }
+    }
+    found.then_some(chars)
+}
+
+fn client_system_prompt_chars(gateway_path: &str, root: &Map<String, Value>) -> Option<usize> {
+    match gateway_path {
+        "/v1/chat/completions" => prompt_chars_from_messages(root.get("messages")?),
+        "/v1/messages" => root.get("system").map(prompt_text_chars),
+        "/v1/responses" | "/v1/responses/compact" => {
+            let mut found = false;
+            let mut chars = 0usize;
+            if let Some(instructions) = root.get("instructions") {
+                found = true;
+                chars = chars.saturating_add(prompt_text_chars(instructions));
+            }
+            if let Some(input) = root.get("input") {
+                if let Some(input_chars) = prompt_chars_from_messages(input) {
+                    found = true;
+                    chars = chars.saturating_add(input_chars);
+                }
+            }
+            found.then_some(chars)
+        },
+        _ => None,
+    }
+}
+
+/// Decide whether a Codex request is eligible for the fixed usage allowance.
+/// A missing prompt is eligible; a supplied prompt must be substantially
+/// different from the managed prompt (outside the 0.5x–2x size band).
+pub fn is_codex_usage_pre_subtraction_candidate(
+    gateway_path: &str,
+    body: &[u8],
+    model: Option<&str>,
+) -> bool {
+    let Some(Value::Object(root)) = serde_json::from_slice::<Value>(body).ok() else {
+        return false;
+    };
+    let Some(client_chars) = client_system_prompt_chars(gateway_path, &root) else {
+        // The allowance is specifically for requests without a client-owned
+        // system/developer prompt. This remains true even when an unknown
+        // model has no transport profile to compare against.
+        return true;
+    };
+    let model = model
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or(super::DEFAULT_PUBLIC_GPT_MODEL_ID);
+    let Ok(Some(profile)) = codex_model_transport_profile(model) else {
+        return false;
+    };
+    let builtin_chars = profile.base_instructions.chars().count();
+    client_chars.saturating_mul(2) < builtin_chars || builtin_chars.saturating_mul(2) < client_chars
+}
+
 /// Server and per-key policy that controls the Codex upstream wire contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodexRequestPolicy<'a> {

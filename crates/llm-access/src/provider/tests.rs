@@ -7500,7 +7500,7 @@ async fn codex_dispatch_adapts_non_streaming_chat_completion_through_responses_s
     assert_eq!(body["object"], "chat.completion");
     assert_eq!(body["model"], "gpt-5.5");
     assert_eq!(body["choices"][0]["message"]["content"], "hello back");
-    assert_eq!(body["usage"]["input_tokens"], 12);
+    assert_eq!(body["usage"]["input_tokens"], 0);
     assert_eq!(body["usage"]["output_tokens"], 3);
 
     let requests = captured.requests.lock().expect("captured requests");
@@ -7621,7 +7621,7 @@ async fn codex_dispatch_converts_native_non_streaming_responses_sse_to_json() {
     assert_eq!(body["id"], "resp_1");
     assert_eq!(body["model"], "gpt-5.5");
     assert_eq!(body["output"][0]["content"][0]["text"], "hello back");
-    assert_eq!(body["usage"]["input_tokens"], 12);
+    assert_eq!(body["usage"]["input_tokens"], 0);
     assert_eq!(body["usage"]["output_tokens"], 3);
 
     let requests = captured.requests.lock().expect("captured requests");

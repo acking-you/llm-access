@@ -91,7 +91,9 @@ impl PostgresControlRepository {
                     kiro_stream_idle_timeout_ms,
                     kiro_auth_refresh_max_concurrency,
                     kiro_auth_refresh_per_proxy_max_concurrency,
-                    dispatch_cache_max_bytes
+                    dispatch_cache_max_bytes,
+                    codex_usage_pre_subtraction_enabled,
+                    codex_usage_pre_subtraction_tokens
                  FROM llm_runtime_config
                  WHERE id = 'default'",
                 &[],
@@ -221,7 +223,9 @@ impl PostgresControlRepository {
                     kiro_stream_idle_timeout_ms,
                     kiro_auth_refresh_max_concurrency,
                     kiro_auth_refresh_per_proxy_max_concurrency,
-                    dispatch_cache_max_bytes
+                    dispatch_cache_max_bytes,
+                    codex_usage_pre_subtraction_enabled,
+                    codex_usage_pre_subtraction_tokens
                 ) VALUES (
                     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
                     $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
@@ -229,7 +233,7 @@ impl PostgresControlRepository {
                     $36, $37, $38, $39::jsonb, $40::jsonb, $41::jsonb, $42,
                     $43, $44, $45, $46, $47, $48, $49, $50::jsonb, $51, $52,
                     $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63,
-                    $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74
+                    $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     auth_cache_ttl_seconds = EXCLUDED.auth_cache_ttl_seconds,
@@ -354,7 +358,11 @@ impl PostgresControlRepository {
                     kiro_auth_refresh_per_proxy_max_concurrency =
                         EXCLUDED.kiro_auth_refresh_per_proxy_max_concurrency,
                     dispatch_cache_max_bytes =
-                        EXCLUDED.dispatch_cache_max_bytes",
+                        EXCLUDED.dispatch_cache_max_bytes,
+                    codex_usage_pre_subtraction_enabled =
+                        EXCLUDED.codex_usage_pre_subtraction_enabled,
+                    codex_usage_pre_subtraction_tokens =
+                        EXCLUDED.codex_usage_pre_subtraction_tokens",
                 &[
                     &record.id,
                     &record.auth_cache_ttl_seconds,
@@ -430,6 +438,8 @@ impl PostgresControlRepository {
                     &record.kiro_auth_refresh_max_concurrency,
                     &record.kiro_auth_refresh_per_proxy_max_concurrency,
                     &record.dispatch_cache_max_bytes,
+                    &record.codex_usage_pre_subtraction_enabled,
+                    &record.codex_usage_pre_subtraction_tokens,
                 ],
             )
             .await
