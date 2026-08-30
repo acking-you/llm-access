@@ -7,6 +7,8 @@ members = [
     "crates/llm-access-codex",
     "crates/llm-access-codex-image",
     "crates/llm-access-core",
+    "crates/llm-access-cursor",
+    "crates/llm-access-cursor-protocol",
     "crates/llm-access-kiro",
     "crates/llm-access-migrations",
     "crates/llm-access-store",

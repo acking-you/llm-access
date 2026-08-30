@@ -1,0 +1,26 @@
+//! Cursor AgentService/Run protocol and native-tool bridge.
+
+pub mod anthropic;
+pub mod auth;
+pub mod config;
+pub mod fdlimit;
+pub mod logging;
+pub mod mcp_doctor;
+pub mod media;
+pub mod monitor;
+pub mod openai;
+pub mod paths;
+pub mod project;
+pub mod provider;
+pub mod providers;
+pub mod registry;
+pub mod retry;
+pub mod server;
+pub mod session;
+pub mod traffic;
+pub mod tui;
+
+pub use crate::anthropic::error::{ErrorDetail, ErrorEnvelope, json_error};
+pub use crate::anthropic::schema::MessagesRequest;
+pub use crate::provider::{AuthCommand, CliHandlers, Provider, RequestContext};
+pub use crate::registry::Registry;

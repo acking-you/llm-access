@@ -11,6 +11,8 @@ pub enum ProviderType {
     Codex,
     /// Kiro/Claude-compatible provider path.
     Kiro,
+    /// Cursor AgentService/Run Anthropic adapter (`llm-access-cursor`).
+    Cursor,
 }
 
 impl ProviderType {
@@ -19,6 +21,7 @@ impl ProviderType {
         match value {
             "codex" => Some(Self::Codex),
             "kiro" => Some(Self::Kiro),
+            "cursor" => Some(Self::Cursor),
             _ => None,
         }
     }
@@ -28,6 +31,7 @@ impl ProviderType {
         match self {
             Self::Codex => "codex",
             Self::Kiro => "kiro",
+            Self::Cursor => "cursor",
         }
     }
 }

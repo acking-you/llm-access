@@ -31,6 +31,7 @@ import {
 } from "../model";
 
 interface UsageFilters {
+  provider: "codex" | "kiro" | "cursor";
   keyId: string;
   model: string;
   account: string;
@@ -150,6 +151,7 @@ const PAGE_SIZE = 10;
 const PAYLOAD_PREVIEW_CHARACTERS = 16_000;
 
 const DEFAULT_FILTERS: UsageFilters = {
+  provider: "codex",
   keyId: "",
   model: "",
   account: "",
@@ -1491,7 +1493,7 @@ export function UsagePage() {
     setError(null);
     try {
       setSnapshot(await gatewayApi.usage({
-        provider: "codex",
+        provider: applied.provider,
         limit: PAGE_SIZE,
         offset,
         key_id: applied.keyId,
@@ -1533,9 +1535,13 @@ export function UsagePage() {
     detailRequest.current = requestId;
     setSelected(row);
     setDetail(row);
+    if (applied.provider === "cursor") {
+      setDetailLoading(false);
+      return;
+    }
     setDetailLoading(true);
     try {
-      const next = await gatewayApi.usageDetail("codex", text(row.id, ""));
+      const next = await gatewayApi.usageDetail(applied.provider, text(row.id, ""));
       if (detailRequest.current === requestId) setDetail(next);
     } catch (detailError) {
       if (detailRequest.current === requestId) {
@@ -1639,6 +1645,7 @@ export function UsagePage() {
         <form className="console-usage-filter" onSubmit={applyFilters}>
           <div className="console-usage-filter-primary">
             <DateTimeRangeFilter start={draft.start} end={draft.end} onChange={(range) => updateDraft(range)} />
+            <div className="console-usage-compact-field"><select aria-label="Provider" value={draft.provider} onChange={(event) => updateDraft({ provider: event.target.value as UsageFilters["provider"] })}><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option></select></div>
             <div className="console-usage-compact-field"><select aria-label="Key" value={draft.keyId} onChange={(event) => updateDraft({ keyId: event.target.value })}><option value="">全部 Key</option>{keys.map((key) => <option key={text(key.id)} value={text(key.id)}>{text(key.name)} · {text(key.id)}</option>)}</select></div>
             <div className="console-usage-compact-field"><input aria-label="账号" list="usage-accounts" value={draft.account} onChange={(event) => updateDraft({ account: event.target.value })} placeholder="全部账号" /></div>
             <div className="console-usage-compact-field"><input aria-label="模型" list="usage-models" value={draft.model} onChange={(event) => updateDraft({ model: event.target.value })} placeholder="全部模型" /></div>

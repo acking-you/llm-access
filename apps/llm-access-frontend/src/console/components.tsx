@@ -694,7 +694,7 @@ function selectOptions(key: string, dynamic?: Record<string, Array<{ value: stri
     proxy_mode: [{ value: "inherit", label: "继承 Provider" }, { value: "direct", label: "Direct" }, { value: "fixed", label: "固定代理槽位" }],
     auth_method: [{ value: "social", label: "Social" }, { value: "builder-id", label: "Builder ID" }, { value: "iam", label: "IAM" }],
     provider: [{ value: "Google", label: "Google" }, { value: "Github", label: "GitHub" }],
-    provider_type: [{ value: "codex", label: "Codex" }, { value: "kiro", label: "Kiro" }],
+    provider_type: [{ value: "codex", label: "Codex" }, { value: "kiro", label: "Kiro" }, { value: "cursor", label: "Cursor" }],
     source_type: [{ value: "local_json", label: "本地 Auth JSON" }, { value: "manual", label: "手工录入" }],
     route_strategy: [{ value: "auto", label: "自动（按账号池策略）" }, { value: "fixed", label: "绑定固定账号" }],
     pool_strategy: [{ value: "balanced", label: "Balanced" }, { value: "credit_first", label: "Credit first" }],

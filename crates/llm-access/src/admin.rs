@@ -1481,7 +1481,7 @@ pub(crate) struct UpsertModelTokenPriceRequest {
 
 fn normalize_model_price_provider(value: &str) -> Result<ProviderType, AdminHttpError> {
     ProviderType::from_storage_str(value.trim())
-        .ok_or_else(|| bad_request("provider_type must be codex or kiro"))
+        .ok_or_else(|| bad_request("provider_type must be `codex`, `kiro`, or `cursor`"))
 }
 
 fn normalize_model_price_model(value: &str) -> Result<String, AdminHttpError> {

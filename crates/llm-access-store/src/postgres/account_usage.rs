@@ -26,6 +26,11 @@ impl PostgresControlRepository {
             ProviderType::Kiro => {
                 "SELECT EXISTS(SELECT 1 FROM llm_kiro_accounts WHERE account_name = $1) AS exists"
             },
+            ProviderType::Cursor => {
+                // Cursor OAuth rows live in `llm_cursor_accounts` and are not
+                // part of the Codex/Kiro account-usage inventory.
+                return Ok(false);
+            },
         };
         let row = query(sql)
             .bind(account_name)

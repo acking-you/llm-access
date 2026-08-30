@@ -39,6 +39,7 @@ mod codex_account;
 mod codex_reset_credit;
 pub(crate) mod codex_routing;
 mod config;
+mod cursor_acp;
 mod decode;
 mod dispatch;
 mod dispatch_apply;
@@ -666,6 +667,64 @@ impl PostgresControlRepository {
         request_cache_config: Option<RequestCacheConfig>,
     ) -> anyhow::Result<Self> {
         Self::connect_without_migrations(database_url, request_cache_config).await
+    }
+
+    /// Verify that Cursor ACP session/runtime tables have already been
+    /// migrated.
+    pub async fn verify_cursor_acp_schema(&self) -> anyhow::Result<()> {
+        let row = self
+            .client
+            .query_one(
+                "SELECT
+                    (
+                        SELECT COUNT(*) = 11
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public'
+                          AND table_name = 'llm_cursor_acp_runtime'
+                    ) AS runtime_exists,
+                    (
+                        SELECT COUNT(*) = 9
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public'
+                          AND table_name = 'llm_cursor_acp_sessions'
+                    ) AS sessions_exist",
+                &[],
+            )
+            .await
+            .context("inspect cursor ACP schema")?;
+        let runtime_exists: bool = row.get("runtime_exists");
+        let sessions_exist: bool = row.get("sessions_exist");
+        if runtime_exists && sessions_exist {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "Cursor ACP control schema is missing; apply llm-access postgres migration 70 \
+             (llm_cursor_acp_runtime / llm_cursor_acp_sessions)"
+        )
+    }
+
+    /// Verify that the Cursor account-pool table has been migrated.
+    pub async fn verify_cursor_account_schema(&self) -> anyhow::Result<()> {
+        self.ensure_connection_alive()?;
+        let row = self
+            .client
+            .query_one(
+                "SELECT COUNT(*) = 9 AS accounts_exist
+                 FROM information_schema.columns
+                 WHERE table_schema = 'public'
+                   AND table_name = 'llm_cursor_accounts'",
+                &[],
+            )
+            .await
+            .context("inspect Cursor account-pool schema")?;
+        let accounts_exist: bool = row.get("accounts_exist");
+        if accounts_exist {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "Cursor account-pool schema is missing; apply llm-access postgres migration 71 \
+             (llm_cursor_accounts)"
+        )
     }
 
     /// Verify that Codex image gateway columns have already been migrated.

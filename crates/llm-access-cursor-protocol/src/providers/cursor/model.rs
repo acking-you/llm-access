@@ -1,0 +1,1034 @@
+//! Cursor model catalog -- resolves incoming model names to Cursor model IDs.
+//!
+//! Resolution rules:
+//! - `cursor:`, `cursor-plan:`, `cursor-ask:` prefixes are stripped and mapped
+//!   to the corresponding agent mode.
+//! - Legacy names like `cursor`, `cursor-agent`, `cursor-composer`,
+//!   `cursor-composer-fast`, `cursor-plan`, `cursor-ask`, `composer-2.5`,
+//!   `composer-2.5-fast` are recognized.
+//! - `cursor-agent:` is also supported for agent mode routing.
+
+use sha2::Digest;
+
+pub const CURSOR_LEGACY_MODELS: &[&str] = &[
+    "claude-opus-4-7",
+    "claude-opus-4-8",
+    "claude-opus-5",
+    "claude-opus-5-thinking-high",
+    "claude-sonnet-5",
+    "cursor",
+    "cursor-agent",
+    "cursor-composer",
+    "cursor-composer-fast",
+    "cursor-plan",
+    "cursor-ask",
+    "composer-2.5",
+    "composer-2.5-fast",
+];
+
+/// Agent mode derived from model prefix or name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorAgentMode {
+    Agent,
+    Plan,
+    Ask,
+}
+
+impl CursorAgentMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CursorAgentMode::Agent => "AGENT_MODE_AGENT",
+            CursorAgentMode::Plan => "AGENT_MODE_PLAN",
+            CursorAgentMode::Ask => "AGENT_MODE_ASK",
+        }
+    }
+
+    /// Wire value for agent.v1.AgentMode (Cursor 3.12+).
+    pub fn as_proto_enum(&self) -> i32 {
+        match self {
+            CursorAgentMode::Agent => 1, // AGENT_MODE_AGENT
+            CursorAgentMode::Ask => 2,   // AGENT_MODE_ASK
+            CursorAgentMode::Plan => 3,  // AGENT_MODE_PLAN
+        }
+    }
+}
+
+fn cursor_haiku_model_id(configured: Option<&str>) -> String {
+    configured
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("claude-haiku-4-5")
+        .to_string()
+}
+
+/// Apply grok-build / Anthropic `output_config.effort` onto a Cursor model id.
+///
+/// Bare Fable aliases otherwise always resolve to `thinking-max`. Fast in
+/// grok-build is `low`.
+pub fn apply_effort_to_cursor_model(model: &str, effort: Option<&str>) -> String {
+    let Some(effort) = effort else {
+        return model.to_string();
+    };
+    let stripped = strip_anthropic_context_suffix(model);
+    let marker = if model.contains("[1m]") || model.contains("[1M]") {
+        "[1m]"
+    } else if model.contains("[2m]") || model.contains("[2M]") {
+        "[2m]"
+    } else {
+        ""
+    };
+    if is_fable_family(&stripped) {
+        let tier = match effort {
+            "low" | "fast" | "minimal" => "claude-fable-5-thinking-low",
+            "medium" => "claude-fable-5-thinking-medium",
+            "high" => "claude-fable-5-thinking-high",
+            "xhigh" | "max" => "claude-fable-5-thinking-max",
+            _ => return model.to_string(),
+        };
+        return format!("{tier}{marker}");
+    }
+    if matches!(
+        stripped.as_str(),
+        "composer-2.5" | "cursor-composer" | "cursor" | "cursor-agent"
+    ) && matches!(effort, "low" | "fast")
+    {
+        return "composer-2.5-fast".into();
+    }
+    model.to_string()
+}
+
+/// Resolve a model string into a (model_id, mode) pair.
+///
+/// Returns an error if the model is not recognized.
+pub fn resolve_cursor_model(model: &str) -> Result<CursorModelResolution, String> {
+    let model = strip_anthropic_context_suffix(model.trim());
+
+    // Strip known prefixes
+    if let Some(rest) = model.strip_prefix("cursor-agent:") {
+        return resolve_prefixed_cursor_model(rest, CursorAgentMode::Agent);
+    }
+    if let Some(rest) = model.strip_prefix("cursor-plan:") {
+        return resolve_prefixed_cursor_model(rest, CursorAgentMode::Plan);
+    }
+    if let Some(rest) = model.strip_prefix("cursor-ask:") {
+        return resolve_prefixed_cursor_model(rest, CursorAgentMode::Ask);
+    }
+    if let Some(rest) = model.strip_prefix("cursor:") {
+        return resolve_prefixed_cursor_model(rest, CursorAgentMode::Agent);
+    }
+
+    // Legacy exact names + Anthropic-style aliases.
+    // Wire ids must match Cursor CLI `agent models` catalog (2026.07+), not
+    // display names. Bare "cursor" is NOT a valid upstream model id.
+    match model.as_str() {
+        "cursor" | "cursor-agent" | "auto" => Ok(CursorModelResolution {
+            // CLI default is Auto; Composer is a safe concrete Agent model.
+            model_id: "composer-2.5".to_string(),
+            mode: CursorAgentMode::Agent,
+        }),
+        "cursor-composer" => Ok(CursorModelResolution {
+            model_id: "composer-2.5".to_string(),
+            mode: CursorAgentMode::Agent,
+        }),
+        "cursor-composer-fast" => Ok(CursorModelResolution {
+            model_id: "composer-2.5-fast".to_string(),
+            mode: CursorAgentMode::Agent,
+        }),
+        "cursor-plan" => Ok(CursorModelResolution {
+            model_id: "composer-2.5".to_string(),
+            mode: CursorAgentMode::Plan,
+        }),
+        "cursor-ask" => Ok(CursorModelResolution {
+            model_id: "composer-2.5-fast".to_string(),
+            mode: CursorAgentMode::Ask,
+        }),
+        // Composer is a model id under Agent mode in CLI (not Plan/Ask).
+        "composer-2.5" | "composer-2.5-fast" => Ok(CursorModelResolution {
+            model_id: model.to_string(),
+            mode: CursorAgentMode::Agent,
+        }),
+        // User-selected default: fable → claude-fable-5-thinking-max
+        "fable" | "claude-fable-5" => Ok(CursorModelResolution {
+            model_id: "claude-fable-5-thinking-max".to_string(),
+            mode: CursorAgentMode::Agent,
+        }),
+        // Claude Desktop probes the Haiku alias even when another model is
+        // selected. Some Cursor pools do not expose Haiku, so deployments may
+        // route the probe to another usable catalog id without changing the
+        // public Anthropic alias.
+        "haiku" | "claude-haiku-4-5" | "claude-haiku-4-5-20251001" => Ok(CursorModelResolution {
+            model_id: cursor_haiku_model_id(
+                std::env::var("CCP_CURSOR_HAIKU_MODEL").ok().as_deref(),
+            ),
+            mode: CursorAgentMode::Agent,
+        }),
+        "sonnet" | "claude-sonnet-5" => Ok(CursorModelResolution {
+            model_id: "claude-sonnet-5-high".to_string(),
+            mode: CursorAgentMode::Agent,
+        }),
+        // Claude Desktop sends the canonical Anthropic id and ignores local
+        // modelOverrides when the desktop host manages the provider. Cursor's
+        // catalog requires an explicit reasoning tier for Opus 5.
+        "claude-opus-5" => Ok(CursorModelResolution {
+            model_id: "claude-opus-5-thinking-high".to_string(),
+            mode: CursorAgentMode::Agent,
+        }),
+        // Cursor advertises canonical family ids for discovery, but live runs
+        // require an explicit effort tier. Keep the public ids concise while
+        // routing them to the verified high-effort catalog entries.
+        "claude-opus-4-7" => Ok(CursorModelResolution {
+            model_id: "claude-opus-4-7-high".to_string(),
+            mode: CursorAgentMode::Agent,
+        }),
+        "opus" | "claude-opus-4-8" => Ok(CursorModelResolution {
+            model_id: "claude-opus-4-8-high".to_string(),
+            mode: CursorAgentMode::Agent,
+        }),
+        other => {
+            // GetUsableModels is the authority for account-specific catalog
+            // ids. Preserve the exact upstream spelling so newly introduced
+            // model families work from the TUI and `/v1/models` without a
+            // proxy release, while an account switch immediately retires the
+            // previous account's ids through the scoped cache below.
+            if let Some(model_id) = current_account_live_catalog_model(other) {
+                return Ok(CursorModelResolution {
+                    model_id,
+                    mode: CursorAgentMode::Agent,
+                });
+            }
+
+            // A model-account rule is an explicit request to route this id to
+            // Cursor, including ids introduced by a server-side catalog that
+            // has not been fetched into this process yet.  Keep the check
+            // direct/non-recursive: `account_for_model` itself consults this
+            // resolver while walking aliases.
+            if crate::config::cursor_model_account_route_matches(other) {
+                return Ok(CursorModelResolution {
+                    model_id: other.to_string(),
+                    mode: CursorAgentMode::Agent,
+                });
+            }
+
+            // Keep known catalog families usable before the live catalog has
+            // been fetched (startup/offline fallback).
+            if other.starts_with("claude-")
+                || other.starts_with("gpt-")
+                || other.starts_with("composer-")
+                || other.starts_with("gemini-")
+                || other.starts_with("cursor-grok-")
+                || other.starts_with("kimi-")
+                || other.starts_with("glm-")
+            {
+                return Ok(CursorModelResolution {
+                    model_id: other.to_string(),
+                    mode: CursorAgentMode::Agent,
+                });
+            }
+
+            Err(format!(
+                "unknown cursor model: {model}. Use cursor:<id> with a current CLI catalog id (e.g. cursor:claude-fable-5-thinking-max, cursor:composer-2.5)"
+            ))
+        }
+    }
+}
+
+fn resolve_prefixed_cursor_model(
+    rest: &str,
+    mode: CursorAgentMode,
+) -> Result<CursorModelResolution, String> {
+    let resolved = resolve_cursor_model(rest)?;
+    Ok(CursorModelResolution {
+        model_id: resolved.model_id,
+        mode,
+    })
+}
+
+/// Claude Code / ccstatusline treat bare `fable` as a ~200k window unless the
+/// Anthropic-facing id carries a `[1m]` / `(1M context)` marker. Cursor's Fable 5
+/// run is always long-context, so echo that marker back on the Messages wire.
+///
+/// Response/`message_start` ids collapse to `claude-fable-5[1m]` so the statusline
+/// model display stays stable across thinking-* variants.
+pub fn anthropic_wire_model(request_model: &str) -> String {
+    let raw = request_model.trim();
+    let base = strip_anthropic_context_suffix(raw);
+    let base_ref = base.as_str();
+    if is_fable_family(base_ref) || is_fable_family(raw) {
+        return "claude-fable-5[1m]".to_string();
+    }
+    // Preserve an explicit long-context marker the client already sent.
+    if raw.contains("[1m]")
+        || raw.contains("[2m]")
+        || raw.to_ascii_lowercase().contains("1m context")
+    {
+        return raw.to_string();
+    }
+    raw.to_string()
+}
+
+/// Id for Anthropic `/v1/models` (picker / gateway discovery).
+///
+/// Unlike [`anthropic_wire_model`], preserves catalog specificity
+/// (`claude-fable-5-thinking-max[1m]`) so effort tiers remain selectable, while
+/// always attaching `[1m]` for Claude Code `PE` when the proxy host is not
+/// `api.anthropic.com`.
+pub fn anthropic_list_model_id(catalog_or_alias: &str) -> String {
+    let raw = catalog_or_alias.trim();
+    let base = strip_anthropic_context_suffix(raw);
+    if is_fable_family(&base) || is_fable_family(raw) {
+        let catalog = match base.as_str() {
+            "fable" | "claude-fable-5" => "claude-fable-5",
+            other => other,
+        };
+        return format!("{catalog}[1m]");
+    }
+    raw.to_string()
+}
+
+fn is_fable_family(model: &str) -> bool {
+    let m = model.trim();
+    m == "fable"
+        || m == "claude-fable-5"
+        || m.starts_with("claude-fable-5-")
+        || m.starts_with("cursor:claude-fable-5")
+        || m.starts_with("cursor-agent:claude-fable-5")
+}
+
+/// Strip Claude Code long-context suffixes (`[1m]`, `[2m]`, `(1M context)`) so
+/// Cursor upstream receives a real catalog id.
+pub fn strip_anthropic_context_suffix(model: &str) -> String {
+    let mut out = model.trim().to_string();
+    for suffix in ["[1m]", "[2m]", "[1M]", "[2M]"] {
+        if let Some(stripped) = out.strip_suffix(suffix) {
+            out = stripped.trim_end().to_string();
+        }
+    }
+    // "(1M context)" / "(1m context)" variants
+    if let Some(open) = out.rfind('(')
+        && out.ends_with(')')
+    {
+        let inner = &out[open + 1..out.len() - 1];
+        let normalized = inner.to_ascii_lowercase().replace(' ', "");
+        if normalized == "1mcontext" || normalized == "2mcontext" {
+            out = out[..open].trim_end().to_string();
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct CursorModelResolution {
+    pub model_id: String,
+    pub mode: CursorAgentMode,
+}
+
+/// Map catalog id suffixes onto RequestedModel.parameters (CLI config semantics).
+///
+/// Keeps the full catalog `model_id` (already validated live) and additionally
+/// sends `thinking` / `effort` / `context` when derivable, matching CLI
+/// `cli-config.json` selectedModel.parameters.
+///
+/// Anthropic Messages `thinking` / `max_tokens` / `tool_choice` are **not**
+/// inputs: AgentRunRequest has no such fields (see proto.rs). Overlaying
+/// `thinking.enabled` here would duplicate catalog-id effort (e.g.
+/// `claude-fable-5-thinking-max` already sets `thinking=true`, `effort=max`).
+pub fn requested_model_parameters(
+    model_id: &str,
+) -> Vec<crate::providers::cursor::proto::ModelParameter> {
+    use crate::providers::cursor::proto::ModelParameter;
+
+    let mut params: Vec<ModelParameter> = Vec::new();
+    let lower = model_id.to_ascii_lowercase();
+
+    if lower.contains("thinking") {
+        params.push(ModelParameter {
+            id: "thinking".into(),
+            value: "true".into(),
+        });
+    }
+
+    let effort = if lower.contains("-xhigh") || lower.ends_with("xhigh") {
+        Some("xhigh")
+    } else if lower.contains("-max") || lower.ends_with("-max") || lower.contains("thinking-max") {
+        Some("max")
+    } else if lower.contains("-high") || lower.ends_with("-high") {
+        Some("high")
+    } else if lower.contains("-medium") || lower.ends_with("-medium") {
+        Some("medium")
+    } else if lower.contains("-low") || lower.ends_with("-low") {
+        Some("low")
+    } else if lower.contains("-fast") {
+        Some("fast")
+    } else {
+        None
+    };
+    if let Some(effort) = effort {
+        params.push(ModelParameter {
+            id: "effort".into(),
+            value: effort.into(),
+        });
+    }
+
+    let context = std::env::var("CCP_CURSOR_CONTEXT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if lower.contains("fable") || lower.contains("[1m]") {
+                Some("1m".into())
+            } else {
+                None
+            }
+        });
+    if let Some(context) = context {
+        params.push(ModelParameter {
+            id: "context".into(),
+            value: context,
+        });
+    }
+
+    params
+}
+
+/// Process-wide live catalog from `GetUsableModels` (filled by the HTTP client).
+/// Merged into [`cursor_supported_models`] for listing and used by
+/// [`resolve_cursor_model`] to validate exact account-specific catalog ids.
+///
+/// The cache is account-scoped. Cursor account switches happen in a separate
+/// CLI process while `serve` remains alive; a process-wide, unkeyed catalog
+/// would otherwise keep returning the previous account's model list until the
+/// TTL elapsed. We retain only a short token digest, never the bearer itself.
+#[derive(Debug, Clone)]
+struct LiveCatalogSnapshot {
+    fetched_at: std::time::Instant,
+    account_key: String,
+    models: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct LiveCatalogCache {
+    /// Account currently observed by the auth loader. Keeping this separate
+    /// from the snapshot prevents an old in-flight fetch from repopulating the
+    /// cache after a hot account switch.
+    active_account_key: Option<String>,
+    /// Monotonic (wrapping) generation for the active-account identity. A
+    /// fetch captures this value before going over the network; if auth is
+    /// switched while it is in flight, the completion is discarded even when
+    /// the account later switches back to the same token.
+    generation: u64,
+    snapshot: Option<LiveCatalogSnapshot>,
+}
+
+fn live_catalog_cache() -> &'static std::sync::Mutex<LiveCatalogCache> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<LiveCatalogCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LiveCatalogCache::default()))
+}
+
+const LIVE_CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Store a freshly fetched GetUsableModels catalog (5-minute TTL).
+pub fn store_live_usable_models(models: Vec<String>) {
+    if let Ok(mut guard) = live_catalog_cache().lock() {
+        // This legacy helper has no account identity. It is safe only before
+        // the auth loader has observed an account; account-aware fetches use
+        // `store_live_usable_models_for_account_at_generation` below.
+        if guard.active_account_key.is_some() {
+            return;
+        }
+        guard.snapshot = Some(LiveCatalogSnapshot {
+            fetched_at: std::time::Instant::now(),
+            account_key: String::new(),
+            models,
+        });
+    }
+}
+
+/// Store a catalog only when the account identity has remained unchanged
+/// since the fetch began. This is used by the asynchronous HTTP client; the
+/// generation check closes the A -> B -> A switch race that an account-key
+/// comparison alone cannot detect.
+pub(crate) fn store_live_usable_models_for_account_at_generation(
+    token: &str,
+    generation: u64,
+    models: Vec<String>,
+) {
+    let account_key = account_catalog_key(token);
+    if let Ok(mut guard) = live_catalog_cache().lock() {
+        if guard.active_account_key.as_deref() != Some(account_key.as_str())
+            || guard.generation != generation
+        {
+            return;
+        }
+        guard.snapshot = Some(LiveCatalogSnapshot {
+            fetched_at: std::time::Instant::now(),
+            account_key,
+            models,
+        });
+    }
+}
+
+/// Mark the account whose credentials are currently active. Switching or
+/// logging out immediately retires the previous catalog snapshot.
+pub(crate) fn observe_live_usable_models_account(token: &str) -> u64 {
+    let account_key = account_catalog_key(token);
+    if let Ok(mut guard) = live_catalog_cache().lock() {
+        if guard.active_account_key.as_deref() != Some(account_key.as_str()) {
+            guard.active_account_key = Some(account_key);
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.snapshot = None;
+        }
+        return guard.generation;
+    }
+    // A poisoned cache is treated as a new generation. Callers still proceed
+    // with the request, while the normal lock-recovery path prevents stale
+    // data from being returned.
+    0
+}
+
+/// Clear account identity and any catalog when authentication disappears.
+pub(crate) fn clear_live_usable_models_account() {
+    if let Ok(mut guard) = live_catalog_cache().lock() {
+        if guard.active_account_key.is_some() || guard.snapshot.is_some() {
+            guard.generation = guard.generation.wrapping_add(1);
+        }
+        guard.active_account_key = None;
+        guard.snapshot = None;
+    }
+}
+
+/// Return cached live model ids if still within TTL.
+pub fn cached_live_usable_models() -> Option<Vec<String>> {
+    let guard = live_catalog_cache().lock().ok()?;
+    let snapshot = guard.snapshot.as_ref()?;
+    if let Some(active) = guard.active_account_key.as_deref()
+        && snapshot.account_key != active
+    {
+        return None;
+    }
+    // An account-keyed snapshot must never be visible after logout/unknown
+    // auth. The empty key is reserved for the legacy pre-auth helper.
+    if guard.active_account_key.is_none() && !snapshot.account_key.is_empty() {
+        return None;
+    }
+    (snapshot.fetched_at.elapsed() < LIVE_CATALOG_TTL).then(|| snapshot.models.clone())
+}
+
+/// Resolve one exact id only from the catalog belonging to the currently
+/// observed account. The legacy unkeyed cache is deliberately excluded: it
+/// predates hot account switching and is useful for listing tests, but is not
+/// strong enough evidence to authorize an otherwise unknown wire id.
+fn current_account_live_catalog_model(model: &str) -> Option<String> {
+    let guard = live_catalog_cache().lock().ok()?;
+    let active_account_key = guard.active_account_key.as_deref()?;
+    let snapshot = guard.snapshot.as_ref()?;
+    if snapshot.account_key != active_account_key
+        || snapshot.fetched_at.elapsed() >= LIVE_CATALOG_TTL
+    {
+        return None;
+    }
+    snapshot
+        .models
+        .iter()
+        .find(|id| id.as_str() == model)
+        .cloned()
+}
+
+/// Return a cached catalog only when it was fetched with the current account.
+/// A token rotation for the same account may cause one extra refresh, which is
+/// preferable to presenting another account's model entitlements.
+pub(crate) fn cached_live_usable_models_for_account(token: &str) -> Option<Vec<String>> {
+    let guard = live_catalog_cache().lock().ok()?;
+    let snapshot = guard.snapshot.as_ref()?;
+    let account_key = account_catalog_key(token);
+    if guard.active_account_key.as_deref() != Some(account_key.as_str())
+        || snapshot.account_key != account_key
+        || snapshot.fetched_at.elapsed() >= LIVE_CATALOG_TTL
+    {
+        return None;
+    }
+    Some(snapshot.models.clone())
+}
+
+fn account_catalog_key(token: &str) -> String {
+    let digest = sha2::Sha256::digest(token.as_bytes());
+    // A compact digest is sufficient for cache partitioning and avoids
+    // retaining or logging bearer credentials in process state.
+    format!("{digest:x}")
+}
+
+/// Build the list of supported Cursor model names.
+///
+/// Includes legacy aliases plus any still-fresh live catalog ids from
+/// GetUsableModels. Exact ids from the current account's snapshot are also
+/// accepted by [`resolve_cursor_model`].
+pub fn cursor_supported_models() -> Vec<String> {
+    let mut out: Vec<String> = CURSOR_LEGACY_MODELS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if let Some(live) = cached_live_usable_models() {
+        for id in live {
+            if !out.iter().any(|existing| existing == &id) {
+                out.push(id);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Anthropic `/v1/models` surface ids.
+///
+/// Fable-family catalog ids are rewritten through [`anthropic_list_model_id`] so
+/// Claude Code's model picker / gateway discovery always sees a `[1m]` marker
+/// (needed for 1M `PE` when `ANTHROPIC_BASE_URL` is not api.anthropic.com).
+/// Non-fable ids pass through unchanged.
+pub fn cursor_anthropic_surface_models() -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for id in cursor_supported_models() {
+        let surface = anthropic_list_model_id(&id);
+        if seen.insert(surface.clone()) {
+            out.push(surface);
+        }
+    }
+    // Always advertise the Fable 1M wire id even if the live catalog is empty.
+    let fable_wire = anthropic_list_model_id("claude-fable-5");
+    if seen.insert(fable_wire.clone()) {
+        out.push(fable_wire);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The live catalog is process-global; serialize tests that mutate it so
+    // parallel test execution cannot make one account's snapshot look stale.
+    fn cache_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        use std::sync::{Mutex, OnceLock};
+        static CACHE_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        CACHE_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    #[test]
+    fn fable_thinking_max_gets_thinking_effort_context_params() {
+        let params = requested_model_parameters("claude-fable-5-thinking-max");
+        let map: std::collections::BTreeMap<_, _> =
+            params.into_iter().map(|p| (p.id, p.value)).collect();
+        assert_eq!(map.get("thinking").map(String::as_str), Some("true"));
+        assert_eq!(map.get("effort").map(String::as_str), Some("max"));
+        assert_eq!(map.get("context").map(String::as_str), Some("1m"));
+    }
+
+    #[test]
+    fn non_thinking_catalog_id_does_not_invent_thinking_param() {
+        // Anthropic Messages `thinking` is not an input to this function.
+        // A catalog id without a thinking/effort suffix must not grow those
+        // parameters (do not duplicate Anthropic generation controls here).
+        let params = requested_model_parameters("composer-2.5");
+        let ids: Vec<&str> = params.iter().map(|p| p.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"thinking"),
+            "composer-2.5 must not get thinking=true from a fake Anthropic overlay: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"effort"),
+            "composer-2.5 must not get an invented effort param: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_legacy_cursor() {
+        let r = resolve_cursor_model("cursor").unwrap();
+        // Bare "cursor" is not a valid upstream id; map to Composer.
+        assert_eq!(r.model_id, "composer-2.5");
+        assert_eq!(r.mode, CursorAgentMode::Agent);
+    }
+
+    #[test]
+    fn resolve_legacy_cursor_agent() {
+        let r = resolve_cursor_model("cursor-agent").unwrap();
+        assert_eq!(r.mode, CursorAgentMode::Agent);
+    }
+
+    #[test]
+    fn resolve_legacy_cursor_plan() {
+        let r = resolve_cursor_model("cursor-plan").unwrap();
+        assert_eq!(r.mode, CursorAgentMode::Plan);
+    }
+
+    #[test]
+    fn resolve_legacy_cursor_ask() {
+        let r = resolve_cursor_model("cursor-ask").unwrap();
+        assert_eq!(r.mode, CursorAgentMode::Ask);
+    }
+
+    #[test]
+    fn resolve_prefixed_cursor() {
+        let r = resolve_cursor_model("cursor:gpt-5.5").unwrap();
+        assert_eq!(r.model_id, "gpt-5.5");
+        assert_eq!(r.mode, CursorAgentMode::Agent);
+    }
+
+    #[test]
+    fn resolve_prefixed_fable_alias_to_catalog_id() {
+        let r = resolve_cursor_model("cursor:claude-fable-5[1m]").unwrap();
+        assert_eq!(r.model_id, "claude-fable-5-thinking-max");
+        assert_eq!(r.mode, CursorAgentMode::Agent);
+
+        let r = resolve_cursor_model("cursor-plan:fable[1m]").unwrap();
+        assert_eq!(r.model_id, "claude-fable-5-thinking-max");
+        assert_eq!(r.mode, CursorAgentMode::Plan);
+    }
+
+    #[test]
+    fn apply_effort_remaps_fable_alias_for_grok_build_fast() {
+        assert_eq!(
+            apply_effort_to_cursor_model("claude-fable-5[1m]", Some("low")),
+            "claude-fable-5-thinking-low[1m]"
+        );
+        assert_eq!(
+            apply_effort_to_cursor_model("claude-fable-5[1m]", Some("fast")),
+            "claude-fable-5-thinking-low[1m]"
+        );
+        let resolved = resolve_cursor_model(&apply_effort_to_cursor_model(
+            "claude-fable-5[1m]",
+            Some("low"),
+        ))
+        .unwrap();
+        assert_eq!(resolved.model_id, "claude-fable-5-thinking-low");
+    }
+
+    #[test]
+    fn resolve_anthropic_aliases_for_cursor_alias_provider() {
+        assert_eq!(cursor_haiku_model_id(None), "claude-haiku-4-5");
+        assert_eq!(
+            cursor_haiku_model_id(Some(" claude-opus-5-thinking-high ")),
+            "claude-opus-5-thinking-high"
+        );
+
+        let r = resolve_cursor_model("fable").unwrap();
+        assert_eq!(r.model_id, "claude-fable-5-thinking-max");
+        assert_eq!(r.mode, CursorAgentMode::Agent);
+
+        let r = resolve_cursor_model("claude-fable-5").unwrap();
+        assert_eq!(r.model_id, "claude-fable-5-thinking-max");
+
+        let r = resolve_cursor_model("claude-fable-5-thinking-high").unwrap();
+        assert_eq!(r.model_id, "claude-fable-5-thinking-high");
+
+        let r = resolve_cursor_model("haiku").unwrap();
+        assert_eq!(r.model_id, "claude-haiku-4-5");
+
+        let r = resolve_cursor_model("claude-haiku-4-5").unwrap();
+        assert_eq!(r.model_id, "claude-haiku-4-5");
+
+        let r = resolve_cursor_model("claude-opus-5").unwrap();
+        assert_eq!(r.model_id, "claude-opus-5-thinking-high");
+
+        let r = resolve_cursor_model("claude-opus-4-7").unwrap();
+        assert_eq!(r.model_id, "claude-opus-4-7-high");
+
+        let r = resolve_cursor_model("claude-opus-4-8").unwrap();
+        assert_eq!(r.model_id, "claude-opus-4-8-high");
+    }
+
+    #[test]
+    fn strips_1m_suffix_before_cursor_resolution() {
+        let r = resolve_cursor_model("claude-fable-5[1m]").unwrap();
+        assert_eq!(r.model_id, "claude-fable-5-thinking-max");
+        let r = resolve_cursor_model("fable[1m]").unwrap();
+        assert_eq!(r.model_id, "claude-fable-5-thinking-max");
+        let r = resolve_cursor_model("claude-fable-5-thinking-max[1m]").unwrap();
+        assert_eq!(r.model_id, "claude-fable-5-thinking-max");
+    }
+
+    #[test]
+    fn anthropic_wire_model_marks_fable_as_1m() {
+        assert_eq!(anthropic_wire_model("fable"), "claude-fable-5[1m]");
+        assert_eq!(anthropic_wire_model("claude-fable-5"), "claude-fable-5[1m]");
+        assert_eq!(
+            anthropic_wire_model("claude-fable-5-thinking-max"),
+            "claude-fable-5[1m]"
+        );
+        assert_eq!(
+            anthropic_wire_model("claude-fable-5[1m]"),
+            "claude-fable-5[1m]"
+        );
+        assert_eq!(
+            anthropic_wire_model("claude-fable-5-thinking-high[1m]"),
+            "claude-fable-5[1m]"
+        );
+        assert_eq!(anthropic_wire_model("composer-2.5"), "composer-2.5");
+    }
+
+    #[test]
+    fn anthropic_list_model_id_keeps_effort_tier_with_1m() {
+        assert_eq!(anthropic_list_model_id("fable"), "claude-fable-5[1m]");
+        assert_eq!(
+            anthropic_list_model_id("claude-fable-5"),
+            "claude-fable-5[1m]"
+        );
+        assert_eq!(
+            anthropic_list_model_id("claude-fable-5-thinking-max"),
+            "claude-fable-5-thinking-max[1m]"
+        );
+        assert_eq!(
+            anthropic_list_model_id("claude-fable-5-thinking-high[1m]"),
+            "claude-fable-5-thinking-high[1m]"
+        );
+        assert_eq!(anthropic_list_model_id("composer-2.5"), "composer-2.5");
+    }
+
+    #[test]
+    fn anthropic_surface_models_advertise_fable_1m() {
+        let models = cursor_anthropic_surface_models();
+        assert!(models.iter().any(|m| m == "claude-opus-5"));
+        assert!(models.iter().any(|m| m == "claude-opus-5-thinking-high"));
+        assert!(
+            models.iter().any(|m| m == "claude-fable-5[1m]"),
+            "missing claude-fable-5[1m] in {models:?}"
+        );
+        // Bare fable catalog ids must not appear without the wire marker —
+        // Claude Code gateway PE falls back to 200k without `[1m]`.
+        assert!(!models.iter().any(|m| {
+            let lower = m.to_ascii_lowercase();
+            (lower.contains("fable") || lower == "claude-fable-5") && !lower.contains("[1m]")
+        }));
+    }
+
+    #[test]
+    fn wire_and_list_ids_round_trip_through_resolve() {
+        for listed in [
+            "claude-fable-5[1m]",
+            "claude-fable-5-thinking-max[1m]",
+            "claude-fable-5-thinking-high[1m]",
+        ] {
+            let resolved = resolve_cursor_model(listed).unwrap();
+            assert!(
+                resolved.model_id.starts_with("claude-fable-5"),
+                "{listed} → {}",
+                resolved.model_id
+            );
+            assert_eq!(anthropic_wire_model(listed), "claude-fable-5[1m]");
+        }
+    }
+
+    #[test]
+    fn resolve_composer_as_agent_model_id() {
+        let r = resolve_cursor_model("composer-2.5").unwrap();
+        assert_eq!(r.model_id, "composer-2.5");
+        assert_eq!(r.mode, CursorAgentMode::Agent);
+    }
+
+    #[test]
+    fn resolve_prefixed_cursor_plan() {
+        let r = resolve_cursor_model("cursor-plan:gpt-5.5").unwrap();
+        assert_eq!(r.model_id, "gpt-5.5");
+        assert_eq!(r.mode, CursorAgentMode::Plan);
+    }
+
+    #[test]
+    fn resolve_prefixed_cursor_ask() {
+        let r = resolve_cursor_model("cursor-ask:gpt-5.5").unwrap();
+        assert_eq!(r.model_id, "gpt-5.5");
+        assert_eq!(r.mode, CursorAgentMode::Ask);
+    }
+
+    #[test]
+    fn resolve_prefixed_cursor_agent() {
+        let r = resolve_cursor_model("cursor-agent:gpt-5.5").unwrap();
+        assert_eq!(r.model_id, "gpt-5.5");
+        assert_eq!(r.mode, CursorAgentMode::Agent);
+    }
+
+    #[test]
+    fn resolve_unknown_model_errors() {
+        let r = resolve_cursor_model("unknown-model");
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn resolve_composer_models() {
+        let r = resolve_cursor_model("composer-2.5").unwrap();
+        assert_eq!(r.model_id, "composer-2.5");
+        assert_eq!(r.mode, CursorAgentMode::Agent);
+
+        let r = resolve_cursor_model("composer-2.5-fast").unwrap();
+        assert_eq!(r.model_id, "composer-2.5-fast");
+        assert_eq!(r.mode, CursorAgentMode::Agent);
+    }
+
+    #[test]
+    fn supported_models_includes_all_legacy() {
+        let models = cursor_supported_models();
+        for m in CURSOR_LEGACY_MODELS {
+            assert!(models.contains(&m.to_string()), "missing {m}");
+        }
+    }
+
+    #[test]
+    fn live_catalog_cache_does_not_cross_account_switches() {
+        let _guard = cache_test_guard();
+
+        clear_live_usable_models_account();
+        let account_a_generation = observe_live_usable_models_account("account-a-token");
+        store_live_usable_models_for_account_at_generation(
+            "account-a-token",
+            account_a_generation,
+            vec!["gemini-a".into()],
+        );
+        assert_eq!(
+            cached_live_usable_models_for_account("account-a-token"),
+            Some(vec!["gemini-a".into()])
+        );
+
+        let account_b_generation = observe_live_usable_models_account("account-b-token");
+        assert!(
+            cached_live_usable_models_for_account("account-b-token").is_none(),
+            "switching accounts must retire the previous snapshot before refetch"
+        );
+        assert!(
+            cached_live_usable_models().is_none(),
+            "unkeyed listing must not expose the previous account's catalog"
+        );
+
+        // A response started under account A can finish after the switch; it
+        // must not repopulate the account-B cache.
+        store_live_usable_models_for_account_at_generation(
+            "account-a-token",
+            account_a_generation,
+            vec!["stale-a".into()],
+        );
+        assert!(cached_live_usable_models().is_none());
+
+        store_live_usable_models_for_account_at_generation(
+            "account-b-token",
+            account_b_generation,
+            vec!["gemini-b".into()],
+        );
+        assert_eq!(
+            cached_live_usable_models_for_account("account-b-token"),
+            Some(vec!["gemini-b".into()])
+        );
+        assert_eq!(cached_live_usable_models(), Some(vec!["gemini-b".into()]));
+        clear_live_usable_models_account();
+    }
+
+    #[test]
+    fn current_account_live_catalog_ids_resolve_exactly_with_all_modes() {
+        let _guard = cache_test_guard();
+
+        clear_live_usable_models_account();
+        let generation = observe_live_usable_models_account("account-a-token");
+        store_live_usable_models_for_account_at_generation(
+            "account-a-token",
+            generation,
+            vec!["frontier-account-model".into()],
+        );
+
+        for (requested, expected_mode) in [
+            ("frontier-account-model", CursorAgentMode::Agent),
+            ("cursor:frontier-account-model", CursorAgentMode::Agent),
+            (
+                "cursor-agent:frontier-account-model",
+                CursorAgentMode::Agent,
+            ),
+            ("cursor-plan:frontier-account-model", CursorAgentMode::Plan),
+            ("cursor-ask:frontier-account-model", CursorAgentMode::Ask),
+        ] {
+            let resolved = resolve_cursor_model(requested).unwrap();
+            assert_eq!(resolved.model_id, "frontier-account-model");
+            assert_eq!(resolved.mode, expected_mode);
+        }
+
+        assert!(
+            resolve_cursor_model("Frontier-Account-Model").is_err(),
+            "live catalog ids must retain Cursor's exact case-sensitive spelling"
+        );
+
+        observe_live_usable_models_account("account-b-token");
+        assert!(
+            resolve_cursor_model("frontier-account-model").is_err(),
+            "switching accounts must immediately retire account A's dynamic ids"
+        );
+        clear_live_usable_models_account();
+    }
+
+    #[test]
+    fn legacy_unkeyed_catalog_does_not_authorize_unknown_model_ids() {
+        let _guard = cache_test_guard();
+
+        clear_live_usable_models_account();
+        store_live_usable_models(vec!["legacy-frontier-model".into()]);
+        assert!(
+            cursor_supported_models().contains(&"legacy-frontier-model".to_string()),
+            "the legacy helper remains available to listing-only callers"
+        );
+        assert!(
+            resolve_cursor_model("legacy-frontier-model").is_err(),
+            "an unkeyed catalog must not authorize an otherwise unknown wire id"
+        );
+        clear_live_usable_models_account();
+    }
+
+    #[test]
+    fn stale_catalog_completion_is_rejected_after_account_switch_back() {
+        let _guard = cache_test_guard();
+
+        clear_live_usable_models_account();
+        let generation_a = observe_live_usable_models_account("account-a-token");
+        let _generation_b = observe_live_usable_models_account("account-b-token");
+        let generation_a_again = observe_live_usable_models_account("account-a-token");
+        assert_ne!(
+            generation_a, generation_a_again,
+            "each account identity transition must advance the cache generation"
+        );
+
+        // The first A request completed after A -> B -> A. A key-only check
+        // would incorrectly accept this response; the captured generation
+        // must reject it.
+        store_live_usable_models_for_account_at_generation(
+            "account-a-token",
+            generation_a,
+            vec!["stale-a".into()],
+        );
+        assert!(cached_live_usable_models().is_none());
+
+        store_live_usable_models_for_account_at_generation(
+            "account-a-token",
+            generation_a_again,
+            vec!["fresh-a".into()],
+        );
+        assert_eq!(cached_live_usable_models(), Some(vec!["fresh-a".into()]));
+        clear_live_usable_models_account();
+    }
+
+    #[test]
+    fn unkeyed_catalog_is_not_visible_after_account_observation() {
+        let _guard = cache_test_guard();
+
+        clear_live_usable_models_account();
+        store_live_usable_models(vec!["legacy-model".into()]);
+        assert_eq!(
+            cached_live_usable_models(),
+            Some(vec!["legacy-model".into()])
+        );
+        observe_live_usable_models_account("account-a-token");
+        assert!(cached_live_usable_models().is_none());
+        clear_live_usable_models_account();
+    }
+
+    #[test]
+    fn resolve_gemini_31_pro_as_cursor_catalog_model() {
+        let resolved = resolve_cursor_model("gemini-3.1-pro").unwrap();
+        assert_eq!(resolved.model_id, "gemini-3.1-pro");
+        assert_eq!(resolved.mode, CursorAgentMode::Agent);
+    }
+}

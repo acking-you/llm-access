@@ -13,6 +13,7 @@ import {
   Network,
   PanelLeftClose,
   PanelLeftOpen,
+  RadioTower,
   Search,
   Settings2,
   ShieldCheck,
@@ -33,6 +34,7 @@ import { JournalPage } from "./pages/JournalPage";
 import { KiroRuntimePage } from "./pages/KiroRuntimePage";
 import { ModerationPage } from "./pages/ModerationPage";
 import { MonitorPage } from "./pages/MonitorPage";
+import { CursorRuntimePage } from "./pages/CursorRuntimePage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ProxiesPage } from "./pages/ProxiesPage";
 import { PricingPage } from "./pages/PricingPage";
@@ -56,6 +58,7 @@ type RouteId =
   | "kiro-groups"
   | "kiro-models"
   | "kiro-upstreams"
+  | "cursor-runtime"
   | "moderation"
   | "ai-review"
   | "runtime-settings"
@@ -68,7 +71,7 @@ interface RouteDefinition {
   label: string;
   description: string;
   icon: LucideIcon;
-  group: "概览" | "可观测性" | "Codex" | "Kiro" | "策略" | "系统";
+  group: "概览" | "可观测性" | "Codex" | "Kiro" | "Cursor" | "策略" | "系统";
 }
 
 const ROUTES: RouteDefinition[] = [
@@ -87,6 +90,7 @@ const ROUTES: RouteDefinition[] = [
   { id: "kiro-groups", path: "/console/kiro/groups", label: "账号组", description: "Kiro 路由候选集合", icon: Boxes, group: "Kiro" },
   { id: "kiro-models", path: "/console/kiro/models", label: "模型目录", description: "内置覆盖与自定义模型", icon: Sparkles, group: "Kiro" },
   { id: "kiro-upstreams", path: "/console/kiro/upstreams", label: "Anthropic 通道", description: "直连通道、权重、模型和使用量", icon: Network, group: "Kiro" },
+  { id: "cursor-runtime", path: "/console/cursor/runtime", label: "运行与账号池", description: "AgentService/Run、号池和官方用量", icon: RadioTower, group: "Cursor" },
   { id: "moderation", path: "/console/policy/moderation", label: "审核策略", description: "封禁、关键词、白名单与分类", icon: ShieldCheck, group: "策略" },
   { id: "ai-review", path: "/console/policy/ai-review", label: "AI Reviewer", description: "模型复核、Runs、Prompts 和事件", icon: BrainCircuit, group: "策略" },
   { id: "runtime-settings", path: "/console/system/runtime", label: "运行时配置", description: "完整 llm-access 运行参数", icon: Settings2, group: "系统" },
@@ -94,11 +98,11 @@ const ROUTES: RouteDefinition[] = [
   { id: "proxies", path: "/console/system/proxies", label: "代理与绑定", description: "代理槽位、Provider 绑定与检查", icon: Network, group: "系统" },
 ];
 
-const GROUPS: RouteDefinition["group"][] = ["概览", "可观测性", "Codex", "Kiro", "策略", "系统"];
+const GROUPS: RouteDefinition["group"][] = ["概览", "可观测性", "Codex", "Kiro", "Cursor", "策略", "系统"];
 
 function routeFromPath(pathname: string): RouteId {
   const normalized = pathname === "/" ? "/console" : pathname.replace(/\/+$/, "");
-  if (normalized === "/console/usage/codex" || normalized === "/console/usage/kiro") return "usage";
+  if (normalized === "/console/usage/codex" || normalized === "/console/usage/kiro" || normalized === "/console/usage/cursor") return "usage";
   return ROUTES.find((route) => route.path === normalized)?.id ?? "dashboard";
 }
 
@@ -283,6 +287,7 @@ function renderRoute(route: RouteId, navigate: (route: string) => void): ReactNo
     case "journal": return <JournalPage />;
     case "requests": return <RequestsPage />;
     case "kiro-runtime": return <KiroRuntimePage onNavigate={navigate} />;
+    case "cursor-runtime": return <CursorRuntimePage />;
     case "moderation": return <ModerationPage />;
     case "ai-review": return <AiReviewConsole />;
     case "runtime-settings": return <SettingsPage />;

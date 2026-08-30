@@ -62,7 +62,7 @@ function json(method: string, body?: JsonValue): RequestInit {
 }
 
 export interface UsageQuery {
-  provider: "codex" | "kiro";
+  provider: "codex" | "kiro" | "cursor";
   limit?: number;
   offset?: number;
   key_id?: string;
@@ -129,10 +129,13 @@ export const gatewayApi = {
       })}`,
     );
   },
-  usageDetail: (provider: "codex" | "kiro", id: string) => {
-    const root = provider === "codex" ? "llm" : "kiro";
+  usageDetail: (provider: "codex" | "kiro" | "cursor", id: string) => {
+    const root = provider === "codex" ? "llm" : provider === "kiro" ? "kiro" : "cursor";
     return request<JsonObject>(`/admin/${root}-gateway/usage/${encodeURIComponent(id)}`);
   },
+  cursorStatus: () => request<JsonObject>("/admin/cursor-gateway/status"),
+  cursorAccounts: () => request<JsonObject>("/admin/cursor-gateway/accounts"),
+  cursorUsage: () => request<JsonObject>("/admin/cursor-gateway/usage"),
   usageFilters: () => request<JsonObject>("/admin/llm-gateway/usage/filter-options"),
   metrics: (providerType: string, source: string, window: string) =>
     request<JsonObject>(

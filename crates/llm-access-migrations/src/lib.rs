@@ -364,9 +364,19 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         sql: include_str!("../migrations/postgres/0069_codex_client_version_0150_1.sql"),
     },
     // Versions 70 and 71 were deployed from the long-lived Cursor feature
-    // branch into the shared production migration ledger. Keep them reserved
-    // even though that feature is not part of main; migration identity is a
-    // database-wide contract and must never be reused by another branch.
+    // branch into the shared production migration ledger. Migration identity
+    // is a database-wide contract, so keep both entries even as the runtime is
+    // simplified away from the original ACP design.
+    SqlMigration {
+        version: 70,
+        name: "cursor_acp",
+        sql: include_str!("../migrations/postgres/0070_cursor_acp.sql"),
+    },
+    SqlMigration {
+        version: 71,
+        name: "cursor_accounts",
+        sql: include_str!("../migrations/postgres/0071_cursor_accounts.sql"),
+    },
     SqlMigration {
         version: 72,
         name: "codex_upstream_error_cooldown_60_seconds",
@@ -1328,5 +1338,33 @@ mod tests {
             .sql
             .contains("codex_usage_pre_subtraction_enabled"));
         assert!(migration.sql.contains("DEFAULT 3560"));
+    }
+
+    #[test]
+    fn postgres_migration_70_adds_cursor_acp_tables() {
+        let migrations = super::postgres_migrations();
+        let migration = migrations
+            .iter()
+            .find(|migration| migration.version == 70)
+            .expect("migration 70 registered");
+        assert_eq!(migration.name, "cursor_acp");
+        assert!(migration.sql.contains("llm_cursor_acp_runtime"));
+        assert!(migration.sql.contains("llm_cursor_acp_sessions"));
+        assert!(migration.sql.contains("'cursor'"));
+    }
+
+    #[test]
+    fn postgres_migration_71_adds_cursor_account_pool() {
+        let migrations = super::postgres_migrations();
+        let migration = migrations
+            .iter()
+            .find(|migration| migration.version == 71)
+            .expect("migration 71 registered");
+        assert_eq!(migration.name, "cursor_accounts");
+        assert!(migration.sql.contains("llm_cursor_accounts"));
+        assert!(migration.sql.contains("auth_json"));
+        assert!(migration
+            .sql
+            .contains("idx_llm_cursor_accounts_one_selected"));
     }
 }

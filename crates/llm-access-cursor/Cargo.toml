@@ -1,0 +1,36 @@
+[package]
+name = "llm-access-cursor"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+http = { workspace = true }
+llm-access-core = { path = "../llm-access-core" }
+llm-access-cursor-protocol = { path = "../llm-access-cursor-protocol" }
+native-tls = "0.2"
+postgres = { version = "0.19", features = ["with-serde_json-1"] }
+postgres-native-tls = "0.5"
+llm-access-kiro = { path = "../llm-access-kiro" }
+llm-access-store = { path = "../llm-access-store", default-features = false }
+llm-access-support = { path = "../llm-access-support" }
+llm-usage-journal = { path = "../llm-usage-journal" }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { version = "1.24", features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
