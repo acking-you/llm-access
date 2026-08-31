@@ -27,6 +27,7 @@ const AUTH_REFRESH_RETRY_MIN_DELAY_MS: u64 = 200;
 const AUTH_REFRESH_RETRY_MAX_DELAY_MS: u64 = 2_000;
 const RETRYABLE_STATUS_MIN_DELAY_MS: u64 = 500;
 const RETRYABLE_STATUS_MAX_DELAY_MS: u64 = 3_000;
+const CODEX_HTTP_RETRY_BASE_DELAY_MS: u64 = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SameAccountRetryReason {
@@ -40,6 +41,7 @@ pub enum SameAccountRetryReason {
     StreamTokenIdleTimeout,
     InvalidThinkingSignature,
     PolicyModelFallback,
+    CodexServerOverloaded,
 }
 
 impl SameAccountRetryReason {
@@ -55,6 +57,7 @@ impl SameAccountRetryReason {
             Self::StreamTokenIdleTimeout => "stream_token_idle_timeout",
             Self::InvalidThinkingSignature => "invalid_thinking_signature",
             Self::PolicyModelFallback => "policy_model_fallback",
+            Self::CodexServerOverloaded => "codex_server_overloaded",
         }
     }
 }
@@ -136,8 +139,20 @@ pub fn randomized_same_account_retry_delay(reason: SameAccountRetryReason) -> Du
         SameAccountRetryReason::StreamError | SameAccountRetryReason::StreamTokenIdleTimeout => {
             (400, 600)
         },
+        // The Codex HTTP path supplies its own exponential delay; this value
+        // is only a safe fallback for callers that need a reason-only delay.
+        SameAccountRetryReason::CodexServerOverloaded => (200, 200),
     };
     Duration::from_millis(rand::rng().random_range(min_ms..=max_ms))
+}
+
+/// Codex's HTTP retry policy uses a 200 ms exponential backoff with ±10%
+/// jitter for 5xx responses. `attempt` is one-based (the first retry is 1).
+pub fn codex_http_retry_delay(attempt: u64) -> Duration {
+    let multiplier = 2_u64.saturating_pow(attempt.saturating_sub(1) as u32);
+    let raw_ms = CODEX_HTTP_RETRY_BASE_DELAY_MS.saturating_mul(multiplier);
+    let jitter: f64 = rand::rng().random_range(0.9..1.1);
+    Duration::from_millis((raw_ms as f64 * jitter) as u64)
 }
 pub fn same_account_retry_delay(
     reason: SameAccountRetryReason,

@@ -608,6 +608,32 @@ pub struct UsageMetricsSummary {
     pub usage_missing_count: u64,
     /// Requests missing credit usage.
     pub credit_usage_missing_count: u64,
+    /// Requests that recorded at least one route cooldown decision.
+    #[serde(default)]
+    pub cooldown_request_count: u64,
+    /// Individual cooldown decisions recorded by the dispatcher.
+    #[serde(default)]
+    pub cooldown_event_count: u64,
+    /// Cooldown reasons observed in the window.
+    #[serde(default)]
+    pub cooldown_reasons: Vec<UsageMetricsReasonView>,
+    /// Route rejection reasons observed in the window.
+    #[serde(default)]
+    pub route_rejection_reasons: Vec<UsageMetricsReasonView>,
+    /// Same-account retry reasons observed in the window.
+    #[serde(default)]
+    pub retry_reasons: Vec<UsageMetricsReasonView>,
+}
+
+/// Count of one diagnostic reason in a metrics window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UsageMetricsReasonView {
+    /// Stable machine-readable reason label.
+    pub reason: String,
+    /// Number of individual diagnostic events carrying this reason.
+    pub event_count: u64,
+    /// Number of distinct usage requests carrying this reason.
+    pub request_count: u64,
 }
 
 /// One grouped monitoring row for accounts or proxies.

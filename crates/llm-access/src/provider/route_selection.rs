@@ -103,6 +103,9 @@ fn shortest_wait(current: Option<Duration>, next: Duration) -> Option<Duration> 
 #[derive(Clone, Debug, Default)]
 pub(super) struct CodexRouteSelectionDiagnostics {
     pub reasons: BTreeSet<&'static str>,
+    pub account_cooldown_count: u64,
+    pub model_limit_cooldown_count: u64,
+    pub shortest_cooldown_ms: Option<u64>,
 }
 
 pub(super) struct CodexRouteSelectionContext<'a> {
@@ -216,7 +219,15 @@ pub async fn select_codex_route_with_account_permit(
             {
                 saw_account_cooldown = true;
                 diagnostics.reasons.insert("account_cooldown");
+                diagnostics.account_cooldown_count =
+                    diagnostics.account_cooldown_count.saturating_add(1);
                 shortest_cooldown = shortest_wait(shortest_cooldown, cooldown.remaining);
+                diagnostics.shortest_cooldown_ms = Some(
+                    diagnostics
+                        .shortest_cooldown_ms
+                        .unwrap_or(u64::MAX)
+                        .min(cooldown.remaining.as_millis().min(u128::from(u64::MAX)) as u64),
+                );
                 tracing::debug!(
                     account = %route.account_name,
                     cooldown_remaining_ms = cooldown.remaining.as_millis() as u64,
@@ -235,7 +246,15 @@ pub async fn select_codex_route_with_account_permit(
             {
                 saw_limit_cooldown = true;
                 diagnostics.reasons.insert("model_limit_cooldown");
+                diagnostics.model_limit_cooldown_count =
+                    diagnostics.model_limit_cooldown_count.saturating_add(1);
                 shortest_cooldown = shortest_wait(shortest_cooldown, cooldown.remaining);
+                diagnostics.shortest_cooldown_ms = Some(
+                    diagnostics
+                        .shortest_cooldown_ms
+                        .unwrap_or(u64::MAX)
+                        .min(cooldown.remaining.as_millis().min(u128::from(u64::MAX)) as u64),
+                );
                 tracing::debug!(
                     account = %route.account_name,
                     limit_id,

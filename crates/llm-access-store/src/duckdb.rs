@@ -832,6 +832,10 @@ struct UsageMetricsAccumulator {
     accounts: BTreeMap<String, UsageMetricsGroupAccumulator>,
     proxies: BTreeMap<String, UsageMetricsGroupAccumulator>,
     non_ok_status_codes: BTreeMap<i32, u64>,
+    cooldown_reasons: BTreeMap<String, (u64, u64)>,
+    route_rejection_reasons: BTreeMap<String, (u64, u64)>,
+    retry_reasons: BTreeMap<String, (u64, u64)>,
+    cooldown_request_count: u64,
 }
 
 #[cfg(feature = "duckdb-runtime")]
@@ -842,6 +846,8 @@ struct UsageMetricsObservedRow {
     latency_ms: Option<i64>,
     routing_wait_ms: Option<i64>,
     quota_failover_count: u64,
+    same_account_retry_reasons_json: String,
+    routing_diagnostics_json: Option<String>,
     downstream_disconnect: bool,
     usage_missing: bool,
     credit_usage_missing: bool,

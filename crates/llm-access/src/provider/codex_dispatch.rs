@@ -68,8 +68,8 @@ use super::{
         classify_codex_upstream_failure, CodexClassifiedUpstreamError, CodexUpstreamErrorClass,
     },
     errors::{
-        codex_all_routes_cooling_down_body, codex_error_type_for_status, codex_surface_error_body,
-        codex_surface_error_body_with_code, codex_surface_error_response,
+        codex_all_routes_cooling_down_body, codex_error_type_for_status, codex_http_retry_delay,
+        codex_surface_error_body, codex_surface_error_body_with_code, codex_surface_error_response,
         codex_surface_error_response_with_code, extract_error_message_from_json_value,
         randomized_same_account_retry_delay, summarize_error_bytes, SameAccountRetryReason,
     },
@@ -79,18 +79,18 @@ use super::{
         CodexRouteSelectionContext, CodexRouteSelectionDiagnostics,
     },
     usage_meta::{
-        capture_client_request_body_json, capture_codex_account_installation_id,
-        capture_codex_dispatch_request_json, capture_codex_prepared_request_json,
-        capture_error_body, capture_error_bytes, capture_error_message,
-        extract_model_from_json_body, merge_routing_diagnostics_json, send_upstream_request,
-        strip_codex_stream_request_bodies,
+        append_routing_diagnostic_event, capture_client_request_body_json,
+        capture_codex_account_installation_id, capture_codex_dispatch_request_json,
+        capture_codex_prepared_request_json, capture_error_body, capture_error_bytes,
+        capture_error_message, extract_model_from_json_body, merge_routing_diagnostics_json,
+        send_upstream_request, strip_codex_stream_request_bodies,
     },
     util::{clamp_duration_ms, now_millis},
     CodexAccountCooldowns, CodexAffinityId, CodexAffinityRuntimeConfig, CodexAuthSnapshot,
     CodexCompletedResponseContext, CodexPreflightFailureRecord, CodexSessionAffinity,
     CodexStreamContext, CodexStreamRecordGuard, CodexUpstreamResponseContext,
     CodexUpstreamResponseParts, LimitPermit, ProviderDispatchDeps, ProviderUsageMetadata,
-    RpmLimitRejection, StreamRecordState,
+    RpmLimitRejection, RpmLimiter, RpmReservation, StreamRecordState,
 };
 use crate::{
     codex_refresh,
@@ -835,6 +835,7 @@ pub async fn dispatch_codex_proxy(
         ) {
             Ok(reservation) => reservation,
             Err(rejection) => {
+                capture_codex_local_rpm_rejection(&mut usage_meta, rejection);
                 shortest_local_rpm_rejection =
                     Some(shorter_rpm_rejection(shortest_local_rpm_rejection, rejection));
                 usage_meta.mark_failover();
@@ -856,27 +857,67 @@ pub async fn dispatch_codex_proxy(
                 continue;
             },
         };
-        let mut response =
-            match send_upstream_request(&client, upstream, &mut usage_meta, Some(rpm_reservation))
-                .await
-            {
-                Ok(response) => {
-                    usage_meta.mark_upstream_headers();
-                    response
-                },
-                Err(_) => {
-                    usage_meta.mark_failover();
-                    exclude_codex_rpm_identity(&routes, &mut failed_accounts, &route.rpm_identity);
-                    if attempt_count >= account_attempt_limit {
-                        return (
-                            StatusCode::BAD_GATEWAY,
-                            "all eligible codex accounts failed for this request",
-                        )
-                            .into_response();
-                    }
-                    continue;
-                },
-            };
+        let retry_request = || {
+            add_codex_upstream_headers(
+                client.request(method.clone(), upstream_url.clone()),
+                &request_headers,
+                &prepared,
+                &auth,
+                &runtime_config.client_version,
+            )
+        };
+        let mut response = match send_codex_request_with_http_retries(
+            &client,
+            upstream,
+            retry_request,
+            rpm_reservation,
+            CodexHttpRetryContext {
+                meta: &mut usage_meta,
+                rpm_limiter: &rpm_limiter,
+                rpm_scope: &format!("codex:{}", route.rpm_identity),
+                rpm_limit: route.account_request_rpm_limit,
+            },
+        )
+        .await
+        {
+            Ok(response) => {
+                usage_meta.mark_upstream_headers();
+                response
+            },
+            Err(CodexRequestSendError::Rpm(rejection)) => {
+                capture_codex_local_rpm_rejection(&mut usage_meta, rejection);
+                shortest_local_rpm_rejection =
+                    Some(shorter_rpm_rejection(shortest_local_rpm_rejection, rejection));
+                usage_meta.mark_failover();
+                exclude_codex_rpm_identity(&routes, &mut failed_accounts, &route.rpm_identity);
+                if attempt_count >= account_attempt_limit
+                    || !has_unfailed_codex_route(&routes, &failed_accounts)
+                {
+                    return last_upstream_rate_limit.as_ref().map_or_else(
+                        || {
+                            codex_rpm_limit_response(
+                                &gateway_path,
+                                shortest_local_rpm_rejection.unwrap_or(rejection),
+                            )
+                        },
+                        |error| codex_saved_upstream_failure_response(&gateway_path, error),
+                    );
+                }
+                continue;
+            },
+            Err(CodexRequestSendError::Transport) => {
+                usage_meta.mark_failover();
+                exclude_codex_rpm_identity(&routes, &mut failed_accounts, &route.rpm_identity);
+                if attempt_count >= account_attempt_limit {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        "all eligible codex accounts failed for this request",
+                    )
+                        .into_response();
+                }
+                continue;
+            },
+        };
         if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             match codex_refresh::ensure_context_for_route(&route, route_store.as_ref(), true).await
             {
@@ -906,6 +947,7 @@ pub async fn dispatch_codex_proxy(
                     ) {
                         Ok(reservation) => reservation,
                         Err(rejection) => {
+                            capture_codex_local_rpm_rejection(&mut usage_meta, rejection);
                             shortest_local_rpm_rejection = Some(shorter_rpm_rejection(
                                 shortest_local_rpm_rejection,
                                 rejection,
@@ -934,11 +976,26 @@ pub async fn dispatch_codex_proxy(
                             continue 'account_loop;
                         },
                     };
-                    response = match send_upstream_request(
+                    let retry_request = || {
+                        add_codex_upstream_headers(
+                            client.request(method.clone(), upstream_url.clone()),
+                            &request_headers,
+                            &prepared,
+                            &auth,
+                            &runtime_config.client_version,
+                        )
+                    };
+                    response = match send_codex_request_with_http_retries(
                         &client,
                         retry,
-                        &mut usage_meta,
-                        Some(rpm_reservation),
+                        retry_request,
+                        rpm_reservation,
+                        CodexHttpRetryContext {
+                            meta: &mut usage_meta,
+                            rpm_limiter: &rpm_limiter,
+                            rpm_scope: &format!("codex:{}", route.rpm_identity),
+                            rpm_limit: route.account_request_rpm_limit,
+                        },
                     )
                     .await
                     {
@@ -946,7 +1003,36 @@ pub async fn dispatch_codex_proxy(
                             usage_meta.mark_upstream_headers();
                             response
                         },
-                        Err(_) => {
+                        Err(CodexRequestSendError::Rpm(rejection)) => {
+                            capture_codex_local_rpm_rejection(&mut usage_meta, rejection);
+                            shortest_local_rpm_rejection = Some(shorter_rpm_rejection(
+                                shortest_local_rpm_rejection,
+                                rejection,
+                            ));
+                            usage_meta.mark_failover();
+                            exclude_codex_rpm_identity(
+                                &routes,
+                                &mut failed_accounts,
+                                &route.rpm_identity,
+                            );
+                            if attempt_count >= account_attempt_limit
+                                || !has_unfailed_codex_route(&routes, &failed_accounts)
+                            {
+                                return last_upstream_rate_limit.as_ref().map_or_else(
+                                    || {
+                                        codex_rpm_limit_response(
+                                            &gateway_path,
+                                            shortest_local_rpm_rejection.unwrap_or(rejection),
+                                        )
+                                    },
+                                    |error| {
+                                        codex_saved_upstream_failure_response(&gateway_path, error)
+                                    },
+                                );
+                            }
+                            continue 'account_loop;
+                        },
+                        Err(CodexRequestSendError::Transport) => {
                             usage_meta.mark_failover();
                             exclude_codex_rpm_identity(
                                 &routes,
@@ -1044,6 +1130,7 @@ pub async fn dispatch_codex_proxy(
                         moderation_gate: Arc::clone(&moderation_gate),
                         codex_account_cooldowns: Arc::clone(&codex_account_cooldowns),
                         affinity_config: runtime_config.affinity.clone(),
+                        upstream_error_cooldown: runtime_config.upstream_error_cooldown,
                         codex_affinity_id: codex_affinity_id.clone(),
                         permits,
                         usage_meta,
@@ -1079,6 +1166,7 @@ pub async fn dispatch_codex_proxy(
                     moderation_gate: Arc::clone(&moderation_gate),
                     codex_account_cooldowns: Arc::clone(&codex_account_cooldowns),
                     affinity_config: runtime_config.affinity.clone(),
+                    upstream_error_cooldown: runtime_config.upstream_error_cooldown,
                     codex_affinity_id: codex_affinity_id.clone(),
                     permits,
                     usage_meta,
@@ -1088,6 +1176,7 @@ pub async fn dispatch_codex_proxy(
                 &mut failed_accounts,
                 account_attempt_limit,
                 attempt_count,
+                runtime_config.upstream_error_cooldown,
             ) {
                 CodexLoopStep::Respond(response) => return response,
                 CodexLoopStep::Surface {
@@ -1139,6 +1228,7 @@ pub async fn dispatch_codex_proxy(
                 ) {
                     Ok(reservation) => reservation,
                     Err(rejection) => {
+                        capture_codex_local_rpm_rejection(&mut usage_meta, rejection);
                         shortest_local_rpm_rejection =
                             Some(shorter_rpm_rejection(shortest_local_rpm_rejection, rejection));
                         usage_meta.mark_failover();
@@ -1163,11 +1253,26 @@ pub async fn dispatch_codex_proxy(
                         continue 'account_loop;
                     },
                 };
-                response = match send_upstream_request(
+                let retry_request = || {
+                    add_codex_upstream_headers(
+                        client.request(method.clone(), upstream_url.clone()),
+                        &request_headers,
+                        &retry_prepared,
+                        &auth,
+                        &runtime_config.client_version,
+                    )
+                };
+                response = match send_codex_request_with_http_retries(
                     &client,
                     retry,
-                    &mut usage_meta,
-                    Some(rpm_reservation),
+                    retry_request,
+                    rpm_reservation,
+                    CodexHttpRetryContext {
+                        meta: &mut usage_meta,
+                        rpm_limiter: &rpm_limiter,
+                        rpm_scope: &format!("codex:{}", route.rpm_identity),
+                        rpm_limit: route.account_request_rpm_limit,
+                    },
                 )
                 .await
                 {
@@ -1175,7 +1280,32 @@ pub async fn dispatch_codex_proxy(
                         usage_meta.mark_upstream_headers();
                         response
                     },
-                    Err(_) => {
+                    Err(CodexRequestSendError::Rpm(rejection)) => {
+                        capture_codex_local_rpm_rejection(&mut usage_meta, rejection);
+                        shortest_local_rpm_rejection =
+                            Some(shorter_rpm_rejection(shortest_local_rpm_rejection, rejection));
+                        usage_meta.mark_failover();
+                        exclude_codex_rpm_identity(
+                            &routes,
+                            &mut failed_accounts,
+                            &route.rpm_identity,
+                        );
+                        if attempt_count >= account_attempt_limit
+                            || !has_unfailed_codex_route(&routes, &failed_accounts)
+                        {
+                            return last_upstream_rate_limit.as_ref().map_or_else(
+                                || {
+                                    codex_rpm_limit_response(
+                                        &gateway_path,
+                                        shortest_local_rpm_rejection.unwrap_or(rejection),
+                                    )
+                                },
+                                |error| codex_saved_upstream_failure_response(&gateway_path, error),
+                            );
+                        }
+                        continue 'account_loop;
+                    },
+                    Err(CodexRequestSendError::Transport) => {
                         usage_meta.mark_failover();
                         exclude_codex_rpm_identity(
                             &routes,
@@ -1215,6 +1345,7 @@ pub async fn dispatch_codex_proxy(
                             moderation_gate: Arc::clone(&moderation_gate),
                             codex_account_cooldowns: Arc::clone(&codex_account_cooldowns),
                             affinity_config: runtime_config.affinity.clone(),
+                            upstream_error_cooldown: runtime_config.upstream_error_cooldown,
                             codex_affinity_id: codex_affinity_id.clone(),
                             permits,
                             usage_meta,
@@ -1224,6 +1355,7 @@ pub async fn dispatch_codex_proxy(
                         &mut failed_accounts,
                         account_attempt_limit,
                         attempt_count,
+                        runtime_config.upstream_error_cooldown,
                     ) {
                         CodexLoopStep::Respond(response) => return response,
                         CodexLoopStep::Surface {
@@ -1298,12 +1430,25 @@ pub async fn dispatch_codex_proxy(
             CodexErrorDisposition::FailoverWithCooldown {
                 cooldown,
             } => {
-                mark_codex_disposition_cooldown(
+                let cooldown = effective_codex_disposition_cooldown(
+                    &classified_error,
+                    cooldown,
+                    runtime_config.upstream_error_cooldown,
+                );
+                let scope = mark_codex_disposition_cooldown(
                     &codex_account_cooldowns,
                     &route.account_name,
                     response_prepared.model.as_deref(),
                     &classified_error,
                     cooldown,
+                );
+                capture_codex_cooldown_event(
+                    &mut usage_meta,
+                    &route.account_name,
+                    response_prepared.model.as_deref(),
+                    &classified_error,
+                    cooldown,
+                    scope,
                 );
             },
             CodexErrorDisposition::Failover => {},
@@ -1340,6 +1485,7 @@ pub async fn dispatch_codex_proxy(
                     moderation_gate: Arc::clone(&moderation_gate),
                     codex_account_cooldowns: Arc::clone(&codex_account_cooldowns),
                     affinity_config: runtime_config.affinity.clone(),
+                    upstream_error_cooldown: runtime_config.upstream_error_cooldown,
                     codex_affinity_id: codex_affinity_id.clone(),
                     permits,
                     usage_meta,
@@ -1349,6 +1495,75 @@ pub async fn dispatch_codex_proxy(
         )
         .await;
     }
+}
+
+const CODEX_HTTP_MAX_RETRIES: u64 = 4;
+
+#[derive(Debug)]
+pub(super) enum CodexRequestSendError {
+    Transport,
+    Rpm(RpmLimitRejection),
+}
+
+pub(super) struct CodexHttpRetryContext<'a> {
+    pub(super) meta: &'a mut ProviderUsageMetadata,
+    pub(super) rpm_limiter: &'a RpmLimiter,
+    pub(super) rpm_scope: &'a str,
+    pub(super) rpm_limit: u64,
+}
+
+/// Match codex-rs's transport policy for the HTTP 503 overload response: retry
+/// the same request up to four times with 200 ms exponential backoff and ±10%
+/// jitter.
+/// Account failover and cooldown are applied only after this per-account
+/// retry budget is exhausted.
+pub(super) async fn send_codex_request_with_http_retries<F>(
+    client: &reqwest::Client,
+    initial_request: reqwest::RequestBuilder,
+    mut retry_request: F,
+    initial_reservation: RpmReservation,
+    context: CodexHttpRetryContext<'_>,
+) -> Result<reqwest::Response, CodexRequestSendError>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    let mut response =
+        send_upstream_request(client, initial_request, context.meta, Some(initial_reservation))
+            .await
+            .map_err(|_| CodexRequestSendError::Transport)?;
+    for attempt in 1..=CODEX_HTTP_MAX_RETRIES {
+        if response.status() != StatusCode::SERVICE_UNAVAILABLE {
+            return Ok(response);
+        }
+        // Drain the previous body before opening the next attempt so the
+        // reqwest connection can be reused. The Codex overload response is a
+        // 503, which is the provider signal we retry at this layer.
+        let _ = response.bytes().await;
+        let delay = codex_http_retry_delay(attempt);
+        context
+            .meta
+            .record_same_account_retry(SameAccountRetryReason::CodexServerOverloaded, delay);
+        append_routing_diagnostic_event(
+            context.meta,
+            "codex_retry_events",
+            json!({
+                "reason": "server_overloaded",
+                "status": StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                "attempt": attempt,
+                "delay_ms": delay.as_millis().min(u128::from(u64::MAX)) as u64,
+                "policy": "codex_http_5xx",
+            }),
+        );
+        tokio::time::sleep(delay).await;
+        let reservation = context
+            .rpm_limiter
+            .try_reserve(context.rpm_scope, context.rpm_limit, Instant::now())
+            .map_err(CodexRequestSendError::Rpm)?;
+        response = send_upstream_request(client, retry_request(), context.meta, Some(reservation))
+            .await
+            .map_err(|_| CodexRequestSendError::Transport)?;
+    }
+    Ok(response)
 }
 
 fn structured_review_routing_diagnostics(context: &super::StructuredReviewContext) -> Value {
@@ -1866,6 +2081,39 @@ fn capture_codex_selection_diagnostics(
     for reason in &diagnostics.reasons {
         capture_codex_route_rejection(meta, reason);
     }
+    if diagnostics.account_cooldown_count > 0 || diagnostics.model_limit_cooldown_count > 0 {
+        let mut selection = meta
+            .routing_diagnostics_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|value| value.get("codex_cooldown_selection").cloned())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        for (field, value) in [
+            ("account_cooldown_count", diagnostics.account_cooldown_count),
+            ("model_limit_cooldown_count", diagnostics.model_limit_cooldown_count),
+        ] {
+            let previous = selection
+                .get(field)
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            selection.insert(field.to_string(), json!(previous.saturating_add(value)));
+        }
+        let previous_shortest = selection
+            .get("shortest_remaining_ms")
+            .and_then(Value::as_u64);
+        let shortest = match (previous_shortest, diagnostics.shortest_cooldown_ms) {
+            (Some(previous), Some(current)) => Some(previous.min(current)),
+            (Some(previous), None) => Some(previous),
+            (None, current) => current,
+        };
+        selection
+            .insert("shortest_remaining_ms".to_string(), shortest.map_or(Value::Null, Value::from));
+        merge_routing_diagnostics_json(
+            meta,
+            &json!({"codex_cooldown_selection": selection}).to_string(),
+        );
+    }
 }
 
 fn capture_codex_route_rejection(meta: &mut ProviderUsageMetadata, reason: &str) {
@@ -1890,6 +2138,25 @@ fn capture_codex_route_rejection(meta: &mut ProviderUsageMetadata, reason: &str)
     meta.routing_diagnostics_json = Some(Value::Object(diagnostics).to_string());
 }
 
+fn capture_codex_local_rpm_rejection(
+    meta: &mut ProviderUsageMetadata,
+    rejection: RpmLimitRejection,
+) {
+    capture_codex_route_rejection(meta, "account_rpm_limit");
+    merge_routing_diagnostics_json(
+        meta,
+        &json!({
+            "codex_local_rpm": {
+                "limit": rejection.limit,
+                "observed": rejection.observed,
+                "retry_after_ms": rejection.retry_after.as_millis().min(u128::from(u64::MAX)) as u64,
+                "scope": "account_rpm_identity",
+            }
+        })
+        .to_string(),
+    );
+}
+
 fn is_codex_upstream_quota(error: &CodexClassifiedUpstreamError) -> bool {
     error.class == CodexUpstreamErrorClass::QuotaExceeded || error.limit_id.is_some()
 }
@@ -1905,25 +2172,89 @@ fn single_resolved_limit_id(
         .then(|| first.clone())
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CodexCooldownScope {
+    Account,
+    ModelLimit,
+}
+
+impl CodexCooldownScope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Account => "account",
+            Self::ModelLimit => "model_limit",
+        }
+    }
+}
+
+fn capture_codex_cooldown_event(
+    meta: &mut ProviderUsageMetadata,
+    account_name: &str,
+    model: Option<&str>,
+    error: &CodexClassifiedUpstreamError,
+    cooldown: Duration,
+    scope: CodexCooldownScope,
+) {
+    let mut event = json!({
+        "source": "upstream",
+        "status": error.status.as_u16(),
+        "reason": error.class.as_str(),
+        "scope": scope.as_str(),
+        "account_name": account_name,
+        "model": model,
+        "cooldown_ms": cooldown.as_millis().min(u128::from(u64::MAX)) as u64,
+        "disposition": "failover_with_cooldown",
+    });
+    if let Some(object) = event.as_object_mut() {
+        if let Some(limit_id) = error.limit_id.as_deref() {
+            object.insert("limit_id".to_string(), json!(limit_id));
+        }
+        if let Some(limit_name) = error.limit_name.as_deref() {
+            object.insert("limit_name".to_string(), json!(limit_name));
+        }
+        if let Some(retry_after) = error.retry_after {
+            object.insert(
+                "retry_after_ms".to_string(),
+                json!(retry_after.as_millis().min(u128::from(u64::MAX)) as u64),
+            );
+        }
+    }
+    append_routing_diagnostic_event(meta, "codex_cooldown_events", event);
+}
+
 fn mark_codex_disposition_cooldown(
     cooldowns: &CodexAccountCooldowns,
     account_name: &str,
     upstream_model: Option<&str>,
     error: &CodexClassifiedUpstreamError,
     fallback: Duration,
-) {
+) -> CodexCooldownScope {
     if error.class == CodexUpstreamErrorClass::QuotaExceeded || error.limit_id.is_some() {
         let cooldown = codex_quota_cooldown(error, fallback);
         if let (Some(upstream_model), Some(limit_id)) = (upstream_model, error.limit_id.as_deref())
         {
             cooldowns.learn_limit(account_name, upstream_model, limit_id);
             cooldowns.mark_limit_cooldown(account_name, limit_id, cooldown);
+            return CodexCooldownScope::ModelLimit;
         } else {
             cooldowns.mark_account_cooldown(account_name, cooldown);
         }
-        return;
+        return CodexCooldownScope::Account;
     }
     cooldowns.mark_account_cooldown(account_name, fallback);
+    CodexCooldownScope::Account
+}
+
+fn effective_codex_disposition_cooldown(
+    error: &CodexClassifiedUpstreamError,
+    disposition_cooldown: Duration,
+    configured_upstream_error_cooldown: Duration,
+) -> Duration {
+    if error.class == CodexUpstreamErrorClass::ServerOverloaded {
+        configured_upstream_error_cooldown
+    } else {
+        disposition_cooldown
+    }
 }
 
 fn maybe_mark_codex_disposition_cooldown(
@@ -1931,12 +2262,26 @@ fn maybe_mark_codex_disposition_cooldown(
     account_name: &str,
     upstream_model: Option<&str>,
     error: &CodexClassifiedUpstreamError,
+    configured_upstream_error_cooldown: Duration,
+    meta: &mut ProviderUsageMetadata,
 ) {
     if let CodexErrorDisposition::FailoverWithCooldown {
         cooldown,
     } = codex_error_disposition(error)
     {
-        mark_codex_disposition_cooldown(cooldowns, account_name, upstream_model, error, cooldown);
+        let cooldown = effective_codex_disposition_cooldown(
+            error,
+            cooldown,
+            configured_upstream_error_cooldown,
+        );
+        let scope = mark_codex_disposition_cooldown(
+            cooldowns,
+            account_name,
+            upstream_model,
+            error,
+            cooldown,
+        );
+        capture_codex_cooldown_event(meta, account_name, upstream_model, error, cooldown, scope);
     }
 }
 
@@ -2007,6 +2352,7 @@ fn classify_codex_upstream_outcome(
     failed_accounts: &mut HashSet<String>,
     account_attempt_limit: usize,
     attempt_count: usize,
+    configured_upstream_error_cooldown: Duration,
 ) -> CodexLoopStep {
     let (error, mut ctx) = match outcome {
         CodexUpstreamOutcome::Responded(response) => return CodexLoopStep::Respond(response),
@@ -2038,12 +2384,25 @@ fn classify_codex_upstream_outcome(
         CodexErrorDisposition::FailoverWithCooldown {
             cooldown,
         } => {
-            mark_codex_disposition_cooldown(
+            let cooldown = effective_codex_disposition_cooldown(
+                &error,
+                cooldown,
+                configured_upstream_error_cooldown,
+            );
+            let scope = mark_codex_disposition_cooldown(
                 ctx.codex_account_cooldowns.as_ref(),
                 &account_name,
                 ctx.prepared.model.as_deref(),
                 &error,
                 cooldown,
+            );
+            capture_codex_cooldown_event(
+                &mut ctx.usage_meta,
+                &account_name,
+                ctx.prepared.model.as_deref(),
+                &error,
+                cooldown,
+                scope,
             );
         },
         CodexErrorDisposition::Failover => {},
@@ -2154,6 +2513,7 @@ async fn adapt_codex_upstream_response(
         moderation_gate,
         codex_account_cooldowns,
         affinity_config,
+        upstream_error_cooldown,
         codex_affinity_id,
         permits,
         mut usage_meta,
@@ -2200,6 +2560,7 @@ async fn adapt_codex_upstream_response(
                     moderation_gate,
                     codex_account_cooldowns,
                     affinity_config,
+                    upstream_error_cooldown,
                     codex_affinity_id,
                     permits,
                     usage_meta,
@@ -2252,6 +2613,7 @@ async fn adapt_codex_upstream_response(
                         moderation_gate,
                         codex_account_cooldowns,
                         affinity_config,
+                        upstream_error_cooldown,
                         codex_affinity_id,
                         permits,
                         usage_meta,
@@ -2342,6 +2704,7 @@ async fn adapt_codex_upstream_response(
                 moderation_gate,
                 codex_account_cooldowns,
                 affinity_config,
+                upstream_error_cooldown,
                 codex_affinity_id,
                 permits,
                 usage_meta,
@@ -2374,6 +2737,7 @@ async fn adapt_codex_upstream_response(
             moderation_gate,
             codex_account_cooldowns,
             affinity_config,
+            upstream_error_cooldown,
             codex_affinity_id,
             permits,
             usage_meta,
@@ -2400,6 +2764,7 @@ async fn adapt_codex_upstream_response_from_parts(
         moderation_gate,
         codex_account_cooldowns,
         affinity_config,
+        upstream_error_cooldown,
         codex_affinity_id,
         permits: _permits,
         mut usage_meta,
@@ -2426,6 +2791,7 @@ async fn adapt_codex_upstream_response_from_parts(
                     moderation_gate,
                     codex_account_cooldowns,
                     affinity_config,
+                    upstream_error_cooldown,
                     codex_affinity_id,
                     permits: _permits,
                     usage_meta,
@@ -2461,6 +2827,8 @@ async fn adapt_codex_upstream_response_from_parts(
             &route.account_name,
             prepared.model.as_deref(),
             error,
+            upstream_error_cooldown,
+            &mut usage_meta,
         );
         maybe_remember_codex_session_rejection(
             codex_session_rejection.as_ref(),
@@ -2882,9 +3250,10 @@ async fn stream_codex_upstream_response(
             control_store,
             codex_session_rejection,
             moderation_gate,
-            codex_account_cooldowns,
-            affinity_config,
-            codex_affinity_id,
+        codex_account_cooldowns,
+        affinity_config,
+        upstream_error_cooldown,
+        codex_affinity_id,
             permits,
             usage_meta,
         } = ctx;
@@ -2928,6 +3297,8 @@ async fn stream_codex_upstream_response(
                             &guard.route.account_name,
                             guard.prepared.model.as_deref(),
                             &error,
+                            upstream_error_cooldown,
+                            &mut guard.usage_meta,
                         );
                         let effective_status =
                             codex_status_for_error_class(error.status, error.class);
@@ -3090,6 +3461,7 @@ async fn record_codex_stream_preflight_failure(
         moderation_gate,
         codex_account_cooldowns: _codex_account_cooldowns,
         affinity_config,
+        upstream_error_cooldown: _upstream_error_cooldown,
         codex_affinity_id,
         permits,
         mut usage_meta,
@@ -3243,5 +3615,37 @@ mod quota_cooldown_tests {
         let error = classified_quota(None, 60, None, 360);
 
         assert_eq!(codex_quota_cooldown(&error, FALLBACK), FALLBACK);
+    }
+
+    #[test]
+    fn configured_cooldown_overrides_server_overload_default() {
+        let error = CodexClassifiedUpstreamError {
+            class: CodexUpstreamErrorClass::ServerOverloaded,
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "server overloaded".to_string(),
+            body: Bytes::new(),
+            machine_code: Some("server_is_overloaded".to_string()),
+            limit_id: None,
+            limit_name: None,
+            primary_used_percent: None,
+            primary_reset_at: None,
+            secondary_used_percent: None,
+            secondary_reset_at: None,
+            retry_after: None,
+        };
+        let configured = Duration::from_secs(17);
+
+        assert_eq!(
+            effective_codex_disposition_cooldown(&error, Duration::from_secs(60), configured),
+            configured
+        );
+    }
+
+    #[test]
+    fn configured_cooldown_does_not_replace_quota_disposition() {
+        let error = classified_quota(Some("100"), 360, None, 60);
+        let configured = Duration::from_secs(17);
+
+        assert_eq!(effective_codex_disposition_cooldown(&error, FALLBACK, configured), FALLBACK);
     }
 }

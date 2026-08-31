@@ -1462,7 +1462,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_runtime_config_lookup_defaults_legacy_upstream_error_cooldown() {
+    fn cached_runtime_config_lookup_defaults_legacy_upstream_error_cooldown_to_sixty_seconds() {
         let value = serde_json::to_value(super::CachedRuntimeConfigLookup {
             record: Some(crate::records::RuntimeConfigRecord::default()),
         })
@@ -1482,7 +1482,7 @@ mod tests {
                 .record
                 .expect("runtime config record")
                 .codex_upstream_error_cooldown_seconds,
-            10 * 60
+            60
         );
     }
 

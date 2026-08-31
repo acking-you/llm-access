@@ -82,8 +82,8 @@ pub(crate) use errors::retry_after_header_duration;
 use errors::{anthropic_json_error, summarize_error_bytes};
 #[cfg(test)]
 use errors::{
-    daily_request_limit_cooldown, is_monthly_request_limit, kiro_rate_limit_cooldown,
-    kiro_retry_after_hint_duration, kiro_text_is_content_length_exceeded,
+    codex_http_retry_delay, daily_request_limit_cooldown, is_monthly_request_limit,
+    kiro_rate_limit_cooldown, kiro_retry_after_hint_duration, kiro_text_is_content_length_exceeded,
     randomized_same_account_retry_delay, transient_invalid_model_cooldown, SameAccountRetryReason,
 };
 pub(crate) use kiro_dispatch::call_kiro_generate_for_route;
@@ -162,6 +162,7 @@ const MAX_PROVIDER_CLIENT_POOL_MAX_IDLE_PER_HOST: usize = 16;
 struct CodexDispatchRuntimeConfig {
     client_version: String,
     account_attempt_limit: usize,
+    upstream_error_cooldown: Duration,
     max_request_body_bytes: usize,
     usage_pre_subtraction_enabled: bool,
     usage_pre_subtraction_tokens: u64,
@@ -404,6 +405,7 @@ struct CodexUpstreamResponseContext {
     moderation_gate: Arc<crate::moderation::ModerationGate>,
     codex_account_cooldowns: Arc<CodexAccountCooldowns>,
     affinity_config: CodexAffinityRuntimeConfig,
+    upstream_error_cooldown: Duration,
     codex_affinity_id: Option<CodexAffinityId>,
     permits: Vec<LimitPermit>,
     usage_meta: ProviderUsageMetadata,
@@ -425,6 +427,7 @@ struct CodexCompletedResponseContext {
     moderation_gate: Arc<crate::moderation::ModerationGate>,
     codex_account_cooldowns: Arc<CodexAccountCooldowns>,
     affinity_config: CodexAffinityRuntimeConfig,
+    upstream_error_cooldown: Duration,
     codex_affinity_id: Option<CodexAffinityId>,
     permits: Vec<LimitPermit>,
     usage_meta: ProviderUsageMetadata,
@@ -439,6 +442,7 @@ struct CodexStreamContext {
     moderation_gate: Arc<crate::moderation::ModerationGate>,
     codex_account_cooldowns: Arc<CodexAccountCooldowns>,
     affinity_config: CodexAffinityRuntimeConfig,
+    upstream_error_cooldown: Duration,
     codex_affinity_id: Option<CodexAffinityId>,
     permits: Vec<LimitPermit>,
     usage_meta: ProviderUsageMetadata,

@@ -917,10 +917,10 @@ mod tests {
     }
 
     #[test]
-    fn admin_runtime_config_defaults_upstream_error_cooldown_to_ten_minutes() {
+    fn admin_runtime_config_defaults_upstream_error_cooldown_to_sixty_seconds() {
         let config = super::AdminRuntimeConfig::default();
 
-        assert_eq!(config.codex_upstream_error_cooldown_seconds, 10 * 60);
+        assert_eq!(config.codex_upstream_error_cooldown_seconds, 60);
     }
 
     #[test]
@@ -933,7 +933,7 @@ mod tests {
         let config: super::AdminRuntimeConfig =
             serde_json::from_value(object.into()).expect("deserialize legacy runtime config");
 
-        assert_eq!(config.codex_upstream_error_cooldown_seconds, 10 * 60);
+        assert_eq!(config.codex_upstream_error_cooldown_seconds, 60);
     }
 
     #[test]
