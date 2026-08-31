@@ -363,6 +363,13 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_client_version_0150_1",
         sql: include_str!("../migrations/postgres/0069_codex_client_version_0150_1.sql"),
     },
+    SqlMigration {
+        version: 70,
+        name: "codex_upstream_error_cooldown_60_seconds",
+        sql: include_str!(
+            "../migrations/postgres/0070_codex_upstream_error_cooldown_60_seconds.sql"
+        ),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -604,6 +611,22 @@ mod tests {
         }
         assert!(migration.sql.contains("('codex', 'gpt-5.3-codex',"));
         assert!(migration.sql.contains("('codex', 'gpt-5.3-codex-spark',"));
+    }
+
+    #[test]
+    fn postgres_migration_70_repairs_codex_cooldown_default() {
+        let migration = super::postgres_migrations()
+            .iter()
+            .find(|migration| migration.version == 70)
+            .expect("migration 70 registered");
+
+        assert_eq!(migration.name, "codex_upstream_error_cooldown_60_seconds");
+        assert!(migration
+            .sql
+            .contains("ALTER COLUMN codex_upstream_error_cooldown_seconds SET DEFAULT 60"));
+        assert!(migration
+            .sql
+            .contains("codex_upstream_error_cooldown_seconds = 600"));
     }
 
     #[test]

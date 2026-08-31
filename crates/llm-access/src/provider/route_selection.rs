@@ -105,6 +105,7 @@ pub(super) struct CodexRouteSelectionDiagnostics {
     pub reasons: BTreeSet<&'static str>,
     pub account_cooldown_count: u64,
     pub model_limit_cooldown_count: u64,
+    pub account_concurrency_count: u64,
     pub shortest_cooldown_ms: Option<u64>,
 }
 
@@ -272,6 +273,8 @@ pub async fn select_codex_route_with_account_permit(
                 Err(rejection) => {
                     saw_limit = true;
                     diagnostics.reasons.insert("account_concurrency");
+                    diagnostics.account_concurrency_count =
+                        diagnostics.account_concurrency_count.saturating_add(1);
                     if shortest_rejection
                         .as_ref()
                         .and_then(|current| current.wait)

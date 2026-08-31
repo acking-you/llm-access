@@ -3022,9 +3022,17 @@ async fn usage_metrics_snapshot_tracks_proxy_and_error_hotspots() {
     slow_error_event.routing_diagnostics_json = Some(
         r#"{
             "codex_route_rejections":["account_rpm_limit","account_cooldown"],
+            "codex_route_rejection_events":[
+                {"reason":"account_cooldown"},
+                {"reason":"account_cooldown"}
+            ],
             "codex_cooldown_events":[
                 {"reason":"server_overloaded","scope":"account"},
                 {"reason":"server_overloaded","scope":"account"}
+            ],
+            "codex_retry_events":[
+                {"reason":"codex_server_overloaded"},
+                {"reason":"codex_server_overloaded"}
             ],
             "codex_cooldown_selection":{
                 "account_cooldown_count":2,
@@ -3075,7 +3083,7 @@ async fn usage_metrics_snapshot_tracks_proxy_and_error_hotspots() {
     assert_eq!(snapshot.summary.failover_request_count, 1);
     assert_eq!(snapshot.summary.total_quota_failovers, 3);
     assert_eq!(snapshot.summary.cooldown_request_count, 1);
-    assert_eq!(snapshot.summary.cooldown_event_count, 4);
+    assert_eq!(snapshot.summary.cooldown_event_count, 2);
     let account_rpm_limit = snapshot
         .summary
         .route_rejection_reasons
@@ -3084,6 +3092,14 @@ async fn usage_metrics_snapshot_tracks_proxy_and_error_hotspots() {
         .expect("account RPM rejection metric");
     assert_eq!(account_rpm_limit.event_count, 1);
     assert_eq!(account_rpm_limit.request_count, 1);
+    let account_cooldown_route = snapshot
+        .summary
+        .route_rejection_reasons
+        .iter()
+        .find(|row| row.reason == "account_cooldown")
+        .expect("account cooldown route rejection metric");
+    assert_eq!(account_cooldown_route.event_count, 2);
+    assert_eq!(account_cooldown_route.request_count, 1);
     let server_overloaded = snapshot
         .summary
         .cooldown_reasons
@@ -3092,14 +3108,9 @@ async fn usage_metrics_snapshot_tracks_proxy_and_error_hotspots() {
         .expect("server overload cooldown metric");
     assert_eq!(server_overloaded.event_count, 2);
     assert_eq!(server_overloaded.request_count, 1);
-    let account_cooldown = snapshot
-        .summary
-        .cooldown_reasons
-        .iter()
-        .find(|row| row.reason == "account_cooldown")
-        .expect("account cooldown metric");
-    assert_eq!(account_cooldown.event_count, 2);
     assert_eq!(snapshot.summary.retry_reasons[0].reason, "codex_server_overloaded");
+    assert_eq!(snapshot.summary.retry_reasons[0].event_count, 2);
+    assert_eq!(snapshot.summary.retry_reasons[0].request_count, 1);
     assert_eq!(snapshot.summary.downstream_disconnect_count, 1);
     assert_eq!(
         snapshot

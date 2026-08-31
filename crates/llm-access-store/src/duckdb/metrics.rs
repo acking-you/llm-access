@@ -119,6 +119,16 @@ fn observe_reason_request(counts: &mut BTreeMap<String, (u64, u64)>, reason: &st
 }
 
 #[cfg(feature = "duckdb-runtime")]
+fn normalize_codex_retry_reason(reason: &str) -> String {
+    match reason.trim() {
+        // Early diagnostic rows used the human-readable label. Keep those
+        // rows aggregatable with the stable UsageRetryDetails label.
+        "server_overloaded" => "codex_server_overloaded".to_string(),
+        reason => reason.to_string(),
+    }
+}
+
+#[cfg(feature = "duckdb-runtime")]
 fn observe_diagnostics(
     cooldown_reasons: &mut BTreeMap<String, (u64, u64)>,
     route_rejection_reasons: &mut BTreeMap<String, (u64, u64)>,
@@ -127,16 +137,43 @@ fn observe_diagnostics(
     same_account_retry_reasons_json: &str,
 ) -> bool {
     let mut cooldown_request_reasons = std::collections::BTreeSet::new();
+    let mut route_event_reasons = std::collections::BTreeMap::<String, u64>::new();
+    let mut route_request_reasons = std::collections::BTreeSet::new();
+    let mut route_summary_reasons = std::collections::BTreeSet::new();
+    let mut route_selection_counts = std::collections::BTreeMap::<String, u64>::new();
+    let mut retry_event_reasons = std::collections::BTreeSet::new();
     if let Some(value) =
         routing_diagnostics_json.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
     {
+        if let Some(events) = value
+            .get("codex_route_rejection_events")
+            .and_then(Value::as_array)
+        {
+            for event in events {
+                if let Some(reason) = event.get("reason").and_then(Value::as_str) {
+                    let reason = reason.trim();
+                    if reason.is_empty() {
+                        continue;
+                    }
+                    observe_reason(route_rejection_reasons, reason, 1);
+                    route_event_reasons
+                        .entry(reason.to_string())
+                        .and_modify(|count| *count = count.saturating_add(1))
+                        .or_insert(1);
+                    route_request_reasons.insert(reason.to_string());
+                }
+            }
+        }
         if let Some(reasons) = value
             .get("codex_route_rejections")
             .and_then(Value::as_array)
         {
             for reason in reasons.iter().filter_map(Value::as_str) {
-                observe_reason(route_rejection_reasons, reason, 1);
-                observe_reason_request(route_rejection_reasons, reason);
+                let reason = reason.trim();
+                if !reason.is_empty() {
+                    route_request_reasons.insert(reason.to_string());
+                    route_summary_reasons.insert(reason.to_string());
+                }
             }
         }
         if let Some(events) = value.get("codex_cooldown_events").and_then(Value::as_array) {
@@ -154,17 +191,42 @@ fn observe_diagnostics(
             for (field, reason) in [
                 ("account_cooldown_count", "account_cooldown"),
                 ("model_limit_cooldown_count", "model_limit_cooldown"),
+                ("account_concurrency_count", "account_concurrency"),
             ] {
                 let count = selection
                     .get(field)
                     .and_then(Value::as_u64)
                     .unwrap_or_default();
                 if count > 0 {
-                    observe_reason(cooldown_reasons, reason, count);
-                    cooldown_request_reasons.insert(reason.to_string());
+                    route_selection_counts.insert(reason.to_string(), count);
+                    route_request_reasons.insert(reason.to_string());
                 }
             }
         }
+        if let Some(events) = value.get("codex_retry_events").and_then(Value::as_array) {
+            for event in events {
+                if let Some(reason) = event.get("reason").and_then(Value::as_str) {
+                    let reason = normalize_codex_retry_reason(reason);
+                    observe_reason(retry_reasons, &reason, 1);
+                    retry_event_reasons.insert(reason);
+                }
+            }
+        }
+    }
+    for (reason, count) in &route_selection_counts {
+        if !route_event_reasons.contains_key(reason) {
+            observe_reason(route_rejection_reasons, reason, *count);
+        }
+    }
+    for reason in route_summary_reasons {
+        if !route_event_reasons.contains_key(&reason)
+            && !route_selection_counts.contains_key(&reason)
+        {
+            observe_reason(route_rejection_reasons, &reason, 1);
+        }
+    }
+    for reason in route_request_reasons {
+        observe_reason_request(route_rejection_reasons, &reason);
     }
     for reason in &cooldown_request_reasons {
         observe_reason_request(cooldown_reasons, reason);
@@ -173,8 +235,11 @@ fn observe_diagnostics(
         serde_json::from_str::<Value>(same_account_retry_reasons_json)
     {
         for reason in reasons.iter().filter_map(Value::as_str) {
-            observe_reason(retry_reasons, reason, 1);
-            observe_reason_request(retry_reasons, reason);
+            let reason = normalize_codex_retry_reason(reason);
+            if !retry_event_reasons.contains(&reason) {
+                observe_reason(retry_reasons, &reason, 1);
+            }
+            observe_reason_request(retry_reasons, &reason);
         }
     }
     !cooldown_request_reasons.is_empty()

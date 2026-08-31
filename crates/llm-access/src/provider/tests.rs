@@ -12088,8 +12088,9 @@ async fn codex_dispatch_counts_real_upstream_errors_toward_rpm() {
     route_a.account_request_rpm_limit = 1;
     let mut route_b = codex_route_for_account("codex-b", "upstream-token-b");
     route_b.account_request_rpm_limit = 1;
+    let store = Arc::new(RecordingControlStore::default());
     let state = super::ProviderState::new(
-        Arc::new(TestStore),
+        store.clone(),
         Arc::new(StaticMultiCodexRouteStore {
             codex_routes: vec![route_a, route_b],
             kiro_route: static_kiro_route(),
@@ -12110,6 +12111,15 @@ async fn codex_dispatch_counts_real_upstream_errors_toward_rpm() {
 
     assert_eq!(first.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    let usage_events = store.usage_events.lock().expect("usage events");
+    assert_eq!(usage_events.len(), 2);
+    assert_eq!(usage_events[1].status_code, i64::from(StatusCode::TOO_MANY_REQUESTS.as_u16()));
+    assert!(usage_events[1].usage_missing);
+    assert_eq!(usage_events[1].error_class.as_deref(), Some("account_rpm_limit"));
+    assert!(usage_events[1]
+        .routing_diagnostics_json
+        .as_deref()
+        .is_some_and(|value| value.contains("codex_local_rpm")));
     assert_eq!(state.request_activity.snapshot(None).rpm, 2);
     assert_eq!(
         captured.requests.lock().expect("captured requests").len(),
