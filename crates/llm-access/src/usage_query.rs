@@ -159,10 +159,16 @@ pub(crate) struct AdminUsageEventView {
     pub(crate) route_account_views_ms: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rpm_normalize_ms: Option<i32>,
+    /// Time until the first complete AWS EventStream frame for Kiro.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) first_kiro_frame_ms: Option<i32>,
     pub(crate) first_sse_write_ms: Option<i32>,
     pub(crate) stream_finish_ms: Option<i32>,
     pub(crate) stream_completed_cleanly: Option<bool>,
     pub(crate) downstream_disconnect: Option<bool>,
+    /// Stable reason captured when the downstream stream ended incomplete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) downstream_disconnect_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) final_event_type: Option<String>,
     pub(crate) bytes_streamed: Option<u64>,
@@ -746,6 +752,15 @@ fn normalize_kiro_latency_ranking_query(
 impl From<&UsageEvent> for AdminUsageEventView {
     fn from(value: &UsageEvent) -> Self {
         let latency_ms = usage_latency_ms(value);
+        let first_kiro_frame_ms = diagnostics_i32(
+            value,
+            &["kiro_runtime_response", "first_kiro_frame_ms"],
+        );
+        let downstream_disconnect_reason = value
+            .stream
+            .downstream_disconnect
+            .filter(|disconnected| *disconnected)
+            .and_then(|_| diagnostics_string(value, &["downstream_disconnect_reason"]));
         Self {
             id: value.event_id.clone(),
             key_id: value.key_id.clone(),
@@ -765,10 +780,12 @@ impl From<&UsageEvent> for AdminUsageEventView {
             route_snapshot_ms: optional_i64_to_i32(value.timing.route_snapshot_ms),
             route_account_views_ms: optional_i64_to_i32(value.timing.route_account_views_ms),
             rpm_normalize_ms: optional_i64_to_i32(value.timing.rpm_normalize_ms),
+            first_kiro_frame_ms,
             first_sse_write_ms: optional_i64_to_i32(value.timing.first_sse_write_ms),
             stream_finish_ms: optional_i64_to_i32(value.timing.stream_finish_ms),
             stream_completed_cleanly: value.stream.stream_completed_cleanly,
             downstream_disconnect: value.stream.downstream_disconnect,
+            downstream_disconnect_reason,
             final_event_type: value.stream.final_event_type.clone(),
             bytes_streamed: value
                 .stream
@@ -809,6 +826,28 @@ impl From<&UsageEvent> for AdminUsageEventView {
             created_at: value.created_at_ms,
         }
     }
+}
+
+fn diagnostics_i32(value: &UsageEvent, path: &[&str]) -> Option<i32> {
+    let mut current = serde_json::from_str::<serde_json::Value>(
+        value.routing_diagnostics_json.as_deref()?,
+    )
+    .ok()?;
+    for segment in path {
+        current = current.get(*segment)?.clone();
+    }
+    current.as_i64().and_then(|value| i32::try_from(value).ok())
+}
+
+fn diagnostics_string(value: &UsageEvent, path: &[&str]) -> Option<String> {
+    let mut current = serde_json::from_str::<serde_json::Value>(
+        value.routing_diagnostics_json.as_deref()?,
+    )
+    .ok()?;
+    for segment in path {
+        current = current.get(*segment)?.clone();
+    }
+    current.as_str().map(ToString::to_string)
 }
 
 impl From<UsageChartPoint> for UsageChartPointView {

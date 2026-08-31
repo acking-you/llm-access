@@ -1840,7 +1840,6 @@ async fn build_kiro_websearch_response(input: WebsearchResponseInput) -> Respons
             .status(input.status)
             .header(header::CONTENT_TYPE, "text/event-stream")
             .header(header::CACHE_CONTROL, "no-cache")
-            .header(header::CONNECTION, "keep-alive")
             .body(Body::from(body))
             .unwrap_or_else(|_| {
                 kiro_json_error(
@@ -1883,16 +1882,41 @@ async fn build_kiro_websearch_response(input: WebsearchResponseInput) -> Respons
 async fn peek_kiro_stream(
     response: reqwest::Response,
     stream_idle_timeout_ms: u64,
+    usage_meta: &mut ProviderUsageMetadata,
 ) -> Result<KiroPeekedStream, KiroStreamPeekError> {
     let status = response.status();
     let mut body_stream = response.bytes_stream();
     let mut buffered_prefix = Vec::new();
     let mut decoder = EventStreamDecoder::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(stream_idle_timeout_ms);
+    let started_at = tokio::time::Instant::now();
+    let stream_idle_timeout = Duration::from_millis(stream_idle_timeout_ms);
+    // Do not hold the downstream HTTP response open while waiting for a
+    // complete AWS EventStream frame. A short inspection window preserves
+    // pre-response refusal/error handling for routes whose idle budget is at
+    // most one second; normal 90-second routes hand the body to the relay
+    // after at most one second so SSE keep-alives can reach the client.
+    const PREFETCH_GRACE: Duration = Duration::from_secs(1);
+    let deadline = started_at + stream_idle_timeout.min(PREFETCH_GRACE);
     loop {
         let chunk_result = match tokio::time::timeout_at(deadline, body_stream.next()).await {
             Ok(Some(chunk_result)) => chunk_result,
-            Ok(None) => break,
+            Ok(None) => {
+                return if buffered_prefix.is_empty() {
+                    Err(KiroStreamPeekError::Empty)
+                } else {
+                    Err(KiroStreamPeekError::Incomplete)
+                };
+            },
+            Err(_) if stream_idle_timeout > PREFETCH_GRACE => {
+                return Ok(KiroPeekedStream {
+                    status,
+                    buffered_prefix: Bytes::from(buffered_prefix),
+                    remaining: body_stream.boxed(),
+                    idle_wait_remaining: stream_idle_timeout
+                        .saturating_sub(started_at.elapsed()),
+                    prefetched_complete_frame: false,
+                });
+            },
             Err(_) => return Err(KiroStreamPeekError::TokenIdleTimeout),
         };
         match chunk_result {
@@ -1907,21 +1931,20 @@ async fn peek_kiro_stream(
                     decoded_frame = true;
                 }
                 if decoded_frame {
+                    usage_meta.mark_first_kiro_frame();
                     return Ok(KiroPeekedStream {
                         status,
                         buffered_prefix: Bytes::from(buffered_prefix),
                         remaining: body_stream.boxed(),
+                        idle_wait_remaining: stream_idle_timeout
+                            .saturating_sub(started_at.elapsed()),
+                        prefetched_complete_frame: true,
                     });
                 }
             },
             Ok(_) => continue,
             Err(err) => return Err(KiroStreamPeekError::Read(err)),
         }
-    }
-    if buffered_prefix.is_empty() {
-        Err(KiroStreamPeekError::Empty)
-    } else {
-        Err(KiroStreamPeekError::Incomplete)
     }
 }
 pub(super) struct KiroStreamPrepareContext<'a> {
@@ -1943,7 +1966,7 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
     let mut response = initial_response;
     let max_retries = KIRO_EMPTY_STREAM_MAX_RETRIES;
     for retry in 0..=max_retries {
-        match peek_kiro_stream(response, route.stream_idle_timeout_ms).await {
+        match peek_kiro_stream(response, route.stream_idle_timeout_ms, ctx.usage_meta).await {
             Ok(stream) => {
                 if kiro_chunk_contains_content_length_exceeded(&stream.buffered_prefix) {
                     return Err(KiroRouteFailure::synthetic(
