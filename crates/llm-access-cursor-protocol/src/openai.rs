@@ -15,7 +15,7 @@ pub fn catalog_model(id: &str, owned_by: &str) -> Value {
         256_000
     };
     let supports_reasoning_effort = match owned_by {
-        "grok" | "codex" | "kimi" => true,
+        "grok" | "kimi" => true,
         "cursor" if cursor_honors_effort(id) => true,
         _ => false,
     };

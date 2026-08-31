@@ -62,7 +62,7 @@ function json(method: string, body?: JsonValue): RequestInit {
 }
 
 export interface UsageQuery {
-  provider: "codex" | "kiro" | "cursor";
+  provider?: "codex" | "kiro" | "cursor" | "";
   limit?: number;
   offset?: number;
   key_id?: string;
@@ -112,9 +112,8 @@ export const gatewayApi = {
   cacheStats: () => request<JsonObject>("/admin/kiro-gateway/cache-stats"),
   dispatchCache: () => request<JsonObject>("/admin/llm-gateway/dispatch-cache"),
   usage: (query: UsageQuery) => {
-    const root = query.provider === "codex" ? "llm" : "kiro";
     return request<JsonObject>(
-      `/admin/${root}-gateway/usage${queryString({
+      `/admin/llm-gateway/usage${queryString({
         limit: query.limit ?? 50,
         offset: query.offset ?? 0,
         key_id: query.key_id,
@@ -126,11 +125,12 @@ export const gatewayApi = {
         source: query.source,
         start_ms: query.start_ms,
         end_ms: query.end_ms,
+        provider_type: query.provider || undefined,
       })}`,
     );
   },
-  usageDetail: (provider: "codex" | "kiro" | "cursor", id: string) => {
-    const root = provider === "codex" ? "llm" : provider === "kiro" ? "kiro" : "cursor";
+  usageDetail: (provider: "codex" | "kiro" | "cursor" | "" | undefined, id: string) => {
+    const root = provider === "kiro" ? "kiro" : "llm";
     return request<JsonObject>(`/admin/${root}-gateway/usage/${encodeURIComponent(id)}`);
   },
   cursorStatus: () => request<JsonObject>("/admin/cursor-gateway/status"),

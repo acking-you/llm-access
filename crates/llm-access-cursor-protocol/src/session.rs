@@ -1,7 +1,9 @@
-use crate::config::AliasProvider;
-use crate::registry::normalize_incoming_model;
-use std::collections::{HashMap, VecDeque};
-use std::sync::{LazyLock, Mutex};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{LazyLock, Mutex},
+};
+
+use crate::{config::AliasProvider, registry::normalize_incoming_model};
 
 const SESSION_IDLE_TTL_MS: u64 = 30 * 60 * 1000;
 pub const MAX_SESSIONS: usize = 10_000;
@@ -66,7 +68,6 @@ pub fn record_session_request(
         && !crate::registry::is_anthropic_alias(normalize_incoming_model(model).as_str())
     {
         next.affinity_provider = Some(match provider_name {
-            "codex" => AliasProvider::Codex,
             "kimi" => AliasProvider::Kimi,
             "cursor" => AliasProvider::Cursor,
             _ => next.affinity_provider.unwrap_or(AliasProvider::Cursor),
@@ -90,7 +91,7 @@ pub fn record_session_request(
 }
 
 fn is_alias_routable_provider(name: &str) -> bool {
-    matches!(name, "codex" | "kimi" | "cursor")
+    matches!(name, "kimi" | "cursor")
 }
 
 #[cfg(test)]

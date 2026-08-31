@@ -1,15 +1,17 @@
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
+
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 
 use crate::paths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AliasProvider {
-    Codex,
     Kimi,
     Cursor,
 }
@@ -17,7 +19,6 @@ pub enum AliasProvider {
 impl AliasProvider {
     pub fn as_str(&self) -> &str {
         match self {
-            AliasProvider::Codex => "codex",
             AliasProvider::Kimi => "kimi",
             AliasProvider::Cursor => "cursor",
         }
@@ -43,30 +44,8 @@ struct FileConfig {
     pub alias_provider: Option<String>,
     pub log: Option<FileLog>,
     pub kimi: Option<KimiConfig>,
-    pub codex: Option<CodexConfig>,
     pub cursor: Option<CursorConfig>,
     pub grok: Option<GrokConfig>,
-}
-
-#[derive(Deserialize, Clone)]
-struct CodexConfig {
-    #[serde(rename = "baseUrl")]
-    pub base_url: Option<String>,
-    #[serde(rename = "originator")]
-    pub originator: Option<String>,
-    #[serde(rename = "userAgent")]
-    pub user_agent: Option<String>,
-    #[serde(rename = "previousResponseId")]
-    pub previous_response_id: Option<bool>,
-    #[serde(rename = "serviceTier")]
-    pub service_tier: Option<String>,
-    #[serde(rename = "reasoningSummary")]
-    pub reasoning_summary: Option<String>,
-    #[serde(rename = "effort")]
-    pub effort: Option<String>,
-    #[serde(rename = "model")]
-    pub model: Option<String>,
-    pub transport: Option<String>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -123,7 +102,10 @@ impl ModelAccountsConfig {
         match self {
             Self::Map(values) => values
                 .into_iter()
-                .map(|(model, account)| CursorModelAccountRule { model, account })
+                .map(|(model, account)| CursorModelAccountRule {
+                    model,
+                    account,
+                })
                 .collect(),
             Self::List(values) => values,
         }
@@ -181,7 +163,9 @@ impl CursorAccountRoutingPolicy {
                 routes.push(normalized);
             }
         }
-        Self { routes }
+        Self {
+            routes,
+        }
     }
 
     pub fn empty() -> Self {
@@ -274,10 +258,7 @@ impl CursorAccountRoutingPolicy {
             // Keep exact assignments ahead of a hand-authored wildcard.  The
             // resolver also scores literals first, but this ordering makes the
             // persisted file deterministic and easy to inspect.
-            routes.insert(
-                0,
-                CursorModelAccountRule::new(normalized, account.to_string()),
-            );
+            routes.insert(0, CursorModelAccountRule::new(normalized, account.to_string()));
         }
         Self::new(routes)
     }
@@ -363,13 +344,8 @@ impl CursorAccountRoutingPolicy {
             // chain, and finally use pattern length/insertion order as stable
             // tie breakers.
             let candidate_rank = candidates.len().saturating_sub(candidate_index);
-            let score = (
-                direct_exact,
-                exact_rank,
-                candidate_rank,
-                rule.model.len(),
-                usize::MAX - index,
-            );
+            let score =
+                (direct_exact, exact_rank, candidate_rank, rule.model.len(), usize::MAX - index);
             if best.is_none_or(|current| score > current) {
                 best = Some(score);
             }
@@ -474,10 +450,7 @@ pub fn persist_cursor_account_routes(policy: &CursorAccountRoutingPolicy) -> io:
     }
     let mut root = match fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw).map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid config JSON: {err}"),
-            )
+            io::Error::new(io::ErrorKind::InvalidData, format!("invalid config JSON: {err}"))
         })?,
         Err(err) if err.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
         Err(err) => return Err(err),
@@ -501,10 +474,7 @@ pub fn persist_cursor_account_routes(policy: &CursorAccountRoutingPolicy) -> io:
     }
     let mut map = serde_json::Map::new();
     for rule in policy.routes() {
-        map.insert(
-            rule.model.clone(),
-            serde_json::Value::String(rule.account.clone()),
-        );
+        map.insert(rule.model.clone(), serde_json::Value::String(rule.account.clone()));
     }
     cursor
         .as_object_mut()
@@ -565,8 +535,9 @@ pub fn account_selector_matches(
 /// Remove model-account rules that select one account.  Selectors may use the
 /// account id, label, email, or a glob over any of those fields.  This legacy
 /// convenience wrapper assumes the account is the only known identity; account
-/// deletion should prefer [`remove_cursor_model_account_routes_for_account_with_remaining`]
-/// so a broad selector is retained when it still matches another account.
+/// deletion should prefer
+/// [`remove_cursor_model_account_routes_for_account_with_remaining`] so a broad
+/// selector is retained when it still matches another account.
 pub fn remove_cursor_model_account_routes_for_account(
     id: &str,
     label: Option<&str>,
@@ -637,9 +608,9 @@ struct FileLog {
 
 fn parse_alias(raw: &str) -> Option<AliasProvider> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "codex" => Some(AliasProvider::Codex),
+        // Leftover `codex` alias configs now bind Anthropic-style names to Cursor.
+        "codex" | "cursor" => Some(AliasProvider::Cursor),
         "kimi" => Some(AliasProvider::Kimi),
-        "cursor" => Some(AliasProvider::Cursor),
         _ => None,
     }
 }
@@ -882,10 +853,7 @@ pub fn persist_cursor_sand_policy(policy: &SandRoutingPolicy) -> io::Result<()> 
 
     let mut root = match fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw).map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid config JSON: {err}"),
-            )
+            io::Error::new(io::ErrorKind::InvalidData, format!("invalid config JSON: {err}"))
         })?,
         Err(err) if err.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
         Err(err) => return Err(err),
@@ -1096,12 +1064,6 @@ pub fn config_override_summary_lines(cfg: &LoadedConfig) -> Vec<String> {
     if env.contains_key("CCP_GROK_CLIENT_VERSION") {
         out.push("grok.clientVersion (env)".to_string());
     }
-    if env
-        .get("CCP_CODEX_REASONING_SUMMARY")
-        .is_some_and(|raw| !raw.is_empty())
-    {
-        out.push("CCP_CODEX_REASONING_SUMMARY (env)".to_string());
-    }
     if let Some(file_cfg) = file {
         if let Some(bind_address) = file_cfg.bind_address {
             out.push(format!("bindAddress: {bind_address}"));
@@ -1119,12 +1081,6 @@ pub fn config_override_summary_lines(cfg: &LoadedConfig) -> Vec<String> {
             if let Some(v) = log.stderr {
                 out.push(format!("log.stderr: {v}"));
             }
-        }
-        if let Some(codex) = file_cfg.codex
-            && let Some(summary) = codex.reasoning_summary
-            && !summary.is_empty()
-        {
-            out.push("codex.reasoningSummary (config)".to_string());
         }
         if let Some(ref cursor) = file_cfg.cursor
             && let Some(models) = cursor.sand_models.as_ref()
@@ -1229,183 +1185,6 @@ pub fn kimi_user_agent(default: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Codex config
-// ---------------------------------------------------------------------------
-
-pub fn codex_base_url(default: &str) -> String {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env.get("CCP_CODEX_BASE_URL") {
-        return raw.clone();
-    }
-    if let Some(raw) = env.get("CLAUDE_CODE_PROXY_CODEX_BASE_URL") {
-        return raw.clone();
-    }
-    let config_dir = paths::config_dir();
-    if let Some(file) = read_file_config(&config_dir)
-        && let Some(codex) = file.codex
-        && let Some(url) = codex.base_url
-    {
-        return url;
-    }
-    default.to_string()
-}
-
-pub fn codex_originator(default: &str) -> String {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env.get("CCP_CODEX_ORIGINATOR") {
-        return raw.clone();
-    }
-    let config_dir = paths::config_dir();
-    if let Some(file) = read_file_config(&config_dir)
-        && let Some(codex) = file.codex
-        && let Some(val) = codex.originator
-    {
-        return val;
-    }
-    default.to_string()
-}
-
-pub fn codex_user_agent(default: &str) -> String {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env.get("CCP_CODEX_USER_AGENT") {
-        return raw.clone();
-    }
-    if let Some(raw) = env.get("CCP_USER_AGENT") {
-        return raw.clone();
-    }
-    let config_dir = paths::config_dir();
-    if let Some(file) = read_file_config(&config_dir)
-        && let Some(codex) = file.codex
-        && let Some(ua) = codex.user_agent
-    {
-        return ua;
-    }
-    default.to_string()
-}
-
-pub fn codex_previous_response_id() -> bool {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env.get("CCP_CODEX_PREVIOUS_RESPONSE_ID") {
-        return matches!(raw.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
-    }
-    let config_dir = paths::config_dir();
-    if let Some(file) = read_file_config(&config_dir)
-        && let Some(codex) = file.codex
-        && let Some(val) = codex.previous_response_id
-    {
-        return val;
-    }
-    false
-}
-
-pub fn codex_service_tier() -> Option<String> {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env.get("CCP_CODEX_SERVICE_TIER") {
-        return Some(raw.clone());
-    }
-    let config_dir = paths::config_dir();
-    if let Some(file) = read_file_config(&config_dir)
-        && let Some(codex) = file.codex
-    {
-        return codex.service_tier;
-    }
-    None
-}
-
-pub fn codex_effort() -> Option<String> {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env.get("CCP_CODEX_EFFORT") {
-        return Some(raw.clone());
-    }
-    let config_dir = paths::config_dir();
-    if let Some(file) = read_file_config(&config_dir)
-        && let Some(codex) = file.codex
-    {
-        return codex.effort;
-    }
-    None
-}
-
-pub fn codex_reasoning_summary() -> Option<String> {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env
-        .get("CCP_CODEX_REASONING_SUMMARY")
-        .filter(|raw| !raw.is_empty())
-    {
-        return Some(raw.clone());
-    }
-    let config_dir = paths::config_dir();
-    if let Some(file) = read_file_config(&config_dir)
-        && let Some(codex) = file.codex
-        && let Some(summary) = codex.reasoning_summary.filter(|raw| !raw.is_empty())
-    {
-        return Some(summary);
-    }
-    None
-}
-
-pub fn codex_model() -> Option<String> {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env.get("CCP_CODEX_MODEL") {
-        return Some(raw.clone());
-    }
-    let config_dir = paths::config_dir();
-    if let Some(file) = read_file_config(&config_dir)
-        && let Some(codex) = file.codex
-    {
-        return codex.model;
-    }
-    None
-}
-
-// ---------------------------------------------------------------------------
-// Codex transport config
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CodexTransport {
-    Http,
-    WebSocket,
-    Auto,
-}
-
-impl CodexTransport {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CodexTransport::Http => "http",
-            CodexTransport::WebSocket => "websocket",
-            CodexTransport::Auto => "auto",
-        }
-    }
-}
-
-fn parse_codex_transport(raw: &str) -> Option<CodexTransport> {
-    match raw {
-        "http" => Some(CodexTransport::Http),
-        "websocket" => Some(CodexTransport::WebSocket),
-        "auto" => Some(CodexTransport::Auto),
-        _ => None,
-    }
-}
-
-pub fn codex_transport() -> CodexTransport {
-    let env: HashMap<_, _> = std::env::vars().collect();
-    if let Some(raw) = env.get("CCP_CODEX_TRANSPORT")
-        && let Some(transport) = parse_codex_transport(raw)
-    {
-        return transport;
-    }
-    let config_dir = paths::config_dir();
-    if let Some(file) = read_file_config(&config_dir)
-        && let Some(codex) = file.codex
-        && let Some(transport) = codex.transport.as_deref().and_then(parse_codex_transport)
-    {
-        return transport;
-    }
-    CodexTransport::WebSocket
-}
-
-// ---------------------------------------------------------------------------
 // Cursor config
 // ---------------------------------------------------------------------------
 
@@ -1442,8 +1221,9 @@ pub fn cursor_client_version() -> String {
             return t.to_string();
         }
     }
-    // Official Cursor CLI sends `cli-<install-version>` e.g. cli-2026.07.16-899851b.
-    // Auto-detect from ~/.local/share/cursor-agent/versions when present.
+    // Official Cursor CLI sends `cli-<install-version>` e.g.
+    // cli-2026.07.16-899851b. Auto-detect from
+    // ~/.local/share/cursor-agent/versions when present.
     if let Some(detected) = detect_installed_cursor_cli_version() {
         return format!("cli-{detected}");
     }
@@ -1451,8 +1231,9 @@ pub fn cursor_client_version() -> String {
 }
 
 /// Cursor `x-cursor-client-type` header.
-/// Official agent CLI defaults to `cli` (see surface:"cli" in cursor-agent index.js).
-/// Set `CCP_CURSOR_CLIENT_TYPE=ide` only when intentionally spoofing the desktop app.
+/// Official agent CLI defaults to `cli` (see surface:"cli" in cursor-agent
+/// index.js). Set `CCP_CURSOR_CLIENT_TYPE=ide` only when intentionally spoofing
+/// the desktop app.
 pub fn cursor_client_type() -> String {
     let env: HashMap<_, _> = std::env::vars().collect();
     if let Some(raw) = env.get("CCP_CURSOR_CLIENT_TYPE") {
@@ -1529,7 +1310,8 @@ pub fn cursor_client_commit() -> Option<String> {
             return Some(trimmed.to_string());
         }
     }
-    // Regular (non-Anysphere) IDE builds omit commit; only send when env/config set.
+    // Regular (non-Anysphere) IDE builds omit commit; only send when env/config
+    // set.
     None
 }
 
@@ -1551,9 +1333,9 @@ pub fn cursor_ghost_mode() -> bool {
     true
 }
 
-/// Whether to attach IDE-only fingerprint headers (device-type/os/arch/checksum…).
-/// Official CLI Agent path does NOT set these; only the IDE `ccf()` helper does.
-/// Profiles: `cli` (default) | `ide`
+/// Whether to attach IDE-only fingerprint headers
+/// (device-type/os/arch/checksum…). Official CLI Agent path does NOT set these;
+/// only the IDE `ccf()` helper does. Profiles: `cli` (default) | `ide`
 pub fn cursor_client_profile() -> String {
     if let Ok(raw) = std::env::var("CCP_CURSOR_CLIENT_PROFILE") {
         let t = raw.trim().to_ascii_lowercase();
@@ -1565,8 +1347,9 @@ pub fn cursor_client_profile() -> String {
 }
 
 /// Request timeout for Cursor Agent runs (seconds).
-/// Default 90s: long enough for a short Fable reply, short enough to surface hangs
-/// (BiDi waiting for tools) instead of sitting on "upstream" for 5+ minutes.
+/// Default 90s: long enough for a short Fable reply, short enough to surface
+/// hangs (BiDi waiting for tools) instead of sitting on "upstream" for 5+
+/// minutes.
 pub fn cursor_request_timeout_secs() -> u64 {
     if let Ok(raw) = std::env::var("CCP_CURSOR_TIMEOUT_SECS")
         && let Ok(n) = raw.trim().parse::<u64>()
@@ -1630,10 +1413,7 @@ pub fn cursor_session_id() -> Option<String> {
 }
 
 fn parse_env_bool(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
 pub fn cursor_agent_bundle() -> Option<String> {
@@ -1653,9 +1433,11 @@ pub fn cursor_agent_bundle() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use once_cell::sync::Lazy;
     use std::sync::Mutex;
+
+    use once_cell::sync::Lazy;
+
+    use super::*;
 
     static ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
@@ -1688,11 +1470,8 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap();
         clear_env();
         let config = tempfile::TempDir::new().unwrap();
-        std::fs::write(
-            config.path().join("config.json"),
-            r#"{"bindAddress":"192.0.2.10"}"#,
-        )
-        .unwrap();
+        std::fs::write(config.path().join("config.json"), r#"{"bindAddress":"192.0.2.10"}"#)
+            .unwrap();
         let _config_env = EnvGuard::set("CCP_CONFIG_DIR", config.path());
 
         assert_eq!(load_config().bind_address, "192.0.2.10");
@@ -1711,7 +1490,10 @@ mod tests {
             unsafe {
                 std::env::set_var(key, value);
             }
-            Self { key, previous }
+            Self {
+                key,
+                previous,
+            }
         }
     }
 
@@ -1724,74 +1506,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn codex_transport_defaults_to_websocket() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        clear_env();
-        let result = codex_transport();
-        assert_eq!(result, CodexTransport::WebSocket);
-    }
-
-    #[test]
-    fn codex_transport_reads_env() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        clear_env();
-        unsafe {
-            std::env::set_var("CCP_CODEX_TRANSPORT", "auto");
-        }
-        assert_eq!(codex_transport(), CodexTransport::Auto);
-    }
-
-    #[test]
-    fn codex_transport_env_websocket() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        clear_env();
-        unsafe {
-            std::env::set_var("CCP_CODEX_TRANSPORT", "websocket");
-        }
-        assert_eq!(codex_transport(), CodexTransport::WebSocket);
-    }
-
-    #[test]
-    fn codex_transport_invalid_env_falls_back_to_websocket() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        clear_env();
-        unsafe {
-            std::env::set_var("CCP_CODEX_TRANSPORT", "invalid");
-        }
-        assert_eq!(codex_transport(), CodexTransport::WebSocket);
-    }
-
-    #[test]
-    fn codex_transport_empty_env_falls_back_to_websocket() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        clear_env();
-        unsafe {
-            std::env::set_var("CCP_CODEX_TRANSPORT", "");
-        }
-        assert_eq!(codex_transport(), CodexTransport::WebSocket);
-    }
-
-    #[test]
-    fn parse_codex_transport_variants() {
-        assert_eq!(parse_codex_transport("http"), Some(CodexTransport::Http));
-        assert_eq!(
-            parse_codex_transport("websocket"),
-            Some(CodexTransport::WebSocket)
-        );
-        assert_eq!(parse_codex_transport("auto"), Some(CodexTransport::Auto));
-        assert_eq!(parse_codex_transport(""), None);
-        assert_eq!(parse_codex_transport("HTTP"), None);
-        assert_eq!(parse_codex_transport("ws"), None);
-    }
-
-    #[test]
-    fn codex_transport_as_str() {
-        assert_eq!(CodexTransport::Http.as_str(), "http");
-        assert_eq!(CodexTransport::WebSocket.as_str(), "websocket");
-        assert_eq!(CodexTransport::Auto.as_str(), "auto");
     }
 
     #[test]
@@ -1826,42 +1540,6 @@ mod tests {
     }
 
     #[test]
-    fn codex_reasoning_summary_reads_config() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        clear_env();
-        let config = tempfile::TempDir::new().unwrap();
-        std::fs::write(
-            config.path().join("config.json"),
-            r#"{"codex":{"reasoningSummary":"off"}}"#,
-        )
-        .unwrap();
-        let _config_env = EnvGuard::set("CCP_CONFIG_DIR", config.path());
-
-        assert_eq!(codex_reasoning_summary().as_deref(), Some("off"));
-    }
-
-    #[test]
-    fn codex_reasoning_summary_env_overrides_config_and_empty_falls_through() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        clear_env();
-        let config = tempfile::TempDir::new().unwrap();
-        std::fs::write(
-            config.path().join("config.json"),
-            r#"{"codex":{"reasoningSummary":"off"}}"#,
-        )
-        .unwrap();
-        let _config_env = EnvGuard::set("CCP_CONFIG_DIR", config.path());
-        {
-            let _summary_env = EnvGuard::set("CCP_CODEX_REASONING_SUMMARY", "auto");
-            assert_eq!(codex_reasoning_summary().as_deref(), Some("auto"));
-        }
-        {
-            let _summary_env = EnvGuard::set("CCP_CODEX_REASONING_SUMMARY", "");
-            assert_eq!(codex_reasoning_summary().as_deref(), Some("off"));
-        }
-    }
-
-    #[test]
     fn sand_policy_normalizes_aliases_and_supports_globs() {
         let policy = SandRoutingPolicy::new([
             "claude-fable-5",
@@ -1869,10 +1547,7 @@ mod tests {
             "cursor:duplicate",
             "cursor:duplicate[1m]",
         ]);
-        assert_eq!(
-            policy.patterns(),
-            &["claude-fable-5", "gpt-5.?", "duplicate"]
-        );
+        assert_eq!(policy.patterns(), &["claude-fable-5", "gpt-5.?", "duplicate"]);
         assert!(policy.matches("claude-fable-5[1m]"));
         assert!(policy.matches("cursor-plan:claude-fable-5"));
         assert!(policy.matches("cursor-agent:claude-fable-5"));
@@ -1925,18 +1600,9 @@ mod tests {
             CursorModelAccountRule::new("claude-fable-5", "fable-exact"),
         ]);
         assert_eq!(policy.routes().len(), 4);
-        assert_eq!(
-            policy.account_for_model("gemini-3.1-pro-preview"),
-            Some("updated")
-        );
-        assert_eq!(
-            policy.account_for_model("gemini-3.1-pro[2m]"),
-            Some("updated")
-        );
-        assert_eq!(
-            policy.account_for_model("cursor:claude-fable-5[1m]"),
-            Some("fable-exact")
-        );
+        assert_eq!(policy.account_for_model("gemini-3.1-pro-preview"), Some("updated"));
+        assert_eq!(policy.account_for_model("gemini-3.1-pro[2m]"), Some("updated"));
+        assert_eq!(policy.account_for_model("cursor:claude-fable-5[1m]"), Some("fable-exact"));
         assert_eq!(policy.account_for_model("grok-4.6"), Some("fallback"));
     }
 
@@ -1946,10 +1612,7 @@ mod tests {
             CursorModelAccountRule::new("claude-fable-5-thinking-max", "catalog-account"),
             CursorModelAccountRule::new("claude-fable-5", "alias-account"),
         ]);
-        assert_eq!(
-            policy.account_for_model("claude-fable-5"),
-            Some("alias-account")
-        );
+        assert_eq!(policy.account_for_model("claude-fable-5"), Some("alias-account"));
         assert_eq!(
             policy.account_for_model("claude-fable-5-thinking-max"),
             Some("catalog-account")
@@ -1967,10 +1630,7 @@ mod tests {
         ]);
 
         let assigned = policy.with_model_assignment("claude-fable-5", Some("new-account"));
-        assert_eq!(
-            assigned.account_for_model("claude-fable-5"),
-            Some("new-account")
-        );
+        assert_eq!(assigned.account_for_model("claude-fable-5"), Some("new-account"));
         assert!(assigned.routes().iter().any(|rule| rule.model == "*"));
         assert!(
             assigned
@@ -1989,10 +1649,7 @@ mod tests {
         }));
 
         let cleared = assigned.with_model_assignment("claude-fable-5", None);
-        assert_eq!(
-            cleared.account_for_model("claude-fable-5"),
-            Some("fallback")
-        );
+        assert_eq!(cleared.account_for_model("claude-fable-5"), Some("fallback"));
         assert!(cleared.routes().iter().any(|rule| rule.model == "*"));
         assert!(cleared.routes().iter().any(|rule| rule.model == "gemini-*"));
         assert!(!cleared.routes().iter().any(|rule| {
@@ -2014,10 +1671,7 @@ mod tests {
         ]);
 
         let assigned = policy.with_model_assignment("gemini-3.1-pro", Some("base-account"));
-        assert_eq!(
-            assigned.account_for_model("gemini-3.1-pro-preview"),
-            Some("base-account")
-        );
+        assert_eq!(assigned.account_for_model("gemini-3.1-pro-preview"), Some("base-account"));
         assert!(
             !assigned
                 .routes()
@@ -2027,10 +1681,7 @@ mod tests {
         assert!(assigned.routes().iter().any(|rule| rule.model == "*"));
 
         let cleared = assigned.with_model_assignment("gemini-3.1-pro-preview", None);
-        assert_eq!(
-            cleared.account_for_model("gemini-3.1-pro"),
-            Some("fallback")
-        );
+        assert_eq!(cleared.account_for_model("gemini-3.1-pro"), Some("fallback"));
         assert!(cleared.routes().iter().any(|rule| rule.model == "*"));
     }
 
@@ -2341,9 +1992,6 @@ mod tests {
         assert_eq!(value["port"], 1234);
         assert_eq!(value["future"]["keep"], true);
         assert_eq!(value["cursor"]["clientType"], "cli");
-        assert_eq!(
-            value["cursor"]["sandModels"],
-            serde_json::json!(["claude-fable-*", "gpt-5.4"])
-        );
+        assert_eq!(value["cursor"]["sandModels"], serde_json::json!(["claude-fable-*", "gpt-5.4"]));
     }
 }

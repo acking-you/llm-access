@@ -1,10 +1,13 @@
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 /// Public app directory name (config / state).
 pub const APP_DIR: &str = "llm-access-cursor";
 
-/// Previous install identity — used as a read fallback for auth/config migration.
+/// Previous install identity — used as a read fallback for auth/config
+/// migration.
 pub const LEGACY_APP_DIR: &str = "claude-cursor-bridge";
 
 /// Older fork identity — secondary auth/config read fallback.
@@ -83,10 +86,6 @@ pub fn config_dir() -> PathBuf {
 
 pub fn state_dir() -> PathBuf {
     resolve_state_dir(&DirResolverEnv::default())
-}
-
-pub fn codex_auth_file(deps: &DirResolverEnv) -> PathBuf {
-    resolve_config_dir(deps).join("codex").join("auth.json")
 }
 
 pub fn kimi_auth_file(deps: &DirResolverEnv) -> PathBuf {

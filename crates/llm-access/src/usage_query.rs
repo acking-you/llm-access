@@ -9,6 +9,7 @@ use axum::{
     Json,
 };
 use llm_access_core::{
+    provider::ProviderType,
     store::{
         KiroLatencyRankingQuery, ProxyTrafficQuery, UsageAnalyticsStore, UsageChartPoint,
         UsageEventPage, UsageEventQuery, UsageEventSource, UsageEventStatusKind, UsageMetricsQuery,
@@ -54,6 +55,8 @@ pub(crate) struct ListUsageEventsRequest {
     end_ms: Option<i64>,
     #[serde(default)]
     source: Option<String>,
+    #[serde(default)]
+    provider_type: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
     #[serde(default)]
@@ -260,7 +263,19 @@ pub(crate) async fn list_llm_usage_events(
     State(state): State<UsageQueryState>,
     Query(request): Query<ListUsageEventsRequest>,
 ) -> Response {
-    list_usage_events(state, request, None).await
+    let provider_type = request
+        .provider_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(value) = provider_type.as_deref() {
+        if ProviderType::from_storage_str(value).is_none() {
+            return (StatusCode::BAD_REQUEST, "provider_type must be `codex`, `kiro`, or `cursor`")
+                .into_response();
+        }
+    }
+    list_usage_events(state, request, provider_type.as_deref()).await
 }
 
 /// List Kiro usage events.
@@ -1039,6 +1054,13 @@ mod tests {
         assert_eq!(query.endpoint.as_deref(), Some("/v1/responses"));
         assert_eq!(query.status_code, Some(524));
         assert_eq!(query.status_kind, None);
+    }
+
+    #[test]
+    fn normalize_usage_query_accepts_cursor_provider() {
+        let query = normalize_usage_query(ListUsageEventsRequest::default(), Some("cursor"))
+            .expect("cursor provider should normalize");
+        assert_eq!(query.provider_type.as_deref(), Some("cursor"));
     }
 
     #[test]
