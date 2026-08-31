@@ -9,6 +9,7 @@ use llm_access_cursor::{
     config::{Cli, Command, ServeConfig},
     journal_bridge,
     limit::CursorLimiter,
+    moderation::CursorModeration,
     usage::CursorUsageJournal,
     AppState,
 };
@@ -66,8 +67,41 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         .clamped();
 
     let monitor = MonitorHandle::new(200);
-    let journal = Arc::new(CursorUsageJournal::open(config.journal_dir(), true)?);
+    let journal = Arc::new(CursorUsageJournal::open_with_publish(
+        config.journal_dir(),
+        true,
+        config.journal_publish_sealed_dir(),
+    )?);
+    let loaded = CursorModeration::load(control.as_ref()).await;
+    if !loaded.is_ready() {
+        anyhow::bail!("Cursor moderation snapshot is unavailable; refusing to start");
+    }
+    let moderation = Arc::new(RwLock::new(loaded));
     tokio::spawn(journal_bridge::pump_completed_requests(monitor.clone(), Arc::clone(&journal)));
+    tokio::spawn({
+        let journal = Arc::clone(&journal);
+        async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                journal.maintain();
+            }
+        }
+    });
+    tokio::spawn({
+        let moderation = Arc::clone(&moderation);
+        let control = Arc::clone(&control);
+        async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                let next = CursorModeration::load(control.as_ref()).await;
+                if next.is_ready() {
+                    *moderation.write().await = next;
+                } else {
+                    tracing::error!("Cursor moderation reload failed; keeping last snapshot");
+                }
+            }
+        }
+    });
     tokio::spawn(providers::cursor::usage::poll_cursor_account_usage(monitor.clone()));
     tokio::spawn(async {
         providers::cursor::usage::poll_cursor_sand_usage_evidence().await;
@@ -81,6 +115,7 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         runtime: Arc::new(RwLock::new(runtime)),
         limiter: Arc::new(CursorLimiter::default()),
         journal,
+        moderation,
         monitor,
         started: std::time::Instant::now(),
     };

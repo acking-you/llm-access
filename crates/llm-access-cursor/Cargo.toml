@@ -13,6 +13,7 @@ axum = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
 http = { workspace = true }
+http-body = "1"
 llm-access-core = { path = "../llm-access-core" }
 llm-access-cursor-protocol = { path = "../llm-access-cursor-protocol" }
 native-tls = "0.2"

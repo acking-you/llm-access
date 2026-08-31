@@ -4884,6 +4884,7 @@ dependencies = [
  "bytes",
  "clap",
  "http",
+ "http-body",
  "http-body-util",
  "llm-access-core",
  "llm-access-cursor-protocol",

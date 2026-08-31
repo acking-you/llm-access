@@ -72,6 +72,23 @@ impl Registry {
         Self::new(crate::config::alias_provider())
     }
 
+    /// Cursor-only registry for `llm-access-cursor`. Other protocol providers
+    /// stay in [`Registry::new`] for the standalone protocol TUI.
+    pub fn cursor_only() -> Self {
+        let mut models = BTreeMap::new();
+        models.insert("cursor".into(), build_cursor_models());
+        let mut handlers = BTreeMap::new();
+        handlers.insert(
+            "cursor".into(),
+            Arc::new(crate::providers::cursor::CursorProvider::new()) as Arc<dyn Provider>,
+        );
+        Self {
+            alias_provider: AliasProvider::Cursor,
+            models,
+            handlers,
+        }
+    }
+
     pub fn list_provider_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.handlers.keys().cloned().collect();
         names.sort_unstable();
@@ -326,8 +343,10 @@ mod tests {
 
     #[test]
     fn registry_does_not_register_codex() {
-        let registry = Registry::new(AliasProvider::Cursor);
+        let registry = Registry::cursor_only();
         assert!(registry.provider("codex").is_none());
+        assert!(registry.provider("kimi").is_none());
+        assert!(registry.provider("grok").is_none());
         assert_eq!(
             registry
                 .provider_for_model("gpt-5.6-sol", None)

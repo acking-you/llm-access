@@ -17,6 +17,8 @@ pub mod http;
 pub mod journal_bridge;
 /// Process-local RPM and prompt-concurrency limits.
 pub mod limit;
+/// Fail-closed keyword moderation.
+pub mod moderation;
 /// `/status` gauges and process memory.
 pub mod observe;
 /// Usage-journal emission.
@@ -27,7 +29,10 @@ use std::sync::Arc;
 use llm_access_cursor_protocol::monitor::MonitorHandle;
 use tokio::sync::RwLock;
 
-use crate::{config::ServeConfig, limit::CursorLimiter, usage::CursorUsageJournal};
+use crate::{
+    config::ServeConfig, limit::CursorLimiter, moderation::CursorModeration,
+    usage::CursorUsageJournal,
+};
 
 /// Shared process state for the Cursor HTTP server.
 #[derive(Clone)]
@@ -40,6 +45,8 @@ pub struct AppState {
     pub limiter: Arc<CursorLimiter>,
     /// Usage journal writer.
     pub journal: Arc<CursorUsageJournal>,
+    /// Fail-closed moderation snapshot.
+    pub moderation: Arc<RwLock<CursorModeration>>,
     /// Cursor request monitor (live runs, recent completions, dashboard usage).
     pub monitor: MonitorHandle,
     /// Process start time for uptime gauges.

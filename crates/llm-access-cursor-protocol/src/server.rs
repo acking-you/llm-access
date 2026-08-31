@@ -155,19 +155,32 @@ pub fn app(registry: Arc<Registry>) -> Router {
 }
 
 pub fn app_with_monitor(registry: Arc<Registry>, monitor: Option<MonitorHandle>) -> Router {
+    app_with_monitor_and_media(registry, monitor, true)
+}
+
+/// Cursor gateway surface without Grok media reverse-proxy routes.
+pub fn app_with_monitor_and_media(
+    registry: Arc<Registry>,
+    monitor: Option<MonitorHandle>,
+    include_media: bool,
+) -> Router {
     let state = Arc::new(AppState { registry, monitor });
-    Router::new()
+    let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/models", get(handler_models))
         .route("/v1/messages", post(handler_messages))
         .route("/v1/messages/count_tokens", post(handler_count_tokens))
-        .route("/v1/responses", post(handler_responses))
-        .route("/v1/images/generations", post(handler_image_generations))
-        .route("/v1/images/edits", post(handler_image_edits))
-        .route("/v1/videos/generations", post(handler_video_generations))
-        .route("/v1/videos/{id}", get(handler_video_status))
-        .fallback(fallback_handler)
-        .with_state(state)
+        .route("/v1/responses", post(handler_responses));
+    let router = if include_media {
+        router
+            .route("/v1/images/generations", post(handler_image_generations))
+            .route("/v1/images/edits", post(handler_image_edits))
+            .route("/v1/videos/generations", post(handler_video_generations))
+            .route("/v1/videos/{id}", get(handler_video_status))
+    } else {
+        router
+    };
+    router.fallback(fallback_handler).with_state(state)
 }
 
 #[derive(Clone)]

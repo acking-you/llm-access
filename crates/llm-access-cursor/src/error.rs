@@ -62,6 +62,16 @@ impl CursorGatewayError {
         }
     }
 
+    /// Policy / moderation rejection (403).
+    pub fn permission(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            error_type: "permission_error",
+            message: message.into(),
+            retry_after: None,
+        }
+    }
+
     /// ACP child overloaded or hung (503).
     pub fn overloaded(message: impl Into<String>) -> Self {
         Self {
