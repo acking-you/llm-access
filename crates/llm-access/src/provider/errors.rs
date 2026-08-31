@@ -68,10 +68,6 @@ pub fn proxy_cooldown_key_for_route(route: &ProviderKiroRoute) -> Option<String>
         .as_ref()
         .map(|proxy| format!("url:{}", proxy.proxy_url))
 }
-pub fn is_monthly_request_limit(body: &str) -> bool {
-    body.contains("MONTHLY_REQUEST_COUNT")
-        || kiro_error_reason(body).as_deref() == Some("MONTHLY_REQUEST_COUNT")
-}
 pub fn daily_request_limit_cooldown(body: &str) -> Option<Duration> {
     if body.contains("5-minute credit limit exceeded") {
         return Some(Duration::from_secs(5 * 60));

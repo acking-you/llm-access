@@ -456,8 +456,62 @@ impl ProviderRouteStore for PostgresControlRepository {
             .await?;
         let filter_started = Instant::now();
         let mut routes = Vec::new();
-        for account_name in snapshot.selected_account_names {
-            let Some(view) = views_by_name.get(&account_name).cloned() else {
+        let mut fallback_routes = Vec::new();
+        let build_route = |view: crate::request_cache::CachedKiroAccountView| ProviderKiroRoute {
+            account_name: view.account_name,
+            account_group_id_at_event: account_group_id_at_event.clone(),
+            route_strategy_at_event,
+            auth_json: String::new(),
+            pool_strategy: view.pool_strategy,
+            profile_arn: view.profile_arn,
+            api_region: view.api_region,
+            upstream_headers_timeout_ms: snapshot.upstream_headers_timeout_ms,
+            stream_idle_timeout_ms: snapshot.stream_idle_timeout_ms,
+            moderation_enabled: snapshot.moderation_enabled,
+            request_validation_enabled: snapshot.request_validation_enabled,
+            cache_estimation_enabled: snapshot.cache_estimation_enabled,
+            zero_cache_debug_enabled: snapshot.zero_cache_debug_enabled,
+            full_request_logging_enabled: snapshot.full_request_logging_enabled,
+            policy_fallback_enabled: snapshot.policy_fallback_enabled,
+            policy_fallback_model: snapshot.policy_fallback_model.clone(),
+            remote_media_resolution_enabled: snapshot.remote_media_resolution_enabled,
+            latency_routing_enabled: snapshot.latency_routing_enabled,
+            thinking_guard_enabled: snapshot.thinking_guard_enabled,
+            model_name_map_json: snapshot.model_name_map_json.clone(),
+            model_group_preferred_account_names: snapshot
+                .model_group_preferred_account_names
+                .clone(),
+            cache_kmodels_json: snapshot.cache_kmodels_json.clone(),
+            cache_policy_json: snapshot.cache_policy_json.clone(),
+            context_usage_min_request_tokens: snapshot.context_usage_min_request_tokens,
+            compact_trigger_tokens: snapshot.compact_trigger_tokens,
+            prefix_cache_mode: snapshot.prefix_cache_mode.clone(),
+            prefix_cache_max_tokens: snapshot.prefix_cache_max_tokens,
+            prefix_cache_entry_ttl_seconds: snapshot.prefix_cache_entry_ttl_seconds,
+            conversation_anchor_max_entries: snapshot.conversation_anchor_max_entries,
+            conversation_anchor_ttl_seconds: snapshot.conversation_anchor_ttl_seconds,
+            billable_model_multipliers_json: snapshot.billable_model_multipliers_json.clone(),
+            request_max_concurrency: snapshot.request_max_concurrency,
+            request_min_start_interval_ms: snapshot.request_min_start_interval_ms,
+            preferred_pool_strategy: snapshot.preferred_pool_strategy.clone(),
+            account_request_max_concurrency: view.request_max_concurrency,
+            account_request_rpm_limit: view.request_rpm_limit,
+            account_request_min_start_interval_ms: view.request_min_start_interval_ms,
+            proxy: proxy_from_cached_option(view.proxy),
+            routing_identity: view.routing_identity,
+            cached_status: view.cached_cache.as_ref().map(|cache| cache.status.clone()),
+            cached_remaining_credits: view
+                .cached_balance
+                .as_ref()
+                .map(|balance| balance.remaining),
+            cached_balance: view.cached_balance,
+            cached_cache: view.cached_cache,
+            status_refresh_interval_seconds: snapshot.status_refresh_interval_seconds,
+            minimum_remaining_credits_before_block: view.minimum_remaining_credits_before_block,
+            manual_usage_limit: view.manual_usage_limit,
+        };
+        for account_name in &snapshot.selected_account_names {
+            let Some(view) = views_by_name.get(account_name).cloned() else {
                 continue;
             };
             if view.status != core_store::KEY_STATUS_ACTIVE || view.routing_error.is_some() {
@@ -483,61 +537,13 @@ impl ProviderRouteStore for PostgresControlRepository {
                 balance.remaining <= 0.0
                     || balance.remaining <= view.minimum_remaining_credits_before_block
             }) {
+                fallback_routes.push(build_route(view));
                 continue;
             }
-            routes.push(ProviderKiroRoute {
-                account_name: view.account_name,
-                account_group_id_at_event: account_group_id_at_event.clone(),
-                route_strategy_at_event,
-                auth_json: String::new(),
-                pool_strategy: view.pool_strategy,
-                profile_arn: view.profile_arn,
-                api_region: view.api_region,
-                upstream_headers_timeout_ms: snapshot.upstream_headers_timeout_ms,
-                stream_idle_timeout_ms: snapshot.stream_idle_timeout_ms,
-                moderation_enabled: snapshot.moderation_enabled,
-                request_validation_enabled: snapshot.request_validation_enabled,
-                cache_estimation_enabled: snapshot.cache_estimation_enabled,
-                zero_cache_debug_enabled: snapshot.zero_cache_debug_enabled,
-                full_request_logging_enabled: snapshot.full_request_logging_enabled,
-                policy_fallback_enabled: snapshot.policy_fallback_enabled,
-                policy_fallback_model: snapshot.policy_fallback_model.clone(),
-                remote_media_resolution_enabled: snapshot.remote_media_resolution_enabled,
-                latency_routing_enabled: snapshot.latency_routing_enabled,
-                thinking_guard_enabled: snapshot.thinking_guard_enabled,
-                model_name_map_json: snapshot.model_name_map_json.clone(),
-                model_group_preferred_account_names: snapshot
-                    .model_group_preferred_account_names
-                    .clone(),
-                cache_kmodels_json: snapshot.cache_kmodels_json.clone(),
-                cache_policy_json: snapshot.cache_policy_json.clone(),
-                context_usage_min_request_tokens: snapshot.context_usage_min_request_tokens,
-                compact_trigger_tokens: snapshot.compact_trigger_tokens,
-                prefix_cache_mode: snapshot.prefix_cache_mode.clone(),
-                prefix_cache_max_tokens: snapshot.prefix_cache_max_tokens,
-                prefix_cache_entry_ttl_seconds: snapshot.prefix_cache_entry_ttl_seconds,
-                conversation_anchor_max_entries: snapshot.conversation_anchor_max_entries,
-                conversation_anchor_ttl_seconds: snapshot.conversation_anchor_ttl_seconds,
-                billable_model_multipliers_json: snapshot.billable_model_multipliers_json.clone(),
-                request_max_concurrency: snapshot.request_max_concurrency,
-                request_min_start_interval_ms: snapshot.request_min_start_interval_ms,
-                preferred_pool_strategy: snapshot.preferred_pool_strategy.clone(),
-                account_request_max_concurrency: view.request_max_concurrency,
-                account_request_rpm_limit: view.request_rpm_limit,
-                account_request_min_start_interval_ms: view.request_min_start_interval_ms,
-                proxy: proxy_from_cached_option(view.proxy),
-                routing_identity: view.routing_identity,
-                cached_status: view.cached_cache.as_ref().map(|cache| cache.status.clone()),
-                cached_remaining_credits: view
-                    .cached_balance
-                    .as_ref()
-                    .map(|balance| balance.remaining),
-                cached_balance: view.cached_balance,
-                cached_cache: view.cached_cache,
-                status_refresh_interval_seconds: snapshot.status_refresh_interval_seconds,
-                minimum_remaining_credits_before_block: view.minimum_remaining_credits_before_block,
-                manual_usage_limit: view.manual_usage_limit,
-            });
+            routes.push(build_route(view));
+        }
+        if routes.len() < 2 {
+            routes.extend(fallback_routes);
         }
         timing.filter_build_ms = elapsed_ms(filter_started);
         timing.candidate_count = routes.len() as u64;

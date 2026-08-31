@@ -542,14 +542,16 @@ pub async fn hydrate_kiro_route_for_dispatch(
 /// 1. proxy health: candidates whose proxy is in cooldown sort last (global, so
 ///    a throttled preferred-pool route never shadows a healthy fallback);
 /// 2. exact model-group preference, when configured for the request model;
-/// 3. fewest bound affinity sessions (global; only active when `session_counts`
+/// 3. known usable credit before a stale/zero cached balance (the latter is a
+///    bounded fallback candidate used after quota snapshots filter a pool);
+/// 4. fewest bound affinity sessions (global; only active when `session_counts`
 ///    is supplied for new-session balancing, inert otherwise);
-/// 4. pool rank: the key's preferred pool first, then the remaining pools in
+/// 5. pool rank: the key's preferred pool first, then the remaining pools in
 ///    `KIRO_POOL_STRATEGIES` order;
-/// 5. pool-specific tiebreakers — `balanced`: latency band, last-started,
+/// 6. pool-specific tiebreakers — `balanced`: latency band, last-started,
 ///    remaining credits desc; `credit_first`: remaining credits desc, latency
 ///    band, last-started;
-/// 6. account name, as the deterministic final tiebreaker.
+/// 7. account name, as the deterministic final tiebreaker.
 #[cfg(test)]
 pub fn selection_ordered_kiro_routes<'a>(
     routes: &'a [ProviderKiroRoute],
@@ -587,6 +589,7 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
         proxy_in_cooldown: bool,
         model_preferred: bool,
         session_count: Option<usize>,
+        credit_available: bool,
         last_started_at: Option<Instant>,
         latency_band: Option<i64>,
         remaining_sort: f64,
@@ -631,6 +634,14 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
     }
 
     fn compare_model_preferred(left: bool, right: bool) -> Option<std::cmp::Ordering> {
+        match (left, right) {
+            (true, false) => Some(std::cmp::Ordering::Less),
+            (false, true) => Some(std::cmp::Ordering::Greater),
+            _ => None,
+        }
+    }
+
+    fn compare_credit_available(left: bool, right: bool) -> Option<std::cmp::Ordering> {
         match (left, right) {
             (true, false) => Some(std::cmp::Ordering::Less),
             (false, true) => Some(std::cmp::Ordering::Greater),
@@ -745,6 +756,7 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
         // considered.
         compare_proxy_cooldown(left.proxy_in_cooldown, right.proxy_in_cooldown)
             .or_else(|| compare_model_preferred(left.model_preferred, right.model_preferred))
+            .or_else(|| compare_credit_available(left.credit_available, right.credit_available))
             .or_else(|| compare_session_count(left.session_count, right.session_count))
             .or_else(|| compare_pool_rank(left, right, preferred_pool_strategy))
             .or_else(|| compare_pool_tiebreakers(left, right))
@@ -825,6 +837,10 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
                         .get(route.routing_identity.as_str())
                         .copied()
                         .unwrap_or(0)
+                }),
+                credit_available: route.cached_remaining_credits.is_none_or(|remaining| {
+                    !remaining.is_finite()
+                        || remaining > route.minimum_remaining_credits_before_block
                 }),
                 last_started_at: last_started_snapshot.get(&route.routing_identity).copied(),
                 latency_band: latency_ranker.route_score_band(route, now_ms),

@@ -42,11 +42,10 @@ use super::{
     },
     client::provider_client,
     errors::{
-        anthropic_json_error_body, is_monthly_request_limit,
-        kiro_chunk_contains_content_length_exceeded, kiro_proactive_compact_message,
-        kiro_proactive_compact_response, kiro_prompt_too_long_message,
-        kiro_prompt_too_long_response_for_body, kiro_rate_limit_cooldown,
-        kiro_retry_after_hint_duration, proxy_cooldown_key_for_route,
+        anthropic_json_error_body, kiro_chunk_contains_content_length_exceeded,
+        kiro_proactive_compact_message, kiro_proactive_compact_response,
+        kiro_prompt_too_long_message, kiro_prompt_too_long_response_for_body,
+        kiro_rate_limit_cooldown, kiro_retry_after_hint_duration, proxy_cooldown_key_for_route,
         randomized_same_account_retry_delay, same_account_retry_delay,
         transient_invalid_model_cooldown, SameAccountRetryReason,
     },
@@ -1912,8 +1911,7 @@ async fn peek_kiro_stream(
                     status,
                     buffered_prefix: Bytes::from(buffered_prefix),
                     remaining: body_stream.boxed(),
-                    idle_wait_remaining: stream_idle_timeout
-                        .saturating_sub(started_at.elapsed()),
+                    idle_wait_remaining: stream_idle_timeout.saturating_sub(started_at.elapsed()),
                     prefetched_complete_frame: false,
                 });
             },
@@ -2132,7 +2130,12 @@ fn classify_kiro_upstream_failure(
     body: &str,
     force_refresh: bool,
 ) -> KiroUpstreamFailureAction {
-    if status.as_u16() == 402 && is_monthly_request_limit(body) {
+    // Kiro Runtime uses HTTP 402 for account credit/quota exhaustion. The
+    // response is not always the structured MONTHLY_REQUEST_COUNT payload;
+    // some accounts return only "You have reached the limit.". Treat every
+    // 402 as account-scoped quota failure so the route loop can mark that
+    // account and continue with a fallback candidate.
+    if status == StatusCode::PAYMENT_REQUIRED {
         return KiroUpstreamFailureAction::QuotaExhausted;
     }
     if status == StatusCode::TOO_MANY_REQUESTS {

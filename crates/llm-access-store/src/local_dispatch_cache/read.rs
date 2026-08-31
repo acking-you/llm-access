@@ -26,7 +26,7 @@ use super::{
     DispatchFillTrace, LocalDispatchCache,
 };
 
-fn kiro_schedulable(view: &KiroRoutingEntry) -> bool {
+fn kiro_healthy(view: &KiroRoutingEntry) -> bool {
     if view.status != KEY_STATUS_ACTIVE || view.disabled || view.routing_error.is_some() {
         return false;
     }
@@ -43,12 +43,31 @@ fn kiro_schedulable(view: &KiroRoutingEntry) -> bool {
     ) {
         return false;
     }
+    true
+}
+
+fn kiro_schedulable(view: &KiroRoutingEntry) -> bool {
+    if !kiro_healthy(view) {
+        return false;
+    }
     if view.cached_balance.as_ref().is_some_and(|balance| {
         balance.remaining <= 0.0 || balance.remaining <= view.minimum_remaining_credits_before_block
     }) {
         return false;
     }
     true
+}
+
+/// Keep a healthy account with a stale/zero cached balance available as a
+/// bounded dispatch fallback. The request path still prefers accounts with
+/// usable cached credit; this only prevents one stale quota snapshot from
+/// collapsing an otherwise multi-account pool to a single route.
+fn kiro_fallback_schedulable(view: &KiroRoutingEntry) -> bool {
+    kiro_healthy(view)
+        && view.cached_balance.as_ref().is_some_and(|balance| {
+            balance.remaining <= 0.0
+                || balance.remaining <= view.minimum_remaining_credits_before_block
+        })
 }
 
 fn has_terminal_kiro_auth_error(account_error: Option<&str>, cache_error: Option<&str>) -> bool {
@@ -253,6 +272,7 @@ impl LocalDispatchCache {
         let selected = entry.selected_account_names.len() as u64;
         let filter_started = Instant::now();
         let mut routes = Vec::new();
+        let mut fallback_routes = Vec::new();
         let mut loaded = 0u64;
         for name in &entry.selected_account_names {
             let Some(view) = replica.routing.kiro_accounts.get(name) else {
@@ -260,9 +280,15 @@ impl LocalDispatchCache {
             };
             loaded = loaded.saturating_add(1);
             if !kiro_schedulable(view) {
+                if kiro_fallback_schedulable(view) {
+                    fallback_routes.push(build_kiro_route(entry, view));
+                }
                 continue;
             }
             routes.push(build_kiro_route(entry, view));
+        }
+        if routes.len() < 2 {
+            routes.extend(fallback_routes);
         }
         let fill = self.take_fill_trace(&key.key_id);
         drop(replica);

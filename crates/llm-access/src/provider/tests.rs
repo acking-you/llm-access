@@ -2659,6 +2659,29 @@ fn kiro_selection_treats_same_band_accounts_as_equal_for_round_robin() {
 }
 
 #[test]
+fn kiro_selection_prefers_known_credit_before_stale_quota_fallback() {
+    let scheduler = llm_access_kiro::scheduler::KiroRequestScheduler::new();
+    let routes = vec![
+        kiro_route_for_selection("healthy", "healthy-user", 10.0, None),
+        kiro_route_for_selection("stale", "stale-user", 0.0, None),
+    ];
+    let ranker = crate::kiro_latency::KiroLatencyRanker::default();
+    let session_counts =
+        HashMap::from([("healthy".to_string(), 5usize), ("stale".to_string(), 0usize)]);
+
+    let ordered = super::selection_ordered_kiro_routes(
+        &routes,
+        scheduler.as_ref(),
+        &ranker,
+        0,
+        Some(&session_counts),
+    );
+
+    assert_eq!(ordered[0].account_name, "healthy");
+    assert_eq!(ordered[1].account_name, "stale");
+}
+
+#[test]
 fn kiro_selection_spreads_new_session_by_routing_identity_not_account_name() {
     let scheduler = llm_access_kiro::scheduler::KiroRequestScheduler::new();
     // alpha + beta are aliases of one upstream account (shared routing identity);
@@ -2853,7 +2876,6 @@ fn kiro_upstream_error_classifiers_match_legacy_cooldowns() {
         ),
         Some(Duration::from_secs(60))
     );
-    assert!(super::is_monthly_request_limit(r#"{"error":{"reason":"MONTHLY_REQUEST_COUNT"}}"#));
 }
 
 #[test]
@@ -6182,6 +6204,11 @@ async fn fake_kiro_generate_rate_limit_route_then_success(
             .header(header::RETRY_AFTER, "30")
             .body(Body::from(r#"{"detail":"Too many requests, please wait before trying again."}"#))
             .expect("rate limited upstream response"),
+        Some("Bearer kiro-quota-limited-token") => Response::builder()
+            .status(StatusCode::PAYMENT_REQUIRED)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"message":"You have reached the limit."}"#))
+            .expect("quota exhausted upstream response"),
         Some("Bearer kiro-success-token") => {
             let body = kiro_eventstream_body(vec![
                 kiro_event_frame("assistantResponseEvent", &json!({"content":"hello "})),
@@ -6953,10 +6980,7 @@ async fn spawn_fake_kiro_delayed_first_event_upstream(
     captured: Arc<CapturedKiroUpstream>,
 ) -> String {
     let app = Router::new()
-        .route(
-            "/generateAssistantResponse",
-            post(fake_kiro_generate_delayed_first_event),
-        )
+        .route("/generateAssistantResponse", post(fake_kiro_generate_delayed_first_event))
         .with_state(captured);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -16938,6 +16962,132 @@ async fn kiro_dispatch_rate_limit_marks_cooldown_and_fails_over_without_same_acc
     assert_eq!(event.retry.same_account_retry_count, 0);
     assert_eq!(event.retry.same_account_retry_delay_ms, 0);
     assert!(event.retry.same_account_retry_reasons.is_empty());
+}
+
+#[tokio::test]
+async fn kiro_dispatch_generic_quota_limit_fails_over_to_another_account() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream_base =
+        spawn_fake_kiro_rate_limit_route_then_success_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream_base);
+
+    let store = Arc::new(RecordingControlStore::default());
+    let state = super::ProviderState::new(
+        store.clone(),
+        Arc::new(StaticMultiKiroRouteStore {
+            codex_route: codex_route_for_account("codex-a", "upstream-token"),
+            kiro_routes: vec![
+                kiro_route_for_account("kiro-quota", "kiro-quota-limited-token"),
+                kiro_route_for_account("kiro-success", "kiro-success-token"),
+            ],
+        }),
+    );
+    let response = super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header("x-api-key", "valid-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{
+                        "model": "claude-sonnet-4-6",
+                        "max_tokens": 128,
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "stream": false
+                    }"#,
+            ))
+            .expect("request"),
+    )
+    .await;
+
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let requests = captured.requests.lock().expect("captured requests");
+    let auths = requests
+        .iter()
+        .filter(|request| request.path == "/generateAssistantResponse")
+        .filter_map(|request| request.authorization.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(auths, vec![
+        "Bearer kiro-quota-limited-token".to_string(),
+        "Bearer kiro-success-token".to_string(),
+    ]);
+    drop(requests);
+
+    let events = store.usage_events.lock().expect("usage events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].account_name.as_deref(), Some("kiro-success"));
+    assert_eq!(events[0].quota_failover_count, 1);
+}
+
+#[tokio::test]
+async fn kiro_dispatch_local_rpm_limit_fails_over_to_another_account() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream_base = spawn_fake_kiro_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream_base);
+
+    let mut rpm_route = kiro_route_for_account("kiro-rpm", "kiro-rpm-token");
+    rpm_route.account_request_rpm_limit = 1;
+    let mut success_route = kiro_route_for_account("kiro-success", "kiro-success-token");
+    success_route.account_request_rpm_limit = 10;
+    let store = Arc::new(RecordingControlStore::default());
+    let state = super::ProviderState::new(
+        store.clone(),
+        Arc::new(StaticMultiKiroRouteStore {
+            codex_route: codex_route_for_account("codex-a", "upstream-token"),
+            kiro_routes: vec![rpm_route, success_route],
+        }),
+    );
+    let request = || {
+        Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header("x-api-key", "valid-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{
+                        "model": "claude-sonnet-4-6",
+                        "max_tokens": 128,
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "stream": false
+                    }"#,
+            ))
+            .expect("request")
+    };
+
+    // Consume the RPM slot before dispatch so the first candidate is rejected
+    // locally and the request must fail over to the second account.
+    let held_rpm = state
+        .rpm_limiter
+        .try_reserve("kiro:kiro-rpm", 1, Instant::now())
+        .expect("seed rpm reservation");
+    held_rpm.commit();
+    let response = super::provider_entry(state, request()).await;
+
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let requests = captured.requests.lock().expect("captured requests");
+    let auths = requests
+        .iter()
+        .filter(|request| request.path == "/generateAssistantResponse")
+        .filter_map(|request| request.authorization.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(auths, vec!["Bearer kiro-success-token".to_string()]);
+    drop(requests);
+
+    let events = store.usage_events.lock().expect("usage events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].account_name.as_deref(), Some("kiro-success"));
+    assert_eq!(events[0].quota_failover_count, 1);
 }
 
 #[test]

@@ -20,7 +20,7 @@ fn resolve_filters_exhausted_and_disabled() {
         .into_iter()
         .map(|route| route.account_name)
         .collect();
-    assert_eq!(names, vec!["ok".to_string()]);
+    assert_eq!(names, vec!["ok".to_string(), "empty".to_string()]);
 }
 
 #[test]
