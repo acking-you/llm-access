@@ -19,6 +19,13 @@ use crate::{
 };
 
 const DEFAULT_CODEX_ACCESS_PROGRAM: &str = "standard";
+/// Gateway-wide fallback when a client omits `reasoning.effort`.
+///
+/// The model catalog still carries upstream defaults for discovery, but the
+/// request contract is intentionally stable across models and compatibility
+/// surfaces. This also keeps chat/messages adapters from inheriting a stale
+/// per-model default when they synthesize a native Responses request.
+const DEFAULT_CODEX_REASONING_EFFORT: &str = "high";
 
 /// Keep access selection server-owned for every Codex request surface.
 ///
@@ -52,7 +59,7 @@ pub fn apply_codex_model_transport_profile(
     let Some(profile) = profile else {
         if synthesize_lite_prefix {
             root.entry("reasoning".to_string())
-                .or_insert_with(|| json!({"effort": "medium"}));
+                .or_insert_with(|| json!({"effort": DEFAULT_CODEX_REASONING_EFFORT}));
         }
         return Ok(false);
     };
@@ -150,9 +157,10 @@ fn normalize_reasoning_for_profile(
         .as_object_mut()
         .ok_or_else(|| bad_request("responses reasoning must be an object"))?;
     if !reasoning.contains_key("effort") {
-        if let Some(default) = profile.default_reasoning_effort.as_deref() {
-            reasoning.insert("effort".to_string(), Value::String(default.to_string()));
-        }
+        reasoning.insert(
+            "effort".to_string(),
+            Value::String(DEFAULT_CODEX_REASONING_EFFORT.to_string()),
+        );
     }
     if let Some(raw_effort) = reasoning.get("effort") {
         let raw_effort = raw_effort

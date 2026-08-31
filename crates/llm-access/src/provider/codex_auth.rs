@@ -1,6 +1,8 @@
 //! Codex upstream URL/version/session-header resolution + encrypted-reasoning
 //! retry.
 
+use std::time::Duration;
+
 use axum::{
     body::Bytes,
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -106,6 +108,9 @@ pub async fn load_codex_dispatch_runtime_config(
             client_version: resolve_codex_client_version(Some(&config.codex_client_version)),
             account_attempt_limit: resolve_codex_account_attempt_limit(
                 config.account_failure_retry_limit,
+            ),
+            upstream_error_cooldown: Duration::from_secs(
+                config.codex_upstream_error_cooldown_seconds,
             ),
             max_request_body_bytes: super::resolve_max_request_body_bytes(
                 config.max_request_body_bytes,

@@ -3019,6 +3019,29 @@ async fn usage_metrics_snapshot_tracks_proxy_and_error_hotspots() {
     slow_error_event.timing.routing_wait_ms = Some(240);
     slow_error_event.quota_failover_count = 3;
     slow_error_event.stream.downstream_disconnect = Some(true);
+    slow_error_event.routing_diagnostics_json = Some(
+        r#"{
+            "codex_route_rejections":["account_rpm_limit","account_cooldown"],
+            "codex_route_rejection_events":[
+                {"reason":"account_cooldown"},
+                {"reason":"account_cooldown"}
+            ],
+            "codex_cooldown_events":[
+                {"reason":"server_overloaded","scope":"account"},
+                {"reason":"server_overloaded","scope":"account"}
+            ],
+            "codex_retry_events":[
+                {"reason":"codex_server_overloaded"},
+                {"reason":"codex_server_overloaded"}
+            ],
+            "codex_cooldown_selection":{
+                "account_cooldown_count":2,
+                "model_limit_cooldown_count":0
+            }
+        }"#
+        .to_string(),
+    );
+    slow_error_event.retry.same_account_retry_reasons = vec!["codex_server_overloaded".to_string()];
 
     let ok_row = super::UsageEventRow::from_usage_event(&ok_event).with_proxy_attribution(Some(
         &crate::postgres::UsageProxyAttribution {
@@ -3059,6 +3082,35 @@ async fn usage_metrics_snapshot_tracks_proxy_and_error_hotspots() {
     assert_eq!(snapshot.summary.non_ok_requests, 1);
     assert_eq!(snapshot.summary.failover_request_count, 1);
     assert_eq!(snapshot.summary.total_quota_failovers, 3);
+    assert_eq!(snapshot.summary.cooldown_request_count, 1);
+    assert_eq!(snapshot.summary.cooldown_event_count, 2);
+    let account_rpm_limit = snapshot
+        .summary
+        .route_rejection_reasons
+        .iter()
+        .find(|row| row.reason == "account_rpm_limit")
+        .expect("account RPM rejection metric");
+    assert_eq!(account_rpm_limit.event_count, 1);
+    assert_eq!(account_rpm_limit.request_count, 1);
+    let account_cooldown_route = snapshot
+        .summary
+        .route_rejection_reasons
+        .iter()
+        .find(|row| row.reason == "account_cooldown")
+        .expect("account cooldown route rejection metric");
+    assert_eq!(account_cooldown_route.event_count, 2);
+    assert_eq!(account_cooldown_route.request_count, 1);
+    let server_overloaded = snapshot
+        .summary
+        .cooldown_reasons
+        .iter()
+        .find(|row| row.reason == "server_overloaded")
+        .expect("server overload cooldown metric");
+    assert_eq!(server_overloaded.event_count, 2);
+    assert_eq!(server_overloaded.request_count, 1);
+    assert_eq!(snapshot.summary.retry_reasons[0].reason, "codex_server_overloaded");
+    assert_eq!(snapshot.summary.retry_reasons[0].event_count, 2);
+    assert_eq!(snapshot.summary.retry_reasons[0].request_count, 1);
     assert_eq!(snapshot.summary.downstream_disconnect_count, 1);
     assert_eq!(
         snapshot

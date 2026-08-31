@@ -143,6 +143,10 @@ export function MonitorPage() {
 
   const nonOkCodes = listAt(metrics, "non_ok_status_codes");
   const maxCodeCount = Math.max(1, ...nonOkCodes.map((row) => numberValue(row.request_count)));
+  const cooldownReasons = listAt(metrics, "summary.cooldown_reasons");
+  const routeRejectionReasons = listAt(metrics, "summary.route_rejection_reasons");
+  const retryReasons = listAt(metrics, "summary.retry_reasons");
+  const totalRouteRejections = Math.max(1, routeRejectionReasons.reduce((total, row) => total + numberValue(row.event_count), 0));
 
   return (
     <div className="console-page">
@@ -171,6 +175,7 @@ export function MonitorPage() {
           { label: "平均首字", value: <LatencyValue value={summary?.avg_first_token_ms} kind="first" variant="plain" />, hint: <><span>max</span><LatencyValue value={summary?.max_first_token_ms} kind="first" variant="plain" /></> },
           { label: "平均延迟", value: <LatencyValue value={summary?.avg_latency_ms} kind="total" variant="plain" />, hint: <><span>路由</span><LatencyValue value={summary?.avg_routing_wait_ms} kind="phase" variant="plain" /></> },
           { label: "Failover", value: compactNumber(summary?.failover_request_count), hint: `${compactNumber(summary?.total_quota_failovers)} quota hops`, tone: numberValue(summary?.failover_request_count) > 0 ? "warning" : "neutral" },
+          { label: "Cooldown", value: compactNumber(summary?.cooldown_request_count), hint: `${compactNumber(summary?.cooldown_event_count)} 次触发`, tone: numberValue(summary?.cooldown_request_count) > 0 ? "warning" : "success" },
           { label: "断流", value: compactNumber(summary?.downstream_disconnect_count), hint: "downstream disconnect", tone: numberValue(summary?.downstream_disconnect_count) > 0 ? "warning" : "neutral" },
           { label: "Usage 缺失", value: compactNumber(summary?.usage_missing_count), hint: "missing provider usage", tone: numberValue(summary?.usage_missing_count) > 0 ? "warning" : "success" },
           { label: "Credit 缺失", value: compactNumber(summary?.credit_usage_missing_count), hint: `${compactNumber(summary?.distinct_proxies)} proxies`, tone: numberValue(summary?.credit_usage_missing_count) > 0 ? "warning" : "success" },
@@ -204,6 +209,48 @@ export function MonitorPage() {
               })}
             </div>
           ) : <div className="console-good-state"><Pill tone="success">clean</Pill><span>当前窗口没有非 2xx 记录。</span></div>}
+        </Panel>
+      </div>
+
+      <div className="console-dashboard-grid">
+        <Panel title="Cooldown 原因">
+          {cooldownReasons.length > 0 ? (
+            <div className="console-bar-list">
+              {cooldownReasons.map((row) => (
+                <div key={text(row.reason)}>
+                  <span><Pill tone="warning">{text(row.reason)}</Pill></span>
+                  <i><b style={{ width: `${Math.min(100, (numberValue(row.event_count) / Math.max(1, numberValue(summary?.cooldown_event_count))) * 100)}%` }} /></i>
+                  <strong>{compactNumber(row.event_count)} 次 · {compactNumber(row.request_count)} 请求</strong>
+                </div>
+              ))}
+            </div>
+          ) : <div className="console-good-state"><Pill tone="success">clean</Pill><span>当前窗口没有 cooldown 触发记录。</span></div>}
+        </Panel>
+        <Panel title="路由拒绝原因">
+          {routeRejectionReasons.length > 0 ? (
+            <div className="console-bar-list">
+              {routeRejectionReasons.map((row) => (
+                <div key={text(row.reason)}>
+                  <span><Pill tone="warning">{text(row.reason)}</Pill></span>
+                  <i><b style={{ width: `${Math.min(100, (numberValue(row.event_count) / totalRouteRejections) * 100)}%` }} /></i>
+                  <strong>{compactNumber(row.event_count)} 次 · {compactNumber(row.request_count)} 请求</strong>
+                </div>
+              ))}
+            </div>
+          ) : <div className="console-good-state"><Pill tone="success">clean</Pill><span>当前窗口没有路由拒绝记录。</span></div>}
+        </Panel>
+        <Panel title="同账号重试原因">
+          {retryReasons.length > 0 ? (
+            <div className="console-bar-list">
+              {retryReasons.map((row) => (
+                <div key={text(row.reason)}>
+                  <span><Pill tone="info">{text(row.reason)}</Pill></span>
+                  <i><b style={{ width: `${Math.min(100, (numberValue(row.event_count) / Math.max(1, numberValue(summary?.total_requests))) * 100)}%` }} /></i>
+                  <strong>{compactNumber(row.event_count)} 次 · {compactNumber(row.request_count)} 请求</strong>
+                </div>
+              ))}
+            </div>
+          ) : <div className="console-good-state"><span>当前窗口没有同账号重试。</span></div>}
         </Panel>
       </div>
 

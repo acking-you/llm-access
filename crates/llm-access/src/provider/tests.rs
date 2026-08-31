@@ -2912,6 +2912,90 @@ fn same_account_retry_delay_keeps_jitter_without_retry_after() {
 }
 
 #[test]
+fn codex_http_retry_delay_matches_exponential_backoff_windows() {
+    let expected = [(180, 220), (360, 440), (720, 880), (1_440, 1_760)];
+    for (attempt, (min_ms, max_ms)) in expected.into_iter().enumerate() {
+        let delay = super::codex_http_retry_delay((attempt + 1) as u64);
+        assert!(
+            (Duration::from_millis(min_ms)..=Duration::from_millis(max_ms)).contains(&delay),
+            "attempt {} delay {delay:?} outside [{min_ms}, {max_ms}] ms",
+            attempt + 1
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_http_503_retries_same_account_before_returning_success() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/responses",
+            post(|State(attempts): State<Arc<AtomicUsize>>| async move {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                if attempt <= 2 {
+                    Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(Body::from(
+                            r#"{"error":{"code":"server_is_overloaded","message":"overloaded"}}"#,
+                        ))
+                        .expect("503 response")
+                } else {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from(r#"{"ok":true}"#))
+                        .expect("success response")
+                }
+            }),
+        )
+        .with_state(attempts.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test upstream");
+    let url = format!("http://{}/responses", listener.local_addr().expect("local addr"));
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve test upstream");
+    });
+
+    let client = reqwest::Client::new();
+    let rpm_limiter = super::RpmLimiter::default();
+    let reservation = rpm_limiter
+        .try_reserve("codex:test", 20, Instant::now())
+        .expect("initial RPM reservation");
+    let mut usage_meta = super::ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+    let response = super::codex_dispatch::send_codex_request_with_http_retries(
+        &client,
+        client.post(&url),
+        || client.post(&url),
+        reservation,
+        super::codex_dispatch::CodexHttpRetryContext {
+            meta: &mut usage_meta,
+            rpm_limiter: &rpm_limiter,
+            rpm_scope: "codex:test",
+            rpm_limit: 20,
+        },
+    )
+    .await
+    .expect("503 retries should recover");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(usage_meta.retry.same_account_retry_count, 2);
+    assert_eq!(usage_meta.retry.same_account_retry_reasons, vec![
+        "codex_server_overloaded".to_string(),
+    ]);
+    let diagnostics: serde_json::Value = serde_json::from_str(
+        usage_meta
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("retry diagnostics"),
+    )
+    .expect("valid retry diagnostics");
+    assert_eq!(diagnostics["codex_retry_events"].as_array().map(Vec::len), Some(2));
+}
+
+#[test]
 fn same_account_retry_delay_honors_retry_after_or_rejects_over_budget() {
     use super::errors::same_account_retry_delay;
 
@@ -8891,7 +8975,16 @@ async fn codex_dispatch_fails_over_recoverable_overload_in_sse_stream() {
         ],
         kiro_route: static_kiro_route(),
     });
-    let state = super::ProviderState::new(Arc::new(TestStore), route_store);
+    let state = super::ProviderState::new_with_config_store(
+        Arc::new(TestStore),
+        route_store,
+        Arc::new(StaticAdminConfigStore {
+            config: AdminRuntimeConfig {
+                codex_upstream_error_cooldown_seconds: 17,
+                ..AdminRuntimeConfig::default()
+            },
+        }),
+    );
     let response = super::provider_entry(
         state.clone(),
         Request::builder()
@@ -8930,14 +9023,14 @@ async fn codex_dispatch_fails_over_recoverable_overload_in_sse_stream() {
         .codex_account_cooldowns
         .cooldown_for_account("codex-a")
         .expect("overloaded account should receive policy cooldown");
-    assert!(overload_cooldown.remaining <= Duration::from_secs(60));
-    assert!(overload_cooldown.remaining >= Duration::from_secs(55));
+    assert!(overload_cooldown.remaining <= Duration::from_secs(17));
+    assert!(overload_cooldown.remaining >= Duration::from_secs(12));
     let second_overload_cooldown = state
         .codex_account_cooldowns
         .cooldown_for_account("codex-b")
         .expect("each overloaded account should receive policy cooldown");
-    assert!(second_overload_cooldown.remaining <= Duration::from_secs(60));
-    assert!(second_overload_cooldown.remaining >= Duration::from_secs(55));
+    assert!(second_overload_cooldown.remaining <= Duration::from_secs(17));
+    assert!(second_overload_cooldown.remaining >= Duration::from_secs(12));
 }
 
 #[tokio::test]
@@ -12036,8 +12129,9 @@ async fn codex_dispatch_counts_real_upstream_errors_toward_rpm() {
     route_a.account_request_rpm_limit = 1;
     let mut route_b = codex_route_for_account("codex-b", "upstream-token-b");
     route_b.account_request_rpm_limit = 1;
+    let store = Arc::new(RecordingControlStore::default());
     let state = super::ProviderState::new(
-        Arc::new(TestStore),
+        store.clone(),
         Arc::new(StaticMultiCodexRouteStore {
             codex_routes: vec![route_a, route_b],
             kiro_route: static_kiro_route(),
@@ -12058,6 +12152,15 @@ async fn codex_dispatch_counts_real_upstream_errors_toward_rpm() {
 
     assert_eq!(first.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    let usage_events = store.usage_events.lock().expect("usage events");
+    assert_eq!(usage_events.len(), 2);
+    assert_eq!(usage_events[1].status_code, i64::from(StatusCode::TOO_MANY_REQUESTS.as_u16()));
+    assert!(usage_events[1].usage_missing);
+    assert_eq!(usage_events[1].error_class.as_deref(), Some("account_rpm_limit"));
+    assert!(usage_events[1]
+        .routing_diagnostics_json
+        .as_deref()
+        .is_some_and(|value| value.contains("codex_local_rpm")));
     assert_eq!(state.request_activity.snapshot(None).rpm, 2);
     assert_eq!(
         captured.requests.lock().expect("captured requests").len(),

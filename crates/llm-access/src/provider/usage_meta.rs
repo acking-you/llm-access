@@ -458,6 +458,28 @@ pub fn merge_routing_diagnostics_json(meta: &mut ProviderUsageMetadata, diagnost
     }
     meta.routing_diagnostics_json = Some(Value::Object(merged).to_string());
 }
+
+/// Append one bounded structured diagnostic event without replacing routing
+/// timings or diagnostics captured by an earlier route attempt.
+pub fn append_routing_diagnostic_event(meta: &mut ProviderUsageMetadata, key: &str, event: Value) {
+    let mut diagnostics = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<Value>(value).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    let mut events = diagnostics
+        .remove(key)
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_default();
+    // A single request should not be able to create unbounded usage metadata
+    // when an upstream keeps returning transient failures.
+    if events.len() < 64 {
+        events.push(event);
+    }
+    diagnostics.insert(key.to_string(), Value::Array(events));
+    meta.routing_diagnostics_json = Some(Value::Object(diagnostics).to_string());
+}
 pub fn capture_codex_account_installation_id(
     meta: &mut ProviderUsageMetadata,
     installation_id: &str,

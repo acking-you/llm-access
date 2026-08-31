@@ -159,8 +159,9 @@ pub use usage::{
     KiroLatencyRankingSnapshot, ProxyTrafficPoint, ProxyTrafficProxySummary, ProxyTrafficQuery,
     ProxyTrafficSnapshot, ProxyTrafficTotals, UsageChartPoint, UsageEventPage, UsageEventQuery,
     UsageEventSource, UsageEventStatusKind, UsageEventTotals, UsageFilterOptions,
-    UsageMetricsDimensionView, UsageMetricsQuery, UsageMetricsSnapshot, UsageMetricsStatusCodeView,
-    UsageMetricsSummary, UsageRollupApplyReport, UsageRollupBatch, UsageRollupDigestMismatch,
+    UsageMetricsDimensionView, UsageMetricsQuery, UsageMetricsReasonView, UsageMetricsSnapshot,
+    UsageMetricsStatusCodeView, UsageMetricsSummary, UsageRollupApplyReport, UsageRollupBatch,
+    UsageRollupDigestMismatch,
 };
 
 /// Default public Kiro model used after a model-level upstream policy refusal.
@@ -186,8 +187,8 @@ pub const MAX_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT: u64 = 100;
 /// with the newest released `codex-cli` tag; the upstream development branch
 /// intentionally uses `0.0.0` and is not a wire version.
 pub const DEFAULT_CODEX_CLIENT_VERSION: &str = "0.150.1";
-/// Minimum account cooldown after a real Codex upstream error.
-pub const DEFAULT_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS: u64 = 10 * 60;
+/// Default account cooldown after a real Codex upstream error.
+pub const DEFAULT_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS: u64 = 60;
 /// Default lower bound for randomized Codex status refresh.
 pub const DEFAULT_CODEX_STATUS_REFRESH_MIN_INTERVAL_SECONDS: u64 = 30;
 /// Default upper bound for randomized Codex status refresh.

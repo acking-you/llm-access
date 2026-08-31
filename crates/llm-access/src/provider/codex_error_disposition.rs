@@ -7,7 +7,7 @@ use super::{
     CODEX_QUOTA_EXHAUSTION_COOLDOWN,
 };
 
-pub(crate) const CODEX_SERVER_OVERLOADED_COOLDOWN_MIN: Duration = Duration::from_secs(60);
+pub(crate) const CODEX_SERVER_OVERLOADED_COOLDOWN_DEFAULT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CodexErrorDisposition {
@@ -60,7 +60,7 @@ pub(crate) fn codex_error_disposition(
             cooldown: CODEX_QUOTA_EXHAUSTION_COOLDOWN,
         },
         CodexUpstreamErrorClass::ServerOverloaded => CodexErrorDisposition::FailoverWithCooldown {
-            cooldown: CODEX_SERVER_OVERLOADED_COOLDOWN_MIN,
+            cooldown: CODEX_SERVER_OVERLOADED_COOLDOWN_DEFAULT,
         },
         CodexUpstreamErrorClass::Retryable if error.limit_id.is_some() => {
             CodexErrorDisposition::FailoverWithCooldown {

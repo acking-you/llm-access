@@ -3031,7 +3031,7 @@ mod tests {
     fn luna_reasoning_contract_is_identical_across_public_prompt_surfaces() {
         let headers = axum::http::HeaderMap::new();
         let cases = [
-            (None, true, "medium"),
+            (None, true, "high"),
             (Some("minimal"), false, ""),
             (Some("low"), true, "low"),
             (Some("medium"), true, "medium"),
@@ -3105,6 +3105,69 @@ mod tests {
                 assert_eq!(upstream["reasoning"]["effort"], expected_wire_effort);
                 assert_eq!(upstream["reasoning"]["context"], "all_turns");
                 assert_eq!(upstream["parallel_tool_calls"], false);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_reasoning_effort_defaults_to_high_for_every_model_surface() {
+        let headers = axum::http::HeaderMap::new();
+        let models = [
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "gpt-5.5",
+            "gpt-5.4",
+            "gpt-5.4-mini",
+            "gpt-5.2",
+            "codex-auto-review",
+        ];
+        let paths =
+            ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/responses/compact"];
+
+        for model in models {
+            for path in paths {
+                for empty_reasoning in [false, true] {
+                    let mut body = match path {
+                        "/v1/chat/completions" | "/v1/messages" => json!({
+                            "model": model,
+                            "messages": [{"role": "user", "content": "hello"}],
+                        }),
+                        _ => json!({
+                            "model": model,
+                            "input": [{
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "hello"}]
+                            }],
+                        }),
+                    };
+                    if empty_reasoning {
+                        body["reasoning"] = json!({});
+                    }
+
+                    let prepared = prepare_gateway_request_from_bytes_for_client_version(
+                        path,
+                        "",
+                        Method::POST,
+                        &headers,
+                        Bytes::from(body.to_string()),
+                        1024 * 1024,
+                        "0.144.1",
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "model={model} path={path} empty_reasoning={empty_reasoning}: {}",
+                            error.message
+                        )
+                    });
+                    let upstream: serde_json::Value =
+                        serde_json::from_slice(&prepared.request_body).expect("upstream body json");
+                    assert_eq!(
+                        upstream["reasoning"]["effort"], "high",
+                        "model={model} path={path} empty_reasoning={empty_reasoning}"
+                    );
+                }
             }
         }
     }

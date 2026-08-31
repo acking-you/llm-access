@@ -6,9 +6,10 @@ use std::{collections::BTreeMap, path::Path, sync::Mutex};
 use anyhow::{anyhow, Context};
 use llm_access_core::store::{
     KiroLatencyRankingQuery, KiroLatencyRankingRow, KiroLatencyRankingSnapshot, UsageEventQuery,
-    UsageEventSource, UsageMetricsDimensionView, UsageMetricsQuery, UsageMetricsSnapshot,
-    UsageMetricsStatusCodeView, UsageMetricsSummary, PROVIDER_KIRO,
+    UsageEventSource, UsageMetricsDimensionView, UsageMetricsQuery, UsageMetricsReasonView,
+    UsageMetricsSnapshot, UsageMetricsStatusCodeView, UsageMetricsSummary, PROVIDER_KIRO,
 };
+use serde_json::Value;
 
 use super::{
     query::archived_segments_for_query,
@@ -96,6 +97,172 @@ fn metrics_proxy_label(
         .unwrap_or("(unknown proxy)")
         .to_string()
 }
+
+#[cfg(feature = "duckdb-runtime")]
+fn observe_reason(counts: &mut BTreeMap<String, (u64, u64)>, reason: &str, event_count: u64) {
+    let reason = reason.trim();
+    if reason.is_empty() || event_count == 0 {
+        return;
+    }
+    let entry = counts.entry(reason.to_string()).or_default();
+    entry.0 = entry.0.saturating_add(event_count);
+}
+
+#[cfg(feature = "duckdb-runtime")]
+fn observe_reason_request(counts: &mut BTreeMap<String, (u64, u64)>, reason: &str) {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return;
+    }
+    let entry = counts.entry(reason.to_string()).or_default();
+    entry.1 = entry.1.saturating_add(1);
+}
+
+#[cfg(feature = "duckdb-runtime")]
+fn normalize_codex_retry_reason(reason: &str) -> String {
+    match reason.trim() {
+        // Early diagnostic rows used the human-readable label. Keep those
+        // rows aggregatable with the stable UsageRetryDetails label.
+        "server_overloaded" => "codex_server_overloaded".to_string(),
+        reason => reason.to_string(),
+    }
+}
+
+#[cfg(feature = "duckdb-runtime")]
+fn observe_diagnostics(
+    cooldown_reasons: &mut BTreeMap<String, (u64, u64)>,
+    route_rejection_reasons: &mut BTreeMap<String, (u64, u64)>,
+    retry_reasons: &mut BTreeMap<String, (u64, u64)>,
+    routing_diagnostics_json: Option<&str>,
+    same_account_retry_reasons_json: &str,
+) -> bool {
+    let mut cooldown_request_reasons = std::collections::BTreeSet::new();
+    let mut route_event_reasons = std::collections::BTreeMap::<String, u64>::new();
+    let mut route_request_reasons = std::collections::BTreeSet::new();
+    let mut route_summary_reasons = std::collections::BTreeSet::new();
+    let mut route_selection_counts = std::collections::BTreeMap::<String, u64>::new();
+    let mut retry_event_reasons = std::collections::BTreeSet::new();
+    if let Some(value) =
+        routing_diagnostics_json.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+    {
+        if let Some(events) = value
+            .get("codex_route_rejection_events")
+            .and_then(Value::as_array)
+        {
+            for event in events {
+                if let Some(reason) = event.get("reason").and_then(Value::as_str) {
+                    let reason = reason.trim();
+                    if reason.is_empty() {
+                        continue;
+                    }
+                    observe_reason(route_rejection_reasons, reason, 1);
+                    route_event_reasons
+                        .entry(reason.to_string())
+                        .and_modify(|count| *count = count.saturating_add(1))
+                        .or_insert(1);
+                    route_request_reasons.insert(reason.to_string());
+                }
+            }
+        }
+        if let Some(reasons) = value
+            .get("codex_route_rejections")
+            .and_then(Value::as_array)
+        {
+            for reason in reasons.iter().filter_map(Value::as_str) {
+                let reason = reason.trim();
+                if !reason.is_empty() {
+                    route_request_reasons.insert(reason.to_string());
+                    route_summary_reasons.insert(reason.to_string());
+                }
+            }
+        }
+        if let Some(events) = value.get("codex_cooldown_events").and_then(Value::as_array) {
+            for event in events {
+                if let Some(reason) = event.get("reason").and_then(Value::as_str) {
+                    observe_reason(cooldown_reasons, reason, 1);
+                    cooldown_request_reasons.insert(reason.to_string());
+                }
+            }
+        }
+        if let Some(selection) = value
+            .get("codex_cooldown_selection")
+            .and_then(Value::as_object)
+        {
+            for (field, reason) in [
+                ("account_cooldown_count", "account_cooldown"),
+                ("model_limit_cooldown_count", "model_limit_cooldown"),
+                ("account_concurrency_count", "account_concurrency"),
+            ] {
+                let count = selection
+                    .get(field)
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default();
+                if count > 0 {
+                    route_selection_counts.insert(reason.to_string(), count);
+                    route_request_reasons.insert(reason.to_string());
+                }
+            }
+        }
+        if let Some(events) = value.get("codex_retry_events").and_then(Value::as_array) {
+            for event in events {
+                if let Some(reason) = event.get("reason").and_then(Value::as_str) {
+                    let reason = normalize_codex_retry_reason(reason);
+                    observe_reason(retry_reasons, &reason, 1);
+                    retry_event_reasons.insert(reason);
+                }
+            }
+        }
+    }
+    for (reason, count) in &route_selection_counts {
+        if !route_event_reasons.contains_key(reason) {
+            observe_reason(route_rejection_reasons, reason, *count);
+        }
+    }
+    for reason in route_summary_reasons {
+        if !route_event_reasons.contains_key(&reason)
+            && !route_selection_counts.contains_key(&reason)
+        {
+            observe_reason(route_rejection_reasons, &reason, 1);
+        }
+    }
+    for reason in route_request_reasons {
+        observe_reason_request(route_rejection_reasons, &reason);
+    }
+    for reason in &cooldown_request_reasons {
+        observe_reason_request(cooldown_reasons, reason);
+    }
+    if let Ok(Value::Array(reasons)) =
+        serde_json::from_str::<Value>(same_account_retry_reasons_json)
+    {
+        for reason in reasons.iter().filter_map(Value::as_str) {
+            let reason = normalize_codex_retry_reason(reason);
+            if !retry_event_reasons.contains(&reason) {
+                observe_reason(retry_reasons, &reason, 1);
+            }
+            observe_reason_request(retry_reasons, &reason);
+        }
+    }
+    !cooldown_request_reasons.is_empty()
+}
+
+#[cfg(feature = "duckdb-runtime")]
+fn reason_views(counts: BTreeMap<String, (u64, u64)>) -> Vec<UsageMetricsReasonView> {
+    let mut rows = counts
+        .into_iter()
+        .map(|(reason, (event_count, request_count))| UsageMetricsReasonView {
+            reason,
+            event_count,
+            request_count,
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|left, right| {
+        right
+            .event_count
+            .cmp(&left.event_count)
+            .then_with(|| left.reason.cmp(&right.reason))
+    });
+    rows
+}
 #[cfg(feature = "duckdb-runtime")]
 fn update_usage_metrics_group(
     group: &mut UsageMetricsGroupAccumulator,
@@ -145,6 +312,15 @@ impl UsageMetricsAccumulator {
             normalize_metrics_optional_string(row.proxy_config_name.clone());
         let normalized_proxy_url = normalize_metrics_optional_string(row.proxy_url.clone());
         let is_ok = row.status_code == 200;
+        if observe_diagnostics(
+            &mut self.cooldown_reasons,
+            &mut self.route_rejection_reasons,
+            &mut self.retry_reasons,
+            row.routing_diagnostics_json.as_deref(),
+            &row.same_account_retry_reasons_json,
+        ) {
+            self.cooldown_request_count = self.cooldown_request_count.saturating_add(1);
+        }
 
         self.summary.total_requests = self.summary.total_requests.saturating_add(1);
         if is_ok {
@@ -293,6 +469,15 @@ impl UsageMetricsAccumulator {
                 downstream_disconnect_count: self.summary.downstream_disconnect_count,
                 usage_missing_count: self.summary.usage_missing_count,
                 credit_usage_missing_count: self.summary.credit_usage_missing_count,
+                cooldown_request_count: self.cooldown_request_count,
+                cooldown_event_count: self
+                    .cooldown_reasons
+                    .values()
+                    .map(|(events, _)| *events)
+                    .sum(),
+                cooldown_reasons: reason_views(self.cooldown_reasons),
+                route_rejection_reasons: reason_views(self.route_rejection_reasons),
+                retry_reasons: reason_views(self.retry_reasons),
             },
             top_first_token_accounts: top_usage_metrics_groups(
                 &self.accounts,
@@ -573,6 +758,8 @@ fn usage_metrics_sql(conn: &duckdb::Connection) -> anyhow::Result<String> {
             "CAST(e.quota_failover_count AS BIGINT)",
             "CAST(0 AS BIGINT)",
         ),
+        usage_event_column_expr(&columns, "same_account_retry_reasons_json", "'[]'"),
+        usage_event_column_expr(&columns, "routing_diagnostics_json", "CAST(NULL AS VARCHAR)"),
         usage_event_expr(
             &columns,
             "downstream_disconnect",
@@ -624,19 +811,23 @@ fn accumulate_usage_metrics_from_conn(
                     latency_ms: row.get::<_, Option<i64>>(3)?,
                     routing_wait_ms: row.get::<_, Option<i64>>(4)?,
                     quota_failover_count: row.get::<_, i64>(5)?.max(0) as u64,
-                    downstream_disconnect: row.get::<_, bool>(6)?,
-                    usage_missing: row.get::<_, bool>(7)?,
-                    credit_usage_missing: row.get::<_, bool>(8)?,
+                    same_account_retry_reasons_json: row
+                        .get::<_, Option<String>>(6)?
+                        .unwrap_or_else(|| "[]".to_string()),
+                    routing_diagnostics_json: row.get::<_, Option<String>>(7)?,
+                    downstream_disconnect: row.get::<_, bool>(8)?,
+                    usage_missing: row.get::<_, bool>(9)?,
+                    credit_usage_missing: row.get::<_, bool>(10)?,
                     proxy_source: normalize_metrics_optional_string(
-                        row.get::<_, Option<String>>(9)?,
-                    ),
-                    proxy_config_id: normalize_metrics_optional_string(
-                        row.get::<_, Option<String>>(10)?,
-                    ),
-                    proxy_config_name: normalize_metrics_optional_string(
                         row.get::<_, Option<String>>(11)?,
                     ),
-                    proxy_url: normalize_metrics_optional_string(row.get::<_, Option<String>>(12)?),
+                    proxy_config_id: normalize_metrics_optional_string(
+                        row.get::<_, Option<String>>(12)?,
+                    ),
+                    proxy_config_name: normalize_metrics_optional_string(
+                        row.get::<_, Option<String>>(13)?,
+                    ),
+                    proxy_url: normalize_metrics_optional_string(row.get::<_, Option<String>>(14)?),
                 })
             },
         )
