@@ -148,6 +148,8 @@ struct PublicLlmGatewayUsageEventView {
     route_account_views_ms: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rpm_normalize_ms: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_kiro_frame_ms: Option<i32>,
     first_sse_write_ms: Option<i32>,
     stream_finish_ms: Option<i32>,
     other_latency_ms: Option<i32>,
@@ -157,6 +159,8 @@ struct PublicLlmGatewayUsageEventView {
     same_account_retry_reasons: Vec<String>,
     stream_completed_cleanly: Option<bool>,
     downstream_disconnect: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    downstream_disconnect_reason: Option<String>,
     endpoint: String,
     model: Option<String>,
     status_code: i32,
@@ -792,6 +796,7 @@ impl From<&AdminUsageEventView> for PublicLlmGatewayUsageEventView {
             route_snapshot_ms: value.route_snapshot_ms,
             route_account_views_ms: value.route_account_views_ms,
             rpm_normalize_ms: value.rpm_normalize_ms,
+            first_kiro_frame_ms: value.first_kiro_frame_ms,
             first_sse_write_ms: value.first_sse_write_ms,
             stream_finish_ms: value.stream_finish_ms,
             other_latency_ms: value.other_latency_ms,
@@ -801,6 +806,7 @@ impl From<&AdminUsageEventView> for PublicLlmGatewayUsageEventView {
             same_account_retry_reasons: value.same_account_retry_reasons.clone(),
             stream_completed_cleanly: value.stream_completed_cleanly,
             downstream_disconnect: value.downstream_disconnect,
+            downstream_disconnect_reason: value.downstream_disconnect_reason.clone(),
             endpoint: value.endpoint.clone(),
             model: value.model.clone(),
             status_code: value.status_code,
@@ -912,10 +918,12 @@ mod tests {
             route_snapshot_ms: Some(5),
             route_account_views_ms: Some(35),
             rpm_normalize_ms: Some(1),
+            first_kiro_frame_ms: Some(6),
             first_sse_write_ms: Some(7),
             stream_finish_ms: Some(8),
             stream_completed_cleanly: Some(false),
             downstream_disconnect: Some(true),
+            downstream_disconnect_reason: Some("client_disconnect".to_string()),
             final_event_type: Some("disconnect".to_string()),
             bytes_streamed: Some(512),
             other_latency_ms: Some(9),
@@ -953,6 +961,11 @@ mod tests {
 
         assert_eq!(public.stream_completed_cleanly, Some(false));
         assert_eq!(public.downstream_disconnect, Some(true));
+        assert_eq!(public.first_kiro_frame_ms, Some(6));
+        assert_eq!(
+            public.downstream_disconnect_reason.as_deref(),
+            Some("client_disconnect")
+        );
     }
 
     #[test]

@@ -44,6 +44,12 @@ use super::{
     KiroStreamRecordGuard, KiroUsageInputs, KiroUsageRecord, KiroUsageSummary, StreamRecordState,
 };
 
+/// Keep the downstream SSE connection active while Kiro is producing control
+/// frames or waiting for its first token. Comments are ignored by Anthropic
+/// SSE parsers and therefore cannot be mistaken for model output.
+const KIRO_DOWNSTREAM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const KIRO_DOWNSTREAM_KEEPALIVE_COMMENT: &[u8] = b": keep-alive\n\n";
+
 fn record_kiro_policy_fallback_attempt(
     meta: &mut super::ProviderUsageMetadata,
     fallback: &super::KiroPolicyFallbackRequest,
@@ -367,6 +373,10 @@ impl KiroStreamRecordGuard {
             .observe_stream_write(bytes.len(), event_type);
     }
 
+    pub(super) fn observe_keepalive(&mut self, bytes: &Bytes) {
+        self.usage_meta.observe_keepalive_write(bytes.len());
+    }
+
     pub(super) fn mark_internal_failure(&mut self) {
         self.state = StreamRecordState::InternalFailure;
     }
@@ -562,27 +572,34 @@ pub async fn stream_kiro_upstream_response(
 ) -> Response {
     let mut initial_policy_fallback_attempted = false;
     loop {
-        let outcome = match kiro_initial_stream_outcome(&response.buffered_prefix) {
-            Ok(outcome) => outcome,
-            Err(message) => {
-                let status = StatusCode::BAD_GATEWAY;
-                if initial_policy_fallback_attempted {
-                    finish_kiro_policy_fallback_diagnostics(
+        let outcome = if response.prefetched_complete_frame {
+            match kiro_initial_stream_outcome(&response.buffered_prefix) {
+                Ok(outcome) => outcome,
+                Err(message) => {
+                    let status = StatusCode::BAD_GATEWAY;
+                    if initial_policy_fallback_attempted {
+                        finish_kiro_policy_fallback_diagnostics(
+                            &mut ctx.usage_meta,
+                            "failed",
+                            Some(status),
+                        );
+                    }
+                    capture_client_request_body_json(&mut ctx.usage_meta, &ctx.client_request_body);
+                    capture_upstream_request_body_json(&mut ctx.usage_meta, &ctx.upstream_request_body);
+                    capture_error_message(&mut ctx.usage_meta, &message);
+                    capture_error_body(
                         &mut ctx.usage_meta,
-                        "failed",
-                        Some(status),
+                        &anthropic_json_error_body("api_error", &message),
                     );
-                }
-                capture_client_request_body_json(&mut ctx.usage_meta, &ctx.client_request_body);
-                capture_upstream_request_body_json(&mut ctx.usage_meta, &ctx.upstream_request_body);
-                capture_error_message(&mut ctx.usage_meta, &message);
-                capture_error_body(
-                    &mut ctx.usage_meta,
-                    &anthropic_json_error_body("api_error", &message),
-                );
-                record_kiro_pre_response_stream_failure(&mut ctx, status).await;
-                return kiro_json_error(status, "api_error", &message);
-            },
+                    record_kiro_pre_response_stream_failure(&mut ctx, status).await;
+                    return kiro_json_error(status, "api_error", &message);
+                },
+            }
+        } else {
+            // A short prelude may contain only a partial AWS EventStream
+            // frame. Start the downstream response and let the relay finish
+            // decoding it after keep-alives are available.
+            None
         };
         let Some(outcome) = outcome else {
             break;
@@ -824,6 +841,7 @@ pub async fn stream_kiro_upstream_response(
         let mut truncated_response_retry_enabled = truncated_response_retry_enabled;
         let mut stream_error_retry_enabled = stream_error_retry_enabled;
         let mut model_attempt_base = 0usize;
+        let keepalive_comment = Bytes::from_static(KIRO_DOWNSTREAM_KEEPALIVE_COMMENT);
         'attempts: for attempt in 0..6usize {
             let content_chars_before = guard.stream_ctx.upstream_assistant_content_chars();
             let tool_use_count_before = guard.stream_ctx.upstream_tool_use_count();
@@ -840,37 +858,62 @@ pub async fn stream_kiro_upstream_response(
             .chain(response.remaining)
             .boxed();
             let mut decoder = EventStreamDecoder::new();
+            let mut first_kiro_frame_marked = response.prefetched_complete_frame;
             let idle_timeout = Duration::from_millis(guard.route.stream_idle_timeout_ms);
             // Count only time spent waiting on the upstream body. Time spent
             // yielding already translated SSE to a slow downstream consumer
             // is backpressure, not evidence that Kiro stopped producing
             // tokens. Non-token frames consume this budget without resetting
             // it, so heartbeats cannot keep a stalled generation alive.
-            let mut idle_wait_remaining = idle_timeout;
+            let mut idle_wait_remaining = response.idle_wait_remaining.min(idle_timeout);
+            let keepalive_timer = tokio::time::sleep(KIRO_DOWNSTREAM_KEEPALIVE_INTERVAL);
+            tokio::pin!(keepalive_timer);
+
+            // Send one comment as soon as the response body starts. This is
+            // especially important when the upstream prelude timed out
+            // before producing a complete frame.
+            guard.observe_keepalive(&keepalive_comment);
+            yield Ok::<Bytes, std::io::Error>(keepalive_comment.clone());
             'read_attempt: loop {
                 let wait_started = Instant::now();
-                let chunk_result = match tokio::time::timeout(
-                    idle_wait_remaining,
-                    body_stream.next(),
-                )
-                .await {
-                    Ok(Some(chunk_result)) => chunk_result,
-                    Ok(None) => break 'read_attempt,
-                    Err(_) => {
+                // Scope the idle timer to the upstream read itself. Keeping a
+                // timer alive while yielding downstream bytes would mistake
+                // client backpressure for an upstream token stall.
+                let idle_timer = tokio::time::sleep(idle_wait_remaining);
+                tokio::pin!(idle_timer);
+                let chunk = tokio::select! {
+                    chunk_result = body_stream.next() => {
+                        idle_wait_remaining =
+                            idle_wait_remaining.saturating_sub(wait_started.elapsed());
+                        match chunk_result {
+                            Some(Ok(chunk)) => chunk,
+                            Some(Err(err)) => {
+                                stream_read_failure = Some(format!(
+                                    "failed to read Kiro Runtime stream: {err}"
+                                ));
+                                break 'read_attempt;
+                            },
+                            None => break 'read_attempt,
+                        }
+                    }
+                    _ = &mut idle_timer => {
                         stream_token_idle_timeout = true;
                         break 'read_attempt;
-                    },
-                };
-                idle_wait_remaining =
-                    idle_wait_remaining.saturating_sub(wait_started.elapsed());
-                let chunk = match chunk_result {
-                    Ok(chunk) => chunk,
-                    Err(err) => {
-                        stream_read_failure = Some(format!(
-                            "failed to read Kiro Runtime stream: {err}"
-                        ));
-                        break 'read_attempt;
-                    },
+                    }
+                    _ = &mut keepalive_timer => {
+                        idle_wait_remaining =
+                            idle_wait_remaining.saturating_sub(wait_started.elapsed());
+                        if idle_wait_remaining.is_zero() {
+                            stream_token_idle_timeout = true;
+                            break 'read_attempt;
+                        }
+                        guard.observe_keepalive(&keepalive_comment);
+                        yield Ok::<Bytes, std::io::Error>(keepalive_comment.clone());
+                        keepalive_timer.as_mut().reset(
+                            tokio::time::Instant::now() + KIRO_DOWNSTREAM_KEEPALIVE_INTERVAL,
+                        );
+                        continue 'read_attempt;
+                    }
                 };
                 if let Err(err) = decoder.feed(&chunk) {
                     guard.mark_internal_failure();
@@ -894,6 +937,10 @@ pub async fn stream_kiro_upstream_response(
                             return;
                         },
                     };
+                    if !first_kiro_frame_marked {
+                        guard.usage_meta.mark_first_kiro_frame();
+                        first_kiro_frame_marked = true;
+                    }
                     if !initial_events_sent
                         && matches!(
                             event,
@@ -1504,7 +1551,6 @@ pub async fn stream_kiro_upstream_response(
         .status(status)
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
-        .header(header::CONNECTION, "keep-alive")
         .body(Body::from_stream(body_stream))
         .unwrap_or_else(|_| {
             kiro_json_error(

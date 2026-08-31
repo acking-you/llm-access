@@ -603,6 +603,15 @@ struct KiroPeekedStream {
     status: StatusCode,
     buffered_prefix: Bytes,
     remaining: futures_util::stream::BoxStream<'static, Result<Bytes, reqwest::Error>>,
+    /// Time already spent waiting for a token-bearing frame before the
+    /// downstream response body was created. This keeps the 90-second Kiro
+    /// token-idle budget independent from the short prelude used to inspect
+    /// refusal/error frames.
+    idle_wait_remaining: std::time::Duration,
+    /// Whether the buffered prefix contains at least one complete event
+    /// stream frame. Partial prefixes must be decoded by the relay after the
+    /// response headers have been sent.
+    prefetched_complete_frame: bool,
 }
 
 enum KiroStreamPeekError {

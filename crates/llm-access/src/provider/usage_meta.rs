@@ -267,6 +267,31 @@ impl ProviderUsageMetadata {
         );
     }
 
+    /// Record the first complete AWS EventStream frame without conflating it
+    /// with the first Anthropic SSE write. The diagnostic JSON is already part
+    /// of the usage contract, so this remains backward-compatible with older
+    /// journal and DuckDB layouts while exposing the missing boundary timing.
+    pub(super) fn mark_first_kiro_frame(&mut self) {
+        let mut diagnostics = self
+            .routing_diagnostics_json
+            .as_deref()
+            .and_then(|value| serde_json::from_str::<Value>(value).ok())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        let mut runtime = diagnostics
+            .remove("kiro_runtime_response")
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        runtime
+            .entry("first_kiro_frame_ms")
+            .or_insert_with(|| serde_json::json!(self.elapsed_ms()));
+        diagnostics.insert(
+            "kiro_runtime_response".to_string(),
+            Value::Object(runtime),
+        );
+        self.routing_diagnostics_json = Some(Value::Object(diagnostics).to_string());
+    }
+
     fn mark_first_sse_write(&mut self) {
         if self.first_sse_write_ms.is_none() {
             self.first_sse_write_ms = Some(self.elapsed_ms());
@@ -287,6 +312,18 @@ impl ProviderUsageMetadata {
         }
     }
 
+    /// Count an SSE comment keep-alive as wire traffic, but do not expose it
+    /// as the first model SSE event or as a final event type.
+    pub(super) fn observe_keepalive_write(&mut self, bytes_len: usize) {
+        self.stream_completed_cleanly.get_or_insert(false);
+        self.downstream_disconnect.get_or_insert(false);
+        self.bytes_streamed = Some(
+            self.bytes_streamed
+                .unwrap_or_default()
+                .saturating_add(clamp_usize_to_i64(bytes_len)),
+        );
+    }
+
     pub(super) fn mark_stream_finish(&mut self) {
         self.stream_finish_ms = Some(self.elapsed_ms());
     }
@@ -300,13 +337,28 @@ impl ProviderUsageMetadata {
     pub(super) fn mark_stream_internal_incomplete(&mut self) {
         self.stream_completed_cleanly = Some(false);
         self.downstream_disconnect = Some(false);
+        self.record_downstream_disconnect_reason("internal_stream_error");
         self.mark_stream_finish();
     }
 
     pub(super) fn mark_downstream_disconnect(&mut self) {
         self.stream_completed_cleanly = Some(false);
         self.downstream_disconnect = Some(true);
+        self.record_downstream_disconnect_reason("client_disconnect");
         self.mark_stream_finish();
+    }
+
+    fn record_downstream_disconnect_reason(&mut self, reason: &str) {
+        let mut diagnostics = self
+            .routing_diagnostics_json
+            .as_deref()
+            .and_then(|value| serde_json::from_str::<Value>(value).ok())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        diagnostics
+            .entry("downstream_disconnect_reason")
+            .or_insert_with(|| serde_json::json!(reason));
+        self.routing_diagnostics_json = Some(Value::Object(diagnostics).to_string());
     }
 
     pub(super) fn to_timing(&self) -> UsageTiming {
