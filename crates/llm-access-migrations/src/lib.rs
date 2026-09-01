@@ -363,17 +363,21 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_client_version_0150_1",
         sql: include_str!("../migrations/postgres/0069_codex_client_version_0150_1.sql"),
     },
+    // Versions 70 and 71 were deployed from the long-lived Cursor feature
+    // branch into the shared production migration ledger. Keep them reserved
+    // even though that feature is not part of main; migration identity is a
+    // database-wide contract and must never be reused by another branch.
     SqlMigration {
-        version: 70,
+        version: 72,
         name: "codex_upstream_error_cooldown_60_seconds",
         sql: include_str!(
-            "../migrations/postgres/0070_codex_upstream_error_cooldown_60_seconds.sql"
+            "../migrations/postgres/0072_codex_upstream_error_cooldown_60_seconds.sql"
         ),
     },
     SqlMigration {
-        version: 71,
+        version: 73,
         name: "codex_client_version_0152",
-        sql: include_str!("../migrations/postgres/0071_codex_client_version_0152.sql"),
+        sql: include_str!("../migrations/postgres/0073_codex_client_version_0152.sql"),
     },
 ];
 
@@ -619,11 +623,11 @@ mod tests {
     }
 
     #[test]
-    fn postgres_migration_70_repairs_codex_cooldown_default() {
+    fn postgres_migration_72_repairs_codex_cooldown_default() {
         let migration = super::postgres_migrations()
             .iter()
-            .find(|migration| migration.version == 70)
-            .expect("migration 70 registered");
+            .find(|migration| migration.version == 72)
+            .expect("migration 72 registered");
 
         assert_eq!(migration.name, "codex_upstream_error_cooldown_60_seconds");
         assert!(migration
@@ -911,7 +915,7 @@ mod tests {
             .find(|migration| migration.name == "codex_client_version_0152")
             .expect("Codex 0.152 client version migration exists");
 
-        assert_eq!(migration.version, 71);
+        assert_eq!(migration.version, 73);
         assert!(migration.sql.contains("codex_client_version = '0.152.0'"));
         assert!(migration
             .sql

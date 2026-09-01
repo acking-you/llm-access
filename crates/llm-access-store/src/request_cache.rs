@@ -578,9 +578,10 @@ impl RequestCache {
     #[cfg(feature = "duckdb-runtime")]
     // v3: segment totals gained credit_total / credit_missing_events.
     const USAGE_CATALOG_CACHE_NAMESPACE: &str = "usage:catalog:v3";
-    // v5: Postgres migration 0065 updates the stream-idle timeout outside the cache
-    // write-through path, so the namespace must not reuse pre-migration data.
-    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v5";
+    // v6: Postgres migration 0073 updates the Codex client version outside the
+    // cache write-through path, so the namespace must not reuse pre-migration
+    // data for up to the six-hour runtime-config TTL.
+    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v6";
     // v3: the default stream-idle timeout increased to 90 seconds. Do not
     // retain request snapshots carrying the short-lived 30-second policy.
     const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v3";
@@ -1381,7 +1382,7 @@ mod tests {
             "llma:test:usage:catalog:v3:filter-options:start:-:end:-:key:-:provider:-:filters:-"
                 .to_string()
         );
-        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v5".to_string());
+        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v6".to_string());
         assert_eq!(cache.codex_status_key(), "llma:test:status:codex".to_string());
     }
 
