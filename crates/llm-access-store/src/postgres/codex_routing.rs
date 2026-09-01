@@ -351,6 +351,7 @@ mod tests {
             auth_json: String::new(),
             map_gpt53_codex_to_spark: false,
             auth_refresh_enabled: true,
+            default_environment: None,
             moderation_enabled: true,
             codex_fast_enabled: true,
             codex_strict_session_rejection_enabled: false,

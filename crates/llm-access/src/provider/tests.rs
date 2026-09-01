@@ -25,13 +25,13 @@ use llm_access_core::{
         is_terminal_codex_auth_error, AdminConfigStore, AdminKey, AdminKeyPatch, AdminKeyStore,
         AdminKiroModelProfile, AdminKiroStatusCacheUpdate, AdminModerationBannedSessionPageQuery,
         AdminModerationKeywordPageQuery, AdminModerationStore, AdminPageRequest,
-        AdminRuntimeConfig, AuthenticatedKey, ControlStore, EmptyProviderRouteStore,
-        ModerationAllowlistKeyword, ModerationAllowlistKeywordsPage, ModerationBannedSession,
-        ModerationBannedSessionDetail, ModerationBannedSessionsPage, ModerationCategory,
-        ModerationKeyword, ModerationKeywordImportOutcome, ModerationKeywordsPage,
-        ModerationRuntimeSnapshot, NewAdminKey, NewModerationAllowlistKeyword,
-        NewModerationBannedSession, NewModerationCategory, NewModerationKeyword,
-        ProviderAnthropicUpstreamResolution, ProviderAnthropicUpstreamRoute,
+        AdminRuntimeConfig, AuthenticatedKey, CodexDefaultEnvironment, ControlStore,
+        EmptyProviderRouteStore, ModerationAllowlistKeyword, ModerationAllowlistKeywordsPage,
+        ModerationBannedSession, ModerationBannedSessionDetail, ModerationBannedSessionsPage,
+        ModerationCategory, ModerationKeyword, ModerationKeywordImportOutcome,
+        ModerationKeywordsPage, ModerationRuntimeSnapshot, NewAdminKey,
+        NewModerationAllowlistKeyword, NewModerationBannedSession, NewModerationCategory,
+        NewModerationKeyword, ProviderAnthropicUpstreamResolution, ProviderAnthropicUpstreamRoute,
         ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute,
         ProviderProxyConfig, ProviderRouteStore, KIRO_MODEL_PROFILE_KIND_CUSTOM,
     },
@@ -1475,6 +1475,7 @@ fn codex_route_for_account(account_name: &str, access_token: &str) -> ProviderCo
         auth_json: format!(r#"{{"access_token":"{access_token}"}}"#),
         map_gpt53_codex_to_spark: true,
         auth_refresh_enabled: true,
+        default_environment: None,
         moderation_enabled: true,
         codex_fast_enabled: true,
         codex_strict_session_rejection_enabled: false,
@@ -1591,6 +1592,48 @@ fn static_codex_route_store() -> Arc<dyn ProviderRouteStore> {
         codex_route: codex_route_for_account("codex-a", "upstream-token"),
         kiro_route: static_kiro_route(),
     })
+}
+
+fn codex_route_store_with_default_environment(
+    default_environment: CodexDefaultEnvironment,
+) -> Arc<dyn ProviderRouteStore> {
+    let mut codex_route = codex_route_for_account("codex-a", "upstream-token");
+    codex_route.default_environment = Some(default_environment);
+    Arc::new(StaticRouteStore {
+        codex_route,
+        kiro_route: static_kiro_route(),
+    })
+}
+
+fn codex_route_with_default_environment(
+    account_name: &str,
+    access_token: &str,
+    workspace_name: &str,
+) -> ProviderCodexRoute {
+    let mut route = codex_route_for_account(account_name, access_token);
+    route.default_environment = Some(
+        CodexDefaultEnvironment::virtual_workspace(workspace_name, "UTC")
+            .expect("valid route environment"),
+    );
+    route
+}
+
+fn codex_environment_context_texts(body: &serde_json::Value) -> Vec<String> {
+    body["input"]
+        .as_array()
+        .expect("responses input")
+        .iter()
+        .filter(|item| item["role"] == "user")
+        .filter_map(|item| item["content"].as_array())
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .filter(|text| {
+            text.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("<environment_context>")
+        })
+        .map(ToString::to_string)
+        .collect()
 }
 
 fn static_kiro_route_store() -> Arc<dyn ProviderRouteStore> {
@@ -7662,6 +7705,70 @@ async fn codex_dispatch_adapts_non_streaming_chat_completion_through_responses_s
 }
 
 #[tokio::test]
+async fn codex_dispatch_injects_account_environment_only_when_client_context_is_missing() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("codex upstream env lock");
+    let captured = Arc::new(CapturedCodexUpstream::default());
+    let app = Router::new()
+        .route("/v1/responses", post(fake_codex_responses))
+        .with_state(captured.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake upstream");
+    let upstream_base = format!("http://{}", listener.local_addr().expect("local addr"));
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve fake upstream");
+    });
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream_base);
+
+    let environment = CodexDefaultEnvironment::virtual_workspace("ws-route-a", "UTC")
+        .expect("valid route environment");
+    let state = super::ProviderState::new(
+        Arc::new(TestStore),
+        codex_route_store_with_default_environment(environment),
+    );
+    for input in
+        ["hello", "<environment_context>\n  <cwd>/client/workspace</cwd>\n</environment_context>"]
+    {
+        let response = super::provider_entry(
+            state.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(header::AUTHORIZATION, "Bearer codex-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-5.5",
+                        "input": input,
+                        "stream": false,
+                    })
+                    .to_string(),
+                ))
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+
+    let requests = captured.requests.lock().expect("captured requests");
+    assert_eq!(requests.len(), 2);
+    let injected = codex_environment_context_texts(&requests[0].body);
+    assert_eq!(injected.len(), 1);
+    assert!(injected[0].contains("<cwd>/workspace/ws-route-a</cwd>"));
+    assert!(injected[0].contains("<permission_profile type=\"external\">"));
+
+    let client_owned = codex_environment_context_texts(&requests[1].body);
+    assert_eq!(client_owned.len(), 1);
+    assert!(client_owned[0].contains("<cwd>/client/workspace</cwd>"));
+    assert!(!client_owned[0].contains("ws-route-a"));
+}
+
+#[tokio::test]
 async fn codex_dispatch_reconstructs_non_streaming_output_from_sse_item_events() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
@@ -11894,10 +12001,10 @@ async fn codex_dispatch_uses_default_failover_limit_of_ten() {
 
     let route_store = Arc::new(StaticMultiCodexRouteStore {
         codex_routes: vec![
-            codex_route_for_account("codex-a", "upstream-token-a"),
-            codex_route_for_account("codex-b", "upstream-token-b"),
-            codex_route_for_account("codex-c", "upstream-token-c"),
-            codex_route_for_account("codex-d", "upstream-token-d"),
+            codex_route_with_default_environment("codex-a", "upstream-token-a", "ws-route-a"),
+            codex_route_with_default_environment("codex-b", "upstream-token-b", "ws-route-b"),
+            codex_route_with_default_environment("codex-c", "upstream-token-c", "ws-route-c"),
+            codex_route_with_default_environment("codex-d", "upstream-token-d", "ws-route-d"),
         ],
         kiro_route: static_kiro_route(),
     });
@@ -11934,6 +12041,15 @@ async fn codex_dispatch_uses_default_failover_limit_of_ten() {
         "Bearer upstream-token-c".to_string(),
         "Bearer upstream-token-d".to_string(),
     ]);
+    for (request, workspace_name) in
+        requests
+            .iter()
+            .zip(["ws-route-a", "ws-route-b", "ws-route-c", "ws-route-d"])
+    {
+        let contexts = codex_environment_context_texts(&request.body);
+        assert_eq!(contexts.len(), 1);
+        assert!(contexts[0].contains(&format!("<cwd>/workspace/{workspace_name}</cwd>")));
+    }
 }
 
 #[tokio::test]
@@ -12749,6 +12865,7 @@ async fn kiro_generate_uses_fixed_social_profile_arn_when_route_is_missing_it() 
                 auth_json: r#"{"access_token":"upstream-token"}"#.to_string(),
                 map_gpt53_codex_to_spark: true,
                 auth_refresh_enabled: true,
+                default_environment: None,
                 moderation_enabled: true,
                 codex_fast_enabled: true,
                 codex_strict_session_rejection_enabled: false,
@@ -12825,6 +12942,7 @@ async fn kiro_generate_headers_include_runtime_middleware_for_external_idp_inter
                 auth_json: r#"{"access_token":"upstream-token"}"#.to_string(),
                 map_gpt53_codex_to_spark: true,
                 auth_refresh_enabled: true,
+                default_environment: None,
                 moderation_enabled: true,
                 codex_fast_enabled: true,
                 codex_strict_session_rejection_enabled: false,
@@ -14652,6 +14770,7 @@ async fn kiro_dispatch_applies_key_model_mapping_before_upstream_conversion() {
                 auth_json: r#"{"access_token":"upstream-token"}"#.to_string(),
                 map_gpt53_codex_to_spark: true,
                 auth_refresh_enabled: true,
+                default_environment: None,
                 moderation_enabled: true,
                 codex_fast_enabled: true,
                 codex_strict_session_rejection_enabled: false,

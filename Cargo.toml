@@ -23,6 +23,7 @@ axum = "0.8"
 better_mimalloc_rs = { version = "0.1.2", features = ["config"] }
 bytes = "1.12"
 chrono = { version = "0.4.45", features = ["serde"] }
+chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 http = "1"
 hashbrown = "0.17"

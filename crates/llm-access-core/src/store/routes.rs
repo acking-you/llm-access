@@ -78,6 +78,8 @@ pub struct ProviderCodexRoute {
     pub map_gpt53_codex_to_spark: bool,
     /// Whether this account may participate in automatic auth refresh.
     pub auth_refresh_enabled: bool,
+    /// Account-owned fallback environment for requests without native context.
+    pub default_environment: Option<super::CodexDefaultEnvironment>,
     /// Whether keyword moderation blocks requests for this key route.
     pub moderation_enabled: bool,
     /// Whether Codex fast/priority requests are allowed for this key.

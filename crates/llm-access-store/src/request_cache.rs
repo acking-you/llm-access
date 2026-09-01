@@ -290,6 +290,8 @@ pub(crate) struct CachedCodexAccountView {
     pub map_gpt53_codex_to_spark: bool,
     pub auth_refresh_enabled: bool,
     #[serde(default)]
+    pub default_environment: Option<llm_access_core::store::CodexDefaultEnvironment>,
+    #[serde(default)]
     pub auto_reset_rate_limit_enabled: bool,
     #[serde(default = "default_codex_auto_reset_threshold")]
     pub auto_reset_rate_limit_threshold_percent: u64,

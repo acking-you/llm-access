@@ -683,6 +683,7 @@ fn build_codex_route_with_policy(
         auth_json: String::new(),
         map_gpt53_codex_to_spark: view.map_gpt53_codex_to_spark,
         auth_refresh_enabled: view.auth_refresh_enabled,
+        default_environment: view.default_environment.clone(),
         moderation_enabled: policy.moderation_enabled,
         codex_fast_enabled: policy.codex_fast_enabled,
         codex_strict_session_rejection_enabled: policy.codex_strict_session_rejection_enabled,

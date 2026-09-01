@@ -2,9 +2,187 @@
 //! modes, in-memory query filtering, refresh targets, create/patch payloads,
 //! and the import-job summary/item/detail types.
 
+use std::{
+    collections::BTreeSet,
+    path::{Component, Path},
+    str::FromStr,
+    time::SystemTime,
+};
+
+use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
 use super::{KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED};
+
+/// Schema version accepted for account-owned default Codex environments.
+pub const CODEX_DEFAULT_ENVIRONMENT_VERSION: u32 = 1;
+
+const MAX_CODEX_ENVIRONMENT_PATH_BYTES: usize = 512;
+const MAX_CODEX_ENVIRONMENT_ROOTS: usize = 16;
+const MAX_CODEX_ENVIRONMENT_SHELL_BYTES: usize = 64;
+const MAX_CODEX_ENVIRONMENT_TIMEZONE_BYTES: usize = 128;
+
+/// Account-owned fallback used only when a Codex request supplies no native
+/// `<environment_context>` fragment.
+///
+/// Paths live in a virtual namespace. Automatically generated defaults are
+/// identity-free; custom operators should likewise avoid account, email, or
+/// host-user identifiers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CodexDefaultEnvironment {
+    /// Configuration schema version.
+    pub version: u32,
+    /// Model-visible virtual current working directory.
+    pub cwd: String,
+    /// Model-visible virtual workspace roots.
+    pub workspace_roots: Vec<String>,
+    /// Shell name exposed to the model.
+    pub shell: String,
+    /// IANA timezone used for both the timezone label and request-time date.
+    pub timezone: String,
+}
+
+impl CodexDefaultEnvironment {
+    /// Build a normalized virtual Linux workspace below `/workspace`.
+    pub fn virtual_workspace(workspace_name: &str, timezone: &str) -> Result<Self, String> {
+        let workspace_name = workspace_name.trim();
+        if workspace_name.is_empty()
+            || workspace_name.len() > 64
+            || !workspace_name
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+        {
+            return Err("workspace name must contain 1-64 lowercase ASCII letters, digits, or \
+                        hyphens"
+                .to_string());
+        }
+        let cwd = format!("/workspace/{workspace_name}");
+        Self {
+            version: CODEX_DEFAULT_ENVIRONMENT_VERSION,
+            cwd: cwd.clone(),
+            workspace_roots: vec![cwd],
+            shell: "bash".to_string(),
+            timezone: timezone.to_string(),
+        }
+        .normalized()
+    }
+
+    /// Trim, canonicalize, and validate an account environment before storage.
+    pub fn normalized(mut self) -> Result<Self, String> {
+        if self.version != CODEX_DEFAULT_ENVIRONMENT_VERSION {
+            return Err(format!(
+                "default_environment.version must be {}",
+                CODEX_DEFAULT_ENVIRONMENT_VERSION
+            ));
+        }
+        self.cwd = normalize_virtual_path(&self.cwd, "default_environment.cwd")?;
+        if self.workspace_roots.is_empty()
+            || self.workspace_roots.len() > MAX_CODEX_ENVIRONMENT_ROOTS
+        {
+            return Err(format!(
+                "default_environment.workspace_roots must contain 1-{MAX_CODEX_ENVIRONMENT_ROOTS} \
+                 paths"
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        self.workspace_roots = self
+            .workspace_roots
+            .into_iter()
+            .map(|root| normalize_virtual_path(&root, "default_environment.workspace_roots"))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|root| seen.insert(root.clone()))
+            .collect();
+        if !self
+            .workspace_roots
+            .iter()
+            .any(|root| virtual_path_contains(root, &self.cwd))
+        {
+            return Err("default_environment.cwd must be inside one of \
+                        default_environment.workspace_roots"
+                .to_string());
+        }
+        self.shell = self.shell.trim().to_string();
+        if self.shell.is_empty()
+            || self.shell.len() > MAX_CODEX_ENVIRONMENT_SHELL_BYTES
+            || !self
+                .shell
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '+' | '.'))
+        {
+            return Err(
+                "default_environment.shell must be a 1-64 byte portable shell name".to_string()
+            );
+        }
+        let timezone = self.timezone.trim();
+        if timezone.is_empty() || timezone.len() > MAX_CODEX_ENVIRONMENT_TIMEZONE_BYTES {
+            return Err("default_environment.timezone is too long or empty".to_string());
+        }
+        self.timezone = Tz::from_str(timezone)
+            .map_err(|_| "default_environment.timezone must be a valid IANA timezone".to_string())?
+            .to_string();
+        Ok(self)
+    }
+
+    /// Validate an already normalized persisted environment.
+    pub fn validate(&self) -> Result<(), String> {
+        let normalized = self.clone().normalized()?;
+        if normalized != *self {
+            return Err("default_environment must use normalized values".to_string());
+        }
+        Ok(())
+    }
+
+    /// Resolve the date visible to the model at one request timestamp.
+    pub fn current_date_at(&self, now: SystemTime) -> Result<String, String> {
+        let timezone = Tz::from_str(&self.timezone).map_err(|_| {
+            "default_environment.timezone must be a valid IANA timezone".to_string()
+        })?;
+        let now: DateTime<Utc> = now.into();
+        Ok(now.with_timezone(&timezone).format("%Y-%m-%d").to_string())
+    }
+}
+
+fn normalize_virtual_path(raw: &str, field: &str) -> Result<String, String> {
+    let value = raw.trim();
+    if value.is_empty()
+        || value.len() > MAX_CODEX_ENVIRONMENT_PATH_BYTES
+        || !value.starts_with('/')
+        || value.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "{field} must be an absolute virtual POSIX path up to \
+             {MAX_CODEX_ENVIRONMENT_PATH_BYTES} bytes"
+        ));
+    }
+    let path = Path::new(value);
+    if path.components().any(|component| {
+        matches!(component, Component::CurDir | Component::ParentDir | Component::Prefix(_))
+    }) {
+        return Err(format!("{field} must not contain dot or parent components"));
+    }
+    let normalized = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(value) => value.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if normalized.is_empty() {
+        return Err(format!("{field} must not be the filesystem root"));
+    }
+    Ok(format!("/{normalized}"))
+}
+
+fn virtual_path_contains(root: &str, path: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
 
 /// Admin-facing Codex account summary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -41,6 +219,9 @@ pub struct AdminCodexAccount {
     pub map_gpt53_codex_to_spark: bool,
     /// Whether this account may participate in automatic auth refresh.
     pub auto_refresh_enabled: bool,
+    /// Account-owned fallback environment for requests without native context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_environment: Option<CodexDefaultEnvironment>,
     /// Per-account request concurrency cap.
     pub request_max_concurrency: Option<u64>,
     /// Per-account request pacing interval.
@@ -277,6 +458,8 @@ pub struct NewAdminCodexAccount {
     pub auto_refresh_enabled: bool,
     /// Manual routing tier override used for weighted auto routing.
     pub route_weight_tier: Option<String>,
+    /// Initial account-owned fallback environment.
+    pub default_environment: CodexDefaultEnvironment,
     /// Creation timestamp.
     pub created_at_ms: i64,
 }
@@ -292,6 +475,8 @@ pub struct AdminCodexAccountPatch {
     pub map_gpt53_codex_to_spark: Option<bool>,
     /// New automatic auth refresh toggle.
     pub auto_refresh_enabled: Option<bool>,
+    /// Replacement account-owned fallback environment, or `None` to clear it.
+    pub default_environment: Option<Option<CodexDefaultEnvironment>>,
     /// New automatic rate-limit reset-credit toggle.
     pub auto_reset_rate_limit_enabled: Option<bool>,
     /// New automatic reset-credit remaining percentage threshold.
@@ -477,6 +662,7 @@ mod tests {
                 super::default_codex_auto_reset_rate_limit_threshold_percent(),
             map_gpt53_codex_to_spark: false,
             auto_refresh_enabled: true,
+            default_environment: None,
             request_max_concurrency: None,
             request_rpm_limit: super::default_codex_account_rpm_limit(),
             request_min_start_interval_ms: None,
@@ -579,5 +765,51 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["codex-mid", "codex-old"]
         );
+    }
+
+    #[test]
+    fn default_environment_normalizes_virtual_paths_and_dates() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let environment = super::CodexDefaultEnvironment {
+            version: super::CODEX_DEFAULT_ENVIRONMENT_VERSION,
+            cwd: " /workspace/ws-a1/source/ ".to_string(),
+            workspace_roots: vec!["/workspace/ws-a1/".to_string(), "/workspace/ws-a1".to_string()],
+            shell: " bash ".to_string(),
+            timezone: "Asia/Singapore".to_string(),
+        }
+        .normalized()
+        .expect("environment should normalize");
+
+        assert_eq!(environment.cwd, "/workspace/ws-a1/source");
+        assert_eq!(environment.workspace_roots, ["/workspace/ws-a1"]);
+        assert_eq!(environment.shell, "bash");
+        assert_eq!(
+            environment
+                .current_date_at(UNIX_EPOCH + Duration::from_secs(1_704_067_200))
+                .expect("timezone date"),
+            "2024-01-01"
+        );
+    }
+
+    #[test]
+    fn default_environment_rejects_escape_and_unknown_timezone() {
+        let escaped = super::CodexDefaultEnvironment {
+            version: super::CODEX_DEFAULT_ENVIRONMENT_VERSION,
+            cwd: "/workspace/ws-a1/../secret".to_string(),
+            workspace_roots: vec!["/workspace/ws-a1".to_string()],
+            shell: "bash".to_string(),
+            timezone: "UTC".to_string(),
+        };
+        assert!(escaped.normalized().is_err());
+
+        let invalid_timezone = super::CodexDefaultEnvironment {
+            version: super::CODEX_DEFAULT_ENVIRONMENT_VERSION,
+            cwd: "/workspace/ws-a1".to_string(),
+            workspace_roots: vec!["/workspace/ws-a1".to_string()],
+            shell: "bash".to_string(),
+            timezone: "Mars/Olympus".to_string(),
+        };
+        assert!(invalid_timezone.normalized().is_err());
     }
 }

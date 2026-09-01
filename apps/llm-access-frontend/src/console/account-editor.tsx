@@ -36,6 +36,11 @@ interface CodexDraft {
   imageConcurrency: string;
   autoResetEnabled: boolean;
   autoResetThreshold: string;
+  environmentEnabled: boolean;
+  environmentCwd: string;
+  environmentRoots: string;
+  environmentShell: string;
+  environmentTimezone: string;
 }
 
 interface KiroDraft {
@@ -60,6 +65,10 @@ function proxyChoice(account: JsonObject): string {
 }
 
 function codexDraft(account: JsonObject): CodexDraft {
+  const environment = isObject(account.default_environment) ? account.default_environment : null;
+  const workspaceRoots = environment && Array.isArray(environment.workspace_roots)
+    ? environment.workspace_roots.filter((value): value is string => typeof value === "string")
+    : [];
   return {
     requestMax: optionalNumberText(account.request_max_concurrency),
     requestRpm: optionalNumberText(account.request_rpm_limit),
@@ -70,7 +79,19 @@ function codexDraft(account: JsonObject): CodexDraft {
     imageConcurrency: optionalNumberText(account.codex_image_generation_max_concurrency) || "1",
     autoResetEnabled: boolValue(account.auto_reset_rate_limit_enabled),
     autoResetThreshold: optionalNumberText(account.auto_reset_rate_limit_threshold_percent) || "3",
+    environmentEnabled: environment !== null,
+    environmentCwd: environment ? text(environment.cwd, "") : "",
+    environmentRoots: workspaceRoots.join("\n"),
+    environmentShell: environment ? text(environment.shell, "bash") : "bash",
+    environmentTimezone: environment ? text(environment.timezone, "Asia/Singapore") : "Asia/Singapore",
   };
+}
+
+function randomVirtualWorkspace(): string {
+  const bytes = new Uint8Array(8);
+  globalThis.crypto.getRandomValues(bytes);
+  const suffix = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `/workspace/ws-${suffix}`;
 }
 
 function kiroDraft(account: JsonObject): KiroDraft {
@@ -117,6 +138,23 @@ function codexMutationBody(codex: CodexDraft): JsonObject {
   const requestMin = parseInteger(codex.requestMin, "最小起步间隔", { optional: true });
   const imageConcurrency = parseInteger(codex.imageConcurrency, "生图并发", { min: 1, max: 1024 });
   const threshold = parseInteger(codex.autoResetThreshold, "自动 Reset 阈值", { min: 1, max: 100 });
+  let defaultEnvironment: JsonValue = null;
+  if (codex.environmentEnabled) {
+    const cwd = codex.environmentCwd.trim();
+    const workspaceRoots = [...new Set(codex.environmentRoots.split("\n").map((root) => root.trim()).filter(Boolean))];
+    const shell = codex.environmentShell.trim();
+    const timezone = codex.environmentTimezone.trim();
+    if (!cwd || workspaceRoots.length === 0 || !shell || !timezone) {
+      throw new Error("默认环境的 CWD、Workspace roots、Shell 和时区都不能为空。");
+    }
+    defaultEnvironment = {
+      version: 1,
+      cwd,
+      workspace_roots: workspaceRoots,
+      shell,
+      timezone,
+    };
+  }
   return {
     route_weight_tier: codex.routeTier,
     ...proxyPatch(codex.proxy),
@@ -129,6 +167,7 @@ function codexMutationBody(codex: CodexDraft): JsonObject {
     codex_image_generation_max_concurrency: imageConcurrency,
     auto_reset_rate_limit_enabled: codex.autoResetEnabled,
     auto_reset_rate_limit_threshold_percent: threshold,
+    default_environment: defaultEnvironment,
   };
 }
 
@@ -403,6 +442,23 @@ export function AccountEditor(props: AccountEditorProps) {
               <label><input type="checkbox" checked={codex.imageEnabled} onChange={(event) => setCodex({ ...codex, imageEnabled: event.target.checked })} /><span><b>Codex 生图</b><small>允许该账号进入图像生成候选池。</small></span></label>
               <label><input type="checkbox" checked={codex.autoResetEnabled} onChange={(event) => setCodex({ ...codex, autoResetEnabled: event.target.checked })} /><span><b>自动使用 Reset Credit</b><small>额度低于阈值时自动选择最早过期的可用 Credit。</small></span></label>
               <label className="threshold"><span><b>自动 Reset 阈值</b><small>剩余额度低于此百分比时触发。</small></span><input type="number" min="1" max="100" required value={codex.autoResetThreshold} onChange={(event) => setCodex({ ...codex, autoResetThreshold: event.target.value })} /><em>%</em></label>
+              <label><input type="checkbox" checked={codex.environmentEnabled} onChange={(event) => {
+                const environmentEnabled = event.target.checked;
+                if (environmentEnabled && !codex.environmentCwd.trim()) {
+                  const cwd = randomVirtualWorkspace();
+                  setCodex({ ...codex, environmentEnabled, environmentCwd: cwd, environmentRoots: cwd });
+                } else {
+                  setCodex({ ...codex, environmentEnabled });
+                }
+              }} /><span><b>缺省环境注入</b><small>请求未携带原生 environment context 时使用。</small></span></label>
+            </div>
+            <div className="console-section-head"><h3>默认 Codex 环境</h3><Pill tone={codex.environmentEnabled ? "success" : "neutral"}>{codex.environmentEnabled ? "启用" : "关闭"}</Pill></div>
+            <InlineNotice tone="info">这里配置的是模型可见的虚拟环境。路径应保持中性，不要写账号名、邮箱或宿主机用户名；网关固定声明 external 权限，不会授予文件访问能力。</InlineNotice>
+            <div className="console-form-grid account-config">
+              <label className="console-form-field"><span>CWD</span><input disabled={!codex.environmentEnabled} required={codex.environmentEnabled} value={codex.environmentCwd} placeholder="/workspace/ws-..." onChange={(event) => setCodex({ ...codex, environmentCwd: event.target.value })} /><small>Codex 原生 &lt;cwd&gt;；建议使用随机虚拟路径。</small></label>
+              <label className="console-form-field"><span>Workspace roots</span><textarea disabled={!codex.environmentEnabled} required={codex.environmentEnabled} rows={3} value={codex.environmentRoots} placeholder="每行一个绝对虚拟路径" onChange={(event) => setCodex({ ...codex, environmentRoots: event.target.value })} /><small>CWD 必须位于其中一个 root 内。</small></label>
+              <label className="console-form-field"><span>Shell</span><input disabled={!codex.environmentEnabled} required={codex.environmentEnabled} value={codex.environmentShell} placeholder="bash" onChange={(event) => setCodex({ ...codex, environmentShell: event.target.value })} /><small>写入 Codex 原生 &lt;shell&gt;。</small></label>
+              <label className="console-form-field"><span>IANA 时区</span><input disabled={!codex.environmentEnabled} required={codex.environmentEnabled} value={codex.environmentTimezone} placeholder="Asia/Singapore" onChange={(event) => setCodex({ ...codex, environmentTimezone: event.target.value })} /><small>每次请求据此生成 current_date。</small></label>
             </div>
             <div className="console-form-actions"><button type="submit" className="primary" disabled={busy}><Save size={15} />{pending === "保存 Codex 账号设置" ? "保存中…" : "保存账号设置"}</button></div>
           </form>

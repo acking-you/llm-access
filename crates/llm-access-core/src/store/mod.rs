@@ -54,8 +54,8 @@ pub use codex_account::{
     AdminAccountsSummary, AdminCodexAccount, AdminCodexAccountPageQuery, AdminCodexAccountPatch,
     AdminCodexAccountSortMode, AdminCodexAccountsPage, AdminCodexImportJobDetail,
     AdminCodexImportJobItem, AdminCodexImportJobItemResult, AdminCodexImportJobSummary,
-    CodexStatusRefreshTarget, NewAdminCodexAccount, NewAdminCodexImportJob,
-    NewAdminCodexImportJobItem,
+    CodexDefaultEnvironment, CodexStatusRefreshTarget, NewAdminCodexAccount,
+    NewAdminCodexImportJob, NewAdminCodexImportJobItem, CODEX_DEFAULT_ENVIRONMENT_VERSION,
 };
 pub use codex_reset_credit::{
     CodexResetCreditAttemptResult, CodexResetCreditAttemptState, CodexResetCreditClaimOutcome,

@@ -570,6 +570,7 @@ fn normalize_account_patch_accepts_auto_refresh_toggle() {
         proxy_config_id: None,
         map_gpt53_codex_to_spark: None,
         auto_refresh_enabled: Some(false),
+        default_environment: None,
         auto_reset_rate_limit_enabled: Some(true),
         auto_reset_rate_limit_threshold_percent: Some(3),
         request_max_concurrency: None,
@@ -598,6 +599,7 @@ fn normalize_account_patch_rejects_invalid_auto_reset_threshold() {
         proxy_config_id: None,
         map_gpt53_codex_to_spark: None,
         auto_refresh_enabled: None,
+        default_environment: None,
         auto_reset_rate_limit_enabled: Some(true),
         auto_reset_rate_limit_threshold_percent: Some(101),
         request_max_concurrency: None,
@@ -634,6 +636,66 @@ fn normalize_account_patch_canonicalizes_or_regenerates_installation_id() {
     )
     .expect("generated UUID");
     assert_eq!(generated.get_version_num(), 4);
+}
+
+#[test]
+fn normalize_account_patch_distinguishes_environment_omit_replace_and_clear() {
+    let omitted: PatchLlmGatewayAccountRequest =
+        serde_json::from_value(serde_json::json!({})).expect("omitted environment patch");
+    assert_eq!(
+        normalize_account_patch(omitted)
+            .expect("omitted environment")
+            .default_environment,
+        None
+    );
+
+    let replacement: PatchLlmGatewayAccountRequest = serde_json::from_value(serde_json::json!({
+        "default_environment": {
+            "version": 1,
+            "cwd": " /workspace/ws-abcd/source/ ",
+            "workspace_roots": ["/workspace/ws-abcd/"],
+            "shell": " bash ",
+            "timezone": "Asia/Singapore"
+        }
+    }))
+    .expect("replacement environment patch");
+    let replacement = normalize_account_patch(replacement)
+        .expect("replacement environment")
+        .default_environment
+        .expect("field should be present")
+        .expect("environment should not be cleared");
+    assert_eq!(replacement.cwd, "/workspace/ws-abcd/source");
+    assert_eq!(replacement.workspace_roots, ["/workspace/ws-abcd"]);
+    assert_eq!(replacement.shell, "bash");
+
+    let cleared: PatchLlmGatewayAccountRequest = serde_json::from_value(serde_json::json!({
+        "default_environment": null
+    }))
+    .expect("clear environment patch");
+    assert_eq!(
+        normalize_account_patch(cleared)
+            .expect("clear environment")
+            .default_environment,
+        Some(None)
+    );
+}
+
+#[test]
+fn generated_default_environment_uses_anonymous_unique_workspaces() {
+    let first = generate_codex_default_environment();
+    let second = generate_codex_default_environment();
+
+    assert!(first.cwd.starts_with("/workspace/ws-"));
+    assert_eq!(first.workspace_roots.as_slice(), std::slice::from_ref(&first.cwd));
+    assert_eq!(first.shell, "bash");
+    assert_eq!(first.timezone, "Asia/Singapore");
+    assert_ne!(first.cwd, second.cwd);
+    let suffix = first
+        .cwd
+        .strip_prefix("/workspace/ws-")
+        .expect("generated workspace prefix");
+    assert_eq!(suffix.len(), 32);
+    assert!(suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
 }
 
 #[test]
@@ -1255,6 +1317,7 @@ fn admin_codex_accounts_include_cached_rate_limits_and_usage_errors() {
             core_store::DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
         map_gpt53_codex_to_spark: false,
         auto_refresh_enabled: true,
+        default_environment: None,
         request_max_concurrency: Some(3),
         request_rpm_limit: core_store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
         request_min_start_interval_ms: Some(1000),
@@ -1324,6 +1387,7 @@ fn disabled_admin_codex_accounts_do_not_keep_cached_rate_limits() {
             core_store::DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
         map_gpt53_codex_to_spark: false,
         auto_refresh_enabled: true,
+        default_environment: None,
         request_max_concurrency: Some(3),
         request_rpm_limit: core_store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
         request_min_start_interval_ms: Some(1000),
@@ -1389,6 +1453,7 @@ fn admin_codex_accounts_keep_newer_local_error_until_status_catches_up() {
             core_store::DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
         map_gpt53_codex_to_spark: false,
         auto_refresh_enabled: true,
+        default_environment: None,
         request_max_concurrency: Some(3),
         request_rpm_limit: core_store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
         request_min_start_interval_ms: Some(1000),

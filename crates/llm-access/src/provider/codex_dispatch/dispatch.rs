@@ -2,7 +2,7 @@
 use std::{
     collections::HashSet,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use axum::{
@@ -38,6 +38,7 @@ use super::{
         codex_content_review::{
             apply_codex_content_reviews, CodexContentGate, CodexContentReviewInput,
         },
+        codex_environment::apply_route_default_environment,
         codex_error_disposition::{codex_error_disposition, CodexErrorDisposition},
         codex_models::codex_openai_models_response,
         codex_sse::record_codex_preflight_failure,
@@ -724,37 +725,19 @@ pub async fn dispatch_codex_proxy(
         let mut prepared = match align_responses_store_with_upstream(&prepared, &upstream_base) {
             Ok(prepared) => prepared,
             Err(err) => {
-                tracing::error!(
-                    key_id = %key.key_id,
-                    endpoint = %gateway_path,
-                    status = %err.status,
-                    error_message = %err.message,
-                    "codex request rejected after route-specific normalization"
-                );
-                capture_client_request_body_json(&mut usage_meta, &body);
-                capture_error_message(&mut usage_meta, &err.message);
-                usage_meta.capture_error_class(if err.status.is_client_error() {
-                    "invalid_request"
-                } else {
-                    "gateway_preflight"
-                });
-                capture_error_body(
+                return record_codex_route_preflight_rejection(
+                    CodexRoutePreflightRejection {
+                        control_store: control_store.as_ref(),
+                        key: &key,
+                        endpoint: &gateway_path,
+                        client_body: &body,
+                        prepared: &prepared,
+                        status: err.status,
+                        message: &err.message,
+                    },
                     &mut usage_meta,
-                    &codex_surface_error_body(&gateway_path, err.status, &err.message),
-                );
-                record_codex_preflight_failure(CodexPreflightFailureRecord {
-                    control_store: control_store.as_ref(),
-                    key: &key,
-                    endpoint: &gateway_path,
-                    model: prepared
-                        .client_visible_model
-                        .clone()
-                        .or_else(|| prepared.model.clone()),
-                    status: err.status,
-                    meta: &mut usage_meta,
-                })
+                )
                 .await;
-                return codex_surface_error_response(&gateway_path, err.status, &err.message);
             },
         };
         // Store alignment strips provider-specific item ids for non-Azure
@@ -765,32 +748,44 @@ pub async fn dispatch_codex_proxy(
             force_account_installation_id(&mut prepared, &request_headers, &route.installation_id)
         {
             capture_codex_account_installation_id(&mut usage_meta, &route.installation_id);
-            capture_client_request_body_json(&mut usage_meta, &body);
-            capture_error_message(&mut usage_meta, &err.message);
-            usage_meta.capture_error_class(if err.status.is_client_error() {
-                "invalid_request"
-            } else {
-                "gateway_preflight"
-            });
-            capture_error_body(
+            return record_codex_route_preflight_rejection(
+                CodexRoutePreflightRejection {
+                    control_store: control_store.as_ref(),
+                    key: &key,
+                    endpoint: &gateway_path,
+                    client_body: &body,
+                    prepared: &prepared,
+                    status: err.status,
+                    message: &err.message,
+                },
                 &mut usage_meta,
-                &codex_surface_error_body(&gateway_path, err.status, &err.message),
-            );
-            record_codex_preflight_failure(CodexPreflightFailureRecord {
-                control_store: control_store.as_ref(),
-                key: &key,
-                endpoint: &gateway_path,
-                model: prepared
-                    .client_visible_model
-                    .clone()
-                    .or_else(|| prepared.model.clone()),
-                status: err.status,
-                meta: &mut usage_meta,
-            })
+            )
             .await;
-            return codex_surface_error_response(&gateway_path, err.status, &err.message);
         }
         capture_codex_account_installation_id(&mut usage_meta, &route.installation_id);
+        // Apply the environment last among request-body rewrites so its size
+        // and context-window checks cover the final upstream payload.
+        if let Err(err) = apply_route_default_environment(
+            &mut prepared,
+            &route,
+            runtime_config.max_request_body_bytes,
+            SystemTime::now(),
+            &mut usage_meta,
+        ) {
+            return record_codex_route_preflight_rejection(
+                CodexRoutePreflightRejection {
+                    control_store: control_store.as_ref(),
+                    key: &key,
+                    endpoint: &gateway_path,
+                    client_body: &body,
+                    prepared: &prepared,
+                    status: err.status,
+                    message: &err.message,
+                },
+                &mut usage_meta,
+            )
+            .await;
+        }
         let upstream_url = compute_codex_upstream_url(&upstream_base, &prepared.upstream_path);
         let client = match provider_client(route.proxy.as_ref()) {
             Ok(client) => client,
@@ -1398,6 +1393,59 @@ async fn record_codex_terminal_failure_usage(
         meta,
     })
     .await;
+}
+
+struct CodexRoutePreflightRejection<'a> {
+    control_store: &'a dyn ControlStore,
+    key: &'a AuthenticatedKey,
+    endpoint: &'a str,
+    client_body: &'a Bytes,
+    prepared: &'a llm_access_codex::types::PreparedGatewayRequest,
+    status: StatusCode,
+    message: &'a str,
+}
+
+async fn record_codex_route_preflight_rejection(
+    rejection: CodexRoutePreflightRejection<'_>,
+    meta: &mut ProviderUsageMetadata,
+) -> Response {
+    let CodexRoutePreflightRejection {
+        control_store,
+        key,
+        endpoint,
+        client_body,
+        prepared,
+        status,
+        message,
+    } = rejection;
+    tracing::error!(
+        key_id = %key.key_id,
+        endpoint,
+        %status,
+        error_message = message,
+        "codex request rejected after route-specific normalization"
+    );
+    capture_client_request_body_json(meta, client_body);
+    capture_error_message(meta, message);
+    meta.capture_error_class(if status.is_client_error() {
+        "invalid_request"
+    } else {
+        "gateway_preflight"
+    });
+    capture_error_body(meta, &codex_surface_error_body(endpoint, status, message));
+    record_codex_preflight_failure(CodexPreflightFailureRecord {
+        control_store,
+        key,
+        endpoint,
+        model: prepared
+            .client_visible_model
+            .clone()
+            .or_else(|| prepared.model.clone()),
+        status,
+        meta,
+    })
+    .await;
+    codex_surface_error_response(endpoint, status, message)
 }
 
 /// Convert a local send failure into the one action the account loop needs.

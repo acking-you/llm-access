@@ -898,6 +898,7 @@ impl AdminCodexAccountStore for EmptyAdminCodexAccountStore {
                 DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
             map_gpt53_codex_to_spark: account.map_gpt53_codex_to_spark,
             auto_refresh_enabled: account.auto_refresh_enabled,
+            default_environment: Some(account.default_environment),
             request_max_concurrency: None,
             request_rpm_limit: DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
             request_min_start_interval_ms: None,

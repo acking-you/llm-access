@@ -12,6 +12,8 @@ aho-corasick = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 base64 = "0.22"
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
 http = { workspace = true }
 icu_segmenter = { workspace = true }
 jieba-rs = { workspace = true }

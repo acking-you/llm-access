@@ -394,8 +394,20 @@ pub fn decode_kiro_account_row(row: PgRow) -> KiroAccountRecord {
     }
 }
 
-pub fn decode_codex_admin_account_list_row(row: PgRow) -> CodexAdminAccountListRow {
-    CodexAdminAccountListRow {
+pub fn decode_codex_admin_account_list_row(row: PgRow) -> anyhow::Result<CodexAdminAccountListRow> {
+    let default_environment = row
+        .get::<_, Option<String>>(26)
+        .map(|raw| {
+            let environment = serde_json::from_str::<core_store::CodexDefaultEnvironment>(&raw)
+                .context("decode codex admin default environment")?;
+            environment
+                .validate()
+                .map_err(anyhow::Error::msg)
+                .context("validate codex admin default environment")?;
+            Ok::<_, anyhow::Error>(environment)
+        })
+        .transpose()?;
+    Ok(CodexAdminAccountListRow {
         account_name: row.get(0),
         installation_id: row.get(1),
         account_id: row.get(2),
@@ -422,7 +434,8 @@ pub fn decode_codex_admin_account_list_row(row: PgRow) -> CodexAdminAccountListR
         usage_error_message: row.get(23),
         auto_reset_rate_limit_enabled: row.get(24),
         auto_reset_rate_limit_threshold_percent: row.get(25),
-    }
+        default_environment,
+    })
 }
 
 pub fn decode_kiro_admin_account_list_row(row: PgRow) -> anyhow::Result<KiroAdminAccountListRow> {
@@ -591,5 +604,13 @@ pub fn decode_codex_import_job_item_row(row: PgRow) -> AdminCodexImportJobItem {
 }
 
 pub fn decode_codex_account_settings(value: &str) -> anyhow::Result<CodexAccountSettings> {
-    serde_json::from_str(value).context("decode codex account settings")
+    let settings = serde_json::from_str::<CodexAccountSettings>(value)
+        .context("decode codex account settings")?;
+    if let Some(environment) = settings.default_environment.as_ref() {
+        environment
+            .validate()
+            .map_err(anyhow::Error::msg)
+            .context("validate codex default environment")?;
+    }
+    Ok(settings)
 }

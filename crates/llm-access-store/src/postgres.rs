@@ -549,6 +549,7 @@ struct CodexAdminAccountListRow {
     usage_error_message: Option<String>,
     auto_reset_rate_limit_enabled: bool,
     auto_reset_rate_limit_threshold_percent: i64,
+    default_environment: Option<llm_access_core::store::CodexDefaultEnvironment>,
 }
 
 #[derive(Debug, Clone)]
@@ -593,6 +594,7 @@ struct KiroAdminAccountListRow {
 struct CodexAccountSettings {
     map_gpt53_codex_to_spark: bool,
     auth_refresh_enabled: bool,
+    default_environment: Option<llm_access_core::store::CodexDefaultEnvironment>,
     auto_reset_rate_limit_enabled: bool,
     auto_reset_rate_limit_threshold_percent: u64,
     route_weight_tier: Option<String>,
@@ -610,6 +612,7 @@ impl Default for CodexAccountSettings {
         Self {
             map_gpt53_codex_to_spark: false,
             auth_refresh_enabled: true,
+            default_environment: None,
             auto_reset_rate_limit_enabled: false,
             auto_reset_rate_limit_threshold_percent:
                 llm_access_core::store::DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
@@ -1588,7 +1591,10 @@ mod tests {
                         'codex-new', 'acct-new', NULL, 'active',
                         '{"access_token":"token-new"}'::jsonb,
                         '{"auth_refresh_enabled":true,"map_gpt53_codex_to_spark":false,
-                          "route_weight_tier":"auto","proxy_mode":"inherit"}'::jsonb,
+                          "route_weight_tier":"auto","proxy_mode":"inherit",
+                          "default_environment":{"version":1,
+                            "cwd":"/workspace/ws-new","workspace_roots":["/workspace/ws-new"],
+                            "shell":"bash","timezone":"UTC"}}'::jsonb,
                         290, NULL, 300, 300
                     ),
                     (
@@ -3809,6 +3815,13 @@ mod tests {
                 .map(|account| account.name.as_str())
                 .collect::<Vec<_>>(),
             ["codex-new", "codex-mid"]
+        );
+        assert_eq!(
+            default_page.accounts[0]
+                .default_environment
+                .as_ref()
+                .map(|environment| environment.cwd.as_str()),
+            Some("/workspace/ws-new")
         );
 
         let primary_sorted = repo

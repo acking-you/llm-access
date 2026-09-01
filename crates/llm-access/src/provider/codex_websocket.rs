@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{anyhow, Context};
@@ -56,6 +56,7 @@ use super::{
         apply_codex_content_reviews, CodexContentGate, CodexContentReviewInput,
     },
     codex_dispatch::{codex_status_for_error_class, maybe_record_codex_upstream_policy_ban},
+    codex_environment::apply_route_default_environment,
     codex_sse::{missing_codex_usage, record_codex_usage},
     codex_upstream_error::classify_codex_sse_event_failure,
     entry::{
@@ -319,6 +320,7 @@ pub async fn codex_websocket_entry(
                 runtime_config.client_version,
                 runtime_config.usage_pre_subtraction_enabled,
                 runtime_config.usage_pre_subtraction_tokens,
+                runtime_config.max_request_body_bytes,
                 route,
                 rpm_limiter,
                 key,
@@ -664,6 +666,7 @@ async fn relay_websocket(
     client_version: String,
     usage_pre_subtraction_enabled: bool,
     usage_pre_subtraction_tokens: u64,
+    max_request_body_bytes: usize,
     mut route: ProviderCodexRoute,
     rpm_limiter: Arc<RpmLimiter>,
     key: AuthenticatedKey,
@@ -890,6 +893,22 @@ async fn relay_websocket(
                             .send(local_error_message(&rejection.message, rejection.error_type))
                             .await;
                         let _ = downstream.send(DownstreamMessage::Close(None)).await;
+                        return;
+                    }
+                    if let Err(error) = apply_route_default_environment(
+                        &mut prepared,
+                        &route,
+                        max_request_body_bytes,
+                        SystemTime::now(),
+                        &mut meta,
+                    ) {
+                        tracing::error!(error = %error, "failed to apply Codex account environment");
+                        let _ = downstream
+                            .send(local_error_message(
+                                &error.message,
+                                codex_environment_error_type(error.status),
+                            ))
+                            .await;
                         return;
                     }
                     let reservation = match rpm_limiter.try_reserve(
@@ -1162,6 +1181,26 @@ async fn relay_websocket(
                                 .await;
                                 let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
                                 break;
+                            }
+                            if let Err(error) = apply_route_default_environment(
+                                &mut prepared,
+                                &route,
+                                max_request_body_bytes,
+                                SystemTime::now(),
+                                &mut meta,
+                            ) {
+                                tracing::error!(error = %error, "failed to apply Codex account environment");
+                                if send_local_error(
+                                    &mut downstream_tx,
+                                    &error.message,
+                                    codex_environment_error_type(error.status),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
+                                continue;
                             }
                             let upstream_text =
                                 String::from_utf8_lossy(&prepared.request_body).into_owned();
@@ -1694,6 +1733,14 @@ fn terminal_response_event(text: &str) -> Option<&'static str> {
             "error" => Some("error"),
             _ => None,
         })
+}
+
+fn codex_environment_error_type(status: StatusCode) -> &'static str {
+    if status.is_client_error() {
+        "invalid_websocket_request"
+    } else {
+        "gateway_error"
+    }
 }
 
 async fn send_local_error(

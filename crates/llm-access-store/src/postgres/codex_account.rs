@@ -148,17 +148,21 @@ impl PostgresControlRepository {
                             )::bigint
                         END,
                         3
-                    )
+                    ),
+                    CASE
+                        WHEN jsonb_typeof(settings_json -> 'default_environment') = 'object'
+                        THEN (settings_json -> 'default_environment')::text
+                        ELSE NULL
+                    END
                  FROM llm_codex_accounts
                  ORDER BY created_at_ms DESC, account_name DESC",
                 &[],
             )
             .await
             .context("list postgres codex admin account rows")?;
-        Ok(rows
-            .into_iter()
+        rows.into_iter()
             .map(decode_codex_admin_account_list_row)
-            .collect())
+            .collect()
     }
 
     pub(super) async fn find_codex_account_name_by_principal_id_uncached(
@@ -320,7 +324,12 @@ impl PostgresControlRepository {
                             )::bigint
                         END,
                         3
-                    )
+                    ),
+                    CASE
+                        WHEN jsonb_typeof(settings_json -> 'default_environment') = 'object'
+                        THEN (settings_json -> 'default_environment')::text
+                        ELSE NULL
+                    END
                  FROM llm_codex_accounts
                  ORDER BY created_at_ms DESC, account_name DESC
                  LIMIT $1 OFFSET $2",
@@ -331,7 +340,7 @@ impl PostgresControlRepository {
         Ok((
             rows.into_iter()
                 .map(decode_codex_admin_account_list_row)
-                .collect(),
+                .collect::<anyhow::Result<Vec<_>>>()?,
             total,
         ))
     }
@@ -508,6 +517,11 @@ impl PostgresControlRepository {
                         END,
                         3
                     ) AS auto_reset_rate_limit_threshold_percent,
+                    CASE
+                        WHEN jsonb_typeof(a.settings_json -> 'default_environment') = 'object'
+                        THEN (a.settings_json -> 'default_environment')::text
+                        ELSE NULL
+                    END AS default_environment_json,
                     a.created_at_ms
                 FROM llm_codex_accounts a
                 LEFT JOIN status_accounts sa ON sa.account_name = a.account_name
@@ -582,7 +596,8 @@ impl PostgresControlRepository {
                 last_usage_success_at_ms,
                 usage_error_message,
                 auto_reset_rate_limit_enabled,
-                auto_reset_rate_limit_threshold_percent
+                auto_reset_rate_limit_threshold_percent,
+                default_environment_json
              FROM account_rows
              {filter_sql}
              ORDER BY {order_by}
@@ -602,7 +617,7 @@ impl PostgresControlRepository {
         Ok((
             rows.into_iter()
                 .map(decode_codex_admin_account_list_row)
-                .collect(),
+                .collect::<anyhow::Result<Vec<_>>>()?,
             total,
         ))
     }
@@ -686,6 +701,7 @@ impl PostgresControlRepository {
         let settings = CodexAccountSettings {
             map_gpt53_codex_to_spark: row.map_gpt53_codex_to_spark,
             auth_refresh_enabled: row.auth_refresh_enabled,
+            default_environment: row.default_environment.clone(),
             auto_reset_rate_limit_enabled: row.auto_reset_rate_limit_enabled,
             auto_reset_rate_limit_threshold_percent: row
                 .auto_reset_rate_limit_threshold_percent
@@ -727,6 +743,7 @@ impl PostgresControlRepository {
                 .auto_reset_rate_limit_threshold_percent,
             map_gpt53_codex_to_spark: settings.map_gpt53_codex_to_spark,
             auto_refresh_enabled: settings.auth_refresh_enabled,
+            default_environment: settings.default_environment.clone(),
             request_max_concurrency: settings.request_max_concurrency,
             request_min_start_interval_ms: settings.request_min_start_interval_ms,
             request_rpm_limit: settings.request_rpm_limit,
@@ -776,6 +793,7 @@ impl PostgresControlRepository {
                 .clamp(1, core_store::MAX_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT),
             map_gpt53_codex_to_spark: settings.map_gpt53_codex_to_spark,
             auto_refresh_enabled: settings.auth_refresh_enabled,
+            default_environment: settings.default_environment.clone(),
             request_max_concurrency: settings.request_max_concurrency,
             request_min_start_interval_ms: settings.request_min_start_interval_ms,
             request_rpm_limit: settings.request_rpm_limit,
@@ -1006,6 +1024,7 @@ impl AdminCodexAccountStore for PostgresControlRepository {
         let settings = CodexAccountSettings {
             map_gpt53_codex_to_spark: account.map_gpt53_codex_to_spark,
             auth_refresh_enabled: account.auto_refresh_enabled,
+            default_environment: Some(account.default_environment.clone()),
             route_weight_tier: account.route_weight_tier.clone(),
             ..CodexAccountSettings::default()
         };
@@ -1058,6 +1077,9 @@ impl AdminCodexAccountStore for PostgresControlRepository {
         }
         if let Some(value) = patch.auto_refresh_enabled {
             settings.auth_refresh_enabled = value;
+        }
+        if let Some(value) = patch.default_environment {
+            settings.default_environment = value;
         }
         if let Some(value) = patch.auto_reset_rate_limit_enabled {
             settings.auto_reset_rate_limit_enabled = value;
@@ -1214,6 +1236,7 @@ impl AdminCodexAccountStore for PostgresControlRepository {
             auth_json: record.auth_json,
             map_gpt53_codex_to_spark: settings.map_gpt53_codex_to_spark,
             auth_refresh_enabled: settings.auth_refresh_enabled,
+            default_environment: settings.default_environment,
             moderation_enabled: true,
             codex_fast_enabled: true,
             codex_strict_session_rejection_enabled: false,

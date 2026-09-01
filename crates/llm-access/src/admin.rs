@@ -68,6 +68,7 @@ use crate::{
 };
 
 const MAX_CODEX_CLIENT_VERSION_LEN: usize = 64;
+const DEFAULT_CODEX_ENVIRONMENT_TIMEZONE: &str = "Asia/Singapore";
 const MAX_MODEL_PRICE_ID_LEN: usize = 255;
 const MAX_MODEL_PRICE_PER_MILLION_USD: f64 = 1_000_000.0;
 const CODEX_IMPORT_PRINCIPAL_CACHE_MAX_ENTRIES: usize = 4_096;
@@ -905,6 +906,8 @@ pub(crate) struct PatchLlmGatewayAccountRequest {
     map_gpt53_codex_to_spark: Option<bool>,
     #[serde(default)]
     auto_refresh_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_present_optional_codex_environment")]
+    default_environment: Option<Option<core_store::CodexDefaultEnvironment>>,
     #[serde(default)]
     auto_reset_rate_limit_enabled: Option<bool>,
     #[serde(default)]
@@ -923,6 +926,15 @@ pub(crate) struct PatchLlmGatewayAccountRequest {
     codex_image_generation_enabled: Option<bool>,
     #[serde(default)]
     codex_image_generation_max_concurrency: Option<u64>,
+}
+
+fn deserialize_present_optional_codex_environment<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<core_store::CodexDefaultEnvironment>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<core_store::CodexDefaultEnvironment>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2599,6 +2611,7 @@ pub(crate) async fn import_llm_gateway_account(
         map_gpt53_codex_to_spark: false,
         auto_refresh_enabled: true,
         route_weight_tier: None,
+        default_environment: generate_codex_default_environment(),
         created_at_ms: now_ms(),
     };
     match state
@@ -4712,6 +4725,7 @@ pub(crate) async fn approve_and_issue_llm_gateway_account_contribution_request(
             map_gpt53_codex_to_spark: false,
             auto_refresh_enabled: true,
             route_weight_tier: None,
+            default_environment: generate_codex_default_environment(),
             created_at_ms: action.updated_at_ms,
         })
     } else {
@@ -5878,6 +5892,17 @@ fn generate_secret() -> String {
     format!("sfk_{}", uuid::Uuid::new_v4().simple())
 }
 
+fn generate_codex_default_environment() -> core_store::CodexDefaultEnvironment {
+    // The namespace is intentionally random and account-identity-free. It is
+    // model context, not a claim that the upstream account owns a host path.
+    let workspace_name = format!("ws-{}", uuid::Uuid::new_v4().simple());
+    core_store::CodexDefaultEnvironment::virtual_workspace(
+        &workspace_name,
+        DEFAULT_CODEX_ENVIRONMENT_TIMEZONE,
+    )
+    .expect("generated Codex workspace must satisfy the default environment schema")
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -6707,6 +6732,7 @@ async fn run_codex_batch_import_job(
                 map_gpt53_codex_to_spark: false,
                 auto_refresh_enabled: true,
                 route_weight_tier: None,
+                default_environment: generate_codex_default_environment(),
                 created_at_ms: imported_at_ms,
             })
             .await
@@ -6852,6 +6878,7 @@ fn codex_validation_route(
         auth_json: auth.auth_json.clone(),
         map_gpt53_codex_to_spark: false,
         auth_refresh_enabled: true,
+        default_environment: None,
         moderation_enabled: true,
         codex_fast_enabled: true,
         codex_strict_session_rejection_enabled: false,
@@ -8490,11 +8517,21 @@ fn normalize_account_patch(
             ));
         }
     }
+    let default_environment = match request.default_environment {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(environment)) => Some(Some(
+            environment
+                .normalized()
+                .map_err(|message| bad_request(&message))?,
+        )),
+    };
     Ok(AdminCodexAccountPatch {
         installation_id,
         status,
         map_gpt53_codex_to_spark: request.map_gpt53_codex_to_spark,
         auto_refresh_enabled: request.auto_refresh_enabled,
+        default_environment,
         auto_reset_rate_limit_enabled: request.auto_reset_rate_limit_enabled,
         auto_reset_rate_limit_threshold_percent: request.auto_reset_rate_limit_threshold_percent,
         route_weight_tier,

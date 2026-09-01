@@ -9,6 +9,7 @@
 //!  bytes -> [prepare] read/decode/normalize
 //!     +-- [policy] spark/fast/billing   +-- [chat_completions] chat->responses
 //!     +-- [native_responses] repair     +-- [tools] schema + name maps
+//!     +-- [environment_context] account fallback
 //!     +-- [normalization] url/model     +-- [last_message] preview
 //!     +-- [headers] header/IP/origin    +-- [session] resolved session ids
 //!     +-- [path] gateway path classify
@@ -19,6 +20,7 @@ use serde_json::Value;
 mod chat_completions;
 mod cpa_identity;
 mod endpoint_contract;
+mod environment_context;
 mod headers;
 mod installation_identity;
 mod last_message;
@@ -31,6 +33,7 @@ mod session;
 mod tools;
 
 pub use cpa_identity::{apply_cpa_execution_request_identity, apply_cpa_request_identity};
+pub use environment_context::{apply_account_default_environment, CodexEnvironmentContextOutcome};
 pub use headers::{
     external_origin, extract_client_ip_from_headers, extract_header_value,
     resolve_request_url_from_headers, serialize_headers_json,

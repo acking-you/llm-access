@@ -415,6 +415,8 @@ pub struct CodexRoutingEntry {
     pub map_gpt53_codex_to_spark: bool,
     /// Auth refresh enabled.
     pub auth_refresh_enabled: bool,
+    /// Account-owned default environment.
+    pub default_environment: Option<llm_access_core::store::CodexDefaultEnvironment>,
     /// Automatically clear a provider rate-limit state after recovery.
     pub auto_reset_rate_limit_enabled: bool,
     /// Remaining-percent threshold used by automatic reset.
@@ -456,6 +458,7 @@ impl Default for CodexRoutingEntry {
             status: llm_access_core::store::KEY_STATUS_ACTIVE.to_string(),
             map_gpt53_codex_to_spark: false,
             auth_refresh_enabled: true,
+            default_environment: None,
             auto_reset_rate_limit_enabled: false,
             auto_reset_rate_limit_threshold_percent: 3,
             route_weight_tier: None,
