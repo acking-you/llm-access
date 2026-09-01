@@ -17,7 +17,8 @@ use llm_access_codex::{
         apply_codex_fast_policy, apply_cpa_request_identity, apply_gpt53_codex_spark_mapping,
         extract_last_message_content as extract_codex_last_message_content,
         force_account_installation_id, is_codex_usage_pre_subtraction_candidate,
-        prepare_gateway_request_from_bytes_with_policy, CodexRequestPolicy,
+        prepare_codex_http_request_body, prepare_gateway_request_from_bytes_with_policy,
+        CodexRequestPolicy,
     },
     types::CodexResolvedSessionSource,
 };
@@ -1328,6 +1329,8 @@ async fn send_codex_attempt(
         rpm_limiter,
         usage_meta,
     } = context;
+    let wire_body =
+        prepare_codex_http_request_body(prepared).map_err(CodexRequestSendError::Preparation)?;
     let rpm_scope = format!("codex:{}", route.rpm_identity);
     let reservation = rpm_limiter
         .try_reserve(&rpm_scope, route.account_request_rpm_limit, Instant::now())
@@ -1336,6 +1339,7 @@ async fn send_codex_attempt(
         client.request(method.clone(), upstream_url),
         request_headers,
         prepared,
+        &wire_body,
         auth,
         client_version,
     );
@@ -1344,6 +1348,7 @@ async fn send_codex_attempt(
             client.request(method.clone(), upstream_url),
             request_headers,
             prepared,
+            &wire_body,
             auth,
             client_version,
         )
@@ -1481,6 +1486,19 @@ fn handle_codex_attempt_failure(
         decrement_attempt_on_rpm,
     } = context;
     match failure {
+        CodexRequestSendError::Preparation(error) => {
+            capture_error_message(usage_meta, &error.message);
+            usage_meta.capture_error_class("gateway_preflight");
+            capture_error_body(
+                usage_meta,
+                &codex_surface_error_body(gateway_path, error.status, &error.message),
+            );
+            CodexAttemptFailureAction::RespondAndRecord(codex_surface_error_response(
+                gateway_path,
+                error.status,
+                &error.message,
+            ))
+        },
         CodexRequestSendError::Rpm(rejection) => {
             capture_codex_local_rpm_rejection(usage_meta, rejection);
             *shortest_local_rpm_rejection =

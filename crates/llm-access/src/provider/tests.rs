@@ -9,7 +9,7 @@ use std::{
 
 use async_trait::async_trait;
 use axum::{
-    body::{to_bytes, Body},
+    body::{to_bytes, Body, Bytes},
     extract::State,
     http::{header, HeaderMap, Request, StatusCode},
     response::{IntoResponse, Response},
@@ -3818,6 +3818,37 @@ fn request_with_x_api_key_to_path(path: &str, secret: Option<&str>) -> Request<B
     builder.body(Body::empty()).expect("request")
 }
 
+async fn read_codex_upstream_request_body(headers: &HeaderMap, request: Request<Body>) -> Bytes {
+    let expects_zstd = request.method().as_str() == "POST"
+        && request
+            .uri()
+            .path()
+            .trim_end_matches('/')
+            .ends_with("/responses");
+    let body = to_bytes(request.into_body(), usize::MAX)
+        .await
+        .expect("upstream request body");
+    let content_encoding = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim);
+    if expects_zstd {
+        assert_eq!(
+            content_encoding,
+            Some("zstd"),
+            "Codex /responses requests should match the CLI compression contract"
+        );
+    }
+    match content_encoding {
+        None | Some("") | Some("identity") => body,
+        Some("zstd") => Bytes::from(
+            zstd::stream::decode_all(std::io::Cursor::new(body.as_ref()))
+                .expect("zstd upstream request body"),
+        ),
+        Some(encoding) => panic!("unsupported upstream request encoding `{encoding}`"),
+    }
+}
+
 async fn fake_codex_responses(
     State(captured): State<Arc<CapturedCodexUpstream>>,
     headers: HeaderMap,
@@ -3841,9 +3872,7 @@ async fn fake_codex_responses_stream_without_completed(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -3952,9 +3981,7 @@ async fn fake_codex_responses_with_content_type(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -4058,9 +4085,7 @@ async fn fake_codex_responses_custom_tool_stream(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -4175,9 +4200,7 @@ async fn fake_codex_responses_json_success(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -4257,9 +4280,7 @@ async fn fake_codex_responses_json_success_with_review(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let bytes = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let bytes = read_codex_upstream_request_body(&headers, request).await;
     let body = serde_json::from_slice::<serde_json::Value>(&bytes).expect("upstream json");
     let is_review =
         body.get("model").and_then(serde_json::Value::as_str) == Some("codex-auto-review");
@@ -4384,9 +4405,7 @@ async fn fake_codex_responses_empty_completed_output(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     captured
         .requests
         .lock()
@@ -4524,9 +4543,7 @@ async fn fake_codex_responses_model_quota(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -4640,9 +4657,7 @@ async fn fake_codex_responses_fail_first_three(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -4749,9 +4764,7 @@ async fn fake_codex_responses_rate_limit_once_then_success(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -4819,9 +4832,7 @@ async fn fake_codex_responses_remote_content_timeout(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = serde_json::from_slice::<serde_json::Value>(&body).expect("upstream json");
     captured
         .requests
@@ -4846,9 +4857,7 @@ async fn fake_codex_responses_rate_limit_with_long_retry_after(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = serde_json::from_slice::<serde_json::Value>(&body).expect("upstream json");
     captured
         .requests
@@ -4873,9 +4882,7 @@ async fn fake_codex_responses_context_window_exceeded(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -4903,9 +4910,7 @@ async fn fake_codex_responses_cyber_policy(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -4987,9 +4992,7 @@ async fn fake_codex_responses_invalid_encrypted_until_trimmed(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -5050,9 +5053,7 @@ async fn fake_codex_responses_always_invalid_encrypted_content(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -5080,9 +5081,7 @@ async fn fake_codex_responses_invalid_value(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -5110,9 +5109,7 @@ async fn fake_codex_responses_unsupported_chatgpt_model(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -5140,9 +5137,7 @@ async fn fake_codex_responses_bio_policy(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -5170,9 +5165,7 @@ async fn fake_codex_responses_always_unauthorized(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -5232,9 +5225,7 @@ async fn fake_codex_responses_always_bad_gateway(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -5294,9 +5285,7 @@ async fn fake_codex_responses_not_found(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = serde_json::from_slice::<serde_json::Value>(&body).expect("upstream json");
     captured
         .requests
@@ -5318,9 +5307,7 @@ async fn fake_codex_responses_embedded_retryable_then_success(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = serde_json::from_slice::<serde_json::Value>(&body).expect("upstream json");
     let authorization = headers
         .get(header::AUTHORIZATION)
@@ -5367,9 +5354,7 @@ async fn fake_codex_responses_failed_sse(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -5443,9 +5428,7 @@ async fn fake_codex_responses_overload_sse(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -5484,9 +5467,7 @@ async fn fake_codex_responses_chat_lifecycle_then_overload_sse(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -5581,9 +5562,7 @@ async fn fake_codex_responses_long_lifecycle_then_overload_sse(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -5682,9 +5661,7 @@ async fn fake_codex_responses_mid_stream_failed_sse(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -5762,9 +5739,7 @@ async fn fake_codex_responses_mid_stream_invalid_utf8_sse(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     let body = serde_json::from_slice::<serde_json::Value>(&body).expect("upstream json");
     captured
         .requests
@@ -5803,9 +5778,7 @@ async fn fake_codex_models(
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
-    let body = to_bytes(request.into_body(), usize::MAX)
-        .await
-        .expect("upstream request body");
+    let body = read_codex_upstream_request_body(&headers, request).await;
     captured
         .requests
         .lock()

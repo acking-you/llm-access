@@ -19,6 +19,7 @@ const CODEX_HTTP_MAX_RETRIES: u64 = 4;
 
 #[derive(Debug)]
 pub(in crate::provider) enum CodexRequestSendError {
+    Preparation(llm_access_codex::error::CodexGatewayError),
     Transport,
     Rpm(RpmLimitRejection),
 }

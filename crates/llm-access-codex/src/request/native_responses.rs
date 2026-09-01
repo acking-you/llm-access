@@ -6,7 +6,12 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::{
-    normalize_reasoning_effort, tools::normalize_strict_output_format,
+    fields::{
+        is_accepted_http_responses_field, is_compact_responses_field,
+        is_websocket_response_create_field,
+    },
+    normalize_reasoning_effort,
+    tools::normalize_strict_output_format,
     NATIVE_RESPONSES_MESSAGE_ROLES, NATIVE_RESPONSES_UPSTREAM_UNSUPPORTED_FIELDS,
 };
 use crate::{
@@ -532,43 +537,14 @@ pub fn validate_native_responses_contract(
     path: &str,
     root: &Map<String, Value>,
 ) -> CodexGatewayResult<()> {
-    let allowed: &[&str] = match path {
-        "/v1/responses" => &[
-            "model",
-            "instructions",
-            "input",
-            "tools",
-            "tool_choice",
-            "parallel_tool_calls",
-            "reasoning",
-            "store",
-            "stream",
-            "stream_options",
-            "include",
-            "service_tier",
-            "prompt_cache_key",
-            "text",
-            "client_metadata",
-            "access_programs",
-            "max_output_tokens", // OpenAI compatibility; stripped before upstream dispatch.
-        ],
-        "/v1/responses/compact" => &[
-            "model",
-            "input",
-            "instructions",
-            "tools",
-            "parallel_tool_calls",
-            "reasoning",
-            "service_tier",
-            "prompt_cache_key",
-            "text",
-            "access_programs",
-        ],
+    let is_allowed: fn(&str) -> bool = match path {
+        "/v1/responses" => is_accepted_http_responses_field,
+        "/v1/responses/compact" => is_compact_responses_field,
         _ => return Ok(()),
     };
     let mut unknown = root
         .keys()
-        .filter(|key| !allowed.contains(&key.as_str()))
+        .filter(|key| !is_allowed(key))
         .cloned()
         .collect::<Vec<_>>();
     unknown.sort();
@@ -639,30 +615,9 @@ pub fn validate_responses_websocket_request(
     if root.get("type").and_then(Value::as_str) != Some("response.create") {
         return Err(bad_request("responses websocket only accepts `response.create` frames"));
     }
-    let allowed = [
-        "type",
-        "model",
-        "instructions",
-        "previous_response_id",
-        "input",
-        "tools",
-        "tool_choice",
-        "parallel_tool_calls",
-        "reasoning",
-        "store",
-        "stream",
-        "stream_options",
-        "include",
-        "service_tier",
-        "prompt_cache_key",
-        "text",
-        "generate",
-        "client_metadata",
-        "access_programs",
-    ];
     let mut unknown = root
         .keys()
-        .filter(|key| !allowed.contains(&key.as_str()))
+        .filter(|key| !is_websocket_response_create_field(key))
         .cloned()
         .collect::<Vec<_>>();
     unknown.sort();
@@ -938,22 +893,7 @@ pub fn strip_input_item_ids(root: &mut Map<String, Value>) -> bool {
     removed_any
 }
 fn retain_native_compact_fields(root: &mut Map<String, Value>) {
-    root.retain(|key, _| {
-        matches!(
-            key.as_str(),
-            "model"
-                | "instructions"
-                | "input"
-                | "tools"
-                | "parallel_tool_calls"
-                | "reasoning"
-                | "service_tier"
-                | "prompt_cache_key"
-                | "text"
-                | "stream_options"
-                | "access_programs"
-        )
-    });
+    root.retain(|key, _| is_compact_responses_field(key));
 }
 
 #[cfg(test)]

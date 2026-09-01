@@ -13,6 +13,7 @@ use axum::{
     http::{header, Method},
 };
 use http::HeaderMap;
+use llm_access_core::store::DEFAULT_CODEX_CLIENT_VERSION;
 use serde_json::{Map, Value};
 
 use super::{
@@ -49,7 +50,8 @@ use crate::{
     models::{codex_model_is_version_compatible, codex_model_transport_profile},
     types::{GatewayResponseAdapter, PreparedGatewayRequest},
 };
-const DEFAULT_PREPARE_CLIENT_VERSION: &str = "0.150.1";
+
+const CODEX_HTTP_REQUEST_COMPRESSION_LEVEL: i32 = 3;
 
 /// Align generated Responses Lite prefix IDs after the gateway has resolved
 /// the same upstream thread identity used for CPA session affinity.
@@ -185,6 +187,49 @@ impl<'a> CodexRequestPolicy<'a> {
     }
 }
 
+/// Final HTTP body bytes and transport encoding for one Codex request.
+///
+/// The normalized [`PreparedGatewayRequest`] remains plain JSON so routing,
+/// retries, diagnostics, and usage capture all operate on the logical payload.
+/// This separate value is prepared once per send attempt and may be reused by
+/// transport retries without recompressing or changing the logical request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexHttpRequestBody {
+    /// Exact bytes sent on the wire.
+    pub bytes: Bytes,
+    /// HTTP `Content-Encoding`, when the wire bytes are encoded.
+    pub content_encoding: Option<&'static str>,
+}
+
+/// Prepare the current Codex HTTP wire body.
+///
+/// Codex CLI enables zstd level 3 for authenticated `/responses` requests.
+/// Compaction and non-Responses endpoints retain their original body because
+/// their upstream clients do not opt into request compression.
+pub fn prepare_codex_http_request_body(
+    prepared: &PreparedGatewayRequest,
+) -> CodexGatewayResult<CodexHttpRequestBody> {
+    let is_responses_post = prepared.method == Method::POST
+        && prepared.upstream_path.split('?').next() == Some("/v1/responses")
+        && !prepared.request_body.is_empty();
+    if !is_responses_post {
+        return Ok(CodexHttpRequestBody {
+            bytes: prepared.request_body.clone(),
+            content_encoding: None,
+        });
+    }
+
+    let bytes = zstd::stream::encode_all(
+        Cursor::new(prepared.request_body.as_ref()),
+        CODEX_HTTP_REQUEST_COMPRESSION_LEVEL,
+    )
+    .map_err(|err| internal_error("Failed to compress Codex request body", err))?;
+    Ok(CodexHttpRequestBody {
+        bytes: Bytes::from(bytes),
+        content_encoding: Some("zstd"),
+    })
+}
+
 /// Normalize an incoming OpenAI-compatible request into the upstream Codex
 /// shape.
 ///
@@ -235,7 +280,7 @@ pub fn prepare_gateway_request_from_bytes(
         headers,
         body,
         max_request_body_bytes,
-        DEFAULT_PREPARE_CLIENT_VERSION,
+        DEFAULT_CODEX_CLIENT_VERSION,
     )
 }
 

@@ -21,6 +21,7 @@ mod chat_completions;
 mod cpa_identity;
 mod endpoint_contract;
 mod environment_context;
+mod fields;
 mod headers;
 mod installation_identity;
 mod last_message;
@@ -51,9 +52,10 @@ pub use policy::{
 };
 pub use prepare::{
     align_responses_lite_prefix_ids, is_codex_usage_pre_subtraction_candidate,
-    prepare_gateway_request_from_bytes, prepare_gateway_request_from_bytes_for_client_version,
+    prepare_codex_http_request_body, prepare_gateway_request_from_bytes,
+    prepare_gateway_request_from_bytes_for_client_version,
     prepare_gateway_request_from_bytes_with_policy, prepare_responses_websocket_request,
-    CodexRequestPolicy,
+    CodexHttpRequestBody, CodexRequestPolicy,
 };
 pub use session::{
     resolve_codex_session, resolve_codex_thread_id, validate_codex_identity_headers,
@@ -108,8 +110,8 @@ mod tests {
             apply_gpt53_codex_spark_mapping,
         },
         prepare::{
-            align_responses_lite_prefix_ids, prepare_gateway_request,
-            prepare_gateway_request_from_bytes_for_client_version,
+            align_responses_lite_prefix_ids, prepare_codex_http_request_body,
+            prepare_gateway_request, prepare_gateway_request_from_bytes_for_client_version,
             prepare_gateway_request_from_bytes_with_policy, CodexRequestPolicy,
         },
     };
@@ -173,6 +175,31 @@ mod tests {
 
         assert_eq!(body.get("store"), Some(&json!(false)));
         assert_eq!(body.get("previous_response_id"), None);
+    }
+
+    #[test]
+    fn codex_http_wire_body_compresses_responses_but_not_compaction() {
+        let responses = prepared_responses_request(
+            "/v1/responses?foo=bar",
+            json!({"model": "gpt-5.5", "input": "compress me"}),
+        );
+        let encoded =
+            prepare_codex_http_request_body(&responses).expect("responses body should compress");
+        assert_eq!(encoded.content_encoding, Some("zstd"));
+        assert_eq!(
+            zstd::stream::decode_all(Cursor::new(encoded.bytes.as_ref()))
+                .expect("compressed responses body should decode"),
+            responses.request_body
+        );
+
+        let compact = prepared_responses_request(
+            "/v1/responses/compact",
+            json!({"model": "gpt-5.5", "input": []}),
+        );
+        let encoded =
+            prepare_codex_http_request_body(&compact).expect("compact body should pass through");
+        assert_eq!(encoded.content_encoding, None);
+        assert_eq!(encoded.bytes, compact.request_body);
     }
 
     #[test]

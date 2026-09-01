@@ -370,6 +370,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
             "../migrations/postgres/0070_codex_upstream_error_cooldown_60_seconds.sql"
         ),
     },
+    SqlMigration {
+        version: 71,
+        name: "codex_client_version_0152",
+        sql: include_str!("../migrations/postgres/0071_codex_client_version_0152.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -896,6 +901,21 @@ mod tests {
         assert!(migration
             .sql
             .contains("WHERE codex_client_version = '0.149.0'"));
+    }
+
+    #[test]
+    fn postgres_migrations_include_codex_client_version_0152() {
+        let migrations = super::postgres_migrations();
+        let migration = migrations
+            .iter()
+            .find(|migration| migration.name == "codex_client_version_0152")
+            .expect("Codex 0.152 client version migration exists");
+
+        assert_eq!(migration.version, 71);
+        assert!(migration.sql.contains("codex_client_version = '0.152.0'"));
+        assert!(migration
+            .sql
+            .contains("WHERE codex_client_version = '0.150.1'"));
     }
 
     #[test]

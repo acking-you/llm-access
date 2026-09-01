@@ -8,7 +8,10 @@ use std::collections::BTreeSet;
 use axum::body::Bytes;
 use serde_json::{Map, Value};
 
-use super::extract_non_empty_string;
+use super::{
+    extract_non_empty_string,
+    fields::{is_compact_responses_field, is_http_responses_field},
+};
 use crate::{
     error::{bad_request, CodexGatewayResult},
     instructions::codex_default_instructions,
@@ -127,40 +130,8 @@ pub fn normalize_codex_public_model(
 /// other path is left untouched.
 pub fn filter_responses_request_fields(path: &str, root: &mut Map<String, Value>) {
     root.retain(|key, _| match path {
-        "/v1/responses" => matches!(
-            key.as_str(),
-            "model"
-                | "instructions"
-                | "previous_response_id"
-                | "input"
-                | "tools"
-                | "tool_choice"
-                | "parallel_tool_calls"
-                | "reasoning"
-                | "store"
-                | "stream"
-                | "include"
-                | "service_tier"
-                | "prompt_cache_key"
-                | "text"
-                | "stream_options"
-                | "client_metadata"
-                | "access_programs"
-        ),
-        "/v1/responses/compact" => matches!(
-            key.as_str(),
-            "model"
-                | "instructions"
-                | "input"
-                | "tools"
-                | "parallel_tool_calls"
-                | "reasoning"
-                | "service_tier"
-                | "prompt_cache_key"
-                | "text"
-                | "stream_options"
-                | "access_programs"
-        ),
+        "/v1/responses" => is_http_responses_field(key),
+        "/v1/responses/compact" => is_compact_responses_field(key),
         _ => true,
     });
 }
@@ -518,5 +489,32 @@ mod tests {
         assert_eq!(normalize_codex_client_version(" 0.142.0 "), Some("0.142.0".to_string()));
         assert_eq!(normalize_codex_client_version("bad version"), None);
         assert_eq!(codex_user_agent("0.142.0"), "codex_cli_rs/0.142.0");
+    }
+
+    #[test]
+    fn response_field_filter_matches_http_and_compact_wire_contracts() {
+        let mut http = serde_json::json!({
+            "model": "gpt-5.5",
+            "input": [],
+            "previous_response_id": "resp_1",
+            "stream_options": {"reasoning_summary_delivery": "sequential_cutoff"}
+        })
+        .as_object()
+        .expect("HTTP request object")
+        .clone();
+        filter_responses_request_fields("/v1/responses", &mut http);
+        assert!(!http.contains_key("previous_response_id"));
+        assert!(http.contains_key("stream_options"));
+
+        let mut compact = serde_json::json!({
+            "model": "gpt-5.5",
+            "input": [],
+            "stream_options": {"reasoning_summary_delivery": "sequential_cutoff"}
+        })
+        .as_object()
+        .expect("compact request object")
+        .clone();
+        filter_responses_request_fields("/v1/responses/compact", &mut compact);
+        assert!(!compact.contains_key("stream_options"));
     }
 }

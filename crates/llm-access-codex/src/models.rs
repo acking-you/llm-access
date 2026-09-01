@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::{anyhow, Result};
+use llm_access_core::store::DEFAULT_CODEX_CLIENT_VERSION;
 use serde_json::{json, Value};
 
 use crate::{
@@ -16,7 +17,7 @@ use crate::{
 const GATEWAY_MODELS_OWNER: &str = "static-flow";
 const DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT: u64 = 95;
 // Pinned from openai/codex main at
-// 343074d4207d572809bd8cea15f4be1d09d98e0b.
+// c7c824dce4da186e5142af5d9a1587ae553efe46.
 const BUNDLED_CODEX_MODELS_JSON: &str = include_str!("../codex_models.json");
 static DEFAULT_PUBLIC_MODEL_CATALOG: LazyLock<Result<Value, String>> = LazyLock::new(|| {
     let catalog = serde_json::from_str(BUNDLED_CODEX_MODELS_JSON).map_err(|err| err.to_string())?;
@@ -403,7 +404,7 @@ pub fn normalize_public_model_catalog_value_for_client_version(
 
 /// Build the standalone service's default public model catalog.
 pub fn default_public_model_catalog_value() -> Result<Value> {
-    default_public_model_catalog_value_for_client_version("0.150.1")
+    default_public_model_catalog_value_for_client_version(DEFAULT_CODEX_CLIENT_VERSION)
 }
 
 /// Build the standalone service's public catalog for one effective client

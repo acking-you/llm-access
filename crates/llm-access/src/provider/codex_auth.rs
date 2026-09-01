@@ -8,7 +8,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use llm_access_codex::types::PreparedGatewayRequest;
+use llm_access_codex::{request::CodexHttpRequestBody, types::PreparedGatewayRequest};
 use llm_access_core::{provider::ProtocolFamily, store::AdminConfigStore};
 use serde_json::Value;
 
@@ -16,6 +16,20 @@ use super::{
     CodexAffinityRuntimeConfig, CodexAuthSnapshot, CodexDispatchRuntimeConfig,
     CodexTurnMetadataHeader, CodexUpstreamSessionHeaders, DEFAULT_WIRE_ORIGINATOR,
 };
+
+const CODEX_UPSTREAM_PASSTHROUGH_HEADERS: &[&str] = &[
+    "x-openai-subagent",
+    "x-codex-beta-features",
+    "x-codex-parent-thread-id",
+    "x-codex-window-id",
+    "x-openai-memgen-request",
+    "x-openai-internal-codex-residency",
+    "x-responsesapi-include-timing-metrics",
+    "x-oai-attestation",
+    "traceparent",
+    "tracestate",
+    "baggage",
+];
 
 pub fn normalized_codex_gateway_path(path: &str) -> Option<String> {
     if is_native_codex_path(path) {
@@ -275,19 +289,10 @@ pub(super) fn codex_websocket_upstream_headers(
     {
         insert("x-codex-turn-metadata", value);
     }
-    for name in [
-        "x-codex-beta-features",
-        "x-codex-turn-state",
-        "x-codex-parent-thread-id",
-        "x-codex-window-id",
-        "x-openai-subagent",
-        "x-openai-memgen-request",
-        "x-responsesapi-include-timing-metrics",
-        "x-oai-attestation",
-        "traceparent",
-        "tracestate",
-        "baggage",
-    ] {
+    if let Some(value) = header_value(request_headers, "x-codex-turn-state") {
+        insert("x-codex-turn-state", value);
+    }
+    for &name in CODEX_UPSTREAM_PASSTHROUGH_HEADERS {
         if let Some(value) = header_value(request_headers, name) {
             insert(name, value);
         }
@@ -402,6 +407,7 @@ pub fn add_codex_upstream_headers(
     mut upstream: reqwest::RequestBuilder,
     request_headers: &HeaderMap,
     prepared: &PreparedGatewayRequest,
+    wire_body: &CodexHttpRequestBody,
     auth: &CodexAuthSnapshot,
     codex_client_version: &str,
 ) -> reqwest::RequestBuilder {
@@ -436,10 +442,13 @@ pub fn add_codex_upstream_headers(
     if prepared.use_responses_lite {
         upstream = upstream.header("x-openai-internal-codex-responses-lite", "true");
     }
-    if !prepared.request_body.is_empty() {
+    if !wire_body.bytes.is_empty() {
         upstream = upstream
             .header(reqwest::header::CONTENT_TYPE, prepared.content_type.as_str())
-            .body(prepared.request_body.clone());
+            .body(wire_body.bytes.clone());
+        if let Some(content_encoding) = wire_body.content_encoding {
+            upstream = upstream.header(reqwest::header::CONTENT_ENCODING, content_encoding);
+        }
     }
     if let Some(client_request_id) = session_headers.client_request_id.as_deref() {
         upstream = upstream.header("x-client-request-id", client_request_id);
@@ -452,19 +461,10 @@ pub fn add_codex_upstream_headers(
     {
         upstream = upstream.header("x-codex-turn-metadata", turn_metadata);
     }
-    for header_name in [
-        "openai-beta",
-        "x-openai-subagent",
-        "x-codex-beta-features",
-        "x-codex-parent-thread-id",
-        "x-codex-window-id",
-        "x-openai-memgen-request",
-        "x-responsesapi-include-timing-metrics",
-        "x-oai-attestation",
-        "traceparent",
-        "tracestate",
-        "baggage",
-    ] {
+    if let Some(value) = header_value(request_headers, "openai-beta") {
+        upstream = upstream.header("openai-beta", value);
+    }
+    for &header_name in CODEX_UPSTREAM_PASSTHROUGH_HEADERS {
         if let Some(value) = header_value(request_headers, header_name) {
             upstream = upstream.header(header_name, value);
         }
@@ -515,6 +515,10 @@ mod tests {
                 .parse()
                 .expect("header value"),
         );
+        headers.insert(
+            "x-openai-internal-codex-residency",
+            "us".parse().expect("residency header value"),
+        );
         let prepared =
             llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
                 "/v1/chat/completions",
@@ -539,11 +543,14 @@ mod tests {
             installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
             is_fedramp_account: false,
         };
+        let wire_body = llm_access_codex::request::prepare_codex_http_request_body(&prepared)
+            .expect("Codex HTTP body should encode");
 
         let request = add_codex_upstream_headers(
             reqwest::Client::new().post("https://example.com/responses"),
             &headers,
             &prepared,
+            &wire_body,
             &auth,
             "0.144.1",
         )
@@ -551,6 +558,8 @@ mod tests {
         .expect("request should build");
 
         assert_eq!(request.headers()["version"], "0.144.1");
+        assert_eq!(request.headers()[reqwest::header::CONTENT_ENCODING], "zstd");
+        assert_eq!(request.headers()["x-openai-internal-codex-residency"], "us");
         assert_eq!(request.headers()["x-openai-internal-codex-responses-lite"], "true");
         assert_eq!(request.headers()["x-codex-routing-hint"], "model=gpt-5.6-luna;tier=priority");
         assert_eq!(
@@ -565,6 +574,11 @@ mod tests {
         .expect("turn metadata JSON");
         assert_eq!(turn_metadata["installation_id"], "f930da16-c89f-4d3c-b5d0-58b50f5d71e8");
         assert_eq!(turn_metadata["session_id"], "session-a");
+        let compressed = request
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .expect("request body bytes");
+        assert_eq!(compressed, wire_body.bytes.as_ref());
     }
 
     #[test]
@@ -593,11 +607,14 @@ mod tests {
             installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
             is_fedramp_account: false,
         };
+        let wire_body = llm_access_codex::request::prepare_codex_http_request_body(&prepared)
+            .expect("Codex HTTP body should encode");
 
         let request = add_codex_upstream_headers(
             reqwest::Client::new().post("https://example.com/responses"),
             &headers,
             &prepared,
+            &wire_body,
             &auth,
             "0.144.1",
         )
@@ -640,11 +657,14 @@ mod tests {
             installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
             is_fedramp_account: false,
         };
+        let wire_body = llm_access_codex::request::prepare_codex_http_request_body(&prepared)
+            .expect("Codex HTTP body should encode");
 
         let request = add_codex_upstream_headers(
             reqwest::Client::new().post("https://example.com/responses"),
             &headers,
             &prepared,
+            &wire_body,
             &auth,
             "0.144.1",
         )
@@ -767,6 +787,10 @@ mod tests {
                 .parse()
                 .expect("routing hint"),
         );
+        headers.insert(
+            "x-openai-internal-codex-residency",
+            "eu".parse().expect("residency header value"),
+        );
         let auth = CodexAuthSnapshot {
             access_token: "token".to_string(),
             account_id: Some("account".to_string()),
@@ -781,6 +805,12 @@ mod tests {
                 .get("x-codex-routing-hint")
                 .and_then(|value| value.to_str().ok()),
             Some("model=gpt-5.6-sol;tier=priority")
+        );
+        assert_eq!(
+            upstream
+                .get("x-openai-internal-codex-residency")
+                .and_then(|value| value.to_str().ok()),
+            Some("eu")
         );
     }
 }
