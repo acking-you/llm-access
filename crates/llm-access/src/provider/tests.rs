@@ -9159,8 +9159,8 @@ async fn codex_dispatch_fails_over_chat_stream_error_before_first_client_chunk()
 
     let route_store = Arc::new(StaticMultiCodexRouteStore {
         codex_routes: vec![
-            codex_route_for_account("codex-a", "upstream-token-a"),
-            codex_route_for_account("codex-b", "upstream-token-b"),
+            codex_route_with_default_environment("codex-a", "upstream-token-a", "stream-route-a"),
+            codex_route_with_default_environment("codex-b", "upstream-token-b", "stream-route-b"),
         ],
         kiro_route: static_kiro_route(),
     });
@@ -9171,7 +9171,7 @@ async fn codex_dispatch_fails_over_chat_stream_error_before_first_client_chunk()
         Request::builder()
             .method("POST")
             .uri("/v1/chat/completions")
-            .header(header::AUTHORIZATION, "Bearer codex-secret")
+            .header(header::AUTHORIZATION, "Bearer codex-logging-secret")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 r#"{
@@ -9204,6 +9204,11 @@ async fn codex_dispatch_fails_over_chat_stream_error_before_first_client_chunk()
         "Bearer upstream-token-a".to_string(),
         "Bearer upstream-token-b".to_string(),
     ]);
+    let final_upstream_body = requests
+        .last()
+        .expect("successful upstream request")
+        .body
+        .clone();
     drop(requests);
 
     wait_for_usage_event_count(store.as_ref(), 1).await;
@@ -9212,6 +9217,18 @@ async fn codex_dispatch_fails_over_chat_stream_error_before_first_client_chunk()
     assert_eq!(events[0].status_code, 200);
     assert_eq!(events[0].quota_failover_count, 1);
     assert_eq!(events[0].account_name.as_deref(), Some("codex-b"));
+    let recorded_upstream_body: serde_json::Value = serde_json::from_str(
+        events[0]
+            .upstream_request_body_json
+            .as_deref()
+            .expect("recorded upstream request body"),
+    )
+    .expect("valid recorded upstream request JSON");
+    assert_eq!(recorded_upstream_body, final_upstream_body);
+    let contexts = codex_environment_context_texts(&recorded_upstream_body);
+    assert_eq!(contexts.len(), 1);
+    assert!(contexts[0].contains("<cwd>/workspace/stream-route-b</cwd>"));
+    assert!(!contexts[0].contains("stream-route-a"));
 }
 
 #[tokio::test]
@@ -11445,7 +11462,7 @@ async fn codex_dispatch_records_full_request_bodies_when_key_logging_is_enabled(
     let captured = Arc::new(CapturedCodexUpstream::default());
     let app = Router::new()
         .route("/v1/responses", post(fake_codex_responses))
-        .with_state(captured);
+        .with_state(captured.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind fake upstream");
@@ -11458,7 +11475,12 @@ async fn codex_dispatch_records_full_request_bodies_when_key_logging_is_enabled(
     std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream_base);
 
     let store = Arc::new(RecordingControlStore::default());
-    let state = super::ProviderState::new(store.clone(), static_codex_route_store());
+    let environment = CodexDefaultEnvironment::virtual_workspace("usage-capture-route", "UTC")
+        .expect("valid route environment");
+    let state = super::ProviderState::new(
+        store.clone(),
+        codex_route_store_with_default_environment(environment),
+    );
     let response = super::provider_entry(
         state,
         Request::builder()
@@ -11499,7 +11521,12 @@ async fn codex_dispatch_records_full_request_bodies_when_key_logging_is_enabled(
             .expect("upstream request body"),
     )
     .expect("valid upstream request JSON");
-    assert_eq!(upstream["input"][0]["content"][0]["text"], "capture me");
+    let requests = captured.requests.lock().expect("captured requests");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(upstream, requests[0].body);
+    let contexts = codex_environment_context_texts(&upstream);
+    assert_eq!(contexts.len(), 1);
+    assert!(contexts[0].contains("<cwd>/workspace/usage-capture-route</cwd>"));
     assert_eq!(event.full_request_json, event.client_request_body_json);
 }
 

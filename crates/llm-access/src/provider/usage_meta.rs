@@ -510,7 +510,11 @@ pub fn capture_codex_prepared_request_json(
     if meta.client_request_body_json.is_none() {
         meta.client_request_body_json = Some(prepared.client_request_body_or_upstream().clone());
     }
-    if meta.upstream_request_body_json.is_none() {
+    // The latest non-empty attempt wins. This is important for account-specific
+    // rewrites (including environment context) and stream preflight failover.
+    // A later call with the memory-trimmed streaming placeholder must not erase
+    // the body captured immediately before streaming began.
+    if !prepared.request_body.is_empty() {
         meta.upstream_request_body_json = Some(prepared.request_body.clone());
     }
 }

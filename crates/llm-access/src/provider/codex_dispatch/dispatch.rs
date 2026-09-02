@@ -318,9 +318,6 @@ pub async fn dispatch_codex_proxy(
         prepared.upstream_session_id = Some(context.source_session_id.clone());
     }
     usage_meta.last_message_content = prepared.last_message_content.clone();
-    if key.codex_full_request_logging_enabled {
-        capture_codex_dispatch_request_json(&mut usage_meta, &body, &prepared);
-    }
     let mut limit_ids_by_account =
         resolved_codex_limit_ids_by_account(codex_account_cooldowns.as_ref(), &routes, &prepared);
     if let Some(limit_id) = single_resolved_limit_id(&routes, &limit_ids_by_account) {
