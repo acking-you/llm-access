@@ -15,7 +15,6 @@ use axum::{
     routing::{get, post},
 };
 use http_body_util::{BodyExt, StreamBody};
-use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -180,22 +179,12 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         .extensions()
         .get::<crate::provider::ManagedCursorContext>()
         .cloned();
-    let body_bytes = match axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024).await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                format!("Invalid JSON: {err}"),
-            );
-        },
+    let prepared_json = match read_json_request(req).await {
+        Ok(prepared) => prepared,
+        Err(response) => return *response,
     };
-    let value: Value = match serde_json::from_slice(&body_bytes) {
-        Ok(value) => value,
-        Err(_) => {
-            return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", "Invalid JSON");
-        },
-    };
+    let body_bytes = prepared_json.bytes;
+    let value = prepared_json.value;
     let Some(model) = crate::openai::responses_model(&value) else {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -622,20 +611,15 @@ async fn dispatch_request(
     }
     let request_guard = RequestMonitorGuard::new(state.monitor.clone(), req_id.clone());
     let now = current_millis();
-    let body_bytes = match axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024).await {
-        Ok(bytes) => bytes,
-        Err(err) => {
+    let prepared_json = match read_json_request(req).await {
+        Ok(prepared) => prepared,
+        Err(response) => {
             start_request_monitor(
                 state.monitor.as_ref(),
                 &req_id,
                 header_session_id.clone(),
                 endpoint,
                 managed_cursor.as_ref(),
-            );
-            let response = json_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                format!("Invalid JSON: {err}"),
             );
             log_request_completed(&log, RequestLogContext {
                 req_id: &req_id,
@@ -654,7 +638,7 @@ async fn dispatch_request(
                     count_tokens,
                     started_at,
                 },
-                response,
+                *response,
             )
             .await;
             monitor_failed(
@@ -669,10 +653,14 @@ async fn dispatch_request(
             return response;
         },
     };
-
-    let mut body: MessagesRequest = match parse_json_body(&body_bytes) {
+    let mut body: MessagesRequest = match serde_json::from_value(prepared_json.value) {
         Ok(body) => body,
-        Err(response) => {
+        Err(error) => {
+            let response = Box::new(json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("Invalid JSON: {error}"),
+            ));
             start_request_monitor(
                 state.monitor.as_ref(),
                 &req_id,
@@ -1554,24 +1542,35 @@ fn redacted_query(uri: &http::Uri) -> Value {
     Value::Object(out)
 }
 
-fn parse_json_body<T>(body: &[u8]) -> Result<T, Box<Response>>
-where
-    T: DeserializeOwned,
-{
-    if body.is_empty() {
-        return Err(Box::new(json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "Invalid JSON: empty body",
-        )));
+async fn read_json_request(
+    request: Request<Body>,
+) -> Result<crate::provider::PreparedJsonRequest, Box<Response>> {
+    if let Some(prepared) = request
+        .extensions()
+        .get::<crate::provider::PreparedJsonRequest>()
+        .cloned()
+    {
+        return Ok(prepared);
     }
-
-    serde_json::from_slice::<T>(body).map_err(|err| {
+    let bytes = axum::body::to_bytes(request.into_body(), 64 * 1024 * 1024)
+        .await
+        .map_err(|error| {
+            Box::new(json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("Invalid JSON: {error}"),
+            ))
+        })?;
+    let value = serde_json::from_slice(&bytes).map_err(|error| {
         Box::new(json_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            format!("Invalid JSON: {err}"),
+            format!("Invalid JSON: {error}"),
         ))
+    })?;
+    Ok(crate::provider::PreparedJsonRequest {
+        bytes,
+        value,
     })
 }
 
@@ -2208,7 +2207,8 @@ mod tests {
     async fn wrap_anthropic_rate_limit_sse_becomes_http_429() {
         let sse = concat!(
             "event: message_start\n",
-            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"cursor-grok-4.5-high-fast\"}}\n\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":",
+            "\"cursor-grok-4.5-high-fast\"}}\n\n",
             "event: error\n",
             "data: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"\
              Connect error 429: ERROR_RATE_LIMITED: You have an unpaid invoice — pay your \
@@ -2290,7 +2290,8 @@ mod tests {
     async fn wrap_anthropic_geo_sse_becomes_http_403() {
         let sse = concat!(
             "event: message_start\n",
-            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"cursor-grok-4.5-high-fast\"}}\n\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":",
+            "\"cursor-grok-4.5-high-fast\"}}\n\n",
             "event: error\n",
             "data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Connect \
              error 502: This model is not available in your country or region [internal]\"}}\n\n",
@@ -2454,7 +2455,8 @@ mod tests {
     async fn wrap_anthropic_live_open_timeout_sse_becomes_http_409() {
         let sse = concat!(
             "event: message_start\n",
-            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"cursor-grok-4.5-high-fast\"}}\n\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":",
+            "\"cursor-grok-4.5-high-fast\"}}\n\n",
             "event: error\n",
             "data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Cursor \
              error 504: Cursor live open timed out after 20s\"}}\n\n",

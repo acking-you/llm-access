@@ -4729,6 +4729,7 @@ dependencies = [
  "eventsource-stream",
  "http",
  "llm-access-core",
+ "llm-access-support",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -4837,6 +4838,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tracing",
  "url",
  "uuid",
 ]
@@ -4853,6 +4855,7 @@ dependencies = [
  "flate2",
  "hex",
  "llm-access-core",
+ "llm-access-support",
  "lru",
  "parking_lot",
  "rusqlite",
@@ -4911,6 +4914,8 @@ name = "llm-access-support"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
+ "http",
  "lettre",
  "llm-access-core",
  "pulldown-cmark",

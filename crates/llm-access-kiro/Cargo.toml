@@ -16,6 +16,7 @@ crc = "3.3"
 flate2 = "1.1"
 hex = "0.4"
 llm-access-core = { path = "../llm-access-core" }
+llm-access-support = { path = "../llm-access-support" }
 lru = { workspace = true }
 parking_lot = "0.12"
 rusqlite = { version = "0.40", features = ["bundled"] }

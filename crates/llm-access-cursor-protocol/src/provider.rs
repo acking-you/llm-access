@@ -10,6 +10,17 @@ use llm_access_core::store::{CursorUpstream, ProviderProxyConfig};
 
 use crate::{anthropic::schema::MessagesRequest, monitor::MonitorHandle, traffic::TrafficCapture};
 
+/// JSON body already buffered and validated by the shared llm-access policy
+/// boundary. Protocol handlers reuse it instead of reading and parsing the
+/// reconstructed Axum body a second time.
+#[derive(Debug, Clone)]
+pub struct PreparedJsonRequest {
+    /// Exact validated request bytes used for logging and upstream conversion.
+    pub bytes: bytes::Bytes,
+    /// Parsed JSON used by moderation and protocol dispatch.
+    pub value: serde_json::Value,
+}
+
 #[async_trait]
 pub trait Provider: Send + Sync {
     fn name(&self) -> &'static str;

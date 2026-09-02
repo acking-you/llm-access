@@ -26,8 +26,3 @@ pub fn state_dir() -> PathBuf {
     });
     Path::new(&base).join(APP_DIR)
 }
-
-/// Structured protocol log path.
-pub fn log_file() -> PathBuf {
-    state_dir().join("proxy.log")
-}

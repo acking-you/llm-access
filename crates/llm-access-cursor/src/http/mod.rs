@@ -10,7 +10,7 @@ use std::{
 use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{Request, State},
-    http::{header, HeaderMap},
+    http::HeaderMap,
     middleware::{from_fn_with_state, Next},
     response::{IntoResponse, Response},
     Router,
@@ -32,8 +32,12 @@ use llm_access_core::{
 use llm_access_cursor_protocol::{
     provider::{
         CursorRequestLease, ManagedCursorContext, ManagedRequestMetadata, ManagedRouteMetadata,
+        PreparedJsonRequest,
     },
     registry::Registry,
+};
+use llm_access_support::provider_auth::{
+    authenticate_provider_request, ProviderAccessRequirement, ProviderAuthError,
 };
 
 use crate::{account_pool::SharedCursorAccountPool, error::CursorGatewayError, AppState};
@@ -59,30 +63,16 @@ async fn shared_policy_gate(
         return next.run(request).await;
     }
 
-    let secret = match presented_secret(request.headers()) {
-        Some(secret) => secret.to_string(),
-        None => {
-            return CursorGatewayError::authentication("missing bearer token").into_response();
-        },
-    };
-    let key = match state
-        .control_store
-        .authenticate_bearer_secret(&secret)
-        .await
+    let key = match authenticate_provider_request(
+        state.control_store.as_ref(),
+        request.headers(),
+        cursor_access_requirement(),
+    )
+    .await
     {
-        Ok(Some(key)) => key,
-        Ok(None) => {
-            return CursorGatewayError::authentication("invalid bearer token").into_response();
-        },
-        Err(error) => {
-            tracing::error!(%error, "Cursor key authentication failed");
-            return CursorGatewayError::unavailable("authentication backend unavailable")
-                .into_response();
-        },
+        Ok(authenticated) => authenticated.key,
+        Err(error) => return auth_error(error).into_response(),
     };
-    if let Err(error) = validate_key(&key) {
-        return error.into_response();
-    }
     if request.uri().path() == "/v1/models" {
         return next.run(request).await;
     }
@@ -192,35 +182,42 @@ async fn prepare_request(
             return Err(CursorGatewayError::permission(moderation_blocked_message(&review_id)));
         },
     }
-    Ok((Request::from_parts(parts, Body::from(bytes)), context))
+    let mut request = Request::from_parts(parts, Body::from(bytes.clone()));
+    request.extensions_mut().insert(PreparedJsonRequest {
+        bytes,
+        value,
+    });
+    Ok((request, context))
 }
 
-fn validate_key(key: &AuthenticatedKey) -> Result<(), CursorGatewayError> {
-    if key.status != "active" {
-        return Err(CursorGatewayError::permission("llm key is not active"));
+fn cursor_access_requirement() -> ProviderAccessRequirement {
+    ProviderAccessRequirement {
+        provider_type: Some(ProviderType::Cursor),
+        protocol_family: Some(ProtocolFamily::Anthropic),
+        allow_x_api_key: true,
     }
-    if ProviderType::from_storage_str(&key.provider_type) != Some(ProviderType::Cursor)
-        || ProtocolFamily::from_storage_str(&key.protocol_family) != Some(ProtocolFamily::Anthropic)
-    {
-        return Err(CursorGatewayError::permission(
-            "llm key does not match the Cursor Anthropic route",
-        ));
-    }
-    if key.remaining_billable() <= 0 {
-        return Err(CursorGatewayError::rate_limited("key quota exhausted", 60));
-    }
-    Ok(())
 }
 
-fn presented_secret(headers: &HeaderMap) -> Option<&str> {
-    header_value(headers, "x-api-key").or_else(|| {
-        let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-        let (scheme, token) = value.split_once(' ')?;
-        scheme
-            .eq_ignore_ascii_case("bearer")
-            .then_some(token.trim())
-            .filter(|token| !token.is_empty())
-    })
+fn auth_error(error: ProviderAuthError) -> CursorGatewayError {
+    match error {
+        ProviderAuthError::MissingSecret => {
+            CursorGatewayError::authentication("missing bearer token")
+        },
+        ProviderAuthError::InvalidSecret => {
+            CursorGatewayError::authentication("invalid bearer token")
+        },
+        ProviderAuthError::InactiveKey => CursorGatewayError::permission("llm key is not active"),
+        ProviderAuthError::RouteMismatch => {
+            CursorGatewayError::permission("llm key does not match the Cursor Anthropic route")
+        },
+        ProviderAuthError::QuotaExhausted {
+            ..
+        } => CursorGatewayError::rate_limited("key quota exhausted", 60),
+        ProviderAuthError::Backend(error) => {
+            tracing::error!(%error, "Cursor key authentication failed");
+            CursorGatewayError::unavailable("authentication backend unavailable")
+        },
+    }
 }
 
 fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -298,8 +295,9 @@ impl HttpBody for ContextBody {
 #[cfg(test)]
 mod tests {
     use llm_access_core::store::AuthenticatedKey;
+    use llm_access_support::provider_auth::validate_provider_key;
 
-    use super::validate_key;
+    use super::cursor_access_requirement;
 
     #[test]
     fn rejects_non_cursor_keys() {
@@ -315,6 +313,6 @@ mod tests {
             codex_full_request_logging_enabled: false,
             kiro_thinking_guard_enabled: false,
         };
-        assert!(validate_key(&key).is_err());
+        assert!(validate_provider_key(&key, cursor_access_requirement()).is_err());
     }
 }

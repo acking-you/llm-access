@@ -36,3 +36,33 @@ The process exposes `/v1/messages`, `/v1/messages/count_tokens`,
 `/v1/responses`, and `/v1/models`. The production Caddy integration publishes
 these under `/api/cursor-gateway/v1/*` and strips the gateway prefix before
 forwarding to the loopback listener.
+
+## Shared request and stream primitives
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Gate as shared policy gate
+    participant Adapter as Cursor/Grok adapter
+    participant Upstream
+    Client->>Gate: headers + JSON body
+    Gate->>Gate: shared credential/status/route/quota validation
+    Gate->>Gate: parse once + moderation
+    Gate->>Adapter: PreparedJsonRequest
+    Adapter->>Upstream: provider-specific wire request
+    Upstream-->>Adapter: Connect frames or Responses SSE
+    Adapter->>Adapter: shared bounded SSE decoder/encoder
+    Adapter-->>Client: Anthropic or Responses SSE
+```
+
+`llm-access-support` owns the provider-neutral pieces used by the primary
+Codex/Kiro service and this process: credential parsing and key authorization,
+proxy application, and bounded SSE framing. The Cursor boundary stores the
+already validated bytes and JSON value in a request extension, so its protocol
+router does not buffer and parse the same client body again. Protocol-specific
+event reduction, retry classification, Cursor live-run state, and Grok OAuth
+remain in `llm-access-cursor-protocol` because their semantics are not shared.
+
+Protocol logs use the same `tracing` subscriber, hourly rotation, and retention
+as the other llm-access binaries. The imported standalone `proxy.log` writer
+and its separate rotation/configuration knobs have been removed.

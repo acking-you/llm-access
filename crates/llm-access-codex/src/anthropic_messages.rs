@@ -1180,8 +1180,7 @@ pub fn convert_json_response_to_anthropic_message(
 }
 
 fn encode_named_json_sse_chunk(event_name: &str, value: &Value) -> Bytes {
-    let body = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
-    Bytes::from(format!("event: {event_name}\ndata: {body}\n\n"))
+    llm_access_support::sse::encode_json_sse(event_name, value)
 }
 
 fn stream_event_response_id(value: &Value) -> String {

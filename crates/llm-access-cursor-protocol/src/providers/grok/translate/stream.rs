@@ -1,93 +1,11 @@
+pub use llm_access_support::sse::SseDecoder;
+
 use super::reducer::{Reducer, ReducerEvent};
-use crate::anthropic::sse::{SseEvent, encode_sse_event};
+#[cfg(test)]
+use crate::anthropic::sse::SseEvent;
+use crate::anthropic::sse::encode_sse_event;
 
 pub const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
-
-#[derive(Default)]
-pub struct SseDecoder {
-    frame: Vec<u8>,
-    line_start: usize,
-    skip_lf: bool,
-}
-
-impl SseDecoder {
-    pub fn push(&mut self, input: &[u8]) -> anyhow::Result<Vec<SseEvent>> {
-        let mut events = Vec::new();
-        for &byte in input {
-            if self.skip_lf {
-                self.skip_lf = false;
-                if byte == b'\n' {
-                    continue;
-                }
-            }
-            match byte {
-                b'\n' => self.end_line(&mut events)?,
-                b'\r' => {
-                    self.end_line(&mut events)?;
-                    self.skip_lf = true;
-                }
-                _ => self.push_byte(byte)?,
-            }
-        }
-        Ok(events)
-    }
-
-    pub fn finish(&mut self) -> anyhow::Result<()> {
-        if self.frame.is_empty() {
-            Ok(())
-        } else {
-            anyhow::bail!("Grok SSE stream ended with an incomplete frame")
-        }
-    }
-
-    fn push_byte(&mut self, byte: u8) -> anyhow::Result<()> {
-        if self.frame.len() >= MAX_SSE_FRAME_BYTES {
-            anyhow::bail!("Grok SSE frame exceeds the size limit");
-        }
-        self.frame.push(byte);
-        Ok(())
-    }
-
-    fn end_line(&mut self, events: &mut Vec<SseEvent>) -> anyhow::Result<()> {
-        if self.frame.len() == self.line_start {
-            if !self.frame.is_empty() {
-                events.push(parse_frame(&self.frame)?);
-            }
-            self.frame.clear();
-            self.line_start = 0;
-            return Ok(());
-        }
-        self.push_byte(b'\n')?;
-        self.line_start = self.frame.len();
-        Ok(())
-    }
-}
-
-fn parse_frame(frame: &[u8]) -> anyhow::Result<SseEvent> {
-    let frame = std::str::from_utf8(frame)
-        .map_err(|_| anyhow::anyhow!("Grok SSE frame contains invalid UTF-8"))?;
-    let mut event = None;
-    let mut data = Vec::new();
-    for line in frame.lines() {
-        if line.starts_with(':') {
-            continue;
-        }
-        let (field, value) = line.split_once(':').unwrap_or((line, ""));
-        let value = value.strip_prefix(' ').unwrap_or(value);
-        match field {
-            "event" => event = Some(value.to_owned()),
-            "data" => data.push(value),
-            _ => {}
-        }
-    }
-    if data.is_empty() {
-        anyhow::bail!("Grok SSE frame lacks data")
-    }
-    Ok(SseEvent {
-        event,
-        data: data.join("\n"),
-    })
-}
 
 pub struct StreamTranslator {
     message_id: String,
@@ -121,7 +39,7 @@ impl LiveStreamTranslator {
         Ok(out)
     }
 
-    pub fn finish(mut self) -> anyhow::Result<()> {
+    pub fn finish(self) -> anyhow::Result<()> {
         self.decoder.finish()?;
         if !self.reducer.finished() {
             anyhow::bail!("Grok stream ended without completion");
@@ -301,7 +219,7 @@ fn render(out: &mut Vec<u8>, event: ReducerEvent) {
                 "content_block_stop",
                 serde_json::json!({"type":"content_block_stop","index":result_index}),
             );
-        }
+        },
         ReducerEvent::Citation(i, annotation) => {
             let citation = serde_json::json!({
                 "type":"web_search_result_location",
@@ -314,7 +232,7 @@ fn render(out: &mut Vec<u8>, event: ReducerEvent) {
                 "content_block_delta",
                 serde_json::json!({"type":"content_block_delta","index":i,"delta":{"type":"citations_delta","citation":citation}}),
             );
-        }
+        },
         ReducerEvent::Finish {
             stop_reason,
             output_tokens,
@@ -328,12 +246,8 @@ fn render(out: &mut Vec<u8>, event: ReducerEvent) {
                 "message_delta",
                 serde_json::json!({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":null},"usage":{"output_tokens":output_tokens,"server_tool_use":{"web_search_requests":hosted_search_requests,"x_search_requests":x_search_requests}}}),
             );
-            emit(
-                out,
-                "message_stop",
-                serde_json::json!({"type":"message_stop"}),
-            );
-        }
+            emit(out, "message_stop", serde_json::json!({"type":"message_stop"}));
+        },
     }
 }
 
@@ -349,7 +263,7 @@ mod tests {
             data: "first\nsecond".into(),
         }];
         for split in 0..=input.len() {
-            let mut decoder = SseDecoder::default();
+            let mut decoder = SseDecoder::new(MAX_SSE_FRAME_BYTES);
             let mut events = decoder.push(&input[..split]).unwrap();
             events.extend(decoder.push(&input[split..]).unwrap());
             decoder.finish().unwrap();
@@ -360,17 +274,17 @@ mod tests {
     #[test]
     fn decoder_requires_terminated_valid_frames_and_bounds_them() {
         assert!(SseDecoder::default().push(b"data: \xff\n\n").is_err());
-        let mut decoder = SseDecoder::default();
+        let mut decoder = SseDecoder::new(MAX_SSE_FRAME_BYTES);
         decoder.push(b"data: incomplete").unwrap();
         assert!(decoder.finish().is_err());
-        let mut decoder = SseDecoder::default();
+        let mut decoder = SseDecoder::new(MAX_SSE_FRAME_BYTES);
         let exact = vec![b'x'; MAX_SSE_FRAME_BYTES - b"data: \n".len()];
         assert!(decoder.push(b"data: ").is_ok());
         assert!(decoder.push(&exact).is_ok());
         let events = decoder.push(b"\n\n").unwrap();
         assert_eq!(events[0].data.len(), exact.len());
         decoder.finish().unwrap();
-        let mut decoder = SseDecoder::default();
+        let mut decoder = SseDecoder::new(MAX_SSE_FRAME_BYTES);
         assert!(decoder.push(b"data: ").is_ok());
         assert!(decoder.push(&vec![b'x'; exact.len() + 1]).is_ok());
         assert!(decoder.push(b"\n").is_err());

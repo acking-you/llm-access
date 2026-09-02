@@ -1,7 +1,4 @@
-use std::{
-    io::Write,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use bytes::Bytes;
@@ -966,8 +963,8 @@ impl CursorHttpClient {
         heartbeat_task.abort();
         drop(tx);
 
-        // Always emit debug when requested, including error paths, and retain
-        // it in proxy.log + cursor-debug.log when stderr is unavailable.
+        // Always emit structured debug details when requested, including on
+        // error paths. The process-wide tracing runtime owns persistence.
         let model_id = resolved.model_id.as_str();
         let body_len = body_bytes.len();
         let elapsed_ms = started.elapsed().as_millis();
@@ -1108,7 +1105,7 @@ impl CursorHttpClient {
     }
 }
 
-/// When `CCP_CURSOR_DEBUG` is set, write to durable logs and try stderr too.
+/// Emit structured wire diagnostics when `CCP_CURSOR_DEBUG` is set.
 fn cursor_debug_log(summary: &str, body: &[u8]) {
     if std::env::var_os("CCP_CURSOR_DEBUG").is_none() {
         return;
@@ -1119,27 +1116,11 @@ fn cursor_debug_log(summary: &str, body: &[u8]) {
         .map(|b| format!("{b:02x}"))
         .collect::<Vec<_>>()
         .join(" ");
-    let line = format!("[cursor-debug] {summary} hex80={preview}");
-
-    // 1) Structured proxy.log (always visible under ~/.local/state/...)
     let mut fields = serde_json::Map::new();
     fields.insert("summary".into(), json!(summary));
     fields.insert("body_len".into(), json!(body.len()));
     fields.insert("hex80".into(), json!(preview));
     create_logger("cursor").info("cursor_debug", Some(fields));
-
-    // 2) Dedicated plain-text log next to proxy.log
-    let path = paths::state_dir().join("cursor-debug.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        let _ = writeln!(f, "{line}");
-    }
-
-    // 3) Best-effort stderr for interactive diagnostics.
-    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {

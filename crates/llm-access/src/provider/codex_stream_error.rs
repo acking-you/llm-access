@@ -117,11 +117,11 @@ fn stream_error_object(
 }
 
 fn encode_sse_event(event: &str, payload: &Value) -> Bytes {
-    Bytes::from(format!("event: {event}\ndata: {}\n\n", encode_json(payload)))
+    llm_access_support::sse::encode_sse(Some(event), &encode_json(payload))
 }
 
 fn encode_sse_data(data: &str) -> Bytes {
-    Bytes::from(format!("data: {data}\n\n"))
+    llm_access_support::sse::encode_sse(None, data)
 }
 
 fn encode_json(value: &Value) -> String {

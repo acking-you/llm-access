@@ -21,20 +21,6 @@ fn parse_env_bool(raw: &str) -> bool {
     matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
-/// Whether verbose protocol logs are enabled.
-pub fn log_verbose() -> bool {
-    std::env::var("CCP_LOG_VERBOSE")
-        .ok()
-        .is_some_and(|value| parse_env_bool(&value))
-}
-
-/// Whether non-error protocol logs should also be copied to stderr.
-pub fn log_stderr() -> bool {
-    std::env::var("CCP_LOG_STDERR")
-        .ok()
-        .is_some_and(|value| parse_env_bool(&value))
-}
-
 /// Grok's OpenAI-compatible data-plane endpoint.
 pub fn grok_base_url() -> String {
     non_empty_env("CCP_GROK_BASE_URL").unwrap_or_else(|| DEFAULT_GROK_BASE_URL.to_string())

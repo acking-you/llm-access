@@ -59,10 +59,7 @@ use super::{
     codex_environment::apply_route_default_environment,
     codex_sse::{missing_codex_usage, record_codex_usage},
     codex_upstream_error::classify_codex_sse_event_failure,
-    entry::{
-        is_active_key, is_quota_exhausted, key_matches_route, presented_secret,
-        quota_exhausted_response,
-    },
+    entry::{auth_error_response, authenticate_request},
     limiter::{codex_key_limit_message, codex_key_limit_response, try_acquire_key_permit},
     route_selection::{
         hydrate_codex_route_for_dispatch, select_codex_route_with_account_permit,
@@ -138,29 +135,13 @@ pub async fn codex_websocket_entry(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    let Some(secret) = presented_secret(&headers, uri.path()).map(str::to_owned) else {
-        return (StatusCode::UNAUTHORIZED, "missing bearer token").into_response();
-    };
-    let key = match state.authenticate_bearer_secret(&secret).await {
-        Ok(Some(key)) => key,
-        Ok(None) => return (StatusCode::UNAUTHORIZED, "invalid bearer token").into_response(),
-        Err(err) if llm_access_store::postgres::is_dispatch_cache_not_ready(&err) => {
-            return super::errors::dispatch_cache_not_ready_response(uri.path());
-        },
-        Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "authentication backend error")
-                .into_response();
-        },
-    };
-    if !is_active_key(&key) {
-        return (StatusCode::FORBIDDEN, "llm key is not active").into_response();
-    }
-    if !key_matches_route(&key, uri.path()) {
-        return (StatusCode::FORBIDDEN, "llm key does not match provider route").into_response();
-    }
-    if is_quota_exhausted(&key) {
-        return quota_exhausted_response(&key);
-    }
+    let authenticated =
+        match authenticate_request(state.control_store.as_ref(), &headers, uri.path()).await {
+            Ok(authenticated) => authenticated,
+            Err(error) => return auth_error_response(error, uri.path()),
+        };
+    let key = authenticated.key;
+    let secret = authenticated.secret;
     let Some(upstream_path) = normalized_websocket_path(uri.path()) else {
         return (StatusCode::NOT_FOUND, "unsupported codex websocket endpoint").into_response();
     };
