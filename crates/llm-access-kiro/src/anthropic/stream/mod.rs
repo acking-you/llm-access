@@ -20,7 +20,10 @@ mod sse_event;
 mod state;
 mod usage;
 
-pub use context::{BufferedStreamContext, KiroRuntimeFailure, StreamContext};
+pub use context::{
+    BufferedStreamContext, KiroRuntimeFailure, KiroRuntimeFailureClass, KiroRuntimeFailureSource,
+    StreamContext,
+};
 pub use inline_thinking::{build_inline_thinking_content_blocks, find_real_thinking_start_tag};
 pub use sse_event::SseEvent;
 pub use state::SseStateManager;

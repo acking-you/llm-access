@@ -23,7 +23,7 @@ use llm_access_kiro::{
             normalize_request, validate_messages_request, ConversionError, KiroRequestProfile,
             NormalizedRequest, SessionIdSource,
         },
-        stream::anthropic_usage_json,
+        stream::{anthropic_usage_json, KiroRuntimeFailure},
         types::{MessagesRequest, SystemMessage},
         websearch::{self, McpResponse},
     },
@@ -55,11 +55,15 @@ use super::{
         rebrand_kiro_for_user, KiroRouteFailure, KiroRouteFailureKind,
         AWS_BEDROCK_ALL_ACCOUNTS_COOLING_DOWN_MESSAGE, AWS_BEDROCK_ROUTE_SELECTION_FAILED_MESSAGE,
     },
+    kiro_error_disposition::{
+        capture_kiro_runtime_failure_diagnostic, kiro_error_disposition,
+        kiro_runtime_failure_message, KiroErrorDisposition, KiroRetryAction,
+    },
     kiro_media::{resolve_kiro_remote_media_sources, strip_kiro_remote_media_sources},
     kiro_model::{
-        apply_kiro_model_mapping, build_kiro_cache_context, kiro_affinity_session_id,
-        override_kiro_thinking_from_model_name, remember_kiro_session_affinity,
-        resolve_kiro_request_session,
+        apply_kiro_model_mapping, build_kiro_cache_context, decode_kiro_events_from_bytes,
+        kiro_affinity_session_id, override_kiro_thinking_from_model_name,
+        remember_kiro_session_affinity, resolve_kiro_request_session,
     },
     kiro_protocol::{
         add_kiro_mcp_headers, add_kiro_upstream_headers, normalized_kiro_messages_path,
@@ -99,6 +103,11 @@ use crate::{
 
 const KIRO_SAME_ACCOUNT_MAX_ATTEMPTS: usize = 3;
 const KIRO_FIRST_EVENT_IDLE_MAX_RETRIES: usize = 1;
+
+enum PreparedKiroMessagesResponse {
+    Stream(KiroPeekedStream),
+    NonStream(reqwest::Response),
+}
 
 #[derive(Debug)]
 struct KiroUpstreamHeadersTimeout {
@@ -1339,124 +1348,105 @@ pub async fn dispatch_kiro_proxy(
                 kiro_upstream_error_response(upstream_status, &content_type, bytes)
             });
         }
-        if payload.stream {
-            let stream_response = match prepare_kiro_stream_response_for_route(
-                response,
-                &route,
-                KiroStreamPrepareContext {
-                    route_store: route_store.as_ref(),
-                    rpm_limiter: rpm_limiter.as_ref(),
-                    upstream_url: &upstream_url,
-                    request_body: &request_body,
-                    usage_meta: &mut usage_meta,
-                    model: &effective_model,
-                    request_input_tokens,
-                    empty_response_retry_enabled: capabilities.empty_response_retry_enabled,
-                },
-            )
-            .await
-            {
-                Ok(stream_response) => stream_response,
-                Err(failure) => {
-                    if should_failover_after_kiro_route_failure(
-                        &failure,
-                        &route,
-                        &routes,
-                        &mut failed_accounts,
-                        route_store.as_ref(),
-                        &kiro_request_scheduler,
-                    )
-                    .await
-                    {
-                        usage_meta.mark_failover();
-                        continue;
-                    }
-                    let status = failure.status;
-                    capture_client_request_body_json(&mut usage_meta, &body);
-                    capture_upstream_request_body_json(&mut usage_meta, &request_body);
-                    capture_error_bytes(&mut usage_meta, &failure.body);
-                    usage_meta.mark_stream_finish();
-                    let usage = build_kiro_usage_summary(
-                        &effective_model,
-                        KiroUsageInputs {
-                            request_input_tokens,
-                            context_input_tokens: None,
-                            context_usage_min_request_tokens: route
-                                .context_usage_min_request_tokens,
-                            output_tokens: 0,
-                            credit_usage: None,
-                            credit_usage_missing: true,
-                            cache_estimation_enabled: false,
-                            upstream_token_usage: None,
-                        },
-                        &cache_ctx,
-                    );
-                    if let Err(err) = record_kiro_usage(KiroUsageRecord {
-                        control_store: control_store.as_ref(),
-                        key: &key,
-                        route: &route,
-                        endpoint: public_path,
-                        model: &effective_model,
-                        status,
-                        usage,
-                        cache_ctx: &cache_ctx,
-                        meta: &usage_meta,
-                    })
-                    .await
-                    {
-                        tracing::error!(
-                            error = %err,
-                            "Failed to record gateway usage for buffered stream failure"
-                        );
-                        return kiro_json_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "api_error",
-                            "failed to record usage",
-                        );
-                    }
-                    return failure.into_response();
-                },
-            };
-            let affinity_update =
-                affinity_session_id
-                    .clone()
-                    .map(|session_id| KiroResponseAffinityUpdate {
-                        affinity: Arc::clone(&kiro_session_affinity),
-                        session_id,
-                    });
-            let response_ctx = KiroResponseContext {
-                key,
-                route,
-                public_path: public_path.to_string(),
-                model: effective_model,
+        let prepared_response = prepare_kiro_messages_response_for_route(
+            response,
+            &route,
+            payload.stream,
+            KiroStreamPrepareContext {
+                route_store: route_store.as_ref(),
+                rpm_limiter: rpm_limiter.as_ref(),
+                upstream_url: &upstream_url,
+                request_body: &request_body,
+                usage_meta: &mut usage_meta,
+                model: &effective_model,
                 request_input_tokens,
-                thinking_enabled,
-                hidden_thinking_enabled,
-                tool_name_map: conversion.tool_name_map.clone(),
-                structured_output_tool_name: conversion.structured_output_tool_name.clone(),
                 empty_response_retry_enabled: capabilities.empty_response_retry_enabled,
-                truncated_response_retry_enabled: capabilities.truncated_response_retry_enabled,
                 stream_error_retry_enabled: capabilities.stream_error_retry_enabled,
-                moderation_gate: moderation_gate.clone(),
-                moderation_session_id: Some(moderation_session_id.clone()),
-                client_request_body: body.clone(),
-                route_store: route_store.clone(),
-                rpm_limiter: rpm_limiter.clone(),
-                upstream_url: upstream_url.clone(),
-                upstream_request_body: Bytes::from(request_body.clone()),
-                cache_ctx,
-                policy_fallback: policy_fallback.clone(),
-                control_store,
-                kiro_cache_simulator,
-                usage_meta,
-                affinity_update,
-                _key_permit: key_permit
-                    .take()
-                    .expect("kiro key permit should be held until response is returned"),
-                _account_permit: account_permit,
-            };
-            return stream_kiro_upstream_response(stream_response, response_ctx).await;
-        }
+            },
+        )
+        .await;
+        let prepared_response = match prepared_response {
+            Ok(response) => response,
+            Err(failure) => {
+                let runtime_failure = failure.runtime_failure.clone();
+                let should_failover = should_failover_after_kiro_route_failure(
+                    &failure,
+                    &route,
+                    &routes,
+                    &mut failed_accounts,
+                    route_store.as_ref(),
+                    &kiro_request_scheduler,
+                )
+                .await;
+                let will_failover =
+                    should_failover && attempted_identities.len() < account_attempt_limit;
+                if let Some(runtime_failure) = runtime_failure.as_ref() {
+                    let runtime_attempt =
+                        usize::try_from(usage_meta.retry.same_account_retry_count)
+                            .unwrap_or(usize::MAX)
+                            .saturating_add(1);
+                    capture_kiro_runtime_failure_diagnostic(
+                        &mut usage_meta,
+                        runtime_attempt,
+                        &effective_model,
+                        runtime_failure,
+                        will_failover,
+                        if will_failover {
+                            KiroRetryAction::DifferentAccount
+                        } else {
+                            KiroRetryAction::DownstreamWholeRequest
+                        },
+                    );
+                }
+                if will_failover {
+                    usage_meta.mark_failover();
+                    continue;
+                }
+                let status = failure.status;
+                capture_client_request_body_json(&mut usage_meta, &body);
+                capture_upstream_request_body_json(&mut usage_meta, &request_body);
+                capture_error_bytes(&mut usage_meta, &failure.body);
+                usage_meta.mark_stream_finish();
+                let usage = build_kiro_usage_summary(
+                    &effective_model,
+                    KiroUsageInputs {
+                        request_input_tokens,
+                        context_input_tokens: None,
+                        context_usage_min_request_tokens: route.context_usage_min_request_tokens,
+                        output_tokens: 0,
+                        credit_usage: None,
+                        credit_usage_missing: true,
+                        cache_estimation_enabled: false,
+                        upstream_token_usage: None,
+                    },
+                    &cache_ctx,
+                );
+                if let Err(err) = record_kiro_usage(KiroUsageRecord {
+                    control_store: control_store.as_ref(),
+                    key: &key,
+                    route: &route,
+                    endpoint: public_path,
+                    model: &effective_model,
+                    status,
+                    usage,
+                    cache_ctx: &cache_ctx,
+                    meta: &usage_meta,
+                })
+                .await
+                {
+                    tracing::error!(
+                        error = %err,
+                        "Failed to record gateway usage for prepared response failure"
+                    );
+                    return kiro_json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "api_error",
+                        "failed to record usage",
+                    );
+                }
+                return failure.into_response();
+            },
+        };
         let affinity_update =
             affinity_session_id
                 .clone()
@@ -1490,12 +1480,20 @@ pub async fn dispatch_kiro_proxy(
             kiro_cache_simulator,
             usage_meta,
             affinity_update,
+            kiro_request_scheduler,
             _key_permit: key_permit
                 .take()
                 .expect("kiro key permit should be held until response is returned"),
             _account_permit: account_permit,
         };
-        return non_stream_kiro_response(response, response_ctx).await;
+        return match prepared_response {
+            PreparedKiroMessagesResponse::Stream(response) => {
+                stream_kiro_upstream_response(response, response_ctx).await
+            },
+            PreparedKiroMessagesResponse::NonStream(response) => {
+                non_stream_kiro_response(response, response_ctx).await
+            },
+        };
     }
 }
 
@@ -1954,6 +1952,71 @@ pub(super) struct KiroStreamPrepareContext<'a> {
     pub model: &'a str,
     pub request_input_tokens: i32,
     pub empty_response_retry_enabled: bool,
+    pub stream_error_retry_enabled: bool,
+}
+
+async fn prepare_kiro_messages_response_for_route(
+    response: reqwest::Response,
+    route: &ProviderKiroRoute,
+    stream: bool,
+    ctx: KiroStreamPrepareContext<'_>,
+) -> Result<PreparedKiroMessagesResponse, KiroRouteFailure> {
+    if stream {
+        prepare_kiro_stream_response_for_route(response, route, ctx)
+            .await
+            .map(PreparedKiroMessagesResponse::Stream)
+    } else {
+        prepare_kiro_non_stream_response_for_route(response, route, ctx)
+            .await
+            .map(PreparedKiroMessagesResponse::NonStream)
+    }
+}
+
+fn kiro_runtime_failure_from_bytes(bytes: &[u8]) -> Result<Option<KiroRuntimeFailure>, String> {
+    Ok(decode_kiro_events_from_bytes(bytes)?
+        .iter()
+        .find_map(KiroRuntimeFailure::from_event))
+}
+
+async fn retry_kiro_pre_response_for_route(
+    route: &ProviderKiroRoute,
+    route_store: &dyn ProviderRouteStore,
+    rpm_limiter: &RpmLimiter,
+    upstream_url: &str,
+    request_body: &[u8],
+    usage_meta: &mut ProviderUsageMetadata,
+    reason: SameAccountRetryReason,
+) -> Result<reqwest::Response, KiroRouteFailure> {
+    let delay = randomized_same_account_retry_delay(reason);
+    usage_meta.record_same_account_retry(reason, delay);
+    tokio::time::sleep(delay).await;
+    call_kiro_generate_for_route_with_usage(
+        route,
+        route_store,
+        rpm_limiter,
+        upstream_url.to_string(),
+        request_body,
+        usage_meta,
+    )
+    .await
+}
+
+fn retryable_kiro_runtime_route_failure(
+    failure: &KiroRuntimeFailure,
+    disposition: KiroErrorDisposition,
+) -> KiroRouteFailure {
+    let cooldown = disposition
+        .fallback_cooldown()
+        .expect("retryable Kiro Runtime dispositions include a fallback cooldown");
+    let message = kiro_runtime_failure_message(&failure.code, &failure.message);
+    KiroRouteFailure::retryable_runtime(
+        failure,
+        &message,
+        KiroRouteFailureKind::RetryNextWithCooldown {
+            cooldown,
+        },
+        cooldown,
+    )
 }
 
 pub(super) async fn prepare_kiro_stream_response_for_route(
@@ -1972,6 +2035,62 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
                         kiro_prompt_too_long_message(ctx.model, ctx.request_input_tokens),
                         KiroRouteFailureKind::Fatal,
                     ));
+                }
+                let failure = kiro_runtime_failure_from_bytes(&stream.buffered_prefix).map_err(
+                    |message| {
+                        KiroRouteFailure::synthetic(
+                            StatusCode::BAD_GATEWAY,
+                            message,
+                            KiroRouteFailureKind::RetryNext,
+                        )
+                    },
+                )?;
+                if let Some(failure) = failure {
+                    let disposition = kiro_error_disposition(&failure);
+                    match disposition {
+                        // Deterministic errors stay on the normal response
+                        // path. In particular, invalid thinking signatures
+                        // need the existing request-repair retry below the
+                        // dispatch boundary rather than account failover.
+                        KiroErrorDisposition::ReturnToClient => return Ok(stream),
+                        KiroErrorDisposition::RetrySameAccountThenFailover {
+                            ..
+                        } if ctx.stream_error_retry_enabled
+                            && retry < max_retries
+                            && ctx.usage_meta.kiro_same_account_retry_available() =>
+                        {
+                            capture_kiro_runtime_failure_diagnostic(
+                                ctx.usage_meta,
+                                retry + 1,
+                                ctx.model,
+                                &failure,
+                                true,
+                                KiroRetryAction::SameAccount,
+                            );
+                            response = retry_kiro_pre_response_for_route(
+                                route,
+                                ctx.route_store,
+                                ctx.rpm_limiter,
+                                ctx.upstream_url,
+                                ctx.request_body,
+                                ctx.usage_meta,
+                                SameAccountRetryReason::StreamError,
+                            )
+                            .await?;
+                            continue;
+                        },
+                        KiroErrorDisposition::RetrySameAccountThenFailover {
+                            ..
+                        }
+                        | KiroErrorDisposition::FailoverWithCooldown {
+                            ..
+                        } => {
+                            return Err(retryable_kiro_runtime_route_failure(
+                                &failure,
+                                disposition,
+                            ));
+                        },
+                    }
                 }
                 if retry > 0 {
                     tracing::info!(
@@ -1992,18 +2111,14 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
                     attempt = retry + 1,
                     "Kiro returned an empty generateAssistantResponse stream; retrying"
                 );
-                let delay =
-                    randomized_same_account_retry_delay(SameAccountRetryReason::EmptyStream);
-                ctx.usage_meta
-                    .record_same_account_retry(SameAccountRetryReason::EmptyStream, delay);
-                tokio::time::sleep(delay).await;
-                response = call_kiro_generate_for_route_with_usage(
+                response = retry_kiro_pre_response_for_route(
                     route,
                     ctx.route_store,
                     ctx.rpm_limiter,
-                    ctx.upstream_url.to_string(),
+                    ctx.upstream_url,
                     ctx.request_body,
                     ctx.usage_meta,
+                    SameAccountRetryReason::EmptyStream,
                 )
                 .await?;
             },
@@ -2112,6 +2227,142 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
         }
     }
     unreachable!("bounded kiro empty stream retry loop should return")
+}
+
+async fn prepare_kiro_non_stream_response_for_route(
+    initial_response: reqwest::Response,
+    route: &ProviderKiroRoute,
+    ctx: KiroStreamPrepareContext<'_>,
+) -> Result<reqwest::Response, KiroRouteFailure> {
+    let mut response = initial_response;
+    let max_retries = KIRO_EMPTY_STREAM_MAX_RETRIES;
+    for retry in 0..=max_retries {
+        let status = response.status();
+        let version = response.version();
+        let headers = response.headers().clone();
+        let bytes = match response.bytes().await {
+            Ok(bytes) => bytes,
+            Err(error)
+                if ctx.stream_error_retry_enabled
+                    && retry < max_retries
+                    && ctx.usage_meta.kiro_same_account_retry_available() =>
+            {
+                tracing::warn!(
+                    model = %ctx.model,
+                    attempt = retry + 1,
+                    error = %error,
+                    "retrying buffered Kiro request after response-body transport error"
+                );
+                response = retry_kiro_pre_response_for_route(
+                    route,
+                    ctx.route_store,
+                    ctx.rpm_limiter,
+                    ctx.upstream_url,
+                    ctx.request_body,
+                    ctx.usage_meta,
+                    SameAccountRetryReason::StreamError,
+                )
+                .await?;
+                continue;
+            },
+            Err(error) => {
+                return Err(KiroRouteFailure::synthetic(
+                    StatusCode::BAD_GATEWAY,
+                    format!("failed to read kiro upstream response: {error}"),
+                    KiroRouteFailureKind::RetryNext,
+                ));
+            },
+        };
+        let failure = match kiro_runtime_failure_from_bytes(&bytes) {
+            Ok(failure) => failure,
+            Err(message)
+                if ctx.stream_error_retry_enabled
+                    && retry < max_retries
+                    && ctx.usage_meta.kiro_same_account_retry_available() =>
+            {
+                tracing::warn!(
+                    model = %ctx.model,
+                    attempt = retry + 1,
+                    error = %message,
+                    "retrying buffered Kiro request after EventStream decode failure"
+                );
+                response = retry_kiro_pre_response_for_route(
+                    route,
+                    ctx.route_store,
+                    ctx.rpm_limiter,
+                    ctx.upstream_url,
+                    ctx.request_body,
+                    ctx.usage_meta,
+                    SameAccountRetryReason::StreamError,
+                )
+                .await?;
+                continue;
+            },
+            Err(message) => {
+                return Err(KiroRouteFailure::synthetic(
+                    StatusCode::BAD_GATEWAY,
+                    message,
+                    KiroRouteFailureKind::RetryNext,
+                ));
+            },
+        };
+        if let Some(failure) = failure {
+            let disposition = kiro_error_disposition(&failure);
+            match disposition {
+                // Let the established non-stream translator preserve its
+                // request-repair and user-facing error behavior.
+                KiroErrorDisposition::ReturnToClient => {},
+                KiroErrorDisposition::RetrySameAccountThenFailover {
+                    ..
+                } if ctx.stream_error_retry_enabled
+                    && retry < max_retries
+                    && ctx.usage_meta.kiro_same_account_retry_available() =>
+                {
+                    capture_kiro_runtime_failure_diagnostic(
+                        ctx.usage_meta,
+                        retry + 1,
+                        ctx.model,
+                        &failure,
+                        true,
+                        KiroRetryAction::SameAccount,
+                    );
+                    response = retry_kiro_pre_response_for_route(
+                        route,
+                        ctx.route_store,
+                        ctx.rpm_limiter,
+                        ctx.upstream_url,
+                        ctx.request_body,
+                        ctx.usage_meta,
+                        SameAccountRetryReason::StreamError,
+                    )
+                    .await?;
+                    continue;
+                },
+                KiroErrorDisposition::RetrySameAccountThenFailover {
+                    ..
+                }
+                | KiroErrorDisposition::FailoverWithCooldown {
+                    ..
+                } => {
+                    return Err(retryable_kiro_runtime_route_failure(&failure, disposition));
+                },
+            }
+        }
+        let mut buffered = axum::http::Response::builder()
+            .status(status)
+            .version(version)
+            .body(bytes)
+            .map_err(|error| {
+                KiroRouteFailure::synthetic(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to rebuild buffered Kiro response: {error}"),
+                    KiroRouteFailureKind::Fatal,
+                )
+            })?;
+        *buffered.headers_mut() = headers;
+        return Ok(buffered.into());
+    }
+    unreachable!("bounded Kiro non-stream preparation loop should return")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2778,6 +3029,7 @@ fn kiro_saved_upstream_rate_limit_failure(body: Bytes) -> KiroRouteFailure {
         body,
         kind: KiroRouteFailureKind::Fatal,
         retry_after: None,
+        runtime_failure: None,
     }
 }
 
@@ -2882,6 +3134,13 @@ async fn should_failover_after_kiro_route_failure(
             has_remaining_kiro_candidate(routes, failed_accounts, &route.account_name)
         },
         KiroRouteFailureKind::RetryNext => {
+            exclude_kiro_routing_identity(routes, failed_accounts, &route.routing_identity);
+            has_remaining_kiro_candidate(routes, failed_accounts, &route.account_name)
+        },
+        KiroRouteFailureKind::RetryNextWithCooldown {
+            cooldown,
+        } => {
+            scheduler.mark_account_cooldown(&route.routing_identity, cooldown, failure.body_text());
             exclude_kiro_routing_identity(routes, failed_accounts, &route.routing_identity);
             has_remaining_kiro_candidate(routes, failed_accounts, &route.account_name)
         },

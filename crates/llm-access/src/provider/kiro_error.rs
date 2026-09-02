@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use axum::{body::Bytes, http::StatusCode, response::Response};
-use llm_access_kiro::anthropic::converter::ConversionError;
+use llm_access_kiro::anthropic::{converter::ConversionError, stream::KiroRuntimeFailure};
 
 use super::RpmLimitRejection;
 
@@ -14,6 +14,7 @@ pub(super) const AWS_BEDROCK_ROUTE_SELECTION_FAILED_MESSAGE: &str =
 #[derive(Debug, Clone, Copy)]
 pub(super) enum KiroRouteFailureKind {
     RetryNext,
+    RetryNextWithCooldown { cooldown: Duration },
     Fatal,
     QuotaExhausted,
     RateLimited { cooldown: Duration, mark_proxy: bool },
@@ -26,6 +27,7 @@ pub(crate) struct KiroRouteFailure {
     pub(super) body: Bytes,
     pub(super) kind: KiroRouteFailureKind,
     pub(super) retry_after: Option<Duration>,
+    pub(super) runtime_failure: Option<KiroRuntimeFailure>,
 }
 
 impl KiroRouteFailure {
@@ -47,6 +49,38 @@ impl KiroRouteFailure {
             body: Bytes::from(body),
             kind,
             retry_after: None,
+            runtime_failure: None,
+        }
+    }
+
+    pub(super) fn retryable_runtime(
+        failure: &KiroRuntimeFailure,
+        message: &str,
+        kind: KiroRouteFailureKind,
+        retry_after: Duration,
+    ) -> Self {
+        let message = rebrand_kiro_for_user(message);
+        let code = failure
+            .downstream_retry_code()
+            .expect("retryable Runtime failures expose a downstream code");
+        let body = serde_json::json!({
+            "error": {
+                "type": "api_error",
+                "code": code,
+                "message": message,
+                "retryable": true,
+                "retry_scope": "whole_request",
+                "retry_target": "different_account",
+                "retry_class": failure.class.as_str(),
+            }
+        })
+        .to_string();
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            body: Bytes::from(body),
+            kind,
+            retry_after: Some(retry_after),
+            runtime_failure: Some(failure.clone()),
         }
     }
 
@@ -61,6 +95,7 @@ impl KiroRouteFailure {
             body,
             kind,
             retry_after: None,
+            runtime_failure: None,
         }
     }
 
@@ -83,6 +118,21 @@ impl KiroRouteFailure {
     }
 
     pub(super) fn into_response(self) -> Response {
+        if self.runtime_failure.is_some() {
+            let mut response = Response::builder()
+                .status(self.status)
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(self.body.clone()))
+                .unwrap_or_else(|_| {
+                    kiro_json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "api_error",
+                        "failed to build error response",
+                    )
+                });
+            self.apply_retry_after(&mut response);
+            return response;
+        }
         let message = super::summarize_error_bytes(&self.body);
         let mut response =
             kiro_json_error(self.status, kiro_error_type_for_status(self.status), &message);

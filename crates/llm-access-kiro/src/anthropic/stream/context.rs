@@ -29,10 +29,159 @@ use super::{
 use crate::{
     anthropic::converter::get_context_window_size,
     wire::{
-        AssistantMessage, Event, ReasoningContent, ReasoningText, RefusalDetails, StopDetails,
-        TokenUsage, ToolUseEntry,
+        AssistantMessage, Event, ReasoningContent, ReasoningText, RefusalDetails,
+        RuntimeErrorEvent, StopDetails, TokenUsage, ToolUseEntry,
     },
 };
+
+const MODEL_TEMPORARILY_UNAVAILABLE_REASON: &str = "MODEL_TEMPORARILY_UNAVAILABLE";
+
+/// Stable semantic classification for Kiro Runtime failures.
+///
+/// AWS can encode the same failure either as a modeled event or as a generic
+/// EventStream error/exception whose JSON payload carries the real reason.
+/// Keeping the class next to wire normalization lets every consumer apply one
+/// retry policy without matching provider messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KiroRuntimeFailureClass {
+    ModelCapacity,
+    ModelStream,
+    ModelTimeout,
+    ModelNotReady,
+    QuotaExceeded,
+    Throttling,
+    ServiceUnavailable,
+    InternalServer,
+    Validation,
+    Unknown,
+}
+
+impl KiroRuntimeFailureClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ModelCapacity => "model_capacity",
+            Self::ModelStream => "model_stream",
+            Self::ModelTimeout => "model_timeout",
+            Self::ModelNotReady => "model_not_ready",
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::Throttling => "throttling",
+            Self::ServiceUnavailable => "service_unavailable",
+            Self::InternalServer => "internal_server",
+            Self::Validation => "validation",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn retryable(self) -> bool {
+        matches!(
+            self,
+            Self::ModelCapacity
+                | Self::ModelStream
+                | Self::ModelTimeout
+                | Self::ModelNotReady
+                | Self::QuotaExceeded
+                | Self::Throttling
+                | Self::ServiceUnavailable
+                | Self::InternalServer
+        )
+    }
+
+    fn from_runtime_kind_and_reason(
+        kind: crate::wire::RuntimeErrorKind,
+        reason: Option<&str>,
+    ) -> Self {
+        if reason
+            .is_some_and(|reason| reason.eq_ignore_ascii_case(MODEL_TEMPORARILY_UNAVAILABLE_REASON))
+        {
+            return Self::ModelCapacity;
+        }
+        match kind {
+            crate::wire::RuntimeErrorKind::InternalServer => Self::InternalServer,
+            crate::wire::RuntimeErrorKind::Throttling => Self::Throttling,
+            crate::wire::RuntimeErrorKind::Validation => Self::Validation,
+            crate::wire::RuntimeErrorKind::ServiceUnavailable => Self::ServiceUnavailable,
+        }
+    }
+
+    fn from_wire_code_and_reason(wire_code: &str, reason: Option<&str>) -> Self {
+        if let Some(reason) = reason {
+            if reason.eq_ignore_ascii_case(MODEL_TEMPORARILY_UNAVAILABLE_REASON) {
+                return Self::ModelCapacity;
+            }
+            if reason.eq_ignore_ascii_case("MODEL_STREAM_ERROR") {
+                return Self::ModelStream;
+            }
+            if reason.eq_ignore_ascii_case("MODEL_TIMEOUT") {
+                return Self::ModelTimeout;
+            }
+            if reason.eq_ignore_ascii_case("MODEL_NOT_READY") {
+                return Self::ModelNotReady;
+            }
+            if ["QUOTA_EXCEEDED", "SERVICE_QUOTA_EXCEEDED"]
+                .iter()
+                .any(|candidate| reason.eq_ignore_ascii_case(candidate))
+            {
+                return Self::QuotaExceeded;
+            }
+            if ["RATE_LIMIT", "THROTTLED", "THROTTLING"]
+                .iter()
+                .any(|candidate| reason.eq_ignore_ascii_case(candidate))
+            {
+                return Self::Throttling;
+            }
+            if ["SERVICE_UNAVAILABLE", "OVERLOADED"]
+                .iter()
+                .any(|candidate| reason.eq_ignore_ascii_case(candidate))
+            {
+                return Self::ServiceUnavailable;
+            }
+            if reason.eq_ignore_ascii_case("INTERNAL_SERVER_ERROR") {
+                return Self::InternalServer;
+            }
+        }
+        if wire_code.eq_ignore_ascii_case("ThrottlingException")
+            || wire_code.eq_ignore_ascii_case("ThrottlingError")
+        {
+            return Self::Throttling;
+        }
+        if wire_code.eq_ignore_ascii_case("ModelStreamErrorException")
+            || wire_code.eq_ignore_ascii_case("ModelStreamError")
+        {
+            return Self::ModelStream;
+        }
+        if wire_code.eq_ignore_ascii_case("ModelTimeoutException")
+            || wire_code.eq_ignore_ascii_case("ModelTimeoutError")
+        {
+            return Self::ModelTimeout;
+        }
+        if wire_code.eq_ignore_ascii_case("ModelNotReadyException")
+            || wire_code.eq_ignore_ascii_case("ModelNotReadyError")
+        {
+            return Self::ModelNotReady;
+        }
+        if wire_code.eq_ignore_ascii_case("ServiceQuotaExceededException")
+            || wire_code.eq_ignore_ascii_case("ServiceQuotaExceededError")
+        {
+            return Self::QuotaExceeded;
+        }
+        if wire_code.eq_ignore_ascii_case("ServiceUnavailableException")
+            || wire_code.eq_ignore_ascii_case("ServiceUnavailableError")
+        {
+            return Self::ServiceUnavailable;
+        }
+        if wire_code.eq_ignore_ascii_case("InternalServerException")
+            || wire_code.eq_ignore_ascii_case("InternalServerError")
+        {
+            return Self::InternalServer;
+        }
+        if wire_code.eq_ignore_ascii_case("ValidationException")
+            || wire_code.eq_ignore_ascii_case("ValidationError")
+        {
+            return Self::Validation;
+        }
+        Self::Unknown
+    }
+}
 
 #[derive(Debug, Clone)]
 struct ToolUseAccumulator {
@@ -53,10 +202,119 @@ fn canonicalize_structured_output_json(input: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KiroRuntimeFailure {
     pub source: KiroRuntimeFailureSource,
+    pub class: KiroRuntimeFailureClass,
     pub code: String,
     pub message: String,
-    pub retryable: bool,
     pub retry_after_milliseconds: Option<u64>,
+}
+
+impl KiroRuntimeFailure {
+    /// Converts any modeled or AWS EventStream failure into one normalized
+    /// representation used by both streaming and buffered response paths.
+    pub fn from_event(event: &Event) -> Option<Self> {
+        match event {
+            Event::RuntimeError {
+                kind,
+                error,
+            } => {
+                let class = KiroRuntimeFailureClass::from_runtime_kind_and_reason(
+                    *kind,
+                    error.reason.as_deref().map(str::trim),
+                );
+                let code = if class == KiroRuntimeFailureClass::ModelCapacity {
+                    MODEL_TEMPORARILY_UNAVAILABLE_REASON
+                } else {
+                    kind.code()
+                };
+                Some(Self {
+                    source: KiroRuntimeFailureSource::ModeledError,
+                    class,
+                    code: code.to_string(),
+                    message: error.message.clone(),
+                    retry_after_milliseconds: error.retry_after_milliseconds,
+                })
+            },
+            Event::Error {
+                error_code,
+                error_message,
+            } => Some(Self::from_unmodeled_event(
+                KiroRuntimeFailureSource::EventStreamError,
+                error_code,
+                error_message,
+            )),
+            Event::Exception {
+                exception_type,
+                message,
+            } => Some(Self::from_unmodeled_event(
+                KiroRuntimeFailureSource::EventStreamException,
+                exception_type,
+                message,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Stable downstream code for failures where callers may safely retry the
+    /// entire request. Unknown failures deliberately do not receive a code.
+    pub fn downstream_retry_code(&self) -> Option<&'static str> {
+        match self.class {
+            KiroRuntimeFailureClass::ModelCapacity => Some("model_temporarily_unavailable"),
+            KiroRuntimeFailureClass::ModelStream => Some("upstream_model_stream_error"),
+            KiroRuntimeFailureClass::ModelTimeout => Some("upstream_model_timeout"),
+            KiroRuntimeFailureClass::ModelNotReady => Some("upstream_model_not_ready"),
+            KiroRuntimeFailureClass::QuotaExceeded => Some("upstream_quota_exceeded"),
+            KiroRuntimeFailureClass::Throttling => Some("upstream_throttled"),
+            KiroRuntimeFailureClass::ServiceUnavailable => Some("upstream_service_unavailable"),
+            KiroRuntimeFailureClass::InternalServer => Some("upstream_internal_error"),
+            KiroRuntimeFailureClass::Validation | KiroRuntimeFailureClass::Unknown => None,
+        }
+    }
+
+    pub fn retryable(&self) -> bool {
+        self.class.retryable()
+    }
+
+    fn from_unmodeled_event(
+        source: KiroRuntimeFailureSource,
+        wire_code: &str,
+        raw_payload: &str,
+    ) -> Self {
+        // Some Bedrock EventStream exceptions use the generic `error` header
+        // and put the actionable reason in a JSON payload. Parse only the
+        // stable modeled shape and keep unknown payloads faithful to the wire.
+        let payload = serde_json::from_str::<RuntimeErrorEvent>(raw_payload).ok();
+        let retry_after_milliseconds = payload
+            .as_ref()
+            .and_then(|payload| payload.retry_after_milliseconds);
+        let reason = payload
+            .as_ref()
+            .and_then(|payload| payload.reason.as_deref())
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty());
+        let model_temporarily_unavailable = reason.is_some_and(|reason| {
+            reason.eq_ignore_ascii_case(MODEL_TEMPORARILY_UNAVAILABLE_REASON)
+        });
+        let class = KiroRuntimeFailureClass::from_wire_code_and_reason(wire_code, reason);
+        let code = if model_temporarily_unavailable {
+            MODEL_TEMPORARILY_UNAVAILABLE_REASON
+        } else {
+            wire_code
+        };
+        let message = payload
+            .as_ref()
+            .map(|payload| payload.message.trim())
+            .filter(|message| !message.is_empty())
+            .or(reason)
+            .unwrap_or(raw_payload);
+
+        Self {
+            source,
+            class,
+            code: code.to_string(),
+            message: message.to_string(),
+            retry_after_milliseconds,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -522,51 +780,21 @@ impl StreamContext {
             },
             Event::DocumentCitation(_) | Event::ToolResult(_) => Vec::new(),
             Event::RuntimeError {
-                kind,
-                error,
+                ..
+            }
+            | Event::Error {
+                ..
+            }
+            | Event::Exception {
+                ..
             } => {
-                self.upstream_failure = Some(KiroRuntimeFailure {
-                    source: KiroRuntimeFailureSource::ModeledError,
-                    code: kind.code().to_string(),
-                    message: error.message.clone(),
-                    retryable: kind.retryable(),
-                    retry_after_milliseconds: error.retry_after_milliseconds,
-                });
-                Vec::new()
-            },
-            Event::Error {
-                error_code,
-                error_message,
-            } => {
-                self.upstream_failure = Some(KiroRuntimeFailure {
-                    source: KiroRuntimeFailureSource::EventStreamError,
-                    code: error_code.clone(),
-                    message: error_message.clone(),
-                    retryable: false,
-                    retry_after_milliseconds: None,
-                });
-                Vec::new()
-            },
-            Event::Exception {
-                exception_type,
-                message,
-            } => {
-                if exception_type == "ContentLengthExceededException" {
+                let failure = KiroRuntimeFailure::from_event(event)
+                    .expect("matched Kiro Runtime failure event");
+                if failure.code == "ContentLengthExceededException" {
                     self.state_manager
                         .set_stop_reason("model_context_window_exceeded");
                 }
-                self.upstream_failure = Some(KiroRuntimeFailure {
-                    source: KiroRuntimeFailureSource::EventStreamException,
-                    code: exception_type.clone(),
-                    message: message.clone(),
-                    retryable: matches!(
-                        exception_type.as_str(),
-                        "InternalServerException"
-                            | "ThrottlingException"
-                            | "ServiceUnavailableException"
-                    ),
-                    retry_after_milliseconds: None,
-                });
+                self.upstream_failure = Some(failure);
                 Vec::new()
             },
             _ => Vec::new(),
@@ -1209,7 +1437,10 @@ fn find_char_boundary(s: &str, target: usize) -> usize {
 mod tests {
     use std::collections::HashMap;
 
-    use super::{synthetic_thinking_signature, StreamContext};
+    use super::{
+        synthetic_thinking_signature, KiroRuntimeFailure, KiroRuntimeFailureClass,
+        KiroRuntimeFailureSource, StreamContext,
+    };
     use crate::wire::{Event, ToolUseEvent};
 
     fn context(thinking_enabled: bool) -> StreamContext {
@@ -1276,5 +1507,156 @@ mod tests {
         let after_first_fragment = context.received_output_tokens();
         context.process_kiro_event(&event);
         assert_eq!(context.received_output_tokens(), after_first_fragment);
+    }
+
+    #[test]
+    fn generic_exception_uses_structured_temporary_model_reason() {
+        let event = Event::Exception {
+            exception_type: "error".to_string(),
+            message: serde_json::json!({
+                "message": "Encountered unexpectedly high load when processing the request, please try again.",
+                "reason": "MODEL_TEMPORARILY_UNAVAILABLE",
+                "retryAfterMilliseconds": 750,
+            })
+            .to_string(),
+        };
+
+        let failure = KiroRuntimeFailure::from_event(&event).expect("runtime failure");
+
+        assert_eq!(failure.source, KiroRuntimeFailureSource::EventStreamException);
+        assert_eq!(failure.class, KiroRuntimeFailureClass::ModelCapacity);
+        assert_eq!(failure.code, "MODEL_TEMPORARILY_UNAVAILABLE");
+        assert_eq!(
+            failure.message,
+            "Encountered unexpectedly high load when processing the request, please try again."
+        );
+        assert!(failure.retryable());
+        assert_eq!(failure.retry_after_milliseconds, Some(750));
+        assert_eq!(failure.downstream_retry_code(), Some("model_temporarily_unavailable"));
+    }
+
+    #[test]
+    fn unknown_generic_exception_remains_non_retryable() {
+        let raw_payload = r#"{"message":"invalid request","reason":"UNKNOWN_REASON"}"#;
+        let event = Event::Exception {
+            exception_type: "error".to_string(),
+            message: raw_payload.to_string(),
+        };
+
+        let failure = KiroRuntimeFailure::from_event(&event).expect("runtime failure");
+
+        assert_eq!(failure.code, "error");
+        assert_eq!(failure.class, KiroRuntimeFailureClass::Unknown);
+        assert_eq!(failure.message, "invalid request");
+        assert!(!failure.retryable());
+        assert_eq!(failure.downstream_retry_code(), None);
+    }
+
+    #[test]
+    fn known_exception_type_keeps_existing_retry_contract() {
+        let event = Event::Exception {
+            exception_type: "ServiceUnavailableException".to_string(),
+            message: r#"{"message":"temporarily unavailable"}"#.to_string(),
+        };
+
+        let failure = KiroRuntimeFailure::from_event(&event).expect("runtime failure");
+
+        assert_eq!(failure.code, "ServiceUnavailableException");
+        assert_eq!(failure.class, KiroRuntimeFailureClass::ServiceUnavailable);
+        assert_eq!(failure.message, "temporarily unavailable");
+        assert!(failure.retryable());
+        assert_eq!(failure.downstream_retry_code(), Some("upstream_service_unavailable"));
+    }
+
+    #[test]
+    fn modeled_runtime_reason_can_refine_the_failure_class() {
+        let event = Event::RuntimeError {
+            kind: crate::wire::RuntimeErrorKind::ServiceUnavailable,
+            error: crate::wire::RuntimeErrorEvent {
+                message: "model pool is busy".to_string(),
+                reason: Some("MODEL_TEMPORARILY_UNAVAILABLE".to_string()),
+                retry_after_milliseconds: Some(900),
+            },
+        };
+        let failure = KiroRuntimeFailure::from_event(&event).expect("runtime failure");
+
+        assert_eq!(failure.class, KiroRuntimeFailureClass::ModelCapacity);
+        assert_eq!(failure.code, "MODEL_TEMPORARILY_UNAVAILABLE");
+        assert_eq!(failure.retry_after_milliseconds, Some(900));
+        assert_eq!(failure.downstream_retry_code(), Some("model_temporarily_unavailable"));
+    }
+
+    #[test]
+    fn wire_codes_have_stable_classes_and_retry_codes() {
+        for (wire_code, class, retry_code) in [
+            (
+                "ThrottlingException",
+                KiroRuntimeFailureClass::Throttling,
+                Some("upstream_throttled"),
+            ),
+            (
+                "InternalServerError",
+                KiroRuntimeFailureClass::InternalServer,
+                Some("upstream_internal_error"),
+            ),
+            (
+                "ModelStreamErrorException",
+                KiroRuntimeFailureClass::ModelStream,
+                Some("upstream_model_stream_error"),
+            ),
+            (
+                "ModelTimeoutException",
+                KiroRuntimeFailureClass::ModelTimeout,
+                Some("upstream_model_timeout"),
+            ),
+            (
+                "ModelNotReadyException",
+                KiroRuntimeFailureClass::ModelNotReady,
+                Some("upstream_model_not_ready"),
+            ),
+            (
+                "ServiceQuotaExceededException",
+                KiroRuntimeFailureClass::QuotaExceeded,
+                Some("upstream_quota_exceeded"),
+            ),
+            ("ValidationException", KiroRuntimeFailureClass::Validation, None),
+        ] {
+            let failure = KiroRuntimeFailure::from_event(&Event::Error {
+                error_code: wire_code.to_string(),
+                error_message: "test".to_string(),
+            })
+            .expect("runtime failure");
+
+            assert_eq!(failure.class, class);
+            assert_eq!(failure.retryable(), class.retryable());
+            assert_eq!(failure.downstream_retry_code(), retry_code);
+        }
+    }
+
+    #[test]
+    fn generic_error_reasons_are_classified_without_message_matching() {
+        for (reason, class) in [
+            ("rate_limit", KiroRuntimeFailureClass::Throttling),
+            ("THROTTLED", KiroRuntimeFailureClass::Throttling),
+            ("THROTTLING", KiroRuntimeFailureClass::Throttling),
+            ("MODEL_STREAM_ERROR", KiroRuntimeFailureClass::ModelStream),
+            ("MODEL_TIMEOUT", KiroRuntimeFailureClass::ModelTimeout),
+            ("MODEL_NOT_READY", KiroRuntimeFailureClass::ModelNotReady),
+            ("QUOTA_EXCEEDED", KiroRuntimeFailureClass::QuotaExceeded),
+            ("SERVICE_QUOTA_EXCEEDED", KiroRuntimeFailureClass::QuotaExceeded),
+            ("SERVICE_UNAVAILABLE", KiroRuntimeFailureClass::ServiceUnavailable),
+            ("OVERLOADED", KiroRuntimeFailureClass::ServiceUnavailable),
+            ("INTERNAL_SERVER_ERROR", KiroRuntimeFailureClass::InternalServer),
+        ] {
+            let failure = KiroRuntimeFailure::from_event(&Event::Exception {
+                exception_type: "error".to_string(),
+                message: serde_json::json!({"message": "test", "reason": reason}).to_string(),
+            })
+            .expect("runtime failure");
+
+            assert_eq!(failure.class, class, "reason {reason}");
+            assert!(failure.retryable(), "reason {reason}");
+            assert!(failure.downstream_retry_code().is_some(), "reason {reason}");
+        }
     }
 }

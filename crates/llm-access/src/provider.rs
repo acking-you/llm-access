@@ -21,6 +21,7 @@ mod errors;
 mod kiro_capabilities;
 mod kiro_dispatch;
 mod kiro_error;
+mod kiro_error_disposition;
 mod kiro_feature_config;
 mod kiro_media;
 mod kiro_model;
@@ -525,6 +526,7 @@ struct KiroResponseContext {
     kiro_cache_simulator: Arc<KiroCacheSimulator>,
     usage_meta: ProviderUsageMetadata,
     affinity_update: Option<KiroResponseAffinityUpdate>,
+    kiro_request_scheduler: Arc<KiroRequestScheduler>,
     _key_permit: LimitPermit,
     _account_permit: KiroRequestLease,
 }
