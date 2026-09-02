@@ -28,10 +28,12 @@ pub fn apply_proxy_config_node_override(
 pub fn apply_proxy_endpoint_checks(proxy: &mut AdminProxyConfig, rows: &[ProxyEndpointCheckRow]) {
     proxy.latest_codex_check = None;
     proxy.latest_kiro_check = None;
+    proxy.latest_cursor_check = None;
     for row in rows {
         match row.provider_type.as_str() {
             core_store::PROVIDER_CODEX => proxy.latest_codex_check = Some(row.check.clone()),
             core_store::PROVIDER_KIRO => proxy.latest_kiro_check = Some(row.check.clone()),
+            core_store::PROVIDER_CURSOR => proxy.latest_cursor_check = Some(row.check.clone()),
             _ => {},
         }
     }

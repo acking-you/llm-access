@@ -76,6 +76,13 @@ export interface UsageQuery {
   end_ms?: number;
 }
 
+export type InventoryProvider = "codex" | "kiro" | "cursor";
+
+export function providerAdminRoot(provider: InventoryProvider): string {
+  if (provider === "codex") return "llm";
+  return provider;
+}
+
 export const gatewayApi = {
   request,
   setAdminToken(token: string) {
@@ -88,21 +95,21 @@ export const gatewayApi = {
   config: () => request<JsonObject>("/admin/llm-gateway/config"),
   updateConfig: (body: JsonObject) =>
     request<JsonObject>("/admin/llm-gateway/config", json("POST", body)),
-  keys: (provider: "codex" | "kiro", query = "") =>
-    request<JsonObject>(`/admin/${provider === "codex" ? "llm" : "kiro"}-gateway/keys${query}`),
-  accounts: (provider: "codex" | "kiro", query = "") =>
-    request<JsonObject>(`/admin/${provider === "codex" ? "llm" : "kiro"}-gateway/accounts${query}`),
-  accountUsage: (provider: "codex" | "kiro", accountName: string) =>
+  keys: (provider: InventoryProvider, query = "") =>
+    request<JsonObject>(`/admin/${providerAdminRoot(provider)}-gateway/keys${query}`),
+  accounts: (provider: InventoryProvider, query = "") =>
+    request<JsonObject>(`/admin/${providerAdminRoot(provider)}-gateway/accounts${query}`),
+  accountUsage: (provider: InventoryProvider, accountName: string) =>
     request<JsonObject>(
-      `/admin/${provider === "codex" ? "llm" : "kiro"}-gateway/accounts/${encodeURIComponent(accountName)}/usage-rollup`,
+      `/admin/${providerAdminRoot(provider)}-gateway/accounts/${encodeURIComponent(accountName)}/usage-rollup`,
     ),
   modelPrices: () => request<JsonObject>("/admin/llm-access/model-prices"),
   accountStatuses: (query = "") =>
     request<JsonObject>(`/admin/kiro-gateway/accounts/statuses${query}`),
-  groups: (provider: "codex" | "kiro", query = "") =>
-    request<JsonObject>(`/admin/${provider === "codex" ? "llm" : "kiro"}-gateway/account-groups${query}`),
-  groupOptions: (provider: "codex" | "kiro") =>
-    request<JsonValue>(`/admin/${provider === "codex" ? "llm" : "kiro"}-gateway/account-group-options`),
+  groups: (provider: InventoryProvider, query = "") =>
+    request<JsonObject>(`/admin/${providerAdminRoot(provider)}-gateway/account-groups${query}`),
+  groupOptions: (provider: InventoryProvider) =>
+    request<JsonValue>(`/admin/${providerAdminRoot(provider)}-gateway/account-group-options`),
   proxyConfigs: () => request<JsonObject>("/admin/llm-gateway/proxy-configs"),
   proxyBindings: () => request<JsonObject>("/admin/llm-gateway/proxy-bindings"),
   models: () => request<JsonObject>("/admin/kiro-gateway/models"),
@@ -129,13 +136,8 @@ export const gatewayApi = {
       })}`,
     );
   },
-  usageDetail: (provider: "codex" | "kiro" | "cursor" | "" | undefined, id: string) => {
-    const root = provider === "kiro" ? "kiro" : "llm";
-    return request<JsonObject>(`/admin/${root}-gateway/usage/${encodeURIComponent(id)}`);
-  },
-  cursorStatus: () => request<JsonObject>("/admin/cursor-gateway/status"),
-  cursorAccounts: () => request<JsonObject>("/admin/cursor-gateway/accounts"),
-  cursorUsage: () => request<JsonObject>("/admin/cursor-gateway/usage"),
+  usageDetail: (_provider: "codex" | "kiro" | "cursor" | "" | undefined, id: string) =>
+    request<JsonObject>(`/admin/llm-gateway/usage/${encodeURIComponent(id)}`),
   usageFilters: () => request<JsonObject>("/admin/llm-gateway/usage/filter-options"),
   metrics: (providerType: string, source: string, window: string) =>
     request<JsonObject>(

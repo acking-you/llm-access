@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
+use fs2::FileExt;
 
 use crate::{
     config::JournalConfig,
@@ -77,6 +78,13 @@ pub fn recover_orphan_active_files(config: &JournalConfig) -> Result<ActiveRecov
     let mut writer_state = JournalWriterState::open(&config.root_dir)?;
     let mut report = ActiveRecoveryReport::default();
     for path in active_paths {
+        let Some(_recovery_lease) = try_claim_active_file(&path)? else {
+            tracing::debug!(
+                path = %path.display(),
+                "skipping usage journal owned by a live producer"
+            );
+            continue;
+        };
         match recover_one_active_file(&path, config, &mut writer_state) {
             Ok(RecoveryOutcome::Recovered {
                 sealed_path,
@@ -109,6 +117,21 @@ pub fn recover_orphan_active_files(config: &JournalConfig) -> Result<ActiveRecov
         }
     }
     Ok(report)
+}
+
+fn try_claim_active_file(path: &Path) -> Result<Option<File>> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("failed to open active journal lock `{}`", path.display()))?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error).with_context(|| {
+            format!("failed to claim active journal `{}` for recovery", path.display())
+        }),
+    }
 }
 
 enum RecoveryOutcome {
@@ -548,6 +571,60 @@ mod tests {
             .expect("read active")
             .count();
         assert_eq!(active_count, 0);
+    }
+
+    #[test]
+    fn recovery_skips_live_writer_then_recovers_after_writer_exits() {
+        let root = tempdir().expect("tempdir");
+        let config = JournalConfig::new(root.path().to_path_buf());
+        let mut writer = JournalWriter::open(config.clone()).expect("writer");
+        writer
+            .append_events(&[test_usage_event("evt-live-writer")])
+            .expect("append");
+        writer.flush().expect("flush");
+        let active_path = writer.active_path().to_path_buf();
+
+        let live_report = recover_orphan_active_files(&config).expect("live recovery pass");
+        assert_eq!(live_report, Default::default());
+        assert!(active_path.exists(), "a live producer file must not be moved");
+        assert_eq!(
+            std::fs::read_dir(root.path().join("sealed"))
+                .expect("read sealed")
+                .count(),
+            0
+        );
+
+        drop(writer);
+        let orphan_report = recover_orphan_active_files(&config).expect("orphan recovery pass");
+        assert_eq!(orphan_report.recovered_files, 1);
+        assert!(!active_path.exists());
+    }
+
+    #[test]
+    fn recovery_distinguishes_multiple_live_producers() {
+        let root = tempdir().expect("tempdir");
+        let config = JournalConfig::new(root.path().to_path_buf());
+        let mut first = JournalWriter::open(config.clone()).expect("first writer");
+        let mut second = JournalWriter::open(config.clone()).expect("second writer");
+        first
+            .append_events(&[test_usage_event("evt-first")])
+            .expect("append first");
+        second
+            .append_events(&[test_usage_event("evt-second")])
+            .expect("append second");
+        first.flush().expect("flush first");
+        second.flush().expect("flush second");
+        let second_path = second.active_path().to_path_buf();
+
+        first.seal_current_file().expect("seal first");
+        let live_report = recover_orphan_active_files(&config).expect("live recovery pass");
+        assert_eq!(live_report, Default::default());
+        assert!(second_path.exists(), "the remaining live producer must stay active");
+
+        drop(second);
+        let orphan_report = recover_orphan_active_files(&config).expect("orphan recovery pass");
+        assert_eq!(orphan_report.recovered_files, 1);
+        assert!(!second_path.exists());
     }
 
     fn test_usage_event(event_id: &str) -> UsageEvent {

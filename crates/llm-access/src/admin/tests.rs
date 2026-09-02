@@ -3,6 +3,55 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use super::*;
 
 #[test]
+fn cursor_account_create_defaults_to_cursor_upstream() {
+    let request = serde_json::from_value::<CreateAdminCursorAccountRequest>(serde_json::json!({
+        "name": "cursor-a",
+        "auth_json": {"accessToken": "access-a"}
+    }))
+    .expect("request");
+    let account = normalize_new_cursor_account(request).expect("account");
+    assert_eq!(account.upstream_provider, core_store::CursorUpstream::Cursor);
+}
+
+#[test]
+fn grok_account_create_normalizes_canonical_oauth_metadata() {
+    let request = serde_json::from_value::<CreateAdminCursorAccountRequest>(serde_json::json!({
+        "name": "grok-a",
+        "upstream_provider": "grok",
+        "auth_json": {"access": "access-a", "refresh": "refresh-a"}
+    }))
+    .expect("request");
+    let account = normalize_new_cursor_account(request).expect("account");
+    assert_eq!(account.upstream_provider, core_store::CursorUpstream::Grok);
+    let auth: serde_json::Value = serde_json::from_str(&account.auth_json).expect("auth json");
+    assert_eq!(auth["issuer"], "https://auth.x.ai");
+    assert_eq!(auth["client_id"], "b1a00492-073a-47ea-816f-4c329264a828");
+}
+
+#[test]
+fn grok_account_create_rejects_noncanonical_issuer() {
+    let request = serde_json::from_value::<CreateAdminCursorAccountRequest>(serde_json::json!({
+        "name": "grok-a",
+        "upstream_provider": "grok",
+        "auth_json": {"access": "access-a", "issuer": "https://example.com"}
+    }))
+    .expect("request");
+    let error = normalize_new_cursor_account(request).expect_err("issuer must be rejected");
+    assert!(error.message.contains("issuer"));
+}
+
+#[test]
+fn grok_account_patch_keeps_provider_specific_auth_validation() {
+    let request = serde_json::from_value::<PatchAdminCursorAccountRequest>(serde_json::json!({
+        "auth_json": {"access": "access-a", "issuer": "https://example.com"}
+    }))
+    .expect("request");
+    let error = normalize_cursor_account_patch(request, core_store::CursorUpstream::Grok)
+        .expect_err("issuer must be rejected on credential replacement");
+    assert!(error.message.contains("issuer"));
+}
+
+#[test]
 fn normalize_model_token_price_preserves_three_rates() {
     let price = normalize_upsert_model_token_price(UpsertModelTokenPriceRequest {
         provider_type: " codex ".to_string(),

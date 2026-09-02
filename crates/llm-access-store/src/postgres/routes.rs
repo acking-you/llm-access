@@ -20,8 +20,8 @@ use llm_access_core::{
         AdminKiroStatusCacheUpdate, AuthenticatedKey, CodexRouteResolveReport,
         CodexRouteResolveTiming, KiroRouteResolveReport, KiroRouteResolveTiming,
         ProviderAnthropicUpstreamResolution, ProviderAnthropicUpstreamRoute,
-        ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute,
-        ProviderRouteStore,
+        ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderCursorRoute, ProviderKiroAuthUpdate,
+        ProviderKiroRoute, ProviderRouteStore,
     },
 };
 
@@ -406,6 +406,13 @@ impl ProviderRouteStore for PostgresControlRepository {
             cached_error_message,
             proxy: proxy_from_cached_option(view.proxy),
         }))
+    }
+
+    async fn resolve_cursor_route_candidates(
+        &self,
+        key: &AuthenticatedKey,
+    ) -> anyhow::Result<Vec<ProviderCursorRoute>> {
+        self.resolve_cursor_routes(key).await
     }
 
     async fn resolve_kiro_route(

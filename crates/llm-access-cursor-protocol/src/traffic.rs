@@ -1,12 +1,13 @@
-use serde_json::{Map, Value};
-use std::fs::{self, File, create_dir_all};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::{
+    fs::{self, File, create_dir_all},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+};
 
-use crate::config::AliasProvider;
-use crate::logging::REDACT_KEYS;
-use crate::paths;
+use serde_json::{Map, Value};
+
+use crate::{logging::REDACT_KEYS, paths};
 
 #[derive(Debug)]
 pub struct TrafficCapture {
@@ -48,9 +49,7 @@ pub fn create_traffic_capture(opts: TrafficCaptureOptions) -> Option<TrafficCapt
         .state_dir_override
         .unwrap_or_else(paths::state_dir)
         .join("traffic")
-        .join(sanitize_path_part(
-            opts.session_id.as_deref().unwrap_or("no-session"),
-        ))
+        .join(sanitize_path_part(opts.session_id.as_deref().unwrap_or("no-session")))
         .join(format!(
             "{:06}-{}-{}",
             opts.session_seq.unwrap_or(0),
@@ -80,11 +79,7 @@ impl TrafficCapture {
     }
 
     pub fn write_text(&self, name: &str, text: &str) {
-        let file = if name.ends_with(".txt") {
-            name.to_string()
-        } else {
-            format!("{name}.txt")
-        };
+        let file = if name.ends_with(".txt") { name.to_string() } else { format!("{name}.txt") };
         let path = self.next_artifact_path(&file, false);
         let _ = write_bytes(path, text.as_bytes());
     }
@@ -238,10 +233,7 @@ impl StreamTrafficCapture {
     }
 
     pub fn downstream_event(&mut self, event: &str, data: Value) {
-        self.push_event(
-            false,
-            serde_json::json!({"event":event,"data":redact_traffic(&data)}),
-        );
+        self.push_event(false, serde_json::json!({"event":event,"data":redact_traffic(&data)}));
     }
 
     fn push_event(&mut self, upstream: bool, value: Value) {
@@ -323,24 +315,12 @@ pub fn sanitize_path_part(input: &str) -> String {
     let cleaned: String = input
         .chars()
         .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
-                ch
-            } else {
-                '_'
-            }
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' { ch } else { '_' }
         })
         .collect();
 
-    let truncated = if cleaned.len() > 160 {
-        &cleaned[..160]
-    } else {
-        &cleaned
-    };
-    if truncated.is_empty() {
-        "unknown".to_string()
-    } else {
-        truncated.to_string()
-    }
+    let truncated = if cleaned.len() > 160 { &cleaned[..160] } else { &cleaned };
+    if truncated.is_empty() { "unknown".to_string() } else { truncated.to_string() }
 }
 
 pub fn redact_traffic(value: &Value) -> Value {
@@ -383,7 +363,7 @@ fn redact_traffic_with_depth(value: &Value, depth: u16) -> Value {
                 }
             }
             Value::Object(out)
-        }
+        },
         Value::Array(values) => Value::Array(
             values
                 .iter()
@@ -412,9 +392,4 @@ fn set_mode(path: &Path, mode: u32) {
             let _ = fs::set_permissions(path, perm);
         }
     }
-}
-
-#[allow(dead_code)]
-fn _provider_alias(_provider: &str) -> Option<AliasProvider> {
-    None
 }

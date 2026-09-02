@@ -12,7 +12,7 @@ mod codex_account;
 mod codex_reset_credit;
 mod codex_status;
 mod config;
-mod cursor_acp;
+mod cursor_account;
 mod empty;
 mod groups;
 mod keys;
@@ -80,25 +80,18 @@ pub use config::{
     parse_kiro_billable_model_multipliers_with_defaults, AdminRuntimeConfig,
     UpdateAdminRuntimeConfig, KIRO_BILLABLE_MODEL_FAMILIES,
 };
-pub use cursor_acp::{
-    CursorAcpParkedCallSummary, CursorAcpRuntimeConfig, CursorAcpSessionRecord,
-    CursorAcpSessionState, DEFAULT_CURSOR_ACP_CHILD_RESTART_HANG_THRESHOLD,
-    DEFAULT_CURSOR_ACP_HUNG_PROMPT_TIMEOUT_MS, DEFAULT_CURSOR_ACP_LIVE_SESSION_MAX,
-    DEFAULT_CURSOR_ACP_MAPPED_SESSION_MAX, DEFAULT_CURSOR_ACP_PARKED_CALL_TIMEOUT_MS,
-    DEFAULT_CURSOR_ACP_PROMPT_MAX_CONCURRENCY, DEFAULT_CURSOR_ACP_RPC_TIMEOUT_MS,
-    DEFAULT_CURSOR_ACP_RPM, DEFAULT_CURSOR_ACP_SESSION_TTL_SECONDS,
-    MAX_CURSOR_ACP_LIVE_SESSION_MAX, MAX_CURSOR_ACP_MAPPED_SESSION_MAX,
-    MAX_CURSOR_ACP_PROMPT_MAX_CONCURRENCY, MAX_CURSOR_ACP_SESSION_TTL_SECONDS,
-    MIN_CURSOR_ACP_SESSION_TTL_SECONDS,
+pub use cursor_account::{
+    AdminCursorAccount, AdminCursorAccountPatch, CursorUpstream, NewAdminCursorAccount,
+    ProviderCursorRoute, DEFAULT_CURSOR_REQUEST_RPM_LIMIT,
 };
 pub use empty::{
     EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore,
-    EmptyAdminCodexAccountStore, EmptyAdminConfigStore, EmptyAdminKeyStore,
-    EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore, EmptyAdminModerationStore,
-    EmptyAdminProxyStore, EmptyAdminReviewQueueStore, EmptyCodexResetCreditStore,
-    EmptyProviderRouteStore, EmptyPublicAccessStore, EmptyPublicCommunityStore,
-    EmptyPublicStatusStore, EmptyPublicSubmissionStore, EmptyPublicUsageStore,
-    EmptyUsageAnalyticsStore, NoopUsageEventSink, NoopUsageRollupBatchSink,
+    EmptyAdminCodexAccountStore, EmptyAdminConfigStore, EmptyAdminCursorAccountStore,
+    EmptyAdminKeyStore, EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore,
+    EmptyAdminModerationStore, EmptyAdminProxyStore, EmptyAdminReviewQueueStore,
+    EmptyCodexResetCreditStore, EmptyProviderRouteStore, EmptyPublicAccessStore,
+    EmptyPublicCommunityStore, EmptyPublicStatusStore, EmptyPublicSubmissionStore,
+    EmptyPublicUsageStore, EmptyUsageAnalyticsStore, NoopUsageEventSink, NoopUsageRollupBatchSink,
 };
 pub use groups::{
     AdminAccountGroup, AdminAccountGroupOption, AdminAccountGroupPatch, AdminAccountGroupsPage,
@@ -159,11 +152,11 @@ pub use routes::{
 };
 pub use traits::{
     AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
-    AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
-    AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
-    CodexResetCreditStore, ControlStore, ProviderRouteStore, PublicAccessStore,
-    PublicCommunityStore, PublicStatusStore, PublicSubmissionStore, PublicUsageStore,
-    UsageAnalyticsStore, UsageEventSink, UsageRollupBatchSink,
+    AdminCodexAccountStore, AdminConfigStore, AdminCursorAccountStore, AdminKeyStore,
+    AdminKiroAccountStore, AdminKiroModelStore, AdminModerationStore, AdminProxyStore,
+    AdminReviewQueueStore, CodexResetCreditStore, ControlStore, ProviderRouteStore,
+    PublicAccessStore, PublicCommunityStore, PublicStatusStore, PublicSubmissionStore,
+    PublicUsageStore, UsageAnalyticsStore, UsageEventSink, UsageRollupBatchSink,
 };
 pub use usage::{
     AccountModelUsageRollupDelta, AdminLegacyKiroProxyMigration, KeyUsageRollupDelta,
@@ -359,6 +352,8 @@ pub const KEY_STATUS_DISABLED: &str = "disabled";
 pub const PROVIDER_CODEX: &str = "codex";
 /// Kiro provider string used by current admin key records.
 pub const PROVIDER_KIRO: &str = "kiro";
+/// Cursor provider string used by managed key and account records.
+pub const PROVIDER_CURSOR: &str = "cursor";
 /// OpenAI-compatible protocol family.
 pub const PROTOCOL_OPENAI: &str = "openai";
 /// Anthropic-compatible protocol family.

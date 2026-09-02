@@ -1,139 +1,281 @@
-//! Axum routes: Cursor protocol plus llm-access operator APIs.
-
-mod admin;
-mod auth;
-mod status;
+//! Authenticated HTTP boundary around the Cursor/Grok protocol router.
 
 use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{Request, State},
+    http::{header, HeaderMap},
     middleware::{from_fn_with_state, Next},
     response::{IntoResponse, Response},
-    routing::get,
     Router,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use llm_access_cursor_protocol::registry::Registry;
+use llm_access::{
+    moderation::{
+        enforce_key_moderation, moderation_blocked_message, ModerationDecision, ModerationRequest,
+    },
+    provider::LimitRejection,
+};
+use llm_access_codex::request::{
+    extract_client_ip_from_headers, resolve_request_url_from_headers, serialize_headers_json,
+};
+use llm_access_core::{
+    provider::{ProtocolFamily, ProviderType},
+    store::AuthenticatedKey,
+};
+use llm_access_cursor_protocol::{
+    provider::{
+        CursorRequestLease, ManagedCursorContext, ManagedRequestMetadata, ManagedRouteMetadata,
+    },
+    registry::Registry,
+};
 
-use crate::{error::CursorGatewayError, limit::PromptPermit, AppState};
+use crate::{account_pool::SharedCursorAccountPool, error::CursorGatewayError, AppState};
 
-const MODERATION_BODY_LIMIT: usize = 32 * 1024 * 1024;
+const REQUEST_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
-/// Build the HTTP router.
+/// Build the data-plane router. Administrative APIs intentionally remain on
+/// the main `llm-access` service.
 pub fn router(state: AppState) -> Router {
-    let cursor = llm_access_cursor_protocol::server::app_with_monitor_and_media(
-        Arc::new(Registry::cursor_only()),
+    let protocol = llm_access_cursor_protocol::server::app_with_monitor(
+        Arc::new(Registry::new()),
         Some(state.monitor.clone()),
-        false,
     );
-    let operator = Router::new()
-        .route("/status", get(status::status))
-        .route("/admin/cursor-gateway/status", get(status::status))
-        .route("/admin/cursor-gateway/accounts", get(admin::accounts))
-        .route("/admin/cursor-gateway/usage", get(admin::usage))
-        .with_state(state.clone());
-    cursor
-        .merge(operator)
-        .layer(from_fn_with_state(state, gate))
+    protocol.layer(from_fn_with_state(state, shared_policy_gate))
 }
 
-async fn gate(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    let path = request.uri().path().to_string();
-    if path == "/healthz" {
+async fn shared_policy_gate(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.uri().path() == "/healthz" {
         return next.run(request).await;
     }
-    if let Err(error) = auth::authorize(&state, request.headers()) {
+
+    let secret = match presented_secret(request.headers()) {
+        Some(secret) => secret.to_string(),
+        None => {
+            return CursorGatewayError::authentication("missing bearer token").into_response();
+        },
+    };
+    let key = match state
+        .control_store
+        .authenticate_bearer_secret(&secret)
+        .await
+    {
+        Ok(Some(key)) => key,
+        Ok(None) => {
+            return CursorGatewayError::authentication("invalid bearer token").into_response();
+        },
+        Err(error) => {
+            tracing::error!(%error, "Cursor key authentication failed");
+            return CursorGatewayError::unavailable("authentication backend unavailable")
+                .into_response();
+        },
+    };
+    if let Err(error) = validate_key(&key) {
         return error.into_response();
     }
-    let limited =
-        matches!(path.as_str(), "/v1/messages" | "/v1/responses" | "/v1/messages/count_tokens");
-    let permit = if limited {
-        let runtime = state.runtime.read().await.clone();
-        match state
-            .limiter
-            .acquire("cursor", runtime.rpm, "cursor", runtime.prompt_max_concurrency)
-        {
-            Ok(permit) => Some(permit),
-            Err(error) => return error.into_response(),
-        }
-    } else {
-        None
-    };
-    let request = if limited {
-        match prepare_limited_request(&state, request).await {
-            Ok(request) => request,
-            Err(error) => return error.into_response(),
-        }
-    } else {
-        request
-    };
-    let response = next.run(request).await;
-    attach_permit(response, permit)
-}
+    if request.uri().path() == "/v1/models" {
+        return next.run(request).await;
+    }
 
-async fn prepare_limited_request(
-    state: &AppState,
-    request: Request,
-) -> Result<Request, CursorGatewayError> {
-    let fingerprint = crate::config::auth_fingerprint(
-        &state
-            .config
-            .auth_token()
-            .map_err(|error| CursorGatewayError::authentication(error.to_string()))?,
+    let pool = match SharedCursorAccountPool::load(
+        key.clone(),
+        Arc::clone(&state.route_store),
+        Arc::clone(&state.account_store),
+        Arc::clone(&state.request_limiter),
+        Arc::clone(&state.rpm_limiter),
+    )
+    .await
+    {
+        Ok(pool) => Arc::new(pool),
+        Err(error) => {
+            tracing::error!(key_id = %key.key_id, %error, "Cursor route resolution failed");
+            return CursorGatewayError::unavailable("Cursor account routing unavailable")
+                .into_response();
+        },
+    };
+    let Some(policy) = pool.policy().cloned() else {
+        return CursorGatewayError::unavailable(
+            "no eligible Cursor account is configured for this key",
+        )
+        .into_response();
+    };
+    let key_permit = match state.request_limiter.try_acquire(
+        format!("key:{}", key.key_id),
+        policy.request_max_concurrency,
+        policy.request_min_start_interval_ms,
+    ) {
+        Ok(permit) => permit,
+        Err(rejection) => return limit_error("key", rejection).into_response(),
+    };
+    let key_lease: Arc<dyn CursorRequestLease> = Arc::new(key_permit);
+    let request_metadata = ManagedRequestMetadata {
+        request_url: resolve_request_url_from_headers(request.headers(), request.uri()),
+        client_ip: extract_client_ip_from_headers(request.headers()),
+        request_headers_json: serialize_headers_json(request.headers()),
+        request_body_bytes: None,
+    };
+    let context = ManagedCursorContext::new(
+        ManagedRouteMetadata {
+            key_id: key.key_id.clone(),
+            key_name: key.key_name.clone(),
+            account_group_id_at_event: policy.account_group_id_at_event.clone(),
+            route_strategy_at_event: policy.route_strategy_at_event.as_storage_str().to_string(),
+            moderation_enabled: policy.moderation_enabled,
+        },
+        request_metadata,
+        pool,
+        key_lease,
     );
-    let session_header = session_id_from_headers(request.headers());
-    let session_key = session_header
-        .as_deref()
-        .map(|session| format!("cursor:{fingerprint}:{session}"));
-    let (parts, body) = request.into_parts();
-    let bytes = to_bytes(body, MODERATION_BODY_LIMIT).await.map_err(|_| {
-        CursorGatewayError::invalid_request("request body exceeds the 32MiB moderation limit")
-    })?;
-    state
-        .moderation
-        .read()
-        .await
-        .enforce(&bytes, session_key.as_deref())?;
-    Ok(Request::from_parts(parts, Body::from(bytes)))
+
+    let (mut request, context) = match prepare_request(&state, key, context, request).await {
+        Ok(prepared) => prepared,
+        Err(error) => return error.into_response(),
+    };
+    request.extensions_mut().insert(context.clone());
+    attach_context(next.run(request).await, context)
 }
 
-fn session_id_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
-    const NAMES: &[&str] =
-        &["x-session-id", "anthropic-session-id", "x-claude-code-session-id", "x-grok-session-id"];
-    NAMES.iter().find_map(|name| {
-        headers
-            .get(*name)
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
+async fn prepare_request(
+    state: &AppState,
+    key: AuthenticatedKey,
+    context: ManagedCursorContext,
+    request: Request,
+) -> Result<(Request, ManagedCursorContext), CursorGatewayError> {
+    let path = request.uri().path().to_string();
+    if !matches!(path.as_str(), "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses") {
+        return Ok((request, context));
+    }
+    let headers = request.headers().clone();
+    let session_id = session_id_from_headers(&headers);
+    let (parts, body) = request.into_parts();
+    let bytes = to_bytes(body, REQUEST_BODY_LIMIT)
+        .await
+        .map_err(|_| CursorGatewayError::invalid_request("request body exceeds 64 MiB"))?;
+    let mut context = context;
+    context.request_metadata.request_body_bytes =
+        Some(i64::try_from(bytes.len()).unwrap_or(i64::MAX));
+    let value = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .map_err(|_| CursorGatewayError::invalid_request("invalid JSON request body"))?;
+    let model = value
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    match enforce_key_moderation(
+        context.route.moderation_enabled,
+        &state.moderation,
+        ModerationRequest {
+            provider: "cursor",
+            key: &key,
+            session_id: session_id.as_deref(),
+            endpoint: &path,
+            model,
+            headers: &headers,
+            body: &bytes,
+            client_ip: &context.request_metadata.client_ip,
+        },
+        || llm_access_core::moderation::extract_moderation_text(&value),
+    ) {
+        ModerationDecision::Allow => {},
+        ModerationDecision::Block {
+            review_id,
+        } => {
+            return Err(CursorGatewayError::permission(moderation_blocked_message(&review_id)));
+        },
+    }
+    Ok((Request::from_parts(parts, Body::from(bytes)), context))
+}
+
+fn validate_key(key: &AuthenticatedKey) -> Result<(), CursorGatewayError> {
+    if key.status != "active" {
+        return Err(CursorGatewayError::permission("llm key is not active"));
+    }
+    if ProviderType::from_storage_str(&key.provider_type) != Some(ProviderType::Cursor)
+        || ProtocolFamily::from_storage_str(&key.protocol_family) != Some(ProtocolFamily::Anthropic)
+    {
+        return Err(CursorGatewayError::permission(
+            "llm key does not match the Cursor Anthropic route",
+        ));
+    }
+    if key.remaining_billable() <= 0 {
+        return Err(CursorGatewayError::rate_limited("key quota exhausted", 60));
+    }
+    Ok(())
+}
+
+fn presented_secret(headers: &HeaderMap) -> Option<&str> {
+    header_value(headers, "x-api-key").or_else(|| {
+        let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+        let (scheme, token) = value.split_once(' ')?;
+        scheme
+            .eq_ignore_ascii_case("bearer")
+            .then_some(token.trim())
+            .filter(|token| !token.is_empty())
     })
 }
 
-fn attach_permit(response: Response, permit: Option<PromptPermit>) -> Response {
-    let Some(permit) = permit else {
-        return response;
-    };
+fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn session_id_from_headers(headers: &HeaderMap) -> Option<String> {
+    [
+        "x-claude-code-session-id",
+        "x-session-id",
+        "anthropic-session-id",
+        "x-grok-session-id",
+        "x-grok-conv-id",
+    ]
+    .into_iter()
+    .find_map(|name| header_value(headers, name).map(str::to_string))
+}
+
+fn limit_error(scope: &str, rejection: LimitRejection) -> CursorGatewayError {
+    let retry_after = rejection.wait.map(duration_secs_ceil).unwrap_or(1);
+    CursorGatewayError::rate_limited(
+        format!(
+            "Cursor {scope} request limit reached: {} in_flight={}",
+            rejection.reason, rejection.in_flight
+        ),
+        retry_after,
+    )
+}
+
+fn duration_secs_ceil(duration: Duration) -> u64 {
+    duration
+        .as_secs()
+        .saturating_add(u64::from(duration.subsec_nanos() > 0))
+        .max(1)
+}
+
+fn attach_context(response: Response, context: ManagedCursorContext) -> Response {
     response.map(|body| {
-        Body::new(PermitBody {
+        Body::new(ContextBody {
             inner: body,
-            _permit: permit,
+            _context: context,
         })
     })
 }
 
-struct PermitBody {
+struct ContextBody {
     inner: Body,
-    _permit: PromptPermit,
+    _context: ManagedCursorContext,
 }
 
-impl HttpBody for PermitBody {
+impl HttpBody for ContextBody {
     type Data = Bytes;
     type Error = axum::Error;
 
@@ -150,5 +292,29 @@ impl HttpBody for PermitBody {
 
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use llm_access_core::store::AuthenticatedKey;
+
+    use super::validate_key;
+
+    #[test]
+    fn rejects_non_cursor_keys() {
+        let key = AuthenticatedKey {
+            key_id: "key-a".into(),
+            key_name: "A".into(),
+            provider_type: "codex".into(),
+            protocol_family: "openai".into(),
+            status: "active".into(),
+            quota_billable_limit: 100,
+            billable_tokens_used: 0,
+            codex_responses_lite_enabled: false,
+            codex_full_request_logging_enabled: false,
+            kiro_thinking_guard_enabled: false,
+        };
+        assert!(validate_key(&key).is_err());
     }
 }

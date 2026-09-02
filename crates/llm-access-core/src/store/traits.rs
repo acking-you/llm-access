@@ -25,6 +25,9 @@ use super::{
     },
     codex_status::CodexRateLimitStatus,
     config::AdminRuntimeConfig,
+    cursor_account::{
+        AdminCursorAccount, AdminCursorAccountPatch, NewAdminCursorAccount, ProviderCursorRoute,
+    },
     groups::{
         AdminAccountGroup, AdminAccountGroupOption, AdminAccountGroupPatch, AdminAccountGroupsPage,
         NewAdminAccountGroup,
@@ -233,6 +236,14 @@ pub trait ProviderRouteStore: Send + Sync {
         account_name: &str,
     ) -> anyhow::Result<Option<ProviderCodexRoute>>;
 
+    /// Resolve Cursor account candidates allowed by an authenticated key.
+    async fn resolve_cursor_route_candidates(
+        &self,
+        _key: &AuthenticatedKey,
+    ) -> anyhow::Result<Vec<ProviderCursorRoute>> {
+        Ok(Vec::new())
+    }
+
     /// Resolve the Kiro account to use for an authenticated key.
     async fn resolve_kiro_route(
         &self,
@@ -325,6 +336,38 @@ pub trait ProviderRouteStore: Send + Sync {
     ) -> anyhow::Result<()> {
         Ok(())
     }
+}
+
+/// Admin CRUD for managed Cursor OAuth accounts.
+#[async_trait]
+pub trait AdminCursorAccountStore: Send + Sync {
+    /// List all Cursor accounts.
+    async fn list_admin_cursor_accounts(&self) -> anyhow::Result<Vec<AdminCursorAccount>>;
+
+    /// Get one Cursor account by its stable name.
+    async fn get_admin_cursor_account(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<Option<AdminCursorAccount>>;
+
+    /// Create one Cursor account.
+    async fn create_admin_cursor_account(
+        &self,
+        account: NewAdminCursorAccount,
+    ) -> anyhow::Result<AdminCursorAccount>;
+
+    /// Patch one Cursor account.
+    async fn patch_admin_cursor_account(
+        &self,
+        name: &str,
+        patch: AdminCursorAccountPatch,
+    ) -> anyhow::Result<Option<AdminCursorAccount>>;
+
+    /// Delete one Cursor account.
+    async fn delete_admin_cursor_account(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<Option<AdminCursorAccount>>;
 }
 
 /// Admin direct Anthropic upstream channel management queries used by the Kiro

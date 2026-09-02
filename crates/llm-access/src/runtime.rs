@@ -1,27 +1,29 @@
 //! Runtime startup validation for the standalone LLM access service.
 
+#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::RwLock,
     time::{Duration, Instant},
 };
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{anyhow, Context};
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use async_trait::async_trait;
 use llm_access_core::store::{
     AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
-    AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
-    AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
-    CodexResetCreditStore, ControlStore, EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore,
-    EmptyAdminAnthropicUpstreamStore, EmptyAdminCodexAccountStore, EmptyAdminConfigStore,
-    EmptyAdminKeyStore, EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore,
-    EmptyAdminModerationStore, EmptyAdminProxyStore, EmptyAdminReviewQueueStore,
-    EmptyCodexResetCreditStore, EmptyProviderRouteStore, EmptyPublicAccessStore,
-    EmptyPublicCommunityStore, EmptyPublicStatusStore, EmptyPublicSubmissionStore,
-    EmptyPublicUsageStore, ProviderRouteStore, PublicAccessStore, PublicCommunityStore,
-    PublicStatusStore, PublicSubmissionStore, PublicUsageStore, DEFAULT_CODEX_CLIENT_VERSION,
+    AdminCodexAccountStore, AdminConfigStore, AdminCursorAccountStore, AdminKeyStore,
+    AdminKiroAccountStore, AdminKiroModelStore, AdminModerationStore, AdminProxyStore,
+    AdminReviewQueueStore, CodexResetCreditStore, ControlStore, EmptyAdminAccountGroupStore,
+    EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore, EmptyAdminCodexAccountStore,
+    EmptyAdminConfigStore, EmptyAdminCursorAccountStore, EmptyAdminKeyStore,
+    EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore, EmptyAdminModerationStore,
+    EmptyAdminProxyStore, EmptyAdminReviewQueueStore, EmptyCodexResetCreditStore,
+    EmptyProviderRouteStore, EmptyPublicAccessStore, EmptyPublicCommunityStore,
+    EmptyPublicStatusStore, EmptyPublicSubmissionStore, EmptyPublicUsageStore, ProviderRouteStore,
+    PublicAccessStore, PublicCommunityStore, PublicStatusStore, PublicSubmissionStore,
+    PublicUsageStore, DEFAULT_CODEX_CLIENT_VERSION,
 };
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use llm_access_core::store::{
@@ -79,6 +81,7 @@ pub struct LlmAccessRuntime {
     admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
     admin_proxy_store: Arc<dyn AdminProxyStore>,
     admin_codex_account_store: Arc<dyn AdminCodexAccountStore>,
+    admin_cursor_account_store: Arc<dyn AdminCursorAccountStore>,
     admin_kiro_account_store: Arc<dyn AdminKiroAccountStore>,
     admin_kiro_model_store: Arc<dyn AdminKiroModelStore>,
     kiro_model_registry: Arc<crate::kiro_models::KiroModelRegistry>,
@@ -115,6 +118,7 @@ struct LlmAccessStores {
     admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
     admin_proxy_store: Arc<dyn AdminProxyStore>,
     admin_codex_account_store: Arc<dyn AdminCodexAccountStore>,
+    admin_cursor_account_store: Arc<dyn AdminCursorAccountStore>,
     admin_kiro_account_store: Arc<dyn AdminKiroAccountStore>,
     admin_kiro_model_store: Arc<dyn AdminKiroModelStore>,
     kiro_model_registry: Arc<crate::kiro_models::KiroModelRegistry>,
@@ -148,6 +152,7 @@ trait RuntimeRepository:
     + AdminAccountUsageStore
     + AdminProxyStore
     + AdminCodexAccountStore
+    + AdminCursorAccountStore
     + AdminKiroAccountStore
     + AdminKiroModelStore
     + AdminAnthropicUpstreamStore
@@ -175,6 +180,7 @@ impl<T> RuntimeRepository for T where
         + AdminAccountUsageStore
         + AdminProxyStore
         + AdminCodexAccountStore
+        + AdminCursorAccountStore
         + AdminKiroAccountStore
         + AdminKiroModelStore
         + AdminAnthropicUpstreamStore
@@ -202,6 +208,7 @@ trait RuntimeRepository:
     + AdminAccountUsageStore
     + AdminProxyStore
     + AdminCodexAccountStore
+    + AdminCursorAccountStore
     + AdminKiroAccountStore
     + AdminKiroModelStore
     + AdminAnthropicUpstreamStore
@@ -228,6 +235,7 @@ impl<T> RuntimeRepository for T where
         + AdminAccountUsageStore
         + AdminProxyStore
         + AdminCodexAccountStore
+        + AdminCursorAccountStore
         + AdminKiroAccountStore
         + AdminKiroModelStore
         + AdminAnthropicUpstreamStore
@@ -297,6 +305,7 @@ impl LlmAccessRuntime {
             admin_account_usage_store: Arc::new(EmptyAdminAccountUsageStore),
             admin_proxy_store: Arc::new(EmptyAdminProxyStore),
             admin_codex_account_store: Arc::new(EmptyAdminCodexAccountStore),
+            admin_cursor_account_store: Arc::new(EmptyAdminCursorAccountStore),
             admin_kiro_account_store: Arc::new(EmptyAdminKiroAccountStore),
             admin_kiro_model_store: Arc::new(EmptyAdminKiroModelStore),
             kiro_model_registry: Arc::new(crate::kiro_models::KiroModelRegistry::default()),
@@ -336,6 +345,7 @@ impl LlmAccessRuntime {
             admin_account_usage_store: stores.admin_account_usage_store,
             admin_proxy_store: stores.admin_proxy_store,
             admin_codex_account_store: stores.admin_codex_account_store,
+            admin_cursor_account_store: stores.admin_cursor_account_store,
             admin_kiro_account_store: stores.admin_kiro_account_store,
             admin_kiro_model_store: stores.admin_kiro_model_store,
             kiro_model_registry: stores.kiro_model_registry,
@@ -492,6 +502,7 @@ impl LlmAccessRuntime {
         let admin_account_usage_store: Arc<dyn AdminAccountUsageStore> = repository.clone();
         let admin_proxy_store: Arc<dyn AdminProxyStore> = repository.clone();
         let admin_codex_account_store: Arc<dyn AdminCodexAccountStore> = repository.clone();
+        let admin_cursor_account_store: Arc<dyn AdminCursorAccountStore> = repository.clone();
         let admin_kiro_account_store: Arc<dyn AdminKiroAccountStore> = repository.clone();
         let admin_kiro_model_store: Arc<dyn AdminKiroModelStore> = repository.clone();
         let admin_anthropic_upstream_store: Arc<dyn AdminAnthropicUpstreamStore> =
@@ -529,6 +540,7 @@ impl LlmAccessRuntime {
             admin_account_usage_store,
             admin_proxy_store,
             admin_codex_account_store,
+            admin_cursor_account_store,
             admin_kiro_account_store,
             admin_kiro_model_store,
             kiro_model_registry,
@@ -628,6 +640,11 @@ impl LlmAccessRuntime {
         Arc::clone(&self.admin_codex_account_store)
     }
 
+    /// Admin Cursor account store used by the shared inventory endpoints.
+    pub fn admin_cursor_account_store(&self) -> Arc<dyn AdminCursorAccountStore> {
+        Arc::clone(&self.admin_cursor_account_store)
+    }
+
     /// Admin Kiro account store used by local admin endpoints.
     pub fn admin_kiro_account_store(&self) -> Arc<dyn AdminKiroAccountStore> {
         Arc::clone(&self.admin_kiro_account_store)
@@ -685,14 +702,6 @@ impl LlmAccessRuntime {
         self.usage_journal_sink.clone()
     }
 
-    /// No producer journal sink is available without DuckDB runtime support.
-    #[cfg(not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")))]
-    pub(crate) fn usage_journal_sink(
-        &self,
-    ) -> Option<Arc<crate::usage_journal::JournalUsageEventSink>> {
-        None
-    }
-
     /// Public submission store used by unauthenticated public endpoints.
     pub fn public_submission_store(&self) -> Arc<dyn PublicSubmissionStore> {
         Arc::clone(&self.public_submission_store)
@@ -748,6 +757,7 @@ fn usage_flush_config(runtime_config: &AdminRuntimeConfig) -> UsageFlushConfig {
     }
 }
 
+#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 fn estimate_usage_event_bytes(event: &UsageEvent) -> usize {
     event.event_id.len()
         + event.provider_type.as_storage_str().len()

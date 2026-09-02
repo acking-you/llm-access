@@ -1,31 +1,35 @@
+use std::{
+    io::Write,
+    time::{Duration, Instant},
+};
+
 use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::StreamExt;
+use llm_access_core::store::ProviderProxyConfig;
 use prost::Message;
 use serde_json::json;
-use std::io::Write;
-use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-use crate::config;
-use crate::logging::create_logger;
-use crate::paths;
-use crate::providers::cursor::connect::{
-    ConnectFrame, ConnectFrameDecoder, FLAG_END, FLAG_GZIP,
-    cursor_connect_error_is_missing_conversation_data, cursor_connect_error_is_missing_image,
-    encode_connect_frame, parse_connect_error,
-};
-use crate::providers::cursor::live::{
-    ambiguous_http1_append_error, cursor_error_is_kv_blob_overflow,
-};
-use crate::providers::cursor::model::CursorModelResolution;
-use crate::providers::cursor::proto::{
-    self, AgentClientMessage, ClientHeartbeat, ExecClientMessage, RequestContext,
-    RequestContextResult, RequestContextSuccess, RunRequest,
-};
-use crate::providers::cursor::request::CursorSelectedImage;
-use crate::providers::cursor::response::{
-    CursorStreamEvent, decode_upstream_response, normalize_cursor_text_delta,
+use crate::{
+    config,
+    logging::create_logger,
+    paths,
+    providers::cursor::{
+        connect::{
+            ConnectFrame, ConnectFrameDecoder, FLAG_END, FLAG_GZIP,
+            cursor_connect_error_is_missing_conversation_data,
+            cursor_connect_error_is_missing_image, encode_connect_frame, parse_connect_error,
+        },
+        live::{ambiguous_http1_append_error, cursor_error_is_kv_blob_overflow},
+        model::CursorModelResolution,
+        proto::{
+            self, AgentClientMessage, ClientHeartbeat, ExecClientMessage, RequestContext,
+            RequestContextResult, RequestContextSuccess, RunRequest,
+        },
+        request::CursorSelectedImage,
+        response::{CursorStreamEvent, decode_upstream_response, normalize_cursor_text_delta},
+    },
 };
 
 /// Upstream response from the Cursor API.
@@ -111,10 +115,7 @@ fn apply_cursor_reqwest_mode(
     mode: CursorReqwestMode,
 ) -> reqwest::ClientBuilder {
     match mode {
-        CursorReqwestMode::CleartextH2PriorKnowledge => {
-            // Mock/tests use http://127.0.0.1 — never send loopback through Clash.
-            builder.no_proxy().http2_prior_knowledge()
-        }
+        CursorReqwestMode::CleartextH2PriorKnowledge => builder.http2_prior_knowledge(),
         CursorReqwestMode::Http1Only => builder.http1_only(),
         // gRPC keepalive: do not PING more often than ~60s. 10s/15s closed the
         // shared H2 connection (every live stream) when Clash delayed ACK.
@@ -142,10 +143,20 @@ impl CursorHttpClient {
 
     /// Build a client pinned to HTTP/1.1 (`true`) or HTTP/2 (`false`).
     ///
-    /// RunSSE fallback must use this with `true`. A default H2 client posting to
-    /// `/RunSSE` still negotiates HTTP/2, which is what made 0.1.36's "HTTP/1"
-    /// reconnect die with `stream error received: unexpected internal error`.
+    /// RunSSE fallback must use this with `true`. A default H2 client posting
+    /// to `/RunSSE` still negotiates HTTP/2, which is what made 0.1.36's
+    /// "HTTP/1" reconnect die with `stream error received: unexpected
+    /// internal error`.
     pub fn with_prefer_http1(prefer_http1: bool) -> Self {
+        Self::with_prefer_http1_and_proxy(prefer_http1, None)
+    }
+
+    /// Build a client with the proxy selected by shared llm-access account
+    /// policy. Passing `None` retains the existing environment-proxy behavior.
+    pub fn with_prefer_http1_and_proxy(
+        prefer_http1: bool,
+        proxy: Option<&ProviderProxyConfig>,
+    ) -> Self {
         let base_url = config::cursor_base_url();
         let is_cleartext = base_url.starts_with("http://");
         let timeout_secs = config::cursor_request_timeout_secs();
@@ -156,7 +167,7 @@ impl CursorHttpClient {
         //
         // Reuse TLS+H2 connections across turns — `pool_max_idle_per_host(0)` forced
         // a full TCP+TLS handshake on every claude -p / messages call (~100–400ms).
-        let mut builder = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(15))
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .pool_max_idle_per_host(8)
@@ -165,12 +176,9 @@ impl CursorHttpClient {
         let _ = timeout_secs; // retained for error messages / hard-timeout default
 
         let mode = cursor_reqwest_mode(prefer_http1, is_cleartext);
-        if !is_cleartext
-            && cursor_http_bypass_proxy(std::env::var("CCP_CURSOR_NO_PROXY").ok().as_deref())
-        {
-            builder = builder.no_proxy();
-        }
-        builder = apply_cursor_reqwest_mode(builder, mode);
+        let builder = llm_access_support::provider_http::apply_provider_proxy(builder, proxy)
+            .expect("shared Cursor proxy URL must be validated before route selection");
+        let builder = apply_cursor_reqwest_mode(builder, mode);
         let http1_only = matches!(mode, CursorReqwestMode::Http1Only);
 
         let client = builder.build().expect("CursorHttpClient: reqwest client");
@@ -189,9 +197,10 @@ impl CursorHttpClient {
 
     /// Fetch the live Cursor model catalog via `AgentService/GetUsableModels`.
     ///
-    /// Prefers Connect JSON (same as official CLI `agent models`); falls back to
-    /// Connect protobuf unary when JSON fails. Results are cached in-process for
-    /// ~5 minutes and partitioned by the active Cursor account.
+    /// Prefers Connect JSON (same as official CLI `agent models`); falls back
+    /// to Connect protobuf unary when JSON fails. Results are cached
+    /// in-process for ~5 minutes and partitioned by the active Cursor
+    /// account.
     pub async fn fetch_usable_models(&self, token: &str) -> Result<Vec<String>, CursorError> {
         // Capture the account generation before the network request. Auth can
         // be hot-swapped by another process while this request is in flight;
@@ -209,9 +218,9 @@ impl CursorHttpClient {
                     models.clone(),
                 );
                 return Ok(models);
-            }
-            Ok(_) => { /* empty — try proto */ }
-            Err(_) => { /* fall through to proto */ }
+            },
+            Ok(_) => { /* empty — try proto */ },
+            Err(_) => { /* fall through to proto */ },
         }
 
         let models = self.fetch_usable_models_proto(token).await?;
@@ -386,16 +395,10 @@ impl CursorHttpClient {
             options.expected_conversation_id,
             continuation.conversation_id.as_deref(),
         );
-        let request_prompt = if binding_rotated {
-            options.reset_user_text.unwrap_or(prompt)
-        } else {
-            prompt
-        };
-        let request_images = if binding_rotated {
-            options.reset_images.unwrap_or(images)
-        } else {
-            images
-        };
+        let request_prompt =
+            if binding_rotated { options.reset_user_text.unwrap_or(prompt) } else { prompt };
+        let request_images =
+            if binding_rotated { options.reset_images.unwrap_or(images) } else { images };
         if binding_rotated {
             create_logger("cursor").warn(
                 "continuation_binding_changed_before_buffered_open",
@@ -436,10 +439,7 @@ impl CursorHttpClient {
             .map_err(|e| CursorError::internal(format!("prost encode: {e}")))?;
         let first_frame = encode_connect_frame(&payload, 0);
 
-        let url = format!(
-            "{}/agent.v1.AgentService/Run",
-            self.base_url.trim_end_matches('/')
-        );
+        let url = format!("{}/agent.v1.AgentService/Run", self.base_url.trim_end_matches('/'));
 
         let client_version = config::cursor_client_version();
         let client_type = options
@@ -448,11 +448,7 @@ impl CursorHttpClient {
             .filter(|value| !value.is_empty())
             .map(str::to_string)
             .unwrap_or_else(config::cursor_client_type);
-        let ghost_mode = if config::cursor_ghost_mode() {
-            "true"
-        } else {
-            "false"
-        };
+        let ghost_mode = if config::cursor_ghost_mode() { "true" } else { "false" };
         let profile = config::cursor_client_profile();
         let ide_profile = profile.eq_ignore_ascii_case("ide");
 
@@ -472,10 +468,8 @@ impl CursorHttpClient {
         let use_http1_sse = buffered_run_use_http1_sse(use_bidi, self.prefers_http1());
 
         let (tx, h1_append, body, url, heartbeat_task) = if use_http1_sse {
-            let run_url = format!(
-                "{}/agent.v1.AgentService/RunSSE",
-                self.base_url.trim_end_matches('/')
-            );
+            let run_url =
+                format!("{}/agent.v1.AgentService/RunSSE", self.base_url.trim_end_matches('/'));
             let sse_body = super::http1::encode_run_sse_request(&request_id)?;
             let append = super::http1::BidiAppendSession::new(
                 self.client.clone(),
@@ -542,12 +536,12 @@ impl CursorHttpClient {
                         Err(_) => break,
                     };
                     match hb_tx.try_send(Ok(frame)) {
-                        Ok(()) => {}
+                        Ok(()) => {},
                         // A full queue means the body pump is already
                         // carrying useful frames. Drop this tick and let the
                         // next interval try again; awaiting here can block
                         // the producer forever and starve a KV reply.
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {},
                         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
@@ -556,21 +550,9 @@ impl CursorHttpClient {
             let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
                 rx.recv().await.map(|item| (item, rx))
             });
-            (
-                Some(tx),
-                None,
-                reqwest::Body::wrap_stream(body_stream),
-                url,
-                Some(heartbeat_task),
-            )
+            (Some(tx), None, reqwest::Body::wrap_stream(body_stream), url, Some(heartbeat_task))
         } else {
-            (
-                None,
-                None,
-                reqwest::Body::from(first_frame.to_vec()),
-                url,
-                None,
-            )
+            (None, None, reqwest::Body::from(first_frame.to_vec()), url, None)
         };
         let mut heartbeat_task = AbortOnDrop::new(heartbeat_task);
 
@@ -614,13 +596,8 @@ impl CursorHttpClient {
             }
         }
 
-        let checksum_mode = std::env::var("CCP_CURSOR_CHECKSUM_MODE").unwrap_or_else(|_| {
-            if ide_profile {
-                "token".into()
-            } else {
-                "none".into()
-            }
-        });
+        let checksum_mode = std::env::var("CCP_CURSOR_CHECKSUM_MODE")
+            .unwrap_or_else(|_| if ide_profile { "token".into() } else { "none".into() });
         if !checksum_mode.eq_ignore_ascii_case("none")
             && !checksum_mode.eq_ignore_ascii_case("off")
             && !checksum_mode.eq_ignore_ascii_case("0")
@@ -652,7 +629,7 @@ impl CursorHttpClient {
                 heartbeat_task.abort();
                 drop(tx);
                 return Err(buffered_open_reqwest_error(e, self.timeout_secs));
-            }
+            },
             Err(_) => {
                 heartbeat_task.abort();
                 drop(tx);
@@ -664,7 +641,7 @@ impl CursorHttpClient {
                     ),
                     None,
                 ));
-            }
+            },
         };
 
         let status = resp.status().as_u16();
@@ -730,9 +707,7 @@ impl CursorHttpClient {
         let read_err = loop {
             if started.elapsed() > Duration::from_secs(hard_secs) {
                 finish_reason = "hard_timeout";
-                break Some(format!(
-                    "hard timeout after {hard_secs}s (CCP_CURSOR_TIMEOUT_SECS)"
-                ));
+                break Some(format!("hard timeout after {hard_secs}s (CCP_CURSOR_TIMEOUT_SECS)"));
             }
 
             // Adaptive idle: once we have assistant text (and no open tool wait),
@@ -800,7 +775,7 @@ impl CursorHttpClient {
                     break Some(format!(
                         "idle timeout after {setup_idle_secs}s with no useful progress"
                     ));
-                }
+                },
                 Ok(Some(Ok(chunk))) => {
                     if status >= 400 && raw_error_body.len() < MAX_BUFFERED_ERROR_BODY_BYTES {
                         let remaining = MAX_BUFFERED_ERROR_BODY_BYTES - raw_error_body.len();
@@ -880,12 +855,13 @@ impl CursorHttpClient {
                                             heartbeat_task.abort();
                                             drop(tx);
                                             return Err(error);
-                                        }
+                                        },
                                     };
                                     let send_result = if let Some(tx_ref) = tx.as_ref() {
                                         tx_ref.send(Ok(reply)).await.map_err(|_| {
                                             CursorError::internal(
-                                                "Cursor BiDi request stream closed while replying to request_context",
+                                                "Cursor BiDi request stream closed while replying \
+                                                 to request_context",
                                             )
                                         })
                                     } else if let Some(append) = h1_append.as_ref() {
@@ -911,17 +887,18 @@ impl CursorHttpClient {
                                     last_progress = Instant::now();
                                     cursor_debug_log(
                                         &format!(
-                                            "auto-replied request_context_result #{request_context_replies}"
+                                            "auto-replied request_context_result \
+                                             #{request_context_replies}"
                                         ),
                                         &[],
                                     );
                                 }
                             }
-                        }
+                        },
                         Err(e) => {
                             finish_reason = "frame_decode";
                             break Some(format!("frame decode: {e}"));
-                        }
+                        },
                     }
                     // Tool call ready → hand off to Claude Code immediately.
                     if saw_tool_call {
@@ -972,15 +949,15 @@ impl CursorHttpClient {
                         finish_reason = "complete_idle_after_text";
                         break None;
                     }
-                }
+                },
                 Ok(Some(Err(e))) => {
                     finish_reason = "read_error";
                     break Some(format!("read body: {e}"));
-                }
+                },
                 Ok(None) => {
                     finish_reason = "stream_closed";
                     break None;
-                }
+                },
             }
         };
 
@@ -989,8 +966,8 @@ impl CursorHttpClient {
         heartbeat_task.abort();
         drop(tx);
 
-        // Always emit debug when requested — including error paths. TUI mode
-        // suppresses stderr, so we also write proxy.log + cursor-debug.log.
+        // Always emit debug when requested, including error paths, and retain
+        // it in proxy.log + cursor-debug.log when stderr is unavailable.
         let model_id = resolved.model_id.as_str();
         let body_len = body_bytes.len();
         let elapsed_ms = started.elapsed().as_millis();
@@ -1000,13 +977,19 @@ impl CursorHttpClient {
         let decoded_terminal = body_has_terminal_end(&body_bytes);
         cursor_debug_log(
             &format!(
-                "profile={profile} type={client_type} ver={client_version} model={model_id} bidi={use_bidi} status={status} body_len={body_len} frames={frame_count} saw_end={saw_end} saw_text={saw_text} saw_tool={saw_tool_call} saw_turn_ended={saw_turn_ended} saw_eos={saw_eos} decoded_terminal={decoded_terminal} think_done={saw_thinking_completed} useful={useful} finish={finish_reason} elapsed_ms={elapsed_ms} rc_replies={request_context_replies} complete_idle_ms={complete_idle_ms} read_err={read_err:?} grpc_message={error_detail:?}"
+                "profile={profile} type={client_type} ver={client_version} model={model_id} \
+                 bidi={use_bidi} status={status} body_len={body_len} frames={frame_count} \
+                 saw_end={saw_end} saw_text={saw_text} saw_tool={saw_tool_call} \
+                 saw_turn_ended={saw_turn_ended} saw_eos={saw_eos} \
+                 decoded_terminal={decoded_terminal} think_done={saw_thinking_completed} \
+                 useful={useful} finish={finish_reason} elapsed_ms={elapsed_ms} \
+                 rc_replies={request_context_replies} complete_idle_ms={complete_idle_ms} \
+                 read_err={read_err:?} grpc_message={error_detail:?}"
             ),
             &body_bytes,
         );
         if std::env::var_os("CCP_CURSOR_DEBUG").is_some() && !body_bytes.is_empty() {
-            let dump = paths::resolve_state_dir(&crate::paths::DirResolverEnv::default())
-                .join("cursor-last-body.bin");
+            let dump = paths::state_dir().join("cursor-last-body.bin");
             let _ = std::fs::write(&dump, &body_bytes);
         }
 
@@ -1022,10 +1005,7 @@ impl CursorHttpClient {
                 )
                 && (useful || body_has_useful_content(&body_bytes))
             {
-                cursor_debug_log(
-                    &format!("accepting body after stream close: {msg}"),
-                    &body_bytes,
-                );
+                cursor_debug_log(&format!("accepting body after stream close: {msg}"), &body_bytes);
                 // fall through to Ok
             } else {
                 // Preserve an upstream HTTP status even when the response
@@ -1052,7 +1032,8 @@ impl CursorHttpClient {
                     run_agent_empty_body_detail(msg, frame_count)
                 } else {
                     format!(
-                        "{msg} (got {frame_count} Connect frames / {} bytes; no decodable text/thinking yet. May still be waiting for more exec tools.)",
+                        "{msg} (got {frame_count} Connect frames / {} bytes; no decodable \
+                         text/thinking yet. May still be waiting for more exec tools.)",
                         body_bytes.len(),
                     )
                 };
@@ -1116,11 +1097,7 @@ impl CursorHttpClient {
         }
 
         if body_bytes.is_empty() {
-            return Err(CursorError::new(
-                502,
-                "Cursor upstream returned empty body",
-                error_detail,
-            ));
+            return Err(CursorError::new(502, "Cursor upstream returned empty body", error_detail));
         }
 
         Ok(CursorUpstreamResponse {
@@ -1131,8 +1108,7 @@ impl CursorHttpClient {
     }
 }
 
-/// Debug helper: TUI `serve` suppresses stderr, so eprintln alone is invisible.
-/// When `CCP_CURSOR_DEBUG` is set, write to proxy.log + cursor-debug.log and try stderr.
+/// When `CCP_CURSOR_DEBUG` is set, write to durable logs and try stderr too.
 fn cursor_debug_log(summary: &str, body: &[u8]) {
     if std::env::var_os("CCP_CURSOR_DEBUG").is_none() {
         return;
@@ -1153,8 +1129,7 @@ fn cursor_debug_log(summary: &str, body: &[u8]) {
     create_logger("cursor").info("cursor_debug", Some(fields));
 
     // 2) Dedicated plain-text log next to proxy.log
-    let path =
-        paths::resolve_state_dir(&crate::paths::DirResolverEnv::default()).join("cursor-debug.log");
+    let path = paths::state_dir().join("cursor-debug.log");
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1163,7 +1138,7 @@ fn cursor_debug_log(summary: &str, body: &[u8]) {
         let _ = writeln!(f, "{line}");
     }
 
-    // 3) stderr only when not suppressed by TUI
+    // 3) Best-effort stderr for interactive diagnostics.
     let _ = writeln!(std::io::stderr(), "{line}");
 }
 
@@ -1210,10 +1185,8 @@ fn buffered_open_reqwest_error(error: reqwest::Error, timeout_secs: u64) -> Curs
         && converted.status >= 500
         && !crate::retry::is_policy_rate_limit(&converted.client_message())
     {
-        converted.message = format!(
-            "Cursor Agent open failed; acceptance is ambiguous: {}",
-            converted.message
-        );
+        converted.message =
+            format!("Cursor Agent open failed; acceptance is ambiguous: {}", converted.message);
     }
     converted
 }
@@ -1243,15 +1216,6 @@ fn buffered_finish_accepts_incomplete(
     // (`complete_idle_after_text`). 502 here makes grok-build retry the
     // same buffered monologue.
     finish_reason == "complete_idle_after_text" && saw_text
-}
-
-/// `CCP_CURSOR_NO_PROXY=1` skips HTTP(S)_PROXY for Cursor API calls.
-/// Clash/Surge TUN mode ignores this — those users need a DIRECT rule for `*.cursor.sh`.
-pub(crate) fn cursor_http_bypass_proxy(raw: Option<&str>) -> bool {
-    matches!(
-        raw.unwrap_or("").trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
 }
 
 /// Re-encode a decoded Connect frame into the retained response body.
@@ -1351,18 +1315,15 @@ fn body_has_terminal_end(body: &[u8]) -> bool {
     })
 }
 
-/// Shared identity headers for AgentService unary + BiDi calls (CLI/IDE profile).
+/// Shared identity headers for AgentService unary + BiDi calls (CLI/IDE
+/// profile).
 fn apply_cursor_identity_headers(
     mut req: reqwest::RequestBuilder,
     token: &str,
 ) -> reqwest::RequestBuilder {
     let client_version = config::cursor_client_version();
     let client_type = config::cursor_client_type();
-    let ghost_mode = if config::cursor_ghost_mode() {
-        "true"
-    } else {
-        "false"
-    };
+    let ghost_mode = if config::cursor_ghost_mode() { "true" } else { "false" };
     let profile = config::cursor_client_profile();
     let ide_profile = profile.eq_ignore_ascii_case("ide");
 
@@ -1392,13 +1353,8 @@ fn apply_cursor_identity_headers(
         }
     }
 
-    let checksum_mode = std::env::var("CCP_CURSOR_CHECKSUM_MODE").unwrap_or_else(|_| {
-        if ide_profile {
-            "token".into()
-        } else {
-            "none".into()
-        }
-    });
+    let checksum_mode = std::env::var("CCP_CURSOR_CHECKSUM_MODE")
+        .unwrap_or_else(|_| if ide_profile { "token".into() } else { "none".into() });
     if !checksum_mode.eq_ignore_ascii_case("none")
         && !checksum_mode.eq_ignore_ascii_case("off")
         && !checksum_mode.eq_ignore_ascii_case("0")
@@ -1436,11 +1392,7 @@ pub fn parse_usable_models_json(body: &str) -> Result<Vec<String>, CursorError> 
             .or_else(|| value.pointer("/error/message"))
             .and_then(|v| v.as_str())
             .unwrap_or("GetUsableModels error");
-        return Err(CursorError::new(
-            502,
-            msg.to_string(),
-            Some(body.chars().take(500).collect()),
-        ));
+        return Err(CursorError::new(502, msg.to_string(), Some(body.chars().take(500).collect())));
     }
 
     let models = value
@@ -1497,9 +1449,7 @@ fn decode_usable_models_proto(body: &[u8]) -> Result<Vec<String>, CursorError> {
         }
     }
 
-    Err(CursorError::internal(
-        "GetUsableModels proto: could not decode response",
-    ))
+    Err(CursorError::internal("GetUsableModels proto: could not decode response"))
 }
 
 fn model_details_to_ids(models: &[proto::ModelDetails]) -> Vec<String> {
@@ -1542,7 +1492,8 @@ pub(crate) fn encode_client_heartbeat_frame() -> Result<Bytes, CursorError> {
     Ok(CACHED.get_or_init(|| frame.clone()).clone())
 }
 
-/// Build empty-success `request_context_result` for an exec_server_message frame.
+/// Build empty-success `request_context_result` for an exec_server_message
+/// frame.
 fn build_request_context_reply(frame: &ConnectFrame) -> Result<Option<Bytes>, CursorError> {
     if frame.flags & FLAG_END != 0 {
         return Ok(None);
@@ -1667,7 +1618,9 @@ pub(crate) fn build_run_request_with_continuation(
                     selected_context: if selected_images.is_empty() {
                         None
                     } else {
-                        Some(proto::SelectedContext { selected_images })
+                        Some(proto::SelectedContext {
+                            selected_images,
+                        })
                     },
                     mode: resolved.mode.as_proto_enum(),
                 }),
@@ -1703,7 +1656,7 @@ pub(crate) fn build_run_request_with_continuation(
                 ) =>
             {
                 Some(true)
-            }
+            },
             Ok(raw)
                 if matches!(
                     raw.trim().to_ascii_lowercase().as_str(),
@@ -1711,7 +1664,7 @@ pub(crate) fn build_run_request_with_continuation(
                 ) =>
             {
                 Some(false)
-            }
+            },
             _ => None,
         },
         harness: std::env::var("CCP_CURSOR_HARNESS")
@@ -1726,7 +1679,8 @@ pub(crate) fn build_run_request_with_continuation(
 }
 
 /// Mid-turn reconnect: Cursor CLI sends `ResumeAction` with the latest
-/// conversation checkpoint after a transport stall/disconnect (no new user text).
+/// conversation checkpoint after a transport stall/disconnect (no new user
+/// text).
 pub(crate) fn build_resume_run_request(
     resolved: &CursorModelResolution,
     _request_id: &str,
@@ -1771,7 +1725,7 @@ pub(crate) fn build_resume_run_request(
                 ) =>
             {
                 Some(true)
-            }
+            },
             Ok(raw)
                 if matches!(
                     raw.trim().to_ascii_lowercase().as_str(),
@@ -1779,7 +1733,7 @@ pub(crate) fn build_resume_run_request(
                 ) =>
             {
                 Some(false)
-            }
+            },
             _ => None,
         },
         harness: std::env::var("CCP_CURSOR_HARNESS")
@@ -1814,11 +1768,7 @@ fn buffered_http_error_detail(
     stream_error: Option<&str>,
     frame_count: u32,
 ) -> Option<String> {
-    let body = if raw_body.is_empty() {
-        selected_body
-    } else {
-        raw_body
-    };
+    let body = if raw_body.is_empty() { selected_body } else { raw_body };
     let mut parts = Vec::<String>::new();
 
     if !body.is_empty() {
@@ -1851,7 +1801,8 @@ fn buffered_http_error_detail(
     }
     if parts.is_empty() {
         Some(format!(
-            "HTTP {status} empty body ({} Connect frames; often a local proxy/VPN reject — e.g. Surge HTTP/1.1 464 — not a Cursor model error)",
+            "HTTP {status} empty body ({} Connect frames; often a local proxy/VPN reject — e.g. \
+             Surge HTTP/1.1 464 — not a Cursor model error)",
             frame_count
         ))
     } else {
@@ -1954,7 +1905,8 @@ pub(crate) fn run_agent_should_retry_http1(
 
 pub(crate) fn run_agent_empty_body_detail(msg: &str, frame_count: u32) -> String {
     format!(
-        "{msg} (0 response bytes, {frame_count} Connect frames — check Surge node / auth / CCP_CURSOR_HTTP1)"
+        "{msg} (0 response bytes, {frame_count} Connect frames — check Surge node / auth / \
+         CCP_CURSOR_HTTP1)"
     )
 }
 
@@ -2013,7 +1965,10 @@ impl CursorError {
                 status: 504,
                 message: format!("Cursor upstream timed out after {timeout_secs}s"),
                 detail: Some(format!(
-                    "Cursor Agent API did not finish within {timeout_secs}s. Official CLI can still work on the same node. Try: same HTTP(S)_PROXY as `~/.local/bin/agent`; CCP_CURSOR_HTTP1=0 for HTTP/2; CCP_CURSOR_TIMEOUT_SECS=600; or a different node."
+                    "Cursor Agent API did not finish within {timeout_secs}s. Official CLI can \
+                     still work on the same node. Try: same HTTP(S)_PROXY as \
+                     `~/.local/bin/agent`; CCP_CURSOR_HTTP1=0 for HTTP/2; \
+                     CCP_CURSOR_TIMEOUT_SECS=600; or a different node."
                 )),
                 retry_after: None,
             };
@@ -2060,10 +2015,8 @@ mod tests {
     #[test]
     fn retry_after_header_preserves_the_upstream_value() {
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            reqwest::header::RETRY_AFTER,
-            reqwest::header::HeaderValue::from_static("120"),
-        );
+        headers
+            .insert(reqwest::header::RETRY_AFTER, reqwest::header::HeaderValue::from_static("120"));
         assert_eq!(retry_after_header(&headers).as_deref(), Some("120"));
 
         headers.remove(reqwest::header::RETRY_AFTER);
@@ -2103,10 +2056,7 @@ mod tests {
             .expect("selected context")
             .selected_images[0];
         assert_eq!(selected.data, vec![0, 0, 0]);
-        assert!(
-            selected.path.is_empty(),
-            "inline images must not carry a path"
-        );
+        assert!(selected.path.is_empty(), "inline images must not carry a path");
 
         let mut encoded = Vec::new();
         selected
@@ -2157,44 +2107,21 @@ mod tests {
         assert_eq!(first_image.mime_type, second_image.mime_type);
         assert!(first_image.path.is_empty() && second_image.path.is_empty());
         assert_ne!(first_image.uuid, second_image.uuid);
-        assert_eq!(
-            second_image.data,
-            vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
-        );
+        assert_eq!(second_image.data, vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
     }
 
     #[test]
     fn buffered_run_rejects_useful_stream_without_turn_ended() {
-        assert!(!buffered_stream_complete_enough_to_accept(
-            false, false, false
-        ));
-        assert!(buffered_stream_complete_enough_to_accept(
-            true, false, false
-        ));
-        assert!(buffered_stream_complete_enough_to_accept(
-            false, true, false
-        ));
-        assert!(buffered_stream_complete_enough_to_accept(
-            false, false, true
-        ));
+        assert!(!buffered_stream_complete_enough_to_accept(false, false, false));
+        assert!(buffered_stream_complete_enough_to_accept(true, false, false));
+        assert!(buffered_stream_complete_enough_to_accept(false, true, false));
+        assert!(buffered_stream_complete_enough_to_accept(false, false, true));
         assert!(
             !buffered_finish_accepts_incomplete("stream_closed", false, false, false, false),
             "clean EOF without turn_ended must not become end_turn"
         );
-        assert!(buffered_finish_accepts_incomplete(
-            "stream_closed",
-            true,
-            false,
-            false,
-            false
-        ));
-        assert!(buffered_finish_accepts_incomplete(
-            "turn_ended",
-            false,
-            true,
-            false,
-            false
-        ));
+        assert!(buffered_finish_accepts_incomplete("stream_closed", true, false, false, false));
+        assert!(buffered_finish_accepts_incomplete("turn_ended", false, true, false, false));
         assert!(
             buffered_finish_accepts_incomplete("stream_closed", false, false, true, true),
             "a stateful EOS terminal is a complete turn even without Connect END"
@@ -2219,13 +2146,7 @@ mod tests {
             ),
             "idle after text must return the turn; 502 makes grok-build retry the same monologue"
         );
-        assert!(buffered_finish_accepts_incomplete(
-            "tool_call_ready",
-            false,
-            false,
-            false,
-            false
-        ));
+        assert!(buffered_finish_accepts_incomplete("tool_call_ready", false, false, false, false));
     }
 
     #[test]
@@ -2246,30 +2167,10 @@ mod tests {
 
     #[test]
     fn setup_idle_does_not_start_a_second_http1_run() {
-        assert!(!run_agent_should_retry_http1(
-            false,
-            "setup_idle",
-            false,
-            true
-        ));
-        assert!(!run_agent_should_retry_http1(
-            false,
-            "setup_idle",
-            false,
-            false
-        ));
-        assert!(!run_agent_should_retry_http1(
-            true,
-            "setup_idle",
-            false,
-            true
-        ));
-        assert!(!run_agent_should_retry_http1(
-            false,
-            "hard_timeout",
-            false,
-            true
-        ));
+        assert!(!run_agent_should_retry_http1(false, "setup_idle", false, true));
+        assert!(!run_agent_should_retry_http1(false, "setup_idle", false, false));
+        assert!(!run_agent_should_retry_http1(true, "setup_idle", false, true));
+        assert!(!run_agent_should_retry_http1(false, "hard_timeout", false, true));
     }
 
     #[test]
@@ -2284,10 +2185,7 @@ mod tests {
             409,
             "a response-less open must not be replayed as a fresh Run"
         );
-        assert!(!crate::retry::should_retry_upstream(
-            error.status,
-            &error.client_message()
-        ));
+        assert!(!crate::retry::should_retry_upstream(error.status, &error.client_message()));
     }
 
     #[test]
@@ -2305,10 +2203,8 @@ mod tests {
 
     #[test]
     fn buffered_http1_runsse_5xx_is_ambiguous_after_initial_append() {
-        let error = buffered_status_error(
-            CursorError::new(502, "Cursor upstream HTTP 502", None),
-            true,
-        );
+        let error =
+            buffered_status_error(CursorError::new(502, "Cursor upstream HTTP 502", None), true);
         assert!(error.message.contains("acceptance is ambiguous"));
         assert_eq!(
             crate::retry::classify_proxy_error_status(error.status, &error.client_message()),
@@ -2345,7 +2241,8 @@ mod tests {
         assert!(buffered_run_use_http1_sse(true, true));
         assert!(
             !buffered_run_use_http1_sse(true, false),
-            "an H2 client must not take RunSSE just because CCP_CURSOR_HTTP1 might be set elsewhere"
+            "an H2 client must not take RunSSE just because CCP_CURSOR_HTTP1 might be set \
+             elsewhere"
         );
         assert!(!buffered_run_use_http1_sse(false, true));
     }
@@ -2411,10 +2308,7 @@ mod tests {
             ]
         }"#;
         let ids = parse_usable_models_json(body).unwrap();
-        assert_eq!(
-            ids,
-            vec!["composer-2.5", "claude-fable-5-thinking-max", "gpt-5.5"]
-        );
+        assert_eq!(ids, vec!["composer-2.5", "claude-fable-5-thinking-max", "gpt-5.5"]);
     }
 
     #[test]
@@ -2492,36 +2386,17 @@ mod tests {
     }
 
     #[test]
-    fn cursor_http_bypass_proxy_parses_truthy_flags() {
-        assert!(!cursor_http_bypass_proxy(None));
-        assert!(!cursor_http_bypass_proxy(Some("")));
-        assert!(!cursor_http_bypass_proxy(Some("0")));
-        assert!(cursor_http_bypass_proxy(Some("1")));
-        assert!(cursor_http_bypass_proxy(Some("true")));
-        assert!(cursor_http_bypass_proxy(Some(" YES ")));
-    }
-
-    #[test]
     fn with_prefer_http1_builds_an_http1_only_client() {
         let http1 = CursorHttpClient::with_prefer_http1(true);
         assert!(
             http1.prefers_http1(),
             "RunSSE fallback must use http1_only(), not an H2 client posting to RunSSE"
         );
-        assert_eq!(
-            cursor_reqwest_mode(true, false),
-            CursorReqwestMode::Http1Only
-        );
+        assert_eq!(cursor_reqwest_mode(true, false), CursorReqwestMode::Http1Only);
         let http2 = CursorHttpClient::with_prefer_http1(false);
         assert!(!http2.prefers_http1());
-        assert_eq!(
-            cursor_reqwest_mode(false, false),
-            CursorReqwestMode::Http2Alpn
-        );
-        assert_eq!(
-            cursor_reqwest_mode(true, true),
-            CursorReqwestMode::CleartextH2PriorKnowledge
-        );
+        assert_eq!(cursor_reqwest_mode(false, false), CursorReqwestMode::Http2Alpn);
+        assert_eq!(cursor_reqwest_mode(true, true), CursorReqwestMode::CleartextH2PriorKnowledge);
     }
 
     async fn collect_preface(mode: CursorReqwestMode) -> Vec<u8> {

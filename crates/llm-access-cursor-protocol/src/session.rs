@@ -1,18 +1,20 @@
+//! Small request-sequence cache used only for diagnostics.
+
 use std::{
     collections::{HashMap, VecDeque},
     sync::{LazyLock, Mutex},
 };
 
-use crate::{config::AliasProvider, registry::normalize_incoming_model};
-
 const SESSION_IDLE_TTL_MS: u64 = 30 * 60 * 1000;
+/// Maximum diagnostic session entries retained in memory.
 pub const MAX_SESSIONS: usize = 10_000;
 
+/// Last request sequence observed for one client session.
 #[derive(Debug, Clone)]
 pub struct SessionState {
+    /// Monotonic request sequence within the session.
     pub seq: u64,
-    pub affinity_provider: Option<AliasProvider>,
-    pub last_seen: u64,
+    last_seen: u64,
 }
 
 #[derive(Default)]
@@ -24,14 +26,7 @@ struct SessionStore {
 static SESSIONS: LazyLock<Mutex<SessionStore>> =
     LazyLock::new(|| Mutex::new(SessionStore::default()));
 
-fn now_millis() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    dur.as_millis() as u64
-}
-
+/// Load a non-expired diagnostic session.
 pub fn existing_session(session_id: Option<&str>, now: u64) -> Option<SessionState> {
     let id = session_id?;
     let mut store = SESSIONS.lock().expect("session lock");
@@ -44,54 +39,28 @@ pub fn existing_session(session_id: Option<&str>, now: u64) -> Option<SessionSta
     Some(state)
 }
 
-pub fn existing_session_now(session_id: Option<&str>) -> Option<SessionState> {
-    existing_session(session_id, now_millis())
-}
-
+/// Record one request and return its new session sequence.
 pub fn record_session_request(
     session_id: Option<&str>,
     prior: Option<&SessionState>,
-    provider_name: &str,
-    model: &str,
     now: u64,
 ) -> Option<SessionState> {
     let id = session_id?;
     let mut store = SESSIONS.lock().expect("session lock");
-    let mut next = prior.cloned().unwrap_or(SessionState {
-        seq: 0,
-        affinity_provider: None,
+    let next = SessionState {
+        seq: prior.map_or(1, |state| state.seq.saturating_add(1)),
         last_seen: now,
-    });
-    next.seq += 1;
-    next.last_seen = now;
-    if is_alias_routable_provider(provider_name)
-        && !crate::registry::is_anthropic_alias(normalize_incoming_model(model).as_str())
-    {
-        next.affinity_provider = Some(match provider_name {
-            "kimi" => AliasProvider::Kimi,
-            "cursor" => AliasProvider::Cursor,
-            _ => next.affinity_provider.unwrap_or(AliasProvider::Cursor),
-        });
-    }
+    };
 
-    // True LRU: move touched sessions to the back so eviction drops cold ones.
     store.order.retain(|item| item != id);
     store.order.push_back(id.to_string());
     store.map.insert(id.to_string(), next.clone());
-
     while store.order.len() > MAX_SESSIONS {
-        if let Some(evict) = store.order.pop_front() {
-            store.map.remove(&evict);
-        } else {
-            break;
+        if let Some(evicted) = store.order.pop_front() {
+            store.map.remove(&evicted);
         }
     }
-
     Some(next)
-}
-
-fn is_alias_routable_provider(name: &str) -> bool {
-    matches!(name, "kimi" | "cursor")
 }
 
 #[cfg(test)]
@@ -99,8 +68,4 @@ pub fn reset_sessions_for_test() {
     let mut store = SESSIONS.lock().expect("session lock");
     store.map.clear();
     store.order.clear();
-}
-
-pub fn affinity_provider_from_session(session: &SessionState) -> Option<AliasProvider> {
-    session.affinity_provider
 }

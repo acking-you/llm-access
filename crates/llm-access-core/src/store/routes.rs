@@ -49,7 +49,7 @@ pub struct AuthenticatedKey {
 }
 
 /// Resolved proxy settings for one upstream provider request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProviderProxyConfig {
     /// Proxy URL accepted by `reqwest::Proxy`.
     pub proxy_url: String,

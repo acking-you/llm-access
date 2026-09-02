@@ -25,6 +25,7 @@ use super::{
         default_kiro_billable_model_multipliers_json, default_kiro_cache_policy_json,
         AdminRuntimeConfig,
     },
+    cursor_account::{AdminCursorAccount, AdminCursorAccountPatch, NewAdminCursorAccount},
     default_kiro_pool_strategy,
     groups::{AdminAccountGroup, AdminAccountGroupPatch, NewAdminAccountGroup},
     keys::{
@@ -60,11 +61,11 @@ use super::{
     },
     traits::{
         AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
-        AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
-        AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
-        CodexResetCreditStore, ProviderRouteStore, PublicAccessStore, PublicCommunityStore,
-        PublicStatusStore, PublicSubmissionStore, PublicUsageStore, UsageAnalyticsStore,
-        UsageEventSink, UsageRollupBatchSink,
+        AdminCodexAccountStore, AdminConfigStore, AdminCursorAccountStore, AdminKeyStore,
+        AdminKiroAccountStore, AdminKiroModelStore, AdminModerationStore, AdminProxyStore,
+        AdminReviewQueueStore, CodexResetCreditStore, ProviderRouteStore, PublicAccessStore,
+        PublicCommunityStore, PublicStatusStore, PublicSubmissionStore, PublicUsageStore,
+        UsageAnalyticsStore, UsageEventSink, UsageRollupBatchSink,
     },
     usage::{
         AdminLegacyKiroProxyMigration, ProxyTrafficQuery, ProxyTrafficSnapshot, ProxyTrafficTotals,
@@ -90,6 +91,45 @@ pub struct EmptyCodexResetCreditStore;
 
 /// Empty account-usage store used by isolated unit tests.
 pub struct EmptyAdminAccountUsageStore;
+
+/// Empty Cursor account store used by isolated tests.
+pub struct EmptyAdminCursorAccountStore;
+
+#[async_trait]
+impl AdminCursorAccountStore for EmptyAdminCursorAccountStore {
+    async fn list_admin_cursor_accounts(&self) -> anyhow::Result<Vec<AdminCursorAccount>> {
+        Ok(Vec::new())
+    }
+
+    async fn get_admin_cursor_account(
+        &self,
+        _name: &str,
+    ) -> anyhow::Result<Option<AdminCursorAccount>> {
+        Ok(None)
+    }
+
+    async fn create_admin_cursor_account(
+        &self,
+        _account: NewAdminCursorAccount,
+    ) -> anyhow::Result<AdminCursorAccount> {
+        anyhow::bail!("Cursor account store is not configured")
+    }
+
+    async fn patch_admin_cursor_account(
+        &self,
+        _name: &str,
+        _patch: AdminCursorAccountPatch,
+    ) -> anyhow::Result<Option<AdminCursorAccount>> {
+        Ok(None)
+    }
+
+    async fn delete_admin_cursor_account(
+        &self,
+        _name: &str,
+    ) -> anyhow::Result<Option<AdminCursorAccount>> {
+        Ok(None)
+    }
+}
 
 #[async_trait]
 impl AdminAccountUsageStore for EmptyAdminAccountUsageStore {
@@ -756,6 +796,7 @@ impl AdminProxyStore for EmptyAdminProxyStore {
             can_edit_slot_metadata: true,
             latest_codex_check: None,
             latest_kiro_check: None,
+            latest_cursor_check: None,
             traffic_snapshot: None,
         })
     }

@@ -590,6 +590,7 @@ impl AdminProxyStore for PostgresControlRepository {
     ) -> anyhow::Result<Option<AdminProxyConfig>> {
         if update.provider_type != core_store::PROVIDER_CODEX
             && update.provider_type != core_store::PROVIDER_KIRO
+            && update.provider_type != core_store::PROVIDER_CURSOR
         {
             anyhow::bail!("unsupported proxy endpoint check provider `{}`", update.provider_type);
         }
@@ -749,7 +750,9 @@ impl AdminProxyStore for PostgresControlRepository {
 
     async fn list_admin_proxy_bindings(&self) -> anyhow::Result<Vec<AdminProxyBinding>> {
         let mut bindings = Vec::new();
-        for provider in [core_store::PROVIDER_CODEX, core_store::PROVIDER_KIRO] {
+        for provider in
+            [core_store::PROVIDER_CODEX, core_store::PROVIDER_KIRO, core_store::PROVIDER_CURSOR]
+        {
             bindings.push(self.load_admin_proxy_binding_cached(provider).await?);
         }
         Ok(bindings)

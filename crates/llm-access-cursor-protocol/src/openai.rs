@@ -1,6 +1,9 @@
-use crate::anthropic::schema::{Message, MessagesRequest};
-use crate::anthropic::sse::{SseEvent, encode_sse_event, parse_sse_events};
 use serde_json::{Map, Value, json};
+
+use crate::anthropic::{
+    schema::{Message, MessagesRequest},
+    sse::{SseEvent, encode_sse_event, parse_sse_events},
+};
 
 pub fn catalog_model(id: &str, owned_by: &str) -> Value {
     // grok-build's official Grok path is OpenAI Responses (`/v1/responses`).
@@ -15,7 +18,7 @@ pub fn catalog_model(id: &str, owned_by: &str) -> Value {
         256_000
     };
     let supports_reasoning_effort = match owned_by {
-        "grok" | "kimi" => true,
+        "grok" => true,
         "cursor" if cursor_honors_effort(id) => true,
         _ => false,
     };
@@ -279,7 +282,7 @@ fn convert_tool_choice(value: &Value) -> Value {
                 "type": "tool",
                 "name": object.get("name").cloned().unwrap_or(json!(""))
             })
-        }
+        },
         other => other.clone(),
     }
 }
@@ -325,7 +328,7 @@ fn convert_input(input: Option<&Value>) -> anyhow::Result<(Vec<Message>, Vec<Str
                     role,
                     content: convert_message_content(item.get("content"))?,
                 });
-            }
+            },
             "reasoning" => {
                 let text = reasoning_text(item);
                 if !text.is_empty() {
@@ -334,7 +337,7 @@ fn convert_input(input: Option<&Value>) -> anyhow::Result<(Vec<Message>, Vec<Str
                         content: json!([{ "type": "thinking", "thinking": text }]),
                     });
                 }
-            }
+            },
             "function_call" => {
                 let id = item
                     .get("call_id")
@@ -359,7 +362,7 @@ fn convert_input(input: Option<&Value>) -> anyhow::Result<(Vec<Message>, Vec<Str
                         "input": input
                     }]),
                 });
-            }
+            },
             "function_call_output" => {
                 let id = item
                     .get("call_id")
@@ -378,7 +381,7 @@ fn convert_input(input: Option<&Value>) -> anyhow::Result<(Vec<Message>, Vec<Str
                         "content": content
                     }]),
                 });
-            }
+            },
             // Responses may carry a compaction result as a standalone item.
             // Preserve it as an assistant compaction block instead of silently
             // dropping the summary before it reaches the provider.
@@ -392,8 +395,8 @@ fn convert_input(input: Option<&Value>) -> anyhow::Result<(Vec<Message>, Vec<Str
                     role: "assistant".into(),
                     content: json!([{"type":"compaction","content":content}]),
                 });
-            }
-            _ => {}
+            },
+            _ => {},
         }
     }
     Ok((messages, system_parts))
@@ -452,7 +455,7 @@ fn convert_message_content(content: Option<&Value>) -> anyhow::Result<Value> {
                 if let Some(text) = part.get("text").and_then(Value::as_str) {
                     blocks.push(json!({"type":"text","text": text}));
                 }
-            }
+            },
             "input_image" | "image" => {
                 if let Some(url) = part.get("image_url").and_then(|value| {
                     value
@@ -470,7 +473,7 @@ fn convert_message_content(content: Option<&Value>) -> anyhow::Result<Value> {
                 } else if let Some(source) = part.get("source") {
                     blocks.push(json!({"type":"image","source": source}));
                 }
-            }
+            },
             "compaction" => {
                 let content = part
                     .get("content")
@@ -478,8 +481,8 @@ fn convert_message_content(content: Option<&Value>) -> anyhow::Result<Value> {
                     .cloned()
                     .unwrap_or_else(|| json!(""));
                 blocks.push(json!({"type":"compaction","content":content}));
-            }
-            _ => {}
+            },
+            _ => {},
         }
     }
     Ok(Value::Array(blocks))
@@ -662,7 +665,7 @@ impl AnthropicToResponses {
                     "type": "response.created",
                     "response": self.base_response("in_progress", json!([]))
                 }))
-            }
+            },
             "content_block_delta" => {
                 let delta = value.get("delta").cloned().unwrap_or(Value::Null);
                 match delta.get("type").and_then(Value::as_str) {
@@ -679,7 +682,7 @@ impl AnthropicToResponses {
                         } else {
                             Vec::new()
                         }
-                    }
+                    },
                     Some("compaction_delta") => {
                         let Some(text) = delta.get("content").and_then(Value::as_str) else {
                             return Vec::new();
@@ -689,10 +692,10 @@ impl AnthropicToResponses {
                         // summaries are represented as ordinary assistant
                         // output text so strict clients can decode them.
                         self.compaction_text_delta(text)
-                    }
+                    },
                     Some("text_delta") => {
                         self.text_delta(delta.get("text").and_then(Value::as_str))
-                    }
+                    },
                     Some("input_json_delta") => {
                         if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
                             let index = self.tool_index.saturating_sub(1);
@@ -723,10 +726,10 @@ impl AnthropicToResponses {
                         } else {
                             Vec::new()
                         }
-                    }
+                    },
                     _ => Vec::new(),
                 }
-            }
+            },
             "content_block_start" => {
                 let block = value.get("content_block").cloned().unwrap_or(Value::Null);
                 if block.get("type").and_then(Value::as_str) == Some("compaction") {
@@ -795,7 +798,7 @@ impl AnthropicToResponses {
                 } else {
                     Vec::new()
                 }
-            }
+            },
             "message_delta" => {
                 if let Some(reason) = value
                     .pointer("/delta/stop_reason")
@@ -808,7 +811,7 @@ impl AnthropicToResponses {
                     self.ingest_usage(usage);
                 }
                 Vec::new()
-            }
+            },
             "content_block_stop" => {
                 let index = value
                     .get("index")
@@ -820,7 +823,7 @@ impl AnthropicToResponses {
                 } else {
                     Vec::new()
                 }
-            }
+            },
             "message_stop" => self.completed(),
             "error" => {
                 let message = value
@@ -832,7 +835,7 @@ impl AnthropicToResponses {
                     .and_then(Value::as_str)
                     .unwrap_or("api_error");
                 self.fail_with(kind, message)
-            }
+            },
             "ping" => {
                 self.saw_keepalive = true;
                 // grok-build /v1/responses idle-watchdogs on a silent body.
@@ -853,7 +856,7 @@ impl AnthropicToResponses {
                     )
                 })));
                 out
-            }
+            },
             _ => Vec::new(),
         }
     }
@@ -1285,7 +1288,7 @@ fn anthropic_message_to_sse(value: &Value, model: &str) -> Vec<u8> {
                     })
                     .to_string(),
                 ));
-            }
+            },
             "tool_use" => {
                 events.extend(encode_sse_event(
                     Some("content_block_start"),
@@ -1314,7 +1317,7 @@ fn anthropic_message_to_sse(value: &Value, model: &str) -> Vec<u8> {
                     })
                     .to_string(),
                 ));
-            }
+            },
             "thinking" => {
                 let text = block.get("thinking").and_then(Value::as_str).unwrap_or("");
                 events.extend(encode_sse_event(
@@ -1326,7 +1329,7 @@ fn anthropic_message_to_sse(value: &Value, model: &str) -> Vec<u8> {
                     })
                     .to_string(),
                 ));
-            }
+            },
             "compaction" => {
                 let content = block.get("content").and_then(Value::as_str).unwrap_or("");
                 events.extend(encode_sse_event(
@@ -1356,8 +1359,8 @@ fn anthropic_message_to_sse(value: &Value, model: &str) -> Vec<u8> {
                     Some("content_block_stop"),
                     &json!({"type":"content_block_stop","index":index}).to_string(),
                 ));
-            }
-            _ => {}
+            },
+            _ => {},
         }
     }
     events.extend(encode_sse_event(
@@ -1369,10 +1372,7 @@ fn anthropic_message_to_sse(value: &Value, model: &str) -> Vec<u8> {
         })
         .to_string(),
     ));
-    events.extend(encode_sse_event(
-        Some("message_stop"),
-        r#"{"type":"message_stop"}"#,
-    ));
+    events.extend(encode_sse_event(Some("message_stop"), r#"{"type":"message_stop"}"#));
     events
 }
 
@@ -1470,10 +1470,7 @@ mod tests {
             ]
         });
         let request = responses_to_messages(&body).unwrap();
-        assert_eq!(
-            request.extra["context_management"]["edits"][0]["type"],
-            "compact_20260112"
-        );
+        assert_eq!(request.extra["context_management"]["edits"][0]["type"], "compact_20260112");
         assert_eq!(request.messages[0].role, "assistant");
         assert_eq!(request.messages[0].content[0]["type"], "compaction");
         assert_eq!(request.messages[0].content[0]["content"], "summary");
@@ -1520,10 +1517,9 @@ mod tests {
             Some("content_block_stop"),
             r#"{"type":"content_block_stop","index":0}"#,
         )));
-        bytes.extend(translator.push(&encode_sse_event(
-            Some("message_stop"),
-            r#"{"type":"message_stop"}"#,
-        )));
+        bytes.extend(
+            translator.push(&encode_sse_event(Some("message_stop"), r#"{"type":"message_stop"}"#)),
+        );
         let events = parse_sse_events(&bytes);
         let types: Vec<String> = events
             .iter()
@@ -1538,19 +1534,16 @@ mod tests {
                     })
             })
             .collect();
-        assert_eq!(
-            types,
-            vec![
-                "response.created".to_string(),
-                "response.output_item.added".to_string(),
-                "response.content_part.added".to_string(),
-                "response.output_text.delta".to_string(),
-                "response.output_text.done".to_string(),
-                "response.content_part.done".to_string(),
-                "response.output_item.done".to_string(),
-                "response.completed".to_string()
-            ]
-        );
+        assert_eq!(types, vec![
+            "response.created".to_string(),
+            "response.output_item.added".to_string(),
+            "response.content_part.added".to_string(),
+            "response.output_text.delta".to_string(),
+            "response.output_text.done".to_string(),
+            "response.content_part.done".to_string(),
+            "response.output_item.done".to_string(),
+            "response.completed".to_string()
+        ]);
         assert!(
             !bytes
                 .windows("response.compaction.".len())
@@ -1568,10 +1561,7 @@ mod tests {
                     })
             })
             .expect("response.completed event");
-        assert_eq!(
-            completed["response"]["output"][0]["content"][0]["text"],
-            "summary"
-        );
+        assert_eq!(completed["response"]["output"][0]["content"][0]["text"], "summary");
     }
 
     #[test]
@@ -1640,10 +1630,7 @@ data: {"type":"error","error":{"type":"rate_limit_error","message":"Connect erro
 "#,
         );
         let text = String::from_utf8(bytes).unwrap();
-        assert!(
-            text.contains("unpaid invoice"),
-            "billing text must reach grok-build: {text}"
-        );
+        assert!(text.contains("unpaid invoice"), "billing text must reach grok-build: {text}");
         assert!(
             !text.contains("\"code\":\"server_error\"")
                 && !text.contains("\"code\": \"server_error\""),
@@ -1670,10 +1657,7 @@ data: {"type":"error","error":{"type":"api_error","message":"Connect error 502: 
 "#,
         );
         let text = String::from_utf8(bytes).unwrap();
-        assert!(
-            text.contains("country or region"),
-            "geo text must reach grok-build: {text}"
-        );
+        assert!(text.contains("country or region"), "geo text must reach grok-build: {text}");
         assert!(
             !text.contains("\"code\":\"server_error\"")
                 && !text.contains("\"code\": \"server_error\""),

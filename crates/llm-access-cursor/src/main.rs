@@ -1,24 +1,27 @@
-//! Standalone Cursor Anthropic Messages adapter (Cursor AgentService/Run).
+//! Cursor/Grok data-plane process backed by the shared llm-access control
+//! plane.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
 use clap::Parser;
+use llm_access::{
+    moderation::ModerationGate, provider::RequestLimiter, usage_journal::JournalUsageEventSink,
+};
+use llm_access_core::{
+    rpm_limiter::RpmLimiter,
+    store::{
+        AdminConfigStore, AdminCursorAccountStore, AdminModerationStore, ControlStore,
+        ProviderRouteStore,
+    },
+};
 use llm_access_cursor::{
-    account_pool::PostgresCursorAccountRegistry,
     config::{Cli, Command, ServeConfig},
-    journal_bridge,
-    limit::CursorLimiter,
-    moderation::CursorModeration,
-    usage::CursorUsageJournal,
-    AppState,
+    journal_bridge, AppState,
 };
-use llm_access_cursor_protocol::{
-    monitor::MonitorHandle, providers,
-    providers::cursor::account_registry::install_cursor_account_registry,
-};
+use llm_access_cursor_protocol::monitor::MonitorHandle;
 use llm_access_store::postgres::PostgresControlRepository;
-use tokio::{net::TcpListener, sync::RwLock};
+use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -32,120 +35,80 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn serve(config: ServeConfig) -> anyhow::Result<()> {
-    std::fs::create_dir_all(&config.state_root)?;
-    std::fs::create_dir_all(config.journal_dir())?;
-    let _ = config.auth_token()?;
+    std::fs::create_dir_all(&config.state_root)
+        .with_context(|| format!("create Cursor state root `{}`", config.state_root.display()))?;
+    let journal_dir = config.journal_dir();
+    std::fs::create_dir_all(&journal_dir)
+        .with_context(|| format!("create shared usage journal `{}`", journal_dir.display()))?;
 
     let database_url =
         std::env::var(&config.postgres_control_database_url_env).with_context(|| {
             format!("missing control database env `{}`", config.postgres_control_database_url_env)
         })?;
-    let control = Arc::new(
+    let repository = Arc::new(
         PostgresControlRepository::connect_without_migrations(&database_url, None)
             .await
-            .context("connect postgres control repository")?,
+            .context("connect shared Postgres control repository")?,
     );
-    control
-        .verify_cursor_acp_schema()
-        .await
-        .context("verify cursor runtime schema")?;
-    control
+    repository
         .verify_cursor_account_schema()
         .await
-        .context("verify Cursor account-pool schema")?;
-    let pool = Arc::new(PostgresCursorAccountRegistry::new(database_url.clone()));
-    install_cursor_account_registry(pool.clone());
-    match pool.seed_from_cli_if_empty() {
-        Ok(true) => tracing::info!("seeded Cursor account pool from local CLI auth"),
-        Ok(false) => {},
-        Err(error) => tracing::warn!(%error, "failed to seed Cursor account pool"),
-    }
-    let runtime = control
-        .load_cursor_acp_runtime()
+        .context("verify shared Cursor account schema")?;
+    let runtime_config = repository
+        .get_admin_runtime_config()
         .await
-        .context("load cursor runtime")?
-        .clamped();
+        .context("load shared runtime configuration")?;
 
-    let monitor = MonitorHandle::new(200);
-    let journal = Arc::new(CursorUsageJournal::open_with_publish(
-        config.journal_dir(),
-        true,
-        config.journal_publish_sealed_dir(),
-    )?);
-    let loaded = CursorModeration::load(control.as_ref()).await;
-    if !loaded.is_ready() {
-        anyhow::bail!("Cursor moderation snapshot is unavailable; refusing to start");
-    }
-    let moderation = Arc::new(RwLock::new(loaded));
-    tokio::spawn(journal_bridge::pump_completed_requests(monitor.clone(), Arc::clone(&journal)));
+    let moderation_store: Arc<dyn AdminModerationStore> = repository.clone();
+    let moderation = ModerationGate::new(moderation_store);
+    moderation
+        .reload()
+        .await
+        .context("load shared moderation snapshot")?;
+    tokio::spawn(Arc::clone(&moderation).run_refresh_loop());
+
+    let usage_journal = Arc::new(
+        JournalUsageEventSink::open(journal_dir, &runtime_config)
+            .context("open shared usage journal")?,
+    );
     tokio::spawn({
-        let journal = Arc::clone(&journal);
+        let journal = Arc::clone(&usage_journal);
         async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
                 journal.maintain();
             }
         }
     });
-    tokio::spawn({
-        let moderation = Arc::clone(&moderation);
-        let control = Arc::clone(&control);
-        async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                let next = CursorModeration::load(control.as_ref()).await;
-                if next.is_ready() {
-                    *moderation.write().await = next;
-                } else {
-                    tracing::error!("Cursor moderation reload failed; keeping last snapshot");
-                }
-            }
-        }
-    });
-    tokio::spawn(providers::cursor::usage::poll_cursor_account_usage(monitor.clone()));
-    tokio::spawn(async {
-        providers::cursor::usage::poll_cursor_sand_usage_evidence().await;
-    });
-    tokio::spawn(async {
-        warmup_cursor_catalog().await;
-    });
+
+    let (monitor, completions) = MonitorHandle::with_completion_channel(200);
+    tokio::spawn(journal_bridge::pump_completed_requests(completions, Arc::clone(&usage_journal)));
 
     let state = AppState {
-        config: Arc::new(config.clone()),
-        runtime: Arc::new(RwLock::new(runtime)),
-        limiter: Arc::new(CursorLimiter::default()),
-        journal,
+        control_store: repository.clone() as Arc<dyn ControlStore>,
+        route_store: repository.clone() as Arc<dyn ProviderRouteStore>,
+        account_store: repository.clone() as Arc<dyn AdminCursorAccountStore>,
+        request_limiter: Arc::new(RequestLimiter::default()),
+        rpm_limiter: Arc::new(RpmLimiter::default()),
         moderation,
         monitor,
-        started: std::time::Instant::now(),
     };
-    let app = llm_access_cursor::router(state);
     let listener = TcpListener::bind(config.bind)
         .await
         .with_context(|| format!("bind llm-access-cursor on {}", config.bind))?;
     tracing::info!(
         bind = %config.bind,
         protocol = "cursor-agent-run",
-        "llm-access-cursor listening"
+        "llm-access Cursor/Grok data plane listening"
     );
-    axum::serve(listener, app)
+    axum::serve(listener, llm_access_cursor::router(state))
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .context("serve llm-access-cursor")
 }
 
-async fn warmup_cursor_catalog() {
-    let auth = tokio::task::spawn_blocking(|| match providers::cursor::auth::load_cursor_auth() {
-        Ok(Some(auth)) => Some(auth),
-        Ok(None) | Err(_) => providers::cursor::auth::load_cursor_desktop_auth()
-            .ok()
-            .flatten(),
-    })
-    .await
-    .ok()
-    .flatten();
-    let Some(auth) = auth else {
-        return;
-    };
-    let client = providers::cursor::client::CursorHttpClient::new();
-    let _ = client.fetch_usable_models(&auth.access_token).await;
+async fn shutdown_signal() {
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        tracing::error!(%error, "failed to install Cursor shutdown signal");
+    }
 }

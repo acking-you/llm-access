@@ -1,11 +1,13 @@
 //! Map Cursor Agent native tool calls (InteractionUpdate / ExecServerMessage)
 //! onto Claude Code Anthropic tool_use shapes.
 
-use crate::providers::cursor::proto::{
-    AskQuestionArgs, ExecServerMessage, FetchArgs, PiEditExecArgs, PiWriteExecArgs, ShellArgs,
-    ToolCall, ToolCallStarted,
+use crate::providers::cursor::{
+    proto::{
+        AskQuestionArgs, ExecServerMessage, FetchArgs, PiEditExecArgs, PiWriteExecArgs, ShellArgs,
+        ToolCall, ToolCallStarted,
+    },
+    request::{is_claude_local_mcp_spelling, is_text_editor_tool_name},
 };
-use crate::providers::cursor::request::{is_claude_local_mcp_spelling, is_text_editor_tool_name};
 
 const ASK_USER_QUESTION_HEADER_MAX: usize = 12;
 
@@ -43,11 +45,7 @@ pub fn map_exec_server_message(exec: &ExecServerMessage) -> Option<MappedClaudeT
         return Some(map_shell_args(args, id));
     }
     if let Some(ref args) = exec.read_args {
-        let tool_id = if !args.tool_call_id.is_empty() {
-            args.tool_call_id.clone()
-        } else {
-            id
-        };
+        let tool_id = if !args.tool_call_id.is_empty() { args.tool_call_id.clone() } else { id };
         let mut input = serde_json::json!({ "file_path": args.path });
         if let Some(offset) = args.offset.filter(|offset| *offset >= 0) {
             // Claude Code's Read contract is non-negative for offset and
@@ -185,8 +183,8 @@ fn map_tool_call(tc: &ToolCall, call_id: String) -> Option<MappedClaudeTool> {
         let args = glob.args.as_ref()?;
         let pattern = args.glob_pattern.clone();
         let dir = args.target_directory.clone().unwrap_or_else(|| ".".into());
-        // Prefer Glob if Claude advertises it; Bash find is universal fallback via name Glob
-        // (Claude Code has Glob tool) — use Glob-shaped input.
+        // Prefer Glob if Claude advertises it; Bash find is universal fallback via name
+        // Glob (Claude Code has Glob tool) — use Glob-shaped input.
         return Some(MappedClaudeTool {
             tool_use_id: call_id,
             name: "Glob".into(),
@@ -321,10 +319,7 @@ fn map_tool_call(tc: &ToolCall, call_id: String) -> Option<MappedClaudeTool> {
                 input.insert("prompt".into(), serde_json::json!(args.prompt));
             }
             if !args.subagent_type.is_empty() {
-                input.insert(
-                    "subagent_type".into(),
-                    serde_json::json!(args.subagent_type),
-                );
+                input.insert("subagent_type".into(), serde_json::json!(args.subagent_type));
             }
             if let Some(model) = args
                 .model
@@ -437,16 +432,10 @@ fn map_ask_question_options(
         .iter()
         .enumerate()
         .map(|(index, option)| {
-            let label = if option.label.trim().is_empty() {
-                option.id.trim()
-            } else {
-                option.label.trim()
-            };
-            let label = if label.is_empty() {
-                format!("Option {}", index + 1)
-            } else {
-                label.to_string()
-            };
+            let label =
+                if option.label.trim().is_empty() { option.id.trim() } else { option.label.trim() };
+            let label =
+                if label.is_empty() { format!("Option {}", index + 1) } else { label.to_string() };
             serde_json::json!({
                 "label": label,
                 "description": format!("Select {label}"),
@@ -529,11 +518,7 @@ fn map_pi_edit_args(args: &PiEditExecArgs, tool_use_id: String) -> Option<Mapped
 
 fn map_fetch_args(args: &FetchArgs, call_id: String) -> Option<MappedClaudeTool> {
     Some(MappedClaudeTool {
-        tool_use_id: if args.tool_call_id.is_empty() {
-            call_id
-        } else {
-            args.tool_call_id.clone()
-        },
+        tool_use_id: if args.tool_call_id.is_empty() { call_id } else { args.tool_call_id.clone() },
         name: "WebFetch".into(),
         input: serde_json::json!({ "url": args.url }),
     })
@@ -570,17 +555,18 @@ pub fn merge_partial_args_json(mapped: &mut MappedClaudeTool, args_text: &str) -
                 });
             }
             changed
-        }
+        },
         (dst, src) if empty => {
             *dst = src;
             true
-        }
+        },
         _ => false,
     }
 }
 
-/// Snapshot-or-append `args_text_delta` chunks. JSON objects/arrays replace when
-/// they are at least as long as the buffer (aggregated snapshots); fragments append.
+/// Snapshot-or-append `args_text_delta` chunks. JSON objects/arrays replace
+/// when they are at least as long as the buffer (aggregated snapshots);
+/// fragments append.
 pub fn accumulate_partial_args_text(dst: &mut String, incoming: &str) {
     if incoming.is_empty() {
         return;
@@ -621,8 +607,8 @@ fn decode_protobuf_value_bytes(raw: &[u8]) -> Option<serde_json::Value> {
     use prost::Message;
     let first = *raw.first()?;
     match first {
-        0x08 | 0x11 | 0x1a | 0x2a | 0x32 => {}
-        0x20 if raw.len() == 2 && matches!(raw[1], 0x00 | 0x01) => {}
+        0x08 | 0x11 | 0x1a | 0x2a | 0x32 => {},
+        0x20 if raw.len() == 2 && matches!(raw[1], 0x00 | 0x01) => {},
         _ => return None,
     }
     let value = prost_types::Value::decode(raw).ok()?;
@@ -635,9 +621,7 @@ fn json_number_from_f64(n: f64) -> Option<serde_json::Value> {
         return None;
     }
     if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 {
-        return Some(serde_json::Value::Number(serde_json::Number::from(
-            n as i64,
-        )));
+        return Some(serde_json::Value::Number(serde_json::Number::from(n as i64)));
     }
     Some(serde_json::Value::Number(serde_json::Number::from_f64(n)?))
 }
@@ -655,7 +639,7 @@ fn prost_value_to_json(value: &prost_types::Value) -> Option<serde_json::Value> 
                 map.insert(k.clone(), prost_value_to_json(v)?);
             }
             serde_json::Value::Object(map)
-        }
+        },
         Kind::ListValue(l) => serde_json::Value::Array(
             l.values
                 .iter()
@@ -744,10 +728,7 @@ fn rewrite_cursor_delete_for_powershell(command: &str) -> Option<String> {
     const PREFIX: &str = "rm -f -- ";
     let quoted = command.strip_prefix(PREFIX)?.trim();
     let path = unquote_posix_single(quoted)?;
-    Some(format!(
-        "Remove-Item -Force -LiteralPath {}",
-        powershell_single_quote(&path)
-    ))
+    Some(format!("Remove-Item -Force -LiteralPath {}", powershell_single_quote(&path)))
 }
 
 fn unquote_posix_single(value: &str) -> Option<String> {
@@ -781,24 +762,20 @@ pub(crate) fn json_u64(value: &serde_json::Value) -> Option<u64> {
 }
 
 /// Advertised-name aliases for Cursor native tools, including grok-build
-/// wire names (`read_file`, `run_terminal_command`, `list_dir`, `spawn_subagent`).
+/// wire names (`read_file`, `run_terminal_command`, `list_dir`,
+/// `spawn_subagent`).
 ///
 /// Order is preference: exact Claude/Cursor name first, then grok-build
 /// `client_name`s from `xai-grok-tools` `claude_alias.rs`.
 pub fn advertised_name_fallbacks(mapped_name: &str) -> &'static [&'static str] {
     match mapped_name {
-        "Bash" => &[
-            "Bash",
-            "PowerShell",
-            "Shell",
-            "bash",
-            "run_terminal_command",
-            "run_terminal_cmd",
-        ],
+        "Bash" => {
+            &["Bash", "PowerShell", "Shell", "bash", "run_terminal_command", "run_terminal_cmd"]
+        },
         "Read" | "read" | "read_file" | "ReadFile" => &["Read", "read", "read_file", "ReadFile"],
         "Write" | "write" | "write_file" | "WriteFile" => {
             &["Write", "write", "write_file", "WriteFile"]
-        }
+        },
         // PiEdit's canonical mapping is Claude `Edit`; when the client only
         // advertises Anthropic's schema-less editor, resolve to that exact
         // name instead of dropping the call as "not advertised".
@@ -822,14 +799,7 @@ pub fn advertised_name_fallbacks(mapped_name: &str) -> &'static [&'static str] {
         "MultiEdit" => &["MultiEdit"],
         "Grep" => &["Grep", "grep", "Search"],
         "Glob" => &["Glob", "glob", "Find", "list_dir"],
-        "LS" | "Ls" => &[
-            "LS",
-            "Ls",
-            "list_dir",
-            "Bash",
-            "run_terminal_command",
-            "Glob",
-        ],
+        "LS" | "Ls" => &["LS", "Ls", "list_dir", "Bash", "run_terminal_command", "Glob"],
         "WebSearch" => &["WebSearch", "web_search"],
         "WebFetch" => &["WebFetch", "web_fetch", "Fetch"],
         "TodoWrite" => &["TodoWrite", "todo_write"],
@@ -916,7 +886,7 @@ pub fn adapt_tool_input_for_client(
         "Read" => {
             coerce_integer_fields(obj, &["offset", "limit"]);
             normalize_read_range(obj, "offset", "limit");
-        }
+        },
         "Edit" => {
             // Claude Code's Edit schema is strict. Cursor/MCP wrappers may
             // attach transport metadata (or use `path`/`content` aliases),
@@ -925,11 +895,8 @@ pub fn adapt_tool_input_for_client(
             copy_alias_if_missing(obj, "old_string", &["oldText", "old_text"]);
             copy_alias_if_missing(obj, "new_string", &["newText", "new_text", "content"]);
             copy_alias_if_missing(obj, "replace_all", &["replaceAll"]);
-            retain_object_keys(
-                obj,
-                &["file_path", "old_string", "new_string", "replace_all"],
-            );
-        }
+            retain_object_keys(obj, &["file_path", "old_string", "new_string", "replace_all"]);
+        },
         "MultiEdit" => {
             copy_alias_if_missing(obj, "file_path", &["path", "target_file"]);
             copy_alias_if_missing(obj, "replace_all", &["replaceAll"]);
@@ -944,10 +911,10 @@ pub fn adapt_tool_input_for_client(
                     }
                 }
             }
-        }
+        },
         "NotebookEdit" => {
             normalize_notebook_edit(obj);
-        }
+        },
         "read_file" | "ReadFile" => {
             coerce_integer_fields(obj, &["offset", "limit"]);
             normalize_read_range(obj, "offset", "limit");
@@ -958,7 +925,7 @@ pub fn adapt_tool_input_for_client(
             }
             obj.remove("file_path");
             obj.remove("path");
-        }
+        },
         "list_dir" => {
             if !has_nonempty_str(obj, "target_directory") {
                 if let Some(path) = obj.get("path").or_else(|| obj.get("target_file")).cloned() {
@@ -967,16 +934,16 @@ pub fn adapt_tool_input_for_client(
             }
             obj.remove("path");
             obj.remove("pattern");
-        }
+        },
         "Glob" | "glob" => {
             if !has_nonempty_str(obj, "pattern") {
                 obj.insert("pattern".into(), serde_json::json!("*"));
             }
-        }
+        },
         "run_terminal_command" | "run_terminal_cmd" => {
             coerce_integer_fields(obj, &["timeout"]);
             adapt_shell_like(obj, true, false);
-        }
+        },
         "Bash" | "PowerShell" | "Shell" | "bash" => {
             coerce_integer_fields(obj, &["timeout"]);
             if schema_name == "PowerShell"
@@ -986,10 +953,10 @@ pub fn adapt_tool_input_for_client(
                 obj.insert("command".into(), serde_json::Value::String(command));
             }
             // Cursor ShellArgs has no description. Claude Code uses it as the
-            // Bash widget title; without it the TUI dumps the whole command
-            // (including python3 -c bodies) into the header.
+            // Bash widget title; without it the client displays the whole
+            // command (including python3 -c bodies) in the header.
             adapt_shell_like(obj, true, true);
-        }
+        },
         "write" | "write_file" | "WriteFile" => {
             if !has_nonempty_str(obj, "file_path") {
                 if let Some(path) = obj.get("path").or_else(|| obj.get("target_file")).cloned() {
@@ -1008,22 +975,22 @@ pub fn adapt_tool_input_for_client(
             obj.remove("path");
             obj.remove("file_text");
             obj.remove("contents");
-        }
+        },
         name if is_text_editor_tool_name(name) => {
             normalize_text_editor_input(obj);
-        }
+        },
         "grep" => {
             coerce_integer_fields(obj, &["head_limit", "-B", "-A", "-C"]);
             if let Some(flag) = obj.remove("case_insensitive") {
                 obj.insert("-i".into(), flag);
             }
-        }
+        },
         "Grep" => {
             coerce_integer_fields(obj, &["head_limit", "-B", "-A", "-C"]);
             if let Some(flag) = obj.remove("case_insensitive") {
                 obj.insert("-i".into(), flag);
             }
-        }
+        },
         "web_search" => {
             if !has_nonempty_str(obj, "query") {
                 if let Some(query) = obj.get("search_term").cloned() {
@@ -1031,7 +998,7 @@ pub fn adapt_tool_input_for_client(
                 }
             }
             obj.remove("search_term");
-        }
+        },
         "WebFetch" | "Fetch" => {
             if !has_nonempty_str(obj, "prompt") {
                 obj.insert(
@@ -1039,7 +1006,7 @@ pub fn adapt_tool_input_for_client(
                     serde_json::json!("Extract the main content from this URL."),
                 );
             }
-        }
+        },
         "TodoWrite" => {
             if let Some(serde_json::Value::Array(todos)) = obj.get_mut("todos") {
                 for todo in todos {
@@ -1074,25 +1041,25 @@ pub fn adapt_tool_input_for_client(
                 }
             }
             obj.remove("merge");
-        }
+        },
         "get_command_or_subagent_output"
         | "get_terminal_command_output"
         | "wait_commands_or_subagents" => {
             coerce_integer_fields(obj, &["timeout_ms"]);
             adapt_task_ids_list(obj);
-        }
+        },
         "TaskOutput" | "BashOutput" | "BashOutputTool" | "AgentOutputTool" | "AgentOutput" => {
             normalize_task_output(obj);
-        }
+        },
         "kill_command_or_subagent" | "kill_terminal_command" => {
             normalize_grok_task_stop(obj);
-        }
+        },
         "TaskStop" | "KillShell" | "KillBash" => {
             normalize_claude_task_stop(obj);
-        }
+        },
         "enter_plan_mode" | "EnterPlanMode" | "exit_plan_mode" => {
             obj.clear();
-        }
+        },
         "ExitPlanMode" => {
             // Claude Code 2.1.x accepts an injected `plan` field even though
             // the public model-facing schema normally asks it to write the
@@ -1100,8 +1067,8 @@ pub fn adapt_tool_input_for_client(
             // that body (plus Claude's optional permission hints) and drop
             // Cursor UI metadata such as name/overview/todos.
             retain_object_keys(obj, &["plan", "allowedPrompts"]);
-        }
-        _ => {}
+        },
+        _ => {},
     }
     input
 }
@@ -1127,11 +1094,7 @@ pub fn adapt_client_tool_input(
 fn normalize_text_editor_input(obj: &mut serde_json::Map<String, serde_json::Value>) {
     copy_alias_if_missing(obj, "path", &["file_path", "target_file"]);
     copy_alias_if_missing(obj, "old_str", &["old_string", "oldText", "old_text"]);
-    copy_alias_if_missing(
-        obj,
-        "new_str",
-        &["new_string", "newText", "new_text", "content"],
-    );
+    copy_alias_if_missing(obj, "new_str", &["new_string", "newText", "new_text", "content"]);
     copy_alias_if_missing(obj, "file_text", &["contents", "file_content"]);
     copy_alias_if_missing(obj, "insert_text", &["text"]);
     copy_alias_if_missing(obj, "insert_line", &["line", "line_number"]);
@@ -1147,10 +1110,7 @@ fn normalize_text_editor_input(obj: &mut serde_json::Map<String, serde_json::Val
             _ => None,
         };
         if let Some(normalized) = normalized {
-            obj.insert(
-                "command".into(),
-                serde_json::Value::String(normalized.into()),
-            );
+            obj.insert("command".into(), serde_json::Value::String(normalized.into()));
         }
     }
     if !obj.contains_key("command") {
@@ -1174,20 +1134,17 @@ fn normalize_text_editor_input(obj: &mut serde_json::Map<String, serde_json::Val
         }
     }
 
-    retain_object_keys(
-        obj,
-        &[
-            "command",
-            "path",
-            "old_str",
-            "new_str",
-            "file_text",
-            "insert_line",
-            "insert_text",
-            "view_range",
-            "max_characters",
-        ],
-    );
+    retain_object_keys(obj, &[
+        "command",
+        "path",
+        "old_str",
+        "new_str",
+        "file_text",
+        "insert_line",
+        "insert_text",
+        "view_range",
+        "max_characters",
+    ]);
 }
 
 pub fn glob_pattern_is_directory_listing(input: &serde_json::Value) -> bool {
@@ -1240,10 +1197,10 @@ fn coerce_integer_fields(obj: &mut serde_json::Map<String, serde_json::Value>, k
         match coerce_whole_integer(value) {
             Some(integer) => {
                 obj.insert((*key).into(), integer);
-            }
+            },
             None => {
                 obj.remove(*key);
-            }
+            },
         }
     }
 }
@@ -1322,16 +1279,7 @@ fn normalize_notebook_edit(obj: &mut serde_json::Map<String, serde_json::Value>)
             obj.insert("cell_id".into(), serde_json::json!(format!("cell-{index}")));
         }
     }
-    retain_object_keys(
-        obj,
-        &[
-            "notebook_path",
-            "cell_id",
-            "new_source",
-            "cell_type",
-            "edit_mode",
-        ],
-    );
+    retain_object_keys(obj, &["notebook_path", "cell_id", "new_source", "cell_type", "edit_mode"]);
 }
 
 fn is_numeric_cell_id(value: &str) -> bool {
@@ -1527,10 +1475,7 @@ fn adapt_shell_like(
     }
     if require_description && !has_nonempty_str(obj, "description") {
         if let Some(command) = obj.get("command").and_then(|value| value.as_str()) {
-            obj.insert(
-                "description".into(),
-                serde_json::json!(shell_description(command)),
-            );
+            obj.insert("description".into(), serde_json::json!(shell_description(command)));
         }
     }
     if claude_schema {
@@ -1717,7 +1662,6 @@ fn spawn_type_looks_like_model_id(raw: &str) -> bool {
         || lower.starts_with("grok-")
         || lower.starts_with("gemini-")
         || lower.starts_with("composer-")
-        || lower.starts_with("kimi-")
         || lower.starts_with("glm-")
         || lower.contains("claude-fable")
         || lower.starts_with("fable-")
@@ -2097,7 +2041,10 @@ mod tests {
 
     fn proto_value_bytes(kind: prost_types::value::Kind) -> Vec<u8> {
         use prost::Message;
-        prost_types::Value { kind: Some(kind) }.encode_to_vec()
+        prost_types::Value {
+            kind: Some(kind),
+        }
+        .encode_to_vec()
     }
 
     #[test]
@@ -2112,9 +2059,7 @@ mod tests {
         args_map.insert("description".into(), description);
         args_map.insert(
             "prompt".into(),
-            proto_value_bytes(Kind::StringValue(
-                "Reply with exactly one line: SPAWN_OK".into(),
-            )),
+            proto_value_bytes(Kind::StringValue("Reply with exactly one line: SPAWN_OK".into())),
         );
         args_map.insert(
             "subagent_type".into(),
@@ -2473,10 +2418,7 @@ mod tests {
             name: "Workflow".into(),
             input: serde_json::json!({}),
         };
-        assert!(merge_partial_args_json(
-            &mut mapped,
-            r#"{"name":"deep-research"}"#
-        ));
+        assert!(merge_partial_args_json(&mut mapped, r#"{"name":"deep-research"}"#));
         assert_eq!(mapped.input["name"], "deep-research");
         assert!(!merge_partial_args_json(&mut mapped, "{incomplete"));
     }
@@ -2521,13 +2463,8 @@ mod tests {
 
     #[test]
     fn lifecycle_fallbacks_are_bidirectional_for_all_claude_aliases() {
-        let output_aliases = [
-            "TaskOutput",
-            "BashOutput",
-            "BashOutputTool",
-            "AgentOutputTool",
-            "AgentOutput",
-        ];
+        let output_aliases =
+            ["TaskOutput", "BashOutput", "BashOutputTool", "AgentOutputTool", "AgentOutput"];
         for alias in output_aliases {
             assert!(advertised_name_fallbacks(alias).contains(&"get_command_or_subagent_output"));
             assert!(advertised_name_fallbacks("get_command_or_subagent_output").contains(&alias));
@@ -2576,22 +2513,10 @@ mod tests {
             "args": {"nested": true}
         }));
         let obj = adapted.as_object().expect("object");
-        assert_eq!(
-            obj.get("description").and_then(|v| v.as_str()),
-            Some("explore live")
-        );
-        assert_eq!(
-            obj.get("prompt").and_then(|v| v.as_str()),
-            Some("find TaskToolCall")
-        );
-        assert_eq!(
-            obj.get("subagent_type").and_then(|v| v.as_str()),
-            Some("general-purpose")
-        );
-        assert_eq!(
-            obj.get("resume_from").and_then(|v| v.as_str()),
-            Some("sa-1")
-        );
+        assert_eq!(obj.get("description").and_then(|v| v.as_str()), Some("explore live"));
+        assert_eq!(obj.get("prompt").and_then(|v| v.as_str()), Some("find TaskToolCall"));
+        assert_eq!(obj.get("subagent_type").and_then(|v| v.as_str()), Some("general-purpose"));
+        assert_eq!(obj.get("resume_from").and_then(|v| v.as_str()), Some("sa-1"));
         assert_eq!(obj.get("background"), Some(&serde_json::json!(false)));
         for leaked in [
             "model",
@@ -2616,7 +2541,8 @@ mod tests {
         }));
         assert_eq!(
             model_slug["subagent_type"], "general-purpose",
-            "Cursor Task often puts the model slug in subagent_type; grok-build only accepts general-purpose/explore/plan"
+            "Cursor Task often puts the model slug in subagent_type; grok-build only accepts \
+             general-purpose/explore/plan"
         );
         let gemini = adapt_native_task_to_spawn_subagent(serde_json::json!({
             "prompt": "p",
@@ -2738,13 +2664,7 @@ mod tests {
         assert!(resumed.get("resume").is_none());
         assert!(resumed.get("resume_from").is_none());
 
-        for model in [
-            "cursor-grok4.6",
-            "claude-fable-5",
-            "grok-4.6",
-            "gemini-3.1-pro",
-            "unknown",
-        ] {
+        for model in ["cursor-grok4.6", "claude-fable-5", "grok-4.6", "gemini-3.1-pro", "unknown"] {
             let adapted =
                 adapt_client_tool_input("Task", serde_json::json!({"prompt": "p", "model": model}));
             assert!(
@@ -2833,18 +2753,16 @@ mod tests {
     #[test]
     fn adapt_native_task_unwraps_protobuf_prefixed_strings() {
         use prost_types::value::Kind;
-        let description = String::from_utf8(proto_value_bytes(Kind::StringValue(
-            "SPAWN smoke test".into(),
-        )))
-        .unwrap();
+        let description =
+            String::from_utf8(proto_value_bytes(Kind::StringValue("SPAWN smoke test".into())))
+                .unwrap();
         let prompt = String::from_utf8(proto_value_bytes(Kind::StringValue(
             "Reply with exactly one line: SPAWN_OK".into(),
         )))
         .unwrap();
-        let subagent_type = String::from_utf8(proto_value_bytes(Kind::StringValue(
-            "general-purpose".into(),
-        )))
-        .unwrap();
+        let subagent_type =
+            String::from_utf8(proto_value_bytes(Kind::StringValue("general-purpose".into())))
+                .unwrap();
         let adapted = adapt_native_task_to_spawn_subagent(serde_json::json!({
             "description": description,
             "prompt": prompt,
@@ -2891,12 +2809,8 @@ mod tests {
 
     #[test]
     fn glob_list_dir_only_when_pattern_is_a_directory_listing() {
-        assert!(glob_pattern_is_directory_listing(
-            &serde_json::json!({"pattern": "*"})
-        ));
-        assert!(!glob_pattern_is_directory_listing(
-            &serde_json::json!({"pattern": "**/*.rs"})
-        ));
+        assert!(glob_pattern_is_directory_listing(&serde_json::json!({"pattern": "*"})));
+        assert!(!glob_pattern_is_directory_listing(&serde_json::json!({"pattern": "**/*.rs"})));
         let listing = adapt_tool_input_for_client(
             "list_dir",
             serde_json::json!({"pattern": "*", "path": "/tmp/carve"}),
@@ -2907,10 +2821,7 @@ mod tests {
             "run_terminal_command",
             serde_json::json!({"pattern": "**/*.rs", "path": "src"}),
         );
-        assert_eq!(
-            shelled["command"].as_str(),
-            Some("rg --files -g '**/*.rs' -- 'src'")
-        );
+        assert_eq!(shelled["command"].as_str(), Some("rg --files -g '**/*.rs' -- 'src'"));
         assert!(
             resolve_glob_client_name(
                 &serde_json::json!({"pattern": "**/*.rs"}),
@@ -2989,10 +2900,7 @@ mod tests {
                 "is_project": true
             }),
         );
-        assert_eq!(
-            claude,
-            serde_json::json!({"plan": "1. inspect\n2. patch\n3. test"})
-        );
+        assert_eq!(claude, serde_json::json!({"plan": "1. inspect\n2. patch\n3. test"}));
 
         let grok = adapt_client_tool_input(
             "exit_plan_mode",
@@ -3019,17 +2927,8 @@ mod tests {
         assert!(adapted["description"].is_string());
         assert_eq!(adapted["run_in_background"], true);
         assert_eq!(adapted["dangerouslyDisableSandbox"], true);
-        for key in [
-            "background",
-            "is_background",
-            "working_directory",
-            "cwd",
-            "shell",
-        ] {
-            assert!(
-                adapted.get(key).is_none(),
-                "unexpected PowerShell key: {key}"
-            );
+        for key in ["background", "is_background", "working_directory", "cwd", "shell"] {
+            assert!(adapted.get(key).is_none(), "unexpected PowerShell key: {key}");
         }
     }
 
@@ -3042,10 +2941,7 @@ mod tests {
                 "command": format!("rm -f -- {}", shell_single_quote(path))
             }),
         );
-        assert_eq!(
-            adapted["command"],
-            "Remove-Item -Force -LiteralPath 'C:\\work\\O''Brien.txt'"
-        );
+        assert_eq!(adapted["command"], "Remove-Item -Force -LiteralPath 'C:\\work\\O''Brien.txt'");
 
         let ordinary = adapt_tool_input_for_client(
             "PowerShell",
@@ -3071,14 +2967,8 @@ mod tests {
     fn mcp_whole_number_args_decode_as_integers() {
         use prost_types::value::Kind;
         let mut args_map = std::collections::HashMap::new();
-        args_map.insert(
-            "timeout_ms".into(),
-            proto_value_bytes(Kind::NumberValue(5000.0)),
-        );
-        args_map.insert(
-            "timeout".into(),
-            proto_value_bytes(Kind::NumberValue(120000.0)),
-        );
+        args_map.insert("timeout_ms".into(), proto_value_bytes(Kind::NumberValue(5000.0)));
+        args_map.insert("timeout".into(), proto_value_bytes(Kind::NumberValue(120000.0)));
         let started = ToolCallStarted {
             call_id: "m-num".into(),
             tool_call: Some(ToolCall {
@@ -3099,7 +2989,8 @@ mod tests {
         assert_eq!(
             m.input["timeout_ms"].as_u64(),
             Some(5000),
-            "protobuf NumberValue whole numbers must be JSON integers; grok-build rejects f64 timeout_ms"
+            "protobuf NumberValue whole numbers must be JSON integers; grok-build rejects f64 \
+             timeout_ms"
         );
         assert_eq!(m.input["timeout"].as_u64(), Some(120000));
     }
@@ -3119,14 +3010,11 @@ mod tests {
         assert!(adapted.get("is_background").is_none());
         let description = adapted["description"].as_str().unwrap_or("");
         assert!(!description.is_empty(), "grok-build requires description");
-        assert!(
-            !description.contains('\0'),
-            "description must be clean text"
-        );
+        assert!(!description.contains('\0'), "description must be clean text");
     }
 
     #[test]
-    fn adapt_bash_adds_description_for_claude_code_tui() {
+    fn adapt_bash_adds_description_for_claude_code_widget() {
         let adapted = adapt_tool_input_for_client(
             "Bash",
             serde_json::json!({
@@ -3137,7 +3025,7 @@ mod tests {
         let description = adapted["description"].as_str().unwrap_or("");
         assert!(
             !description.is_empty(),
-            "Claude Code Bash TUI uses description as the widget title; Cursor Shell has none"
+            "Claude Code Bash uses description as the widget title; Cursor Shell has none"
         );
         assert!(
             !description.contains('\n'),
@@ -3198,10 +3086,7 @@ mod tests {
                 "provider_identifier": "claude-local"
             }),
         );
-        assert_eq!(
-            adapted,
-            serde_json::json!({"task_id": "shell-1", "shell_id": "shell-1"})
-        );
+        assert_eq!(adapted, serde_json::json!({"task_id": "shell-1", "shell_id": "shell-1"}));
 
         let grok = adapt_tool_input_for_client(
             "kill_command_or_subagent",

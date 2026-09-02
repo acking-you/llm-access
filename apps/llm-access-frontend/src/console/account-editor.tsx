@@ -1,6 +1,6 @@
 import { Activity, Bot, RefreshCw, RotateCcw, Save, ScanSearch, ShieldCheck } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
-import { gatewayApi } from "./gateway-api";
+import { gatewayApi, providerAdminRoot, type InventoryProvider } from "./gateway-api";
 import type { JsonObject, JsonValue } from "./model";
 import {
   boolValue,
@@ -18,7 +18,7 @@ import {
 import { ErrorNotice, InlineNotice, JsonInspector, KeyValueGrid, Pill, ProgressBar } from "./components";
 
 interface AccountEditorProps {
-  provider: "codex" | "kiro";
+  provider: InventoryProvider;
   account: JsonObject;
   proxies: JsonObject[];
   onUpdated: (account: JsonObject) => void;
@@ -52,6 +52,13 @@ interface KiroDraft {
   poolStrategy: string;
   proxy: string;
   probeModel: string;
+}
+
+interface CursorDraft {
+  requestMax: string;
+  requestRpm: string;
+  requestMin: string;
+  proxy: string;
 }
 
 function optionalNumberText(value: JsonValue | undefined): string {
@@ -104,6 +111,15 @@ function kiroDraft(account: JsonObject): KiroDraft {
     poolStrategy: text(account.pool_strategy, "balanced"),
     proxy: proxyChoice(account),
     probeModel: "claude-sonnet-4-6",
+  };
+}
+
+function cursorDraft(account: JsonObject): CursorDraft {
+  return {
+    requestMax: optionalNumberText(account.request_max_concurrency),
+    requestRpm: optionalNumberText(account.request_rpm_limit) || "30",
+    requestMin: optionalNumberText(account.request_min_start_interval_ms),
+    proxy: proxyChoice(account),
   };
 }
 
@@ -183,6 +199,19 @@ function kiroMutationBody(kiro: KiroDraft): JsonObject {
   };
 }
 
+function cursorMutationBody(cursor: CursorDraft): JsonObject {
+  const requestMax = parseInteger(cursor.requestMax, "最大并发", { optional: true, min: 1, max: 1024 });
+  const requestMin = parseInteger(cursor.requestMin, "最小起步间隔", { optional: true });
+  return {
+    request_max_concurrency: requestMax,
+    request_rpm_limit: parseInteger(cursor.requestRpm, "RPM", { min: 1 }),
+    request_min_start_interval_ms: requestMin,
+    request_max_concurrency_unlimited: requestMax === null,
+    request_min_start_interval_ms_unlimited: requestMin === null,
+    ...proxyPatch(cursor.proxy),
+  };
+}
+
 function ProxySelect(props: {
   value: string;
   proxies: JsonObject[];
@@ -205,9 +234,46 @@ function ProxySelect(props: {
   );
 }
 
-function AccountIdentity(props: { provider: "codex" | "kiro"; account: JsonObject }) {
+function AccountIdentity(props: { provider: InventoryProvider; account: JsonObject }) {
   const account = props.account;
-  const codex = props.provider === "codex";
+  const items = props.provider === "codex" ? [
+    { label: "Account ID", value: text(account.account_id) },
+    { label: "Email", value: text(account.email) },
+    { label: "Plan", value: text(account.plan_type) },
+    { label: "Installation ID", value: text(account.installation_id) },
+    { label: "Token 过期", value: formatTime(account.access_token_expires_at) },
+    { label: "Token 刷新", value: formatTime(account.last_refresh) },
+    { label: "Usage 检查", value: formatTime(account.last_usage_checked_at) },
+    { label: "Usage 成功", value: formatTime(account.last_usage_success_at) },
+    { label: "有效代理来源", value: text(account.effective_proxy_source) },
+    { label: "有效代理槽位", value: text(account.effective_proxy_config_name) },
+    { label: "有效代理 URL", value: text(account.effective_proxy_url) },
+  ] : props.provider === "kiro" ? [
+    { label: "Email", value: text(account.email) },
+    { label: "Provider", value: text(account.provider) },
+    { label: "Auth method", value: text(account.auth_method) },
+    { label: "Refresh token", value: boolValue(account.has_refresh_token) ? "present" : "missing", tone: boolValue(account.has_refresh_token) ? "success" as const : "danger" as const },
+    { label: "订阅", value: text(account.subscription_title, text(pathValue(account, "balance.subscription_title"))) },
+    { label: "Auth 过期", value: text(account.expires_at) },
+    { label: "Region", value: `${text(account.region)} / ${text(account.auth_region)} / ${text(account.api_region)}` },
+    { label: "Profile ARN", value: text(account.profile_arn) },
+    { label: "来源", value: text(account.source) },
+    { label: "最后导入", value: formatTime(account.last_imported_at) },
+    { label: "缓存状态", value: text(pathValue(account, "cache.status")) },
+    { label: "缓存成功", value: formatTime(pathValue(account, "cache.last_success_at")) },
+    { label: "有效代理来源", value: text(account.effective_proxy_source) },
+    { label: "有效代理槽位", value: text(account.effective_proxy_config_name) },
+    { label: "有效代理 URL", value: text(account.effective_proxy_url) },
+  ] : [
+    { label: "上游", value: text(account.upstream_provider, "cursor") },
+    { label: "Email", value: text(account.email) },
+    { label: "User ID", value: text(account.user_id) },
+    { label: "来源", value: text(account.source) },
+    { label: "Access token", value: boolValue(account.has_access_token) ? "present" : "missing", tone: boolValue(account.has_access_token) ? "success" as const : "danger" as const },
+    { label: "代理模式", value: text(account.proxy_mode, "inherit") },
+    { label: "代理槽位", value: text(account.proxy_config_id) },
+    { label: "更新时间", value: formatTime(account.updated_at_ms) },
+  ];
   return (
     <section className="console-account-section">
       <div className="console-section-head">
@@ -216,37 +282,7 @@ function AccountIdentity(props: { provider: "codex" | "kiro"; account: JsonObjec
           {text(account.status, boolValue(account.disabled) ? "disabled" : "active")}
         </Pill>
       </div>
-      <KeyValueGrid
-        items={codex ? [
-          { label: "Account ID", value: text(account.account_id) },
-          { label: "Email", value: text(account.email) },
-          { label: "Plan", value: text(account.plan_type) },
-          { label: "Installation ID", value: text(account.installation_id) },
-          { label: "Token 过期", value: formatTime(account.access_token_expires_at) },
-          { label: "Token 刷新", value: formatTime(account.last_refresh) },
-          { label: "Usage 检查", value: formatTime(account.last_usage_checked_at) },
-          { label: "Usage 成功", value: formatTime(account.last_usage_success_at) },
-          { label: "有效代理来源", value: text(account.effective_proxy_source) },
-          { label: "有效代理槽位", value: text(account.effective_proxy_config_name) },
-          { label: "有效代理 URL", value: text(account.effective_proxy_url) },
-        ] : [
-          { label: "Email", value: text(account.email) },
-          { label: "Provider", value: text(account.provider) },
-          { label: "Auth method", value: text(account.auth_method) },
-          { label: "Refresh token", value: boolValue(account.has_refresh_token) ? "present" : "missing", tone: boolValue(account.has_refresh_token) ? "success" : "danger" },
-          { label: "订阅", value: text(account.subscription_title, text(pathValue(account, "balance.subscription_title"))) },
-          { label: "Auth 过期", value: text(account.expires_at) },
-          { label: "Region", value: `${text(account.region)} / ${text(account.auth_region)} / ${text(account.api_region)}` },
-          { label: "Profile ARN", value: text(account.profile_arn) },
-          { label: "来源", value: text(account.source) },
-          { label: "最后导入", value: formatTime(account.last_imported_at) },
-          { label: "缓存状态", value: text(pathValue(account, "cache.status")) },
-          { label: "缓存成功", value: formatTime(pathValue(account, "cache.last_success_at")) },
-          { label: "有效代理来源", value: text(account.effective_proxy_source) },
-          { label: "有效代理槽位", value: text(account.effective_proxy_config_name) },
-          { label: "有效代理 URL", value: text(account.effective_proxy_url) },
-        ]}
-      />
+      <KeyValueGrid items={items} />
       {text(account.auth_refresh_error_message, "") ? <InlineNotice tone="warning">Token 刷新错误：{text(account.auth_refresh_error_message)}</InlineNotice> : null}
       {text(account.usage_error_message, "") ? <InlineNotice tone="warning">Usage 刷新错误：{text(account.usage_error_message)}</InlineNotice> : null}
       {text(account.issue_summary, "") ? <InlineNotice tone="danger">账号异常：{text(account.issue_summary)}</InlineNotice> : null}
@@ -315,6 +351,7 @@ export function AccountEditor(props: AccountEditorProps) {
   const [current, setCurrent] = useState(props.account);
   const [codex, setCodex] = useState(() => codexDraft(props.account));
   const [kiro, setKiro] = useState(() => kiroDraft(props.account));
+  const [cursor, setCursor] = useState(() => cursorDraft(props.account));
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -327,6 +364,7 @@ export function AccountEditor(props: AccountEditorProps) {
     setCurrent(props.account);
     setCodex(codexDraft(props.account));
     setKiro(kiroDraft(props.account));
+    setCursor(cursorDraft(props.account));
   }, [props.account]);
 
   const loadUsage = async () => {
@@ -405,8 +443,22 @@ export function AccountEditor(props: AccountEditorProps) {
     }
   };
 
-  const statusDisabled = props.provider === "codex" ? text(current.status) === "disabled" : boolValue(current.disabled);
-  const accountBase = `/admin/${props.provider === "codex" ? "llm" : "kiro"}-gateway/accounts/${encodeURIComponent(accountName)}`;
+  const saveCursor = async (event: FormEvent) => {
+    event.preventDefault();
+    try {
+      const body = sparsePatch(cursorMutationBody(cursor), cursorMutationBody(cursorDraft(current)));
+      if (isEmptyObject(body)) {
+        setSuccess("没有修改任何字段，未向服务端提交。");
+        return;
+      }
+      await mutate("保存 Cursor/Grok 账号设置", `/admin/cursor-gateway/accounts/${encodeURIComponent(accountName)}`, "PATCH", body, body);
+    } catch (validationError) {
+      setError(validationError instanceof Error ? validationError.message : String(validationError));
+    }
+  };
+
+  const statusDisabled = props.provider === "kiro" ? boolValue(current.disabled) : text(current.status) === "disabled";
+  const accountBase = `/admin/${providerAdminRoot(props.provider)}-gateway/accounts/${encodeURIComponent(accountName)}`;
   const busy = pending !== null;
 
   return (
@@ -478,7 +530,7 @@ export function AccountEditor(props: AccountEditorProps) {
             </div>
           </section>
         </>
-      ) : (
+      ) : props.provider === "kiro" ? (
         <>
           <section className="console-account-section">
             <div className="console-section-head"><h3>Credits 与缓存</h3></div>
@@ -508,6 +560,26 @@ export function AccountEditor(props: AccountEditorProps) {
             <div className="console-operation-grid">
               <button type="button" className="ghost" disabled={busy} onClick={() => void mutate("刷新余额", `${accountBase}/balance`, "POST")}><RefreshCw size={15} />刷新余额</button>
               <button type="button" className={statusDisabled ? "primary subtle" : "danger"} disabled={busy} onClick={() => void mutate(statusDisabled ? "启用账号" : "禁用账号", accountBase, "PATCH", { status: statusDisabled ? "active" : "disabled" }, { disabled: !statusDisabled })}><ShieldCheck size={15} />{statusDisabled ? "启用账号" : "禁用账号"}</button>
+            </div>
+          </section>
+        </>
+      ) : (
+        <>
+          <form className="console-account-section" onSubmit={(event) => void saveCursor(event)}>
+            <div className="console-section-head"><h3>调度与代理</h3></div>
+            <div className="console-form-grid account-config">
+              <label className="console-form-field"><span>最大并发</span><input type="number" min="1" max="1024" value={cursor.requestMax} placeholder="不限制" onChange={(event) => setCursor({ ...cursor, requestMax: event.target.value })} /><small>账号可同时处理的请求数；留空表示不限制。</small></label>
+              <label className="console-form-field"><span>RPM</span><input type="number" min="1" required value={cursor.requestRpm} onChange={(event) => setCursor({ ...cursor, requestRpm: event.target.value })} /><small>每分钟允许启动的请求数。</small></label>
+              <label className="console-form-field"><span>最小起步间隔（ms）</span><input type="number" min="0" value={cursor.requestMin} placeholder="不限制" onChange={(event) => setCursor({ ...cursor, requestMin: event.target.value })} /><small>留空表示不设置额外间隔。</small></label>
+              <ProxySelect value={cursor.proxy} proxies={props.proxies} onChange={(proxy) => setCursor({ ...cursor, proxy })} />
+            </div>
+            <div className="console-form-actions"><button type="submit" className="primary" disabled={busy}><Save size={15} />{pending === "保存 Cursor/Grok 账号设置" ? "保存中…" : "保存账号设置"}</button></div>
+          </form>
+
+          <section className="console-account-section">
+            <div className="console-section-head"><h3>账号操作</h3></div>
+            <div className="console-operation-grid">
+              <button type="button" className={statusDisabled ? "primary subtle" : "danger"} disabled={busy} onClick={() => void mutate(statusDisabled ? "启用账号" : "禁用账号", accountBase, "PATCH", { status: statusDisabled ? "active" : "disabled" }, { status: statusDisabled ? "active" : "disabled" })}><ShieldCheck size={15} />{statusDisabled ? "启用账号" : "禁用账号"}</button>
             </div>
           </section>
         </>

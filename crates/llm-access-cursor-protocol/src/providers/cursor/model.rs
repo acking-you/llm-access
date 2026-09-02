@@ -87,10 +87,8 @@ pub fn apply_effort_to_cursor_model(model: &str, effort: Option<&str>) -> String
         };
         return format!("{tier}{marker}");
     }
-    if matches!(
-        stripped.as_str(),
-        "composer-2.5" | "cursor-composer" | "cursor" | "cursor-agent"
-    ) && matches!(effort, "low" | "fast")
+    if matches!(stripped.as_str(), "composer-2.5" | "cursor-composer" | "cursor" | "cursor-agent")
+        && matches!(effort, "low" | "fast")
     {
         return "composer-2.5-fast".into();
     }
@@ -187,24 +185,12 @@ pub fn resolve_cursor_model(model: &str) -> Result<CursorModelResolution, String
         other => {
             // GetUsableModels is the authority for account-specific catalog
             // ids. Preserve the exact upstream spelling so newly introduced
-            // model families work from the TUI and `/v1/models` without a
-            // proxy release, while an account switch immediately retires the
-            // previous account's ids through the scoped cache below.
+            // model families work without a proxy release, while an account
+            // switch immediately retires the previous account's ids through
+            // the scoped cache below.
             if let Some(model_id) = current_account_live_catalog_model(other) {
                 return Ok(CursorModelResolution {
                     model_id,
-                    mode: CursorAgentMode::Agent,
-                });
-            }
-
-            // A model-account rule is an explicit request to route this id to
-            // Cursor, including ids introduced by a server-side catalog that
-            // has not been fetched into this process yet.  Keep the check
-            // direct/non-recursive: `account_for_model` itself consults this
-            // resolver while walking aliases.
-            if crate::config::cursor_model_account_route_matches(other) {
-                return Ok(CursorModelResolution {
-                    model_id: other.to_string(),
                     mode: CursorAgentMode::Agent,
                 });
             }
@@ -216,7 +202,6 @@ pub fn resolve_cursor_model(model: &str) -> Result<CursorModelResolution, String
                 || other.starts_with("composer-")
                 || other.starts_with("gemini-")
                 || other.starts_with("cursor-grok-")
-                || other.starts_with("kimi-")
                 || other.starts_with("glm-")
             {
                 return Ok(CursorModelResolution {
@@ -226,9 +211,10 @@ pub fn resolve_cursor_model(model: &str) -> Result<CursorModelResolution, String
             }
 
             Err(format!(
-                "unknown cursor model: {model}. Use cursor:<id> with a current CLI catalog id (e.g. cursor:claude-fable-5-thinking-max, cursor:composer-2.5)"
+                "unknown cursor model: {model}. Use cursor:<id> with a current CLI catalog id \
+                 (e.g. cursor:claude-fable-5-thinking-max, cursor:composer-2.5)"
             ))
-        }
+        },
     }
 }
 
@@ -244,11 +230,11 @@ fn resolve_prefixed_cursor_model(
 }
 
 /// Claude Code / ccstatusline treat bare `fable` as a ~200k window unless the
-/// Anthropic-facing id carries a `[1m]` / `(1M context)` marker. Cursor's Fable 5
-/// run is always long-context, so echo that marker back on the Messages wire.
+/// Anthropic-facing id carries a `[1m]` / `(1M context)` marker. Cursor's Fable
+/// 5 run is always long-context, so echo that marker back on the Messages wire.
 ///
-/// Response/`message_start` ids collapse to `claude-fable-5[1m]` so the statusline
-/// model display stays stable across thinking-* variants.
+/// Response/`message_start` ids collapse to `claude-fable-5[1m]` so the
+/// statusline model display stays stable across thinking-* variants.
 pub fn anthropic_wire_model(request_model: &str) -> String {
     let raw = request_model.trim();
     let base = strip_anthropic_context_suffix(raw);
@@ -322,7 +308,8 @@ pub struct CursorModelResolution {
     pub mode: CursorAgentMode,
 }
 
-/// Map catalog id suffixes onto RequestedModel.parameters (CLI config semantics).
+/// Map catalog id suffixes onto RequestedModel.parameters (CLI config
+/// semantics).
 ///
 /// Keeps the full catalog `model_id` (already validated live) and additionally
 /// sends `thinking` / `effort` / `context` when derivable, matching CLI
@@ -374,11 +361,7 @@ pub fn requested_model_parameters(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            if lower.contains("fable") || lower.contains("[1m]") {
-                Some("1m".into())
-            } else {
-                None
-            }
+            if lower.contains("fable") || lower.contains("[1m]") { Some("1m".into()) } else { None }
         });
     if let Some(context) = context {
         params.push(ModelParameter {
@@ -390,8 +373,8 @@ pub fn requested_model_parameters(
     params
 }
 
-/// Process-wide live catalog from `GetUsableModels` (filled by the HTTP client).
-/// Merged into [`cursor_supported_models`] for listing and used by
+/// Process-wide live catalog from `GetUsableModels` (filled by the HTTP
+/// client). Merged into [`cursor_supported_models`] for listing and used by
 /// [`resolve_cursor_model`] to validate exact account-specific catalog ids.
 ///
 /// The cache is account-scoped. Cursor account switches happen in a separate
@@ -487,6 +470,7 @@ pub(crate) fn observe_live_usable_models_account(token: &str) -> u64 {
 }
 
 /// Clear account identity and any catalog when authentication disappears.
+#[cfg(test)]
 pub(crate) fn clear_live_usable_models_account() {
     if let Ok(mut guard) = live_catalog_cache().lock() {
         if guard.active_account_key.is_some() || guard.snapshot.is_some() {
@@ -580,10 +564,10 @@ pub fn cursor_supported_models() -> Vec<String> {
 
 /// Anthropic `/v1/models` surface ids.
 ///
-/// Fable-family catalog ids are rewritten through [`anthropic_list_model_id`] so
-/// Claude Code's model picker / gateway discovery always sees a `[1m]` marker
-/// (needed for 1M `PE` when `ANTHROPIC_BASE_URL` is not api.anthropic.com).
-/// Non-fable ids pass through unchanged.
+/// Fable-family catalog ids are rewritten through [`anthropic_list_model_id`]
+/// so Claude Code's model picker / gateway discovery always sees a `[1m]`
+/// marker (needed for 1M `PE` when `ANTHROPIC_BASE_URL` is not
+/// api.anthropic.com). Non-fable ids pass through unchanged.
 pub fn cursor_anthropic_surface_models() -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
@@ -697,11 +681,9 @@ mod tests {
             apply_effort_to_cursor_model("claude-fable-5[1m]", Some("fast")),
             "claude-fable-5-thinking-low[1m]"
         );
-        let resolved = resolve_cursor_model(&apply_effort_to_cursor_model(
-            "claude-fable-5[1m]",
-            Some("low"),
-        ))
-        .unwrap();
+        let resolved =
+            resolve_cursor_model(&apply_effort_to_cursor_model("claude-fable-5[1m]", Some("low")))
+                .unwrap();
         assert_eq!(resolved.model_id, "claude-fable-5-thinking-low");
     }
 
@@ -753,28 +735,16 @@ mod tests {
     fn anthropic_wire_model_marks_fable_as_1m() {
         assert_eq!(anthropic_wire_model("fable"), "claude-fable-5[1m]");
         assert_eq!(anthropic_wire_model("claude-fable-5"), "claude-fable-5[1m]");
-        assert_eq!(
-            anthropic_wire_model("claude-fable-5-thinking-max"),
-            "claude-fable-5[1m]"
-        );
-        assert_eq!(
-            anthropic_wire_model("claude-fable-5[1m]"),
-            "claude-fable-5[1m]"
-        );
-        assert_eq!(
-            anthropic_wire_model("claude-fable-5-thinking-high[1m]"),
-            "claude-fable-5[1m]"
-        );
+        assert_eq!(anthropic_wire_model("claude-fable-5-thinking-max"), "claude-fable-5[1m]");
+        assert_eq!(anthropic_wire_model("claude-fable-5[1m]"), "claude-fable-5[1m]");
+        assert_eq!(anthropic_wire_model("claude-fable-5-thinking-high[1m]"), "claude-fable-5[1m]");
         assert_eq!(anthropic_wire_model("composer-2.5"), "composer-2.5");
     }
 
     #[test]
     fn anthropic_list_model_id_keeps_effort_tier_with_1m() {
         assert_eq!(anthropic_list_model_id("fable"), "claude-fable-5[1m]");
-        assert_eq!(
-            anthropic_list_model_id("claude-fable-5"),
-            "claude-fable-5[1m]"
-        );
+        assert_eq!(anthropic_list_model_id("claude-fable-5"), "claude-fable-5[1m]");
         assert_eq!(
             anthropic_list_model_id("claude-fable-5-thinking-max"),
             "claude-fable-5-thinking-max[1m]"
@@ -927,19 +897,14 @@ mod tests {
 
         clear_live_usable_models_account();
         let generation = observe_live_usable_models_account("account-a-token");
-        store_live_usable_models_for_account_at_generation(
-            "account-a-token",
-            generation,
-            vec!["frontier-account-model".into()],
-        );
+        store_live_usable_models_for_account_at_generation("account-a-token", generation, vec![
+            "frontier-account-model".into(),
+        ]);
 
         for (requested, expected_mode) in [
             ("frontier-account-model", CursorAgentMode::Agent),
             ("cursor:frontier-account-model", CursorAgentMode::Agent),
-            (
-                "cursor-agent:frontier-account-model",
-                CursorAgentMode::Agent,
-            ),
+            ("cursor-agent:frontier-account-model", CursorAgentMode::Agent),
             ("cursor-plan:frontier-account-model", CursorAgentMode::Plan),
             ("cursor-ask:frontier-account-model", CursorAgentMode::Ask),
         ] {
@@ -994,11 +959,9 @@ mod tests {
         // The first A request completed after A -> B -> A. A key-only check
         // would incorrectly accept this response; the captured generation
         // must reject it.
-        store_live_usable_models_for_account_at_generation(
-            "account-a-token",
-            generation_a,
-            vec!["stale-a".into()],
-        );
+        store_live_usable_models_for_account_at_generation("account-a-token", generation_a, vec![
+            "stale-a".into(),
+        ]);
         assert!(cached_live_usable_models().is_none());
 
         store_live_usable_models_for_account_at_generation(
@@ -1016,10 +979,7 @@ mod tests {
 
         clear_live_usable_models_account();
         store_live_usable_models(vec!["legacy-model".into()]);
-        assert_eq!(
-            cached_live_usable_models(),
-            Some(vec!["legacy-model".into()])
-        );
+        assert_eq!(cached_live_usable_models(), Some(vec!["legacy-model".into()]));
         observe_live_usable_models_account("account-a-token");
         assert!(cached_live_usable_models().is_none());
         clear_live_usable_models_account();

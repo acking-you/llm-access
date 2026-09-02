@@ -517,16 +517,8 @@ fn optional_string(value: &Value, fields: &[&str]) -> Option<String> {
 pub(crate) fn provider_client(
     proxy: Option<&ProviderProxyConfig>,
 ) -> anyhow::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder();
-    if let Some(proxy_config) = proxy {
-        let mut proxy = reqwest::Proxy::all(&proxy_config.proxy_url)?;
-        if let Some(username) = proxy_config.proxy_username.as_deref() {
-            proxy =
-                proxy.basic_auth(username, proxy_config.proxy_password.as_deref().unwrap_or(""));
-        }
-        builder = builder.proxy(proxy);
-    }
-    Ok(builder.build()?)
+    Ok(llm_access_support::provider_http::apply_provider_proxy(reqwest::Client::builder(), proxy)?
+        .build()?)
 }
 
 fn refresh_lock_for_account(account_name: &str) -> anyhow::Result<Arc<tokio::sync::Mutex<()>>> {

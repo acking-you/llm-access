@@ -350,19 +350,27 @@ struct LimitScope {
     last_start: Option<Instant>,
 }
 
-struct LimitPermit {
+/// Drop guard for one admitted key or account request.
+pub struct LimitPermit {
     limiter: Arc<RequestLimiter>,
     scope: String,
 }
 
+/// Structured reason a shared key/account request limit rejected admission.
 #[derive(Debug, Clone)]
-struct LimitRejection {
-    reason: &'static str,
-    in_flight: u64,
-    max_concurrency: Option<u64>,
-    min_start_interval_ms: Option<u64>,
-    wait: Option<Duration>,
-    elapsed_since_last_start_ms: Option<u64>,
+pub struct LimitRejection {
+    /// Stable rejection category.
+    pub reason: &'static str,
+    /// Current in-flight request count for the scope.
+    pub in_flight: u64,
+    /// Configured concurrency limit, when any.
+    pub max_concurrency: Option<u64>,
+    /// Configured minimum start interval, when any.
+    pub min_start_interval_ms: Option<u64>,
+    /// Recommended wait before retrying admission.
+    pub wait: Option<Duration>,
+    /// Time since the previous admitted start.
+    pub elapsed_since_last_start_ms: Option<u64>,
 }
 
 #[derive(Default)]

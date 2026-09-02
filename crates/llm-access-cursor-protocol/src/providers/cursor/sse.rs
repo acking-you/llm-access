@@ -1,13 +1,17 @@
-use std::time::{Duration, Instant};
-
-use crate::providers::cursor::client::CursorUpstreamResponse;
-use crate::providers::cursor::connect::anthropic_error_type_from_live_error;
-use crate::providers::cursor::native_tools::adapt_tool_input_for_client;
-use crate::providers::cursor::response::{
-    CursorStreamEvent, decode_upstream_response, decode_upstream_response_with_allowed,
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
 };
-use crate::providers::cursor::tool_bridge::resolve_advertised_name;
-use std::collections::BTreeSet;
+
+use crate::providers::cursor::{
+    client::CursorUpstreamResponse,
+    connect::anthropic_error_type_from_live_error,
+    native_tools::adapt_tool_input_for_client,
+    response::{
+        CursorStreamEvent, decode_upstream_response, decode_upstream_response_with_allowed,
+    },
+    tool_bridge::resolve_advertised_name,
+};
 
 /// SSE event name constants.
 pub const EVENT_MESSAGE_START: &str = "message_start";
@@ -21,7 +25,8 @@ pub const EVENT_ERROR: &str = "error";
 
 /// Claude Code statusline In/Out/Cached/Ctx only advance from Anthropic usage
 /// fields on `message_start` / `message_delta` — not from thinking/text deltas.
-/// Throttle mid-stream `message_delta` so Out updates live without flooding SSE.
+/// Throttle mid-stream `message_delta` so Out updates live without flooding
+/// SSE.
 ///
 /// Do **not** emit those progress deltas while a thinking block is open (or
 /// before the first `text_delta`). Claude Code 2.1.193 `pEo`/`s8a` treats ANY
@@ -126,14 +131,14 @@ fn frame_cursor_stream_with_allowed_mode(
     let decoded = match (allowed_tool_names, compaction_mode) {
         (Some(allowed), false) => {
             decode_upstream_response_with_allowed(&upstream.body, Some(allowed))
-        }
+        },
         _ => decode_upstream_response(&upstream.body),
     };
     let events = match decoded {
         Ok(e) => e,
         Err(e) => {
             return format_sse_error(&e.to_string());
-        }
+        },
     };
 
     let mut sse = Vec::new();
@@ -167,10 +172,14 @@ fn frame_cursor_stream_with_allowed_mode(
             continue;
         }
         match event {
-            CursorStreamEvent::ThinkingDelta { text } => framer.emit_thinking_delta(text),
-            CursorStreamEvent::TextDelta { text } => {
+            CursorStreamEvent::ThinkingDelta {
+                text,
+            } => framer.emit_thinking_delta(text),
+            CursorStreamEvent::TextDelta {
+                text,
+            } => {
                 framer.emit_text_delta(text);
-            }
+            },
             CursorStreamEvent::Usage {
                 input_tokens,
                 output_tokens,
@@ -183,16 +192,20 @@ fn frame_cursor_stream_with_allowed_mode(
                     *cache_read_tokens,
                     *cache_write_tokens,
                 );
-            }
-            CursorStreamEvent::OutputTokenDelta { tokens } => {
+            },
+            CursorStreamEvent::OutputTokenDelta {
+                tokens,
+            } => {
                 framer.add_output_tokens(*tokens);
-            }
+            },
             CursorStreamEvent::End => {
                 framer.emit_final_message("end_turn");
-            }
-            CursorStreamEvent::Session { .. } => {
+            },
+            CursorStreamEvent::Session {
+                ..
+            } => {
                 // Session events are informational, not mapped to SSE
-            }
+            },
             CursorStreamEvent::NativeTool {
                 tool_use_id,
                 name,
@@ -205,13 +218,13 @@ fn frame_cursor_stream_with_allowed_mode(
                         };
                         let input = adapt_tool_input_for_client(&name, input.clone());
                         (name, input)
-                    }
+                    },
                     None => (name.clone(), input.clone()),
                 };
                 let input_json = serde_json::to_string(&input).unwrap_or_else(|_| "{}".to_string());
                 pending_tools.push((tool_use_id.clone(), name, input_json));
                 saw_tool = true;
-            }
+            },
         }
     }
 
@@ -251,7 +264,8 @@ pub(crate) fn write_sse_event(out: &mut Vec<u8>, event: &str, data: &serde_json:
     out.extend_from_slice(b"\n\n");
 }
 
-/// Hot-path content_block_delta writer (text / thinking) — no `json!` Value tree.
+/// Hot-path content_block_delta writer (text / thinking) — no `json!` Value
+/// tree.
 fn write_content_delta(out: &mut Vec<u8>, index: i32, delta_type: &str, field: &str, value: &str) {
     use std::io::Write;
     out.reserve(96 + value.len());
@@ -295,22 +309,12 @@ pub(crate) fn normalize_cursor_usage_for_anthropic(
     let cache_parts = cache_read_tokens.saturating_add(cache_write_tokens);
     if input_tokens > 0 && cache_parts > 0 && input_tokens >= cache_parts {
         // input already includes the cache breakdown → uncached remainder only.
-        (
-            input_tokens - cache_parts,
-            output_tokens,
-            cache_read_tokens,
-            cache_write_tokens,
-        )
+        (input_tokens - cache_parts, output_tokens, cache_read_tokens, cache_write_tokens)
     } else if input_tokens > 0 && cache_read_tokens == input_tokens && cache_write_tokens == 0 {
         // Duplicate totals (input == cache_read) → keep a single copy.
         (input_tokens, output_tokens, 0, 0)
     } else {
-        (
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_write_tokens,
-        )
+        (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
     }
 }
 
@@ -335,7 +339,8 @@ struct CursorSseState {
     text_index: i32,
     usage_input_tokens: u64,
     usage_output_tokens: u64,
-    /// Char/4 floor from thinking+text deltas; finalized as max with usage_output_tokens.
+    /// Char/4 floor from thinking+text deltas; finalized as max with
+    /// usage_output_tokens.
     usage_output_estimate: u64,
     usage_cache_read_tokens: u64,
     usage_cache_write_tokens: u64,
@@ -581,7 +586,8 @@ impl<'a> CursorSseFramer<'a> {
             text,
         );
         // No mid-stream message_delta: Claude Code already maps thinking text →
-        // ceil(len/4) while outputTokens is null. Progress resumes on text_delta.
+        // ceil(len/4) while outputTokens is null. Progress resumes on
+        // text_delta.
     }
 
     pub fn emit_text_delta(&mut self, text: &str) {
@@ -603,10 +609,10 @@ impl<'a> CursorSseFramer<'a> {
             LeadingThinkingArtifactState::Candidate | LeadingThinkingArtifactState::Body => {
                 self.state.leading_thinking_buffer.push_str(text);
                 self.drain_leading_thinking_artifact(false);
-            }
+            },
             LeadingThinkingArtifactState::Disabled | LeadingThinkingArtifactState::Passthrough => {
                 self.emit_text_delta_raw(text)
-            }
+            },
         }
     }
 
@@ -622,13 +628,7 @@ impl<'a> CursorSseFramer<'a> {
         self.state.seen_text_delta = true;
         self.note_generated_text(text);
         // Hot path: avoid `json!` + intermediate String for every text chunk.
-        write_content_delta(
-            self.output,
-            self.state.text_index,
-            "text_delta",
-            "text",
-            text,
-        );
+        write_content_delta(self.output, self.state.text_index, "text_delta", "text", text);
         self.maybe_emit_usage_progress(false);
     }
 
@@ -662,7 +662,7 @@ impl<'a> CursorSseFramer<'a> {
                         self.emit_text_delta_raw(&visible);
                     }
                     return;
-                }
+                },
                 LeadingThinkingArtifactState::Candidate => {
                     if self.state.leading_thinking_buffer.is_empty() {
                         return;
@@ -691,7 +691,7 @@ impl<'a> CursorSseFramer<'a> {
                     }
                     self.state.leading_thinking_artifact =
                         LeadingThinkingArtifactState::Passthrough;
-                }
+                },
                 LeadingThinkingArtifactState::Body => {
                     if let Some(close_at) = self
                         .state
@@ -726,7 +726,7 @@ impl<'a> CursorSseFramer<'a> {
                         self.emit_thinking_delta(&reasoning);
                     }
                     return;
-                }
+                },
             }
         }
     }
@@ -760,10 +760,10 @@ impl<'a> CursorSseFramer<'a> {
     /// Emit a non-final `message_delta` with current usage.
     ///
     /// Claude Code merges `message_delta.usage` into the live message (Out from
-    /// `output_tokens`; In/Cached when those fields are > 0). `stop_reason` stays
-    /// null so the stream remains open. Content deltas alone never move the
-    /// statusline meters. Withheld during thinking: `pEo` would treat
-    /// `usage.output_tokens` as thinking-meter end.
+    /// `output_tokens`; In/Cached when those fields are > 0). `stop_reason`
+    /// stays null so the stream remains open. Content deltas alone never
+    /// move the statusline meters. Withheld during thinking: `pEo` would
+    /// treat `usage.output_tokens` as thinking-meter end.
     fn maybe_emit_usage_progress(&mut self, force: bool) {
         if self.state.finalized || !self.state.started {
             return;
@@ -860,7 +860,8 @@ impl<'a> CursorSseFramer<'a> {
         self.maybe_emit_usage_progress(true);
     }
 
-    /// Accumulate incremental output/thinking tokens without clearing input/cache.
+    /// Accumulate incremental output/thinking tokens without clearing
+    /// input/cache.
     pub fn add_output_tokens(&mut self, tokens: u64) {
         if self.state.finalized || tokens == 0 {
             return;
@@ -870,7 +871,8 @@ impl<'a> CursorSseFramer<'a> {
     }
 
     /// Seed a provisional input estimate (e.g. from prompt length) until Cursor
-    /// `turn_ended` supplies authoritative usage. Does not overwrite a real snapshot.
+    /// `turn_ended` supplies authoritative usage. Does not overwrite a real
+    /// snapshot.
     pub fn seed_estimated_input_tokens(&mut self, tokens: u64) {
         if self.state.finalized || tokens == 0 {
             return;
@@ -1073,8 +1075,12 @@ impl CursorSseEncoder {
         }
 
         self.with_framer(|framer| match event {
-            CursorStreamEvent::ThinkingDelta { text } => framer.emit_thinking_delta(text),
-            CursorStreamEvent::TextDelta { text } => framer.emit_text_delta(text),
+            CursorStreamEvent::ThinkingDelta {
+                text,
+            } => framer.emit_thinking_delta(text),
+            CursorStreamEvent::TextDelta {
+                text,
+            } => framer.emit_text_delta(text),
             CursorStreamEvent::Usage {
                 input_tokens,
                 output_tokens,
@@ -1086,7 +1092,9 @@ impl CursorSseEncoder {
                 *cache_read_tokens,
                 *cache_write_tokens,
             ),
-            CursorStreamEvent::OutputTokenDelta { tokens } => framer.add_output_tokens(*tokens),
+            CursorStreamEvent::OutputTokenDelta {
+                tokens,
+            } => framer.add_output_tokens(*tokens),
             CursorStreamEvent::NativeTool {
                 tool_use_id,
                 name,
@@ -1094,9 +1102,11 @@ impl CursorSseEncoder {
             } => {
                 let input_json = serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string());
                 framer.emit_tool_pause(tool_use_id, name, &input_json);
-            }
+            },
             CursorStreamEvent::End => framer.emit_final_message("end_turn"),
-            CursorStreamEvent::Session { .. } => {}
+            CursorStreamEvent::Session {
+                ..
+            } => {},
         });
     }
 
@@ -1121,12 +1131,7 @@ impl CursorSseEncoder {
         cache_write_tokens: u64,
     ) {
         self.with_framer(|framer| {
-            framer.record_usage(
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-            )
+            framer.record_usage(input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
         });
     }
 
@@ -1138,7 +1143,7 @@ impl CursorSseEncoder {
         self.with_framer(|framer| framer.seed_estimated_input_tokens(tokens));
     }
 
-    /// Snapshot of the best-known Anthropic usage for TUI/monitor updates.
+    /// Snapshot of the best-known Anthropic usage for monitor updates.
     pub fn current_usage(&self) -> (u64, u64) {
         (
             self.state.usage_input_tokens,
@@ -1196,9 +1201,9 @@ impl CursorSseEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::cursor::client::CursorUpstreamResponse;
-    use crate::providers::cursor::response::CursorStreamEvent;
-    use crate::providers::cursor::test_frames;
+    use crate::providers::cursor::{
+        client::CursorUpstreamResponse, response::CursorStreamEvent, test_frames,
+    };
 
     #[test]
     fn normalize_splits_cursor_total_into_anthropic_parts() {
@@ -1250,14 +1255,8 @@ mod tests {
             .expect("message_delta");
         assert_eq!(delta["usage"]["input_tokens"].as_u64(), Some(4));
         assert_eq!(delta["usage"]["output_tokens"].as_u64(), Some(573));
-        assert_eq!(
-            delta["usage"]["cache_read_input_tokens"].as_u64(),
-            Some(25_980)
-        );
-        assert_eq!(
-            delta["usage"]["cache_creation_input_tokens"].as_u64(),
-            Some(27_053)
-        );
+        assert_eq!(delta["usage"]["cache_read_input_tokens"].as_u64(), Some(25_980));
+        assert_eq!(delta["usage"]["cache_creation_input_tokens"].as_u64(), Some(27_053));
     }
 
     #[test]
@@ -1272,10 +1271,7 @@ mod tests {
 
     #[test]
     fn normalize_leaves_plain_usage_alone() {
-        assert_eq!(
-            normalize_cursor_usage_for_anthropic(100, 10, 0, 0),
-            (100, 10, 0, 0)
-        );
+        assert_eq!(normalize_cursor_usage_for_anthropic(100, 10, 0, 0), (100, 10, 0, 0));
     }
 
     #[test]
@@ -1386,10 +1382,7 @@ mod tests {
         let delta = msg_delta.unwrap();
         assert_eq!(delta["usage"]["input_tokens"].as_u64(), Some(25));
         assert_eq!(delta["usage"]["output_tokens"].as_u64(), Some(7));
-        assert_eq!(
-            delta["usage"]["cache_creation_input_tokens"].as_u64(),
-            Some(0)
-        );
+        assert_eq!(delta["usage"]["cache_creation_input_tokens"].as_u64(), Some(0));
         assert_eq!(delta["usage"]["cache_read_input_tokens"].as_u64(), Some(0));
     }
 
@@ -1529,10 +1522,7 @@ mod tests {
         );
         encoder.push_event(&CursorStreamEvent::End);
         let bytes = encoder.take_bytes();
-        assert_eq!(
-            rendered_channels(&bytes),
-            ("summary from reasoning".into(), "".into())
-        );
+        assert_eq!(rendered_channels(&bytes), ("summary from reasoning".into(), "".into()));
     }
 
     #[test]
@@ -1557,10 +1547,7 @@ mod tests {
         let wire = String::from_utf8_lossy(&bytes);
         assert!(!wire.contains("private chain of thought"), "{wire}");
         assert!(!wire.contains("later private reasoning"), "{wire}");
-        assert_eq!(
-            rendered_channels(&bytes),
-            ("actual summary".into(), "".into())
-        );
+        assert_eq!(rendered_channels(&bytes), ("actual summary".into(), "".into()));
     }
 
     #[test]
@@ -1588,16 +1575,15 @@ mod tests {
             "reasoning</think",
             "ing>\nanswer <thinking>visible example</thinking>",
         ] {
-            encoder.push_event(&CursorStreamEvent::TextDelta { text: text.into() });
+            encoder.push_event(&CursorStreamEvent::TextDelta {
+                text: text.into(),
+            });
         }
         encoder.push_event(&CursorStreamEvent::End);
 
         assert_eq!(
             rendered_channels(&encoder.take_bytes()),
-            (
-                "\nanswer <thinking>visible example</thinking>".into(),
-                "private reasoning".into(),
-            )
+            ("\nanswer <thinking>visible example</thinking>".into(), "private reasoning".into(),)
         );
     }
 
@@ -1608,10 +1594,7 @@ mod tests {
             text: "<thinking>private only</thinking>".into(),
         });
         encoder.push_event(&CursorStreamEvent::End);
-        assert_eq!(
-            rendered_channels(&encoder.take_bytes()),
-            ("".into(), "private only".into())
-        );
+        assert_eq!(rendered_channels(&encoder.take_bytes()), ("".into(), "private only".into()));
     }
 
     #[test]
@@ -1621,7 +1604,9 @@ mod tests {
             ("fenced", "```xml\n<thinking>quoted</thinking>\n```"),
         ] {
             let mut encoder = CursorSseEncoder::new(id, "claude-fable-5");
-            encoder.push_event(&CursorStreamEvent::TextDelta { text: text.into() });
+            encoder.push_event(&CursorStreamEvent::TextDelta {
+                text: text.into(),
+            });
             encoder.push_event(&CursorStreamEvent::End);
             assert_eq!(rendered_channels(&encoder.take_bytes()).0, text, "{id}");
         }
@@ -1631,7 +1616,9 @@ mod tests {
     fn non_fable_preserves_even_exact_leading_thinking_xml() {
         let text = "<thinking>ordinary Gemini XML</thinking>";
         let mut encoder = CursorSseEncoder::new("msg_gemini_xml", "gemini-3.6-flash");
-        encoder.push_event(&CursorStreamEvent::TextDelta { text: text.into() });
+        encoder.push_event(&CursorStreamEvent::TextDelta {
+            text: text.into(),
+        });
         encoder.push_event(&CursorStreamEvent::End);
         assert_eq!(rendered_channels(&encoder.take_bytes()).0, text);
     }
@@ -1645,7 +1632,9 @@ mod tests {
             ("partial", "<thi"),
         ] {
             let mut encoder = CursorSseEncoder::new(id, "claude-fable-5");
-            encoder.push_event(&CursorStreamEvent::TextDelta { text: text.into() });
+            encoder.push_event(&CursorStreamEvent::TextDelta {
+                text: text.into(),
+            });
             encoder.push_event(&CursorStreamEvent::End);
             assert_eq!(rendered_channels(&encoder.take_bytes()).0, text, "{id}");
         }
@@ -1690,20 +1679,19 @@ mod tests {
         let events = parse_sse_events(&sse_str);
         let (_, data) = &events[0];
         assert_eq!(data["error"]["type"], "rate_limit_error");
-        assert_eq!(
-            data["error"]["message"],
-            "Connect error 429: quota [resource_exhausted]"
-        );
+        assert_eq!(data["error"]["message"], "Connect error 429: quota [resource_exhausted]");
     }
 
     #[test]
     fn filtered_sse_does_not_emit_unadvertised_native_tool() {
-        use crate::providers::cursor::proto::{
-            AgentServerMessage, ExecReadArgs, ExecServerMessage,
-        };
-        use crate::providers::cursor::test_frames;
-        use prost::Message;
         use std::collections::BTreeSet;
+
+        use prost::Message;
+
+        use crate::providers::cursor::{
+            proto::{AgentServerMessage, ExecReadArgs, ExecServerMessage},
+            test_frames,
+        };
 
         let msg = AgentServerMessage {
             conversation_checkpoint_update: None,
@@ -1759,12 +1747,14 @@ mod tests {
 
     #[test]
     fn buffered_pi_edit_sse_emits_modern_single_replacement_blocks() {
-        use crate::providers::cursor::proto::{
-            AgentServerMessage, ExecServerMessage, PiEditExecArgs, PiEditReplacement,
-        };
-        use crate::providers::cursor::test_frames;
-        use prost::Message;
         use std::collections::BTreeSet;
+
+        use prost::Message;
+
+        use crate::providers::cursor::{
+            proto::{AgentServerMessage, ExecServerMessage, PiEditExecArgs, PiEditReplacement},
+            test_frames,
+        };
 
         let msg = AgentServerMessage {
             conversation_checkpoint_update: None,
@@ -1823,10 +1813,7 @@ mod tests {
             })
             .collect();
         assert_eq!(tools.len(), 2);
-        assert_eq!(
-            tools[0].1["content_block"]["name"],
-            "str_replace_based_edit_tool"
-        );
+        assert_eq!(tools[0].1["content_block"]["name"], "str_replace_based_edit_tool");
         assert_eq!(tools[1].1["content_block"]["id"], "pi-sse-18__part_2");
     }
 
@@ -1997,10 +1984,7 @@ mod tests {
 
         let final_events = parse_sse_events(&String::from_utf8(encoder.take_bytes()).unwrap());
         assert!(final_events.iter().any(|(n, _)| n == "message_delta"));
-        assert_eq!(
-            final_events.last().map(|(n, _)| n.as_str()),
-            Some("message_stop")
-        );
+        assert_eq!(final_events.last().map(|(n, _)| n.as_str()), Some("message_stop"));
         assert!(
             final_events
                 .iter()
@@ -2086,7 +2070,7 @@ mod tests {
         assert_eq!(input, 12_000);
         assert!(
             output >= 40,
-            "proxy TUI Out must keep tracking encoder.current_usage(), got {output}"
+            "monitor output must keep tracking encoder.current_usage(), got {output}"
         );
     }
 

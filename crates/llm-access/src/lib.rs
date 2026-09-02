@@ -39,15 +39,15 @@ mod submission;
 mod support;
 /// Usage-event helpers.
 pub mod usage;
-mod usage_journal;
+/// Shared producer-side usage journal used by every llm-access data plane.
+pub mod usage_journal;
 pub mod usage_query;
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 pub mod usage_worker;
 
-use std::{
-    path::PathBuf,
-    sync::{Arc, RwLock},
-};
+#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+use std::sync::RwLock;
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Context;
 use axum::{
@@ -67,10 +67,10 @@ use llm_access_codex_image::{
 };
 use llm_access_core::store::{
     AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
-    AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
-    AdminModerationStore, AdminProxyStore, AdminReviewQueueStore, CodexResetCreditStore,
-    PublicAccessStore, PublicCommunityStore, PublicStatusStore, PublicSubmissionStore,
-    PublicUsageStore,
+    AdminCodexAccountStore, AdminConfigStore, AdminCursorAccountStore, AdminKeyStore,
+    AdminKiroAccountStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
+    CodexResetCreditStore, PublicAccessStore, PublicCommunityStore, PublicStatusStore,
+    PublicSubmissionStore, PublicUsageStore,
 };
 use moderation::ModerationGate;
 use serde::Serialize;
@@ -96,6 +96,7 @@ struct HttpState {
     admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
     admin_proxy_store: Arc<dyn AdminProxyStore>,
     admin_codex_account_store: Arc<dyn AdminCodexAccountStore>,
+    admin_cursor_account_store: Arc<dyn AdminCursorAccountStore>,
     admin_kiro_account_store: Arc<dyn AdminKiroAccountStore>,
     admin_kiro_model_store: Arc<dyn llm_access_core::store::AdminKiroModelStore>,
     kiro_model_registry: Arc<kiro_models::KiroModelRegistry>,
@@ -250,6 +251,7 @@ pub fn router_with_simulator(
         admin_account_usage_store: runtime.admin_account_usage_store(),
         admin_proxy_store: runtime.admin_proxy_store(),
         admin_codex_account_store: runtime.admin_codex_account_store(),
+        admin_cursor_account_store: runtime.admin_cursor_account_store(),
         admin_kiro_account_store: runtime.admin_kiro_account_store(),
         admin_kiro_model_store: runtime.admin_kiro_model_store(),
         kiro_model_registry: runtime.kiro_model_registry(),
@@ -558,6 +560,42 @@ pub fn router_with_simulator(
         .route(
             "/admin/kiro-gateway/accounts/{name}/probe-model",
             post(admin::probe_admin_kiro_account_model),
+        )
+        .route(
+            "/admin/cursor-gateway/keys",
+            get(admin::list_admin_cursor_keys).post(admin::create_admin_cursor_key),
+        )
+        .route(
+            "/admin/cursor-gateway/keys/{key_id}",
+            axum::routing::patch(admin::patch_admin_cursor_key)
+                .delete(admin::delete_admin_cursor_key),
+        )
+        .route(
+            "/admin/cursor-gateway/account-groups",
+            get(admin::list_admin_cursor_account_groups)
+                .post(admin::create_admin_cursor_account_group),
+        )
+        .route(
+            "/admin/cursor-gateway/account-group-options",
+            get(admin::list_admin_cursor_account_group_options),
+        )
+        .route(
+            "/admin/cursor-gateway/account-groups/{group_id}",
+            axum::routing::patch(admin::patch_admin_cursor_account_group)
+                .delete(admin::delete_admin_cursor_account_group),
+        )
+        .route(
+            "/admin/cursor-gateway/accounts",
+            get(admin::list_admin_cursor_accounts).post(admin::create_admin_cursor_account),
+        )
+        .route(
+            "/admin/cursor-gateway/accounts/{name}",
+            axum::routing::patch(admin::patch_admin_cursor_account)
+                .delete(admin::delete_admin_cursor_account),
+        )
+        .route(
+            "/admin/cursor-gateway/accounts/{name}/usage-rollup",
+            get(admin::get_admin_cursor_account_usage),
         )
         .route("/api/llm-gateway/access", get(public::get_llm_gateway_access))
         .route("/api/llm-gateway/public-page", get(public::get_llm_gateway_public_page))

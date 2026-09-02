@@ -5,89 +5,84 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use llm_access_kiro::anthropic::types::ErrorResponse;
+use serde::Serialize;
 
-/// Gateway error that serializes as Anthropic `{error:{type,message}}`.
-#[derive(Debug, thiserror::Error)]
-#[error("{message}")]
+/// Gateway error rendered in Anthropic's error envelope.
+#[derive(Debug)]
 pub struct CursorGatewayError {
     /// HTTP status.
     pub status: StatusCode,
-    /// Anthropic error type (`invalid_request_error`, `rate_limit_error`, ...).
+    /// Anthropic error type.
     pub error_type: &'static str,
-    /// Human-readable message.
+    /// Safe client-facing message.
     pub message: String,
-    /// Optional `Retry-After` seconds.
+    /// Optional `Retry-After` value in seconds.
     pub retry_after: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ErrorEnvelope {
+    r#type: &'static str,
+    error: ErrorBody,
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    r#type: &'static str,
+    message: String,
 }
 
 impl CursorGatewayError {
     /// Invalid request (400).
     pub fn invalid_request(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            error_type: "invalid_request_error",
-            message: message.into(),
-            retry_after: None,
-        }
+        Self::new(StatusCode::BAD_REQUEST, "invalid_request_error", message)
     }
 
     /// Authentication failure (401).
     pub fn authentication(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::UNAUTHORIZED,
-            error_type: "authentication_error",
-            message: message.into(),
-            retry_after: None,
-        }
+        Self::new(StatusCode::UNAUTHORIZED, "authentication_error", message)
     }
 
-    /// Conflict / recycled session (409).
-    pub fn conflict(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
-            error_type: "invalid_request_error",
-            message: message.into(),
-            retry_after: None,
-        }
-    }
-
-    /// Rate limit or prompt-concurrency cap (429).
-    pub fn rate_limited(message: impl Into<String>, retry_after: u64) -> Self {
-        Self {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            error_type: "rate_limit_error",
-            message: message.into(),
-            retry_after: Some(retry_after.max(1)),
-        }
-    }
-
-    /// Policy / moderation rejection (403).
+    /// Authorization or moderation rejection (403).
     pub fn permission(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            error_type: "permission_error",
-            message: message.into(),
-            retry_after: None,
-        }
+        Self::new(StatusCode::FORBIDDEN, "permission_error", message)
     }
 
-    /// ACP child overloaded or hung (503).
-    pub fn overloaded(message: impl Into<String>) -> Self {
+    /// Shared policy state is temporarily unavailable (503).
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "api_error", message)
+    }
+
+    /// Shared request limit rejection (429).
+    pub fn rate_limited(message: impl Into<String>, retry_after: u64) -> Self {
+        let mut error = Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", message);
+        error.retry_after = Some(retry_after.max(1));
+        error
+    }
+
+    fn new(status: StatusCode, error_type: &'static str, message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            error_type: "api_error",
+            status,
+            error_type,
             message: message.into(),
-            retry_after: Some(2),
+            retry_after: None,
         }
     }
 }
 
 impl IntoResponse for CursorGatewayError {
     fn into_response(self) -> Response {
-        let mut response =
-            (self.status, Json(ErrorResponse::new(self.error_type, self.message.clone())))
-                .into_response();
+        let mut response = (
+            self.status,
+            Json(ErrorEnvelope {
+                r#type: "error",
+                error: ErrorBody {
+                    r#type: self.error_type,
+                    message: self.message,
+                },
+            }),
+        )
+            .into_response();
         if let Some(retry_after) = self.retry_after {
             if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
                 response.headers_mut().insert(header::RETRY_AFTER, value);

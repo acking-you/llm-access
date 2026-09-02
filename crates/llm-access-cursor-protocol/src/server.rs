@@ -1,6 +1,26 @@
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::State,
+    http::{Request, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use http_body_util::{BodyExt, StreamBody};
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
 use crate::{
-    anthropic::json_error,
-    anthropic::schema::MessagesRequest,
+    anthropic::{json_error, schema::MessagesRequest},
     logging::{Logger, REDACT_KEYS, create_logger},
     monitor::{EndpointKind, MonitorHandle},
     project,
@@ -9,178 +29,27 @@ use crate::{
     session::{self},
     traffic::{TrafficCaptureOptions, create_traffic_capture},
 };
-use axum::{
-    Json, Router,
-    body::Body,
-    extract::Path as PathParam,
-    extract::State,
-    http::{Method, Request, StatusCode},
-    response::{IntoResponse, Response},
-    routing::{get, post},
-    serve::ListenerExt,
-};
-use http_body_util::{BodyExt, StreamBody};
-use serde::de::DeserializeOwned;
-use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
-use std::fs::{self, File};
-use std::future::Future;
-use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
 
 static PROCESS_STARTED_AT: LazyLock<String> = LazyLock::new(|| jiff::Timestamp::now().to_string());
-use tokio::net::TcpListener;
 use uuid::Uuid;
-
-pub struct ServerConfig {
-    pub bind_address: String,
-    pub port: u16,
-    pub monitor: Option<MonitorHandle>,
-}
-
-pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
-    serve_inner(config, std::future::pending::<()>()).await
-}
-
-pub async fn serve_with_shutdown(
-    config: ServerConfig,
-    shutdown: impl Future<Output = ()> + Send + 'static,
-) -> anyhow::Result<()> {
-    serve_inner(config, shutdown).await
-}
-
-async fn serve_inner(
-    config: ServerConfig,
-    shutdown: impl Future<Output = ()> + Send + 'static,
-) -> anyhow::Result<()> {
-    let listener = bind_proxy_listener(&config.bind_address, config.port).await?;
-    serve_listener(listener, config.monitor, shutdown).await
-}
-
-const PORT_CONFLICT_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
-
-pub async fn bind_proxy_listener(bind_address: &str, port: u16) -> anyhow::Result<TcpListener> {
-    let ip = bind_address
-        .parse::<IpAddr>()
-        .map_err(|err| anyhow::anyhow!("invalid proxy bind address {bind_address:?}: {err}"))?;
-    let addr = SocketAddr::new(ip, port);
-    if port != 0 {
-        if let Some(conflict) = probe_port_already_accepts(addr) {
-            anyhow::bail!(
-                "failed to bind proxy listener on {addr}: port {port} is already in use on {conflict}; \
-                 another process is listening. macOS can bind 127.0.0.1:{port} and 0.0.0.0:{port} at the same time, \
-                 which splits client traffic — refusing to start a second serve"
-            );
-        }
-    }
-    TcpListener::bind(addr)
-        .await
-        .map_err(|err| anyhow::anyhow!("failed to bind proxy listener on {addr}: {err}"))
-}
-
-fn probe_port_already_accepts(addr: SocketAddr) -> Option<SocketAddr> {
-    port_conflict_probe_addrs(addr)
-        .into_iter()
-        .find(|probe| TcpStream::connect_timeout(probe, PORT_CONFLICT_PROBE_TIMEOUT).is_ok())
-}
-
-fn port_conflict_probe_addrs(addr: SocketAddr) -> Vec<SocketAddr> {
-    let port = addr.port();
-    let mut addrs = Vec::new();
-    match addr.ip() {
-        IpAddr::V4(ip) => {
-            if !ip.is_unspecified() {
-                addrs.push(addr);
-            }
-            addrs.push(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
-        }
-        IpAddr::V6(ip) => {
-            if !ip.is_unspecified() {
-                addrs.push(addr);
-            }
-            addrs.push(SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
-        }
-    }
-    addrs.sort();
-    addrs.dedup();
-    addrs
-}
-
-pub async fn serve_listener(
-    listener: TcpListener,
-    monitor: Option<MonitorHandle>,
-    shutdown: impl Future<Output = ()> + Send + 'static,
-) -> anyhow::Result<()> {
-    let local_addr = listener.local_addr()?;
-    let port = local_addr.port();
-    create_logger("server").info(
-        "server listening",
-        Some(serde_json::Map::from_iter([
-            ("port".to_string(), json!(port)),
-            (
-                "bindAddress".to_string(),
-                json!(local_addr.ip().to_string()),
-            ),
-            (
-                "logDir".to_string(),
-                json!(
-                    crate::paths::log_file()
-                        .parent()
-                        .map(|path| path.display().to_string())
-                ),
-            ),
-            ("version".to_string(), json!(env!("CARGO_PKG_VERSION"))),
-            ("startedAt".to_string(), json!(PROCESS_STARTED_AT.as_str())),
-        ])),
-    );
-    let app = app_with_monitor(Arc::new(Registry::with_default_alias()), monitor);
-    axum::serve(listener.tap_io(enable_accepted_tcp_nodelay), app)
-        .with_graceful_shutdown(shutdown)
-        .await?;
-    Ok(())
-}
-
-/// Disable Nagle on the Anthropic listen hop so tiny SSE frames flush immediately.
-fn enable_accepted_tcp_nodelay(stream: &mut tokio::net::TcpStream) {
-    if let Err(err) = stream.set_nodelay(true) {
-        tracing::debug!("failed to set TCP_NODELAY on accepted connection: {err}");
-    }
-}
 
 pub fn app(registry: Arc<Registry>) -> Router {
     app_with_monitor(registry, None)
 }
 
 pub fn app_with_monitor(registry: Arc<Registry>, monitor: Option<MonitorHandle>) -> Router {
-    app_with_monitor_and_media(registry, monitor, true)
-}
-
-/// Cursor gateway surface without Grok media reverse-proxy routes.
-pub fn app_with_monitor_and_media(
-    registry: Arc<Registry>,
-    monitor: Option<MonitorHandle>,
-    include_media: bool,
-) -> Router {
-    let state = Arc::new(AppState { registry, monitor });
-    let router = Router::new()
+    let state = Arc::new(AppState {
+        registry,
+        monitor,
+    });
+    Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/models", get(handler_models))
         .route("/v1/messages", post(handler_messages))
         .route("/v1/messages/count_tokens", post(handler_count_tokens))
-        .route("/v1/responses", post(handler_responses));
-    let router = if include_media {
-        router
-            .route("/v1/images/generations", post(handler_image_generations))
-            .route("/v1/images/edits", post(handler_image_edits))
-            .route("/v1/videos/generations", post(handler_video_generations))
-            .route("/v1/videos/{id}", get(handler_video_status))
-    } else {
-        router
-    };
-    router.fallback(fallback_handler).with_state(state)
+        .route("/v1/responses", post(handler_responses))
+        .fallback(fallback_handler)
+        .with_state(state)
 }
 
 #[derive(Clone)]
@@ -200,7 +69,7 @@ async fn healthz() -> Json<serde_json::Value> {
 /// Anthropic/OpenAI-compatible model list.
 ///
 /// Prefer a union of Cursor's live `GetUsableModels` catalog (when auth is
-/// available) and the registry so Codex/Kimi/Grok ids stay discoverable.
+/// available) and the registry so Cursor/Grok ids stay discoverable.
 ///
 /// Cursor fable-family ids are rewritten through [`anthropic_list_model_id`] so
 /// Claude Code sees a `[1m]` marker (1M context) on this surface.
@@ -245,7 +114,7 @@ async fn handler_models(State(state): State<Arc<AppState>>) -> Json<serde_json::
             .map(|id| {
                 let provider = state
                     .registry
-                    .provider_for_model(&id, None)
+                    .provider_for_model(&id)
                     .map(|provider| provider.name().to_string())
                     .unwrap_or_else(|| "configured".to_string());
                 let surface = advertised_surface_model(&id, &provider);
@@ -270,22 +139,8 @@ async fn handler_models(State(state): State<Arc<AppState>>) -> Json<serde_json::
         }
     };
 
-    if let Ok(Some(auth)) = crate::providers::cursor::auth::load_cursor_auth() {
-        let client = crate::providers::cursor::client::CursorHttpClient::new();
-        if let Ok(ids) = client.fetch_usable_models(&auth.access_token).await {
-            for id in ids {
-                // Fable catalog → …[1m]; other catalog ids unchanged.
-                push(&mut data, &mut seen, anthropic_list_model_id(&id), "cursor");
-            }
-        }
-    }
-
     for (id, provider) in state.registry.all_supported_models() {
-        let surface = if provider == "cursor" {
-            anthropic_list_model_id(&id)
-        } else {
-            id
-        };
+        let surface = if provider == "cursor" { anthropic_list_model_id(&id) } else { id };
         push(&mut data, &mut seen, surface, &provider);
     }
 
@@ -295,12 +150,7 @@ async fn handler_models(State(state): State<Arc<AppState>>) -> Json<serde_json::
         }
     } else {
         // Ensure the Fable 1M wire id is always present for gateway discovery.
-        push(
-            &mut data,
-            &mut seen,
-            anthropic_list_model_id("claude-fable-5"),
-            "cursor",
-        );
+        push(&mut data, &mut seen, anthropic_list_model_id("claude-fable-5"), "cursor");
     }
 
     Json(json!({
@@ -321,50 +171,15 @@ async fn handler_responses(State(state): State<Arc<AppState>>, req: Request<Body
     dispatch_responses(state, req).await
 }
 
-async fn handler_image_generations(req: Request<Body>) -> Response {
-    dispatch_media(Method::POST, "/images/generations", req).await
-}
-
-async fn handler_image_edits(req: Request<Body>) -> Response {
-    dispatch_media(Method::POST, "/images/edits", req).await
-}
-
-async fn handler_video_generations(req: Request<Body>) -> Response {
-    dispatch_media(Method::POST, "/videos/generations", req).await
-}
-
-async fn handler_video_status(PathParam(id): PathParam<String>, req: Request<Body>) -> Response {
-    if !crate::media::valid_video_id(&id) {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "invalid video id",
-        );
-    }
-    dispatch_media(Method::GET, &format!("/videos/{id}"), req).await
-}
-
-async fn dispatch_media(method: Method, upstream_path: &str, req: Request<Body>) -> Response {
-    let headers = req.headers().clone();
-    let body = match axum::body::to_bytes(req.into_body(), crate::media::MEDIA_MAX_BODY_BYTES).await
-    {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return json_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "invalid_request_error",
-                "media request exceeds the 20MiB limit",
-            );
-        }
-    };
-    crate::media::proxy_media(method, upstream_path, &headers, body).await
-}
-
 async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Response {
     let started_at = Instant::now();
     let log = create_logger("server");
     let req_id = Uuid::new_v4().to_string();
     let headers = req.headers().clone();
+    let managed_cursor = req
+        .extensions()
+        .get::<crate::provider::ManagedCursorContext>()
+        .cloned();
     let body_bytes = match axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024).await {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -373,17 +188,13 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
                 "invalid_request_error",
                 format!("Invalid JSON: {err}"),
             );
-        }
+        },
     };
     let value: Value = match serde_json::from_slice(&body_bytes) {
         Ok(value) => value,
         Err(_) => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "Invalid JSON",
-            );
-        }
+            return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", "Invalid JSON");
+        },
     };
     let Some(model) = crate::openai::responses_model(&value) else {
         return json_error(
@@ -396,7 +207,7 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         );
     };
     let normalized_model = normalize_incoming_model(&model);
-    let provider = match state.registry.provider_for_model(&normalized_model, None) {
+    let provider = match state.registry.provider_for_model(&normalized_model) {
         Some(provider) => provider,
         None => {
             return json_error(
@@ -407,20 +218,14 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
                     state.registry.unknown_model_message()
                 ),
             );
-        }
+        },
     };
     log.info(
         "request",
         Some(serde_json::Map::from_iter([
             ("reqId".to_string(), json!(&req_id)),
-            (
-                "clientRequestId".to_string(),
-                json!(header_text(&headers, "x-grok-req-id")),
-            ),
-            (
-                "grokConversationId".to_string(),
-                json!(header_text(&headers, "x-grok-conv-id")),
-            ),
+            ("clientRequestId".to_string(), json!(header_text(&headers, "x-grok-req-id"))),
+            ("grokConversationId".to_string(), json!(header_text(&headers, "x-grok-conv-id"))),
             ("method".to_string(), json!("POST")),
             ("path".to_string(), json!("/v1/responses")),
             ("query".to_string(), json!({})),
@@ -434,10 +239,7 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
             Some(serde_json::Map::from_iter([
                 ("reqId".to_string(), json!(&req_id)),
                 ("sessionId".to_string(), json!(&resolved_session.session_id)),
-                (
-                    "reason".to_string(),
-                    json!("missing X-Claude-Code-Session-Id"),
-                ),
+                ("reason".to_string(), json!("missing X-Claude-Code-Session-Id")),
                 (
                     "hasPromptCacheKey".to_string(),
                     json!(responses_session_id_from_body(&value).is_some()),
@@ -450,7 +252,8 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         state.monitor.as_ref(),
         &req_id,
         session_id.clone(),
-        EndpointKind::Messages,
+        EndpointKind::Responses,
+        managed_cursor.as_ref(),
     );
     if let Some(monitor) = state.monitor.as_ref() {
         monitor.provider_selected(&req_id, provider.name(), &normalized_model, None);
@@ -484,6 +287,7 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         provider: provider.name().to_string(),
         traffic,
         monitor: state.monitor.clone(),
+        managed_cursor,
         claude_code: claude_code_headers_from(&headers),
         hold_http_until_live_open: true,
     };
@@ -496,14 +300,11 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         let mut messages = match converted {
             Ok(messages) => messages,
             Err(error) => {
-                let response = json_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    error.to_string(),
-                );
+                let response =
+                    json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
                 request_guard.failed(response.status(), error.to_string());
                 return response;
-            }
+            },
         };
         messages.model = Some(normalized_model.clone());
         wrap_anthropic_as_responses(
@@ -512,17 +313,14 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         )
         .await
     };
-    log_request_completed(
-        &log,
-        RequestLogContext {
-            req_id: &req_id,
-            provider: Some(provider.name()),
-            model: Some(&normalized_model),
-            count_tokens: false,
-            status: response.status(),
-            started_at,
-        },
-    );
+    log_request_completed(&log, RequestLogContext {
+        req_id: &req_id,
+        provider: Some(provider.name()),
+        model: Some(&normalized_model),
+        count_tokens: false,
+        status: response.status(),
+        started_at,
+    });
     if response.status().is_success() {
         return monitor_response_body(response, request_guard);
     }
@@ -573,7 +371,7 @@ async fn wrap_anthropic_as_responses(response: Response, model: &str) -> Respons
                     "api_error",
                     "upstream response exceeds the size limit",
                 );
-            }
+            },
         };
         let value: Value = match serde_json::from_slice(&bytes) {
             Ok(value) => value,
@@ -583,14 +381,12 @@ async fn wrap_anthropic_as_responses(response: Response, model: &str) -> Respons
                     "api_error",
                     "upstream response is not JSON",
                 );
-            }
+            },
         };
         let id = format!("resp_{}", Uuid::new_v4().simple());
         return (
             StatusCode::OK,
-            Json(crate::openai::messages_json_to_responses(
-                &value, &id, model,
-            )),
+            Json(crate::openai::messages_json_to_responses(&value, &id, model)),
         )
             .into_response();
     }
@@ -618,17 +414,17 @@ async fn wrap_anthropic_as_responses(response: Response, model: &str) -> Respons
             Ok(Some(Ok(frame))) => {
                 let data = frame.into_data().ok().unwrap_or_else(bytes::Bytes::new);
                 prelude.extend(translator.push(&data));
-            }
+            },
             Ok(Some(Err(_))) => {
                 prelude.extend(translator.fail("upstream stream failed"));
                 body_done = true;
                 break;
-            }
+            },
             Ok(None) => {
                 prelude.extend(translator.finish());
                 body_done = true;
                 break;
-            }
+            },
             Err(_) => break,
         }
     }
@@ -655,29 +451,28 @@ async fn wrap_anthropic_as_responses(response: Response, model: &str) -> Respons
                         Ok::<bytes::Bytes, std::convert::Infallible>(bytes::Bytes::from(out)),
                         (None, body, translator, false),
                     ))
-                }
+                },
                 Some(Err(_)) => {
                     let out = translator.fail("upstream stream failed");
                     Some((
                         Ok::<bytes::Bytes, std::convert::Infallible>(bytes::Bytes::from(out)),
                         (None, body, translator, true),
                     ))
-                }
+                },
                 None => {
                     let out = translator.finish();
                     Some((
                         Ok::<bytes::Bytes, std::convert::Infallible>(bytes::Bytes::from(out)),
                         (None, body, translator, true),
                     ))
-                }
+                },
             }
         },
     );
     let mut response = Response::from_parts(parts, Body::from_stream(stream));
-    response.headers_mut().insert(
-        http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static("text/event-stream"),
-    );
+    response
+        .headers_mut()
+        .insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("text/event-stream"));
     response
 }
 
@@ -722,29 +517,21 @@ async fn rewrite_classified_error_response(response: Response) -> Response {
                 "api_error",
                 "upstream error body exceeds the size limit",
             );
-        }
+        },
     };
     let message = error_message_from_json_bytes(&bytes).unwrap_or_default();
     let classified = crate::retry::classify_proxy_error_status(status.as_u16(), &message);
     if classified == status.as_u16() {
         let mut response = Response::from_parts(parts, Body::from(bytes));
-        response.headers_mut().insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("application/json"),
-        );
+        response
+            .headers_mut()
+            .insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/json"));
         return response;
     }
     let kind = crate::retry::anthropic_error_kind_for_status(classified, &message);
-    let shown = if message.is_empty() {
-        String::from_utf8_lossy(&bytes).into_owned()
-    } else {
-        message
-    };
-    let mut response = json_error(
-        StatusCode::from_u16(classified).unwrap_or(status),
-        kind,
-        shown,
-    );
+    let shown =
+        if message.is_empty() { String::from_utf8_lossy(&bytes).into_owned() } else { message };
+    let mut response = json_error(StatusCode::from_u16(classified).unwrap_or(status), kind, shown);
     if let Some(value) = retry_after {
         response
             .headers_mut()
@@ -785,11 +572,7 @@ fn error_message_from_json_bytes(bytes: &[u8]) -> Option<String> {
             }
         }
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(" ").chars().take(32_768).collect())
-    }
+    if parts.is_empty() { None } else { Some(parts.join(" ").chars().take(32_768).collect()) }
 }
 
 async fn dispatch_request(
@@ -803,25 +586,19 @@ async fn dispatch_request(
     let method = req.method().clone();
     let uri = req.uri().clone();
     let headers = req.headers().clone();
+    let managed_cursor = req
+        .extensions()
+        .get::<crate::provider::ManagedCursorContext>()
+        .cloned();
     let path = uri.path().to_string();
     let query = redacted_query(&uri);
-    let endpoint = if count_tokens {
-        EndpointKind::CountTokens
-    } else {
-        EndpointKind::Messages
-    };
+    let endpoint = if count_tokens { EndpointKind::CountTokens } else { EndpointKind::Messages };
     log.info(
         "request",
         Some(serde_json::Map::from_iter([
             ("reqId".to_string(), json!(&req_id)),
-            (
-                "clientRequestId".to_string(),
-                json!(header_text(&headers, "x-grok-req-id")),
-            ),
-            (
-                "grokConversationId".to_string(),
-                json!(header_text(&headers, "x-grok-conv-id")),
-            ),
+            ("clientRequestId".to_string(), json!(header_text(&headers, "x-grok-req-id"))),
+            ("grokConversationId".to_string(), json!(header_text(&headers, "x-grok-conv-id"))),
             ("method".to_string(), json!(method.as_str())),
             ("path".to_string(), json!(&path)),
             ("query".to_string(), json!(&query)),
@@ -839,10 +616,7 @@ async fn dispatch_request(
                 ("reqId".to_string(), json!(&req_id)),
                 ("app".to_string(), json!(&claude_code.app)),
                 ("agentId".to_string(), json!(&claude_code.agent_id)),
-                (
-                    "parentAgentId".to_string(),
-                    json!(&claude_code.parent_agent_id),
-                ),
+                ("parentAgentId".to_string(), json!(&claude_code.parent_agent_id)),
             ])),
         );
     }
@@ -856,23 +630,21 @@ async fn dispatch_request(
                 &req_id,
                 header_session_id.clone(),
                 endpoint,
+                managed_cursor.as_ref(),
             );
             let response = json_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 format!("Invalid JSON: {err}"),
             );
-            log_request_completed(
-                &log,
-                RequestLogContext {
-                    req_id: &req_id,
-                    provider: None,
-                    model: None,
-                    count_tokens,
-                    status: response.status(),
-                    started_at,
-                },
-            );
+            log_request_completed(&log, RequestLogContext {
+                req_id: &req_id,
+                provider: None,
+                model: None,
+                count_tokens,
+                status: response.status(),
+                started_at,
+            });
             let (response, details) = record_failed_response(
                 &log,
                 FailedResponseLogContext {
@@ -895,7 +667,7 @@ async fn dispatch_request(
                     .unwrap_or("Invalid JSON"),
             );
             return response;
-        }
+        },
     };
 
     let mut body: MessagesRequest = match parse_json_body(&body_bytes) {
@@ -906,19 +678,17 @@ async fn dispatch_request(
                 &req_id,
                 header_session_id.clone(),
                 endpoint,
+                managed_cursor.as_ref(),
             );
             let status = response.status();
-            log_request_completed(
-                &log,
-                RequestLogContext {
-                    req_id: &req_id,
-                    provider: None,
-                    model: None,
-                    count_tokens,
-                    status: response.status(),
-                    started_at,
-                },
-            );
+            log_request_completed(&log, RequestLogContext {
+                req_id: &req_id,
+                provider: None,
+                model: None,
+                count_tokens,
+                status: response.status(),
+                started_at,
+            });
             let (response, details) = record_failed_response(
                 &log,
                 FailedResponseLogContext {
@@ -941,7 +711,7 @@ async fn dispatch_request(
                     .unwrap_or("Invalid JSON"),
             );
             return response;
-        }
+        },
     };
 
     let resolved_session = resolve_session_id(header_session_id, &body);
@@ -951,18 +721,9 @@ async fn dispatch_request(
             Some(serde_json::Map::from_iter([
                 ("reqId".to_string(), json!(&req_id)),
                 ("sessionId".to_string(), json!(&resolved_session.session_id)),
-                (
-                    "reason".to_string(),
-                    json!("missing X-Claude-Code-Session-Id"),
-                ),
-                (
-                    "hasUserId".to_string(),
-                    json!(metadata_user_id(&body).is_some()),
-                ),
-                (
-                    "hasCwd".to_string(),
-                    json!(working_directory_from_body(&body).is_some()),
-                ),
+                ("reason".to_string(), json!("missing X-Claude-Code-Session-Id")),
+                ("hasUserId".to_string(), json!(metadata_user_id(&body).is_some())),
+                ("hasCwd".to_string(), json!(working_directory_from_body(&body).is_some())),
             ])),
         );
     }
@@ -972,6 +733,7 @@ async fn dispatch_request(
         &req_id,
         session_id.clone(),
         endpoint,
+        managed_cursor.as_ref(),
     );
 
     if let Some(project) = project::name_from_request(
@@ -993,17 +755,14 @@ async fn dispatch_request(
                     state.registry.unknown_model_message()
                 ),
             );
-            log_request_completed(
-                &log,
-                RequestLogContext {
-                    req_id: &req_id,
-                    provider: None,
-                    model: None,
-                    count_tokens,
-                    status: response.status(),
-                    started_at,
-                },
-            );
+            log_request_completed(&log, RequestLogContext {
+                req_id: &req_id,
+                provider: None,
+                model: None,
+                count_tokens,
+                status: response.status(),
+                started_at,
+            });
             let (response, details) = record_failed_response(
                 &log,
                 FailedResponseLogContext {
@@ -1026,7 +785,7 @@ async fn dispatch_request(
                     .unwrap_or("Missing model"),
             );
             return response;
-        }
+        },
     };
 
     let normalized_model = normalize_incoming_model(model);
@@ -1037,12 +796,7 @@ async fn dispatch_request(
         None
     };
 
-    let provider = state.registry.provider_for_model(
-        &normalized_model,
-        session_state
-            .as_ref()
-            .and_then(|state| state.affinity_provider.as_ref()),
-    );
+    let provider = state.registry.provider_for_model(&normalized_model);
 
     let provider = match provider {
         Some(provider) => provider,
@@ -1062,17 +816,14 @@ async fn dispatch_request(
                     state.registry.unknown_model_message()
                 ),
             );
-            log_request_completed(
-                &log,
-                RequestLogContext {
-                    req_id: &req_id,
-                    provider: None,
-                    model: Some(&normalized_model),
-                    count_tokens,
-                    status: response.status(),
-                    started_at,
-                },
-            );
+            log_request_completed(&log, RequestLogContext {
+                req_id: &req_id,
+                provider: None,
+                model: Some(&normalized_model),
+                count_tokens,
+                status: response.status(),
+                started_at,
+            });
             let (response, details) = record_failed_response(
                 &log,
                 FailedResponseLogContext {
@@ -1095,20 +846,15 @@ async fn dispatch_request(
                     .unwrap_or("Unknown model"),
             );
             return response;
-        }
+        },
     };
 
     let effort = crate::providers::translate_shared::read_effort(&body)
         .ok()
         .flatten()
         .map(str::to_string);
-    let current = session::record_session_request(
-        session_id.as_deref(),
-        session_state.as_ref(),
-        provider.name(),
-        &normalized_model,
-        now,
-    );
+    let current =
+        session::record_session_request(session_id.as_deref(), session_state.as_ref(), now);
     if let Some(monitor) = state.monitor.as_ref() {
         if let Some(current) = current.as_ref() {
             monitor.session_sequence_resolved(&req_id, current.seq);
@@ -1166,6 +912,7 @@ async fn dispatch_request(
         provider: provider.name().to_string(),
         traffic,
         monitor: state.monitor.clone(),
+        managed_cursor,
         claude_code,
         // Anthropic `/v1/messages` can commit its SSE lifecycle before the
         // Cursor live open finishes.  Holding this response for an upstream
@@ -1180,17 +927,14 @@ async fn dispatch_request(
     } else {
         provider.handle_messages(body, context).await
     };
-    log_request_completed(
-        &log,
-        RequestLogContext {
-            req_id: &req_id,
-            provider: Some(provider.name()),
-            model: Some(&normalized_model),
-            count_tokens,
-            status: response.status(),
-            started_at,
-        },
-    );
+    log_request_completed(&log, RequestLogContext {
+        req_id: &req_id,
+        provider: Some(provider.name()),
+        model: Some(&normalized_model),
+        count_tokens,
+        status: response.status(),
+        started_at,
+    });
     let status = response.status();
     if status.is_success() {
         return monitor_response_body(response, request_guard);
@@ -1209,12 +953,7 @@ async fn dispatch_request(
     )
     .await;
     if let Some(details) = details.as_ref() {
-        monitor_failed(
-            state.monitor.as_ref(),
-            &req_id,
-            Some(status),
-            details.message.as_str(),
-        );
+        monitor_failed(state.monitor.as_ref(), &req_id, Some(status), details.message.as_str());
     } else {
         monitor_failed(
             state.monitor.as_ref(),
@@ -1236,11 +975,11 @@ fn monitor_response_body(response: Response, guard: RequestMonitorGuard) -> Resp
                 Some(Err(err)) => {
                     guard.failed(status, err.to_string());
                     Some((Err(err), (body, guard)))
-                }
+                },
                 None => {
                     guard.completed(status);
                     None
-                }
+                },
             }
         });
     Response::from_parts(parts, Body::new(StreamBody::new(stream)))
@@ -1264,10 +1003,7 @@ fn log_request_completed(log: &Logger, ctx: RequestLogContext<'_>) {
             ("model".to_string(), json!(ctx.model)),
             ("countTokens".to_string(), json!(ctx.count_tokens)),
             ("status".to_string(), json!(ctx.status.as_u16())),
-            (
-                "ms".to_string(),
-                json!(ctx.started_at.elapsed().as_millis()),
-            ),
+            ("ms".to_string(), json!(ctx.started_at.elapsed().as_millis())),
         ])),
     );
 }
@@ -1306,15 +1042,12 @@ async fn record_failed_response(
                     ("model".to_string(), json!(ctx.model)),
                     ("countTokens".to_string(), json!(ctx.count_tokens)),
                     ("status".to_string(), json!(status.as_u16())),
-                    (
-                        "ms".to_string(),
-                        json!(ctx.started_at.elapsed().as_millis()),
-                    ),
+                    ("ms".to_string(), json!(ctx.started_at.elapsed().as_millis())),
                     ("bodyReadError".to_string(), json!(err.to_string())),
                 ])),
             );
             return (Response::from_parts(parts, Body::empty()), None);
-        }
+        },
     };
 
     let response_body = response_body_value(&bytes);
@@ -1347,10 +1080,7 @@ async fn record_failed_response(
         ("model".to_string(), json!(ctx.model)),
         ("countTokens".to_string(), json!(ctx.count_tokens)),
         ("status".to_string(), json!(status.as_u16())),
-        (
-            "ms".to_string(),
-            json!(ctx.started_at.elapsed().as_millis()),
-        ),
+        ("ms".to_string(), json!(ctx.started_at.elapsed().as_millis())),
         ("message".to_string(), json!(message)),
     ]);
     if let Some(path) = error_file.as_ref() {
@@ -1360,7 +1090,9 @@ async fn record_failed_response(
 
     (
         Response::from_parts(parts, Body::from(bytes)),
-        Some(FailedResponseDetails { message }),
+        Some(FailedResponseDetails {
+            message,
+        }),
     )
 }
 
@@ -1408,11 +1140,7 @@ fn write_error_capture(req_id: &str, document: &Value) -> Option<PathBuf> {
     }
     fs::create_dir_all(&dir).ok()?;
     set_mode(&dir, 0o700);
-    let path = dir.join(format!(
-        "{}-{}.json",
-        current_millis(),
-        sanitize_path_part(req_id)
-    ));
+    let path = dir.join(format!("{}-{}.json", current_millis(), sanitize_path_part(req_id)));
     let mut file = File::create(&path).ok()?;
     set_mode(&path, 0o600);
     let payload = serde_json::to_vec_pretty(document).ok()?;
@@ -1444,19 +1172,13 @@ fn prune_error_captures(dir: &Path, max_files: usize) {
 fn sanitize_path_part(raw: &str) -> String {
     let sanitized: String = raw
         .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-                ch
-            } else {
-                '_'
-            }
-        })
+        .map(
+            |ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') { ch } else { '_' }
+            },
+        )
         .collect();
-    if sanitized.is_empty() {
-        "unknown".to_string()
-    } else {
-        sanitized
-    }
+    if sanitized.is_empty() { "unknown".to_string() } else { sanitized }
 }
 
 fn redact_error_value(value: Value) -> Value {
@@ -1472,7 +1194,7 @@ fn redact_error_value(value: Value) -> Value {
                 }
             }
             Value::Object(out)
-        }
+        },
         value => value,
     }
 }
@@ -1491,7 +1213,10 @@ struct RequestMonitorGuard {
 
 impl RequestMonitorGuard {
     fn new(monitor: Option<MonitorHandle>, req_id: String) -> Self {
-        Self { monitor, req_id }
+        Self {
+            monitor,
+            req_id,
+        }
     }
 
     fn completed(&mut self, status: StatusCode) {
@@ -1534,20 +1259,21 @@ fn start_request_monitor(
     req_id: &str,
     session_id: Option<String>,
     endpoint: EndpointKind,
+    managed_cursor: Option<&crate::provider::ManagedCursorContext>,
 ) {
     if let Some(monitor) = monitor {
         monitor.request_started(req_id, session_id, None, endpoint);
+        if let Some(context) = managed_cursor {
+            monitor.managed_context_resolved(req_id, context);
+        }
     }
 }
 
 /// Claude Code sends `X-Claude-Code-Session-Id`. grok-build's Messages client
 /// sends `x-grok-session-id` / `x-grok-conv-id` instead. Without those, every
 /// grok chat hashed to the same fallback live slot and 409'd each other.
-const CLAUDE_SESSION_ID_HEADERS: &[&str] = &[
-    "x-claude-code-session-id",
-    "x-grok-conv-id",
-    "x-grok-session-id",
-];
+const CLAUDE_SESSION_ID_HEADERS: &[&str] =
+    &["x-claude-code-session-id", "x-grok-conv-id", "x-grok-session-id"];
 
 struct ResolvedSessionId {
     session_id: String,
@@ -1686,7 +1412,7 @@ fn fingerprint_message_content(content: &Value) -> String {
                 .join("\n")
                 .trim()
                 .to_string()
-        }
+        },
         other => other.to_string(),
     }
 }
@@ -1850,11 +1576,7 @@ where
 }
 
 async fn fallback_handler(method: axum::http::Method, uri: axum::http::Uri) -> Response {
-    json_error(
-        StatusCode::NOT_FOUND,
-        "not_found",
-        format!("No route for {method} {}", uri.path()),
-    )
+    json_error(StatusCode::NOT_FOUND, "not_found", format!("No route for {method} {}", uri.path()))
 }
 
 fn current_millis() -> u64 {
@@ -1883,24 +1605,30 @@ fn set_mode(path: &Path, mode: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        RequestMonitorGuard, advertised_surface_model, claude_code_headers_from,
-        derive_fallback_session_id, enable_accepted_tcp_nodelay, header_text_all,
-        monitor_response_body, parse_advertised_models, resolve_responses_session_id,
-        resolve_session_id, session_id_from_headers, wrap_anthropic_as_responses,
+    use std::{
+        collections::HashSet,
+        convert::Infallible,
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
     };
-    use crate::anthropic::error::json_error;
-    use crate::anthropic::schema::MessagesRequest;
-    use crate::monitor::{EndpointKind, MonitorHandle, RequestStatus};
-    use axum::body::Body;
-    use axum::http::{Response, StatusCode};
+
+    use axum::{
+        body::Body,
+        http::{Response, StatusCode},
+    };
     use bytes::Bytes;
     use serde_json::json;
-    use std::collections::HashSet;
-    use std::convert::Infallible;
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
-    use tokio::net::TcpListener;
+
+    use super::{
+        RequestMonitorGuard, advertised_surface_model, claude_code_headers_from,
+        derive_fallback_session_id, header_text_all, monitor_response_body,
+        parse_advertised_models, resolve_responses_session_id, resolve_session_id,
+        session_id_from_headers, wrap_anthropic_as_responses,
+    };
+    use crate::{
+        anthropic::{error::json_error, schema::MessagesRequest},
+        monitor::{EndpointKind, MonitorHandle, RequestStatus},
+    };
 
     static ERROR_CAPTURE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -2070,52 +1798,26 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn accepted_connections_enable_tcp_nodelay() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await });
-        let (mut stream, _) = listener.accept().await.unwrap();
-        enable_accepted_tcp_nodelay(&mut stream);
-        assert!(
-            stream.nodelay().unwrap(),
-            "Anthropic listen sockets must disable Nagle (TCP_NODELAY)"
-        );
-        client.await.unwrap().unwrap();
-    }
-
     #[test]
     fn session_id_reads_claude_code_header_canonical_and_http2_case() {
         let mut headers = http::HeaderMap::new();
         headers.insert("X-Claude-Code-Session-Id", "sess-from-cli".parse().unwrap());
-        assert_eq!(
-            session_id_from_headers(&headers).as_deref(),
-            Some("sess-from-cli")
-        );
+        assert_eq!(session_id_from_headers(&headers).as_deref(), Some("sess-from-cli"));
 
         let mut lower = http::HeaderMap::new();
         lower.insert("x-claude-code-session-id", "sess-lower".parse().unwrap());
-        assert_eq!(
-            session_id_from_headers(&lower).as_deref(),
-            Some("sess-lower")
-        );
+        assert_eq!(session_id_from_headers(&lower).as_deref(), Some("sess-lower"));
     }
 
     #[test]
     fn session_id_reads_grok_build_headers_before_fallback() {
         let mut session = http::HeaderMap::new();
         session.insert("x-grok-session-id", "grok-sess-1".parse().unwrap());
-        assert_eq!(
-            session_id_from_headers(&session).as_deref(),
-            Some("grok-sess-1")
-        );
+        assert_eq!(session_id_from_headers(&session).as_deref(), Some("grok-sess-1"));
 
         let mut conv = http::HeaderMap::new();
         conv.insert("x-grok-conv-id", "grok-conv-9".parse().unwrap());
-        assert_eq!(
-            session_id_from_headers(&conv).as_deref(),
-            Some("grok-conv-9")
-        );
+        assert_eq!(session_id_from_headers(&conv).as_deref(), Some("grok-conv-9"));
 
         let mut both = http::HeaderMap::new();
         both.insert("x-grok-session-id", "grok-sess-1".parse().unwrap());
@@ -2130,10 +1832,7 @@ mod tests {
         claude_wins.insert("x-claude-code-session-id", "claude-sess".parse().unwrap());
         claude_wins.insert("x-grok-session-id", "grok-sess-1".parse().unwrap());
         claude_wins.insert("x-grok-conv-id", "grok-conv-9".parse().unwrap());
-        assert_eq!(
-            session_id_from_headers(&claude_wins).as_deref(),
-            Some("claude-sess")
-        );
+        assert_eq!(session_id_from_headers(&claude_wins).as_deref(), Some("claude-sess"));
 
         let body = fallback_body("user-1", "/tmp/proj", "hello");
         let resolved = resolve_session_id(session_id_from_headers(&session), &body);
@@ -2144,10 +1843,7 @@ mod tests {
     #[test]
     fn session_id_header_wins_over_derived_fallback() {
         let mut headers = http::HeaderMap::new();
-        headers.insert(
-            "x-claude-code-session-id",
-            "header-session".parse().unwrap(),
-        );
+        headers.insert("x-claude-code-session-id", "header-session".parse().unwrap());
         let body = fallback_body("user-1", "/tmp/proj", "hello");
         let resolved = resolve_session_id(session_id_from_headers(&headers), &body);
         assert_eq!(resolved.session_id, "header-session");
@@ -2158,10 +1854,7 @@ mod tests {
     fn session_id_falls_back_when_header_absent() {
         let body = fallback_body("user-1", "/tmp/proj", "hello");
         let resolved = resolve_session_id(None, &body);
-        assert!(
-            resolved.fallback,
-            "missing header must log a derived fallback"
-        );
+        assert!(resolved.fallback, "missing header must log a derived fallback");
         assert!(
             resolved.session_id.starts_with("ccp-fb-"),
             "derived id should be distinguishable from Claude UUIDs: {}",
@@ -2250,15 +1943,9 @@ mod tests {
     #[test]
     fn nested_agent_headers_do_not_replace_session_id() {
         let mut headers = http::HeaderMap::new();
-        headers.insert(
-            "X-Claude-Code-Session-Id",
-            "parent-session".parse().unwrap(),
-        );
+        headers.insert("X-Claude-Code-Session-Id", "parent-session".parse().unwrap());
         headers.insert("x-claude-code-agent-id", "agent%2Fchild".parse().unwrap());
-        headers.insert(
-            "x-claude-code-parent-agent-id",
-            "agent%2Fparent".parse().unwrap(),
-        );
+        headers.insert("x-claude-code-parent-agent-id", "agent%2Fparent".parse().unwrap());
         headers.insert("x-app", "cli-bg".parse().unwrap());
         let nested = claude_code_headers_from(&headers);
         assert_eq!(nested.agent_id.as_deref(), Some("agent%2Fchild"));
@@ -2275,14 +1962,8 @@ mod tests {
     #[test]
     fn repeated_stainless_helper_headers_are_preserved_for_compaction_detection() {
         let mut headers = http::HeaderMap::new();
-        headers.append(
-            "x-stainless-helper",
-            "BetaToolRunner".parse().expect("header value"),
-        );
-        headers.append(
-            "x-stainless-helper",
-            "compaction".parse().expect("header value"),
-        );
+        headers.append("x-stainless-helper", "BetaToolRunner".parse().expect("header value"));
+        headers.append("x-stainless-helper", "compaction".parse().expect("header value"));
         assert_eq!(
             header_text_all(&headers, "x-stainless-helper").as_deref(),
             Some("BetaToolRunner, compaction")
@@ -2348,14 +2029,8 @@ mod tests {
             ])
         );
         assert_eq!(parse_advertised_models(" , , "), None);
-        assert_eq!(
-            advertised_surface_model("fable", "cursor"),
-            "claude-fable-5[1m]"
-        );
-        assert_eq!(
-            advertised_surface_model("gpt-5.6-sol", "codex"),
-            "gpt-5.6-sol"
-        );
+        assert_eq!(advertised_surface_model("fable", "cursor"), "claude-fable-5[1m]");
+        assert_eq!(advertised_surface_model("gpt-5.6-sol", "codex"), "gpt-5.6-sol");
     }
 
     #[test]
@@ -2385,7 +2060,8 @@ mod tests {
         let resolved = resolve_responses_session_id(&headers, &body, Some(&messages));
         assert_eq!(
             resolved.session_id, "conv-from-body",
-            "/v1/responses must keep live BiDi when grok-build only puts conv id in prompt_cache_key"
+            "/v1/responses must keep live BiDi when grok-build only puts conv id in \
+             prompt_cache_key"
         );
         assert!(!resolved.fallback);
     }
@@ -2509,7 +2185,8 @@ mod tests {
         let response = json_error(
             StatusCode::BAD_GATEWAY,
             "api_error",
-            "Connect error 429: ERROR_RATE_LIMITED: You have an unpaid invoice — pay your invoice. [resource_exhausted]",
+            "Connect error 429: ERROR_RATE_LIMITED: You have an unpaid invoice — pay your \
+             invoice. [resource_exhausted]",
         );
         let wrapped = wrap_anthropic_as_responses(response, "cursor-grok-4.5-high-fast").await;
         assert_eq!(wrapped.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -2533,7 +2210,9 @@ mod tests {
             "event: message_start\n",
             "data: {\"type\":\"message_start\",\"message\":{\"model\":\"cursor-grok-4.5-high-fast\"}}\n\n",
             "event: error\n",
-            "data: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Connect error 429: ERROR_RATE_LIMITED: You have an unpaid invoice — pay your invoice. [resource_exhausted]\"}}\n\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"\
+             Connect error 429: ERROR_RATE_LIMITED: You have an unpaid invoice — pay your \
+             invoice. [resource_exhausted]\"}}\n\n",
         );
         let response = Response::builder()
             .status(StatusCode::OK)
@@ -2565,7 +2244,8 @@ mod tests {
         let response = json_error(
             StatusCode::BAD_GATEWAY,
             "api_error",
-            "Connect error 502: ERROR_OPENAI: This model is not available in your country or region [internal]",
+            "Connect error 502: ERROR_OPENAI: This model is not available in your country or \
+             region [internal]",
         );
         let wrapped = wrap_anthropic_as_responses(response, "cursor-grok-4.5-high-fast").await;
         assert_eq!(wrapped.status(), StatusCode::FORBIDDEN);
@@ -2612,7 +2292,8 @@ mod tests {
             "event: message_start\n",
             "data: {\"type\":\"message_start\",\"message\":{\"model\":\"cursor-grok-4.5-high-fast\"}}\n\n",
             "event: error\n",
-            "data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Connect error 502: This model is not available in your country or region [internal]\"}}\n\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Connect \
+             error 502: This model is not available in your country or region [internal]\"}}\n\n",
         );
         let response = Response::builder()
             .status(StatusCode::OK)
@@ -2637,8 +2318,13 @@ mod tests {
 
     #[tokio::test]
     async fn wrap_anthropic_delayed_geo_sse_becomes_http_403() {
-        let first = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"cursor-grok-4.5-high-fast\"}}\n\n";
-        let second = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Connect error 502: This model is not available in your country or region [internal]\"}}\n\n";
+        let first = "event: message_start\ndata: \
+                     {\"type\":\"message_start\",\"message\":{\"model\":\"cursor-grok-4.\
+                     5-high-fast\"}}\n\n";
+        let second = "event: error\ndata: \
+                      {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Connect \
+                      error 502: This model is not available in your country or region \
+                      [internal]\"}}\n\n";
         let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(2);
         tokio::spawn(async move {
             let _ = tx.send(bytes::Bytes::from(first)).await;
@@ -2659,7 +2345,8 @@ mod tests {
         assert_eq!(
             wrapped.status(),
             StatusCode::FORBIDDEN,
-            "pre-output geo errors after message_start must still become HTTP 403, not streamed 200"
+            "pre-output geo errors after message_start must still become HTTP 403, not streamed \
+             200"
         );
         let bytes = axum::body::to_bytes(wrapped.into_body(), usize::MAX)
             .await
@@ -2769,7 +2456,8 @@ mod tests {
             "event: message_start\n",
             "data: {\"type\":\"message_start\",\"message\":{\"model\":\"cursor-grok-4.5-high-fast\"}}\n\n",
             "event: error\n",
-            "data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Cursor error 504: Cursor live open timed out after 20s\"}}\n\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Cursor \
+             error 504: Cursor live open timed out after 20s\"}}\n\n",
         );
         let response = Response::builder()
             .status(StatusCode::OK)
@@ -2800,13 +2488,16 @@ mod tests {
     async fn wrap_anthropic_late_ambiguous_completion_is_non_retryable_after_http_200() {
         let first = concat!(
             "event: message_start\n",
-            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"cursor-grok-4.6-xhigh-fast\"}}\n\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"cursor-grok-4.\
+             6-xhigh-fast\"}}\n\n",
             "event: ping\n",
             "data: {\"type\":\"ping\"}\n\n",
         );
         let second = concat!(
             "event: error\n",
-            "data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Cursor stream produced no useful progress; upstream transport remained live, so completion is ambiguous\"}}\n\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Cursor \
+             stream produced no useful progress; upstream transport remained live, so completion \
+             is ambiguous\"}}\n\n",
         );
         let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(2);
         tokio::spawn(async move {

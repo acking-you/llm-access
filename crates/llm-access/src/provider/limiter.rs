@@ -25,7 +25,8 @@ impl Drop for LimitPermit {
     }
 }
 impl RequestLimiter {
-    pub(super) fn try_acquire(
+    /// Try to acquire one request slot for a stable key or account scope.
+    pub fn try_acquire(
         self: &Arc<Self>,
         scope: String,
         max_concurrency: Option<u64>,

@@ -1,59 +1,64 @@
-//! Cursor Anthropic Messages adapter over AgentService/Run.
+//! Cursor AgentService/Run and Grok protocol data plane.
 //!
-//! `/v1/messages` and `/v1/responses` speak Cursor's HTTP/2 Connect protocol,
-//! including the native-tool bridge and hosted web_search/web_fetch. This
-//! crate adds llm-access auth, RPM, usage journal, a Postgres account pool,
-//! and `/status` plus `/admin/cursor-gateway/*` for the operator console.
+//! This crate deliberately owns only provider-specific request dispatch and
+//! candidate ordering. Authentication, keys, groups, account policy,
+//! moderation, proxies, limits, and usage storage are shared with `llm-access`.
+//!
+//! ```text
+//! client
+//!   │ Anthropic / Responses
+//!   ▼
+//! shared key + quota + moderation gate
+//!   │
+//!   ▼
+//! shared group/account/proxy/limit candidates
+//!   ├── Cursor selector ──► AgentService/Run
+//!   └── Grok selector   ──► xAI Responses
+//!   │
+//!   ▼
+//! terminal monitor ──► shared usage journal ──► llm-access usage worker
+//! ```
 
-/// Postgres-backed Cursor OAuth account pool.
+/// Cursor-specific adapter over shared account routing.
 pub mod account_pool;
 /// Command-line and environment configuration.
 pub mod config;
-/// Anthropic JSON error helpers.
+/// Anthropic-compatible gateway errors.
 pub mod error;
-/// Axum HTTP surface (auth gate, status, admin).
+/// Authenticated HTTP boundary around the protocol router.
 pub mod http;
-/// Monitor → usage-journal bridge.
+/// Protocol completion to shared usage-event conversion.
 pub mod journal_bridge;
-/// Process-local RPM and prompt-concurrency limits.
-pub mod limit;
-/// Fail-closed keyword moderation.
-pub mod moderation;
-/// `/status` gauges and process memory.
-pub mod observe;
-/// Usage-journal emission.
-pub mod usage;
 
 use std::sync::Arc;
 
-use llm_access_cursor_protocol::monitor::MonitorHandle;
-use tokio::sync::RwLock;
-
-use crate::{
-    config::ServeConfig, limit::CursorLimiter, moderation::CursorModeration,
-    usage::CursorUsageJournal,
+use llm_access::{moderation::ModerationGate, provider::RequestLimiter};
+use llm_access_core::{
+    rpm_limiter::RpmLimiter,
+    store::{AdminCursorAccountStore, ControlStore, ProviderRouteStore},
 };
+use llm_access_cursor_protocol::monitor::MonitorHandle;
 
-/// Shared process state for the Cursor HTTP server.
+/// Shared process state for the thin Cursor/Grok data plane.
 #[derive(Clone)]
 pub struct AppState {
-    /// Serve configuration.
-    pub config: Arc<ServeConfig>,
-    /// Durable/runtime knobs (refreshed from Postgres at start).
-    pub runtime: Arc<RwLock<llm_access_core::store::CursorAcpRuntimeConfig>>,
-    /// RPM + in-flight prompt limiter.
-    pub limiter: Arc<CursorLimiter>,
-    /// Usage journal writer.
-    pub journal: Arc<CursorUsageJournal>,
-    /// Fail-closed moderation snapshot.
-    pub moderation: Arc<RwLock<CursorModeration>>,
-    /// Cursor request monitor (live runs, recent completions, dashboard usage).
+    /// Shared key and quota store.
+    pub control_store: Arc<dyn ControlStore>,
+    /// Shared key/group/account/proxy route store.
+    pub route_store: Arc<dyn ProviderRouteStore>,
+    /// Shared Cursor account administration store used for token refreshes.
+    pub account_store: Arc<dyn AdminCursorAccountStore>,
+    /// Shared concurrency and request-pacing implementation.
+    pub request_limiter: Arc<RequestLimiter>,
+    /// Shared rolling RPM implementation.
+    pub rpm_limiter: Arc<RpmLimiter>,
+    /// Shared moderation gate and durable ban capture.
+    pub moderation: Arc<ModerationGate>,
+    /// Provider lifecycle events used to construct usage records.
     pub monitor: MonitorHandle,
-    /// Process start time for uptime gauges.
-    pub started: std::time::Instant,
 }
 
-/// Build the HTTP router: Cursor protocol plus llm-access operator APIs.
+/// Build the authenticated Cursor/Grok HTTP router.
 pub fn router(state: AppState) -> axum::Router {
     http::router(state)
 }

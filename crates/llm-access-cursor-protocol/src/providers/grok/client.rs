@@ -1,12 +1,12 @@
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use futures_util::StreamExt;
 use http::StatusCode;
+use llm_access_core::store::ProviderProxyConfig;
 
-use super::auth::manager::GrokAuthManager;
-use super::auth::token_store::{StoredAuth, file_store};
-use super::translate::request::GrokResponsesRequest;
 use crate::traffic::TrafficCapture;
 
 const DEFAULT_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
@@ -14,7 +14,6 @@ const MAX_BUFFERED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct GrokClient {
     client: Arc<reqwest::Client>,
-    auth: Arc<GrokAuthManager<crate::auth::FileAuthStore<StoredAuth>>>,
     url: String,
     client_version: String,
 }
@@ -26,6 +25,24 @@ pub struct GrokError {
     pub status: StatusCode,
     pub retry_after: Option<String>,
     pub message: String,
+}
+
+impl GrokError {
+    pub fn authentication(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            retry_after: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            retry_after: None,
+            message: message.into(),
+        }
+    }
 }
 
 impl GrokResponse {
@@ -64,68 +81,38 @@ impl GrokResponse {
 }
 
 impl GrokClient {
-    pub fn new(base_url: String, client_version: String) -> anyhow::Result<Self> {
+    pub fn new(
+        base_url: String,
+        client_version: String,
+        proxy: Option<&ProviderProxyConfig>,
+    ) -> anyhow::Result<Self> {
+        let builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Duration::from_secs(30));
         let client = Arc::new(
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .build()?,
+            llm_access_support::provider_http::apply_provider_proxy(builder, proxy)?.build()?,
         );
-        let auth = Arc::new(GrokAuthManager::new(file_store())?);
-        Ok(Self::with_shared(
-            url_for(base_url)?,
-            client_version,
-            client,
-            auth,
-        ))
+        Ok(Self::with_shared(url_for(base_url)?, client_version, client))
     }
 
-    fn with_shared(
-        url: String,
-        client_version: String,
-        client: Arc<reqwest::Client>,
-        auth: Arc<GrokAuthManager<crate::auth::FileAuthStore<StoredAuth>>>,
-    ) -> Self {
+    fn with_shared(url: String, client_version: String, client: Arc<reqwest::Client>) -> Self {
         Self {
             client,
-            auth,
             url,
             client_version,
         }
     }
 
-    pub async fn post(
-        &self,
-        body: &GrokResponsesRequest,
-        traffic: Option<Arc<TrafficCapture>>,
-    ) -> Result<GrokResponse, GrokError> {
-        self.post_with_headers(body, traffic, &[]).await
-    }
-
-    pub async fn post_with_headers(
-        &self,
-        body: &GrokResponsesRequest,
-        traffic: Option<Arc<TrafficCapture>>,
-        extra_headers: &[(String, String)],
-    ) -> Result<GrokResponse, GrokError> {
-        let bytes = serde_json::to_vec(body).unwrap_or_default();
-        self.post_bytes_with_headers(&bytes, traffic, extra_headers)
-            .await
-    }
-
-    pub async fn post_bytes(
-        &self,
-        body: &[u8],
-        traffic: Option<Arc<TrafficCapture>>,
-    ) -> Result<GrokResponse, GrokError> {
-        self.post_bytes_with_headers(body, traffic, &[]).await
-    }
-
     pub async fn post_bytes_with_headers(
         &self,
+        access_token: &str,
         body: &[u8],
         traffic: Option<Arc<TrafficCapture>>,
         extra_headers: &[(String, String)],
+        attempt: u8,
     ) -> Result<GrokResponse, GrokError> {
         if let Some(capture) = traffic.as_ref() {
             let body_value = serde_json::from_slice::<serde_json::Value>(body)
@@ -137,60 +124,9 @@ impl GrokClient {
                 "body_bytes": body.len(),
             }));
         }
-        let auth = match self.auth.get_auth().await {
-            Ok(auth) => auth,
-            Err(error) => {
-                capture_failure(traffic.as_deref(), "auth", "authentication", 0);
-                return Err(auth_error(error));
-            }
-        };
-        let mut access = auth.access;
-        let mut attempt = 0_u32;
-        let response = loop {
-            match self
-                .attempt(
-                    &access,
-                    body,
-                    (attempt + 1) as u8,
-                    traffic.as_deref(),
-                    extra_headers,
-                )
-                .await
-            {
-                Ok(response) if response.status() == StatusCode::UNAUTHORIZED => {
-                    let refreshed = self.auth.force_refresh(&access).await.map_err(|error| {
-                        capture_failure(traffic.as_deref(), "auth", "refresh", 1);
-                        auth_error(error)
-                    })?;
-                    access = refreshed.access;
-                    let replay = self
-                        .attempt(&access, body, 2, traffic.as_deref(), extra_headers)
-                        .await?;
-                    if replay.status() == StatusCode::UNAUTHORIZED {
-                        capture_failure(traffic.as_deref(), "auth", "unauthorized", 2);
-                        return Err(auth_error(anyhow::anyhow!("unauthorized")));
-                    }
-                    break replay;
-                }
-                Ok(response) => break response,
-                Err(error)
-                    if attempt < crate::retry::MAX_RATE_LIMIT_RETRIES
-                        && !is_context_window_overflow(&error.message)
-                        && crate::retry::should_retry_upstream(
-                            error.status.as_u16(),
-                            &error.message,
-                        ) =>
-                {
-                    crate::retry::sleep(
-                        crate::retry::compute_backoff_delay(attempt, error.retry_after.as_deref())
-                            .wait_ms,
-                    )
-                    .await;
-                    attempt += 1;
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        let response = self
+            .attempt(access_token, body, attempt, traffic.as_deref(), extra_headers)
+            .await?;
         Ok(self.captured_response(response, traffic.as_deref()))
     }
 
@@ -204,7 +140,9 @@ impl GrokClient {
                 "status": response.status().as_u16(), "headers": safe_headers(response.headers()),
             }));
         }
-        GrokResponse { response }
+        GrokResponse {
+            response,
+        }
     }
 
     async fn attempt(
@@ -242,7 +180,7 @@ impl GrokClient {
         if let Some(capture) = traffic {
             capture.write_json("022-upstream-attempt", &serde_json::json!({"attempt":attempt,"status":status.as_u16(),"elapsed_ms":started.elapsed().as_millis(),"headers":safe_headers(response.headers())}));
         }
-        if !status.is_success() && status != StatusCode::UNAUTHORIZED {
+        if !status.is_success() {
             let retry_after = response
                 .headers()
                 .get("retry-after")
@@ -257,13 +195,15 @@ impl GrokClient {
                     &serde_json::json!({"attempt":attempt,"status":status.as_u16(),"truncated":truncated,"body":detail}),
                 );
             }
+            let fallback = if status == StatusCode::UNAUTHORIZED {
+                "Grok upstream rejected the managed credential"
+            } else {
+                "Grok upstream rejected the request"
+            };
             return Err(GrokError {
                 status,
                 retry_after,
-                message: extract_upstream_error_message(
-                    &body,
-                    "Grok upstream rejected the request",
-                ),
+                message: extract_upstream_error_message(&body, fallback),
             });
         }
         Ok(response)
@@ -339,11 +279,7 @@ pub(crate) fn sanitize_error_message(raw: &str) -> String {
         }
         out.push_str(word);
     }
-    if out.is_empty() {
-        "Grok upstream rejected the request".into()
-    } else {
-        out
-    }
+    if out.is_empty() { "Grok upstream rejected the request".into() } else { out }
 }
 
 fn looks_like_secret(token: &str) -> bool {
@@ -392,17 +328,9 @@ pub(super) fn capture_failure(
 
 fn safe_headers(headers: &reqwest::header::HeaderMap) -> serde_json::Value {
     let mut result = serde_json::Map::new();
-    for name in [
-        "content-type",
-        "content-length",
-        "retry-after",
-        "x-request-id",
-    ] {
+    for name in ["content-type", "content-length", "retry-after", "x-request-id"] {
         if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) {
-            result.insert(
-                name.to_string(),
-                serde_json::Value::String(value.to_string()),
-            );
+            result.insert(name.to_string(), serde_json::Value::String(value.to_string()));
         }
     }
     serde_json::Value::Object(result)
@@ -422,25 +350,13 @@ fn url_for(base_url: String) -> anyhow::Result<String> {
     responses_url(&base_url)
 }
 fn responses_url(base_url: &str) -> anyhow::Result<String> {
-    let base_url = if base_url.trim().is_empty() {
-        DEFAULT_BASE_URL
-    } else {
-        base_url.trim()
-    };
+    let base_url = if base_url.trim().is_empty() { DEFAULT_BASE_URL } else { base_url.trim() };
     let mut url = reqwest::Url::parse(base_url)?;
     let path = url.path().trim_end_matches('/');
     if !path.ends_with("/responses") {
         url.set_path(&format!("{path}/responses"));
     }
     Ok(url.to_string().trim_end_matches('/').to_string())
-}
-
-fn auth_error(_: anyhow::Error) -> GrokError {
-    GrokError {
-        status: StatusCode::UNAUTHORIZED,
-        retry_after: None,
-        message: "Grok authentication requires official CLI login and proxy import".into(),
-    }
 }
 
 #[cfg(test)]

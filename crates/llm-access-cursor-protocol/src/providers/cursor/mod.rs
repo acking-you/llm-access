@@ -1,4 +1,3 @@
-pub mod account_registry;
 pub mod auth;
 pub mod client;
 pub mod connect;
@@ -19,65 +18,79 @@ pub mod sse;
 pub(crate) mod test_frames;
 pub mod tool_bridge;
 pub mod tool_use_xml;
-pub mod usage;
+
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    panic::AssertUnwindSafe,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
-use axum::Json;
-use axum::response::{IntoResponse, Response};
+use axum::{
+    Json,
+    response::{IntoResponse, Response},
+};
 use futures_util::FutureExt;
 use http::StatusCode;
-use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use llm_access_core::store::CursorUpstream;
 use tokio::sync::mpsc;
 
-use crate::anthropic::error::json_error;
-use crate::anthropic::schema::{CountTokensResponse, MessagesRequest};
-use crate::logging::create_logger;
-use crate::monitor::usage_from_anthropic_sse;
-use crate::provider::{CliHandlers, Provider, RequestContext};
-use crate::providers::cursor::auth::{
-    CursorAccountProfile, clear_cursor_auth, cursor_account_digest, expired_auth_message,
-    force_refresh_cursor_auth, list_cursor_accounts, load_cursor_auth, load_cursor_auth_for_model,
-    missing_auth_message, run_cursor_login,
-};
-use crate::providers::cursor::client::{CursorError, CursorHttpClient, CursorRunOptions};
-use crate::providers::cursor::connect::cursor_connect_error_is_missing_image;
-use crate::providers::cursor::exec_results::PendingCursorExec;
-use crate::providers::cursor::hosted_web_search::{
-    extract_web_search_query, hosted_web_search_json_response, hosted_web_search_sse_response,
-    is_hosted_web_search_request, maybe_handle_hosted_web_fetch, search_web,
-};
-use crate::providers::cursor::live::{
-    CursorLiveRunHandle, EMPTY_TURN_CHECKPOINT_CONTINUE_PROMPT, EMPTY_TURN_RETRY_NOTE,
-    LIVE_AMBIGUOUS_OPEN_TTL, LIVE_H2_OPEN_ATTEMPT, LiveEventResult, LiveReplacementClaim,
-    LiveRunEvent, LiveRunIdentity, LiveRunProbe, LiveRunRegistry, LiveRunReservation,
-    LiveSlotClaim, LiveStartRecovery, account_scoped_agent_id, cursor_error_is_kv_blob_overflow,
-    cursor_start_error_is_same_request_retryable, exhausted_live_start_error,
-    finish_replacement_after_cancel, live_error_is_agent_looping_detected,
-    live_error_is_empty_turn_retry, live_error_is_kv_blob_overflow_replayable,
-    live_error_is_same_request_retryable, live_error_needs_checkpoint_continue,
-    live_pending_must_supersede, live_probe_error_blocks_new_run, live_request_fingerprint,
-    live_resume_error_is_dead_driver, live_run_key_for, live_sse_response,
-    live_start_error_seals_tombstone, local_overload_retry_after, same_request_retry_wait_ms,
-};
-use crate::providers::cursor::model::{anthropic_wire_model, resolve_cursor_model};
-use crate::providers::cursor::request::{
-    CursorPromptOptions, CursorSelectedImage, claude_local_mcp_tools, current_user_blocks,
-    cursor_request_context, is_reactive_compact_prompt, latest_user_is_only_tool_results,
-    refresh_image_uuids, reject_orphaned_native_results_when_live_slot_is_free,
-    render_cursor_prompt, render_cursor_prompt_parts_with, request_has_client_only_tool_results,
-};
-use crate::providers::cursor::response::{
-    AnthropicJsonAcc, CursorDecodeError, CursorStreamEvent, decode_cursor_upstream_compaction,
-    decode_cursor_upstream_with_allowed, decode_upstream_response_with_allowed,
-    estimate_rendered_prompt_tokens, estimate_request_input_tokens,
-};
-use crate::providers::cursor::tool_bridge::{
-    BridgeRegistry, advertised_tool_names, can_bridge_cursor_native_tools, find_tool_result,
-    start_cursor_tool_bridge,
+use crate::{
+    anthropic::{
+        error::json_error,
+        schema::{CountTokensResponse, MessagesRequest},
+    },
+    logging::create_logger,
+    monitor::usage_from_anthropic_sse,
+    provider::{CursorCredential, ManagedCursorContext, Provider, RequestContext},
+    providers::cursor::{
+        auth::{CursorAuth, cursor_account_digest, expired_auth_message},
+        client::{CursorError, CursorHttpClient, CursorRunOptions},
+        connect::cursor_connect_error_is_missing_image,
+        exec_results::PendingCursorExec,
+        hosted_web_search::{
+            extract_web_search_query, hosted_web_search_json_response,
+            hosted_web_search_sse_response, is_hosted_web_search_request,
+            maybe_handle_hosted_web_fetch, search_web,
+        },
+        live::{
+            CursorLiveRunHandle, EMPTY_TURN_CHECKPOINT_CONTINUE_PROMPT, EMPTY_TURN_RETRY_NOTE,
+            LIVE_AMBIGUOUS_OPEN_TTL, LIVE_H2_OPEN_ATTEMPT, LiveEventResult, LiveReplacementClaim,
+            LiveRunEvent, LiveRunIdentity, LiveRunProbe, LiveRunRegistry, LiveRunReservation,
+            LiveSlotClaim, LiveStartRecovery, account_scoped_agent_id,
+            cursor_error_is_kv_blob_overflow, cursor_start_error_is_same_request_retryable,
+            exhausted_live_start_error, finish_replacement_after_cancel,
+            live_error_is_agent_looping_detected, live_error_is_empty_turn_retry,
+            live_error_is_kv_blob_overflow_replayable, live_error_is_same_request_retryable,
+            live_error_needs_checkpoint_continue, live_pending_must_supersede,
+            live_probe_error_blocks_new_run, live_request_fingerprint,
+            live_resume_error_is_dead_driver, live_run_key_for, live_sse_response,
+            live_start_error_seals_tombstone, local_overload_retry_after,
+            same_request_retry_wait_ms,
+        },
+        model::{anthropic_wire_model, resolve_cursor_model},
+        request::{
+            CursorPromptOptions, CursorSelectedImage, claude_local_mcp_tools, current_user_blocks,
+            cursor_request_context, is_reactive_compact_prompt, latest_user_is_only_tool_results,
+            refresh_image_uuids, reject_orphaned_native_results_when_live_slot_is_free,
+            render_cursor_prompt, render_cursor_prompt_parts_with,
+            request_has_client_only_tool_results,
+        },
+        response::{
+            AnthropicJsonAcc, CursorDecodeError, CursorStreamEvent,
+            decode_cursor_upstream_compaction, decode_cursor_upstream_with_allowed,
+            decode_upstream_response_with_allowed, estimate_rendered_prompt_tokens,
+            estimate_request_input_tokens,
+        },
+        tool_bridge::{
+            BridgeRegistry, advertised_tool_names, can_bridge_cursor_native_tools,
+            find_tool_result, start_cursor_tool_bridge,
+        },
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -305,10 +318,7 @@ fn policy_rate_limit_probe_window() -> Duration {
             .ok()
             .and_then(|raw| raw.trim().parse::<u64>().ok())
             .unwrap_or(POLICY_RATE_LIMIT_PROBE_WINDOW_DEFAULT_MS)
-            .clamp(
-                POLICY_RATE_LIMIT_PROBE_WINDOW_MIN_MS,
-                POLICY_RATE_LIMIT_PROBE_WINDOW_MAX_MS,
-            ),
+            .clamp(POLICY_RATE_LIMIT_PROBE_WINDOW_MIN_MS, POLICY_RATE_LIMIT_PROBE_WINDOW_MAX_MS),
     )
 }
 
@@ -338,11 +348,7 @@ async fn policy_rate_limit_admit_fresh_open_with_window(
         policy_rate_limit_preflight(model, client_type, token)?;
         enum ProbeDecision {
             Healthy,
-            Acquire {
-                epoch: u64,
-                lease: u64,
-                started: Instant,
-            },
+            Acquire { epoch: u64, lease: u64, started: Instant },
             Wait(Duration),
         }
         let decision = {
@@ -356,14 +362,19 @@ async fn policy_rate_limit_admit_fresh_open_with_window(
                     let lease = POLICY_RATE_LIMIT_PROBE_SEQUENCE
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let started = Instant::now();
-                    state.phase = PolicyRateLimitProbeState::Probing { lease, started };
+                    state.phase = PolicyRateLimitProbeState::Probing {
+                        lease,
+                        started,
+                    };
                     ProbeDecision::Acquire {
                         epoch: state.epoch,
                         lease,
                         started,
                     }
-                }
-                PolicyRateLimitProbeState::Probing { started, .. } => {
+                },
+                PolicyRateLimitProbeState::Probing {
+                    started, ..
+                } => {
                     let elapsed = started.elapsed();
                     if elapsed >= probe_window {
                         // The current probe remained quiet for one window. Do
@@ -375,7 +386,10 @@ async fn policy_rate_limit_admit_fresh_open_with_window(
                         let lease = POLICY_RATE_LIMIT_PROBE_SEQUENCE
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let started = Instant::now();
-                        state.phase = PolicyRateLimitProbeState::Probing { lease, started };
+                        state.phase = PolicyRateLimitProbeState::Probing {
+                            lease,
+                            started,
+                        };
                         ProbeDecision::Acquire {
                             epoch: state.epoch,
                             lease,
@@ -384,7 +398,7 @@ async fn policy_rate_limit_admit_fresh_open_with_window(
                     } else {
                         ProbeDecision::Wait(probe_window - elapsed)
                     }
-                }
+                },
             }
         };
         match decision {
@@ -393,7 +407,7 @@ async fn policy_rate_limit_admit_fresh_open_with_window(
                 // the first breaker read and the gate-state read.
                 policy_rate_limit_preflight(model, client_type, token)?;
                 return Ok(PolicyRateLimitAdmission::KnownHealthy);
-            }
+            },
             ProbeDecision::Acquire {
                 epoch,
                 lease,
@@ -418,7 +432,7 @@ async fn policy_rate_limit_admit_fresh_open_with_window(
                     started,
                     active: true,
                 }));
-            }
+            },
             ProbeDecision::Wait(remaining) => {
                 // Result publication wakes the coalesced wave. Short sleeps
                 // let one waiter rotate the probe at the window boundary;
@@ -428,7 +442,7 @@ async fn policy_rate_limit_admit_fresh_open_with_window(
                     _ = gate.changed.notified() => {}
                     _ = tokio::time::sleep(remaining.min(Duration::from_millis(25))) => {}
                 }
-            }
+            },
         }
     }
 }
@@ -462,11 +476,7 @@ fn policy_rate_limit_cooldown_secs(message: &str, retry_after: Option<&str>) -> 
             let digits: String = tail.chars().take_while(|ch| ch.is_ascii_digit()).collect();
             let amount = digits.parse::<u64>().ok()?;
             let unit = tail[digits.len()..].trim_start();
-            Some(if unit.starts_with("minute") {
-                amount.saturating_mul(60)
-            } else {
-                amount
-            })
+            Some(if unit.starts_with("minute") { amount.saturating_mul(60) } else { amount })
         });
     retry_after
         .and_then(retry_after_delta_secs)
@@ -603,8 +613,14 @@ fn reset_policy_rate_limit_breaker_for_test() {
 }
 
 struct SharedCursorHttpClients {
-    base_url: String,
     clients: Vec<CursorHttpClient>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SharedCursorHttpClientKey {
+    base_url: String,
+    shard_count: usize,
+    proxy: Option<llm_access_core::store::ProviderProxyConfig>,
 }
 
 fn cursor_http_shard_count(raw: Option<&str>) -> usize {
@@ -630,30 +646,48 @@ fn cursor_http_shard_index(key: &str, shard_count: usize) -> usize {
 /// Process-wide sharded HTTP clients reuse TLS/H2 connections without putting
 /// every concurrent Grok conversation on one H2 failure domain. Rebuilds when
 /// the base URL or configured shard count changes.
-fn shared_cursor_http_client(conversation_key: Option<&str>) -> CursorHttpClient {
+fn shared_cursor_http_client(
+    conversation_key: Option<&str>,
+    proxy: Option<&llm_access_core::store::ProviderProxyConfig>,
+) -> CursorHttpClient {
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<Option<SharedCursorHttpClients>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    static CACHE: OnceLock<Mutex<HashMap<SharedCursorHttpClientKey, SharedCursorHttpClients>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let base = crate::config::cursor_base_url();
     let shard_count =
         cursor_http_shard_count(std::env::var("CCP_CURSOR_H2_SHARDS").ok().as_deref());
+    let cache_key = SharedCursorHttpClientKey {
+        base_url: base,
+        shard_count,
+        proxy: proxy.cloned(),
+    };
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = guard.as_ref()
-        && existing.base_url == base
-        && existing.clients.len() == shard_count
-    {
+    if let Some(existing) = guard.get(&cache_key) {
         let index = conversation_key
             .map(|key| cursor_http_shard_index(key, shard_count))
             .unwrap_or(0);
         return existing.clients[index].clone();
     }
-    let clients: Vec<_> = (0..shard_count).map(|_| CursorHttpClient::new()).collect();
+    // Managed proxy identities are bounded by the account catalog, but clear
+    // stale entries after configuration churn so secrets are not retained for
+    // the lifetime of a very long-running process.
+    if guard.len() >= 128 {
+        guard.clear();
+    }
+    let clients: Vec<_> = (0..shard_count)
+        .map(|_| {
+            CursorHttpClient::with_prefer_http1_and_proxy(
+                crate::providers::cursor::http1::prefer_http1_agent(),
+                proxy,
+            )
+        })
+        .collect();
     let index = conversation_key
         .map(|key| cursor_http_shard_index(key, shard_count))
         .unwrap_or(0);
     let selected = clients[index].clone();
-    *guard = Some(SharedCursorHttpClients {
-        base_url: base,
+    guard.insert(cache_key, SharedCursorHttpClients {
         clients,
     });
     selected
@@ -711,11 +745,8 @@ impl LiveLateRetryPolicy {
                 .map(|value| value.min(LIVE_EMPTY_TURN_MAX_RETRIES_LIMIT))
                 .unwrap_or(request_default),
             empty_turn_episode: Duration::from_millis(
-                env_u64_millis(
-                    "CCP_CURSOR_EMPTY_TURN_EPISODE_MS",
-                    LIVE_EMPTY_TURN_EPISODE_MS,
-                )
-                .min(3_600_000),
+                env_u64_millis("CCP_CURSOR_EMPTY_TURN_EPISODE_MS", LIVE_EMPTY_TURN_EPISODE_MS)
+                    .min(3_600_000),
             ),
             ..Self::default()
         }
@@ -818,7 +849,8 @@ fn remember_input_tokens(session_id: Option<&str>, input_tokens: Option<u64>) {
     record_session_input_tokens(session_id, input_tokens);
 }
 
-/// Mirror live `turn_ended` usage into the session store without editing live.rs.
+/// Mirror live `turn_ended` usage into the session store without editing
+/// live.rs.
 fn tap_session_usage(
     session_id: String,
     mut events: mpsc::Receiver<LiveEventResult>,
@@ -826,7 +858,9 @@ fn tap_session_usage(
     let (tx, rx) = mpsc::channel(LIVE_USAGE_TAP_CAP);
     tokio::spawn(async move {
         while let Some(item) = events.recv().await {
-            if let Ok(LiveRunEvent::Cursor(CursorStreamEvent::Usage { input_tokens, .. })) = &item
+            if let Ok(LiveRunEvent::Cursor(CursorStreamEvent::Usage {
+                input_tokens, ..
+            })) = &item
                 && *input_tokens > 0
             {
                 record_session_input_tokens(&session_id, *input_tokens);
@@ -922,10 +956,7 @@ fn compact_agent_id(body: &MessagesRequest, ctx: &RequestContext) -> String {
     }
     // Nested Claude agents can share a session and occasionally reuse a
     // compaction payload. Keep their isolated lanes distinct as well.
-    for value in [
-        ctx.claude_code.agent_id.as_deref(),
-        ctx.claude_code.parent_agent_id.as_deref(),
-    ] {
+    for value in [ctx.claude_code.agent_id.as_deref(), ctx.claude_code.parent_agent_id.as_deref()] {
         payload.push(0);
         if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
             payload.extend_from_slice(value.as_bytes());
@@ -980,7 +1011,7 @@ enum LiveStartPeek {
 
 #[derive(Clone)]
 struct LiveRetryStart {
-    client: CursorHttpClient,
+    client: Arc<Mutex<CursorHttpClient>>,
     /// The bearer actually used by the current generation. A start can refresh
     /// or hot-switch accounts internally; subsequent empty-turn/transport
     /// retries and policy attribution must continue with that effective token.
@@ -1245,6 +1276,13 @@ impl LiveRetryStart {
             .clone()
     }
 
+    fn client(&self) -> CursorHttpClient {
+        self.client
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
     fn retry_user_text(&self, error: &str) -> &str {
         live_retry_user_text(&self.user_text, error)
     }
@@ -1285,11 +1323,12 @@ impl LiveRetryStart {
                         .map(|state| state.retry_after_secs.to_string());
                 return Err(terminal);
             };
+            let replacement_proxy = replacement.proxy.clone();
             *self
                 .effective_token
                 .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = replacement.clone();
-            account_key = cursor_account_key_for_token(&replacement);
+                .unwrap_or_else(|poison| poison.into_inner()) = replacement.access_token.clone();
+            account_key = replacement.account_name;
             *self
                 .account_key
                 .lock()
@@ -1299,6 +1338,11 @@ impl LiveRetryStart {
                 self.agent_id.as_deref(),
                 Some(&account_key),
             );
+            *self
+                .client
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) =
+                shared_cursor_http_client(Some(&conversation_key), replacement_proxy.as_ref());
             conversation::reset(&conversation_key);
             *self
                 .expected_conversation_id
@@ -1474,7 +1518,7 @@ impl LiveRetryStart {
         let opened_conversation_id = Arc::new(Mutex::new(None));
         let account_key = self.account_key();
         let result = start_live_events_with_retries_with_client_type(
-            self.client.clone(),
+            self.client(),
             self.effective_token(),
             user_text,
             &self.model,
@@ -1504,6 +1548,7 @@ impl LiveRetryStart {
             self.compaction_mode,
             Some(&self.request_sequence_id),
             Some(Arc::clone(&self.effective_token)),
+            Some(Arc::clone(&self.client)),
             Some(Arc::clone(&self.image_recovery_attempted)),
             Some(Arc::clone(&self.image_recovery_images)),
             Some(Arc::clone(&self.kv_recovery_attempted)),
@@ -1661,11 +1706,8 @@ async fn attach_live_run_with_bounded_wait(
     run: Arc<CursorLiveRunHandle>,
     fingerprint: u64,
 ) -> Option<mpsc::Receiver<LiveEventResult>> {
-    let wait_ms = env_u64_millis(
-        "CCP_CURSOR_LIVE_ATTACH_WAIT_MS",
-        LIVE_ATTACH_WAIT_DEFAULT_MS,
-    )
-    .clamp(500, LIVE_ATTACH_WAIT_MAX_MS);
+    let wait_ms = env_u64_millis("CCP_CURSOR_LIVE_ATTACH_WAIT_MS", LIVE_ATTACH_WAIT_DEFAULT_MS)
+        .clamp(500, LIVE_ATTACH_WAIT_MAX_MS);
     attach_live_run_with_wait(run, fingerprint, wait_ms).await
 }
 
@@ -1673,11 +1715,9 @@ async fn attach_live_run_with_pre_response_wait(
     run: Arc<CursorLiveRunHandle>,
     fingerprint: u64,
 ) -> Option<mpsc::Receiver<LiveEventResult>> {
-    let wait_ms = env_u64_millis(
-        "CCP_CURSOR_LIVE_RESUME_ATTACH_WAIT_MS",
-        LIVE_RESUME_ATTACH_WAIT_DEFAULT_MS,
-    )
-    .clamp(500, LIVE_RESUME_ATTACH_WAIT_MAX_MS);
+    let wait_ms =
+        env_u64_millis("CCP_CURSOR_LIVE_RESUME_ATTACH_WAIT_MS", LIVE_RESUME_ATTACH_WAIT_DEFAULT_MS)
+            .clamp(500, LIVE_RESUME_ATTACH_WAIT_MAX_MS);
     attach_live_run_with_wait(run, fingerprint, wait_ms).await
 }
 
@@ -1752,6 +1792,7 @@ fn live_ambiguous_accept_error() -> CursorError {
 /// Hot account switch failover budget per request. One swap covers the normal
 /// old-account -> new-account case; a second tolerates a rapid double switch.
 const MAX_ACCOUNT_FAILOVER_SWAPS: u32 = 2;
+static CURSOR_ROUTE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Only account-scoped allowance failures are candidates for pool failover.
 /// Billing blocks and generic policy responses apply to the subscription (or
@@ -1775,11 +1816,25 @@ fn is_account_failover_policy_error(message: &str) -> bool {
 struct AccountFailoverState {
     swaps: u32,
     attempted_accounts: BTreeSet<String>,
+    managed_cursor: Option<ManagedCursorContext>,
+    monitor: Option<(crate::monitor::MonitorHandle, String)>,
 }
 
 impl AccountFailoverState {
-    fn new(current_token: &str) -> Self {
-        let mut state = Self::default();
+    fn new(
+        current_token: &str,
+        managed_cursor: Option<ManagedCursorContext>,
+        monitor: Option<(crate::monitor::MonitorHandle, String)>,
+    ) -> Self {
+        let mut state = Self {
+            swaps: 0,
+            attempted_accounts: managed_cursor
+                .as_ref()
+                .map(ManagedCursorContext::attempted_accounts)
+                .unwrap_or_default(),
+            managed_cursor,
+            monitor,
+        };
         state
             .attempted_accounts
             .insert(cursor_account_digest(current_token));
@@ -1796,119 +1851,36 @@ type SharedAccountFailoverState = Arc<Mutex<AccountFailoverState>>;
 /// JWT changes. This helper is deliberately pure with respect to the account
 /// source, which keeps selection behavior unit-testable without touching the
 /// user's registry.
-fn account_failover_candidates_from_profiles(
-    profiles: &[CursorAccountProfile],
+fn account_failover_candidates(
+    candidates: &[CursorCredential],
     current_token: &str,
     model: &str,
     client_type: &str,
     attempted_accounts: &BTreeSet<String>,
-) -> Vec<String> {
+) -> Vec<CursorCredential> {
     let current_digest = cursor_account_digest(current_token);
-    // A model pinned to one account must not silently consume another
-    // account's unrelated allowance during automatic policy failover. With
-    // no explicit route the historical pool-wide failover behavior remains.
-    let pinned_account = crate::config::cursor_account_for_model(model);
-    let mut candidates: Vec<(String, String)> = profiles
+    let mut candidates = candidates
         .iter()
-        .filter_map(|profile| {
-            let token = profile.auth.access_token.trim();
+        .filter_map(|candidate| {
+            let token = candidate.access_token.trim();
             if token.is_empty() {
                 return None;
             }
             let digest = cursor_account_digest(token);
             if digest == current_digest
                 || attempted_accounts.contains(&digest)
-                || attempted_accounts.contains(&profile.id)
-            {
-                return None;
-            }
-            if let Some(selector) = pinned_account.as_deref()
-                && !crate::config::account_selector_matches(
-                    selector,
-                    &profile.id,
-                    profile.label.as_deref(),
-                    profile.auth.email.as_deref(),
-                )
+                || attempted_accounts.contains(&candidate.account_name)
             {
                 return None;
             }
             if policy_rate_limit_breaker_state(model, client_type, token).is_some() {
                 return None;
             }
-            Some((profile.id.clone(), token.to_string()))
+            Some(candidate.clone())
         })
-        .collect();
-    // Registry reads are normally sorted already, but sort again here so a
-    // concurrent account-management write cannot change failover order.
-    candidates.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-    candidates.into_iter().map(|(_, token)| token).collect()
-}
-
-/// Atomically reserve the next account for one logical request. Candidate
-/// selection happens outside the mutex because listing accounts may perform a
-/// filesystem read; the final check under the mutex prevents two concurrent
-/// late-retry paths sharing this state from selecting the same account.
-fn take_account_failover_candidate_from_profiles(
-    profiles: &[CursorAccountProfile],
-    current_token: &str,
-    model: &str,
-    client_type: &str,
-    state: &SharedAccountFailoverState,
-) -> Option<String> {
-    loop {
-        // Record the registry id for the current bearer as well as its digest.
-        // Opaque Cursor tokens can rotate without a stable JWT subject; the
-        // profile id still prevents that same account from re-entering the
-        // candidate set after a refresh.
-        if let Ok(mut state) = state.lock() {
-            for profile in profiles {
-                if profile.auth.access_token == current_token {
-                    state.attempted_accounts.insert(profile.id.clone());
-                }
-            }
-        }
-        let (swaps, attempted) = {
-            let state = state.lock().unwrap_or_else(|poison| poison.into_inner());
-            (state.swaps, state.attempted_accounts.clone())
-        };
-        if swaps >= MAX_ACCOUNT_FAILOVER_SWAPS {
-            return None;
-        }
-        let candidates = account_failover_candidates_from_profiles(
-            profiles,
-            current_token,
-            model,
-            client_type,
-            &attempted,
-        );
-        let candidate = candidates.into_iter().next()?;
-        let digest = cursor_account_digest(&candidate);
-        let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
-        if state.swaps >= MAX_ACCOUNT_FAILOVER_SWAPS {
-            return None;
-        }
-        let profile_id = profiles
-            .iter()
-            .find(|profile| profile.auth.access_token == candidate)
-            .map(|profile| profile.id.clone());
-        if state.attempted_accounts.contains(&digest)
-            || profile_id
-                .as_deref()
-                .is_some_and(|id| state.attempted_accounts.contains(id))
-        {
-            // The digest may be new after an opaque token rotation, but the
-            // profile id can still reveal that it is an already-attempted
-            // account. Keep the existing markers intact and choose the next
-            // candidate under the same request-local budget.
-            continue;
-        }
-        state.attempted_accounts.insert(digest);
-        if let Some(profile_id) = profile_id {
-            state.attempted_accounts.insert(profile_id);
-        }
-        state.swaps += 1;
-        return Some(candidate);
-    }
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| left.account_name.cmp(&right.account_name));
+    candidates
 }
 
 /// Select an unused, non-cooled account from the persistent pool. A missing
@@ -1919,60 +1891,69 @@ fn account_failover_replacement_token(
     model: &str,
     client_type: &str,
     state: &SharedAccountFailoverState,
-) -> Option<String> {
-    let profiles = list_cursor_accounts().ok()?;
-    let replacement = take_account_failover_candidate_from_profiles(
-        &profiles,
+) -> Option<CursorCredential> {
+    let (managed, swaps, attempted) = {
+        let state = state.lock().unwrap_or_else(|poison| poison.into_inner());
+        (state.managed_cursor.clone()?, state.swaps, state.attempted_accounts.clone())
+    };
+    if swaps >= MAX_ACCOUNT_FAILOVER_SWAPS {
+        return None;
+    }
+    for candidate in account_failover_candidates(
+        &managed.candidates(CursorUpstream::Cursor),
         current_token,
         model,
         client_type,
-        state,
-    );
-    if let Some(token) = replacement.as_deref() {
-        let email = profiles
-            .iter()
-            .find(|profile| profile.auth.access_token == token)
-            .and_then(|profile| profile.email())
-            .unwrap_or("unknown");
+        &attempted,
+    ) {
+        let selection = match managed.select_failover(candidate, MAX_ACCOUNT_FAILOVER_SWAPS) {
+            Ok(Some(selection)) => selection,
+            Ok(None) | Err(_) => continue,
+        };
+        let monitor = {
+            let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
+            state.swaps = state.swaps.saturating_add(1);
+            state
+                .attempted_accounts
+                .insert(cursor_account_digest(&selection.credential.access_token));
+            state
+                .attempted_accounts
+                .insert(selection.credential.account_name.clone());
+            state.monitor.clone()
+        };
+        if let Some((monitor, request_id)) = monitor {
+            // Usage is emitted from the terminal monitor snapshot. Keep its
+            // account attribution aligned with the credential that actually
+            // served the request, including late stream failover.
+            monitor.account_selected(&request_id, &selection.credential.account_name);
+        }
         create_logger("cursor").info(
             "live_account_failover",
             Some(serde_json::Map::from_iter([
-                ("email".into(), serde_json::json!(email)),
+                ("account".into(), serde_json::json!(&selection.credential.account_name)),
                 ("model".into(), serde_json::json!(model)),
                 ("clientType".into(), serde_json::json!(client_type)),
             ])),
         );
+        return Some(selection.credential);
     }
-    replacement
-}
-
-/// Resolve the stable registry id for a bearer selected from the account pool.
-/// Access tokens may rotate while an account keeps the same profile id; use
-/// that id whenever the registry can be read and fall back to the digest for
-/// environment/legacy credentials that have no persisted profile.
-fn cursor_account_key_for_token(token: &str) -> String {
-    list_cursor_accounts()
-        .ok()
-        .and_then(|profiles| {
-            profiles
-                .into_iter()
-                .find(|profile| profile.auth.access_token == token)
-                .map(|profile| profile.id)
-        })
-        .unwrap_or_else(|| cursor_account_digest(token))
+    None
 }
 
 /// 401-recovery refresh off the async workers: the refresh HTTP call is
 /// blocking (single-flighted in auth.rs), so run it on the blocking pool.
 async fn force_refresh_cursor_auth_async(
+    managed_cursor: Option<&ManagedCursorContext>,
     failed_access_token: String,
-) -> anyhow::Result<Option<crate::providers::cursor::auth::CursorAuth>> {
-    match tokio::task::spawn_blocking(move || force_refresh_cursor_auth(Some(&failed_access_token)))
+) -> anyhow::Result<Option<CursorAuth>> {
+    let Some(managed_cursor) = managed_cursor else {
+        return Ok(None);
+    };
+    managed_cursor
+        .refresh_current(&failed_access_token)
         .await
-    {
-        Ok(result) => result,
-        Err(join) => Err(anyhow::anyhow!("Cursor auth refresh task failed: {join}")),
-    }
+        .map(|credential| credential.map(CursorAuth::from_managed))
+        .map_err(|error| anyhow::anyhow!(error.message))
 }
 
 fn live_replacement_conflict_error(has_tool_results: bool) -> CursorError {
@@ -2030,6 +2011,7 @@ async fn start_live_events_with_retries(
         None,
         None,
         None,
+        None,
         LiveStartRecovery::default(),
     )
     .await
@@ -2037,7 +2019,7 @@ async fn start_live_events_with_retries(
 
 #[allow(clippy::too_many_arguments)]
 async fn start_live_events_with_retries_with_client_type(
-    client: CursorHttpClient,
+    mut client: CursorHttpClient,
     mut token: String,
     user_text: &str,
     model: &str,
@@ -2057,6 +2039,7 @@ async fn start_live_events_with_retries_with_client_type(
     compaction_mode: bool,
     request_sequence_id: Option<&str>,
     effective_token: Option<Arc<Mutex<String>>>,
+    effective_client: Option<Arc<Mutex<CursorHttpClient>>>,
     image_recovery_attempted: Option<Arc<AtomicBool>>,
     image_recovery_images: Option<Arc<Mutex<Option<Vec<CursorSelectedImage>>>>>,
     kv_recovery_attempted: Option<Arc<AtomicBool>>,
@@ -2074,7 +2057,13 @@ async fn start_live_events_with_retries_with_client_type(
             *shared.lock().unwrap_or_else(|poison| poison.into_inner()) = token.to_string();
         }
     };
+    let publish_effective_client = |client: &CursorHttpClient| {
+        if let Some(shared) = effective_client.as_ref() {
+            *shared.lock().unwrap_or_else(|poison| poison.into_inner()) = client.clone();
+        }
+    };
     publish_effective_token(&token);
+    publish_effective_client(&client);
     let operation_conflict_deadline = live_conflict_wait_deadline(unbounded_conflict_wait);
     // Keep Cursor's original-request identity stable across the bounded
     // fresh-conversation retries of one logical Anthropic request. This is
@@ -2105,7 +2094,7 @@ async fn start_live_events_with_retries_with_client_type(
     let compaction_recovery_attempted =
         compaction_recovery_attempted.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let account_failover_state = account_failover_state
-        .unwrap_or_else(|| Arc::new(Mutex::new(AccountFailoverState::new(&token))));
+        .unwrap_or_else(|| Arc::new(Mutex::new(AccountFailoverState::new(&token, None, None))));
     // Keep registry/conversation state account-scoped even when callers use
     // the legacy `(session_id, agent_id)` registry API.  The effective bearer
     // is the source of truth for retries and account-pool failover; a stable
@@ -2201,13 +2190,13 @@ async fn start_live_events_with_retries_with_client_type(
                             break None;
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
+                    },
                     LiveSlotClaim::Ambiguous => {
                         return Err(live_ambiguous_accept_error());
-                    }
+                    },
                     LiveSlotClaim::CompletedReplay(events) => {
                         return Ok(replay_completed_turn_channel(identity.session_id, &events));
-                    }
+                    },
                     LiveSlotClaim::CompletedNoReplay => {
                         // The identical operation already completed but its
                         // response is no longer replayable. Retryable-busy
@@ -2216,10 +2205,11 @@ async fn start_live_events_with_retries_with_client_type(
                         // turn. Fail closed instead.
                         return Err(CursorError::new(
                             409,
-                            "Cursor operation already completed; response no longer replayable. Refusing duplicate execution",
+                            "Cursor operation already completed; response no longer replayable. \
+                             Refusing duplicate execution",
                             None,
                         ));
-                    }
+                    },
                     LiveSlotClaim::Running => {
                         // `get_run` hides cancel-requested/terminal-error
                         // handles so attach/resume callers cannot race their
@@ -2247,7 +2237,7 @@ async fn start_live_events_with_retries_with_client_type(
                                     // fence; do not hold scarce capacity while
                                     // the registry settles.
                                     admission.take();
-                                }
+                                },
                                 Err(error) => return Err(error),
                             }
                         }
@@ -2293,9 +2283,9 @@ async fn start_live_events_with_retries_with_client_type(
                                         if live_probe_error_blocks_new_run(&error) =>
                                     {
                                         return Err(live_probe_cursor_error(error));
-                                    }
+                                    },
                                     LiveRunProbe::TerminalError(_) => continue,
-                                    LiveRunProbe::Occupied => {}
+                                    LiveRunProbe::Occupied => {},
                                 }
                             }
                             // A different operation while the previous run's
@@ -2335,7 +2325,7 @@ async fn start_live_events_with_retries_with_client_type(
                                                     Ok(reservation) => break Some(reservation),
                                                     Err(error) => return Err(error),
                                                 }
-                                            }
+                                            },
                                             Err(error) => {
                                                 match finish_replacement_after_cancel(
                                                     reservation,
@@ -2344,18 +2334,19 @@ async fn start_live_events_with_retries_with_client_type(
                                                     Err(error),
                                                 ) {
                                                     Ok(_) => unreachable!(
-                                                        "failed cancellation must not authorize replacement"
+                                                        "failed cancellation must not authorize \
+                                                         replacement"
                                                     ),
                                                     Err(error) => return Err(error),
                                                 }
-                                            }
+                                            },
                                         }
-                                    }
+                                    },
                                     LiveReplacementClaim::Reserved {
                                         reservation,
                                         superseded: None,
                                     } => break Some(reservation),
-                                    LiveReplacementClaim::Conflict => {}
+                                    LiveReplacementClaim::Conflict => {},
                                 }
                             }
                             // A different operation must never attach to or
@@ -2387,9 +2378,9 @@ async fn start_live_events_with_retries_with_client_type(
                                 if live_probe_error_blocks_new_run(&error) =>
                             {
                                 return Err(live_probe_cursor_error(error));
-                            }
+                            },
                             LiveRunProbe::TerminalError(_) => continue,
-                            LiveRunProbe::Occupied => {}
+                            LiveRunProbe::Occupied => {},
                         }
                         // A hidden Running handle is no longer attachable. If
                         // it was not replaceable above, do not let an
@@ -2433,7 +2424,7 @@ async fn start_live_events_with_retries_with_client_type(
                             continue;
                         }
                         return Err(live_run_busy_error());
-                    }
+                    },
                 }
             };
             match claimed {
@@ -2444,7 +2435,7 @@ async fn start_live_events_with_retries_with_client_type(
         let admission = admission.expect("live admission is present for a claimed slot");
         reservation.set_operation_fingerprint(operation_fingerprint);
         match reservation.begin_durable_operation() {
-            operation_ledger::OperationAdmission::Allowed => {}
+            operation_ledger::OperationAdmission::Allowed => {},
             operation_ledger::OperationAdmission::DuplicateCompleted => {
                 reservation.release();
                 return Err(CursorError::new(
@@ -2452,7 +2443,7 @@ async fn start_live_events_with_retries_with_client_type(
                     "Cursor operation already completed; refusing duplicate replay",
                     None,
                 ));
-            }
+            },
             operation_ledger::OperationAdmission::Ambiguous(message) => {
                 reservation.release();
                 return Err(CursorError::new(
@@ -2460,14 +2451,11 @@ async fn start_live_events_with_retries_with_client_type(
                     format!("Cursor operation is unresolved; completion is ambiguous: {message}"),
                     None,
                 ));
-            }
+            },
             operation_ledger::OperationAdmission::Unavailable(error) => {
                 create_logger("cursor").error(
                     "operation_ledger_begin_failed",
-                    Some(serde_json::Map::from_iter([(
-                        "error".into(),
-                        serde_json::json!(error),
-                    )])),
+                    Some(serde_json::Map::from_iter([("error".into(), serde_json::json!(error))])),
                 );
                 reservation.release();
                 return Err(CursorError::new(
@@ -2475,7 +2463,7 @@ async fn start_live_events_with_retries_with_client_type(
                     "Cursor operation ledger is unavailable; request was not dispatched",
                     None,
                 ));
-            }
+            },
         }
 
         // A request may have waited behind another generation while a policy
@@ -2484,15 +2472,14 @@ async fn start_live_events_with_retries_with_client_type(
         // into the same deterministic limit. This is intentionally after the
         // session claim but before `start_live_agent...`; releasing here is a
         // definitive pre-acceptance path and does not leave a 503 tombstone.
-        let mut probe_admission = Some(
-            match policy_rate_limit_admit_fresh_open(model, client_type, &token).await {
+        let mut probe_admission =
+            Some(match policy_rate_limit_admit_fresh_open(model, client_type, &token).await {
                 Ok(admission) => admission,
                 Err(error) => {
                     reservation.release();
                     return Err(error);
-                }
-            },
-        );
+                },
+            });
 
         let upstream_open_guard = reservation.upstream_open_guard();
         let attempt_images = image_retry_images.as_deref().unwrap_or(images);
@@ -2535,8 +2522,24 @@ async fn start_live_events_with_retries_with_client_type(
                 // stable account key; a genuine account switch resolves to a
                 // different key.
                 drop(probe_admission.take());
-                match force_refresh_cursor_auth_async(token.clone()).await {
+                let managed_cursor = account_failover_state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .managed_cursor
+                    .clone();
+                match force_refresh_cursor_auth_async(managed_cursor.as_ref(), token.clone()).await
+                {
                     Ok(Some(refreshed)) => {
+                        let conversation_key = live_retry_conversation_key_for_account(
+                            identity.session_id,
+                            base_agent_id,
+                            account_key.as_deref(),
+                        );
+                        client = shared_cursor_http_client(
+                            Some(&conversation_key),
+                            refreshed.proxy.as_ref(),
+                        );
+                        publish_effective_client(&client);
                         token = refreshed.access_token;
                         publish_effective_token(&token);
                         probe_admission = Some(
@@ -2547,7 +2550,7 @@ async fn start_live_events_with_retries_with_client_type(
                                 Err(policy_error) => {
                                     reservation.release();
                                     return Err(policy_error);
-                                }
+                                },
                             },
                         );
                         client
@@ -2570,10 +2573,10 @@ async fn start_live_events_with_retries_with_client_type(
                                 attempt_recovery,
                             )
                             .await
-                    }
+                    },
                     _ => Err(error),
                 }
-            }
+            },
             Err(error) => Err(error),
         };
 
@@ -2628,7 +2631,7 @@ async fn start_live_events_with_retries_with_client_type(
                             ));
                         }
                         return Ok(events);
-                    }
+                    },
                     LiveStartPeek::Retryable(error) => {
                         let image_error = cursor_connect_error_is_missing_image(&error);
                         let kv_error = live_error_is_kv_blob_overflow_replayable(&error);
@@ -2747,8 +2750,9 @@ async fn start_live_events_with_retries_with_client_type(
                                 client_type,
                                 &account_failover_state,
                             ) {
-                                token = replacement;
-                                account_key = Some(cursor_account_key_for_token(&token));
+                                let replacement_proxy = replacement.proxy.clone();
+                                token = replacement.access_token;
+                                account_key = Some(replacement.account_name);
                                 publish_effective_token(&token);
                                 can_refresh_current_account = false;
                                 // Cursor conversation/checkpoint state is
@@ -2761,6 +2765,11 @@ async fn start_live_events_with_retries_with_client_type(
                                     base_agent_id,
                                     account_key.as_deref(),
                                 );
+                                client = shared_cursor_http_client(
+                                    Some(&key),
+                                    replacement_proxy.as_ref(),
+                                );
+                                publish_effective_client(&client);
                                 conversation::reset(&key);
                                 expected_conversation_id = None;
                                 image_recovery_attempted.store(false, Ordering::Release);
@@ -2786,9 +2795,9 @@ async fn start_live_events_with_retries_with_client_type(
                             .await;
                         transient_retries += 1;
                         continue;
-                    }
+                    },
                 }
-            }
+            },
             Err(error) => {
                 if compaction_mode && live_error_is_agent_looping_detected(&error.client_message())
                 {
@@ -2924,9 +2933,10 @@ async fn start_live_events_with_retries_with_client_type(
                         &account_failover_state,
                     )
                 {
+                    let replacement_proxy = replacement.proxy.clone();
                     reservation.release();
-                    token = replacement;
-                    account_key = Some(cursor_account_key_for_token(&token));
+                    token = replacement.access_token;
+                    account_key = Some(replacement.account_name);
                     publish_effective_token(&token);
                     can_refresh_current_account = false;
                     let key = live_retry_conversation_key_for_account(
@@ -2934,6 +2944,8 @@ async fn start_live_events_with_retries_with_client_type(
                         base_agent_id,
                         account_key.as_deref(),
                     );
+                    client = shared_cursor_http_client(Some(&key), replacement_proxy.as_ref());
+                    publish_effective_client(&client);
                     conversation::reset(&key);
                     expected_conversation_id = None;
                     image_recovery_attempted.store(false, Ordering::Release);
@@ -2970,7 +2982,7 @@ async fn start_live_events_with_retries_with_client_type(
                         .map(|state| state.retry_after_secs.to_string());
                 }
                 return Err(error);
-            }
+            },
         }
     }
 
@@ -2998,6 +3010,7 @@ fn spawn_streaming_live_sse(
     fingerprint: Vec<u8>,
     initial_reservation: Option<LiveRunReservation>,
     has_refresh: bool,
+    account_failover_state: SharedAccountFailoverState,
     unbounded_conflict_wait: bool,
     compaction_mode: bool,
     client_type: String,
@@ -3007,10 +3020,9 @@ fn spawn_streaming_live_sse(
     monitor: Option<(crate::monitor::MonitorHandle, String)>,
 ) -> Response {
     let sid_for_sse = sid.clone();
-    let account_failover_state = Arc::new(Mutex::new(AccountFailoverState::new(&token)));
     let rx = spawn_live_events_with_late_retries(
         LiveRetryStart {
-            client,
+            client: Arc::new(Mutex::new(client)),
             effective_token: Arc::new(Mutex::new(token)),
             user_text,
             reset_user_text,
@@ -3077,7 +3089,7 @@ async fn peek_live_start_for_stale_reset_with_wait(
                 && !live_error_is_empty_turn_retry(&error) =>
         {
             LiveStartPeek::Retryable(error)
-        }
+        },
         Ok(Some(first)) => LiveStartPeek::Ready {
             observed_healthy_event: first.as_ref().is_ok_and(live_event_commits_client_output),
             events: prepend_live_event(first, events),
@@ -3162,12 +3174,12 @@ fn hold_policy_probe_until_decisive_event(
                             .expect("policy probe lease is present")
                             .mark_healthy();
                         empty_turn_deadline = None;
-                    }
+                    },
                     Err(error) if crate::retry::is_policy_rate_limit(error) => {
                         note_policy_rate_limit(&model, &client_type, &token, error, None);
                         drop(lease.take());
                         empty_turn_deadline = None;
-                    }
+                    },
                     Err(error) if live_error_is_empty_turn_retry(error) => {
                         if let Some(probe_lease) = lease.as_ref() {
                             let remaining = probe_lease.remaining_until(probe_window);
@@ -3178,13 +3190,13 @@ fn hold_policy_probe_until_decisive_event(
                                     .get_or_insert_with(|| Instant::now() + remaining);
                             }
                         }
-                    }
+                    },
                     Err(_) => drop(lease.take()),
                     Ok(_) => {
                         // Session/usage/thinking metadata is not proof that
                         // Cursor admitted the requested model. Keep the probe
                         // owned until text, a tool, End, or an error arrives.
-                    }
+                    },
                 }
             }
 
@@ -3238,13 +3250,28 @@ enum LivePumpOutcome {
 fn live_event_commits_client_output(event: &LiveRunEvent) -> bool {
     match event {
         LiveRunEvent::NativeToolBatch(_) => true,
-        LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text }) => !text.is_empty(),
-        LiveRunEvent::Cursor(CursorStreamEvent::NativeTool { .. } | CursorStreamEvent::End) => true,
+        LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+            text,
+        }) => !text.is_empty(),
         LiveRunEvent::Cursor(
-            CursorStreamEvent::ThinkingDelta { .. }
-            | CursorStreamEvent::Session { .. }
-            | CursorStreamEvent::Usage { .. }
-            | CursorStreamEvent::OutputTokenDelta { .. },
+            CursorStreamEvent::NativeTool {
+                ..
+            }
+            | CursorStreamEvent::End,
+        ) => true,
+        LiveRunEvent::Cursor(
+            CursorStreamEvent::ThinkingDelta {
+                ..
+            }
+            | CursorStreamEvent::Session {
+                ..
+            }
+            | CursorStreamEvent::Usage {
+                ..
+            }
+            | CursorStreamEvent::OutputTokenDelta {
+                ..
+            },
         ) => false,
     }
 }
@@ -3283,14 +3310,14 @@ fn classify_live_pump_item_with_mode(
     match item {
         Err(error) if !committed && crate::retry::is_policy_rate_limit(error) => {
             LivePumpAction::PolicyLimit
-        }
+        },
         Err(error) if live_error_is_empty_turn_retry(error) => LivePumpAction::Retry,
         Err(error) if !committed && live_error_is_same_request_retryable(error) => {
             LivePumpAction::Retry
-        }
+        },
         Ok(event) if !committed && !live_event_commits_client_output(event) => {
             LivePumpAction::Buffer
-        }
+        },
         _ => LivePumpAction::Forward,
     }
 }
@@ -3330,13 +3357,13 @@ async fn pump_live_events_until_commit_or_retry_with_mode(
                     continue;
                 };
                 return LivePumpOutcome::Retry(error);
-            }
+            },
             LivePumpAction::PolicyLimit => {
                 let Err(error) = item else {
                     continue;
                 };
                 return LivePumpOutcome::PolicyLimited(error);
-            }
+            },
             LivePumpAction::Buffer => buffered.push(item),
             LivePumpAction::Forward => {
                 committed = true;
@@ -3348,7 +3375,7 @@ async fn pump_live_events_until_commit_or_retry_with_mode(
                 if tx.send(item).await.is_err() {
                     return LivePumpOutcome::ClientGone;
                 }
-            }
+            },
         }
     }
     // A driver can close its event channel cleanly after emitting only
@@ -3359,7 +3386,9 @@ async fn pump_live_events_until_commit_or_retry_with_mode(
     // must stay fail-closed.
     if !committed {
         return LivePumpOutcome::Retry(
-            "Cursor upstream finished this turn without text or tool calls; retry this turn (upstream stream ended before a client-visible response; stale Cursor conversation reset; retry this message to continue)"
+            "Cursor upstream finished this turn without text or tool calls; retry this turn \
+             (upstream stream ended before a client-visible response; stale Cursor conversation \
+             reset; retry this message to continue)"
                 .into(),
         );
     }
@@ -3391,9 +3420,7 @@ async fn forward_empty_turn_deadline(
         LiveRunRegistry::cancel_run_if_generation(session_id, agent_id, run_id);
     }
     let _ = tx
-        .send(Err(format!(
-            "{last_error} (empty-turn recovery deadline exhausted)"
-        )))
+        .send(Err(format!("{last_error} (empty-turn recovery deadline exhausted)")))
         .await;
 }
 
@@ -3499,7 +3526,7 @@ async fn forward_live_events_with_retries_context<F, Fut>(
             LivePumpOutcome::ClientGone => {
                 // Same as tx.closed above: leave the run to the orphan path.
                 return;
-            }
+            },
             LivePumpOutcome::Retry(error) => {
                 let empty_turn = live_error_is_empty_turn_retry(&error);
                 let image_error = cursor_connect_error_is_missing_image(&error);
@@ -3517,11 +3544,8 @@ async fn forward_live_events_with_retries_context<F, Fut>(
                 // Image-not-found response is generally an upstream asset
                 // outage and should reach the client instead of generating a
                 // fresh-conversation storm.
-                let retry_limit = if image_error {
-                    1
-                } else {
-                    live_late_retry_limit(&error, policy)
-                };
+                let retry_limit =
+                    if image_error { 1 } else { live_late_retry_limit(&error, policy) };
                 if retry_index >= retry_limit {
                     create_logger("cursor").warn(
                         "live_retry_exhausted",
@@ -3574,7 +3598,7 @@ async fn forward_live_events_with_retries_context<F, Fut>(
                         {
                             let _ = tx.send(Err(terminal)).await;
                             return;
-                        }
+                        },
                         LiveRunProbe::TerminalError(_) => break,
                         LiveRunProbe::Occupied if Instant::now() < slot_deadline => {
                             tokio::select! {
@@ -3597,11 +3621,11 @@ async fn forward_live_events_with_retries_context<F, Fut>(
                                 }
                                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                             }
-                        }
+                        },
                         LiveRunProbe::Occupied => {
                             let _ = tx.send(Err(error)).await;
                             return;
-                        }
+                        },
                     }
                 }
                 let wait = same_request_retry_wait_ms(retry_index, &error);
@@ -3682,7 +3706,7 @@ async fn forward_live_events_with_retries_context<F, Fut>(
                     Err(error) => {
                         let _ = tx.send(Err(error.client_message())).await;
                         return;
-                    }
+                    },
                 };
                 // `start_after_error` publishes the new handle before it
                 // returns its receiver. Fence future deadline cancellation to
@@ -3690,7 +3714,7 @@ async fn forward_live_events_with_retries_context<F, Fut>(
                 registry_agent_id = account_scoped_agent_id(Some(&context.account_key()), agent_id);
                 expected_run_id =
                     LiveRunRegistry::running_generation(session_id, registry_agent_id.as_deref());
-            }
+            },
             LivePumpOutcome::PolicyLimited(error) => {
                 // A Sand clean-END may be reclassified by the live driver once
                 // dashboard quota evidence is available. Treat it exactly like
@@ -3721,7 +3745,7 @@ async fn forward_live_events_with_retries_context<F, Fut>(
                         Err(error) => {
                             let _ = tx.send(Err(error.client_message())).await;
                             return;
-                        }
+                        },
                     };
                     registry_agent_id =
                         account_scoped_agent_id(Some(&context.account_key()), agent_id);
@@ -3733,7 +3757,7 @@ async fn forward_live_events_with_retries_context<F, Fut>(
                     let _ = tx.send(Err(error)).await;
                     return;
                 }
-            }
+            },
             LivePumpOutcome::Done => return,
         }
     }
@@ -3784,9 +3808,9 @@ fn spawn_live_events_with_late_retries(
                         Err(error) => {
                             let _ = tx.send(Err(error.client_message())).await;
                             return;
-                        }
+                        },
                     }
-                }
+                },
             };
             let retry_start = start.clone();
             forward_live_events_with_retries_context(
@@ -3833,22 +3857,17 @@ async fn run_live_retry_coordinator_with_panic_guard<F>(
             "live_retry_coordinator_panic",
             Some(serde_json::Map::from_iter([
                 ("sessionId".into(), serde_json::json!(&session_id)),
-                (
-                    "agentId".into(),
-                    serde_json::json!(agent_id.as_deref().unwrap_or("")),
-                ),
+                ("agentId".into(), serde_json::json!(agent_id.as_deref().unwrap_or(""))),
                 ("recovery".into(), serde_json::json!("coordinator_panic")),
             ])),
         );
         let message = format!(
-            "Cursor live retry coordinator failed unexpectedly; {EMPTY_TURN_RETRY_NOTE} (coordinator panic)"
+            "Cursor live retry coordinator failed unexpectedly; {EMPTY_TURN_RETRY_NOTE} \
+             (coordinator panic)"
         );
         let send = tx.send(Err(message));
         let _ = tokio::time::timeout(
-            Duration::from_millis(env_u64_millis(
-                "CCP_CURSOR_DOWNSTREAM_SEND_TIMEOUT_MS",
-                5_000,
-            )),
+            Duration::from_millis(env_u64_millis("CCP_CURSOR_DOWNSTREAM_SEND_TIMEOUT_MS", 5_000)),
             send,
         )
         .await;
@@ -3909,14 +3928,14 @@ async fn collect_live_events_to_json(
                     saw_end = true;
                     break;
                 }
-            }
+            },
             Ok(LiveRunEvent::NativeToolBatch(tools)) => {
                 for tool in tools {
                     acc.push_native_tool(tool.tool_use_id, tool.name, tool.input);
                 }
                 tool_handoff = true;
                 break;
-            }
+            },
             Err(error) => return Err(error),
         }
     }
@@ -3959,7 +3978,7 @@ async fn live_json_recording_usage(
                 );
             }
             (StatusCode::OK, Json(json)).into_response()
-        }
+        },
         Err(error) => json_error_from_cursor_message(error),
     }
 }
@@ -3991,14 +4010,8 @@ fn log_live_start_claude_headers(
             ("model".to_string(), serde_json::json!(model)),
             ("clientType".to_string(), serde_json::json!(client_type)),
             ("compaction".to_string(), serde_json::json!(compaction)),
-            (
-                "agentId".to_string(),
-                serde_json::json!(&ctx.claude_code.agent_id),
-            ),
-            (
-                "parentAgentId".to_string(),
-                serde_json::json!(&ctx.claude_code.parent_agent_id),
-            ),
+            ("agentId".to_string(), serde_json::json!(&ctx.claude_code.agent_id)),
+            ("parentAgentId".to_string(), serde_json::json!(&ctx.claude_code.parent_agent_id)),
             ("app".to_string(), serde_json::json!(&ctx.claude_code.app)),
         ])),
     );
@@ -4044,11 +4057,7 @@ fn bridge_registry_key_for_account(
     account_key: Option<&str>,
 ) -> Option<String> {
     let session_id = ctx.session_id.as_deref().filter(|id| !id.is_empty())?;
-    Some(live_run_key_for(live_run_identity_with_account(
-        session_id,
-        ctx,
-        account_key,
-    )))
+    Some(live_run_key_for(live_run_identity_with_account(session_id, ctx, account_key)))
 }
 
 #[cfg(test)]
@@ -4198,7 +4207,7 @@ async fn claim_hidden_fresh_replacement(
                 Ok(reservation) => Ok(Some(reservation)),
                 Err(error) => Err(error),
             }
-        }
+        },
         LiveReplacementClaim::Reserved {
             reservation,
             superseded: None,
@@ -4269,7 +4278,7 @@ fn resume_when_slot_has_no_runnable_handle(
     match LiveRunRegistry::probe_run(session_id, agent_id) {
         LiveRunProbe::TerminalError(error) if live_probe_error_blocks_new_run(&error) => {
             Some(LiveResumeOutcome::TerminalError(error))
-        }
+        },
         LiveRunProbe::TerminalError(_) => {
             if let Some(run_id) = observed_run_id {
                 if has_tool_results {
@@ -4280,7 +4289,7 @@ fn resume_when_slot_has_no_runnable_handle(
             } else {
                 Some(LiveResumeOutcome::Free(None))
             }
-        }
+        },
         LiveRunProbe::Free => {
             if let Some(run_id) = observed_run_id {
                 if has_tool_results {
@@ -4291,7 +4300,7 @@ fn resume_when_slot_has_no_runnable_handle(
             } else {
                 Some(LiveResumeOutcome::Free(None))
             }
-        }
+        },
         LiveRunProbe::Occupied => None,
     }
 }
@@ -4343,17 +4352,11 @@ async fn await_live_run_resume_for_operation(
     // Keep this below downstream stream-idle: no Anthropic response exists yet,
     // so SSE pings cannot protect this pre-response window.
     let wait_ms = if has_tool_results {
-        env_u64_millis(
-            "CCP_CURSOR_LIVE_RESUME_WAIT_MS",
-            LIVE_RESUME_WAIT_DEFAULT_MS,
-        )
-        .clamp(500, LIVE_RESUME_WAIT_MAX_MS)
+        env_u64_millis("CCP_CURSOR_LIVE_RESUME_WAIT_MS", LIVE_RESUME_WAIT_DEFAULT_MS)
+            .clamp(500, LIVE_RESUME_WAIT_MAX_MS)
     } else {
-        env_u64_millis(
-            "CCP_CURSOR_LIVE_NESTED_WAIT_MS",
-            LIVE_NESTED_WAIT_DEFAULT_MS,
-        )
-        .clamp(500, LIVE_NESTED_WAIT_MAX_MS)
+        env_u64_millis("CCP_CURSOR_LIVE_NESTED_WAIT_MS", LIVE_NESTED_WAIT_DEFAULT_MS)
+            .clamp(500, LIVE_NESTED_WAIT_MAX_MS)
     };
     let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
     let mut observed_run_id: Option<String> = None;
@@ -4401,9 +4404,9 @@ async fn await_live_run_resume_for_operation(
                 LiveRunProbe::Free => return LiveResumeOutcome::Free(None),
                 LiveRunProbe::TerminalError(error) if live_probe_error_blocks_new_run(&error) => {
                     return LiveResumeOutcome::TerminalError(error);
-                }
+                },
                 LiveRunProbe::TerminalError(_) => return LiveResumeOutcome::Free(None),
-                LiveRunProbe::Occupied => {}
+                LiveRunProbe::Occupied => {},
             }
             return LiveResumeOutcome::ResumeError(live_run_busy_error());
         }
@@ -4425,9 +4428,9 @@ async fn await_live_run_resume_for_operation(
                 return LiveResumeOutcome::ResumeError(live_replacement_conflict_error(
                     has_tool_results,
                 ));
-            }
+            },
             None => observed_run_id = Some(run.run_id().to_string()),
-            _ => {}
+            _ => {},
         }
         if let Some(error) =
             LiveRunRegistry::take_terminal_error_for_run(session_id, agent_id, run.run_id())
@@ -4453,10 +4456,10 @@ async fn await_live_run_resume_for_operation(
                 {
                     Ok(events) => {
                         return LiveResumeOutcome::Resumed(events);
-                    }
+                    },
                     Err(error) if live_resume_error_is_dead_driver(&error) => {
                         return LiveResumeOutcome::SupersedeRunning(run.run_id().to_string());
-                    }
+                    },
                     Err(error) => return LiveResumeOutcome::ResumeError(error),
                 },
                 Err(_missing) => {
@@ -4464,7 +4467,7 @@ async fn await_live_run_resume_for_operation(
                     // Partial, leftover, dual-id, and extra batches are all
                     // unrecoverable as a resume — take over this generation.
                     return LiveResumeOutcome::SupersedeRunning(run.run_id().to_string());
-                }
+                },
             }
         }
         // Still generating with empty pending — wait for tools or completion.
@@ -4498,9 +4501,9 @@ async fn await_live_run_resume_for_operation(
             LiveRunProbe::Free => return LiveResumeOutcome::Free(None),
             LiveRunProbe::TerminalError(error) if live_probe_error_blocks_new_run(&error) => {
                 return LiveResumeOutcome::TerminalError(error);
-            }
+            },
             LiveRunProbe::TerminalError(_) => return LiveResumeOutcome::Free(None),
-            LiveRunProbe::Occupied => {}
+            LiveRunProbe::Occupied => {},
         }
         return LiveResumeOutcome::ResumeError(live_run_busy_error());
     }
@@ -4519,9 +4522,9 @@ async fn await_live_run_resume_for_operation(
             return LiveResumeOutcome::ResumeError(live_replacement_conflict_error(
                 has_tool_results,
             ));
-        }
+        },
         None => observed_run_id = Some(run.run_id().to_string()),
-        _ => {}
+        _ => {},
     }
     if let Some(error) =
         LiveRunRegistry::take_terminal_error_for_run(session_id, agent_id, run.run_id())
@@ -4554,14 +4557,14 @@ async fn await_live_run_resume_for_operation(
             {
                 Ok(events) => {
                     return LiveResumeOutcome::Resumed(events);
-                }
+                },
                 Err(error) if live_resume_error_is_dead_driver(&error) => {
                     return LiveResumeOutcome::SupersedeRunning(
                         observed_run_id
                             .clone()
                             .unwrap_or_else(|| run.run_id().to_string()),
                     );
-                }
+                },
                 Err(error) => return LiveResumeOutcome::ResumeError(error),
             },
             Err(_missing) => {
@@ -4570,7 +4573,7 @@ async fn await_live_run_resume_for_operation(
                         .clone()
                         .unwrap_or_else(|| run.run_id().to_string()),
                 );
-            }
+            },
         }
     }
     if has_tool_results {
@@ -4642,11 +4645,8 @@ fn cursor_transient_retry_limit(message: &str) -> u32 {
         return crate::retry::MAX_RATE_LIMIT_RETRIES;
     }
 
-    env_u64_millis(
-        "CCP_CURSOR_RESOURCE_RETRIES",
-        CURSOR_RESOURCE_RETRIES_DEFAULT as u64,
-    )
-    .clamp(1, CURSOR_RESOURCE_RETRIES_MAX as u64) as u32
+    env_u64_millis("CCP_CURSOR_RESOURCE_RETRIES", CURSOR_RESOURCE_RETRIES_DEFAULT as u64)
+        .clamp(1, CURSOR_RESOURCE_RETRIES_MAX as u64) as u32
 }
 
 fn strip_cursor_run_generation(id: &str) -> &str {
@@ -4682,8 +4682,8 @@ fn tool_id_match_tokens(id: &str) -> Vec<&str> {
 
 fn tool_use_ids_equivalent(left: &str, right: &str) -> bool {
     match (cursor_run_generation(left), cursor_run_generation(right)) {
-        (Some(left), Some(right)) if left == right => {}
-        (None, None) => {}
+        (Some(left), Some(right)) if left == right => {},
+        (None, None) => {},
         _ => return false,
     }
     let left_tokens = tool_id_match_tokens(left);
@@ -4741,10 +4741,7 @@ fn collect_live_tool_results(
         .iter()
         .zip(results_by_pending)
         .map(|(exec, block)| {
-            (
-                exec.tool_use_id.clone(),
-                block.expect("validated current tool result").clone(),
-            )
+            (exec.tool_use_id.clone(), block.expect("validated current tool result").clone())
         })
         .collect())
 }
@@ -4847,10 +4844,6 @@ impl Provider for CursorProvider {
         model::cursor_supported_models()
     }
 
-    fn cli(&self) -> &'static dyn CliHandlers {
-        &CURSOR_CLI
-    }
-
     async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
         let mut ctx = ctx;
         let message_id = format!("msg_{}", uuid::Uuid::new_v4().to_string().replace('-', ""));
@@ -4879,7 +4872,7 @@ impl Provider for CursorProvider {
                     "invalid_request_error",
                     error.to_string(),
                 );
-            }
+            },
         };
         let routed_model =
             crate::providers::cursor::model::apply_effort_to_cursor_model(requested_model, effort);
@@ -4889,8 +4882,8 @@ impl Provider for CursorProvider {
         // catalog id, which is important for Fable's `[1m]`/thinking aliases.
         let client_type = crate::config::cursor_client_type_for_model(model);
         // The server records the incoming model before provider-specific effort
-        // aliases are applied. Publish the final request-scoped route here as
-        // well so the TUI reflects the identity actually sent to Cursor.
+        // aliases are applied. Publish the final request-scoped route here so
+        // usage reflects the identity actually sent to Cursor.
         if let Some(monitor) = ctx.monitor.as_ref() {
             monitor.client_type_resolved(&ctx.req_id, &client_type);
         }
@@ -4908,42 +4901,61 @@ impl Provider for CursorProvider {
         // breaker can return a real HTTP 429. If this check runs after
         // `live_sse_response`, Claude Code sees HTTP 200 plus an error event
         // and immediately fans out another retry wave.
-        let auth_selection = match load_cursor_auth_for_model(model) {
-            Ok(Some(selection)) => selection,
-            Ok(None) => {
-                return json_error(
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    missing_auth_message(),
-                );
-            }
-            Err(err) => {
-                return json_error(
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    format!("Cursor auth failed: {err}"),
-                );
-            }
+        let Some(managed_cursor) = ctx.managed_cursor.as_ref() else {
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "Cursor requests require an llm-access managed key and account route.",
+            );
         };
-        let selected_account_is_active = auth_selection.active;
-        // Prefer the persisted profile id so labels/email aliases and JWT
-        // refreshes remain in the same state partition. Environment-backed
-        // credentials have no profile id; their stable bearer digest is the
-        // appropriate fallback.
-        let account_key = auth_selection
-            .account_id
-            .clone()
-            .unwrap_or_else(|| cursor_account_digest(&auth_selection.auth.access_token));
-        let mut auth = auth_selection.auth;
+        let mut candidates = managed_cursor.candidates(CursorUpstream::Cursor);
+        if candidates.len() > 1 && managed_cursor.route.route_strategy_at_event == "auto" {
+            let offset =
+                CURSOR_ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
+            candidates.rotate_left(offset);
+        }
+        let mut selection = None;
+        let mut last_policy_error = None;
+        for candidate in candidates {
+            if let Some(state) =
+                policy_rate_limit_breaker_state(model, &client_type, &candidate.access_token)
+            {
+                last_policy_error = Some(policy_rate_limit_breaker_error(model, &state));
+                continue;
+            }
+            match managed_cursor.select_initial(candidate) {
+                Ok(selected) => {
+                    selection = Some(selected);
+                    break;
+                },
+                Err(error) => {
+                    last_policy_error =
+                        Some(CursorError::new(error.status, error.message, None).with_retry_after(
+                            error.retry_after_secs.map(|seconds| seconds.to_string()),
+                        ));
+                },
+            }
+        }
+        let Some(selection) = selection else {
+            if let Some(error) = last_policy_error {
+                return map_cursor_error_to_response(&error);
+            }
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "api_error",
+                "No eligible Cursor account is available for this key.",
+            );
+        };
+        let account_key = selection.credential.account_name.clone();
+        let mut auth = CursorAuth::from_managed(selection.credential);
+        if let Some(monitor) = ctx.monitor.as_ref() {
+            monitor.account_selected(&ctx.req_id, &account_key);
+        }
 
-        // Near expiry: refresh first. A rotated token represents a fresh
-        // account credential and must not inherit the old token's breaker. A
-        // model-pinned inactive account was refreshed by the selector above;
-        // only the active compatibility account can use this global helper.
-        if selected_account_is_active
-            && matches!(auth.expires, Some(expires) if expires <= now_ms() + 60_000)
-        {
-            match force_refresh_cursor_auth_async(auth.access_token.clone()).await {
+        if matches!(auth.expires, Some(expires) if expires <= now_ms() + 60_000) {
+            match force_refresh_cursor_auth_async(Some(managed_cursor), auth.access_token.clone())
+                .await
+            {
                 Ok(Some(refreshed)) => auth = refreshed,
                 Ok(None) | Err(_) => {
                     return json_error(
@@ -4951,7 +4963,7 @@ impl Provider for CursorProvider {
                         "authentication_error",
                         expired_auth_message(&auth),
                     );
-                }
+                },
             }
         }
         let has_tool_results = request_has_current_tool_result(&body);
@@ -5037,10 +5049,10 @@ impl Provider for CursorProvider {
                         } else {
                             return json_error_from_cursor_message(error);
                         }
-                    }
+                    },
                     LiveRunProbe::TerminalError(_) => {
                         // Retryable terminal failures are removed by probe_run.
-                    }
+                    },
                     LiveRunProbe::Free => {
                         if reject_orphaned_native_results_when_live_slot_is_free(&body) {
                             return json_error(
@@ -5049,7 +5061,7 @@ impl Provider for CursorProvider {
                                 "Stale Cursor tool_result cannot start a new live run",
                             );
                         }
-                    }
+                    },
                     LiveRunProbe::Occupied if defer_fresh_stream || skip_resume_probe => {
                         // Do not hold the HTTP handler in the pre-response
                         // resume waiter for a fresh streaming turn. The
@@ -5069,7 +5081,7 @@ impl Provider for CursorProvider {
                                 ),
                             ])),
                         );
-                    }
+                    },
                     LiveRunProbe::Occupied => {
                         let estimated_input = estimate_request_input_tokens(&body);
                         let monitor = ctx
@@ -5091,7 +5103,7 @@ impl Provider for CursorProvider {
                         {
                             LiveResumeOutcome::Resumed(events) => {
                                 resumed_live_events = Some(events);
-                            }
+                            },
                             LiveResumeOutcome::TerminalError(error)
                                 if live_probe_error_blocks_new_run(&error) =>
                             {
@@ -5106,8 +5118,8 @@ impl Provider for CursorProvider {
                                 } else {
                                     return json_error_from_cursor_message(error);
                                 }
-                            }
-                            LiveResumeOutcome::TerminalError(_) => {}
+                            },
+                            LiveResumeOutcome::TerminalError(_) => {},
                             LiveResumeOutcome::MissingTools(missing) => {
                                 return json_error(
                                     StatusCode::BAD_REQUEST,
@@ -5117,7 +5129,7 @@ impl Provider for CursorProvider {
                                         missing.join(", ")
                                     ),
                                 );
-                            }
+                            },
                             LiveResumeOutcome::SupersedeRunning(run_id) => {
                                 let replacement = if has_tool_results {
                                     LiveRunRegistry::claim_replacement_for_run(
@@ -5133,7 +5145,7 @@ impl Provider for CursorProvider {
                                         let error =
                                             live_replacement_conflict_error(has_tool_results);
                                         return map_cursor_error_to_response(&error);
-                                    }
+                                    },
                                     LiveReplacementClaim::Reserved {
                                         mut reservation,
                                         superseded,
@@ -5159,27 +5171,27 @@ impl Provider for CursorProvider {
                                             ) {
                                                 Ok(kept) => {
                                                     preclaimed_live_reservation = Some(kept);
-                                                }
+                                                },
                                                 Err(error) => {
                                                     return map_cursor_error_to_response(&error);
-                                                }
+                                                },
                                             }
                                         } else {
                                             preclaimed_live_reservation = Some(reservation);
                                         }
-                                    }
+                                    },
                                 }
-                            }
+                            },
                             LiveResumeOutcome::Conflict => {
                                 return json_error(
                                     StatusCode::CONFLICT,
                                     "invalid_request_error",
                                     "A Cursor live run is already active for this session",
                                 );
-                            }
+                            },
                             LiveResumeOutcome::ResumeError(error) => {
                                 return map_cursor_error_to_response(&error);
-                            }
+                            },
                             LiveResumeOutcome::Free(reservation) => {
                                 if reject_orphaned_native_results_when_live_slot_is_free(&body) {
                                     return json_error(
@@ -5191,9 +5203,9 @@ impl Provider for CursorProvider {
                                 if let Some(reservation) = reservation {
                                     preclaimed_live_reservation = Some(reservation);
                                 }
-                            }
+                            },
                         }
-                    }
+                    },
                 }
             }
         }
@@ -5263,14 +5275,8 @@ impl Provider for CursorProvider {
                 "compaction_isolated",
                 Some(serde_json::Map::from_iter([
                     ("reqId".into(), serde_json::json!(&ctx.req_id)),
-                    (
-                        "clientRequestId".into(),
-                        serde_json::json!(ctx.client_request_id.as_deref()),
-                    ),
-                    (
-                        "sessionId".into(),
-                        serde_json::json!(ctx.session_id.as_deref()),
-                    ),
+                    ("clientRequestId".into(), serde_json::json!(ctx.client_request_id.as_deref())),
+                    ("sessionId".into(), serde_json::json!(ctx.session_id.as_deref())),
                     (
                         "syntheticAgentId".into(),
                         serde_json::json!(ctx.claude_code.agent_id.as_deref()),
@@ -5283,43 +5289,27 @@ impl Provider for CursorProvider {
         // the Responses collector wait for output text and report an empty
         // summary, then retry the same compaction forever.
         let bridge_eligible = !xai_compact && can_bridge_cursor_native_tools(&body, session_id);
-        let request_allowed_tools = if xai_compact {
-            Some(BTreeSet::new())
-        } else {
-            advertised_tool_names(&body)
-        };
-        let request_mcp_tools = if xai_compact {
-            None
-        } else {
-            claude_local_mcp_tools(&body)
-        };
+        let request_allowed_tools =
+            if xai_compact { Some(BTreeSet::new()) } else { advertised_tool_names(&body) };
+        let request_mcp_tools = if xai_compact { None } else { claude_local_mcp_tools(&body) };
         let mut bridge_key = bridge_registry_key_for_account(&ctx, Some(&account_key));
         let mut continuation_key = session_id.filter(|s| !s.is_empty()).map(|sid| {
-            live_run_key_for(live_run_identity_with_account(
-                sid,
-                &ctx,
-                Some(&account_key),
-            ))
+            live_run_key_for(live_run_identity_with_account(sid, &ctx, Some(&account_key)))
         });
         let continuation =
             continuation_for_request_for_account(session_id, &ctx, Some(&account_key));
         let tool_result_only_turn = latest_user_is_only_tool_results(&body);
         let client_only_continuation =
             request_has_client_only_tool_results(&body) || tool_result_only_turn;
-        let parts = render_cursor_prompt_parts_with(
-            &body,
-            CursorPromptOptions {
-                // Native BiDi tools don't need Anthropic schemas in user text;
-                // Claude-local tools (Workflow/Skill/mcp__) are still forwarded.
-                omit_tools: xai_compact || bridge_eligible || continuation.has_checkpoint,
-                // ClientOnly (Workflow/Skill) results arrive after BiDi teardown.
-                // delta_only would skip tool_result-only messages and replay the
-                // original user text against a stale/zombie MCP checkpoint.
-                delta_only: !xai_compact
-                    && continuation.has_checkpoint
-                    && !client_only_continuation,
-            },
-        );
+        let parts = render_cursor_prompt_parts_with(&body, CursorPromptOptions {
+            // Native BiDi tools don't need Anthropic schemas in user text;
+            // Claude-local tools (Workflow/Skill/mcp__) are still forwarded.
+            omit_tools: xai_compact || bridge_eligible || continuation.has_checkpoint,
+            // ClientOnly (Workflow/Skill) results arrive after BiDi teardown.
+            // delta_only would skip tool_result-only messages and replay the
+            // original user text against a stale/zombie MCP checkpoint.
+            delta_only: !xai_compact && continuation.has_checkpoint && !client_only_continuation,
+        });
         // Normal checkpoint-backed starts send only images from the current
         // user turn. A tool-result-only request additionally retains historical
         // image bytes for the specific recovery that clears the conversation
@@ -5332,10 +5322,7 @@ impl Provider for CursorProvider {
                 "selected_images",
                 Some(serde_json::Map::from_iter([
                     ("count".into(), serde_json::json!(images.len())),
-                    (
-                        "hasCheckpoint".into(),
-                        serde_json::json!(continuation.has_checkpoint),
-                    ),
+                    ("hasCheckpoint".into(), serde_json::json!(continuation.has_checkpoint)),
                 ])),
             );
         }
@@ -5345,13 +5332,10 @@ impl Provider for CursorProvider {
         // sending that delta to a brand-new Cursor conversation. Native tool
         // schemas remain omitted when the live bridge supplies them directly.
         let reset_user_text = if continuation.has_checkpoint {
-            render_cursor_prompt_parts_with(
-                &body,
-                CursorPromptOptions {
-                    omit_tools: xai_compact || bridge_eligible,
-                    delta_only: false,
-                },
-            )
+            render_cursor_prompt_parts_with(&body, CursorPromptOptions {
+                omit_tools: xai_compact || bridge_eligible,
+                delta_only: false,
+            })
             .user_text
         } else {
             parts.user_text.clone()
@@ -5359,7 +5343,8 @@ impl Provider for CursorProvider {
         let custom_system = parts.custom_system_prompt.as_deref();
         let user_text = parts.user_text.as_str();
 
-        let client = shared_cursor_http_client(continuation_key.as_deref());
+        let mut client =
+            shared_cursor_http_client(continuation_key.as_deref(), auth.proxy.as_ref());
         if let Some(monitor) = ctx.monitor.as_ref() {
             monitor.upstream_started(&ctx.req_id);
         }
@@ -5368,7 +5353,13 @@ impl Provider for CursorProvider {
         // partition. It survives bearer refreshes and is updated below only
         // when bounded account failover selects a replacement credential.
         let mut account_key = account_key;
-        let account_failover_state = Arc::new(Mutex::new(AccountFailoverState::new(&token)));
+        let account_failover_state = Arc::new(Mutex::new(AccountFailoverState::new(
+            &token,
+            ctx.managed_cursor.clone(),
+            ctx.monitor
+                .clone()
+                .map(|monitor| (monitor, ctx.req_id.clone())),
+        )));
 
         if let Some(events) = resumed_live_events.take() {
             let sid = session_id.expect("a resumed live run requires a session id");
@@ -5379,7 +5370,7 @@ impl Provider for CursorProvider {
                 .clone()
                 .map(|handle| (handle, ctx.req_id.clone()));
             let retry_start = LiveRetryStart {
-                client: client.clone(),
+                client: Arc::new(Mutex::new(client.clone())),
                 effective_token: Arc::new(Mutex::new(token.clone())),
                 user_text: user_text.to_string(),
                 reset_user_text: reset_user_text.clone(),
@@ -5436,10 +5427,7 @@ impl Provider for CursorProvider {
             let mut fields = serde_json::Map::new();
             fields.insert("stream".into(), serde_json::json!(want_stream));
             fields.insert("hasSession".into(), serde_json::json!(has_session));
-            fields.insert(
-                "bidiEnabled".into(),
-                serde_json::json!(client.live_bidi_enabled()),
-            );
+            fields.insert("bidiEnabled".into(), serde_json::json!(client.live_bidi_enabled()));
             fields.insert(
                 "reason".into(),
                 serde_json::json!(live_path_skip_reason(
@@ -5496,6 +5484,7 @@ impl Provider for CursorProvider {
                     fingerprint,
                     initial_reservation,
                     has_refresh,
+                    Arc::clone(&account_failover_state),
                     defer_fresh_stream || skip_resume_probe,
                     xai_compact,
                     client_type.clone(),
@@ -5506,7 +5495,7 @@ impl Provider for CursorProvider {
                 );
             }
             let retry_start = LiveRetryStart {
-                client: client.clone(),
+                client: Arc::new(Mutex::new(client.clone())),
                 effective_token: Arc::new(Mutex::new(token.clone())),
                 user_text: user_text.to_string(),
                 reset_user_text,
@@ -5551,7 +5540,7 @@ impl Provider for CursorProvider {
                         xai_compact,
                     )
                     .await;
-                }
+                },
                 Err(error) => return map_cursor_error_to_response(&error),
             }
         }
@@ -5607,18 +5596,27 @@ impl Provider for CursorProvider {
                 Ok(r) => {
                     probe_admission.mark_healthy();
                     break r;
-                }
+                },
                 Err(e) if e.status == 401 && !refreshed_once && auth.refresh_token.is_some() => {
                     drop(probe_admission);
-                    match force_refresh_cursor_auth_async(token.clone()).await {
+                    match force_refresh_cursor_auth_async(
+                        ctx.managed_cursor.as_ref(),
+                        token.clone(),
+                    )
+                    .await
+                    {
                         Ok(Some(refreshed)) => {
+                            client = shared_cursor_http_client(
+                                continuation_key.as_deref(),
+                                refreshed.proxy.as_ref(),
+                            );
                             token = refreshed.access_token;
                             refreshed_once = true;
                             continue;
-                        }
+                        },
                         _ => return map_cursor_error_to_response(&e),
                     }
-                }
+                },
                 Err(e) if cursor_error_is_missing_image(&e) && !image_recovery_attempted => {
                     drop(probe_admission);
                     image_recovery_attempted = true;
@@ -5631,16 +5629,13 @@ impl Provider for CursorProvider {
                     create_logger("cursor").warn(
                         "image_buffered_recovery",
                         Some(serde_json::Map::from_iter([
-                            (
-                                "sessionId".into(),
-                                serde_json::json!(session_id.unwrap_or_default()),
-                            ),
+                            ("sessionId".into(), serde_json::json!(session_id.unwrap_or_default())),
                             ("imageCount".into(), serde_json::json!(request_images.len())),
                             ("recovery".into(), serde_json::json!("fresh_conversation")),
                         ])),
                     );
                     continue;
-                }
+                },
                 Err(e)
                     if cursor_error_is_kv_blob_overflow(&e)
                         && live_error_is_kv_blob_overflow_replayable(&e.client_message()) =>
@@ -5680,7 +5675,7 @@ impl Provider for CursorProvider {
                     }
                     drop(probe_admission);
                     return map_cursor_error_to_response(&e);
-                }
+                },
                 Err(e)
                     if !idle_recovery_attempted
                         && continuation_key.is_some()
@@ -5706,16 +5701,13 @@ impl Provider for CursorProvider {
                     create_logger("cursor").warn(
                         "idle_buffered_recovery",
                         Some(serde_json::Map::from_iter([
-                            (
-                                "sessionId".into(),
-                                serde_json::json!(session_id.unwrap_or_default()),
-                            ),
+                            ("sessionId".into(), serde_json::json!(session_id.unwrap_or_default())),
                             ("recovery".into(), serde_json::json!("fresh_conversation")),
                             ("diagnostic".into(), serde_json::json!(e.client_message())),
                         ])),
                     );
                     continue;
-                }
+                },
                 // A second missing-image response means the bounded
                 // re-upload did not repair the upstream asset lookup. Surface
                 // it directly instead of feeding it into the generic
@@ -5723,7 +5715,7 @@ impl Provider for CursorProvider {
                 Err(e) if cursor_error_is_missing_image(&e) => {
                     drop(probe_admission);
                     return map_cursor_error_to_response(&e);
-                }
+                },
                 Err(e)
                     if transport_retries < cursor_transient_retry_limit(&e.client_message())
                         && cursor_start_error_is_same_request_retryable(&e) =>
@@ -5735,7 +5727,7 @@ impl Provider for CursorProvider {
                     ))
                     .await;
                     transport_retries += 1;
-                }
+                },
                 Err(e) => {
                     let policy_limited = crate::retry::is_policy_rate_limit(&e.client_message())
                         || crate::retry::is_policy_rate_limit(&e.message);
@@ -5756,8 +5748,9 @@ impl Provider for CursorProvider {
                                 &account_failover_state,
                             )
                         {
-                            token = replacement;
-                            account_key = cursor_account_key_for_token(&token);
+                            let replacement_proxy = replacement.proxy.clone();
+                            token = replacement.access_token;
+                            account_key = replacement.account_name;
                             bridge_key = bridge_registry_key_for_account(&ctx, Some(&account_key));
                             continuation_key = session_id.map(|sid| {
                                 live_run_key_for(live_run_identity_with_account(
@@ -5766,6 +5759,10 @@ impl Provider for CursorProvider {
                                     Some(&account_key),
                                 ))
                             });
+                            client = shared_cursor_http_client(
+                                continuation_key.as_deref(),
+                                replacement_proxy.as_ref(),
+                            );
                             // The refresh helper targets the active account;
                             // this request now uses an inactive candidate.
                             // Suppress a later 401 refresh that would switch
@@ -5791,7 +5788,7 @@ impl Provider for CursorProvider {
                                 .map(|state| state.retry_after_secs.to_string());
                     }
                     return map_cursor_error_to_response(&error);
-                }
+                },
             }
         };
 
@@ -5907,7 +5904,7 @@ impl Provider for CursorProvider {
                         );
                     }
                     (StatusCode::OK, Json(json)).into_response()
-                }
+                },
                 Err(e) => map_cursor_decode_error_to_response(&e),
             }
         }
@@ -5953,11 +5950,7 @@ fn json_error_from_cursor_message(message: impl Into<String>) -> Response {
     let message = message.into();
     let status = crate::retry::classify_proxy_error_status(502, &message);
     let kind = crate::retry::anthropic_error_kind_for_status(status, &message);
-    json_error(
-        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-        kind,
-        message,
-    )
+    json_error(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), kind, message)
 }
 
 fn user_facing_cursor_detail(err: &client::CursorError) -> &str {
@@ -5985,8 +5978,8 @@ fn map_cursor_error_to_response(err: &client::CursorError) -> Response {
             "invalid_request_error",
             format!(
                 "{detail}. Cursor rejected this client fingerprint (not an expired login). \
-Upgrade ~/.local/share/cursor-agent, or set CCP_CURSOR_CLIENT_VERSION to your installed \
-cli-* version (e.g. cli-2026.07.16-899851b)."
+                 Upgrade ~/.local/share/cursor-agent, or set CCP_CURSOR_CLIENT_VERSION to your \
+                 installed cli-* version (e.g. cli-2026.07.16-899851b)."
             ),
         ),
         403 => json_error(
@@ -5994,7 +5987,7 @@ cli-* version (e.g. cli-2026.07.16-899851b)."
             "permission_error",
             format!(
                 "{detail}. This is a Cursor permission/policy error, not a missing login. \
-Re-running `cursor auth login` usually will not help."
+                 Re-running `cursor auth login` usually will not help."
             ),
         ),
         404 => json_error(StatusCode::NOT_FOUND, "not_found_error", detail),
@@ -6004,13 +5997,13 @@ Re-running `cursor auth login` usually will not help."
             let resp = json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", detail);
             let headers = [(http::header::RETRY_AFTER, retry_after)];
             (headers, resp).into_response()
-        }
+        },
         503 => {
             let retry_after = err.retry_after.as_deref().unwrap_or("1");
             let resp = json_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", detail);
             let headers = [(http::header::RETRY_AFTER, retry_after)];
             (headers, resp).into_response()
-        }
+        },
         other if (400..500).contains(&other) => json_error(
             StatusCode::from_u16(other).unwrap_or(StatusCode::BAD_REQUEST),
             crate::retry::anthropic_error_kind_for_status(other, detail),
@@ -6036,8 +6029,8 @@ fn map_cursor_decode_error_to_response(err: &CursorDecodeError) -> Response {
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             format!(
-                "{msg}. Cursor rejected this client fingerprint (not an expired login). \
-Upgrade cursor-agent or set CCP_CURSOR_CLIENT_VERSION."
+                "{msg}. Cursor rejected this client fingerprint (not an expired login). Upgrade \
+                 cursor-agent or set CCP_CURSOR_CLIENT_VERSION."
             ),
         ),
         Some(403) => json_error(
@@ -6053,100 +6046,6 @@ Upgrade cursor-agent or set CCP_CURSOR_CLIENT_VERSION."
         ),
     }
 }
-
-// ---------------------------------------------------------------------------
-// CLI
-// ---------------------------------------------------------------------------
-
-pub(crate) struct CursorCli;
-
-impl CliHandlers for CursorCli {
-    fn login(&self) -> Result<(), anyhow::Error> {
-        // Capture the account being replaced so a hot swap is explicit.
-        let previous_email = load_cursor_auth()
-            .ok()
-            .flatten()
-            .and_then(|auth| auth.email);
-        let auth = run_cursor_login()?.ok_or_else(|| anyhow::anyhow!("Cursor login timed out"))?;
-        println!("Cursor auth saved in {}", auth.source);
-        if let Some(ref user_id) = auth.user_id {
-            println!("User: {user_id}");
-        }
-        if let Some(ref email) = auth.email {
-            println!("Email: {email}");
-        }
-        match (previous_email.as_deref(), auth.email.as_deref()) {
-            (Some(old), Some(new)) if old != new => {
-                println!();
-                println!("Account switched: {old} -> {new}");
-                println!(
-                    "A running `serve` picks this up immediately: new requests use the new \
-                     account, while in-flight runs finish on the previous login. No restart \
-                     needed. Existing sessions start a fresh Cursor conversation on their \
-                     next turn (client-side history is replayed automatically)."
-                );
-            }
-            _ => {
-                println!();
-                println!(
-                    "A running `serve` picks this login up immediately for new requests; \
-                     no restart needed."
-                );
-            }
-        }
-        if crate::providers::cursor::auth::env_cursor_token_present() {
-            println!();
-            println!(
-                "WARNING: CCP_CURSOR_AUTH_TOKEN/CURSOR_AUTH_TOKEN is set in this shell. Any \
-                 process started with that env (including `serve`) keeps using the env token \
-                 and will NOT see this login. Unset the env var to use the stored account."
-            );
-        }
-        Ok(())
-    }
-
-    fn device(&self) -> Result<(), anyhow::Error> {
-        anyhow::bail!("cursor: device login not yet implemented");
-    }
-
-    fn status(&self) -> Result<(), anyhow::Error> {
-        match load_cursor_auth()? {
-            Some(auth) => {
-                println!("Auth source: {}", auth.source);
-                if let Some(ref user_id) = auth.user_id {
-                    println!("User: {user_id}");
-                }
-                if let Some(ref email) = auth.email {
-                    println!("Email: {email}");
-                }
-                if let Some(expires) = auth.expires {
-                    let remaining = expires.saturating_sub(now_ms()) / 1000;
-                    println!("Access token expires in: {remaining}s");
-                } else {
-                    println!("Access token expiry: unknown");
-                }
-                Ok(())
-            }
-            None => {
-                anyhow::bail!("Not authenticated");
-            }
-        }
-    }
-
-    fn logout(&self) -> Result<(), anyhow::Error> {
-        clear_cursor_auth()?;
-        println!(
-            "Cursor persistent auth cleared. Unset CCP_CURSOR_AUTH_TOKEN or CURSOR_AUTH_TOKEN if using env auth."
-        );
-        println!(
-            "A running `serve` keeps finishing in-flight runs with the old credentials; new \
-             requests will fail with 401 until the next `cursor auth login`."
-        );
-        Ok(())
-    }
-}
-
-pub(crate) static CURSOR_CLI: CursorCli = CursorCli;
 
 #[cfg(test)]
 mod tests {
@@ -6196,11 +6095,8 @@ mod tests {
         .expect("valid command-marker request");
         assert!(is_compact_request(&body, None));
         let compact_mode = is_compact_request(&body, None);
-        let allowed = if compact_mode {
-            Some(BTreeSet::new())
-        } else {
-            advertised_tool_names(&body)
-        };
+        let allowed =
+            if compact_mode { Some(BTreeSet::new()) } else { advertised_tool_names(&body) };
         assert_eq!(allowed.expect("tool set"), BTreeSet::new());
     }
 
@@ -6211,31 +6107,19 @@ mod tests {
             "messages": [{"role": "user", "content": "summarize"}]
         }))
         .expect("valid helper request");
-        assert!(is_stainless_compaction_helper(Some(
-            "BetaToolRunner, compaction"
-        )));
+        assert!(is_stainless_compaction_helper(Some("BetaToolRunner, compaction")));
         assert!(is_stainless_compaction_helper(Some("COMPACTION")));
         assert!(!is_stainless_compaction_helper(Some("BetaToolRunner")));
         assert!(!is_stainless_compaction_helper(Some("not-compaction")));
-        assert!(is_compact_request_with_helper(
-            &body,
-            None,
-            Some("BetaToolRunner, compaction")
-        ));
-        assert!(!is_compact_request_with_helper(
-            &body,
-            None,
-            Some("BetaToolRunner")
-        ));
+        assert!(is_compact_request_with_helper(&body, None, Some("BetaToolRunner, compaction")));
+        assert!(!is_compact_request_with_helper(&body, None, Some("BetaToolRunner")));
     }
 
     #[test]
     fn stainless_compaction_helper_is_case_insensitive_and_supports_lists() {
         assert!(is_stainless_compaction_helper(Some("compaction")));
         assert!(is_stainless_compaction_helper(Some(" Compaction ")));
-        assert!(is_stainless_compaction_helper(Some(
-            "stream, compaction, retry"
-        )));
+        assert!(is_stainless_compaction_helper(Some("stream, compaction, retry")));
         assert!(is_stainless_compaction_helper(Some("STREAM,COMPACTION")));
         assert!(!is_stainless_compaction_helper(Some("compact")));
         assert!(!is_stainless_compaction_helper(Some("precompaction")));
@@ -6250,19 +6134,12 @@ mod tests {
             "tools": [{"name": "Read", "input_schema": {}}]
         }))
         .expect("valid Gemini request");
-        assert!(is_compact_request_with_helper(
-            &body,
-            None,
-            Some("compaction")
-        ));
+        assert!(is_compact_request_with_helper(&body, None, Some("compaction")));
         // The same predicate used by handle_messages must suppress tools for
         // compaction, even if Claude Code included its regular tool catalog.
         let compaction_mode = is_compact_request_with_helper(&body, None, Some("compaction"));
-        let allowed = if compaction_mode {
-            Some(BTreeSet::new())
-        } else {
-            advertised_tool_names(&body)
-        };
+        let allowed =
+            if compaction_mode { Some(BTreeSet::new()) } else { advertised_tool_names(&body) };
         assert!(compaction_mode);
         assert_eq!(allowed.expect("tool set"), BTreeSet::new());
     }
@@ -6271,11 +6148,7 @@ mod tests {
     fn non_compaction_helper_does_not_change_regular_request_lane() {
         let body = hello_body();
         assert!(!is_compact_request_with_helper(&body, None, Some("stream")));
-        assert!(!is_compact_request_with_helper(
-            &body,
-            None,
-            Some("compactible")
-        ));
+        assert!(!is_compact_request_with_helper(&body, None, Some("compactible")));
     }
 
     fn compact_test_context(client_request_id: Option<&str>) -> RequestContext {
@@ -6288,6 +6161,7 @@ mod tests {
             provider: "cursor".into(),
             traffic: None,
             monitor: None,
+            managed_cursor: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders::default(),
             hold_http_until_live_open: false,
         }
@@ -6303,6 +6177,7 @@ mod tests {
             provider: "cursor".into(),
             traffic: None,
             monitor: None,
+            managed_cursor: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders::default(),
             hold_http_until_live_open: false,
         }
@@ -6352,14 +6227,14 @@ mod tests {
                         0 => {
                             policy_rate_limit_preflight("gemini-3.6-flash-high", "sand", "token-a")
                                 .is_err()
-                        }
+                        },
                         1 => {
                             policy_rate_limit_preflight("gemini-3.1-pro", "sand", "token-a").is_ok()
-                        }
+                        },
                         2 => {
                             policy_rate_limit_preflight("gemini-3.6-flash-high", "sand", "token-b")
                                 .is_ok()
-                        }
+                        },
                         _ => policy_rate_limit_preflight("gemini-3.6-flash-high", "cli", "token-a")
                             .is_ok(),
                     }
@@ -6414,7 +6289,7 @@ mod tests {
                         unexpected_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         drop(lease);
                         None
-                    }
+                    },
                     Ok(PolicyRateLimitAdmission::KnownHealthy) => None,
                     Err(error) => error.retry_after,
                 }
@@ -6499,11 +6374,11 @@ mod tests {
                         probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         std::future::pending::<()>().await;
                         drop(lease);
-                    }
+                    },
                     Ok(PolicyRateLimitAdmission::KnownHealthy) => {
                         healthy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         std::future::pending::<()>().await;
-                    }
+                    },
                     Err(error) => panic!("quiet fanout was rejected: {error}"),
                 }
             });
@@ -6556,10 +6431,7 @@ mod tests {
         else {
             panic!("a quiet live start must remain attached after the short peek");
         };
-        assert!(
-            !observed_healthy_event,
-            "a local peek timeout is not upstream health evidence"
-        );
+        assert!(!observed_healthy_event, "a local peek timeout is not upstream health evidence");
         let mut held = hold_policy_probe_until_decisive_event(
             events,
             lease,
@@ -6590,10 +6462,7 @@ mod tests {
             Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::Session { .. })))
         ));
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(
-            !waiter.is_finished(),
-            "session metadata must not be mistaken for model admission"
-        );
+        assert!(!waiter.is_finished(), "session metadata must not be mistaken for model admission");
 
         // Continue observing even if the original downstream receiver is
         // dropped; a late policy result still has to open the breaker.
@@ -6751,184 +6620,6 @@ mod tests {
         );
     }
 
-    fn failover_test_profile(id: &str, token: &str) -> CursorAccountProfile {
-        CursorAccountProfile {
-            id: id.into(),
-            label: Some(id.into()),
-            auth: crate::providers::cursor::auth::CursorAuth {
-                access_token: token.into(),
-                refresh_token: None,
-                api_key: None,
-                expires: None,
-                user_id: None,
-                email: Some(format!("{id}@example.test")),
-                source: "test".into(),
-            },
-            active: false,
-        }
-    }
-
-    #[test]
-    fn account_failover_candidates_skip_current_attempted_and_cooled_accounts() {
-        let _guard = POLICY_RATE_LIMIT_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        reset_policy_rate_limit_breaker_for_test();
-        let profiles = vec![
-            failover_test_profile("z-account", "token-z"),
-            failover_test_profile("a-account", "token-a"),
-            failover_test_profile("b-account", "token-b"),
-        ];
-        note_policy_rate_limit(
-            "gemini-3.6-flash-high",
-            "sand",
-            "token-b",
-            "ERROR_PRO_USER_RATE_LIMIT_EXCEEDED",
-            Some("60"),
-        );
-        let mut attempted = BTreeSet::new();
-        attempted.insert(cursor_account_digest("token-z"));
-        let candidates = account_failover_candidates_from_profiles(
-            &profiles,
-            "token-current",
-            "gemini-3.6-flash-high",
-            "sand",
-            &attempted,
-        );
-        assert_eq!(candidates, vec!["token-a"]);
-        reset_policy_rate_limit_breaker_for_test();
-    }
-
-    #[test]
-    fn account_failover_state_is_bounded_and_never_reuses_an_account() {
-        let _guard = POLICY_RATE_LIMIT_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        reset_policy_rate_limit_breaker_for_test();
-        let profiles = vec![
-            failover_test_profile("a-account", "token-a"),
-            failover_test_profile("b-account", "token-b"),
-            failover_test_profile("c-account", "token-c"),
-            failover_test_profile("d-account", "token-d"),
-        ];
-        let state = Arc::new(Mutex::new(AccountFailoverState::new("token-current")));
-        let first = take_account_failover_candidate_from_profiles(
-            &profiles,
-            "token-current",
-            "gemini-3.6-flash-high",
-            "sand",
-            &state,
-        );
-        let second = take_account_failover_candidate_from_profiles(
-            &profiles,
-            first.as_deref().unwrap_or("token-current"),
-            "gemini-3.6-flash-high",
-            "sand",
-            &state,
-        );
-        let third = take_account_failover_candidate_from_profiles(
-            &profiles,
-            second.as_deref().unwrap_or("token-current"),
-            "gemini-3.6-flash-high",
-            "sand",
-            &state,
-        );
-        assert_eq!(first.as_deref(), Some("token-a"));
-        assert_eq!(second.as_deref(), Some("token-b"));
-        assert!(third.is_none(), "the per-request swap budget is two");
-        let state = state.lock().unwrap_or_else(|poison| poison.into_inner());
-        assert_eq!(state.swaps, MAX_ACCOUNT_FAILOVER_SWAPS);
-        assert!(
-            state
-                .attempted_accounts
-                .contains(&cursor_account_digest("token-current"))
-        );
-        assert!(
-            state
-                .attempted_accounts
-                .contains(&cursor_account_digest("token-a"))
-        );
-        assert!(
-            state
-                .attempted_accounts
-                .contains(&cursor_account_digest("token-b"))
-        );
-        reset_policy_rate_limit_breaker_for_test();
-    }
-
-    #[test]
-    fn account_failover_returns_none_when_every_other_account_is_cooled() {
-        let _guard = POLICY_RATE_LIMIT_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        reset_policy_rate_limit_breaker_for_test();
-        let profiles = vec![
-            failover_test_profile("a-account", "token-a"),
-            failover_test_profile("b-account", "token-b"),
-        ];
-        for token in ["token-a", "token-b"] {
-            note_policy_rate_limit(
-                "gemini-3.6-flash-high",
-                "sand",
-                token,
-                "ERROR_PRO_USER_RATE_LIMIT_EXCEEDED",
-                Some("60"),
-            );
-        }
-        let state = Arc::new(Mutex::new(AccountFailoverState::new("token-current")));
-        assert!(
-            take_account_failover_candidate_from_profiles(
-                &profiles,
-                "token-current",
-                "gemini-3.6-flash-high",
-                "sand",
-                &state,
-            )
-            .is_none()
-        );
-        reset_policy_rate_limit_breaker_for_test();
-    }
-
-    #[test]
-    fn concurrent_account_failover_claims_do_not_duplicate_candidates() {
-        let _guard = POLICY_RATE_LIMIT_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        reset_policy_rate_limit_breaker_for_test();
-        let profiles = Arc::new(vec![
-            failover_test_profile("a-account", "token-a"),
-            failover_test_profile("b-account", "token-b"),
-            failover_test_profile("c-account", "token-c"),
-        ]);
-        let state = Arc::new(Mutex::new(AccountFailoverState::new("token-current")));
-        let selected = Arc::new(Mutex::new(Vec::new()));
-        std::thread::scope(|scope| {
-            for _ in 0..16 {
-                let profiles = Arc::clone(&profiles);
-                let state = Arc::clone(&state);
-                let selected = Arc::clone(&selected);
-                scope.spawn(move || {
-                    if let Some(token) = take_account_failover_candidate_from_profiles(
-                        &profiles,
-                        "token-current",
-                        "gemini-3.6-flash-high",
-                        "sand",
-                        &state,
-                    ) {
-                        selected
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner())
-                            .push(token);
-                    }
-                });
-            }
-        });
-        let selected = selected.lock().unwrap_or_else(|poison| poison.into_inner());
-        assert_eq!(selected.len(), MAX_ACCOUNT_FAILOVER_SWAPS as usize);
-        assert_ne!(selected[0], selected[1]);
-        reset_policy_rate_limit_breaker_for_test();
-    }
-
     #[test]
     fn account_failover_policy_filter_excludes_subscription_wide_blocks() {
         assert!(is_account_failover_policy_error(
@@ -6950,7 +6641,9 @@ mod tests {
 
     #[test]
     fn kv_blob_store_overflow_rotates_once_and_replays_full_history() {
-        let message = "Request too large (413) — invalid_request_error: Cursor error 413: Cursor KV blob store limit exceeded (blob=3559 bytes, blobs=4097, total=62731560 bytes)";
+        let message = "Request too large (413) — invalid_request_error: Cursor error 413: Cursor \
+                       KV blob store limit exceeded (blob=3559 bytes, blobs=4097, total=62731560 \
+                       bytes)";
         assert!(live_error_is_kv_blob_overflow(message));
         assert!(live_error_allows_fresh_conversation(message));
         assert!(live_error_is_same_request_retryable(message));
@@ -7047,18 +6740,9 @@ mod tests {
 
     #[test]
     fn policy_cooldown_parses_retry_hints_and_bounds_values() {
-        assert_eq!(
-            policy_rate_limit_cooldown_secs("retry after 2 minutes", None),
-            120
-        );
-        assert_eq!(
-            policy_rate_limit_cooldown_secs("try again in 3 seconds", None),
-            5
-        );
-        assert_eq!(
-            policy_rate_limit_cooldown_secs("wait 9999 seconds", None),
-            600
-        );
+        assert_eq!(policy_rate_limit_cooldown_secs("retry after 2 minutes", None), 120);
+        assert_eq!(policy_rate_limit_cooldown_secs("try again in 3 seconds", None), 5);
+        assert_eq!(policy_rate_limit_cooldown_secs("wait 9999 seconds", None), 600);
         assert_eq!(policy_rate_limit_cooldown_secs("quota", Some("120")), 120);
         assert_eq!(
             policy_rate_limit_cooldown_secs("retry after 2 minutes", Some("9")),
@@ -7099,23 +6783,17 @@ mod tests {
             let mut breaker = POLICY_RATE_LIMIT_BREAKER
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            breaker.insert(
-                "expired".into(),
-                PolicyRateLimitState {
-                    until: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
-                    retry_after_secs: 1,
-                    message: "expired".into(),
-                },
-            );
+            breaker.insert("expired".into(), PolicyRateLimitState {
+                until: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+                retry_after_secs: 1,
+                message: "expired".into(),
+            });
             for index in 0..POLICY_RATE_LIMIT_BREAKER_MAX_ENTRIES {
-                breaker.insert(
-                    format!("seed-{index}"),
-                    PolicyRateLimitState {
-                        until: now + Duration::from_secs(60 + index as u64),
-                        retry_after_secs: 60,
-                        message: "seed".into(),
-                    },
-                );
+                breaker.insert(format!("seed-{index}"), PolicyRateLimitState {
+                    until: now + Duration::from_secs(60 + index as u64),
+                    retry_after_secs: 60,
+                    message: "seed".into(),
+                });
             }
         }
         note_policy_rate_limit(
@@ -7140,10 +6818,7 @@ mod tests {
         let mut retry = first.clone();
         retry.stream = !first.stream;
         let ctx = compact_test_context(Some("xai-compact-42"));
-        assert_eq!(
-            compact_agent_id(&first, &ctx),
-            compact_agent_id(&retry, &ctx)
-        );
+        assert_eq!(compact_agent_id(&first, &ctx), compact_agent_id(&retry, &ctx));
     }
 
     #[test]
@@ -7354,13 +7029,10 @@ mod tests {
             latest_user_is_only_tool_results(&body),
             "the same logical result turn must disable checkpoint delta replay after restart"
         );
-        let delta = render_cursor_prompt_parts_with(
-            &body,
-            CursorPromptOptions {
-                omit_tools: true,
-                delta_only: true,
-            },
-        );
+        let delta = render_cursor_prompt_parts_with(&body, CursorPromptOptions {
+            omit_tools: true,
+            delta_only: true,
+        });
         assert!(delta.user_text.contains("first"));
         assert!(delta.user_text.contains("second"));
         assert!(!delta.user_text.contains("Background work completed"));
@@ -7413,10 +7085,10 @@ mod tests {
                 ]
             }))
             .unwrap();
-        let matched = collect_live_tool_results(
-            &interrupted_by_reminder,
-            &[pending("call-1"), pending("call-2")],
-        )
+        let matched = collect_live_tool_results(&interrupted_by_reminder, &[
+            pending("call-1"),
+            pending("call-2"),
+        ])
         .expect("a standalone reminder must not split one tool-result batch");
         assert_eq!(matched.len(), 2);
 
@@ -7437,10 +7109,10 @@ mod tests {
             ]
         }))
         .unwrap();
-        let missing = collect_live_tool_results(
-            &interrupted_by_user,
-            &[pending("call-1"), pending("call-2")],
-        )
+        let missing = collect_live_tool_results(&interrupted_by_user, &[
+            pending("call-1"),
+            pending("call-2"),
+        ])
         .expect_err("fresh user content must split adjacent tool-result batches");
         assert_eq!(missing, ["call-1"]);
     }
@@ -7551,19 +7223,13 @@ mod tests {
         }))
         .unwrap();
         assert!(
-            live_current_batch_is_unrelated(
-                &unrelated,
-                &[
-                    pending("call-f38a5db0-c948-4429-890d-d1113d2c7a36-0"),
-                    pending("fc_owSziHw-6jKPYy-a2c1c5de7ba52d13_0"),
-                ]
-            ),
+            live_current_batch_is_unrelated(&unrelated, &[
+                pending("call-f38a5db0-c948-4429-890d-d1113d2c7a36-0"),
+                pending("fc_owSziHw-6jKPYy-a2c1c5de7ba52d13_0"),
+            ]),
             "zero-overlap current results are not a resume of this live batch"
         );
-        assert!(!live_current_batch_is_unrelated(
-            &aliased,
-            &[pending("call-1")]
-        ));
+        assert!(!live_current_batch_is_unrelated(&aliased, &[pending("call-1")]));
     }
 
     #[test]
@@ -7615,10 +7281,7 @@ mod tests {
             collect_live_tool_results(&stale, &[pending(pending_id)]).is_err(),
             "alias normalization must not strip the Run generation fence"
         );
-        assert!(!tool_use_ids_equivalent(
-            pending_id,
-            "recycled-id__cursor_run_generation-a"
-        ));
+        assert!(!tool_use_ids_equivalent(pending_id, "recycled-id__cursor_run_generation-a"));
     }
 
     #[test]
@@ -7630,7 +7293,7 @@ mod tests {
         ) {
             LiveResumeOutcome::SupersedeRunning(run_id) => {
                 assert_eq!(run_id, "observed-generation");
-            }
+            },
             _ => panic!("an abandoned tool turn should supersede only its observed generation"),
         }
         match unresolved_live_tools_outcome(
@@ -7640,14 +7303,17 @@ mod tests {
         ) {
             LiveResumeOutcome::SupersedeRunning(run_id) => {
                 assert_eq!(run_id, "observed-generation");
-            }
+            },
             _ => panic!("a mismatched current tool-result batch must supersede, not 400"),
         }
     }
 
     #[test]
     fn user_facing_missing_blobs_error_allows_fresh_conversation() {
-        let message = "Connect error 502: ERROR_CUSTOM_MESSAGE: Conversation data missing - This conversation's data is missing and can't be restored. Start a new chat to continue. (26 missing blobs: 59fb2285cd72) [internal] (stale Cursor conversation reset; retry this message to continue)";
+        let message = "Connect error 502: ERROR_CUSTOM_MESSAGE: Conversation data missing - This \
+                       conversation's data is missing and can't be restored. Start a new chat to \
+                       continue. (26 missing blobs: 59fb2285cd72) [internal] (stale Cursor \
+                       conversation reset; retry this message to continue)";
         assert!(
             live_error_allows_fresh_conversation(message),
             "the grok-build 502 after a serve interrupt must be retryable on the same request"
@@ -7657,34 +7323,41 @@ mod tests {
         ));
         assert!(
             !live_error_allows_fresh_conversation(
-                "Connect error 429: ERROR_RESOURCE_EXHAUSTED: Unable to reach the model provider [resource_exhausted]"
+                "Connect error 429: ERROR_RESOURCE_EXHAUSTED: Unable to reach the model provider \
+                 [resource_exhausted]"
             ),
             "429 is not a conversation-reset; it retries via the transient path"
         );
         assert!(
             live_error_is_same_request_retryable(
-                "Connect error 429: ERROR_RESOURCE_EXHAUSTED: Unable to reach the model provider [resource_exhausted]"
+                "Connect error 429: ERROR_RESOURCE_EXHAUSTED: Unable to reach the model provider \
+                 [resource_exhausted]"
             ),
             "transient provider 429 must retry on this same request"
         );
         assert!(
             !live_error_is_same_request_retryable(
-                "Connect error 429: ERROR_RESOURCE_EXHAUSTED: High Load — We're experiencing high demand for Cursor Grok 4.5 right now. Please switch to Auto, another model, or try again in a few moments. [resource_exhausted]"
+                "Connect error 429: ERROR_RESOURCE_EXHAUSTED: High Load — We're experiencing high \
+                 demand for Cursor Grok 4.5 right now. Please switch to Auto, another model, or \
+                 try again in a few moments. [resource_exhausted]"
             ),
             "High Load must fail closed as 429, not retry 3 times into the same shed"
         );
         assert!(live_error_is_same_request_retryable(
-            "Connect error 502: Conversation data missing (stale Cursor conversation reset; retry this message to continue)"
+            "Connect error 502: Conversation data missing (stale Cursor conversation reset; retry \
+             this message to continue)"
         ));
         assert!(
             !live_error_is_same_request_retryable(
-                "Connect error 429: ERROR_RATE_LIMITED: You have an unpaid invoice — pay your invoice in Stripe [resource_exhausted]"
+                "Connect error 429: ERROR_RATE_LIMITED: You have an unpaid invoice — pay your \
+                 invoice in Stripe [resource_exhausted]"
             ),
             "billing 429 must fail closed, not spin"
         );
         assert!(
             !live_error_is_same_request_retryable(
-                "Connect error 502: This model is not available in your country or region [internal]"
+                "Connect error 502: This model is not available in your country or region \
+                 [internal]"
             ),
             "geo blocks must fail closed, not retry as a 502"
         );
@@ -7696,7 +7369,8 @@ mod tests {
         ));
         assert!(
             live_error_is_same_request_retryable(
-                "Connect error 400: Conversation data missing [failed_precondition] (stale Cursor conversation reset; retry this message to continue)"
+                "Connect error 400: Conversation data missing [failed_precondition] (stale Cursor \
+                 conversation reset; retry this message to continue)"
             ),
             "conversation-missing must still same-request retry after 4xx classification"
         );
@@ -7706,14 +7380,16 @@ mod tests {
         assert_eq!(
             same_request_retry_wait_ms(
                 0,
-                "Connect error 502: Conversation data missing (stale Cursor conversation reset; retry this message to continue)"
+                "Connect error 502: Conversation data missing (stale Cursor conversation reset; \
+                 retry this message to continue)"
             ),
             0
         );
         assert!(
             same_request_retry_wait_ms(
                 0,
-                "Connect error 429: ERROR_RESOURCE_EXHAUSTED: Unable to reach the model provider [resource_exhausted]"
+                "Connect error 429: ERROR_RESOURCE_EXHAUSTED: Unable to reach the model provider \
+                 [resource_exhausted]"
             ) > 0
         );
     }
@@ -7721,18 +7397,14 @@ mod tests {
     #[tokio::test]
     async fn peek_stale_conversation_reset_does_not_commit_sse() {
         let (tx, rx) = mpsc::channel(2);
-        tx.send(Err(
-            "Connect error 502: Conversation data missing (stale Cursor conversation reset; retry this message to continue)"
-                .into(),
-        ))
-        .await
-        .unwrap();
+        tx.send(Err("Connect error 502: Conversation data missing (stale Cursor conversation \
+                     reset; retry this message to continue)"
+            .into()))
+            .await
+            .unwrap();
         drop(tx);
         assert!(
-            matches!(
-                peek_live_start_for_stale_reset(rx).await,
-                LiveStartPeek::Retryable(_)
-            ),
+            matches!(peek_live_start_for_stale_reset(rx).await, LiveStartPeek::Retryable(_)),
             "first-event missing-conversation reset must not be forwarded to grok-build"
         );
     }
@@ -7740,18 +7412,14 @@ mod tests {
     #[tokio::test]
     async fn peek_transient_429_does_not_commit_sse() {
         let (tx, rx) = mpsc::channel(2);
-        tx.send(Err(
-            "Connect error 429: ERROR_RESOURCE_EXHAUSTED: Unable to reach the model provider [resource_exhausted]"
-                .into(),
-        ))
-        .await
-        .unwrap();
+        tx.send(Err("Connect error 429: ERROR_RESOURCE_EXHAUSTED: Unable to reach the model \
+                     provider [resource_exhausted]"
+            .into()))
+            .await
+            .unwrap();
         drop(tx);
         assert!(
-            matches!(
-                peek_live_start_for_stale_reset(rx).await,
-                LiveStartPeek::Retryable(_)
-            ),
+            matches!(peek_live_start_for_stale_reset(rx).await, LiveStartPeek::Retryable(_)),
             "first-event 429 must retry on this request instead of reaching grok-build"
         );
     }
@@ -7762,27 +7430,25 @@ mod tests {
         // credentials after a hot account switch; without a switch the loop
         // passes the 429 through verbatim instead of retrying the same login.
         let (tx, rx) = mpsc::channel(2);
-        tx.send(Err(
-            "Connect error 429: ERROR_PRO_USER_RATE_LIMIT_EXCEEDED: Rate limit exceeded. [resource_exhausted]"
-                .into(),
-        ))
-        .await
-        .unwrap();
+        tx.send(Err("Connect error 429: ERROR_PRO_USER_RATE_LIMIT_EXCEEDED: Rate limit \
+                     exceeded. [resource_exhausted]"
+            .into()))
+            .await
+            .unwrap();
         drop(tx);
-        assert!(matches!(
-            peek_live_start_for_stale_reset(rx).await,
-            LiveStartPeek::Retryable(_)
-        ));
+        assert!(matches!(peek_live_start_for_stale_reset(rx).await, LiveStartPeek::Retryable(_)));
     }
 
     #[tokio::test]
     async fn peek_empty_turn_defers_to_the_dedicated_late_retry_policy() {
-        let error = "Cursor upstream finished this turn without text or tool calls; retry this turn \
-                     (stale Cursor conversation reset; retry this message to continue)";
+        let error = "Cursor upstream finished this turn without text or tool calls; retry this \
+                     turn (stale Cursor conversation reset; retry this message to continue)";
         let (tx, rx) = mpsc::channel(2);
         tx.send(Err(error.into())).await.unwrap();
         drop(tx);
-        let LiveStartPeek::Ready { mut events, .. } = peek_live_start_for_stale_reset(rx).await
+        let LiveStartPeek::Ready {
+            mut events, ..
+        } = peek_live_start_for_stale_reset(rx).await
         else {
             panic!("empty turns must not consume the generic start retry budget");
         };
@@ -7803,8 +7469,7 @@ mod tests {
             tx.send(Ok(event)).await.unwrap();
             drop(tx);
             let LiveStartPeek::Ready {
-                observed_healthy_event,
-                ..
+                observed_healthy_event, ..
             } = peek_live_start_for_stale_reset(rx).await
             else {
                 panic!("metadata must stay on the attached live stream");
@@ -7823,8 +7488,7 @@ mod tests {
         .unwrap();
         drop(tx);
         let LiveStartPeek::Ready {
-            observed_healthy_event,
-            ..
+            observed_healthy_event, ..
         } = peek_live_start_for_stale_reset(rx).await
         else {
             panic!("model output must stay on the attached live stream");
@@ -7902,7 +7566,8 @@ mod tests {
         assert!(!prepare_live_retry_conversation(
             session,
             "Cursor upstream finished this turn without text or tool calls; retry this turn \
-             (completed tool results retained in Cursor checkpoint; continue without replaying tools)"
+             (completed tool results retained in Cursor checkpoint; continue without replaying \
+             tools)"
         ));
         assert_eq!(
             replacement,
@@ -7990,11 +7655,10 @@ mod tests {
         ));
         assert!(!live_retry_needs_fresh_history(
             "Cursor upstream finished this turn without text or tool calls; retry this turn \
-             (completed tool results retained in Cursor checkpoint; continue without replaying tools)"
+             (completed tool results retained in Cursor checkpoint; continue without replaying \
+             tools)"
         ));
-        assert!(!live_retry_needs_fresh_history(
-            "Connect error 502: transient transport failure"
-        ));
+        assert!(!live_retry_needs_fresh_history("Connect error 502: transient transport failure"));
     }
 
     #[test]
@@ -8063,7 +7727,7 @@ mod tests {
         let key = live_retry_conversation_key(&session, None);
         let original = conversation::get_or_create(&key).conversation_id;
         let retry = LiveRetryStart {
-            client: CursorHttpClient::new(),
+            client: Arc::new(Mutex::new(CursorHttpClient::new())),
             effective_token: Arc::new(Mutex::new(String::new())),
             user_text: "delta".into(),
             reset_user_text: "full history".into(),
@@ -8108,21 +7772,16 @@ mod tests {
 
     #[test]
     fn transient_resource_exhaustion_gets_extended_retry_budget() {
-        let transient = "Connect error 429: ERROR_RESOURCE_EXHAUSTED: Unable to reach the model provider [resource_exhausted]";
+        let transient = "Connect error 429: ERROR_RESOURCE_EXHAUSTED: Unable to reach the model \
+                         provider [resource_exhausted]";
         assert!(is_transient_resource_exhausted(transient));
         assert_eq!(cursor_transient_retry_limit(transient), 6);
-        assert_eq!(
-            live_late_retry_limit(transient, LiveLateRetryPolicy::default()),
-            6
-        );
+        assert_eq!(live_late_retry_limit(transient, LiveLateRetryPolicy::default()), 6);
 
         let ordinary =
             "Connect error 502: ERROR_OPENAI: Unable to reach the model provider [unavailable]";
         assert!(!is_transient_resource_exhausted(ordinary));
-        assert_eq!(
-            cursor_transient_retry_limit(ordinary),
-            crate::retry::MAX_RATE_LIMIT_RETRIES
-        );
+        assert_eq!(cursor_transient_retry_limit(ordinary), crate::retry::MAX_RATE_LIMIT_RETRIES);
         assert_eq!(
             live_late_retry_limit(ordinary, LiveLateRetryPolicy::default()),
             crate::retry::MAX_RATE_LIMIT_RETRIES
@@ -8132,9 +7791,12 @@ mod tests {
     #[test]
     fn policy_resource_exhaustion_never_uses_extended_retry_budget() {
         for message in [
-            "Connect error 429: ERROR_RATE_LIMITED: You have an unpaid invoice [resource_exhausted]",
-            "Connect error 429: ERROR_PRO_USER_RATE_LIMIT_EXCEEDED: Rate limit exceeded [resource_exhausted]",
-            "Connect error 429: ERROR_RESOURCE_EXHAUSTED: High Load — please switch to another model [resource_exhausted]",
+            "Connect error 429: ERROR_RATE_LIMITED: You have an unpaid invoice \
+             [resource_exhausted]",
+            "Connect error 429: ERROR_PRO_USER_RATE_LIMIT_EXCEEDED: Rate limit exceeded \
+             [resource_exhausted]",
+            "Connect error 429: ERROR_RESOURCE_EXHAUSTED: High Load — please switch to another \
+             model [resource_exhausted]",
         ] {
             assert!(!is_transient_resource_exhausted(message), "{message}");
             assert_eq!(
@@ -8170,7 +7832,9 @@ mod tests {
 
     #[tokio::test]
     async fn pre_output_openai_502_is_retried_not_forwarded() {
-        let provider_502 = "Connect error 502: ERROR_OPENAI: Unable to reach the model provider — We're having trouble connecting to the model provider. This might be temporary - please try again in a moment. [unavailable]";
+        let provider_502 = "Connect error 502: ERROR_OPENAI: Unable to reach the model provider — \
+                            We're having trouble connecting to the model provider. This might be \
+                            temporary - please try again in a moment. [unavailable]";
         assert_eq!(
             classify_live_pump_item(false, &Err("Cursor live run cancelled".into())),
             LivePumpAction::Retry,
@@ -8225,10 +7889,7 @@ mod tests {
             matches!(outcome, LivePumpOutcome::Retry(ref error) if error.contains("Unable to reach the model provider")),
             "{outcome:?}"
         );
-        assert!(
-            out_rx.try_recv().is_err(),
-            "session + provider 502 must not reach grok-build"
-        );
+        assert!(out_rx.try_recv().is_err(), "session + provider 502 must not reach grok-build");
     }
 
     #[tokio::test]
@@ -8274,11 +7935,9 @@ mod tests {
             .await
             .unwrap();
         first_tx
-            .send(Err(
-                "Cursor upstream finished this turn without text or tool calls; retry this turn \
-                 (stale Cursor conversation reset; retry this message to continue)"
-                    .into(),
-            ))
+            .send(Err("Cursor upstream finished this turn without text or tool calls; retry this \
+                       turn (stale Cursor conversation reset; retry this message to continue)"
+                .into()))
             .await
             .unwrap();
         drop(first_tx);
@@ -8317,12 +7976,16 @@ mod tests {
                 // committed answer/tool event. The empty-turn retry therefore
                 // drops it rather than exposing stale reasoning from the
                 // failed generation.
-                Ok(LiveRunEvent::Cursor(CursorStreamEvent::ThinkingDelta { .. })) => {}
-                Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text })) => {
+                Ok(LiveRunEvent::Cursor(CursorStreamEvent::ThinkingDelta {
+                    ..
+                })) => {},
+                Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                    text,
+                })) => {
                     saw_recovered |= text == "recovered";
-                }
+                },
                 Err(error) => panic!("internal retry leaked to the client: {error}"),
-                _ => {}
+                _ => {},
             }
         }
         assert!(saw_recovered);
@@ -8338,8 +8001,8 @@ mod tests {
             .await
             .unwrap();
         first_tx
-            .send(Err("Cursor recovery exhausted without producing output \
-                 (stale Cursor conversation reset; retry this message to continue)"
+            .send(Err("Cursor recovery exhausted without producing output (stale Cursor \
+                       conversation reset; retry this message to continue)"
                 .into()))
             .await
             .unwrap();
@@ -8375,24 +8038,24 @@ mod tests {
         let mut saw_recovered = false;
         while let Ok(item) = out_rx.try_recv() {
             match item {
-                Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text })) => {
+                Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                    text,
+                })) => {
                     saw_recovered |= text == "recovered";
-                }
+                },
                 Err(error) => panic!("internal heartbeat-stall error leaked: {error}"),
-                _ => {}
+                _ => {},
             }
         }
-        assert!(
-            saw_recovered,
-            "retry output should reach the downstream client"
-        );
+        assert!(saw_recovered, "retry output should reach the downstream client");
     }
 
     #[test]
     fn empty_after_tool_results_retries_with_checkpoint_nudge() {
         let original = "<tool_result tool_use_id=\"read-1\">done</tool_result>";
-        let checkpoint_error = "Cursor upstream finished this turn without text or tool calls; retry this turn \
-             (completed tool results retained in Cursor checkpoint; continue without replaying tools)";
+        let checkpoint_error = "Cursor upstream finished this turn without text or tool calls; \
+                                retry this turn (completed tool results retained in Cursor \
+                                checkpoint; continue without replaying tools)";
         assert_eq!(
             live_retry_user_text(original, checkpoint_error),
             EMPTY_TURN_CHECKPOINT_CONTINUE_PROMPT
@@ -8410,8 +8073,8 @@ mod tests {
 
     #[tokio::test]
     async fn held_http_empty_turn_gets_one_internal_retry_then_fails() {
-        let error = "Cursor upstream finished this turn without text or tool calls; retry this turn \
-                     (stale Cursor conversation reset; retry this message to continue)";
+        let error = "Cursor upstream finished this turn without text or tool calls; retry this \
+                     turn (stale Cursor conversation reset; retry this message to continue)";
         let (first_tx, first_rx) = mpsc::channel(1);
         first_tx.send(Err(error.into())).await.unwrap();
         drop(first_tx);
@@ -8445,10 +8108,7 @@ mod tests {
             .expect("one exhausted retry error")
             .expect_err("the retry budget must end as a failure");
         assert!(live_error_is_empty_turn_retry(&final_error));
-        assert!(
-            out_rx.try_recv().is_err(),
-            "only the final failure may reach the client"
-        );
+        assert!(out_rx.try_recv().is_err(), "only the final failure may reach the client");
     }
 
     #[tokio::test]
@@ -8493,11 +8153,13 @@ mod tests {
         let mut recovered = false;
         while let Ok(item) = out_rx.try_recv() {
             match item {
-                Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text })) => {
+                Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                    text,
+                })) => {
                     recovered |= text == "recovered on alternate account";
-                }
+                },
                 Err(error) => panic!("late policy error leaked after failover: {error}"),
-                _ => {}
+                _ => {},
             }
         }
         assert!(recovered, "alternate-account output must reach the client");
@@ -8505,8 +8167,8 @@ mod tests {
 
     #[tokio::test]
     async fn gemini_empty_turn_recovers_on_its_fourth_upstream_attempt() {
-        let error = "Cursor upstream finished this turn without text or tool calls; retry this turn \
-                     (stale Cursor conversation reset; retry this message to continue)";
+        let error = "Cursor upstream finished this turn without text or tool calls; retry this \
+                     turn (stale Cursor conversation reset; retry this message to continue)";
         let (first_tx, first_rx) = mpsc::channel(1);
         first_tx.send(Err(error.into())).await.unwrap();
         drop(first_tx);
@@ -8545,11 +8207,13 @@ mod tests {
         let mut text = String::new();
         while let Ok(item) = out_rx.try_recv() {
             match item {
-                Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text: delta })) => {
+                Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                    text: delta,
+                })) => {
                     text.push_str(&delta);
-                }
+                },
                 Err(error) => panic!("internal retry leaked to downstream: {error}"),
-                _ => {}
+                _ => {},
             }
         }
         assert_eq!(text, "recovered after transient Gemini hollow turns");
@@ -8557,8 +8221,8 @@ mod tests {
 
     #[tokio::test]
     async fn missing_conversation_retains_the_transport_retry_budget() {
-        let error = "Connect error 502: Conversation data missing \
-                     (stale Cursor conversation reset; retry this message to continue)";
+        let error = "Connect error 502: Conversation data missing (stale Cursor conversation \
+                     reset; retry this message to continue)";
         let (first_tx, first_rx) = mpsc::channel(1);
         first_tx.send(Err(error.into())).await.unwrap();
         drop(first_tx);
@@ -8591,8 +8255,8 @@ mod tests {
 
     #[tokio::test]
     async fn empty_turn_retry_respects_one_cross_attempt_deadline() {
-        let error = "Cursor upstream finished this turn without text or tool calls; retry this turn \
-                     (stale Cursor conversation reset; retry this message to continue)";
+        let error = "Cursor upstream finished this turn without text or tool calls; retry this \
+                     turn (stale Cursor conversation reset; retry this message to continue)";
         let (first_tx, first_rx) = mpsc::channel(1);
         first_tx.send(Err(error.into())).await.unwrap();
         drop(first_tx);
@@ -8633,15 +8297,13 @@ mod tests {
             .try_recv()
             .expect("deadline failure")
             .expect_err("the hollow retry must fail");
-        assert!(
-            final_error.contains("empty-turn recovery deadline exhausted"),
-            "{final_error}"
-        );
+        assert!(final_error.contains("empty-turn recovery deadline exhausted"), "{final_error}");
     }
 
     #[tokio::test]
     async fn committed_or_policy_live_error_is_not_retried() {
-        let billing = "Connect error 429: ERROR_RATE_LIMITED: You have an unpaid invoice — pay your invoice in Stripe [resource_exhausted]";
+        let billing = "Connect error 429: ERROR_RATE_LIMITED: You have an unpaid invoice — pay \
+                       your invoice in Stripe [resource_exhausted]";
         let empty_turn =
             "Cursor upstream finished this turn without text or tool calls; retry this turn";
         let step_failure = "Cursor error 502: Failed to run step, exceeded max retries [internal]";
@@ -8653,10 +8315,9 @@ mod tests {
         assert_eq!(
             classify_live_pump_item(
                 true,
-                &Err(
-                    "Connect error 502: ERROR_OPENAI: Unable to reach the model provider [unavailable]"
-                        .into()
-                )
+                &Err("Connect error 502: ERROR_OPENAI: Unable to reach the model provider \
+                      [unavailable]"
+                    .into())
             ),
             LivePumpAction::Forward
         );
@@ -8685,17 +8346,17 @@ mod tests {
             .await
             .unwrap();
         src_tx
-            .send(Err(
-                "Connect error 502: ERROR_OPENAI: Unable to reach the model provider [unavailable]"
-                    .into(),
-            ))
+            .send(Err("Connect error 502: ERROR_OPENAI: Unable to reach the model provider \
+                       [unavailable]"
+                .into()))
             .await
             .unwrap();
         drop(src_tx);
         let outcome = pump_live_events_until_commit_or_retry(&out_tx, src_rx).await;
         assert!(matches!(outcome, LivePumpOutcome::Done), "{outcome:?}");
-        let Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text })) =
-            out_rx.recv().await.unwrap()
+        let Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+            text,
+        })) = out_rx.recv().await.unwrap()
         else {
             panic!("text must still be forwarded");
         };
@@ -8703,10 +8364,7 @@ mod tests {
         let Err(error) = out_rx.recv().await.unwrap() else {
             panic!("post-output 502 must still be forwarded");
         };
-        assert!(
-            error.contains("Unable to reach the model provider"),
-            "{error}"
-        );
+        assert!(error.contains("Unable to reach the model provider"), "{error}");
     }
 
     #[tokio::test]
@@ -8716,7 +8374,8 @@ mod tests {
         // switch or otherwise returns the verbatim error as a pre-commit 429
         // (never a hidden same-login retry).
         let (tx, rx) = mpsc::channel(2);
-        let text = "Connect error 429: ERROR_RATE_LIMITED: You have an unpaid invoice — pay your invoice in Stripe [resource_exhausted]";
+        let text = "Connect error 429: ERROR_RATE_LIMITED: You have an unpaid invoice — pay your \
+                    invoice in Stripe [resource_exhausted]";
         tx.send(Err(text.into())).await.unwrap();
         drop(tx);
         let LiveStartPeek::Retryable(error) = peek_live_start_for_stale_reset(rx).await else {
@@ -8733,7 +8392,9 @@ mod tests {
     #[test]
     fn unpaid_invoice_connect_error_is_http_429_not_502() {
         let err = client::CursorError::internal(
-            "Connect error 429: ERROR_RATE_LIMITED: You have an unpaid invoice — Your team has an unpaid invoice. Please contact your team administrator to pay your invoice and continue using Cursor. [resource_exhausted]",
+            "Connect error 429: ERROR_RATE_LIMITED: You have an unpaid invoice — Your team has an \
+             unpaid invoice. Please contact your team administrator to pay your invoice and \
+             continue using Cursor. [resource_exhausted]",
         );
         assert_eq!(err.status, 502, "internal() still records a gateway status");
         let response = map_cursor_error_to_response(&err);
@@ -8747,7 +8408,8 @@ mod tests {
     #[test]
     fn geo_restriction_connect_error_is_http_403_not_502() {
         let err = client::CursorError::internal(
-            "Connect error 502: ERROR_OPENAI: This model is not available in your country or region [internal]",
+            "Connect error 502: ERROR_OPENAI: This model is not available in your country or \
+             region [internal]",
         );
         assert_eq!(err.status, 502);
         let response = map_cursor_error_to_response(&err);
@@ -8772,7 +8434,8 @@ mod tests {
     #[test]
     fn heartbeat_live_ambiguous_completion_is_http_409_not_502() {
         let response = json_error_from_cursor_message(
-            "Cursor stream produced no useful progress; upstream transport remained live, so completion is ambiguous",
+            "Cursor stream produced no useful progress; upstream transport remained live, so \
+             completion is ambiguous",
         );
         assert_eq!(
             response.status(),
@@ -8814,11 +8477,8 @@ mod tests {
 
     #[test]
     fn classified_451_is_not_rewritten_to_502() {
-        let err = client::CursorError::new(
-            502,
-            "Connect error 451: unavailable for legal reasons",
-            None,
-        );
+        let err =
+            client::CursorError::new(502, "Connect error 451: unavailable for legal reasons", None);
         let response = map_cursor_error_to_response(&err);
         assert_eq!(response.status().as_u16(), 451);
     }
@@ -8975,22 +8635,19 @@ mod tests {
         .await
         .unwrap();
         drop(tx);
-        let LiveStartPeek::Ready { mut events, .. } = peek_live_start_for_stale_reset(rx).await
+        let LiveStartPeek::Ready {
+            mut events, ..
+        } = peek_live_start_for_stale_reset(rx).await
         else {
             panic!("a useful first event must keep the original live run");
         };
-        let Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text })) =
-            events.recv().await.unwrap()
+        let Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+            text,
+        })) = events.recv().await.unwrap()
         else {
             panic!("the peeked text delta must still be delivered");
         };
         assert_eq!(text, "hello");
-    }
-
-    #[test]
-    fn cursor_cli_handler_is_available_without_touching_real_credentials() {
-        let handler: &dyn CliHandlers = &CURSOR_CLI;
-        let _ = handler;
     }
 
     fn hello_body() -> MessagesRequest {
@@ -9063,10 +8720,7 @@ mod tests {
         record_session_input_tokens("sess-other", 99_000);
         let body = hello_body();
         let expected = (render_cursor_prompt(&body).len() / 4).max(1) as u64;
-        assert_eq!(
-            count_tokens_for_request(Some("sess-count-isolated"), &body),
-            expected
-        );
+        assert_eq!(count_tokens_for_request(Some("sess-count-isolated"), &body), expected);
     }
 
     #[test]
@@ -9080,6 +8734,7 @@ mod tests {
             provider: "cursor".into(),
             traffic: None,
             monitor: None,
+            managed_cursor: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders {
                 agent_id: Some("agent%2Fchild".into()),
                 parent_agent_id: Some("agent%2Fparent".into()),
@@ -9105,6 +8760,7 @@ mod tests {
             provider: "cursor".into(),
             traffic: None,
             monitor: None,
+            managed_cursor: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders::default(),
             hold_http_until_live_open: false,
         };
@@ -9117,6 +8773,7 @@ mod tests {
             provider: "cursor".into(),
             traffic: None,
             monitor: None,
+            managed_cursor: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders {
                 agent_id: Some("agent%2Fchild".into()),
                 parent_agent_id: Some("agent%2Fparent".into()),
@@ -9127,14 +8784,8 @@ mod tests {
 
         let parent_key = bridge_registry_key(&parent).expect("parent session key");
         let child_key = bridge_registry_key(&child).expect("nested session key");
-        assert_eq!(
-            parent_key,
-            live_run_key_for(live_run_identity("shared-session", &parent))
-        );
-        assert_eq!(
-            child_key,
-            live_run_key_for(live_run_identity("shared-session", &child))
-        );
+        assert_eq!(parent_key, live_run_key_for(live_run_identity("shared-session", &parent)));
+        assert_eq!(child_key, live_run_key_for(live_run_identity("shared-session", &child)));
         assert_ne!(
             parent_key, child_key,
             "nested agents sharing Claude's session header need separate bridge state"
@@ -9150,10 +8801,9 @@ mod tests {
         // Conversations are keyed by the live run key, exactly as the live
         // driver persists checkpoints for the parent slot.
         let parent_key = crate::providers::cursor::live::live_run_key(&session, None);
-        crate::providers::cursor::conversation::save_checkpoint(
-            &parent_key,
-            vec![0x0a, 0x02, 0x01, 0x02],
-        );
+        crate::providers::cursor::conversation::save_checkpoint(&parent_key, vec![
+            0x0a, 0x02, 0x01, 0x02,
+        ]);
         let nested = RequestContext {
             req_id: "req".into(),
             client_request_id: None,
@@ -9163,6 +8813,7 @@ mod tests {
             provider: "cursor".into(),
             traffic: None,
             monitor: None,
+            managed_cursor: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders {
                 agent_id: Some("agent%2Fchild".into()),
                 parent_agent_id: Some("agent%2Fparent".into()),
@@ -9185,6 +8836,7 @@ mod tests {
             provider: "cursor".into(),
             traffic: None,
             monitor: None,
+            managed_cursor: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders {
                 agent_id: None,
                 parent_agent_id: None,
@@ -9205,10 +8857,7 @@ mod tests {
         assert!(!live_path_eligible(true, true, false));
         assert_eq!(live_path_skip_reason(false, true, true), None);
         assert_eq!(live_path_skip_reason(true, false, true), Some("no_session"));
-        assert_eq!(
-            live_path_skip_reason(false, true, false),
-            Some("bidi_disabled")
-        );
+        assert_eq!(live_path_skip_reason(false, true, false), Some("bidi_disabled"));
         assert_ne!(
             live_path_skip_reason(false, true, true),
             Some("stream_false"),

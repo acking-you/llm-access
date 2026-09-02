@@ -494,13 +494,16 @@ impl ModerationGateState {
 }
 
 /// Outcome of the moderation gate for one request.
-pub(crate) enum ModerationDecision {
+pub enum ModerationDecision {
     /// Allow the request to proceed to upstream dispatch.
     Allow,
     /// Reject the request: the session is banned, either already or by a
     /// keyword hit this call just recorded. The caller returns its
     /// provider-specific rejection response.
-    Block { review_id: String },
+    Block {
+        /// Stable review id returned to the caller and stored with the ban.
+        review_id: String,
+    },
 }
 
 /// A keyword match that still requires semantic review. The durable ban is
@@ -520,7 +523,8 @@ pub(crate) enum ModerationScreening {
     Review(Box<ModerationReviewCandidate>),
 }
 
-pub(crate) fn moderation_blocked_message(review_id: &str) -> String {
+/// Build the common client-facing message for a moderation rejection.
+pub fn moderation_blocked_message(review_id: &str) -> String {
     format!("{MODERATION_BLOCKED_MESSAGE} Moderation review id: {review_id}.")
 }
 
@@ -555,17 +559,23 @@ pub(crate) fn enforce_existing_moderation_ban(
 
 /// Immutable request facts the gate needs to classify a request and, on a
 /// keyword hit, build the ban capture.
-pub(crate) struct ModerationRequest<'a> {
-    /// Provider family label ([`MODERATION_PROVIDER_KIRO`] / `_CODEX`).
+pub struct ModerationRequest<'a> {
+    /// Provider family label recorded with moderation evidence.
     pub provider: &'a str,
+    /// Authenticated key that owns this request.
     pub key: &'a AuthenticatedKey,
     /// Explicit client session id when the request carried a stable one; the
     /// gate falls back to a content-derived key otherwise.
     pub session_id: Option<&'a str>,
+    /// Public endpoint handling the request.
     pub endpoint: &'a str,
+    /// Requested model id.
     pub model: &'a str,
+    /// Inbound request headers; sensitive values are redacted before storage.
     pub headers: &'a HeaderMap,
+    /// Inbound JSON request bytes.
     pub body: &'a [u8],
+    /// Best-effort client address for moderation evidence.
     pub client_ip: &'a str,
 }
 
@@ -730,7 +740,7 @@ pub(crate) fn commit_reviewed_moderation_block(
 /// Keep this switch outside [`ModerationGate`]. The gate owns one global
 /// in-memory keyword/session snapshot, while the enablement bit belongs to the
 /// key route chosen for this request.
-pub(crate) fn enforce_key_moderation(
+pub fn enforce_key_moderation(
     moderation_enabled: bool,
     gate: &ModerationGate,
     request: ModerationRequest<'_>,

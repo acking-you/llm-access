@@ -1,20 +1,26 @@
 //! Long-lived Cursor Agent BiDi runs.
 //!
-//! A Claude Code tool turn spans two Anthropic HTTP requests, while Cursor keeps
-//! the model + exec loop on one `AgentService/Run` stream. This module owns that
-//! upstream stream between requests and sends native exec results back through
-//! the original request-body channel.
+//! A Claude Code tool turn spans two Anthropic HTTP requests, while Cursor
+//! keeps the model + exec loop on one `AgentService/Run` stream. This module
+//! owns that upstream stream between requests and sends native exec results
+//! back through the original request-body channel.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::convert::Infallible;
-use std::error::Error;
-use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    convert::Infallible,
+    error::Error,
+    future::Future,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
-use axum::body::Body;
-use axum::response::{IntoResponse, Response};
+use axum::{
+    body::Body,
+    response::{IntoResponse, Response},
+};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use http::StatusCode;
@@ -22,54 +28,54 @@ use prost::Message;
 use rand::Rng;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
+use super::{
+    client::{
+        CursorError, CursorHttpClient, build_resume_run_request,
+        build_run_request_with_continuation, continuation_binding_changed,
+        encode_client_heartbeat_frame, retry_after_header,
+    },
+    connect::{
+        ConnectEndError, ConnectFrame, ConnectFrameDecoder, FLAG_END, FLAG_GZIP,
+        anthropic_error_type_from_live_error, cursor_connect_error_is_missing_conversation_data,
+        cursor_connect_error_is_missing_image, decode_gzip_frame, encode_connect_frame,
+        parse_connect_error,
+    },
+    exec_results::{
+        CursorExecKind, PendingCursorExec, encode_control_close, encode_control_throw,
+        encode_exec_heartbeat, encode_tool_result_frames,
+    },
+    http1::{self, BidiAppendSession},
+    native_tools::{
+        MappedClaudeTool, accumulate_partial_args_text, adapt_client_tool_input,
+        adapt_native_task_to_spawn_subagent, adapt_tool_input_for_client,
+        advertised_name_fallbacks, map_ask_question_args, map_tool_call_started,
+        merge_partial_args_json, resolve_glob_client_name,
+    },
+    proto::{
+        self, AgentClientMessage, AskQuestionArgs, AskQuestionInteractionQuery,
+        AskQuestionInteractionResponse, AskQuestionRejected, AskQuestionResult, ClientHeartbeat,
+        CreatePlanRequestResponse, CreatePlanResult, CreatePlanSuccess, ExecClientMessage,
+        GetBlobResult, InteractionApproved, InteractionQuery, InteractionRejected,
+        InteractionResponse, InteractionUpdate, KvClientMessage, KvServerMessage,
+        MAX_TASK_DELTA_NEST, McpAuthRequestResponse, RequestContext, RequestContextResult,
+        RequestContextSuccess, SetBlobResult, SwitchModeRequestResponse, TurnEnded,
+        WebFetchRequestResponse, WebSearchRequestResponse,
+    },
+    request::{
+        CLAUDE_LOCAL_MCP_PROVIDER, CursorSelectedImage, claude_tool_names_equivalent,
+        cursor_mcp_wire_name, is_claude_local_mcp_spelling, is_claude_local_tool_name,
+        is_grok_build_subagent_lifecycle_tool, is_text_editor_tool_name,
+        is_xml_client_only_native_tool_name, normalize_grok_build_lifecycle_name,
+        preferred_text_editor_name, strip_mcp_provider_prefix,
+    },
+    response::{
+        CursorEosFilter, CursorStreamEvent, FilteredCursorText, normalize_cursor_text_delta,
+    },
+    sse::{CursorSseEncoder, EVENT_ERROR, EVENT_MESSAGE_DELTA, EVENT_PING, format_sse_event_bytes},
+    tool_bridge::tool_result_is_error,
+    tool_use_xml::{CursorToolUseXmlParser, RecoveredCursorEvent},
+};
 use crate::logging::create_logger;
-
-use super::client::{
-    CursorError, CursorHttpClient, build_resume_run_request, build_run_request_with_continuation,
-    continuation_binding_changed, encode_client_heartbeat_frame, retry_after_header,
-};
-use super::connect::{
-    ConnectEndError, ConnectFrame, ConnectFrameDecoder, FLAG_END, FLAG_GZIP,
-    anthropic_error_type_from_live_error, cursor_connect_error_is_missing_conversation_data,
-    cursor_connect_error_is_missing_image, decode_gzip_frame, encode_connect_frame,
-    parse_connect_error,
-};
-use super::exec_results::{
-    CursorExecKind, PendingCursorExec, encode_control_close, encode_control_throw,
-    encode_exec_heartbeat, encode_tool_result_frames,
-};
-use super::http1::{self, BidiAppendSession};
-use super::native_tools::{
-    MappedClaudeTool, accumulate_partial_args_text, adapt_client_tool_input,
-    adapt_native_task_to_spawn_subagent, adapt_tool_input_for_client, advertised_name_fallbacks,
-    map_ask_question_args, map_tool_call_started, merge_partial_args_json,
-    resolve_glob_client_name,
-};
-use super::proto::{
-    self, AgentClientMessage, AskQuestionArgs, AskQuestionInteractionQuery,
-    AskQuestionInteractionResponse, AskQuestionRejected, AskQuestionResult, ClientHeartbeat,
-    CreatePlanRequestResponse, CreatePlanResult, CreatePlanSuccess, ExecClientMessage,
-    GetBlobResult, InteractionApproved, InteractionQuery, InteractionRejected, InteractionResponse,
-    InteractionUpdate, KvClientMessage, KvServerMessage, MAX_TASK_DELTA_NEST,
-    McpAuthRequestResponse, RequestContext, RequestContextResult, RequestContextSuccess,
-    SetBlobResult, SwitchModeRequestResponse, TurnEnded, WebFetchRequestResponse,
-    WebSearchRequestResponse,
-};
-use super::request::{
-    CLAUDE_LOCAL_MCP_PROVIDER, CursorSelectedImage, claude_tool_names_equivalent,
-    cursor_mcp_wire_name, is_claude_local_mcp_spelling, is_claude_local_tool_name,
-    is_grok_build_subagent_lifecycle_tool, is_text_editor_tool_name,
-    is_xml_client_only_native_tool_name, normalize_grok_build_lifecycle_name,
-    preferred_text_editor_name, strip_mcp_provider_prefix,
-};
-use super::response::{
-    CursorEosFilter, CursorStreamEvent, FilteredCursorText, normalize_cursor_text_delta,
-};
-use super::sse::{
-    CursorSseEncoder, EVENT_ERROR, EVENT_MESSAGE_DELTA, EVENT_PING, format_sse_event_bytes,
-};
-use super::tool_bridge::tool_result_is_error;
-use super::tool_use_xml::{CursorToolUseXmlParser, RecoveredCursorEvent};
 
 /// Outbound client messages: BiDi request body stream, or HTTP/1 BidiAppend.
 #[derive(Clone)]
@@ -111,10 +117,7 @@ pub(crate) fn ambiguous_http1_append_error(error: CursorError, operation: &str) 
     } = error;
     CursorError::new(
         status,
-        format!(
-            "Cursor BidiAppend {operation} failed; acceptance is ambiguous: {}",
-            message
-        ),
+        format!("Cursor BidiAppend {operation} failed; acceptance is ambiguous: {}", message),
         detail,
     )
     .with_retry_after(retry_after)
@@ -161,7 +164,7 @@ impl ClientOutbound {
                         Ok(Ok(())) => return Ok(()),
                         Ok(Err(_)) => {
                             return Err(CursorError::internal("Cursor BiDi request stream closed"));
-                        }
+                        },
                         // Tokio's bounded-channel send is cancellation-safe:
                         // if this times out, the frame was not queued and may
                         // be retried without duplicating an upstream message.
@@ -171,17 +174,17 @@ impl ClientOutbound {
                             if !delay.is_zero() {
                                 tokio::time::sleep(delay).await;
                             }
-                        }
+                        },
                         Err(_) => {
                             return Err(CursorError::new(
                                 504,
                                 "Cursor BiDi request stream send timed out",
                                 None,
                             ));
-                        }
+                        },
                     }
                 }
-            }
+            },
             Self::Http1(session) => {
                 match tokio::time::timeout(attempt_timeout, session.append_connect_or_raw(&frame))
                     .await
@@ -196,14 +199,15 @@ impl ClientOutbound {
                         None,
                     )),
                 }
-            }
+            },
         }
     }
 
     /// Best-effort send for keepalives — never block the BiDi read loop.
     /// Full queues drop this heartbeat tick; the next interval still fires.
-    /// HTTP/1 BidiAppend is spawned so a slow append cannot stall upstream reads
-    /// (CLI's duplex heartbeats never serialize behind unary append RTTs).
+    /// HTTP/1 BidiAppend is spawned so a slow append cannot stall upstream
+    /// reads (CLI's duplex heartbeats never serialize behind unary append
+    /// RTTs).
     fn try_send_heartbeat_frame(&self, frame: Bytes) -> bool {
         match self {
             Self::Bidi(tx) => matches!(tx.try_send(Ok(frame)), Ok(())),
@@ -213,7 +217,7 @@ impl ClientOutbound {
                     let _ = session.append_connect_or_raw(&frame).await;
                 });
                 true
-            }
+            },
         }
     }
 }
@@ -298,11 +302,9 @@ impl<'a> LiveRunIdentity<'a> {
 /// collide with a parent key or with each other.
 pub fn live_run_key(session_id: &str, agent_id: Option<&str>) -> String {
     match agent_id.map(str::trim).filter(|id| !id.is_empty()) {
-        Some(agent) => format!(
-            "{AGENT_RUN_PREFIX}{}:{session_id}{}:{agent}",
-            session_id.len(),
-            agent.len()
-        ),
+        Some(agent) => {
+            format!("{AGENT_RUN_PREFIX}{}:{session_id}{}:{agent}", session_id.len(), agent.len())
+        },
         None => format!("{PARENT_RUN_PREFIX}{}:{session_id}", session_id.len()),
     }
 }
@@ -443,10 +445,8 @@ impl ResumeAdmission {
     }
 
     fn set_deadline(&self, deadline: Instant) {
-        self.packed.store(
-            Self::pack(Self::ticks_at(deadline), RESUME_ADMISSION_IDLE),
-            Ordering::Release,
-        );
+        self.packed
+            .store(Self::pack(Self::ticks_at(deadline), RESUME_ADMISSION_IDLE), Ordering::Release);
     }
 
     fn try_admit(&self, now: Instant) -> Result<(), ResumeAdmissionError> {
@@ -457,7 +457,7 @@ impl ResumeAdmission {
             match state {
                 RESUME_ADMISSION_IN_FLIGHT => return Err(ResumeAdmissionError::InFlight),
                 RESUME_ADMISSION_EXPIRED => return Err(ResumeAdmissionError::Expired),
-                RESUME_ADMISSION_IDLE => {}
+                RESUME_ADMISSION_IDLE => {},
                 _ => return Err(ResumeAdmissionError::Expired),
             }
             if deadline != 0 && now_ticks >= deadline {
@@ -472,7 +472,7 @@ impl ResumeAdmission {
                     Err(actual) => {
                         current = actual;
                         continue;
-                    }
+                    },
                 }
             }
             let admitted = Self::pack(deadline, RESUME_ADMISSION_IN_FLIGHT);
@@ -631,10 +631,7 @@ impl SegmentReplayLog {
     /// The recorded segment reached the Anthropic terminal `End`, i.e. it is a
     /// complete, deliverable response on its own.
     fn ends_with_turn_end(&self) -> bool {
-        matches!(
-            self.events.last(),
-            Some(LiveRunEvent::Cursor(CursorStreamEvent::End))
-        )
+        matches!(self.events.last(), Some(LiveRunEvent::Cursor(CursorStreamEvent::End)))
     }
 
     /// A Claude-local tool handoff deliberately closes the current Anthropic
@@ -659,7 +656,12 @@ fn segment_replay_event_cost(event: &LiveRunEvent) -> usize {
     const EVENT_OVERHEAD: usize = 64;
     match event {
         LiveRunEvent::Cursor(
-            CursorStreamEvent::TextDelta { text } | CursorStreamEvent::ThinkingDelta { text },
+            CursorStreamEvent::TextDelta {
+                text,
+            }
+            | CursorStreamEvent::ThinkingDelta {
+                text,
+            },
         ) => EVENT_OVERHEAD + text.len(),
         LiveRunEvent::NativeToolBatch(tools) => tools
             .iter()
@@ -831,7 +833,8 @@ impl CursorLiveRunHandle {
             Some(message) => Err(CursorError::new(
                 409,
                 format!(
-                    "Cursor live run ended in an ambiguous upstream state; replacement blocked: {message}"
+                    "Cursor live run ended in an ambiguous upstream state; replacement blocked: \
+                     {message}"
                 ),
                 None,
             )),
@@ -998,7 +1001,8 @@ impl CursorLiveRunHandle {
                 Ordering::Acquire,
             ) {
                 Ok(_) => Err(resume_dispatch_retryable_error(
-                    "Cursor live resume dispatch timed out before driver acceptance; retry this tool result",
+                    "Cursor live resume dispatch timed out before driver acceptance; retry this \
+                     tool result",
                 )),
                 Err(RESUME_DISPATCH_STARTED) => dispatch.await,
                 Err(_) => Err(resume_dispatch_retryable_error(
@@ -1010,7 +1014,9 @@ impl CursorLiveRunHandle {
 
     pub fn cancel(&self) {
         self.cancel_requested.store(true, Ordering::Release);
-        let _ = self.command_tx.try_send(RunCommand::Cancel { ack: None });
+        let _ = self.command_tx.try_send(RunCommand::Cancel {
+            ack: None,
+        });
     }
 
     /// Deliver cancellation and wait until the old driver has dropped its
@@ -1025,7 +1031,9 @@ impl CursorLiveRunHandle {
             Duration::from_secs(env_u64("CCP_CURSOR_CANCEL_WAIT_SECS", 10)),
             async {
                 self.command_tx
-                    .send(RunCommand::Cancel { ack: Some(ack) })
+                    .send(RunCommand::Cancel {
+                        ack: Some(ack),
+                    })
                     .await
                     .map_err(|_| "cancellation channel closed")?;
                 ready
@@ -1037,11 +1045,9 @@ impl CursorLiveRunHandle {
         {
             Ok(Ok(())) => self.ensure_replacement_is_safe(),
             Ok(Err(_)) if self.is_completed() => self.ensure_replacement_is_safe(),
-            Ok(Err(reason)) => Err(CursorError::new(
-                409,
-                format!("Cursor live run {reason}"),
-                None,
-            )),
+            Ok(Err(reason)) => {
+                Err(CursorError::new(409, format!("Cursor live run {reason}"), None))
+            },
             Err(_) => Err(CursorError::new(
                 409,
                 "Cursor live run cancellation timed out before replacement",
@@ -1066,14 +1072,10 @@ fn validate_tool_result_batch(
     let mut supplied = HashSet::with_capacity(tool_results.len());
     for (tool_use_id, _) in tool_results {
         if !expected.contains(tool_use_id.as_str()) {
-            return Err(format!(
-                "Cursor tool result id {tool_use_id} is not pending"
-            ));
+            return Err(format!("Cursor tool result id {tool_use_id} is not pending"));
         }
         if !supplied.insert(tool_use_id.as_str()) {
-            return Err(format!(
-                "Cursor tool result id {tool_use_id} was supplied more than once"
-            ));
+            return Err(format!("Cursor tool result id {tool_use_id} was supplied more than once"));
         }
     }
 
@@ -1109,7 +1111,9 @@ fn encode_tool_result_batch(
         // lookup by parent id: parallel PiEdit calls in one batch must not
         // inherit one another's continuation errors.
         let result = match &current.kind {
-            CursorExecKind::PiEdit { .. } => pending
+            CursorExecKind::PiEdit {
+                ..
+            } => pending
                 .iter()
                 .filter(|exec| {
                     matches!(
@@ -1407,7 +1411,8 @@ impl PendingExecState {
     }
 
     /// Close unexposed native execs before ResumeAction. Claude-owed `awaiting`
-    /// tools stay queued so their `tool_result` can be written on the new stream.
+    /// tools stay queued so their `tool_result` can be written on the new
+    /// stream.
     fn drain_collecting_natives(&mut self) -> Vec<PendingCursorExec> {
         let mut natives = Vec::new();
         let mut keep = Vec::new();
@@ -1450,10 +1455,11 @@ struct LogicalToolTracker {
     oldest_since: Option<Instant>,
     /// Aggregated `partial_tool_call.args_text_delta` keyed by call_id.
     partial_args: HashMap<String, String>,
-    /// Pi Edit calls are announced on `ToolCallStarted.tool_call.pi_edit_tool_call`
-    /// (field 63) before the filesystem exec envelope (field 47).  Most Cursor
-    /// versions send both.  A few versions only send field 63, however; keep
-    /// the started call here until a matching exec arrives, then expose it as a
+    /// Pi Edit calls are announced on
+    /// `ToolCallStarted.tool_call.pi_edit_tool_call` (field 63) before the
+    /// filesystem exec envelope (field 47).  Most Cursor versions send
+    /// both.  A few versions only send field 63, however; keep the started
+    /// call here until a matching exec arrives, then expose it as a
     /// client-local text-editor call at the turn boundary.  This avoids both
     /// the historical "Edit unavailable" drop and duplicate tool_use blocks
     /// when field 47 does arrive later.
@@ -1745,7 +1751,11 @@ impl LogicalToolTracker {
     /// editor must not create a second Anthropic `tool_use`; the caller sends a
     /// synthetic result back to Cursor instead.
     fn resolve_pi_edit_fallback(&mut self, exec: &PendingCursorExec) -> PiEditResolution {
-        let CursorExecKind::PiEdit { path, edits } = &exec.kind else {
+        let CursorExecKind::PiEdit {
+            path,
+            edits,
+        } = &exec.kind
+        else {
             return PiEditResolution::NotPiEdit;
         };
         let exec_id = exec.exec_id.as_deref().unwrap_or_default();
@@ -2172,10 +2182,11 @@ enum LiveRunEntry {
         fingerprint: u64,
     },
     /// The previous Run completed successfully. Identical request retries must
-    /// not start a second Run before the client could have observed `message_end`.
-    /// `replay` retains the final downstream segment so an identical retry whose
-    /// client never received the response gets the original events replayed
-    /// (exactly-once delivery) instead of a busy/ambiguous stall until `until`.
+    /// not start a second Run before the client could have observed
+    /// `message_end`. `replay` retains the final downstream segment so an
+    /// identical retry whose client never received the response gets the
+    /// original events replayed (exactly-once delivery) instead of a
+    /// busy/ambiguous stall until `until`.
     Succeeded {
         run_id: String,
         fingerprint: u64,
@@ -2363,13 +2374,10 @@ impl LiveRunReservation {
                     if reservation_id == &self.reservation_id
             );
             if owns_reservation {
-                runs.insert_key(
-                    self.session_id.clone(),
-                    LiveRunEntry::Ambiguous {
-                        until,
-                        fingerprint: self.operation_fingerprint,
-                    },
-                );
+                runs.insert_key(self.session_id.clone(), LiveRunEntry::Ambiguous {
+                    until,
+                    fingerprint: self.operation_fingerprint,
+                });
                 Some(self.session_id.clone())
             } else {
                 None
@@ -2388,10 +2396,11 @@ impl LiveRunReservation {
 }
 
 impl LiveRunReservation {
-    /// Atomically replace this reservation with the live handle. If Starting was
-    /// removed (cancel) but the slot is vacant, adopt it so the accepted Run is
-    /// not dropped and then replaced by a second `start_live`. Occupied slots
-    /// return the handle so the caller can cancel without opening another Run.
+    /// Atomically replace this reservation with the live handle. If Starting
+    /// was removed (cancel) but the slot is vacant, adopt it so the
+    /// accepted Run is not dropped and then replaced by a second
+    /// `start_live`. Occupied slots return the handle so the caller can
+    /// cancel without opening another Run.
     pub fn insert(
         mut self,
         handle: Arc<CursorLiveRunHandle>,
@@ -2416,9 +2425,9 @@ impl LiveRunReservation {
             let mut runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
             LiveRunRegistry::prune_finished(&mut runs);
             match runs.runs.get(&self.session_id) {
-                Some(LiveRunEntry::Starting { reservation_id, .. }) => {
-                    reservation_id == &self.reservation_id
-                }
+                Some(LiveRunEntry::Starting {
+                    reservation_id, ..
+                }) => reservation_id == &self.reservation_id,
                 None => true,
                 Some(_) => false,
             }
@@ -2428,7 +2437,8 @@ impl LiveRunReservation {
                 &self.session_id,
                 self.operation_fingerprint,
                 self.durable_owner_token(),
-                "Cursor live Run opened after its reservation owner changed; completion is ambiguous",
+                "Cursor live Run opened after its reservation owner changed; completion is \
+                 ambiguous",
             );
             self.committed = true;
             return Err(handle);
@@ -2449,7 +2459,8 @@ impl LiveRunReservation {
             store_terminal_error(
                 &handle.terminal_error,
                 &format!(
-                    "Cursor Run opened but durable ownership transfer failed; completion is ambiguous: {reason}"
+                    "Cursor Run opened but durable ownership transfer failed; completion is \
+                     ambiguous: {reason}"
                 ),
             );
             persist_ambiguous_operation(
@@ -2464,9 +2475,9 @@ impl LiveRunReservation {
 
         let mut runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
         let still_allows_publication = match runs.runs.get(&self.session_id) {
-            Some(LiveRunEntry::Starting { reservation_id, .. }) => {
-                reservation_id == &self.reservation_id
-            }
+            Some(LiveRunEntry::Starting {
+                reservation_id, ..
+            }) => reservation_id == &self.reservation_id,
             None => true,
             Some(_) => false,
         };
@@ -2481,10 +2492,7 @@ impl LiveRunReservation {
             self.committed = true;
             return Err(handle);
         }
-        runs.insert_key(
-            self.session_id.clone(),
-            LiveRunEntry::Running(Arc::clone(&handle)),
-        );
+        runs.insert_key(self.session_id.clone(), LiveRunEntry::Running(Arc::clone(&handle)));
         self.committed = true;
         drop(runs);
 
@@ -2513,13 +2521,10 @@ impl Drop for LiveRunReservation {
                     if reservation_id == &self.reservation_id
             );
             if owns_reservation && seal {
-                runs.insert_key(
-                    self.session_id.clone(),
-                    LiveRunEntry::Ambiguous {
-                        until: Instant::now() + LIVE_AMBIGUOUS_OPEN_TTL,
-                        fingerprint: self.operation_fingerprint,
-                    },
-                );
+                runs.insert_key(self.session_id.clone(), LiveRunEntry::Ambiguous {
+                    until: Instant::now() + LIVE_AMBIGUOUS_OPEN_TTL,
+                    fingerprint: self.operation_fingerprint,
+                });
                 (Some(self.session_id.clone()), false)
             } else if owns_reservation {
                 runs.remove_key(&self.session_id);
@@ -2533,7 +2538,8 @@ impl Drop for LiveRunReservation {
                 &key,
                 self.operation_fingerprint,
                 self.durable_owner_token(),
-                "Cursor live request owner was dropped after upstream dispatch; completion is ambiguous",
+                "Cursor live request owner was dropped after upstream dispatch; completion is \
+                 ambiguous",
             );
         } else if clear_marker {
             clear_durable_operation(
@@ -2565,10 +2571,7 @@ pub enum LiveConflictAction {
 }
 
 pub enum LiveReplacementClaim {
-    Reserved {
-        reservation: LiveRunReservation,
-        superseded: Option<Arc<CursorLiveRunHandle>>,
-    },
+    Reserved { reservation: LiveRunReservation, superseded: Option<Arc<CursorLiveRunHandle>> },
     Conflict,
 }
 
@@ -2625,7 +2628,9 @@ impl LiveRunRegistry {
             Unfingerprinted,
         }
         let succeeded = match runs.runs.get(&key) {
-            Some(LiveRunEntry::Starting { .. }) => return LiveSlotClaim::Starting,
+            Some(LiveRunEntry::Starting {
+                ..
+            }) => return LiveSlotClaim::Starting,
             Some(LiveRunEntry::Ambiguous {
                 until,
                 fingerprint: stored,
@@ -2641,7 +2646,7 @@ impl LiveRunRegistry {
                     Some(reservation) => LiveSlotClaim::Reserved(reservation),
                     None => LiveSlotClaim::Running,
                 };
-            }
+            },
             Some(LiveRunEntry::Succeeded {
                 until,
                 fingerprint: stored,
@@ -2658,16 +2663,16 @@ impl LiveRunRegistry {
                 } else {
                     SucceededClaim::NewOperation
                 }
-            }
+            },
             Some(LiveRunEntry::Running(handle)) if !handle.is_completed() => {
                 return LiveSlotClaim::Running;
-            }
+            },
             _ => {
                 return match Self::reserve_key(&mut runs, key) {
                     Some(reservation) => LiveSlotClaim::Reserved(reservation),
                     None => LiveSlotClaim::Running,
                 };
-            }
+            },
         };
         match succeeded {
             SucceededClaim::Replay(replay) => LiveSlotClaim::CompletedReplay(replay),
@@ -2683,7 +2688,7 @@ impl LiveRunRegistry {
                     Some(reservation) => LiveSlotClaim::Reserved(reservation),
                     None => LiveSlotClaim::Running,
                 }
-            }
+            },
             // Fingerprint-less callers (tests / legacy) keep the conservative
             // duplicate-refusal classification.
             SucceededClaim::Unfingerprinted => LiveSlotClaim::Ambiguous,
@@ -2719,9 +2724,15 @@ impl LiveRunRegistry {
         Self::prune_finished(&mut runs);
         match runs.runs.get(&key) {
             Some(
-                LiveRunEntry::Starting { .. }
-                | LiveRunEntry::Ambiguous { .. }
-                | LiveRunEntry::Succeeded { .. }
+                LiveRunEntry::Starting {
+                    ..
+                }
+                | LiveRunEntry::Ambiguous {
+                    ..
+                }
+                | LiveRunEntry::Succeeded {
+                    ..
+                }
                 | LiveRunEntry::Running(_),
             ) => LiveConflictAction::Http409,
             None => LiveConflictAction::SlotFree,
@@ -2788,14 +2799,16 @@ impl LiveRunRegistry {
                             reservation,
                             superseded: Some(handle),
                         }
-                    }
+                    },
                     None => {
                         runs.insert_key(key, LiveRunEntry::Running(handle));
                         LiveReplacementClaim::Conflict
-                    }
+                    },
                 }
-            }
-            Some(LiveRunEntry::Succeeded { run_id, .. }) if run_id == expected_run_id => {
+            },
+            Some(LiveRunEntry::Succeeded {
+                run_id, ..
+            }) if run_id == expected_run_id => {
                 runs.remove_key(&key);
                 match Self::reserve_key(&mut runs, key) {
                     Some(reservation) => LiveReplacementClaim::Reserved {
@@ -2804,13 +2817,21 @@ impl LiveRunRegistry {
                     },
                     None => LiveReplacementClaim::Conflict,
                 }
-            }
-            Some(LiveRunEntry::Succeeded { .. } | LiveRunEntry::Ambiguous { .. }) => {
-                LiveReplacementClaim::Conflict
-            }
-            Some(LiveRunEntry::Starting { .. } | LiveRunEntry::Running(_)) => {
-                LiveReplacementClaim::Conflict
-            }
+            },
+            Some(
+                LiveRunEntry::Succeeded {
+                    ..
+                }
+                | LiveRunEntry::Ambiguous {
+                    ..
+                },
+            ) => LiveReplacementClaim::Conflict,
+            Some(
+                LiveRunEntry::Starting {
+                    ..
+                }
+                | LiveRunEntry::Running(_),
+            ) => LiveReplacementClaim::Conflict,
             None => match Self::reserve_key(&mut runs, key) {
                 Some(reservation) => LiveReplacementClaim::Reserved {
                     reservation,
@@ -2833,10 +2854,17 @@ impl LiveRunRegistry {
         Self::prune_finished(&mut runs);
         match runs.runs.get(&key) {
             Some(LiveRunEntry::Running(_)) => LiveReplacementClaim::Conflict,
-            Some(LiveRunEntry::Starting { .. }) => LiveReplacementClaim::Conflict,
-            Some(LiveRunEntry::Succeeded { .. } | LiveRunEntry::Ambiguous { .. }) => {
-                LiveReplacementClaim::Conflict
-            }
+            Some(LiveRunEntry::Starting {
+                ..
+            }) => LiveReplacementClaim::Conflict,
+            Some(
+                LiveRunEntry::Succeeded {
+                    ..
+                }
+                | LiveRunEntry::Ambiguous {
+                    ..
+                },
+            ) => LiveReplacementClaim::Conflict,
             None => match Self::reserve_key(&mut runs, key) {
                 Some(reservation) => LiveReplacementClaim::Reserved {
                     reservation,
@@ -2875,7 +2903,7 @@ pub(crate) fn finish_replacement_after_cancel(
             reservation.reset_durable_owner_token();
             reservation.disarm_on_drop();
             Ok(reservation)
-        }
+        },
         Err(error) => {
             // `claim_replacement_for_run` creates a fresh reservation whose
             // fingerprint is still unpublished. If cancellation itself is
@@ -2893,7 +2921,7 @@ pub(crate) fn finish_replacement_after_cancel(
             );
             reservation.seal_ambiguous(Instant::now() + LIVE_AMBIGUOUS_OPEN_TTL);
             Err(error)
-        }
+        },
     }
 }
 
@@ -2904,13 +2932,10 @@ impl LiveRunRegistry {
         }
         let reservation_id = uuid::Uuid::new_v4().to_string();
         let (cancel, _) = watch::channel(false);
-        runs.insert_key(
-            key.clone(),
-            LiveRunEntry::Starting {
-                reservation_id: reservation_id.clone(),
-                cancel: cancel.clone(),
-            },
-        );
+        runs.insert_key(key.clone(), LiveRunEntry::Starting {
+            reservation_id: reservation_id.clone(),
+            cancel: cancel.clone(),
+        });
         Some(LiveRunReservation {
             session_id: key,
             reservation_id: reservation_id.clone(),
@@ -2924,9 +2949,15 @@ impl LiveRunRegistry {
 
     fn key_occupied(runs: &LiveRunMap, key: &str) -> bool {
         match runs.runs.get(key) {
-            Some(LiveRunEntry::Starting { .. }) => true,
-            Some(LiveRunEntry::Ambiguous { until, .. }) if Instant::now() < *until => true,
-            Some(LiveRunEntry::Succeeded { until, .. }) if Instant::now() < *until => true,
+            Some(LiveRunEntry::Starting {
+                ..
+            }) => true,
+            Some(LiveRunEntry::Ambiguous {
+                until, ..
+            }) if Instant::now() < *until => true,
+            Some(LiveRunEntry::Succeeded {
+                until, ..
+            }) if Instant::now() < *until => true,
             Some(LiveRunEntry::Running(handle)) if !handle.is_completed() => true,
             _ => false,
         }
@@ -2981,12 +3012,22 @@ impl LiveRunRegistry {
                 );
                 handle.cancel();
                 true
-            }
-            Some(LiveRunEntry::Starting { cancel, .. }) => {
+            },
+            Some(LiveRunEntry::Starting {
+                cancel, ..
+            }) => {
                 let _ = cancel.send_replace(true);
                 true
-            }
-            Some(LiveRunEntry::Ambiguous { .. } | LiveRunEntry::Succeeded { .. }) | None => false,
+            },
+            Some(
+                LiveRunEntry::Ambiguous {
+                    ..
+                }
+                | LiveRunEntry::Succeeded {
+                    ..
+                },
+            )
+            | None => false,
         }
     }
 
@@ -3024,11 +3065,12 @@ impl LiveRunRegistry {
                 mark_cancelled_operation(
                     &key,
                     &handle,
-                    "Cursor live run cancellation requested for a stale generation; completion is ambiguous",
+                    "Cursor live run cancellation requested for a stale generation; completion is \
+                     ambiguous",
                 );
                 handle.cancel();
                 true
-            }
+            },
             // The lock-protected match above makes this unreachable in normal
             // operation; keep a conservative fallback if the entry changed
             // during a future registry refactor.
@@ -3036,13 +3078,14 @@ impl LiveRunRegistry {
                 let mut runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
                 runs.insert_key(key, other);
                 false
-            }
+            },
             None => false,
         }
     }
 
     /// Cancel a Running occupant only. Starting and Ambiguous slots stay put so
-    /// a Conflict retry cannot abort an in-flight `.send()` and start another Run.
+    /// a Conflict retry cannot abort an in-flight `.send()` and start another
+    /// Run.
     pub fn cancel_running_only(session_id: &str, agent_id: Option<&str>) -> bool {
         let key = live_run_key(session_id, agent_id);
         let handle = {
@@ -3053,7 +3096,7 @@ impl LiveRunRegistry {
                     let handle = Arc::clone(handle);
                     runs.remove_key(&key);
                     Some(handle)
-                }
+                },
                 _ => None,
             }
         };
@@ -3082,15 +3125,21 @@ impl LiveRunRegistry {
         let mut runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_finished(&mut runs);
         match runs.runs.get(&key) {
-            Some(LiveRunEntry::Starting { .. })
-            | Some(LiveRunEntry::Ambiguous { .. })
-            | Some(LiveRunEntry::Succeeded { .. }) => {
+            Some(LiveRunEntry::Starting {
+                ..
+            })
+            | Some(LiveRunEntry::Ambiguous {
+                ..
+            })
+            | Some(LiveRunEntry::Succeeded {
+                ..
+            }) => {
                 return None;
-            }
-            Some(LiveRunEntry::Running(handle)) if !handle.is_completed() => {}
+            },
+            Some(LiveRunEntry::Running(handle)) if !handle.is_completed() => {},
             Some(LiveRunEntry::Running(_)) | None => {
                 return Self::reserve_key(&mut runs, key);
-            }
+            },
         }
         let Some(LiveRunEntry::Running(handle)) = runs.remove_key(&key) else {
             return Self::reserve_key(&mut runs, key);
@@ -3134,7 +3183,7 @@ impl LiveRunRegistry {
                     && !handle.has_terminal_error() =>
             {
                 Some(Arc::clone(handle))
-            }
+            },
             _ => None,
         }
     }
@@ -3166,7 +3215,7 @@ impl LiveRunRegistry {
         match runs.runs.get(&key) {
             Some(LiveRunEntry::Running(handle)) if handle.is_replaceable_for_fresh_request() => {
                 Some(handle.run_id().to_string())
-            }
+            },
             _ => None,
         }
     }
@@ -3190,7 +3239,7 @@ impl LiveRunRegistry {
                     && handle.is_replaceable_for_fresh_request() =>
             {
                 Some(Arc::clone(handle))
-            }
+            },
             _ => None,
         }
     }
@@ -3247,12 +3296,8 @@ impl LiveRunRegistry {
                             .then(|| live_control_close_message(true).to_string())
                     })
                 });
-                (
-                    error,
-                    handle.request_fingerprint(),
-                    handle.run_id().to_string(),
-                )
-            }
+                (error, handle.request_fingerprint(), handle.run_id().to_string())
+            },
             _ => (None, 0, String::new()),
         };
         if let Some(error) = error {
@@ -3274,13 +3319,10 @@ impl LiveRunRegistry {
                 return LiveRunProbe::Free;
             }
             if terminal_error_is_ambiguous_accept(&error) {
-                runs.insert_key(
-                    key.clone(),
-                    LiveRunEntry::Ambiguous {
-                        until: Instant::now() + LIVE_AMBIGUOUS_OPEN_TTL,
-                        fingerprint: sealed_fingerprint,
-                    },
-                );
+                runs.insert_key(key.clone(), LiveRunEntry::Ambiguous {
+                    until: Instant::now() + LIVE_AMBIGUOUS_OPEN_TTL,
+                    fingerprint: sealed_fingerprint,
+                });
                 drop(runs);
                 persist_ambiguous_operation(&key, sealed_fingerprint, &owner_token, &error);
             } else {
@@ -3291,9 +3333,15 @@ impl LiveRunRegistry {
         }
         match runs.runs.get(&key) {
             Some(
-                LiveRunEntry::Starting { .. }
-                | LiveRunEntry::Ambiguous { .. }
-                | LiveRunEntry::Succeeded { .. }
+                LiveRunEntry::Starting {
+                    ..
+                }
+                | LiveRunEntry::Ambiguous {
+                    ..
+                }
+                | LiveRunEntry::Succeeded {
+                    ..
+                }
                 | LiveRunEntry::Running(_),
             ) => LiveRunProbe::Occupied,
             None => LiveRunProbe::Free,
@@ -3301,7 +3349,8 @@ impl LiveRunRegistry {
     }
 
     /// True while this slot is reserved but the first `Run` has not been
-    /// inserted yet. Concurrent POSTs must wait or 409 — not start a second Run.
+    /// inserted yet. Concurrent POSTs must wait or 409 — not start a second
+    /// Run.
     pub fn is_starting_run(session_id: &str, agent_id: Option<&str>) -> bool {
         let key = live_run_key(session_id, agent_id);
         let mut runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3374,10 +3423,16 @@ impl LiveRunRegistry {
                     handle.request_fingerprint(),
                     handle.run_id().to_string(),
                 )
-            }
-            Some(LiveRunEntry::Starting { .. })
-            | Some(LiveRunEntry::Ambiguous { .. })
-            | Some(LiveRunEntry::Succeeded { .. })
+            },
+            Some(LiveRunEntry::Starting {
+                ..
+            })
+            | Some(LiveRunEntry::Ambiguous {
+                ..
+            })
+            | Some(LiveRunEntry::Succeeded {
+                ..
+            })
             | None => (None, 0, String::new()),
             Some(LiveRunEntry::Running(_)) => (None, 0, String::new()),
         };
@@ -3389,13 +3444,10 @@ impl LiveRunRegistry {
                 .as_deref()
                 .is_some_and(terminal_error_is_ambiguous_accept)
             {
-                runs.insert_key(
-                    key,
-                    LiveRunEntry::Ambiguous {
-                        until: Instant::now() + LIVE_AMBIGUOUS_OPEN_TTL,
-                        fingerprint,
-                    },
-                );
+                runs.insert_key(key, LiveRunEntry::Ambiguous {
+                    until: Instant::now() + LIVE_AMBIGUOUS_OPEN_TTL,
+                    fingerprint,
+                });
             } else {
                 runs.remove_key(&key);
             }
@@ -3416,16 +3468,26 @@ impl LiveRunRegistry {
             .runs
             .iter()
             .filter_map(|(key, entry)| match entry {
-                LiveRunEntry::Starting { .. } => None,
-                LiveRunEntry::Ambiguous { until, .. } if Instant::now() < *until => None,
-                LiveRunEntry::Ambiguous { .. } => Some(key.clone()),
-                LiveRunEntry::Succeeded { until, .. } if Instant::now() < *until => None,
-                LiveRunEntry::Succeeded { .. } => Some(key.clone()),
+                LiveRunEntry::Starting {
+                    ..
+                } => None,
+                LiveRunEntry::Ambiguous {
+                    until, ..
+                } if Instant::now() < *until => None,
+                LiveRunEntry::Ambiguous {
+                    ..
+                } => Some(key.clone()),
+                LiveRunEntry::Succeeded {
+                    until, ..
+                } if Instant::now() < *until => None,
+                LiveRunEntry::Succeeded {
+                    ..
+                } => Some(key.clone()),
                 LiveRunEntry::Running(handle)
                     if !handle.is_completed() || handle.has_terminal_error() =>
                 {
                     None
-                }
+                },
                 LiveRunEntry::Running(_) => Some(key.clone()),
             })
             .collect();
@@ -3468,7 +3530,8 @@ impl LiveRunRegistry {
                 Ok(true) => unreachable!(),
             };
             let message = format!(
-                "Cursor operation completion could not be durably recorded; completion is ambiguous: {error}"
+                "Cursor operation completion could not be durably recorded; completion is \
+                 ambiguous: {error}"
             );
             store_terminal_error(&handle.terminal_error, &message);
             persist_ambiguous_operation(&key, fingerprint, run_id, &message);
@@ -3487,15 +3550,12 @@ impl LiveRunRegistry {
             // No-replay entries are tiny; NEW operations release them
             // atomically on claim.
             let ttl = LIVE_SUCCEEDED_REPLAY_TTL;
-            runs.insert_key(
-                key,
-                LiveRunEntry::Succeeded {
-                    run_id: run_id.to_string(),
-                    fingerprint,
-                    until: Instant::now() + ttl,
-                    replay,
-                },
-            );
+            runs.insert_key(key, LiveRunEntry::Succeeded {
+                run_id: run_id.to_string(),
+                fingerprint,
+                until: Instant::now() + ttl,
+                replay,
+            });
             Self::enforce_replay_budget(&mut runs);
         }
     }
@@ -3525,7 +3585,10 @@ impl LiveRunRegistry {
         bearing.sort_by_key(|(_, until)| *until);
         let excess = bearing.len() - LIVE_REPLAY_MAX_ENTRIES;
         for (key, _) in bearing.into_iter().take(excess) {
-            if let Some(LiveRunEntry::Succeeded { replay, .. }) = runs.runs.get_mut(&key) {
+            if let Some(LiveRunEntry::Succeeded {
+                replay, ..
+            }) = runs.runs.get_mut(&key)
+            {
                 *replay = None;
             }
         }
@@ -3544,11 +3607,13 @@ impl LiveRunRegistry {
                 fingerprint: stored,
                 until,
                 ..
-            }) if Instant::now() < *until && *stored == fingerprint => {}
-            Some(LiveRunEntry::Succeeded { .. }) => {
+            }) if Instant::now() < *until && *stored == fingerprint => {},
+            Some(LiveRunEntry::Succeeded {
+                ..
+            }) => {
                 runs.remove_key(&key);
-            }
-            _ => {}
+            },
+            _ => {},
         }
     }
 
@@ -3571,10 +3636,12 @@ impl LiveRunRegistry {
                 until,
                 ..
             }) if Instant::now() < *until && *stored == fingerprint => None,
-            Some(LiveRunEntry::Succeeded { .. }) => {
+            Some(LiveRunEntry::Succeeded {
+                ..
+            }) => {
                 runs.remove_key(&key);
                 Self::reserve_key(&mut runs, key)
-            }
+            },
             _ => None,
         }
     }
@@ -3596,11 +3663,13 @@ impl LiveRunRegistry {
                 fingerprint: stored,
             }) if Instant::now() < *until && ambiguous_blocks_operation(*stored, fingerprint) => {
                 None
-            }
-            Some(LiveRunEntry::Ambiguous { .. }) => {
+            },
+            Some(LiveRunEntry::Ambiguous {
+                ..
+            }) => {
                 runs.remove_key(&key);
                 Self::reserve_key(&mut runs, key)
-            }
+            },
             _ => None,
         }
     }
@@ -3631,7 +3700,8 @@ async fn race_initial_live_operation<T>(
                 CursorError::new(
                     503,
                     format!(
-                        "Cursor operation ledger could not commit dispatch; request was not sent: {error}"
+                        "Cursor operation ledger could not commit dispatch; request was not sent: \
+                         {error}"
                     ),
                     None,
                 )
@@ -3880,9 +3950,7 @@ impl CursorHttpClient {
         recovery: LiveStartRecovery<'_>,
     ) -> Result<LiveRunStart, CursorError> {
         if !self.live_bidi_enabled() {
-            return Err(CursorError::internal(
-                "Cursor live agent is disabled for this transport",
-            ));
+            return Err(CursorError::internal("Cursor live agent is disabled for this transport"));
         }
         let mut generation_permit = match pre_admission {
             Some(permit) => permit,
@@ -3893,7 +3961,7 @@ impl CursorHttpClient {
                     acquire_live_generation_permit(model, cancel.as_mut(), deadline).await?;
                 permit._run_permit = Some(run_permit);
                 permit
-            }
+            },
         };
 
         let cursor_identity =
@@ -3911,7 +3979,7 @@ impl CursorHttpClient {
                     },
                     false,
                 )
-            }
+            },
             H2CircuitRoute::Http1 => (
                 if self.prefers_http1() {
                     self.clone()
@@ -3920,7 +3988,10 @@ impl CursorHttpClient {
                 },
                 true,
             ),
-            H2CircuitRoute::ProbeHttp2 { probe_id, epoch } => {
+            H2CircuitRoute::ProbeHttp2 {
+                probe_id,
+                epoch,
+            } => {
                 process_h2_epoch = epoch;
                 let h2 = CursorHttpClient::with_prefer_http1(false);
                 let guard = ProcessH2ProbeGuard::new(probe_id);
@@ -3935,7 +4006,7 @@ impl CursorHttpClient {
                 } else {
                     (CursorHttpClient::with_prefer_http1(true), true)
                 }
-            }
+            },
         };
         let resolved = super::model::resolve_cursor_model(model)
             .map_err(|e| CursorError::internal(format!("model resolution: {e}")))?;
@@ -3947,18 +4018,18 @@ impl CursorHttpClient {
             .conversation_id
             .as_deref()
             .ok_or_else(|| CursorError::internal("Cursor live conversation binding is missing"))?;
-        generation_permit._conversation_lease = Some(
-            super::conversation::pin(&worker_session, conversation_id).ok_or_else(|| {
+        generation_permit._conversation_lease =
+            Some(super::conversation::pin(&worker_session, conversation_id).ok_or_else(|| {
                 CursorError::internal("Cursor live conversation binding changed before open")
-            })?,
-        );
+            })?);
         if std::env::var_os("CCP_CURSOR_DEBUG").is_some() {
             let names: Vec<&str> = mcp_tools
                 .as_ref()
                 .map(|m| m.tools.iter().map(|t| t.name.as_str()).collect())
                 .unwrap_or_default();
             eprintln!(
-                "[ccp-cursor] start_live_agent session={} agent={:?} parent_agent={:?} nested={} mcp_tools={:?} count={}",
+                "[ccp-cursor] start_live_agent session={} agent={:?} parent_agent={:?} nested={} \
+                 mcp_tools={:?} count={}",
                 identity.session_id,
                 identity.agent_id,
                 identity.parent_agent_id,
@@ -3971,16 +4042,10 @@ impl CursorHttpClient {
             recovery.expected_conversation_id,
             continuation.conversation_id.as_deref(),
         );
-        let opening_prompt = if binding_rotated {
-            recovery.reset_user_text.unwrap_or(prompt)
-        } else {
-            prompt
-        };
-        let opening_images = if binding_rotated {
-            recovery.reset_images.unwrap_or(images)
-        } else {
-            images
-        };
+        let opening_prompt =
+            if binding_rotated { recovery.reset_user_text.unwrap_or(prompt) } else { prompt };
+        let opening_images =
+            if binding_rotated { recovery.reset_images.unwrap_or(images) } else { images };
         if binding_rotated {
             create_logger("cursor").warn(
                 "continuation_binding_changed_before_live_open",
@@ -4114,9 +4179,9 @@ impl CursorHttpClient {
     }
 
     /// Open BiDi `Run` or HTTP/1 `RunSSE`+`BidiAppend`. When BiDi fails with a
-    /// transport-ish status (CLI: FORCE_BIDI_DISABLED / proxy 464), retry once via H1.
-    /// Each transport attempt has its own timeout so an H2 hang still leaves
-    /// budget for HTTP/1.
+    /// transport-ish status (CLI: FORCE_BIDI_DISABLED / proxy 464), retry once
+    /// via H1. Each transport attempt has its own timeout so an H2 hang
+    /// still leaves budget for HTTP/1.
     #[allow(clippy::too_many_arguments)]
     async fn open_live_transport(
         &self,
@@ -4177,7 +4242,7 @@ impl CursorHttpClient {
                         Ok(pair) => {
                             note_process_h2_open_success(h2_probe_id);
                             Ok(pair)
-                        }
+                        },
                         Err(h2_error) => {
                             if is_ambiguous_live_open_timeout(&h2_error) {
                                 note_process_h2_open_timeout(process_h2_epoch);
@@ -4185,9 +4250,9 @@ impl CursorHttpClient {
                                 note_process_h2_probe_run_failure(h2_probe_id);
                             }
                             Err(h2_half_open_error(h1_error, h2_error))
-                        }
+                        },
                     }
-                }
+                },
                 result => result,
             };
         }
@@ -4195,20 +4260,14 @@ impl CursorHttpClient {
         let started = Instant::now();
         match with_live_open_timeout(
             h2_timeout,
-            self.open_h2_bidi_run(
-                token,
-                request_id,
-                original_request_id,
-                first_message,
-                identity,
-            ),
+            self.open_h2_bidi_run(token, request_id, original_request_id, first_message, identity),
         )
         .await
         {
             Ok(pair) => {
                 note_process_h2_open_success(h2_probe_id);
                 Ok(pair)
-            }
+            },
             Err(err) if allow_h1_fallback && live_open_should_retry_http1(&err) => {
                 if is_ambiguous_live_open_timeout(&err) {
                     note_process_h2_open_timeout(process_h2_epoch);
@@ -4247,7 +4306,7 @@ impl CursorHttpClient {
                     Err(_) if is_ambiguous_live_open_timeout(&err) => Err(err),
                     Err(h1_err) => Err(h1_err),
                 }
-            }
+            },
             Err(err) => {
                 if is_ambiguous_live_open_timeout(&err) {
                     note_process_h2_open_timeout(process_h2_epoch);
@@ -4257,7 +4316,7 @@ impl CursorHttpClient {
                     note_process_h2_open_success(h2_probe_id);
                 }
                 Err(err)
-            }
+            },
         }
     }
 
@@ -4269,10 +4328,8 @@ impl CursorHttpClient {
         first_message: &AgentClientMessage,
         identity: &LiveIdentityHeaders,
     ) -> Result<(ClientOutbound, reqwest::Response), CursorError> {
-        let run_url = format!(
-            "{}/agent.v1.AgentService/RunSSE",
-            self.base_url.trim_end_matches('/')
-        );
+        let run_url =
+            format!("{}/agent.v1.AgentService/RunSSE", self.base_url.trim_end_matches('/'));
         let sse_body = http1::encode_run_sse_request(request_id)?;
         let mut request = self
             .client
@@ -4311,10 +4368,8 @@ impl CursorHttpClient {
         if status >= 400 {
             let retry_after = retry_after_header(response.headers());
             let detail = response.text().await.ok();
-            return Err(
-                CursorError::new(status, format!("Cursor RunSSE HTTP {status}"), detail)
-                    .with_retry_after(retry_after),
-            );
+            return Err(CursorError::new(status, format!("Cursor RunSSE HTTP {status}"), detail)
+                .with_retry_after(retry_after));
         }
 
         let append = BidiAppendSession::new_with_original(
@@ -4358,11 +4413,11 @@ impl CursorHttpClient {
                     break;
                 };
                 match heartbeat_tx.try_send(Ok(frame)) {
-                    Ok(()) => {}
+                    Ok(()) => {},
                     // Heartbeats are advisory. If the request body is
                     // momentarily backpressured, dropping this tick keeps
                     // the bounded queue available for KV/tool acknowledgements.
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {},
                     Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
                 }
             }
@@ -4371,10 +4426,7 @@ impl CursorHttpClient {
             rx.recv().await.map(|item| (item, rx))
         });
 
-        let url = format!(
-            "{}/agent.v1.AgentService/Run",
-            self.base_url.trim_end_matches('/')
-        );
+        let url = format!("{}/agent.v1.AgentService/Run", self.base_url.trim_end_matches('/'));
         let mut request = self
             .client
             .post(&url)
@@ -4427,10 +4479,8 @@ impl CursorHttpClient {
         if status >= 400 {
             let retry_after = retry_after_header(response.headers());
             let detail = response.text().await.ok();
-            return Err(
-                CursorError::new(status, format!("Cursor upstream HTTP {status}"), detail)
-                    .with_retry_after(retry_after),
-            );
+            return Err(CursorError::new(status, format!("Cursor upstream HTTP {status}"), detail)
+                .with_retry_after(retry_after));
         }
         Ok((ClientOutbound::Bidi(request_tx), response))
     }
@@ -4509,41 +4559,28 @@ impl LiveIdentityHeaders {
         ];
         if ide_profile {
             headers.push(("x-cursor-client-device-type".into(), "desktop".into()));
-            headers.push((
-                "x-cursor-client-os".into(),
-                crate::config::cursor_client_os(),
-            ));
-            headers.push((
-                "x-cursor-client-arch".into(),
-                crate::config::cursor_client_arch(),
-            ));
+            headers.push(("x-cursor-client-os".into(), crate::config::cursor_client_os()));
+            headers.push(("x-cursor-client-arch".into(), crate::config::cursor_client_arch()));
         }
 
-        let checksum_mode = std::env::var("CCP_CURSOR_CHECKSUM_MODE").unwrap_or_else(|_| {
-            if ide_profile {
-                "token".into()
+        let checksum_mode = std::env::var("CCP_CURSOR_CHECKSUM_MODE")
+            .unwrap_or_else(|_| if ide_profile { "token".into() } else { "none".into() });
+        let checksum =
+            if !matches!(checksum_mode.to_ascii_lowercase().as_str(), "none" | "off" | "0") {
+                if checksum_mode.eq_ignore_ascii_case("storage") {
+                    let ids = super::identity::load_cursor_machine_ids();
+                    ids.machine_id.as_ref().map(|machine_id| {
+                        super::identity::build_cursor_checksum(
+                            machine_id,
+                            ids.mac_machine_id.as_deref(),
+                        )
+                    })
+                } else {
+                    Some(super::identity::build_cursor_checksum_for_token(token))
+                }
             } else {
-                "none".into()
-            }
-        });
-        let checksum = if !matches!(
-            checksum_mode.to_ascii_lowercase().as_str(),
-            "none" | "off" | "0"
-        ) {
-            if checksum_mode.eq_ignore_ascii_case("storage") {
-                let ids = super::identity::load_cursor_machine_ids();
-                ids.machine_id.as_ref().map(|machine_id| {
-                    super::identity::build_cursor_checksum(
-                        machine_id,
-                        ids.mac_machine_id.as_deref(),
-                    )
-                })
-            } else {
-                Some(super::identity::build_cursor_checksum_for_token(token))
-            }
-        } else {
-            None
-        };
+                None
+            };
         if let Some(cs) = checksum {
             headers.push(("x-cursor-checksum".into(), cs));
         }
@@ -4673,8 +4710,8 @@ where
     })
 }
 
-/// Drop the previous generation's receiver so a retired pump's `Ok(None)` cannot
-/// be consumed as EOF on a healthy replacement stream.
+/// Drop the previous generation's receiver so a retired pump's `Ok(None)`
+/// cannot be consumed as EOF on a healthy replacement stream.
 fn fence_live_upstream(
     upstream: &mut LiveUpstream,
     upstream_tx: &mut mpsc::Sender<Result<Option<Bytes>, String>>,
@@ -4834,32 +4871,21 @@ const TRANSPORT_BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
 /// a first HTTP/1 open — a 45s cap is how gemini-3.6-flash still died after
 /// the flat 10s ResumeAction cap was removed.
 fn live_recovery_budget(force_http1: bool) -> Duration {
-    if force_http1 {
-        live_h1_open_attempt_timeout()
-    } else {
-        LIVE_RECOVERY_DEADLINE
-    }
+    if force_http1 { live_h1_open_attempt_timeout() } else { LIVE_RECOVERY_DEADLINE }
 }
 
 /// ResumeAction open is fatal on timeout (acceptance is ambiguous), so the
 /// first attempt must use the same budget as a first open. A flat 10s cap
 /// killed HTTP/1 resumes after H2 INTERNAL_ERROR before Cursor answered.
 fn live_reconnect_open_timeout(remaining: Duration, force_http1: bool) -> Duration {
-    let cap = if force_http1 {
-        live_h1_open_attempt_timeout()
-    } else {
-        live_h2_open_attempt_timeout()
-    };
+    let cap =
+        if force_http1 { live_h1_open_attempt_timeout() } else { live_h2_open_attempt_timeout() };
     remaining.min(cap)
 }
 
 fn live_h2_open_attempt_timeout() -> Duration {
     Duration::from_secs(
-        env_u64(
-            "CCP_CURSOR_LIVE_H2_OPEN_SECS",
-            LIVE_H2_OPEN_ATTEMPT.as_secs(),
-        )
-        .clamp(10, 180),
+        env_u64("CCP_CURSOR_LIVE_H2_OPEN_SECS", LIVE_H2_OPEN_ATTEMPT.as_secs()).clamp(10, 180),
     )
 }
 
@@ -4924,15 +4950,15 @@ impl LiveGenerationBudget {
         match (waiting_for_tools, self.paused_at) {
             (true, None) if now < self.deadline && now < self.absolute_deadline => {
                 self.paused_at = Some(now);
-            }
+            },
             (false, Some(paused_at)) => {
                 self.deadline = self
                     .deadline
                     .checked_add(now.saturating_duration_since(paused_at))
                     .unwrap_or(now + self.hard);
                 self.paused_at = None;
-            }
-            _ => {}
+            },
+            _ => {},
         }
     }
 
@@ -4992,10 +5018,7 @@ async fn with_live_open_timeout<T>(
         Ok(result) => result,
         Err(_) => Err(CursorError::new(
             504,
-            format!(
-                "Cursor live open timed out after {}s",
-                per_attempt.as_secs()
-            ),
+            format!("Cursor live open timed out after {}s", per_attempt.as_secs()),
             None,
         )),
     }
@@ -5125,11 +5148,7 @@ fn live_start_is_interactive(model: &str) -> bool {
 }
 
 fn live_generation_queue_timeout_error() -> CursorError {
-    let mut error = CursorError::new(
-        503,
-        "Cursor live generation admission queue timed out",
-        None,
-    );
+    let mut error = CursorError::new(503, "Cursor live generation admission queue timed out", None);
     error.retry_after = Some(local_overload_retry_after());
     error
 }
@@ -5177,8 +5196,8 @@ impl LiveGenerationGate {
     ///   touch either reserve;
     /// - interactive starts prefer a free ordinary slot and fall back to a
     ///   strict `interactive_reserve` bulkhead;
-    /// - resumes bypass both start gates and always find
-    ///   `resume_reserve` headroom inside `total`.
+    /// - resumes bypass both start gates and always find `resume_reserve`
+    ///   headroom inside `total`.
     fn new_with_interactive_reserve(
         limit: usize,
         resume_reserve: usize,
@@ -5368,9 +5387,7 @@ static LIVE_GENERATION_GATE: LazyLock<LiveGenerationGate> = LazyLock::new(|| {
 });
 
 static LIVE_RUN_GATE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
-    Arc::new(Semaphore::new(live_run_max(
-        std::env::var("CCP_CURSOR_LIVE_RUNS").ok().as_deref(),
-    )))
+    Arc::new(Semaphore::new(live_run_max(std::env::var("CCP_CURSOR_LIVE_RUNS").ok().as_deref())))
 });
 
 /// One shared deadline for both admission stages (run gate + generation
@@ -5479,14 +5496,8 @@ async fn acquire_live_generation_permit(
                 crate::logging::create_logger("cursor").warn(
                     "live_generation_admission_timeout",
                     Some(serde_json::Map::from_iter([
-                        (
-                            "queuedMs".into(),
-                            serde_json::json!(queued_at.elapsed().as_millis()),
-                        ),
-                        (
-                            "limit".into(),
-                            serde_json::json!(LIVE_GENERATION_GATE.limit),
-                        ),
+                        ("queuedMs".into(), serde_json::json!(queued_at.elapsed().as_millis())),
+                        ("limit".into(), serde_json::json!(LIVE_GENERATION_GATE.limit)),
                         (
                             "interactiveReserve".into(),
                             serde_json::json!(LIVE_GENERATION_GATE.interactive_reserve),
@@ -5499,24 +5510,15 @@ async fn acquire_live_generation_permit(
                 );
             }
             return Err(error);
-        }
+        },
     };
     if queued_at.elapsed() >= Duration::from_millis(100) {
         crate::logging::create_logger("cursor").info(
             "live_generation_admitted",
             Some(serde_json::Map::from_iter([
-                (
-                    "queuedMs".into(),
-                    serde_json::json!(queued_at.elapsed().as_millis()),
-                ),
-                (
-                    "limit".into(),
-                    serde_json::json!(LIVE_GENERATION_GATE.limit),
-                ),
-                (
-                    "resumeReserve".into(),
-                    serde_json::json!(LIVE_GENERATION_GATE.resume_reserve),
-                ),
+                ("queuedMs".into(), serde_json::json!(queued_at.elapsed().as_millis())),
+                ("limit".into(), serde_json::json!(LIVE_GENERATION_GATE.limit)),
+                ("resumeReserve".into(), serde_json::json!(LIVE_GENERATION_GATE.resume_reserve)),
                 (
                     "interactiveReserve".into(),
                     serde_json::json!(LIVE_GENERATION_GATE.interactive_reserve),
@@ -5765,11 +5767,7 @@ fn process_h2_circuit_epoch() -> u64 {
 }
 
 fn live_open_circuit_route() -> H2CircuitRoute {
-    if http1::prefer_http1_agent() {
-        H2CircuitRoute::Http1
-    } else {
-        process_h2_circuit_route()
-    }
+    if http1::prefer_http1_agent() { H2CircuitRoute::Http1 } else { process_h2_circuit_route() }
 }
 
 fn note_process_h2_probe_transport_result(probe_id: u64, succeeded: bool) -> bool {
@@ -5785,11 +5783,7 @@ fn note_process_h2_probe_transport_result(probe_id: u64, succeeded: bool) -> boo
             "live_h2_circuit_probe",
             Some(serde_json::Map::from_iter([(
                 "outcome".into(),
-                serde_json::json!(if succeeded {
-                    "h2_run_half_open"
-                } else {
-                    "http1"
-                }),
+                serde_json::json!(if succeeded { "h2_run_half_open" } else { "http1" }),
             )])),
         );
     }
@@ -5825,7 +5819,9 @@ struct ProcessH2ProbeGuard {
 
 impl ProcessH2ProbeGuard {
     fn new(probe_id: u64) -> Self {
-        Self { probe_id }
+        Self {
+            probe_id,
+        }
     }
 
     fn transport_result(&self, succeeded: bool) -> bool {
@@ -5944,11 +5940,7 @@ struct TransportBreakers {
 }
 
 fn breaker_for(breakers: &mut TransportBreakers, http1: bool) -> &mut TransportBreaker {
-    if http1 {
-        &mut breakers.h1
-    } else {
-        &mut breakers.h2
-    }
+    if http1 { &mut breakers.h1 } else { &mut breakers.h2 }
 }
 
 fn record_transport_failure(reconnect: &mut LiveReconnectContext, now: Instant) {
@@ -6124,14 +6116,8 @@ fn hollow_resume_terminal_message(
             crate::logging::create_logger("cursor").warn(
                 "live_conversation_reset",
                 Some(serde_json::Map::from_iter([
-                    (
-                        "reason".into(),
-                        serde_json::json!("unconfirmed_post_tool_hollow"),
-                    ),
-                    (
-                        "recovery".into(),
-                        serde_json::json!("fresh_anthropic_history"),
-                    ),
+                    ("reason".into(), serde_json::json!("unconfirmed_post_tool_hollow")),
+                    ("recovery".into(), serde_json::json!("fresh_anthropic_history")),
                 ])),
             );
             return format!("{EMPTY_TURN_RETRY_NOTE} ({CONVERSATION_RESET_RETRY_NOTE})");
@@ -6154,8 +6140,7 @@ fn hollow_resume_terminal_message(
             )])),
         );
         return format!(
-            "Cursor recovery exhausted without producing output \
-             ({CONVERSATION_RESET_RETRY_NOTE})"
+            "Cursor recovery exhausted without producing output ({CONVERSATION_RESET_RETRY_NOTE})"
         );
     }
     fallback
@@ -6201,9 +6186,8 @@ pub(crate) const EMPTY_TURN_RETRY_NOTE: &str =
     "Cursor upstream finished this turn without text or tool calls; retry this turn";
 const EMPTY_TURN_CHECKPOINT_RETRY_NOTE: &str =
     "completed tool results retained in Cursor checkpoint; continue without replaying tools";
-pub(crate) const EMPTY_TURN_CHECKPOINT_CONTINUE_PROMPT: &str = "Continue from the completed tool results in this Cursor conversation. \
-     Produce the final answer requested by the user now. \
-     Do not repeat completed tool calls.";
+pub(crate) const EMPTY_TURN_CHECKPOINT_CONTINUE_PROMPT: &str = "Continue from the completed tool results in this Cursor conversation. Produce the final \
+     answer requested by the user now. Do not repeat completed tool calls.";
 type LiveContinuationState<'a> = (&'a mut Option<Vec<u8>>, &'a mut HashMap<Vec<u8>, Vec<u8>>);
 
 fn annotate_connect_end_error(
@@ -6243,7 +6227,8 @@ fn annotate_connect_end_error(
         }
         fields.insert("checkpointCleared".into(), serde_json::json!(true));
         text = format!(
-            "{text} (stale Cursor image asset; conversation checkpoint cleared, retrying once with fresh inline image metadata)"
+            "{text} (stale Cursor image asset; conversation checkpoint cleared, retrying once \
+             with fresh inline image metadata)"
         );
     }
     crate::logging::create_logger("cursor").warn("connect_end_error", Some(fields));
@@ -6269,12 +6254,8 @@ fn annotate_live_cursor_error(session_id: &str, err: CursorError) -> CursorError
         detail,
         retry_after,
     } = err;
-    CursorError::new(
-        status,
-        format!("{message} ({CONVERSATION_RESET_RETRY_NOTE})"),
-        detail,
-    )
-    .with_retry_after(retry_after)
+    CursorError::new(status, format!("{message} ({CONVERSATION_RESET_RETRY_NOTE})"), detail)
+        .with_retry_after(retry_after)
 }
 
 /// An Ambiguous tombstone with an unknown fingerprint (`0`) fail-closes every
@@ -6542,7 +6523,8 @@ fn live_acceptance_unresolved(
 
 fn live_control_close_message(unresolved: bool) -> &'static str {
     if unresolved {
-        "Cursor live run control channel closed after an unresolved operation; completion is ambiguous"
+        "Cursor live run control channel closed after an unresolved operation; completion is \
+         ambiguous"
     } else {
         "Cursor live run control channel closed"
     }
@@ -6584,11 +6566,7 @@ fn live_h1_failure_should_probe_h2(allowed: bool, explicit_http1: bool, err: &Cu
 }
 
 fn h2_half_open_error(h1_error: CursorError, h2_error: CursorError) -> CursorError {
-    if is_explicit_http1_required(&h2_error) {
-        h1_error
-    } else {
-        h2_error
-    }
+    if is_explicit_http1_required(&h2_error) { h1_error } else { h2_error }
 }
 
 fn is_response_less_send_error(err: &CursorError) -> bool {
@@ -6934,7 +6912,8 @@ fn partial_tool_result_send_error(
     CursorError::new(
         status,
         format!(
-            "Cursor tool-result batch partially sent ({sent_frames}/{total_frames}); acceptance is ambiguous: {}",
+            "Cursor tool-result batch partially sent ({sent_frames}/{total_frames}); acceptance \
+             is ambiguous: {}",
             message
         ),
         detail,
@@ -6970,11 +6949,7 @@ pub(crate) fn is_retryable_live_transport_error(err: &CursorError) -> bool {
 fn record_server_heartbeat(_last_progress: &mut Instant) {}
 
 fn opening_live_checkpoint(state: &[u8]) -> Option<Vec<u8>> {
-    if state.is_empty() {
-        None
-    } else {
-        Some(state.to_vec())
-    }
+    if state.is_empty() { None } else { Some(state.to_vec()) }
 }
 
 fn abrupt_eof_should_error(_had_progress: bool) -> bool {
@@ -7070,7 +7045,8 @@ fn is_h2_stream_reset(message: &str) -> bool {
 }
 
 /// H2 `INTERNAL_ERROR` mid-stream: ResumeAction on H2 is always hollow in
-/// production. Switch that run to a real `http1_only` RunSSE client immediately.
+/// production. Switch that run to a real `http1_only` RunSSE client
+/// immediately.
 fn live_reconnect_should_force_http1(
     got_chunk_since_reconnect: bool,
     reconnect_attempts: u32,
@@ -7113,7 +7089,8 @@ fn prepare_live_reconnect(
 }
 
 /// Peek ~1ms for an already-buffered RST/EOF. Quiet Fable thinking is healthy:
-/// do not wait seconds (that blocked owed `tool_result`s and false-aborted resumes).
+/// do not wait seconds (that blocked owed `tool_result`s and false-aborted
+/// resumes).
 const LIVE_RECONNECT_IMMEDIATE: Duration = Duration::from_millis(1);
 
 async fn take_immediate_resume_chunk<S, E>(mut stream: S) -> Result<(Option<Bytes>, S), String>
@@ -7134,10 +7111,10 @@ fn reconnect_note(outcome: &LiveReconnectOutcome) -> String {
         LiveReconnectOutcome::Reconnected => String::new(),
         LiveReconnectOutcome::Skipped(reason) => {
             format!(" (reconnect skipped: {reason})")
-        }
+        },
         LiveReconnectOutcome::Failed(detail) => {
             format!(" (reconnect failed: {detail})")
-        }
+        },
     }
 }
 
@@ -7158,15 +7135,15 @@ fn live_reconnect_log_fields(
     match outcome {
         LiveReconnectOutcome::Reconnected => {
             fields.insert("outcome".into(), serde_json::json!("ok"));
-        }
+        },
         LiveReconnectOutcome::Skipped(reason) => {
             fields.insert("outcome".into(), serde_json::json!("skipped"));
             fields.insert("reason".into(), serde_json::json!(reason));
-        }
+        },
         LiveReconnectOutcome::Failed(detail) => {
             fields.insert("outcome".into(), serde_json::json!("failed"));
             fields.insert("detail".into(), serde_json::json!(detail));
-        }
+        },
     }
     fields
 }
@@ -7178,20 +7155,15 @@ fn log_live_reconnect(
     http: &CursorHttpClient,
     trigger: &str,
 ) {
-    let fields = live_reconnect_log_fields(
-        outcome,
-        attempts,
-        max_reconnects,
-        http.prefers_http1(),
-        trigger,
-    );
+    let fields =
+        live_reconnect_log_fields(outcome, attempts, max_reconnects, http.prefers_http1(), trigger);
     match outcome {
         LiveReconnectOutcome::Reconnected => {
             crate::logging::create_logger("cursor").info("live_reconnect", Some(fields));
-        }
+        },
         LiveReconnectOutcome::Skipped(_) | LiveReconnectOutcome::Failed(_) => {
             crate::logging::create_logger("cursor").warn("live_reconnect", Some(fields));
-        }
+        },
     }
 }
 
@@ -7353,10 +7325,10 @@ async fn try_live_reconnect(
                         &reconnect.last_trigger,
                     );
                     return outcome;
-                }
+                },
                 Ok(_) => {
                     closed_collecting = true;
-                }
+                },
             }
         }
         *reconnect_attempts += 1;
@@ -7548,10 +7520,7 @@ async fn try_live_reconnect(
                         && !cursor_error_is_missing_conversation_data(&err)
                         && !terminal_error_allows_fresh_retry(&client_message)
                     {
-                        format!(
-                            "{} (response-less ResumeAction send is ambiguous)",
-                            err.message
-                        )
+                        format!("{} (response-less ResumeAction send is ambiguous)", err.message)
                     } else {
                         err.message.clone()
                     };
@@ -7585,17 +7554,17 @@ async fn try_live_reconnect(
                             &reconnect.last_trigger,
                         );
                         return outcome;
-                    }
+                    },
                     LiveReconnectTransportAction::FlipToH2 => {
                         reconnect.force_http1 = false;
                         reconnect.http1_rejected = true;
-                    }
+                    },
                     LiveReconnectTransportAction::ForceHttp1 => {
                         reconnect.force_http1 = true;
-                    }
-                    LiveReconnectTransportAction::KeepTrying => {}
+                    },
+                    LiveReconnectTransportAction::KeepTrying => {},
                 }
-            }
+            },
             Ok((new_outbound, response)) => {
                 let stream = response.bytes_stream();
                 let immediate = tokio::select! {
@@ -7631,7 +7600,7 @@ async fn try_live_reconnect(
                             &reconnect.last_trigger,
                         );
                         return outcome;
-                    }
+                    },
                     Err(msg) => {
                         last_fail = Some(msg.clone());
                         record_transport_failure(reconnect, Instant::now());
@@ -7650,7 +7619,7 @@ async fn try_live_reconnect(
                                     &reconnect.last_trigger,
                                 );
                                 return outcome;
-                            }
+                            },
                             LiveReconnectTransportAction::ForceHttp1 => {
                                 reconnect.force_http1 = true;
                                 let mut fields = serde_json::Map::new();
@@ -7661,13 +7630,13 @@ async fn try_live_reconnect(
                                 fields.insert("detail".into(), serde_json::json!(msg));
                                 crate::logging::create_logger("cursor")
                                     .warn("live_reconnect_http1", Some(fields));
-                            }
+                            },
                             LiveReconnectTransportAction::FlipToH2
-                            | LiveReconnectTransportAction::KeepTrying => {}
+                            | LiveReconnectTransportAction::KeepTrying => {},
                         }
-                    }
+                    },
                 }
-            }
+            },
         }
     }
 }
@@ -7693,10 +7662,7 @@ impl LiveDeltaCoalescer {
             (
                 Some(CursorStreamEvent::ThinkingDelta { .. }),
                 CursorStreamEvent::ThinkingDelta { .. },
-            ) | (
-                Some(CursorStreamEvent::TextDelta { .. }),
-                CursorStreamEvent::TextDelta { .. }
-            )
+            ) | (Some(CursorStreamEvent::TextDelta { .. }), CursorStreamEvent::TextDelta { .. })
         );
         if !channel_backpressured(remaining, LIVE_EVENT_CHANNEL_CAP) || !same_kind_merge {
             let mut out = Vec::new();
@@ -7718,12 +7684,20 @@ impl LiveDeltaCoalescer {
         }
         match (&mut self.pending, delta) {
             (
-                Some(CursorStreamEvent::ThinkingDelta { text }),
-                CursorStreamEvent::ThinkingDelta { text: more },
+                Some(CursorStreamEvent::ThinkingDelta {
+                    text,
+                }),
+                CursorStreamEvent::ThinkingDelta {
+                    text: more,
+                },
             )
             | (
-                Some(CursorStreamEvent::TextDelta { text }),
-                CursorStreamEvent::TextDelta { text: more },
+                Some(CursorStreamEvent::TextDelta {
+                    text,
+                }),
+                CursorStreamEvent::TextDelta {
+                    text: more,
+                },
             ) => {
                 text.push_str(more);
                 if text.len() >= COALESCE_MAX_CHARS
@@ -7734,7 +7708,7 @@ impl LiveDeltaCoalescer {
                     return self.flush().into_iter().collect();
                 }
                 Vec::new()
-            }
+            },
             _ => {
                 let mut out = Vec::new();
                 if let Some(flushed) = self.flush() {
@@ -7742,7 +7716,7 @@ impl LiveDeltaCoalescer {
                 }
                 out.push(event);
                 out
-            }
+            },
         }
     }
 
@@ -7825,7 +7799,7 @@ async fn control_close_natives(
         }
         if let Ok(frame) = encode_control_close(exec.id) {
             match classify_outbound_send(outbound.send_connect_frame(frame).await) {
-                Ok(true) => {}
+                Ok(true) => {},
                 Ok(false) => return Ok(false),
                 Err(err) => return Err(err),
             }
@@ -7856,19 +7830,19 @@ async fn control_close_collecting_natives(
             break;
         };
         match classify_outbound_send(outbound.send_connect_frame(frame).await) {
-            Ok(true) => {}
+            Ok(true) => {},
             Ok(false) => {
                 all_ok = false;
                 unsent.push(exec);
                 unsent.extend(iter);
                 break;
-            }
+            },
             Err(err) => {
                 unsent.push(exec);
                 unsent.extend(iter);
                 pending.restore_collecting_natives(unsent);
                 return Err(err);
-            }
+            },
         }
     }
     pending.restore_collecting_natives(unsent);
@@ -7911,291 +7885,6 @@ struct LiveTurnCtx<'a> {
     request_context: &'a RequestContext,
     decode_failures: &'a mut u32,
     coalescer: &'a mut LiveDeltaCoalescer,
-    sand_empty_end: Option<SandEmptyEndContext<'a>>,
-}
-
-/// Request identity needed to distinguish Cursor's Sand quota sentinel from a
-/// transient empty turn. The token is borrowed from `LiveReconnectContext` and
-/// is used only to query account-scoped, hashed dashboard evidence. The
-/// request id is a stable logical-request nonce shared by its bounded retries.
-#[derive(Debug, Clone, Copy)]
-struct SandEmptyEndContext<'a> {
-    token: &'a str,
-    model_id: &'a str,
-    client_type: &'a str,
-    /// Stable logical-request identity shared by the bounded fresh-run
-    /// retries.  Keeping it in the sequence key prevents two independent
-    /// requests for the same account/model from satisfying each other's
-    /// consecutive-empty-END evidence.
-    request_id: &'a str,
-    fresh_run: bool,
-    opened_at: Instant,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct SandEmptyEndSequence {
-    count: u8,
-    last_seen: Instant,
-}
-
-/// Aggregate clean-END observations across independent logical requests for
-/// the same account/model/route. Cursor can return an empty `FLAG_END` to
-/// every request in a parallel wave when an allowance is exhausted; keeping
-/// only the request ids observed in the short window lets the second distinct
-/// request open the local breaker without allowing one retry to count twice.
-#[derive(Debug, Clone)]
-struct SandEmptyEndAggregate {
-    request_ids: HashSet<String>,
-    last_seen: Instant,
-}
-
-// A quota-sentinel FLAG_END is often delayed while Cursor warms a model or
-// waits for an admission slot.  The previous 15s cutoff let those delayed
-// sentinels fall through to the generic empty-turn path and eventually surface
-// as a misleading 502.  Keep the evidence bounded to one recovery episode;
-// the dashboard cache (180s TTL) and consecutive-observation window below
-// still prevent stale meters from classifying an unrelated transient.
-const SAND_EMPTY_END_IMMEDIATE_MAX: Duration = Duration::from_secs(300);
-const SAND_EMPTY_END_SEQUENCE_WINDOW: Duration = Duration::from_secs(60);
-const SAND_EMPTY_END_SEQUENCE_MAX_KEYS: usize = 1024;
-const SAND_EMPTY_END_AGGREGATE_MAX_REQUESTS: usize = 16;
-
-static SAND_EMPTY_END_SEQUENCES: LazyLock<Mutex<HashMap<String, SandEmptyEndSequence>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static SAND_EMPTY_END_AGGREGATES: LazyLock<Mutex<HashMap<String, SandEmptyEndAggregate>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn sand_empty_end_sequence_key(context: SandEmptyEndContext<'_>) -> String {
-    format!(
-        "{}:{}:{}:{}",
-        context.client_type.trim().to_ascii_lowercase(),
-        context.model_id.trim().to_ascii_lowercase(),
-        super::auth::cursor_account_digest(context.token),
-        context.request_id.trim(),
-    )
-}
-
-fn sand_empty_end_aggregate_key(context: SandEmptyEndContext<'_>) -> String {
-    let resolved_model = super::model::resolve_cursor_model(context.model_id)
-        .map(|resolved| resolved.model_id)
-        .unwrap_or_else(|_| context.model_id.trim().to_ascii_lowercase());
-    format!(
-        "{}:{}:{}",
-        context.client_type.trim().to_ascii_lowercase(),
-        resolved_model,
-        super::auth::cursor_account_digest(context.token),
-    )
-}
-
-fn clear_sand_empty_end_aggregate_request(context: SandEmptyEndContext<'_>) {
-    let request_id = context.request_id.trim();
-    if request_id.is_empty() {
-        return;
-    }
-    let key = sand_empty_end_aggregate_key(context);
-    let mut aggregates = SAND_EMPTY_END_AGGREGATES
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    if let Some(aggregate) = aggregates.get_mut(&key) {
-        aggregate.request_ids.remove(request_id);
-        if aggregate.request_ids.is_empty() {
-            aggregates.remove(&key);
-        }
-    }
-}
-
-fn clear_sand_empty_end_aggregate(context: SandEmptyEndContext<'_>) {
-    SAND_EMPTY_END_AGGREGATES
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .remove(&sand_empty_end_aggregate_key(context));
-}
-
-fn clear_sand_empty_end_sequence(context: SandEmptyEndContext<'_>) {
-    if !matches!(
-        context.client_type.trim().to_ascii_lowercase().as_str(),
-        "sand" | "cli"
-    ) {
-        return;
-    }
-    SAND_EMPTY_END_SEQUENCES
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .remove(&sand_empty_end_sequence_key(context));
-    clear_sand_empty_end_aggregate_request(context);
-}
-
-fn record_sand_empty_end_aggregate(context: SandEmptyEndContext<'_>, now: Instant) -> u8 {
-    let request_id = context.request_id.trim();
-    if request_id.is_empty() {
-        // There is no way to distinguish independent requests without the
-        // logical id; the per-request sequence remains the fallback.
-        return 0;
-    }
-    let key = sand_empty_end_aggregate_key(context);
-    let mut aggregates = SAND_EMPTY_END_AGGREGATES
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    aggregates.retain(|_, aggregate| {
-        now.saturating_duration_since(aggregate.last_seen) < SAND_EMPTY_END_SEQUENCE_WINDOW
-    });
-    if aggregates.len() >= SAND_EMPTY_END_SEQUENCE_MAX_KEYS && !aggregates.contains_key(&key) {
-        if let Some(oldest) = aggregates
-            .iter()
-            .min_by_key(|(_, aggregate)| aggregate.last_seen)
-            .map(|(key, _)| key.clone())
-        {
-            aggregates.remove(&oldest);
-        }
-    }
-    let aggregate = aggregates
-        .entry(key)
-        .or_insert_with(|| SandEmptyEndAggregate {
-            request_ids: HashSet::new(),
-            last_seen: now,
-        });
-    if now.saturating_duration_since(aggregate.last_seen) >= SAND_EMPTY_END_SEQUENCE_WINDOW {
-        aggregate.request_ids.clear();
-    }
-    // Once two distinct request ids are present, retaining more ids cannot
-    // change classification. The cap only bounds memory during a large wave.
-    if aggregate.request_ids.len() < SAND_EMPTY_END_AGGREGATE_MAX_REQUESTS {
-        aggregate.request_ids.insert(request_id.to_string());
-    }
-    aggregate.last_seen = now;
-    aggregate.request_ids.len().min(u8::MAX as usize) as u8
-}
-
-/// Cursor can encode an exhausted allowance as HTTP 200 followed by an empty
-/// `FLAG_END`. One such frame remains retryable because it can also be a
-/// transient upstream anomaly. Two consecutive immediate fresh-run frames,
-/// combined with a fresh 100% dashboard meter for the same account, are the
-/// typed policy signal that Cursor omitted. Sand uses its own meter; CLI uses
-/// the named-model/API meter from `usage-summary`.
-fn classify_sand_quota_empty_end(
-    context: Option<SandEmptyEndContext<'_>>,
-    saw_text: bool,
-    reason: &str,
-) -> Option<String> {
-    let context = context?;
-    let is_sand = context.client_type.trim().eq_ignore_ascii_case("sand");
-    let is_cli = context.client_type.trim().eq_ignore_ascii_case("cli");
-    if !is_sand && !is_cli {
-        return None;
-    }
-    if saw_text
-        || reason != "flag_end"
-        || !context.fresh_run
-        || context.opened_at.elapsed() > SAND_EMPTY_END_IMMEDIATE_MAX
-    {
-        clear_sand_empty_end_sequence(context);
-        return None;
-    }
-    let (usage_percent, next_reset, evidence_retry_after) = if is_sand {
-        let Some(evidence) = super::usage::cached_sand_usage_evidence(context.token) else {
-            clear_sand_empty_end_sequence(context);
-            return None;
-        };
-        let retry_after = evidence.retry_after_secs();
-        (evidence.usage_percent, evidence.next_reset, retry_after)
-    } else {
-        let Some(evidence) = super::usage::cached_api_usage_evidence(context.token) else {
-            clear_sand_empty_end_sequence(context);
-            return None;
-        };
-        let retry_after = evidence.retry_after_secs();
-        (evidence.usage_percent, evidence.next_reset, retry_after)
-    };
-    if usage_percent < 99.999 {
-        clear_sand_empty_end_sequence(context);
-        clear_sand_empty_end_aggregate(context);
-        return None;
-    }
-
-    let key = sand_empty_end_sequence_key(context);
-    let now = Instant::now();
-    let count = {
-        let mut sequences = SAND_EMPTY_END_SEQUENCES
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        sequences.retain(|_, sequence| {
-            now.saturating_duration_since(sequence.last_seen) < SAND_EMPTY_END_SEQUENCE_WINDOW
-        });
-        if sequences.len() >= SAND_EMPTY_END_SEQUENCE_MAX_KEYS && !sequences.contains_key(&key) {
-            if let Some(oldest) = sequences
-                .iter()
-                .min_by_key(|(_, sequence)| sequence.last_seen)
-                .map(|(key, _)| key.clone())
-            {
-                sequences.remove(&oldest);
-            }
-        }
-        let sequence = sequences.entry(key).or_insert(SandEmptyEndSequence {
-            count: 0,
-            last_seen: now,
-        });
-        if now.saturating_duration_since(sequence.last_seen) >= SAND_EMPTY_END_SEQUENCE_WINDOW {
-            sequence.count = 0;
-        }
-        sequence.count = sequence.count.saturating_add(1);
-        sequence.last_seen = now;
-        sequence.count
-    };
-    let aggregate_count = record_sand_empty_end_aggregate(context, now);
-
-    let mut fields = serde_json::Map::new();
-    fields.insert("model".into(), serde_json::json!(context.model_id));
-    fields.insert("clientType".into(), serde_json::json!(context.client_type));
-    fields.insert("emptyEnds".into(), serde_json::json!(count));
-    fields.insert(
-        "aggregateEmptyEnds".into(),
-        serde_json::json!(aggregate_count),
-    );
-    fields.insert("quotaUsagePercent".into(), serde_json::json!(usage_percent));
-    fields.insert(
-        "quotaKind".into(),
-        serde_json::json!(if is_sand { "sand" } else { "api" }),
-    );
-    crate::logging::create_logger("cursor").warn("sand_empty_end_observed", Some(fields));
-
-    if count < 2 && aggregate_count < 2 {
-        return None;
-    }
-
-    // The process-local policy breaker deliberately caps long dashboard reset
-    // windows. Include a bounded hint that it can turn into Retry-After while
-    // preserving the actual reset timestamp in the diagnostic.
-    let retry_after = evidence_retry_after.unwrap_or(600).clamp(5, 600);
-    let reset = next_reset
-        .as_deref()
-        .map(|value| format!("; dashboard reset {value}"))
-        .unwrap_or_default();
-    let (error_code, allowance) = if is_sand {
-        ("ERROR_SAND_USER_RATE_LIMIT_EXCEEDED", "Sand")
-    } else {
-        ("ERROR_CURSOR_API_RATE_LIMIT_EXCEEDED", "Cursor API")
-    };
-    let evidence_shape = if count >= 2 {
-        "two consecutive empty END frames"
-    } else {
-        "two independent empty END observations"
-    };
-    Some(format!(
-        "Connect error 429: {error_code}: {allowance} usage meter is {:.2}% and Cursor returned {evidence_shape} for {}; retry after {retry_after} seconds{reset}. [resource_exhausted]",
-        usage_percent, context.model_id
-    ))
-}
-
-fn clear_sand_empty_end_sequence_on_progress(
-    context: SandEmptyEndContext<'_>,
-    saw_text_before: bool,
-    saw_text_after: bool,
-    pending_was_empty: bool,
-    pending_is_empty: bool,
-) {
-    if (!saw_text_before && saw_text_after) || (pending_was_empty && !pending_is_empty) {
-        clear_sand_empty_end_sequence(context);
-    }
 }
 
 fn release_generation_permit_between_segments(
@@ -8253,7 +7942,6 @@ async fn drive_live_run(
     let mut useful = false;
     let mut logical_tools_waiting = LogicalToolTracker::default();
     let mut last_progress = Instant::now();
-    let initial_opened_at = last_progress;
     let mut last_liveness = last_progress;
     let mut resume_grace_until: Option<Instant> = None;
     let mut xml_parser = CursorToolUseXmlParser::new(allowed_tool_names.clone());
@@ -8268,10 +7956,8 @@ async fn drive_live_run(
     let tool_batch_quiet =
         Duration::from_millis(env_u64_allow_zero("CCP_CURSOR_TOOL_BATCH_MS", 25));
     let resume_grace = Duration::from_secs(env_u64("CCP_CURSOR_RESUME_GRACE_SECS", 120));
-    let mut exec_heartbeat = tokio::time::interval(Duration::from_secs(env_u64(
-        "CCP_CURSOR_EXEC_HEARTBEAT_SECS",
-        3,
-    )));
+    let mut exec_heartbeat =
+        tokio::time::interval(Duration::from_secs(env_u64("CCP_CURSOR_EXEC_HEARTBEAT_SECS", 3)));
     exec_heartbeat.tick().await;
     let mut client_heartbeat =
         tokio::time::interval(Duration::from_secs(env_u64("CCP_CURSOR_HEARTBEAT_SECS", 5)));
@@ -8351,17 +8037,7 @@ async fn drive_live_run(
                     request_context: &request_context,
                     decode_failures: &mut decode_failures,
                     coalescer: &mut coalescer,
-                    sand_empty_end: Some(SandEmptyEndContext {
-                        token: &reconnect.token,
-                        model_id: &reconnect.model_id,
-                        client_type: &reconnect.identity.client_type,
-                        request_id: &reconnect.original_request_id,
-                        fresh_run: segment_count == 1,
-                        opened_at: initial_opened_at,
-                    }),
                 };
-                let saw_text_before = saw_text;
-                let pending_was_empty = pending.is_empty();
                 let frame_kept_running = process_live_frame_with_total(
                     frame,
                     &outbound,
@@ -8391,24 +8067,6 @@ async fn drive_live_run(
                 if kv_blobs.is_empty() {
                     kv_total_bytes = 0;
                 }
-                // Thinking/metadata is speculative and can precede Sand's
-                // payload-less quota END, so it must not clear the consecutive
-                // empty-END evidence. Real text or a queued tool proves that
-                // the model produced client-actionable progress.
-                clear_sand_empty_end_sequence_on_progress(
-                    SandEmptyEndContext {
-                        token: &reconnect.token,
-                        model_id: &reconnect.model_id,
-                        client_type: &reconnect.identity.client_type,
-                        request_id: &reconnect.original_request_id,
-                        fresh_run: segment_count == 1,
-                        opened_at: initial_opened_at,
-                    },
-                    saw_text_before,
-                    saw_text,
-                    pending_was_empty,
-                    pending.is_empty(),
-                );
                 if !frame_kept_running {
                     let missing_terminal = terminal_error
                         .lock()
@@ -8443,7 +8101,9 @@ async fn drive_live_run(
                         report_terminal_error(
                             &mut sink,
                             &terminal_error,
-                            "Cursor live event delivery stopped before the accepted Run reached a safely observable terminal state; completion is ambiguous".into(),
+                            "Cursor live event delivery stopped before the accepted Run reached a \
+                             safely observable terminal state; completion is ambiguous"
+                                .into(),
                         )
                         .await;
                     }
@@ -8452,7 +8112,14 @@ async fn drive_live_run(
                 }
             }
             if keep_running && pending.can_expose() && pending.collecting_has_lifecycle() {
-                if !expose_collected_tools(&mut pending, &pending_shared, &mut sink, &mut segment_replay).await {
+                if !expose_collected_tools(
+                    &mut pending,
+                    &pending_shared,
+                    &mut sink,
+                    &mut segment_replay,
+                )
+                .await
+                {
                     keep_running = false;
                 }
             }
@@ -8475,7 +8142,7 @@ async fn drive_live_run(
                                 )
                                 .await;
                                 break $driver;
-                            }
+                            },
                         };
                         if let Some(error) = frames.iter().find_map(|frame| {
                             (frame.flags & FLAG_END != 0)
@@ -8499,16 +8166,16 @@ async fn drive_live_run(
                         if !process_driver_frames!(frames) {
                             break $driver;
                         }
-                    }
+                    },
                     Ok(other) => {
                         prefetched_upstream.push_back(other);
                         break;
-                    }
+                    },
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                         prefetched_upstream.push_back(Ok(None));
                         break;
-                    }
+                    },
                 }
             }
         }};
@@ -8567,7 +8234,9 @@ async fn drive_live_run(
                     report_terminal_error(
                         &mut sink,
                         &terminal_error,
-                        "Cursor downstream disconnected before the accepted Run reached a safely observable terminal state; completion is ambiguous".into(),
+                        "Cursor downstream disconnected before the accepted Run reached a safely \
+                         observable terminal state; completion is ambiguous"
+                            .into(),
                     )
                     .await;
                     break 'driver;
@@ -8592,12 +8261,14 @@ async fn drive_live_run(
             let message = if generation_budget.absolute_is_expired() {
                 "Cursor live run lifetime expired; completion is ambiguous".into()
             } else if !held_turn_end_frames.is_empty() {
-                "Cursor live segment timed out after an uncommitted turn_ended frame; completion is ambiguous"
+                "Cursor live segment timed out after an uncommitted turn_ended frame; completion \
+                 is ambiguous"
                     .into()
             } else if pending.is_empty() {
                 "Cursor live segment hard timeout; completion is ambiguous".into()
             } else {
-                "Cursor live segment hard timeout with pending native tools; completion is ambiguous"
+                "Cursor live segment hard timeout with pending native tools; completion is \
+                 ambiguous"
                     .into()
             };
             report_terminal_error(&mut sink, &terminal_error, message).await;
@@ -8634,7 +8305,8 @@ async fn drive_live_run(
             report_terminal_error(
                 &mut sink,
                 &terminal_error,
-                "Cursor live run timed out with an uncommitted turn_ended frame while the upstream remained live; completion is ambiguous"
+                "Cursor live run timed out with an uncommitted turn_ended frame while the \
+                 upstream remained live; completion is ambiguous"
                     .into(),
             )
             .await;
@@ -9809,9 +9481,10 @@ async fn drive_live_run(
         }
     }
 
-    // Persist checkpoint + KV blobs so the next Claude turn can resume Cursor state.
-    // ClientOnly (Workflow/Skill) teardown must not keep an in-flight MCP
-    // checkpoint — the next POST is a fresh turn that includes tool_results.
+    // Persist checkpoint + KV blobs so the next Claude turn can resume Cursor
+    // state. ClientOnly (Workflow/Skill) teardown must not keep an in-flight
+    // MCP checkpoint — the next POST is a fresh turn that includes
+    // tool_results.
     let client_only_teardown = pending_shared
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -9858,27 +9531,29 @@ async fn drive_live_run(
                             conversation_id,
                             &kv_blobs,
                         )
-                    }
+                    },
                     other => other,
                 }
             })
             .unwrap_or(super::conversation::ConditionalPersist::StaleBinding);
         match persisted {
-            super::conversation::ConditionalPersist::Saved => {}
+            super::conversation::ConditionalPersist::Saved => {},
             super::conversation::ConditionalPersist::StaleBinding => {
                 store_terminal_error(
                     &terminal_error,
-                    "Cursor conversation binding changed while a live Run was active; stale continuation was discarded and completion is ambiguous",
+                    "Cursor conversation binding changed while a live Run was active; stale \
+                     continuation was discarded and completion is ambiguous",
                 );
-            }
+            },
             super::conversation::ConditionalPersist::Failed(error) => {
                 store_terminal_error(
                     &terminal_error,
                     &format!(
-                        "Cursor continuation could not be durably persisted; completion is ambiguous: {error}"
+                        "Cursor continuation could not be durably persisted; completion is \
+                         ambiguous: {error}"
                     ),
                 );
-            }
+            },
         }
     }
     pending_shared
@@ -10104,12 +9779,12 @@ async fn process_live_frame_impl(
                 })
             {
                 match control_close_natives(pending, outbound).await {
-                    Ok(true) => {}
+                    Ok(true) => {},
                     Ok(false) => return false,
                     Err(err) => {
                         report_terminal_error(sink, terminal_error, err.to_string()).await;
                         return false;
-                    }
+                    },
                 }
             }
             if pending.all_client_only() {
@@ -10141,7 +9816,6 @@ async fn process_live_frame_impl(
             turn_ctx.as_ref().map(|ctx| ctx.session_id),
             latest_checkpoint,
             kv_blobs,
-            turn_ctx.as_ref().and_then(|ctx| ctx.sand_empty_end),
             "flag_end",
         )
         .await
@@ -10152,7 +9826,8 @@ async fn process_live_frame_impl(
             report_terminal_error(
                 sink,
                 terminal_error,
-                "Cursor downstream did not observe the accepted Run completion; completion is ambiguous"
+                "Cursor downstream did not observe the accepted Run completion; completion is \
+                 ambiguous"
                     .into(),
             )
             .await;
@@ -10165,7 +9840,7 @@ async fn process_live_frame_impl(
                 *ctx.decode_failures = 0;
             }
             message
-        }
+        },
         Err(error) => {
             let payload_len = frame.payload.len();
             if let Some(ctx) = turn_ctx.as_mut() {
@@ -10173,17 +9848,15 @@ async fn process_live_frame_impl(
                 let mut fields = serde_json::Map::new();
                 fields.insert("payload_len".into(), serde_json::json!(payload_len));
                 fields.insert("error".into(), serde_json::json!(error.to_string()));
-                fields.insert(
-                    "consecutive".into(),
-                    serde_json::json!(*ctx.decode_failures),
-                );
+                fields.insert("consecutive".into(), serde_json::json!(*ctx.decode_failures));
                 crate::logging::create_logger("cursor").warn("live_frame_decode", Some(fields));
                 if *ctx.decode_failures >= MAX_CONSECUTIVE_DECODE_FAILURES {
                     report_terminal_error(
                         sink,
                         terminal_error,
                         format!(
-                            "Cursor prost decode failed {MAX_CONSECUTIVE_DECODE_FAILURES} consecutive frames (last: {error}, {payload_len} bytes)"
+                            "Cursor prost decode failed {MAX_CONSECUTIVE_DECODE_FAILURES} \
+                             consecutive frames (last: {error}, {payload_len} bytes)"
                         ),
                     )
                     .await;
@@ -10196,7 +9869,7 @@ async fn process_live_frame_impl(
                 crate::logging::create_logger("cursor").warn("live_frame_decode", Some(fields));
             }
             return true;
-        }
+        },
     };
 
     if let Some(checkpoint) = message.conversation_checkpoint_update {
@@ -10206,7 +9879,8 @@ async fn process_live_frame_impl(
                     sink,
                     terminal_error,
                     format!(
-                        "Cursor checkpoint exceeded the {} byte safety limit; completion is ambiguous",
+                        "Cursor checkpoint exceeded the {} byte safety limit; completion is \
+                         ambiguous",
                         MAX_LIVE_CHECKPOINT_BYTES
                     ),
                 )
@@ -10252,8 +9926,8 @@ async fn process_live_frame_impl(
                 {
                     return false;
                 }
-            }
-            Ok(None) => {}
+            },
+            Ok(None) => {},
             Err(error) => {
                 let message = annotate_kv_overflow_acceptance(
                     error.to_string(),
@@ -10264,7 +9938,7 @@ async fn process_live_frame_impl(
                 );
                 report_terminal_error(sink, terminal_error, message).await;
                 return false;
-            }
+            },
         }
         return true;
     }
@@ -10276,10 +9950,7 @@ async fn process_live_frame_impl(
             if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
                 return false;
             }
-            pending.queue(
-                ask_user_question_pending_exec(query.id, ask, emit_name),
-                Duration::ZERO,
-            );
+            pending.queue(ask_user_question_pending_exec(query.id, ask, emit_name), Duration::ZERO);
             *last_progress = Instant::now();
             *useful = true;
             // Do not auto-reject: expose ClientOnly AskUserQuestion and tear
@@ -10319,12 +9990,12 @@ async fn process_live_frame_impl(
                 {
                     return false;
                 }
-            }
-            Ok(None) => {}
+            },
+            Ok(None) => {},
             Err(error) => {
                 report_terminal_error(sink, terminal_error, error.to_string()).await;
                 return false;
-            }
+            },
         }
         return true;
     }
@@ -10350,11 +10021,11 @@ async fn process_live_frame_impl(
                     {
                         return false;
                     }
-                }
+                },
                 Err(error) => {
                     report_terminal_error(sink, terminal_error, error.to_string()).await;
                     return false;
-                }
+                },
             }
             return true;
         }
@@ -10407,7 +10078,11 @@ async fn process_live_frame_impl(
             {
                 return false;
             }
-            if let CursorExecKind::PiEdit { path, edits } = &native.kind {
+            if let CursorExecKind::PiEdit {
+                path,
+                edits,
+            } = &native.kind
+            {
                 logical_tools_waiting.mark_pi_edit_acknowledged(path, edits);
             }
             *useful = true;
@@ -10523,7 +10198,10 @@ fn expand_modern_pi_edit(
         return vec![native];
     }
     let (path, edits) = match &native.kind {
-        CursorExecKind::PiEdit { path, edits } if edits.len() > 1 => (path, edits),
+        CursorExecKind::PiEdit {
+            path,
+            edits,
+        } if edits.len() > 1 => (path, edits),
         _ => return vec![native],
     };
 
@@ -10577,7 +10255,9 @@ fn resolve_native_exec_advertised_name(
     allowed: Option<&BTreeSet<String>>,
 ) -> Option<String> {
     match &native.kind {
-        CursorExecKind::PiEdit { edits, .. } if edits.len() > 1 => {
+        CursorExecKind::PiEdit {
+            edits, ..
+        } if edits.len() > 1 => {
             // A multi-edit payload cannot be sent under Claude's single-edit
             // `Edit` schema. Ask the resolver for a modern text-editor name
             // directly (rather than `Edit`, which may resolve to a legacy
@@ -10585,8 +10265,10 @@ fn resolve_native_exec_advertised_name(
             // spelling for older clients.
             let modern = allowed.and_then(preferred_text_editor_name);
             modern.or_else(|| resolve_advertised_name("MultiEdit", allowed))
-        }
-        CursorExecKind::PiEdit { .. } => resolve_advertised_name("Edit", allowed),
+        },
+        CursorExecKind::PiEdit {
+            ..
+        } => resolve_advertised_name("Edit", allowed),
         _ => resolve_advertised_name(&native.claude_name, allowed),
     }
 }
@@ -10641,15 +10323,17 @@ async fn process_visible_cursor_text(
                     sink,
                     deferred,
                     replay,
-                    CursorStreamEvent::TextDelta { text: t },
+                    CursorStreamEvent::TextDelta {
+                        text: t,
+                    },
                     turn_ctx.as_deref_mut(),
                 )
                 .await
                 {
                     return false;
                 }
-            }
-            RecoveredCursorEvent::Text(_) => {}
+            },
+            RecoveredCursorEvent::Text(_) => {},
             RecoveredCursorEvent::ToolUse(tool_use) => {
                 // Claude-local tools (Workflow/Skill/…) appear as XML in
                 // Fable text when advertised via `<tools>`. Native Read/Bash
@@ -10675,7 +10359,7 @@ async fn process_visible_cursor_text(
                         return false;
                     }
                 }
-            }
+            },
         }
     }
     true
@@ -10978,11 +10662,9 @@ async fn process_interaction_update(
                     return expose_collected_tools(pending, pending_shared, sink, replay).await;
                 }
             }
-            if matches!(
-                mapped.name.as_str(),
-                "WebSearch" | "WebFetch" | "CreatePlan"
-            ) && let Some(emit_name) =
-                advertised_hosted_client_name(&mapped.name, allowed_tool_names)
+            if matches!(mapped.name.as_str(), "WebSearch" | "WebFetch" | "CreatePlan")
+                && let Some(emit_name) =
+                    advertised_hosted_client_name(&mapped.name, allowed_tool_names)
             {
                 // Cursor hosted search/fetch/plan stay on Cursor unless we
                 // steal them here. grok-build has web_search / web_fetch /
@@ -11070,14 +10752,9 @@ async fn process_interaction_update(
         if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
             return false;
         }
-        if !emit_cursor_or_defer(
-            sink,
-            deferred,
-            replay,
-            CursorStreamEvent::OutputTokenDelta {
-                tokens: tokens.tokens as u64,
-            },
-        )
+        if !emit_cursor_or_defer(sink, deferred, replay, CursorStreamEvent::OutputTokenDelta {
+            tokens: tokens.tokens as u64,
+        })
         .await
         {
             return false;
@@ -11125,12 +10802,12 @@ async fn process_interaction_update(
                 })
             {
                 match control_close_natives(pending, outbound).await {
-                    Ok(true) => {}
+                    Ok(true) => {},
                     Ok(false) => return false,
                     Err(err) => {
                         report_terminal_error(sink, terminal_error, err.to_string()).await;
                         return false;
-                    }
+                    },
                 }
             }
             if pending.all_client_only() {
@@ -11165,30 +10842,24 @@ async fn process_interaction_update(
             turn_ctx.as_ref().map(|ctx| ctx.session_id),
             latest_checkpoint,
             kv_blobs,
-            turn_ctx.as_ref().and_then(|ctx| ctx.sand_empty_end),
             "turn_ended",
         )
         .await
         {
             return false;
         }
-        if !emit_cursor_or_defer(
-            sink,
-            deferred,
-            replay,
-            CursorStreamEvent::Usage {
-                input_tokens: turn.input_tokens.unwrap_or(0),
-                // Fable thinking often lands in reasoning_tokens while
-                // output_tokens stays 0 — Claude Code's Out meter needs both.
-                output_tokens: turn
-                    .output_tokens
-                    .unwrap_or(0)
-                    .saturating_add(turn.reasoning_tokens.unwrap_or(0))
-                    .max(if *saw_text { 1 } else { 0 }),
-                cache_read_tokens: turn.cache_read_tokens.unwrap_or(0),
-                cache_write_tokens: turn.cache_write_tokens.unwrap_or(0),
-            },
-        )
+        if !emit_cursor_or_defer(sink, deferred, replay, CursorStreamEvent::Usage {
+            input_tokens: turn.input_tokens.unwrap_or(0),
+            // Fable thinking often lands in reasoning_tokens while
+            // output_tokens stays 0 — Claude Code's Out meter needs both.
+            output_tokens: turn
+                .output_tokens
+                .unwrap_or(0)
+                .saturating_add(turn.reasoning_tokens.unwrap_or(0))
+                .max(if *saw_text { 1 } else { 0 }),
+            cache_read_tokens: turn.cache_read_tokens.unwrap_or(0),
+            cache_write_tokens: turn.cache_write_tokens.unwrap_or(0),
+        })
         .await
         {
             return false;
@@ -11197,7 +10868,8 @@ async fn process_interaction_update(
             report_terminal_error(
                 sink,
                 terminal_error,
-                "Cursor downstream did not observe the accepted Run completion; completion is ambiguous"
+                "Cursor downstream did not observe the accepted Run completion; completion is \
+                 ambiguous"
                     .into(),
             )
             .await;
@@ -11233,7 +10905,6 @@ async fn recover_empty_turn_if_needed(
     session_id: Option<&str>,
     latest_checkpoint: &mut Option<Vec<u8>>,
     kv_blobs: &mut HashMap<Vec<u8>, Vec<u8>>,
-    sand_empty_end: Option<SandEmptyEndContext<'_>>,
     reason: &str,
 ) -> bool {
     if *saw_text || sink.is_none() {
@@ -11290,10 +10961,7 @@ async fn recover_empty_turn_if_needed(
     if advertised_claude_code_workflow(allowed_tool_names)
         && let Some((name, args)) = synthetic_workflow_from_prompt(user_prompt)
     {
-        pending.queue(
-            synthetic_workflow_pending_exec(&name, &args),
-            Duration::ZERO,
-        );
+        pending.queue(synthetic_workflow_pending_exec(&name, &args), Duration::ZERO);
         *saw_text = true;
         *useful = true;
         let mut fields = serde_json::Map::new();
@@ -11302,10 +10970,6 @@ async fn recover_empty_turn_if_needed(
         crate::logging::create_logger("cursor").info("empty_turn_workflow", Some(fields));
         return expose_collected_tools(pending, pending_shared, sink, replay).await;
     }
-    // `useful` includes speculative thinking/partial-call metadata. Those
-    // frames are transport progress, not client-visible completion, so use
-    // the text-bearing bit for Sand's empty-END quota discriminator.
-    let quota_error = classify_sand_quota_empty_end(sand_empty_end, *saw_text, reason);
     // Never turn a transport/upstream anomaly into assistant-authored text:
     // clients treat any TextDelta + End as success and will not retry.
     {
@@ -11329,15 +10993,11 @@ async fn recover_empty_turn_if_needed(
         kv_blobs.clear();
         crate::logging::create_logger("cursor").warn(
             "live_conversation_reset",
-            Some(serde_json::Map::from_iter([(
-                "reason".into(),
-                serde_json::json!("empty_turn"),
-            )])),
+            Some(serde_json::Map::from_iter([("reason".into(), serde_json::json!("empty_turn"))])),
         );
-        quota_error
-            .unwrap_or_else(|| format!("{EMPTY_TURN_RETRY_NOTE} ({CONVERSATION_RESET_RETRY_NOTE})"))
+        format!("{EMPTY_TURN_RETRY_NOTE} ({CONVERSATION_RESET_RETRY_NOTE})")
     } else {
-        quota_error.unwrap_or_else(|| EMPTY_TURN_RETRY_NOTE.to_string())
+        EMPTY_TURN_RETRY_NOTE.to_string()
     };
     report_terminal_error(sink, terminal_error, message).await;
     false
@@ -11366,7 +11026,7 @@ async fn send_frame_or_fail(
             }
             report_terminal_error(sink, terminal_error, message).await;
             false
-        }
+        },
     }
 }
 
@@ -11408,7 +11068,7 @@ async fn send_kv_frame_or_fail(
             }
             report_terminal_error(sink, terminal_error, message).await;
             false
-        }
+        },
     }
 }
 
@@ -11456,12 +11116,12 @@ async fn report_terminal_error(
     // events. A detached send is bounded by the response receiver's lifetime.
     if let Some(tx) = sink.take() {
         match tx.try_send(Err(message)) {
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {},
             Err(mpsc::error::TrySendError::Full(event)) => {
                 tokio::spawn(async move {
                     let _ = tx.send(event).await;
                 });
-            }
+            },
         }
     }
 }
@@ -11482,7 +11142,8 @@ fn mark_live_cancelled(
     completion_ambiguous: bool,
 ) {
     let message = if completion_ambiguous {
-        "Cursor live cancellation interrupted an operation whose completion is unresolved; acceptance is ambiguous"
+        "Cursor live cancellation interrupted an operation whose completion is unresolved; \
+         acceptance is ambiguous"
     } else {
         "Cursor live run cancelled"
     }
@@ -11593,18 +11254,15 @@ async fn flush_xml_tool_uses(
                 *saw_text = true;
                 *useful = true;
                 *last_progress = Instant::now();
-                if !emit_cursor_or_defer(
-                    sink,
-                    deferred,
-                    replay,
-                    CursorStreamEvent::TextDelta { text: t },
-                )
+                if !emit_cursor_or_defer(sink, deferred, replay, CursorStreamEvent::TextDelta {
+                    text: t,
+                })
                 .await
                 {
                     return false;
                 }
-            }
-            RecoveredCursorEvent::Text(_) => {}
+            },
+            RecoveredCursorEvent::Text(_) => {},
             RecoveredCursorEvent::ToolUse(tool_use) => {
                 if let Some(emit_name) = xml_client_only_anthropic_name(
                     &tool_use.name,
@@ -11617,7 +11275,7 @@ async fn flush_xml_tool_uses(
                     pending.queue(exec, Duration::ZERO);
                     exposed_client_only = true;
                 }
-            }
+            },
         }
     }
     if exposed_client_only {
@@ -11639,9 +11297,11 @@ async fn acknowledge_promoted_pi_edit(
     frame_session_id: &str,
 ) -> bool {
     let content = match &native.kind {
-        CursorExecKind::PiEdit { path, .. } if !path.is_empty() => {
+        CursorExecKind::PiEdit {
+            path, ..
+        } if !path.is_empty() => {
             format!("Edit delegated to the client-local editor for {path}")
-        }
+        },
         _ => "Edit delegated to the client-local editor".to_string(),
     };
     let result = serde_json::json!({
@@ -11658,7 +11318,7 @@ async fn acknowledge_promoted_pi_edit(
             )
             .await;
             return false;
-        }
+        },
     };
     for frame in frames {
         if !send_frame_or_fail(
@@ -11707,7 +11367,11 @@ async fn flush_pi_edit_fallbacks(
     // parallel, identical edits both look authoritative and drop one call.
     let mut authoritative_counts: HashMap<String, usize> = HashMap::new();
     for exec in pending.all() {
-        if let CursorExecKind::PiEdit { path, edits } = &exec.kind {
+        if let CursorExecKind::PiEdit {
+            path,
+            edits,
+        } = &exec.kind
+        {
             *authoritative_counts
                 .entry(LogicalToolTracker::pi_edit_key(path, edits))
                 .or_default() += 1;
@@ -11773,10 +11437,7 @@ async fn flush_pi_edit_fallbacks(
                 ));
             }
         } else if emit_name == "MultiEdit" && fallback.edits.len() > 1 {
-            parts.push((
-                0,
-                adapt_client_tool_input(&emit_name, fallback.mapped.input),
-            ));
+            parts.push((0, adapt_client_tool_input(&emit_name, fallback.mapped.input)));
         } else if fallback.edits.len() > 1 {
             // Legacy `Edit` accepts one old/new pair.  Split the PiEdit
             // payload while retaining deterministic order and unique ids.
@@ -11794,10 +11455,7 @@ async fn flush_pi_edit_fallbacks(
                 ));
             }
         } else {
-            parts.push((
-                0,
-                adapt_client_tool_input(&emit_name, fallback.mapped.input),
-            ));
+            parts.push((0, adapt_client_tool_input(&emit_name, fallback.mapped.input)));
         }
         for (index, input) in parts {
             let base_id = if index == 0 {
@@ -11856,10 +11514,11 @@ fn mcp_provider_identifier(started: &super::proto::ToolCallStarted) -> &str {
 }
 
 /// Decide whether an MCP/XML tool should be ClientOnly, and which Anthropic
-/// `tool_use.name` to emit. Cursor may send `claude-local/Workflow` while Claude
-/// Code advertised `Workflow`.
-/// grok-build: exact `spawn_subagent`. Claude Code: `Agent`, then legacy `Task`.
-/// Lowercase `task` is an alias only — never emit it (grok dispatch is exact).
+/// `tool_use.name` to emit. Cursor may send `claude-local/Workflow` while
+/// Claude Code advertised `Workflow`.
+/// grok-build: exact `spawn_subagent`. Claude Code: `Agent`, then legacy
+/// `Task`. Lowercase `task` is an alias only — never emit it (grok dispatch is
+/// exact).
 fn advertised_client_task_name(allowed: Option<&BTreeSet<String>>) -> Option<String> {
     let allowed = allowed?;
     if allowed.contains("spawn_subagent") {
@@ -11990,7 +11649,7 @@ fn valid_xml_native_tool_input(
                         .get("view_range")
                         .is_none_or(|value| value.as_array().is_some())
                         && input.get("max_characters").is_none_or(integer_number)
-                }
+                },
                 "create" => input
                     .get("file_text")
                     .is_some_and(serde_json::Value::is_string),
@@ -12001,16 +11660,16 @@ fn valid_xml_native_tool_input(
                         && input
                             .get("new_str")
                             .is_some_and(serde_json::Value::is_string)
-                }
+                },
                 "insert" => {
                     input.get("insert_line").is_some_and(integer_number)
                         && input
                             .get("insert_text")
                             .is_some_and(serde_json::Value::is_string)
-                }
+                },
                 _ => false,
             }
-        }
+        },
         "Edit" => {
             nonempty_string(input, "file_path")
                 && input
@@ -12020,7 +11679,7 @@ fn valid_xml_native_tool_input(
                     .get("new_string")
                     .is_some_and(serde_json::Value::is_string)
                 && optional_bool(input, "replace_all")
-        }
+        },
         "MultiEdit" => {
             if !nonempty_string(input, "file_path") || !optional_bool(input, "replace_all") {
                 return false;
@@ -12040,7 +11699,7 @@ fn valid_xml_native_tool_input(
                             .is_some_and(serde_json::Value::is_string)
                         && optional_bool(edit, "replace_all")
                 })
-        }
+        },
         "NotebookEdit" => {
             if !nonempty_string(input, "notebook_path")
                 || !input
@@ -12068,7 +11727,7 @@ fn valid_xml_native_tool_input(
                 .and_then(|value| value.as_str())
                 .unwrap_or("replace");
             mode == "insert" || has_cell_id || has_cell_number
-        }
+        },
         _ => false,
     }
 }
@@ -12396,12 +12055,7 @@ fn hosted_query_client_only_exec(
                 })
             },
         );
-        return Some(query_client_only_pending_exec(
-            query.id,
-            tool_use_id,
-            emit_name,
-            input,
-        ));
+        return Some(query_client_only_pending_exec(query.id, tool_use_id, emit_name, input));
     }
     None
 }
@@ -12483,11 +12137,8 @@ fn ask_user_question_input_from_parts(
         if !question.ends_with('?') {
             question.push('?');
         }
-        let header = if header.is_empty() {
-            truncate_ask_header(&question)
-        } else {
-            header.clone()
-        };
+        let header =
+            if header.is_empty() { truncate_ask_header(&question) } else { header.clone() };
         let options = match options {
             Some(opts) if (2..=4).contains(&opts.len()) => opts.clone(),
             _ => default_ask_options(),
@@ -12719,20 +12370,24 @@ fn record_segment_progress(
     last_progress: &mut Instant,
 ) {
     match event {
-        Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text })) if !text.is_empty() => {
+        Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+            text,
+        })) if !text.is_empty() => {
             *saw_text = true;
             *useful = true;
             *last_progress = Instant::now();
-        }
-        Ok(LiveRunEvent::Cursor(CursorStreamEvent::ThinkingDelta { text })) if !text.is_empty() => {
+        },
+        Ok(LiveRunEvent::Cursor(CursorStreamEvent::ThinkingDelta {
+            text,
+        })) if !text.is_empty() => {
             *useful = true;
             *last_progress = Instant::now();
-        }
+        },
         Ok(LiveRunEvent::NativeToolBatch(tools)) if !tools.is_empty() => {
             *useful = true;
             *last_progress = Instant::now();
-        }
-        _ => {}
+        },
+        _ => {},
     }
 }
 
@@ -12796,10 +12451,10 @@ async fn send_live_event(
                     Ok(()) => true,
                     Err(mpsc::error::TrySendError::Full(event)) => {
                         send_live_event_bounded(tx, event).await
-                    }
+                    },
                     Err(mpsc::error::TrySendError::Closed(_)) => true,
                 }
-            }
+            },
             Err(mpsc::error::TrySendError::Closed(_)) => true,
         }
     } else {
@@ -12842,7 +12497,7 @@ fn apply_live_run_event(encoder: &mut CursorSseEncoder, event: LiveRunEvent) {
             encoder.emit_tool_batch(encoded.iter().map(|(tool_use_id, name, input)| {
                 (tool_use_id.as_str(), name.as_str(), input.as_str())
             }));
-        }
+        },
     }
 }
 
@@ -13044,7 +12699,9 @@ fn encode_kv_reply_with_total(
         KvClientMessage {
             id: message.id,
             get_blob_result: None,
-            set_blob_result: Some(SetBlobResult { error: None }),
+            set_blob_result: Some(SetBlobResult {
+                error: None,
+            }),
         }
     } else if let Some(args) = message.get_blob_args.as_ref() {
         KvClientMessage {
@@ -13127,7 +12784,9 @@ fn encode_interaction_auto_response(
                 success: None,
                 error: None,
                 rejected: Some(AskQuestionRejected {
-                    reason: "llm-access-cursor has no interactive AskQuestion UI; answer via Claude tools instead".into(),
+                    reason: "llm-access-cursor has no interactive AskQuestion UI; answer via \
+                             Claude tools instead"
+                        .into(),
                 }),
                 r#async: None,
             }),
@@ -13166,10 +12825,7 @@ fn encode_agent_message(message: &AgentClientMessage) -> Result<Bytes, CursorErr
 const DEFAULT_RESUME_DISPATCH_MS: u64 = 20_000;
 
 fn resume_dispatch_timeout() -> Duration {
-    Duration::from_millis(env_u64(
-        "CCP_CURSOR_LIVE_RESUME_DISPATCH_MS",
-        DEFAULT_RESUME_DISPATCH_MS,
-    ))
+    Duration::from_millis(env_u64("CCP_CURSOR_LIVE_RESUME_DISPATCH_MS", DEFAULT_RESUME_DISPATCH_MS))
 }
 
 fn resume_dispatch_retryable_error(message: &str) -> CursorError {
@@ -13195,7 +12851,7 @@ fn env_u64_allow_zero(name: &str, default: u64) -> u64 {
 }
 
 /// Minimum gap between monitor progress publishes on the SSE hot path.
-/// TUI polls ~4Hz; publishing every thinking delta only contends on the lock.
+/// Publishing every thinking delta only contends on the lifecycle-state lock.
 const MONITOR_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
 #[allow(clippy::too_many_arguments)]
@@ -13223,11 +12879,11 @@ fn publish_live_usage(
     let input = Some(input_tokens).filter(|v| *v > 0);
     let output = Some(output_tokens).filter(|v| *v > 0);
     let published = if force {
-        // Begin / finalize must land so TUI In/Out is not stuck on a stale seed.
+        // Begin / finalize must land so terminal usage is not left stale.
         handle.stream_progress(req_id, *pending_bytes, *pending_chunks, input, output);
         true
     } else {
-        // try_lock: never stall token emission behind TUI snapshot cloning.
+        // Never stall token emission behind monitor snapshot cloning.
         handle.try_stream_progress(req_id, *pending_bytes, *pending_chunks, input, output)
     };
     if published {
@@ -13251,10 +12907,8 @@ fn live_stream_request_failed_log_fields(
 }
 
 fn log_live_stream_request_failed(req_id: &str, status: u16, error: &str) {
-    crate::logging::create_logger("server").info(
-        "request_failed",
-        Some(live_stream_request_failed_log_fields(req_id, status, error)),
-    );
+    crate::logging::create_logger("server")
+        .info("request_failed", Some(live_stream_request_failed_log_fields(req_id, status, error)));
 }
 
 fn live_sse_on_driver_drop(encoder: &CursorSseEncoder) -> Option<Vec<u8>> {
@@ -13309,10 +12963,7 @@ fn anthropic_sse_keepalive_bytes() -> Vec<u8> {
             }
         }),
     );
-    bytes.extend(format_sse_event_bytes(
-        EVENT_PING,
-        &serde_json::json!({ "type": "ping" }),
-    ));
+    bytes.extend(format_sse_event_bytes(EVENT_PING, &serde_json::json!({ "type": "ping" })));
     bytes
 }
 
@@ -13556,18 +13207,16 @@ pub fn live_sse_response(
 
     let mut response = Body::from_stream(stream).into_response();
     *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static("text/event-stream"),
-    );
+    response
+        .headers_mut()
+        .insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("text/event-stream"));
     response.headers_mut().insert(
         http::header::CACHE_CONTROL,
         http::HeaderValue::from_static("no-cache, no-transform"),
     );
-    response.headers_mut().insert(
-        http::header::CONNECTION,
-        http::HeaderValue::from_static("keep-alive"),
-    );
+    response
+        .headers_mut()
+        .insert(http::header::CONNECTION, http::HeaderValue::from_static("keep-alive"));
     response.headers_mut().insert(
         http::HeaderName::from_static("x-accel-buffering"),
         http::HeaderValue::from_static("no"),
@@ -13577,21 +13226,15 @@ pub fn live_sse_response(
 
 #[cfg(test)]
 mod tests {
-    use super::super::proto::{
-        ExecReadArgs, ExecServerMessage, GitRepoInfo, InteractionUpdate, RequestContextArgs,
-        RequestContextEnv, TextDelta, TurnEnded,
-    };
-    use super::*;
-    use base64::Engine as _;
     use prost::Message;
 
-    fn sand_test_jwt(subject: &str, expires: u64) -> String {
-        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(br#"{"alg":"none","typ":"JWT"}"#);
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::json!({"sub": subject, "exp": expires}).to_string());
-        format!("{header}.{payload}.sig")
-    }
+    use super::{
+        super::proto::{
+            ExecReadArgs, ExecServerMessage, GitRepoInfo, InteractionUpdate, RequestContextArgs,
+            RequestContextEnv, TextDelta, TurnEnded,
+        },
+        *,
+    };
 
     fn pending_exec(id: u32, tool_use_id: &str) -> PendingCursorExec {
         PendingCursorExec {
@@ -13789,7 +13432,9 @@ mod tests {
 
         cancel_requested.store(true, Ordering::Release);
         command_tx
-            .send(RunCommand::Cancel { ack: None })
+            .send(RunCommand::Cancel {
+                ack: None,
+            })
             .await
             .expect("cancel driver");
         tokio::time::timeout(Duration::from_secs(2), driver)
@@ -13870,10 +13515,7 @@ mod tests {
 
         let error = handle
             .resume_batch_within(
-                vec![(
-                    "tool-1".into(),
-                    serde_json::json!({"type":"tool_result","content":"done"}),
-                )],
+                vec![("tool-1".into(), serde_json::json!({"type":"tool_result","content":"done"}))],
                 Duration::from_millis(50),
             )
             .await
@@ -13924,10 +13566,7 @@ mod tests {
 
         let events = handle
             .resume_batch_for_operation(
-                vec![(
-                    "tool-1".into(),
-                    serde_json::json!({"type":"tool_result","content":"done"}),
-                )],
+                vec![("tool-1".into(), serde_json::json!({"type":"tool_result","content":"done"}))],
                 22,
             )
             .await
@@ -13958,10 +13597,7 @@ mod tests {
         });
         let error = handle
             .resume_batch_within(
-                vec![(
-                    "tool-1".into(),
-                    serde_json::json!({"type":"tool_result","content":"done"}),
-                )],
+                vec![("tool-1".into(), serde_json::json!({"type":"tool_result","content":"done"}))],
                 Duration::from_millis(50),
             )
             .await
@@ -13980,10 +13616,7 @@ mod tests {
     #[test]
     fn advertised_name_requires_a_real_downstream_tool() {
         let allowed = BTreeSet::from(["Read".to_string()]);
-        assert_eq!(
-            resolve_advertised_name("Read", Some(&allowed)).as_deref(),
-            Some("Read")
-        );
+        assert_eq!(resolve_advertised_name("Read", Some(&allowed)).as_deref(), Some("Read"));
         assert!(resolve_advertised_name("Bash", Some(&allowed)).is_none());
     }
 
@@ -14040,9 +13673,7 @@ mod tests {
         assert!(!live_error_is_agent_looping_detected(
             "Connect error 400: Agent Looping Detected [invalid_argument]"
         ));
-        assert!(!live_error_is_agent_looping_detected(
-            "Connect error 400: failed_precondition"
-        ));
+        assert!(!live_error_is_agent_looping_detected("Connect error 400: failed_precondition"));
     }
 
     #[test]
@@ -14109,10 +13740,7 @@ mod tests {
         );
         assert_eq!(exhausted.message, "Cursor upstream connect failed");
         let first = exhausted_live_start_error(connect, 0);
-        assert_eq!(
-            first.status, 502,
-            "the first miss is still retryable inside this POST"
-        );
+        assert_eq!(first.status, 502, "the first miss is still retryable inside this POST");
         let timeout = CursorError::new(504, "Cursor live open timed out after 20s", None);
         let still_timeout = exhausted_live_start_error(timeout, 0);
         assert_eq!(
@@ -14137,7 +13765,8 @@ mod tests {
         );
         let shed = CursorError::new(
             429,
-            "High Load — We're experiencing high demand. Please switch to Auto, another model, or try again in a few moments.",
+            "High Load — We're experiencing high demand. Please switch to Auto, another model, or \
+             try again in a few moments.",
             None,
         );
         assert_eq!(exhausted_live_start_error(shed, 3).status, 429);
@@ -14146,15 +13775,9 @@ mod tests {
     #[test]
     fn semantic_status_is_never_an_http1_fallback() {
         for status in [400, 401, 403, 404, 429] {
-            let err = CursorError::new(
-                status,
-                "connection closed: bidi disabled",
-                Some("bidi".into()),
-            );
-            assert!(
-                !is_http1_fallback_error(&err),
-                "HTTP {status} must not flip to HTTP/1"
-            );
+            let err =
+                CursorError::new(status, "connection closed: bidi disabled", Some("bidi".into()));
+            assert!(!is_http1_fallback_error(&err), "HTTP {status} must not flip to HTTP/1");
             assert!(!is_explicit_http1_required(&err));
         }
     }
@@ -14341,10 +13964,7 @@ mod tests {
                 terminal_error_is_ambiguous_accept(&message),
                 "unsafe reset case must remain fail-closed: {message}"
             );
-            assert_eq!(
-                crate::retry::classify_proxy_error_status(502, &message),
-                409
-            );
+            assert_eq!(crate::retry::classify_proxy_error_status(502, &message), 409);
             assert!(live_should_persist_continuation_message(Some(&message)));
             assert_eq!(latest_checkpoint, Some(vec![0x08, 0x01]));
             assert_eq!(kv_blobs, HashMap::from([(vec![0xaa], vec![0xbb])]));
@@ -14454,10 +14074,7 @@ mod tests {
             format!("Cursor upstream ended without turn_ended (reconnect failed: {diagnostic})"),
         );
 
-        assert!(
-            message.contains("KV blob store limit exceeded"),
-            "{message}"
-        );
+        assert!(message.contains("KV blob store limit exceeded"), "{message}");
         assert!(live_error_is_kv_blob_overflow(&message));
         assert_eq!(
             super::super::conversation::continuation_for(Some(session_id)).conversation_id,
@@ -14491,14 +14108,11 @@ mod tests {
 
         assert_eq!(
             message,
-            "Cursor stream stalled after partial progress; upstream transport remained live, \
-             so completion is ambiguous"
+            "Cursor stream stalled after partial progress; upstream transport remained live, so \
+             completion is ambiguous"
         );
         assert!(terminal_error_is_ambiguous_accept(&message));
-        assert_eq!(
-            crate::retry::classify_proxy_error_status(502, &message),
-            409
-        );
+        assert_eq!(crate::retry::classify_proxy_error_status(502, &message), 409);
         assert_eq!(latest_checkpoint, Some(vec![0x08, 0x01]));
         assert_eq!(
             super::super::conversation::continuation_for(Some(session_id)).conversation_id,
@@ -14572,10 +14186,7 @@ mod tests {
         assert!(live_error_is_empty_turn_retry(&message), "{message}");
         assert!(message.contains(CONVERSATION_RESET_RETRY_NOTE), "{message}");
         assert!(!terminal_error_is_ambiguous_accept(&message), "{message}");
-        assert_eq!(
-            crate::retry::classify_proxy_error_status(502, &message),
-            502
-        );
+        assert_eq!(crate::retry::classify_proxy_error_status(502, &message), 502);
         let recovered = super::super::conversation::continuation_for(Some(session_id));
         assert_ne!(recovered.conversation_id, original);
         assert!(!recovered.has_checkpoint);
@@ -14607,30 +14218,20 @@ mod tests {
             "Cursor resume produced no progress before the recovery deadline",
         );
 
-        assert!(
-            message.contains(EMPTY_TURN_CHECKPOINT_RETRY_NOTE),
-            "{message}"
-        );
-        assert_eq!(
-            crate::retry::classify_proxy_error_status(502, &message),
-            502
-        );
+        assert!(message.contains(EMPTY_TURN_CHECKPOINT_RETRY_NOTE), "{message}");
+        assert_eq!(crate::retry::classify_proxy_error_status(502, &message), 502);
         let retained = super::super::conversation::continuation_for(Some(session_id));
         assert_eq!(retained.conversation_id, original);
         assert!(retained.has_checkpoint);
-        assert_eq!(
-            retained.pre_fetched_blobs,
-            blobs.into_iter().collect::<Vec<_>>()
-        );
+        assert_eq!(retained.pre_fetched_blobs, blobs.into_iter().collect::<Vec<_>>());
     }
 
     #[test]
     fn cancel_without_client_visible_output_stays_retryable() {
-        assert!(live_error_is_same_request_retryable(
-            "Cursor live run cancelled"
-        ));
+        assert!(live_error_is_same_request_retryable("Cursor live run cancelled"));
         assert!(!live_error_is_same_request_retryable(
-            "Cursor live cancellation interrupted an accepted ResumeAction; acceptance is ambiguous"
+            "Cursor live cancellation interrupted an accepted ResumeAction; acceptance is \
+             ambiguous"
         ));
         assert!(
             !live_cancel_is_ambiguous(true, false, true, false),
@@ -14662,9 +14263,7 @@ mod tests {
             assert!(terminal_error_is_ambiguous_accept(message), "{message}");
             assert!(live_probe_error_blocks_new_run(message), "{message}");
         }
-        assert!(!live_error_is_empty_turn_retry(
-            "stream idle after useful text"
-        ));
+        assert!(!live_error_is_empty_turn_retry("stream idle after useful text"));
         assert!(!live_error_is_empty_turn_retry(
             "idle timeout after 45s with no useful progress; completion is ambiguous"
         ));
@@ -14688,10 +14287,7 @@ mod tests {
             !ctx.force_http1,
             "H2 timeouts must not pin HTTP/1 — that would duplicate an accepted Run"
         );
-        assert!(
-            !ctx.http1_rejected,
-            "circuit-open must not poison HTTP/1 as 464-rejected"
-        );
+        assert!(!ctx.http1_rejected, "circuit-open must not poison HTTP/1 as 464-rejected");
         assert!(!ctx.breakers.h2.allows(now));
     }
 
@@ -14704,10 +14300,7 @@ mod tests {
             record_transport_failure(&mut ctx, now);
         }
         apply_transport_breakers(&mut ctx, now);
-        assert!(
-            !ctx.force_http1,
-            "open HTTP/1 breaker must not pin a rejected-looking H1 forever"
-        );
+        assert!(!ctx.force_http1, "open HTTP/1 breaker must not pin a rejected-looking H1 forever");
     }
 
     #[test]
@@ -14716,11 +14309,8 @@ mod tests {
         assert!(live_send_failure_is_terminal(&rate));
         let reset = CursorError::new(0, "error sending request: connection reset", None);
         assert!(!live_send_failure_is_terminal(&reset));
-        let append_timeout = CursorError::new(
-            504,
-            "Cursor BidiAppend timed out; acceptance is ambiguous",
-            None,
-        );
+        let append_timeout =
+            CursorError::new(504, "Cursor BidiAppend timed out; acceptance is ambiguous", None);
         assert!(
             live_send_failure_is_terminal(&append_timeout),
             "a timed-out HTTP/1 append must never be replayed"
@@ -14744,9 +14334,7 @@ mod tests {
             kv_initial_append.message, kv_append.message,
             "a deterministic KV rejection must remain recoverable on HTTP/1"
         );
-        assert!(live_error_is_kv_blob_overflow(
-            &kv_initial_append.client_message()
-        ));
+        assert!(live_error_is_kv_blob_overflow(&kv_initial_append.client_message()));
         assert!(!live_start_error_seals_tombstone(&kv_initial_append));
         let partial_kv = partial_tool_result_send_error(kv_append, 1, 2);
         let wrapped_partial_kv = ambiguous_http1_append_error(partial_kv, "send");
@@ -14799,7 +14387,8 @@ mod tests {
             502,
             "Cursor upstream HTTP 502",
             Some(
-                "Cursor stream produced no useful progress; upstream transport remained live, so completion is ambiguous"
+                "Cursor stream produced no useful progress; upstream transport remained live, so \
+                 completion is ambiguous"
                     .into(),
             ),
         );
@@ -14814,18 +14403,14 @@ mod tests {
         let detail_only_reset = CursorError::new(
             502,
             "Cursor upstream HTTP 502",
-            Some(format!(
-                "Conversation data missing ({CONVERSATION_RESET_RETRY_NOTE})"
-            )),
+            Some(format!("Conversation data missing ({CONVERSATION_RESET_RETRY_NOTE})")),
         );
         assert!(
             !live_start_error_seals_tombstone(&detail_only_reset),
             "detail-only conversation reset remains fresh-history retryable"
         );
         assert!(live_should_persist_continuation_message(None));
-        assert!(live_should_persist_continuation_message(Some(
-            "Cursor live run hard timeout"
-        )));
+        assert!(live_should_persist_continuation_message(Some("Cursor live run hard timeout")));
         assert!(live_acceptance_unresolved(false, true, false));
         assert!(
             live_control_close_message(true).contains("ambiguous"),
@@ -14925,12 +14510,9 @@ mod tests {
 
     #[test]
     fn structured_kv_overflow_detail_is_recoverable_everywhere() {
-        let diagnostic = "Cursor error 413: Cursor KV blob store limit exceeded (blob=3559 bytes, blobs=4097, total=62731560 bytes)";
-        let error = CursorError::new(
-            413,
-            "Cursor upstream HTTP 413",
-            Some(diagnostic.to_string()),
-        );
+        let diagnostic = "Cursor error 413: Cursor KV blob store limit exceeded (blob=3559 bytes, \
+                          blobs=4097, total=62731560 bytes)";
+        let error = CursorError::new(413, "Cursor upstream HTTP 413", Some(diagnostic.to_string()));
         assert!(cursor_error_is_kv_blob_overflow(&error));
         assert!(cursor_start_error_is_same_request_retryable(&error));
         assert!(!live_start_error_seals_tombstone(&error));
@@ -14979,7 +14561,9 @@ mod tests {
 
     #[test]
     fn kv_overflow_marker_survives_hollow_ambiguous_wrapper_without_probe_replay() {
-        let message = "Cursor upstream ended without turn_ended (reconnect failed: Cursor error 413: Cursor KV blob store limit exceeded (blobs=4097)); completion is ambiguous";
+        let message = "Cursor upstream ended without turn_ended (reconnect failed: Cursor error \
+                       413: Cursor KV blob store limit exceeded (blobs=4097)); completion is \
+                       ambiguous";
         assert!(live_error_is_kv_blob_overflow(message));
         // The late pump has established that no client-visible event was
         // committed, so it may spend the one-shot fresh-conversation budget.
@@ -15020,10 +14604,7 @@ mod tests {
             !terminal_error_clears_live_slot(&message),
             "partial acceptance must remain tombstoned"
         );
-        assert_eq!(
-            crate::retry::classify_proxy_error_status(partial.status, &message),
-            409
-        );
+        assert_eq!(crate::retry::classify_proxy_error_status(partial.status, &message), 409);
     }
 
     #[tokio::test]
@@ -15100,10 +14681,7 @@ mod tests {
                 Duration::from_millis(1),
             )
             .await;
-        assert!(
-            result.is_ok(),
-            "a transient full channel should recover: {result:?}"
-        );
+        assert!(result.is_ok(), "a transient full channel should recover: {result:?}");
 
         let (occupied, mut rx) = drain.await.expect("drain task");
         assert_eq!(occupied, Bytes::from_static(b"occupied"));
@@ -15113,10 +14691,7 @@ mod tests {
             .expect("retried frame should be queued once")
             .expect("retried frame should be valid");
         assert_eq!(retried, Bytes::from_static(b"retry-me"));
-        assert!(
-            rx.try_recv().is_err(),
-            "a timeout must not duplicate the frame"
-        );
+        assert!(rx.try_recv().is_err(), "a timeout must not duplicate the frame");
     }
 
     #[tokio::test]
@@ -15138,10 +14713,7 @@ mod tests {
             .expect_err("a permanently full channel must fail after the retry budget");
 
         assert_eq!(error.status, 504);
-        assert!(
-            error.message.contains("request stream send timed out"),
-            "{error}"
-        );
+        assert!(error.message.contains("request stream send timed out"), "{error}");
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "bounded retries must not hold the live driver indefinitely"
@@ -15151,10 +14723,7 @@ mod tests {
             .expect("the seeded frame should be the only queued frame")
             .expect("seeded frame should be valid");
         assert_eq!(occupied, Bytes::from_static(b"occupied"));
-        assert!(
-            rx.try_recv().is_err(),
-            "failed sends must not enqueue a frame"
-        );
+        assert!(rx.try_recv().is_err(), "failed sends must not enqueue a frame");
     }
 
     #[test]
@@ -15200,10 +14769,7 @@ mod tests {
             ),
         ] {
             let message = annotate_bidi_send_acceptance(
-                format!(
-                    "Cursor interaction reply send failed: {}",
-                    error.client_message()
-                ),
+                format!("Cursor interaction reply send failed: {}", error.client_message()),
                 &error,
             );
             assert!(
@@ -15219,10 +14785,7 @@ mod tests {
     fn bidi_send_marker_is_idempotent() {
         let error = CursorError::internal("Cursor BiDi request stream closed");
         let original = "Cursor request_context reply send failed; acceptance is ambiguous";
-        assert_eq!(
-            annotate_bidi_send_acceptance(original.into(), &error),
-            original
-        );
+        assert_eq!(annotate_bidi_send_acceptance(original.into(), &error), original);
     }
 
     #[tokio::test]
@@ -15256,10 +14819,7 @@ mod tests {
             .expect("terminal outcome");
         assert!(message.contains("request stream closed"), "{message}");
         assert!(message.contains("acceptance is ambiguous"), "{message}");
-        assert_eq!(
-            crate::retry::classify_proxy_error_status(502, &message),
-            409
-        );
+        assert_eq!(crate::retry::classify_proxy_error_status(502, &message), 409);
         assert!(!crate::retry::should_retry_upstream(502, &message));
         let downstream = events
             .recv()
@@ -15296,10 +14856,7 @@ mod tests {
             .map(|outcome| outcome.message.clone())
             .expect("terminal outcome");
         assert!(message.contains("acceptance is ambiguous"), "{message}");
-        assert_eq!(
-            crate::retry::classify_proxy_error_status(502, &message),
-            409
-        );
+        assert_eq!(crate::retry::classify_proxy_error_status(502, &message), 409);
         let downstream = events
             .recv()
             .await
@@ -15311,6 +14868,7 @@ mod tests {
     #[tokio::test]
     async fn http1_append_timeout_does_not_replay() {
         use std::sync::atomic::AtomicUsize;
+
         use tokio::io::AsyncReadExt;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -15387,10 +14945,7 @@ mod tests {
         let latest_checkpoint = Some(vec![0x08, 0x01]);
         let kv_blobs = HashMap::new();
         let mut pending = PendingExecState::default();
-        assert!(pending.queue(
-            pending_exec(1, "control-close-tool"),
-            Duration::from_secs(1)
-        ));
+        assert!(pending.queue(pending_exec(1, "control-close-tool"), Duration::from_secs(1)));
         let mut reconnect_attempts = 0;
         let mut last_progress = Instant::now();
         let mut resume_grace_until = None;
@@ -15511,10 +15066,7 @@ mod tests {
         .expect("four reconnect opens must reach the local gate");
         tokio::time::sleep(Duration::from_millis(100)).await;
         let opened = accepted.load(Ordering::SeqCst);
-        assert_eq!(
-            opened, 4,
-            "a shared H2 failure must hold later opens behind the process gate"
-        );
+        assert_eq!(opened, 4, "a shared H2 failure must hold later opens behind the process gate");
 
         cancel_requested.store(true, Ordering::Release);
         for reconnect in reconnects {
@@ -15561,10 +15113,7 @@ mod tests {
 
     #[test]
     fn reconnect_skip_reason_requires_checkpoint() {
-        assert_eq!(
-            live_reconnect_skip_reason(&None, &None, None, 0, 10),
-            Some("no checkpoint")
-        );
+        assert_eq!(live_reconnect_skip_reason(&None, &None, None, 0, 10), Some("no checkpoint"));
         assert!(live_reconnect_skip_reason(&Some(vec![0x0a]), &None, None, 0, 10).is_none());
         assert!(live_reconnect_skip_reason(&None, &Some(vec![0x0a]), None, 0, 10).is_none());
         assert_eq!(
@@ -15573,7 +15122,8 @@ mod tests {
         );
         assert!(
             live_reconnect_skip_reason(&None, &None, Some("conv-first-turn"), 0, 10).is_none(),
-            "first-turn ResumeAction uses conversation_id when Cursor has not sent a checkpoint yet"
+            "first-turn ResumeAction uses conversation_id when Cursor has not sent a checkpoint \
+             yet"
         );
         assert_eq!(
             live_reconnect_resume_state(&None, &None, Some("conv-first-turn")),
@@ -15645,7 +15195,8 @@ mod tests {
         assert!(!circuit.prefers_http1_at(t0));
         assert!(
             circuit.on_h2_open_timeout_at(t0, epoch),
-            "the first H2 open timeout must pin HTTP/1; waiting for 3 consecutive 20s 409s is the grok-build loop"
+            "the first H2 open timeout must pin HTTP/1; waiting for 3 consecutive 20s 409s is the \
+             grok-build loop"
         );
         assert!(circuit.prefers_http1_at(t0));
         assert!(
@@ -15667,14 +15218,10 @@ mod tests {
             panic!("closed circuit must route H2");
         };
         assert!(circuit.on_h2_open_timeout_at(t0, initial_epoch));
-        assert_eq!(
-            circuit.route_at(t0 + Duration::from_secs(29)),
-            H2CircuitRoute::Http1
-        );
+        assert_eq!(circuit.route_at(t0 + Duration::from_secs(29)), H2CircuitRoute::Http1);
         let probe_at = t0 + TRANSPORT_BREAKER_COOLDOWN;
         let H2CircuitRoute::ProbeHttp2 {
-            probe_id: first_probe,
-            ..
+            probe_id: first_probe, ..
         } = circuit.route_at(probe_at)
         else {
             panic!("cooldown must use a side-effect-free H2 probe, not a user Run");
@@ -15685,14 +15232,10 @@ mod tests {
             "only one request may own the half-open probe"
         );
         assert!(circuit.on_h2_probe_transport_result(probe_at, first_probe, false));
-        assert_eq!(
-            circuit.route_at(probe_at + Duration::from_secs(29)),
-            H2CircuitRoute::Http1
-        );
+        assert_eq!(circuit.route_at(probe_at + Duration::from_secs(29)), H2CircuitRoute::Http1);
         let retry_at = probe_at + TRANSPORT_BREAKER_COOLDOWN;
         let H2CircuitRoute::ProbeHttp2 {
-            probe_id: second_probe,
-            ..
+            probe_id: second_probe, ..
         } = circuit.route_at(retry_at)
         else {
             panic!("failed probe must half-open again after cooldown");
@@ -15708,10 +15251,7 @@ mod tests {
             !circuit.on_h2_open_timeout_at(retry_at, initial_epoch),
             "a late timeout from the pre-probe generation must not reopen a recovered circuit"
         );
-        assert!(matches!(
-            circuit.route_at(retry_at),
-            H2CircuitRoute::Http2(_)
-        ));
+        assert!(matches!(circuit.route_at(retry_at), H2CircuitRoute::Http2(_)));
     }
 
     #[test]
@@ -15764,10 +15304,7 @@ mod tests {
         assert!(circuit.on_h2_probe_transport_result(probe_at, probe, true));
         let rejected_at = probe_at + Duration::from_secs(1);
         assert!(circuit.on_h2_probe_run_failure(rejected_at, probe));
-        assert_eq!(
-            circuit.route_at(rejected_at + Duration::from_secs(29)),
-            H2CircuitRoute::Http1
-        );
+        assert_eq!(circuit.route_at(rejected_at + Duration::from_secs(29)), H2CircuitRoute::Http1);
         assert!(matches!(
             circuit.route_at(rejected_at + TRANSPORT_BREAKER_COOLDOWN),
             H2CircuitRoute::ProbeHttp2 { .. }
@@ -15793,11 +15330,8 @@ mod tests {
             !live_h1_failure_should_probe_h2(true, true, &preconnect),
             "CCP_CURSOR_HTTP1 is an explicit operator transport choice"
         );
-        let ambiguous = CursorError::new(
-            504,
-            "Cursor BidiAppend timed out; acceptance is ambiguous",
-            None,
-        );
+        let ambiguous =
+            CursorError::new(504, "Cursor BidiAppend timed out; acceptance is ambiguous", None);
         assert!(
             !live_h1_failure_should_probe_h2(true, false, &ambiguous),
             "a possibly accepted append must never be replayed over H2"
@@ -15867,10 +15401,7 @@ mod tests {
 
     #[test]
     fn h2_probe_rejects_transport_capability_statuses() {
-        assert!(h2_probe_response_is_viable(
-            reqwest::Version::HTTP_2,
-            reqwest::StatusCode::OK
-        ));
+        assert!(h2_probe_response_is_viable(reqwest::Version::HTTP_2, reqwest::StatusCode::OK));
         assert!(!h2_probe_response_is_viable(
             reqwest::Version::HTTP_2,
             reqwest::StatusCode::MISDIRECTED_REQUEST
@@ -15879,10 +15410,7 @@ mod tests {
             reqwest::Version::HTTP_2,
             reqwest::StatusCode::from_u16(464).unwrap()
         ));
-        assert!(!h2_probe_response_is_viable(
-            reqwest::Version::HTTP_11,
-            reqwest::StatusCode::OK
-        ));
+        assert!(!h2_probe_response_is_viable(reqwest::Version::HTTP_11, reqwest::StatusCode::OK));
         assert!(h2_probe_run_error_is_transport_failure(&CursorError::new(
             421,
             "HTTP_1_1_REQUIRED",
@@ -16222,14 +15750,12 @@ mod tests {
             .expect_err("second generation must time out while capacity is held");
 
         assert_eq!(error.status, 503);
-        assert!(matches!(
-            error.retry_after.as_deref(),
-            Some("1" | "2" | "3")
-        ));
+        assert!(matches!(error.retry_after.as_deref(), Some("1" | "2" | "3")));
         assert!(is_local_live_overload(&error));
         assert!(
             !cursor_start_error_is_same_request_retryable(&error),
-            "the bounded local queue must return control to the HTTP client instead of looping internally"
+            "the bounded local queue must return control to the HTTP client instead of looping \
+             internally"
         );
         assert!(
             !live_start_error_seals_tombstone(&error),
@@ -16251,8 +15777,8 @@ mod tests {
         assert!(is_local_live_overload(&error));
         assert!(
             !live_start_error_seals_tombstone(&error),
-            "a local run-gate queue timeout never crossed Cursor's acceptance boundary, \
-             so it must not seal an ambiguous tombstone"
+            "a local run-gate queue timeout never crossed Cursor's acceptance boundary, so it \
+             must not seal an ambiguous tombstone"
         );
         assert!(
             !cursor_start_error_is_same_request_retryable(&error),
@@ -16286,16 +15812,10 @@ mod tests {
 
     #[test]
     fn generation_admission_defaults_cover_normal_fanout_and_bound_configuration() {
-        assert_eq!(
-            live_generation_concurrency_max(None),
-            LIVE_GENERATION_DEFAULT_MAX
-        );
+        assert_eq!(live_generation_concurrency_max(None), LIVE_GENERATION_DEFAULT_MAX);
         assert_eq!(live_generation_concurrency_max(Some("0")), 1024);
         assert_eq!(live_generation_concurrency_max(Some("99999")), 8192);
-        assert_eq!(
-            live_generation_queue_secs(None),
-            LIVE_GENERATION_DEFAULT_QUEUE_SECS
-        );
+        assert_eq!(live_generation_queue_secs(None), LIVE_GENERATION_DEFAULT_QUEUE_SECS);
         assert_eq!(live_generation_queue_secs(Some("999")), 300);
         assert_eq!(live_generation_resume_reserve(None), 64);
         assert_eq!(live_generation_resume_reserve(Some("0")), 0);
@@ -16310,9 +15830,7 @@ mod tests {
     #[test]
     fn grok_bulk_starts_are_not_classified_as_interactive() {
         assert!(!live_start_is_interactive("cursor-grok-4.6-xhigh-fast"));
-        assert!(!live_start_is_interactive(
-            "cursor:cursor-grok-4.5-high-fast"
-        ));
+        assert!(!live_start_is_interactive("cursor:cursor-grok-4.5-high-fast"));
         assert!(live_start_is_interactive("gemini-3.1-pro"));
         assert!(live_start_is_interactive("claude-fable-5-thinking-max"));
         assert!(live_start_is_interactive("fable"));
@@ -16400,10 +15918,7 @@ mod tests {
             false,
             "stream error received",
         );
-        assert_eq!(
-            fields.get("trigger").and_then(|v| v.as_str()),
-            Some("stream error received")
-        );
+        assert_eq!(fields.get("trigger").and_then(|v| v.as_str()), Some("stream error received"));
         assert_eq!(fields.get("outcome").and_then(|v| v.as_str()), Some("ok"));
     }
 
@@ -16416,10 +15931,7 @@ mod tests {
         );
         assert_eq!(fields.get("reqId").and_then(|v| v.as_str()), Some("req-1"));
         assert_eq!(fields.get("status").and_then(|v| v.as_u64()), Some(409));
-        assert_eq!(
-            fields.get("path").and_then(|v| v.as_str()),
-            Some("live_sse")
-        );
+        assert_eq!(fields.get("path").and_then(|v| v.as_str()), Some("live_sse"));
     }
 
     #[test]
@@ -16428,16 +15940,10 @@ mod tests {
         let mut episode = LiveRecoveryEpisode::default();
         episode.begin(now);
         episode.opens = LIVE_RECOVERY_MAX_OPENS;
-        assert_eq!(
-            episode.skip_reason(now, false),
-            Some("recovery open budget exhausted")
-        );
+        assert_eq!(episode.skip_reason(now, false), Some("recovery open budget exhausted"));
         episode.opens = 0;
         episode.started = Some(now - LIVE_RECOVERY_DEADLINE);
-        assert_eq!(
-            episode.skip_reason(now, false),
-            Some("recovery deadline exhausted")
-        );
+        assert_eq!(episode.skip_reason(now, false), Some("recovery deadline exhausted"));
         assert!(
             episode.skip_reason(now, true).is_none(),
             "HTTP/1 ResumeAction after H2 RST must still have budget at the 45s H2 cap"
@@ -16445,10 +15951,7 @@ mod tests {
         episode.started = Some(now);
         assert!(episode.skip_reason(now, false).is_none());
         episode.started = Some(now - live_h1_open_attempt_timeout());
-        assert_eq!(
-            episode.skip_reason(now, true),
-            Some("recovery deadline exhausted")
-        );
+        assert_eq!(episode.skip_reason(now, true), Some("recovery deadline exhausted"));
     }
 
     #[test]
@@ -16577,7 +16080,8 @@ mod tests {
                 segment_hard_timeout,
             ),
             segment_hard_timeout,
-            "a heartbeat-only post-tool continuation must not fail at the shorter 10-minute sampler budget"
+            "a heartbeat-only post-tool continuation must not fail at the shorter 10-minute \
+             sampler budget"
         );
         assert_eq!(
             live_thinking_idle_budget(
@@ -16655,11 +16159,7 @@ mod tests {
             "a dead stream after text may ResumeAction"
         );
         let now = Instant::now();
-        assert!(held_turn_end_wait_timed_out(
-            Some(now - generous),
-            true,
-            generous
-        ));
+        assert!(held_turn_end_wait_timed_out(Some(now - generous), true, generous));
         assert!(
             !held_turn_end_wait_timed_out(Some(now - generous), false, generous),
             "pending native tool results retain their dedicated TTL"
@@ -16677,28 +16177,20 @@ mod tests {
 
     #[test]
     fn hollow_h2_reconnect_forces_http1() {
-        let rst = "error decoding response body: error reading a body from connection: stream error received: unexpected internal error encountered";
+        let rst = "error decoding response body: error reading a body from connection: stream \
+                   error received: unexpected internal error encountered";
         assert!(
             live_reconnect_should_force_http1(true, 0, false, false, Some(rst)),
-            "H2 INTERNAL_ERROR must switch to real HTTP/1.1 immediately — ResumeAction on H2 is always hollow"
+            "H2 INTERNAL_ERROR must switch to real HTTP/1.1 immediately — ResumeAction on H2 is \
+             always hollow"
         );
         assert!(
             !live_reconnect_should_force_http1(true, 0, false, false, Some("upstream ended")),
             "clean EOF after progress may retry H2 on a fresh client"
         );
-        assert!(live_reconnect_should_force_http1(
-            false, 1, false, false, None
-        ));
-        assert!(!live_reconnect_should_force_http1(
-            false,
-            1,
-            true,
-            false,
-            Some(rst)
-        ));
-        assert!(!live_reconnect_should_force_http1(
-            true, 3, false, false, None
-        ));
+        assert!(live_reconnect_should_force_http1(false, 1, false, false, None));
+        assert!(!live_reconnect_should_force_http1(false, 1, true, false, Some(rst)));
+        assert!(!live_reconnect_should_force_http1(true, 3, false, false, None));
         assert!(
             !live_reconnect_should_force_http1(true, 0, false, true, Some(rst)),
             "464-rejected HTTP/1 must not be forced back, or the next loop GiveUps remaining H2"
@@ -16707,11 +16199,13 @@ mod tests {
 
     #[test]
     fn h2_internal_error_is_a_stream_reset() {
-        let msg = "error decoding response body: error reading a body from connection: stream error received: unexpected internal error encountered";
+        let msg = "error decoding response body: error reading a body from connection: stream \
+                   error received: unexpected internal error encountered";
         assert!(is_h2_stream_reset(msg));
         assert!(
             is_h2_stream_reset(
-                "error decoding response body: error reading a body from connection: stream closed because of a broken pipe"
+                "error decoding response body: error reading a body from connection: stream \
+                 closed because of a broken pipe"
             ),
             "Clash/H2 broken pipe must force HTTP/1 ResumeAction, same as INTERNAL_ERROR"
         );
@@ -16761,14 +16255,13 @@ mod tests {
             .pop()
             .expect("EOS frame");
         let (continued, event, _) = drive_native_task_frame(frame, None, None).await;
-        assert!(
-            !continued,
-            "EOS must close a live segment when no turn_ended arrives"
-        );
+        assert!(!continued, "EOS must close a live segment when no turn_ended arrives");
         match event.expect("text event") {
-            Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text })) => {
+            Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                text,
+            })) => {
                 assert_eq!(text, "answer");
-            }
+            },
             other => panic!("expected normalized text, got {other:?}"),
         }
     }
@@ -16785,7 +16278,9 @@ mod tests {
         let text: String = events
             .iter()
             .filter_map(|event| match event {
-                LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text }) => Some(text.as_str()),
+                LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                    text,
+                }) => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -16800,10 +16295,7 @@ mod tests {
 
     #[test]
     fn reconnect_client_follows_force_flag_not_env() {
-        assert!(
-            reconnect_prefers_http1(true),
-            "H2 INTERNAL_ERROR must pin http1_only()"
-        );
+        assert!(reconnect_prefers_http1(true), "H2 INTERNAL_ERROR must pin http1_only()");
         assert!(
             !reconnect_prefers_http1(false),
             "464 flip-back must rebuild H2 even when CCP_CURSOR_HTTP1=1"
@@ -16942,7 +16434,6 @@ mod tests {
             request_context: &request_context,
             decode_failures: &mut decode_failures,
             coalescer: &mut coalescer,
-            sand_empty_end: None,
         };
         let frame = ConnectFrame {
             flags: FLAG_END,
@@ -17021,10 +16512,7 @@ mod tests {
             .insert(handle)
             .expect("insert failed run");
         assert!(
-            matches!(
-                LiveRunRegistry::probe_run(session_id, None),
-                LiveRunProbe::Free
-            ),
+            matches!(LiveRunRegistry::probe_run(session_id, None), LiveRunProbe::Free),
             "the first retry must start fresh instead of replaying the terminal error"
         );
     }
@@ -17040,7 +16528,9 @@ mod tests {
             command_tx,
             pending: Arc::new(Mutex::new(Vec::new())),
             terminal_error: Arc::new(Mutex::new(Some(TerminalOutcome {
-                message: "Connect error 429: ERROR_RESOURCE_EXHAUSTED: Unable to reach the model provider [resource_exhausted]".into(),
+                message: "Connect error 429: ERROR_RESOURCE_EXHAUSTED: Unable to reach the model \
+                          provider [resource_exhausted]"
+                    .into(),
                 created_at: Instant::now(),
             }))),
             completed: Arc::new(AtomicBool::new(true)),
@@ -17054,10 +16544,7 @@ mod tests {
             .insert(handle)
             .expect("insert quota failure");
         assert!(
-            matches!(
-                LiveRunRegistry::probe_run(&session, None),
-                LiveRunProbe::Free
-            ),
+            matches!(LiveRunRegistry::probe_run(&session, None), LiveRunProbe::Free),
             "the next grok turn must not replay a consumed 429 as 502"
         );
         LiveRunRegistry::clear();
@@ -17091,10 +16578,7 @@ mod tests {
             .expect("insert empty-turn run");
 
         assert!(
-            matches!(
-                LiveRunRegistry::probe_run(&session, None),
-                LiveRunProbe::Free
-            ),
+            matches!(LiveRunRegistry::probe_run(&session, None), LiveRunProbe::Free),
             "a retryable terminal marker must hand off without waiting for driver cleanup"
         );
         assert!(
@@ -17135,10 +16619,7 @@ mod tests {
             .expect("insert ambiguous run");
 
         assert!(
-            matches!(
-                LiveRunRegistry::probe_run(&session, None),
-                LiveRunProbe::Occupied
-            ),
+            matches!(LiveRunRegistry::probe_run(&session, None), LiveRunProbe::Occupied),
             "ambiguous acceptance must remain occupied until driver cleanup completes"
         );
         handle.completed.store(true, Ordering::Release);
@@ -17160,7 +16641,9 @@ mod tests {
             command_tx,
             pending: Arc::new(Mutex::new(Vec::new())),
             terminal_error: Arc::new(Mutex::new(Some(TerminalOutcome {
-                message: "Connect error 502: ERROR_OPENAI: Unable to reach the model provider [unavailable]".into(),
+                message: "Connect error 502: ERROR_OPENAI: Unable to reach the model provider \
+                          [unavailable]"
+                    .into(),
                 created_at: Instant::now(),
             }))),
             completed: Arc::new(AtomicBool::new(false)),
@@ -17175,11 +16658,9 @@ mod tests {
             .expect("insert transport run");
 
         assert!(
-            matches!(
-                LiveRunRegistry::probe_run(&session, None),
-                LiveRunProbe::Occupied
-            ),
-            "a generic transport error may follow partial output and must not authorize an early duplicate"
+            matches!(LiveRunRegistry::probe_run(&session, None), LiveRunProbe::Occupied),
+            "a generic transport error may follow partial output and must not authorize an early \
+             duplicate"
         );
         LiveRunRegistry::clear();
     }
@@ -17199,14 +16680,12 @@ mod tests {
         let handle = durable_running_handle(&session, "empty-turn-ledger-run", fingerprint);
         store_terminal_error(
             &handle.terminal_error,
-            "Cursor upstream finished this turn without text or tool calls; retry this turn (stale Cursor conversation reset; retry this message to continue)",
+            "Cursor upstream finished this turn without text or tool calls; retry this turn \
+             (stale Cursor conversation reset; retry this message to continue)",
         );
         handle.completed.store(true, Ordering::Release);
 
-        assert!(matches!(
-            LiveRunRegistry::probe_run(&session, None),
-            LiveRunProbe::Free
-        ));
+        assert!(matches!(LiveRunRegistry::probe_run(&session, None), LiveRunProbe::Free));
         // The in-memory slot and durable operation marker must transition
         // together.  A same-fingerprint fresh-history retry should be able to
         // claim immediately rather than seeing the old Dispatched marker as
@@ -17228,7 +16707,8 @@ mod tests {
 
     #[test]
     fn policy_rate_limit_429_is_terminal_never_seals_and_frees_the_slot() {
-        let free_plan = "Connect error 429: ERROR_RATE_LIMITED_CHANGEABLE: Named models unavailable — Free plans can only use Auto. [resource_exhausted]";
+        let free_plan = "Connect error 429: ERROR_RATE_LIMITED_CHANGEABLE: Named models \
+                         unavailable — Free plans can only use Auto. [resource_exhausted]";
         assert!(
             !live_error_is_same_request_retryable(free_plan),
             "policy 429s must surface verbatim on the first upstream response"
@@ -17238,7 +16718,8 @@ mod tests {
         assert!(!live_start_error_seals_tombstone(&err));
         assert!(!terminal_error_is_ambiguous_accept(free_plan));
 
-        let quota = "Connect error 429: ERROR_PRO_USER_RATE_LIMIT_EXCEEDED: Rate limit exceeded. [resource_exhausted]";
+        let quota = "Connect error 429: ERROR_PRO_USER_RATE_LIMIT_EXCEEDED: Rate limit exceeded. \
+                     [resource_exhausted]";
         assert!(!live_error_is_same_request_retryable(quota));
         assert!(!terminal_error_is_ambiguous_accept(quota));
 
@@ -17247,7 +16728,8 @@ mod tests {
         // original Run's state is unknown, so it must stay ambiguous
         // (fail-closed) to prevent duplicate execution.
         let wrapped = format!(
-            "Cursor resume produced no progress before the stream stalled (reconnect failed: {free_plan})"
+            "Cursor resume produced no progress before the stream stalled (reconnect failed: \
+             {free_plan})"
         );
         assert!(terminal_error_is_ambiguous_accept(&wrapped));
     }
@@ -17257,7 +16739,8 @@ mod tests {
         let _registry = lock_live_registry_for_test();
         let session = format!("policy-429-{}", uuid::Uuid::new_v4());
         LiveRunRegistry::clear();
-        let text = "Connect error 429: ERROR_RATE_LIMITED_CHANGEABLE: Named models unavailable — Free plans can only use Auto. [resource_exhausted]";
+        let text = "Connect error 429: ERROR_RATE_LIMITED_CHANGEABLE: Named models unavailable — \
+                    Free plans can only use Auto. [resource_exhausted]";
         let (command_tx, _command_rx) = mpsc::channel(1);
         let handle = Arc::new(CursorLiveRunHandle {
             run_id: "policy-429-run".into(),
@@ -17278,18 +16761,14 @@ mod tests {
             .insert(handle)
             .expect("insert policy 429 failure");
         match LiveRunRegistry::probe_run(&session, None) {
-            LiveRunProbe::TerminalError(delivered) => assert_eq!(
-                delivered, text,
-                "the verbatim policy 429 must be delivered once"
-            ),
+            LiveRunProbe::TerminalError(delivered) => {
+                assert_eq!(delivered, text, "the verbatim policy 429 must be delivered once")
+            },
             LiveRunProbe::Free => panic!("expected TerminalError, got Free"),
             LiveRunProbe::Occupied => panic!("expected TerminalError, got Occupied"),
         }
         assert!(
-            matches!(
-                LiveRunRegistry::probe_run(&session, None),
-                LiveRunProbe::Free
-            ),
+            matches!(LiveRunRegistry::probe_run(&session, None), LiveRunProbe::Free),
             "the slot must already be free for the next POST"
         );
         LiveRunRegistry::clear();
@@ -17689,10 +17168,7 @@ mod tests {
             live_reconnect_open_timeout(Duration::from_secs(5), true),
             Duration::from_secs(5)
         );
-        assert_eq!(
-            live_reconnect_open_timeout(Duration::ZERO, true),
-            Duration::ZERO
-        );
+        assert_eq!(live_reconnect_open_timeout(Duration::ZERO, true), Duration::ZERO);
     }
 
     #[tokio::test]
@@ -17741,15 +17217,8 @@ mod tests {
         pending.queue(pending_exec(2, "read-2"), Duration::from_millis(50));
         assert_eq!(pending.collecting.len(), 1);
         let ok = control_close_collecting_natives(&mut pending, &outbound).await;
-        assert!(
-            matches!(ok, Ok(false)),
-            "transport send fail is Ok(false), not terminal: {ok:?}"
-        );
-        assert_eq!(
-            pending.collecting.len(),
-            1,
-            "failed close must not drain collecting natives"
-        );
+        assert!(matches!(ok, Ok(false)), "transport send fail is Ok(false), not terminal: {ok:?}");
+        assert_eq!(pending.collecting.len(), 1, "failed close must not drain collecting natives");
         assert_eq!(pending.collecting[0].tool_use_id, "read-2");
     }
 
@@ -17805,10 +17274,7 @@ mod tests {
             msg: "error decoding response body",
             src: Src("connection reset"),
         };
-        assert_eq!(
-            format_error_chain(&err),
-            "error decoding response body: connection reset"
-        );
+        assert_eq!(format_error_chain(&err), "error decoding response body: connection reset");
     }
 
     #[test]
@@ -17835,13 +17301,11 @@ mod tests {
             anthropic_error_type_from_live_error("Cursor error 429: BidiAppend failed"),
             "rate_limit_error"
         );
-        assert_eq!(
-            anthropic_error_type_from_live_error("Cursor stream stalled"),
-            "api_error"
-        );
+        assert_eq!(anthropic_error_type_from_live_error("Cursor stream stalled"), "api_error");
         assert_eq!(
             anthropic_error_type_from_live_error(
-                "Connect error 502: This model is not available in your country or region [internal]"
+                "Connect error 502: This model is not available in your country or region \
+                 [internal]"
             ),
             "permission_error"
         );
@@ -17956,11 +17420,8 @@ mod tests {
         );
         assert!(live_send_failure_is_terminal(&mid_stream));
 
-        let send_wrapper = CursorError::new(
-            504,
-            "Cursor BidiAppend timed out; acceptance is ambiguous",
-            None,
-        );
+        let send_wrapper =
+            CursorError::new(504, "Cursor BidiAppend timed out; acceptance is ambiguous", None);
         assert!(
             !cursor_start_error_is_same_request_retryable(&send_wrapper),
             "a timed-out in-flight send must not be replayed as a new Run"
@@ -18007,7 +17468,9 @@ mod tests {
 
         let get = KvServerMessage {
             id: 72,
-            get_blob_args: Some(proto::GetBlobArgs { blob_id: key }),
+            get_blob_args: Some(proto::GetBlobArgs {
+                blob_id: key,
+            }),
             set_blob_args: None,
             span_context: None,
         };
@@ -18144,7 +17607,8 @@ mod tests {
 
     #[test]
     fn kv_overflow_after_client_progress_is_not_replayed() {
-        let raw = "Cursor KV reply send failed: Cursor upstream HTTP 413 — Cursor KV blob store limit exceeded (blobs=4097)";
+        let raw = "Cursor KV reply send failed: Cursor upstream HTTP 413 — Cursor KV blob store \
+                   limit exceeded (blobs=4097)";
         let marked = annotate_kv_overflow_acceptance_with_progress(
             raw.to_string(),
             Some("ordinary prompt"),
@@ -18309,10 +17773,7 @@ mod tests {
         let admission = ResumeAdmission::default();
         admission.set_deadline(Instant::now() - Duration::from_millis(1));
 
-        assert_eq!(
-            admission.try_admit(Instant::now()),
-            Err(ResumeAdmissionError::Expired)
-        );
+        assert_eq!(admission.try_admit(Instant::now()), Err(ResumeAdmissionError::Expired));
         assert_eq!(admission.state(), RESUME_ADMISSION_EXPIRED);
     }
 
@@ -18514,7 +17975,8 @@ mod tests {
         assert!(
             !live_resume_error_is_dead_driver(&CursorError::new(
                 503,
-                "Cursor live resume dispatch timed out before driver acceptance; retry this tool result",
+                "Cursor live resume dispatch timed out before driver acceptance; retry this tool \
+                 result",
                 None
             )),
             "a late driver is still alive; 503 must retry the same tool result, not supersede"
@@ -18530,13 +17992,11 @@ mod tests {
             );
         }
         let err = resume_dispatch_retryable_error(
-            "Cursor live resume dispatch timed out before driver acceptance; retry this tool result",
+            "Cursor live resume dispatch timed out before driver acceptance; retry this tool \
+             result",
         );
         assert_eq!(err.status, 503);
-        assert_eq!(
-            crate::retry::classify_proxy_error_status(err.status, &err.message),
-            503
-        );
+        assert_eq!(crate::retry::classify_proxy_error_status(err.status, &err.message), 503);
         assert_eq!(
             crate::retry::anthropic_error_kind_for_status(err.status, &err.message),
             "api_error"
@@ -18610,10 +18070,7 @@ mod tests {
 
     #[test]
     fn live_request_fingerprint_is_stable_for_durable_replay() {
-        assert_eq!(
-            live_request_fingerprint(b"operation"),
-            0x9bf5_a24e_4aa7_7998
-        );
+        assert_eq!(live_request_fingerprint(b"operation"), 0x9bf5_a24e_4aa7_7998);
     }
 
     #[test]
@@ -18648,16 +18105,13 @@ mod tests {
         let mut sink = Some(event_tx);
         let pending_shared = Arc::new(Mutex::new(Vec::new()));
         let mut segment_replay = SegmentReplayLog::default();
-        let keep_bidi = expose_collected_tools(
-            &mut pending,
-            &pending_shared,
-            &mut sink,
-            &mut segment_replay,
-        )
-        .await;
+        let keep_bidi =
+            expose_collected_tools(&mut pending, &pending_shared, &mut sink, &mut segment_replay)
+                .await;
         assert!(
             !keep_bidi,
-            "mixed ClientOnly+native must end BiDi so the next POST includes Workflow/Skill results"
+            "mixed ClientOnly+native must end BiDi so the next POST includes Workflow/Skill \
+             results"
         );
         let event = event_rx.recv().await.expect("NativeToolBatch");
         match event {
@@ -18665,7 +18119,7 @@ mod tests {
                 assert_eq!(tools.len(), 1);
                 assert_eq!(tools[0].name, "Workflow");
                 assert_eq!(tools[0].tool_use_id, "wf-1");
-            }
+            },
             other => panic!("expected NativeToolBatch, got {other:?}"),
         }
         let shared = pending_shared.lock().unwrap();
@@ -18683,10 +18137,7 @@ mod tests {
         let session = format!("starting-session-{}", uuid::Uuid::new_v4());
         LiveRunRegistry::clear();
         let reservation = LiveRunRegistry::reserve(&session).expect("reserve");
-        assert!(
-            LiveRunRegistry::get(&session).is_none(),
-            "Starting has no runnable handle"
-        );
+        assert!(LiveRunRegistry::get(&session).is_none(), "Starting has no runnable handle");
         assert!(
             LiveRunRegistry::is_occupied(&session),
             "Starting must look occupied to concurrent POSTs"
@@ -18931,10 +18382,7 @@ mod tests {
 
         assert_eq!(handle.request_fingerprint(), 31);
         handle.completed.store(true, Ordering::Release);
-        assert!(matches!(
-            LiveRunRegistry::probe_run(&session, None),
-            LiveRunProbe::Free
-        ));
+        assert!(matches!(LiveRunRegistry::probe_run(&session, None), LiveRunProbe::Free));
         LiveRunRegistry::clear();
     }
 
@@ -18970,11 +18418,7 @@ mod tests {
                 Some("Conversation data missing (1 missing blob: abc)".into()),
             ),
         );
-        assert!(
-            annotated.message.contains("conversation reset"),
-            "{}",
-            annotated.message
-        );
+        assert!(annotated.message.contains("conversation reset"), "{}", annotated.message);
         let recovered = super::super::conversation::continuation_for(Some(session_id));
         assert_ne!(recovered.conversation_id, original);
         assert!(!recovered.has_checkpoint);
@@ -18986,10 +18430,7 @@ mod tests {
         let session = format!("try-claim-{}", uuid::Uuid::new_v4());
         LiveRunRegistry::clear();
         let reservation = LiveRunRegistry::reserve(&session).expect("reserve");
-        assert!(matches!(
-            LiveRunRegistry::try_claim_run(&session, None),
-            LiveSlotClaim::Starting
-        ));
+        assert!(matches!(LiveRunRegistry::try_claim_run(&session, None), LiveSlotClaim::Starting));
         assert!(matches!(
             LiveRunRegistry::conflict_action(&session, None),
             LiveConflictAction::Http409
@@ -19005,10 +18446,7 @@ mod tests {
         LiveRunRegistry::clear();
         let reservation = LiveRunRegistry::reserve(&session).expect("reserve");
         reservation.seal_ambiguous(Instant::now() + Duration::from_secs(60));
-        assert!(matches!(
-            LiveRunRegistry::try_claim_run(&session, None),
-            LiveSlotClaim::Ambiguous
-        ));
+        assert!(matches!(LiveRunRegistry::try_claim_run(&session, None), LiveSlotClaim::Ambiguous));
         assert!(matches!(
             LiveRunRegistry::conflict_action(&session, None),
             LiveConflictAction::Http409
@@ -19086,10 +18524,7 @@ mod tests {
         reservation
             .insert(dummy_handle("already-running"))
             .expect("insert running");
-        assert!(matches!(
-            LiveRunRegistry::try_claim_run(&session, None),
-            LiveSlotClaim::Running
-        ));
+        assert!(matches!(LiveRunRegistry::try_claim_run(&session, None), LiveSlotClaim::Running));
         assert!(LiveRunRegistry::get(&session).is_some());
         LiveRunRegistry::clear();
     }
@@ -19104,10 +18539,7 @@ mod tests {
             .insert(dummy_handle("to-supersede"))
             .expect("insert running");
         assert!(
-            matches!(
-                LiveRunRegistry::try_claim_run(&session, None),
-                LiveSlotClaim::Running
-            ),
+            matches!(LiveRunRegistry::try_claim_run(&session, None), LiveSlotClaim::Running),
             "an unbound caller must 409 rather than cancel whichever Run is current"
         );
         assert_eq!(
@@ -19157,10 +18589,7 @@ mod tests {
             .expect("insert newer run");
 
         assert!(
-            matches!(
-                LiveRunRegistry::conflict_action(&session, None),
-                LiveConflictAction::Http409
-            ),
+            matches!(LiveRunRegistry::conflict_action(&session, None), LiveConflictAction::Http409),
             "a generic/stale conflict must not cancel whichever Run is current"
         );
         assert!(matches!(
@@ -19515,7 +18944,7 @@ mod tests {
         match outcome {
             super::super::LiveResumeOutcome::SupersedeRunning(run_id) => {
                 assert_eq!(run_id, "partial-generation");
-            }
+            },
             _ => panic!("a partial current batch must supersede the observed generation"),
         }
         LiveRunRegistry::clear();
@@ -19578,7 +19007,10 @@ mod tests {
             panic!("observed generation must be atomically claimed");
         };
         let driver = tokio::spawn(async move {
-            let Some(RunCommand::Cancel { ack: Some(ack) }) = command_rx.recv().await else {
+            let Some(RunCommand::Cancel {
+                ack: Some(ack),
+            }) = command_rx.recv().await
+            else {
                 panic!("replacement must request acknowledged cancellation");
             };
             completed.store(true, Ordering::Release);
@@ -19625,10 +19057,7 @@ mod tests {
             "get_run hides a cancel-requested handle so compact's next POST must not depend on it"
         );
         assert!(
-            matches!(
-                LiveRunRegistry::probe_run(&session, None),
-                LiveRunProbe::Occupied
-            ),
+            matches!(LiveRunRegistry::probe_run(&session, None), LiveRunProbe::Occupied),
             "the dying handle still occupies the slot until teardown finishes"
         );
         let body: crate::anthropic::schema::MessagesRequest =
@@ -19687,9 +19116,7 @@ mod tests {
             error.contains("completion is ambiguous"),
             "closed control channel must fail closed: {error}"
         );
-        assert!(LiveRunRegistry::is_ambiguous_for_operation(
-            &session, None, 77
-        ));
+        assert!(LiveRunRegistry::is_ambiguous_for_operation(&session, None, 77));
         assert!(matches!(
             LiveRunRegistry::try_claim_run_for_operation(&session, None, 77),
             LiveSlotClaim::Ambiguous
@@ -19907,11 +19334,13 @@ mod tests {
         );
         assert!(
             super::super::live_start_should_wait_without_admission(&session, None, 11),
-            "an identical retry must wait for the hidden generation to publish replay/terminal state"
+            "an identical retry must wait for the hidden generation to publish replay/terminal \
+             state"
         );
         assert!(
             !super::super::live_start_should_wait_without_admission(&session, None, 22),
-            "a different fresh operation may reacquire capacity and claim the replaceable generation"
+            "a different fresh operation may reacquire capacity and claim the replaceable \
+             generation"
         );
         store_terminal_error(&handle.terminal_error, "Cursor live run cancelled");
         assert!(
@@ -19983,7 +19412,8 @@ mod tests {
         reservation.protect_on_drop();
         let error = CursorError::new(
             409,
-            "Cursor live run ended in an ambiguous upstream state; replacement blocked: acceptance is ambiguous",
+            "Cursor live run ended in an ambiguous upstream state; replacement blocked: \
+             acceptance is ambiguous",
             None,
         );
         let error =
@@ -20032,7 +19462,8 @@ mod tests {
         reservation.protect_on_drop();
         let error = CursorError::new(
             409,
-            "Cursor live run ended in an ambiguous upstream state; replacement blocked: acceptance is ambiguous",
+            "Cursor live run ended in an ambiguous upstream state; replacement blocked: \
+             acceptance is ambiguous",
             None,
         );
         let error = match finish_replacement_after_cancel(reservation, superseded, true, Err(error))
@@ -20300,10 +19731,7 @@ mod tests {
         else {
             panic!("an observed generation that sealed Succeeded must still be replaceable");
         };
-        assert!(
-            superseded.is_none(),
-            "Succeeded has no live handle to cancel"
-        );
+        assert!(superseded.is_none(), "Succeeded has no live handle to cancel");
         assert!(LiveRunRegistry::is_starting_run(&session, None));
         reservation.release();
         LiveRunRegistry::clear();
@@ -20323,7 +19751,8 @@ mod tests {
                 LiveRunRegistry::claim_replacement_for_occupied_slot(&session, None),
                 LiveReplacementClaim::Conflict
             ),
-            "a Running occupant must be claimed by observed run id, not the Starting/Succeeded path"
+            "a Running occupant must be claimed by observed run id, not the Starting/Succeeded \
+             path"
         );
         assert_eq!(
             LiveRunRegistry::running_generation(&session, None).as_deref(),
@@ -20352,19 +19781,22 @@ mod tests {
     fn ambiguous_cancel_probe_error_blocks_new_run() {
         assert!(
             live_probe_error_blocks_new_run(
-                "Cursor live cancellation interrupted an operation whose completion is unresolved; acceptance is ambiguous"
+                "Cursor live cancellation interrupted an operation whose completion is \
+                 unresolved; acceptance is ambiguous"
             ),
             "an ambiguous cancel must remain fail-closed"
         );
         assert!(live_probe_error_blocks_new_run(
-            "Cursor live run ended in an ambiguous upstream state; replacement blocked: acceptance is ambiguous"
+            "Cursor live run ended in an ambiguous upstream state; replacement blocked: \
+             acceptance is ambiguous"
         ));
         assert!(
             live_probe_error_blocks_new_run("Cursor live run hard timeout"),
             "a definitive non-retryable failure must still 502"
         );
         assert!(!live_probe_error_blocks_new_run(
-            "Connect error 429: ERROR_RESOURCE_EXHAUSTED: Unable to reach the model provider [resource_exhausted]"
+            "Connect error 429: ERROR_RESOURCE_EXHAUSTED: Unable to reach the model provider \
+             [resource_exhausted]"
         ));
     }
 
@@ -20375,10 +19807,7 @@ mod tests {
             resolve_advertised_name("Bash", Some(&allowed)).as_deref(),
             Some("run_terminal_command")
         );
-        assert_eq!(
-            resolve_advertised_name("Read", Some(&allowed)).as_deref(),
-            Some("read_file")
-        );
+        assert_eq!(resolve_advertised_name("Read", Some(&allowed)).as_deref(), Some("read_file"));
         assert!(
             resolve_advertised_name("Write", Some(&allowed)).is_none(),
             "unadvertised Cursor tools must still throw, not invent a name"
@@ -20409,14 +19838,8 @@ mod tests {
             "todo_write".to_string(),
             "get_command_or_subagent_output".to_string(),
         ]);
-        assert_eq!(
-            resolve_advertised_name("Write", Some(&grok)).as_deref(),
-            Some("write")
-        );
-        assert_eq!(
-            resolve_advertised_name("LS", Some(&grok)).as_deref(),
-            Some("list_dir")
-        );
+        assert_eq!(resolve_advertised_name("Write", Some(&grok)).as_deref(), Some("write"));
+        assert_eq!(resolve_advertised_name("LS", Some(&grok)).as_deref(), Some("list_dir"));
         assert_eq!(
             resolve_advertised_name("TodoWrite", Some(&grok)).as_deref(),
             Some("todo_write")
@@ -20462,12 +19885,10 @@ mod tests {
         assert_eq!(
             resolve_advertised_name("Bash", Some(&both)).as_deref(),
             Some("Bash"),
-            "Claude Code sessions must not emit grok run_terminal_command just because the alias exists"
+            "Claude Code sessions must not emit grok run_terminal_command just because the alias \
+             exists"
         );
-        assert_eq!(
-            resolve_advertised_name("Read", Some(&both)).as_deref(),
-            Some("Read")
-        );
+        assert_eq!(resolve_advertised_name("Read", Some(&both)).as_deref(), Some("Read"));
     }
 
     fn pi_edit_exec(replacements: usize) -> PendingCursorExec {
@@ -20490,11 +19911,7 @@ mod tests {
             id: 700,
             exec_id: Some("pi-edit-700".into()),
             tool_use_id: "pi-edit-call-700".into(),
-            claude_name: if replacements > 1 {
-                "MultiEdit".into()
-            } else {
-                "Edit".into()
-            },
+            claude_name: if replacements > 1 { "MultiEdit".into() } else { "Edit".into() },
             claude_input: serde_json::json!({
                 "file_path": "/tmp/example.rs",
                 "edits": edits_json,
@@ -20566,14 +19983,14 @@ mod tests {
 
         let mut results = Vec::new();
         for (index, exec) in first.iter().enumerate() {
-            let is_first_continuation = matches!(
-                exec.kind,
-                CursorExecKind::PiEditContinuation { parent_id: 700, .. }
-            );
-            let is_second_continuation = matches!(
-                exec.kind,
-                CursorExecKind::PiEditContinuation { parent_id: 701, .. }
-            );
+            let is_first_continuation = matches!(exec.kind, CursorExecKind::PiEditContinuation {
+                parent_id: 700,
+                ..
+            });
+            let is_second_continuation = matches!(exec.kind, CursorExecKind::PiEditContinuation {
+                parent_id: 701,
+                ..
+            });
             let result = if is_first_continuation {
                 serde_json::json!({
                     "type": "tool_result",
@@ -20686,10 +20103,7 @@ mod tests {
         let reservation = LiveRunRegistry::reserve(&session).expect("reserve");
         assert!(LiveRunRegistry::cancel(&session));
         let rx = reservation.cancelled();
-        assert!(
-            *rx.borrow(),
-            "send_replace must persist cancel even if no receiver existed yet"
-        );
+        assert!(*rx.borrow(), "send_replace must persist cancel even if no receiver existed yet");
         LiveRunRegistry::clear();
     }
 
@@ -20783,11 +20197,7 @@ mod tests {
         LiveRunRegistry::clear();
         let old = durable_running_handle(&session, "cancel-generation-old", fingerprint);
 
-        assert!(LiveRunRegistry::cancel_run_if_generation(
-            &session,
-            None,
-            old.run_id(),
-        ));
+        assert!(LiveRunRegistry::cancel_run_if_generation(&session, None, old.run_id(),));
         assert!(matches!(
             super::super::operation_ledger::admit(&key, fingerprint),
             super::super::operation_ledger::OperationAdmission::Ambiguous(_)
@@ -20797,11 +20207,7 @@ mod tests {
         // owner. The old marker remains scoped ambiguous until a definitive
         // terminal transition or expiry.
         let replacement = durable_running_handle(&session, "cancel-generation-new", 403);
-        assert!(!LiveRunRegistry::cancel_run_if_generation(
-            &session,
-            None,
-            old.run_id(),
-        ));
+        assert!(!LiveRunRegistry::cancel_run_if_generation(&session, None, old.run_id(),));
         assert!(!replacement.is_cancel_requested());
         LiveRunRegistry::clear();
     }
@@ -20872,11 +20278,7 @@ mod tests {
             .expect("reserve old")
             .insert(Arc::clone(&old))
             .expect("insert old");
-        assert!(LiveRunRegistry::cancel_run_if_generation(
-            &session,
-            None,
-            "old-generation"
-        ));
+        assert!(LiveRunRegistry::cancel_run_if_generation(&session, None, "old-generation"));
 
         let replacement = dummy_handle("replacement-generation");
         LiveRunRegistry::reserve(&session)
@@ -20886,11 +20288,7 @@ mod tests {
 
         // This is the stale deadline task from the old generation.  A plain
         // session-wide cancel would kill the replacement here.
-        assert!(!LiveRunRegistry::cancel_run_if_generation(
-            &session,
-            None,
-            "old-generation"
-        ));
+        assert!(!LiveRunRegistry::cancel_run_if_generation(&session, None, "old-generation"));
         assert!(!replacement.cancel_requested.load(Ordering::Acquire));
         assert_eq!(
             LiveRunRegistry::running_generation(&session, None).as_deref(),
@@ -20933,12 +20331,8 @@ mod tests {
         assert!(terminal_error_is_ambiguous_accept(
             "Cursor resume produced no progress before the stream ended"
         ));
-        assert!(terminal_error_is_ambiguous_accept(
-            "Cursor live open timed out after 20s"
-        ));
-        assert!(!terminal_error_is_ambiguous_accept(
-            "Cursor live run hard timeout"
-        ));
+        assert!(terminal_error_is_ambiguous_accept("Cursor live open timed out after 20s"));
+        assert!(!terminal_error_is_ambiguous_accept("Cursor live run hard timeout"));
     }
 
     #[test]
@@ -20954,14 +20348,8 @@ mod tests {
 
         let nested_res = LiveRunRegistry::reserve_run(&session, Some("agent-nested"))
             .expect("nested slot must be free while parent is running");
-        assert!(
-            LiveRunRegistry::get(&session).is_some(),
-            "parent slot must stay occupied"
-        );
-        assert!(LiveRunRegistry::is_occupied_run(
-            &session,
-            Some("agent-nested")
-        ));
+        assert!(LiveRunRegistry::get(&session).is_some(), "parent slot must stay occupied");
+        assert!(LiveRunRegistry::is_occupied_run(&session, Some("agent-nested")));
         let nested = dummy_handle("nested-run");
         nested_res
             .insert(Arc::clone(&nested))
@@ -21005,10 +20393,7 @@ mod tests {
             parent_agent_id: Some("agent%2Fparent"),
             account_key: None,
         };
-        assert_eq!(
-            live_run_key_for(parent),
-            format!("p:{}:{session}", session.len())
-        );
+        assert_eq!(live_run_key_for(parent), format!("p:{}:{session}", session.len()));
         assert_eq!(
             live_run_key_for(nested),
             format!("a:{}:{session}13:agent%2Fchild", session.len())
@@ -21126,9 +20511,12 @@ mod tests {
 
     #[tokio::test]
     async fn interaction_heartbeat_does_not_refresh_idle_progress() {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{AgentServerMessage, InteractionHeartbeat, InteractionUpdate};
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{AgentServerMessage, InteractionHeartbeat, InteractionUpdate},
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -21276,10 +20664,8 @@ mod tests {
         // not by the native/XML resolver.  When Claude Code sends both its
         // legacy Edit entry and the 20250728 editor, the canonical name must
         // win or the CLI prints "Edit unavailable" and switches tools.
-        let allowed = BTreeSet::from([
-            "Edit".to_string(),
-            "str_replace_based_edit_tool".to_string(),
-        ]);
+        let allowed =
+            BTreeSet::from(["Edit".to_string(), "str_replace_based_edit_tool".to_string()]);
         for (mapped, provider) in [
             ("Edit", "claude-local"),
             ("StrReplace", "claude-local"),
@@ -21300,10 +20686,7 @@ mod tests {
             client_only_anthropic_name("Edit", "claude-local", Some(&legacy_only)).as_deref(),
             Some("Edit")
         );
-        assert_eq!(
-            client_only_anthropic_name("other/Edit", "other", Some(&allowed)),
-            None
-        );
+        assert_eq!(client_only_anthropic_name("other/Edit", "other", Some(&allowed)), None);
     }
 
     #[test]
@@ -21357,7 +20740,8 @@ mod tests {
         assert_eq!(
             client_only_anthropic_name("search", "provider_a", Some(&same_leaf_different_provider)),
             None,
-            "provider-aware reconstruction must never match a same-leaf MCP tool from another provider"
+            "provider-aware reconstruction must never match a same-leaf MCP tool from another \
+             provider"
         );
     }
 
@@ -21585,10 +20969,7 @@ mod tests {
             None,
             "allowed=None must not invent web_fetch even with claude-local provider"
         );
-        assert_eq!(
-            client_only_anthropic_name("enter_plan_mode", "", None),
-            None
-        );
+        assert_eq!(client_only_anthropic_name("enter_plan_mode", "", None), None);
         assert_eq!(
             client_only_anthropic_name("Workflow", "claude-local", None),
             None,
@@ -21628,7 +21009,8 @@ mod tests {
         assert_eq!(
             client_only_anthropic_name("Task", "", Some(&allowed)),
             None,
-            "bare Task without an MCP qualifier is Cursor native Task — only the native-Task branch may translate it"
+            "bare Task without an MCP qualifier is Cursor native Task — only the native-Task \
+             branch may translate it"
         );
         assert_eq!(
             client_only_anthropic_name("mcp_claude-local_Task", "evil", Some(&allowed)),
@@ -21657,7 +21039,8 @@ mod tests {
         assert_eq!(
             client_only_anthropic_name("Agent", "", Some(&agent_only)).as_deref(),
             Some("Agent"),
-            "Agent has no Cursor-native counterpart and may arrive from XML without provider metadata"
+            "Agent has no Cursor-native counterpart and may arrive from XML without provider \
+             metadata"
         );
     }
 
@@ -21701,11 +21084,15 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_workflow_tool_call_started_exposes_client_only() {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, InteractionUpdate, McpArgs, McpToolCall, ToolCall, ToolCallStarted,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, InteractionUpdate, McpArgs, McpToolCall, ToolCall,
+                ToolCallStarted,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -21804,17 +21191,21 @@ mod tests {
                     tools[0].input.get("provider_identifier").is_none(),
                     "Workflow Anthropic input must not include provider_identifier"
                 );
-            }
+            },
             other => panic!("expected NativeToolBatch, got {other:?}"),
         }
     }
 
     fn mcp_task_started_frame(call_id: &str) -> super::super::connect::ConnectFrame {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, InteractionUpdate, McpArgs, McpToolCall, ToolCall, ToolCallStarted,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, InteractionUpdate, McpArgs, McpToolCall, ToolCall,
+                ToolCallStarted,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -21874,7 +21265,7 @@ mod tests {
                     tools[0].input.get("provider_identifier").is_none(),
                     "Task Anthropic input must not include provider_identifier"
                 );
-            }
+            },
             other => panic!("expected Task NativeToolBatch, got {other:?}"),
         }
         assert_eq!(
@@ -21904,7 +21295,6 @@ mod tests {
             request_context: &request_context,
             decode_failures: &mut decode_failures,
             coalescer: &mut coalescer,
-            sand_empty_end: None,
         };
         let (cont, event, pending) = drive_native_task_frame(
             mcp_task_started_frame("mcp-task-2"),
@@ -21913,10 +21303,7 @@ mod tests {
         )
         .await;
         assert!(cont, "deferred exposure keeps the segment running");
-        assert!(
-            event.is_none(),
-            "exposure must wait for turn end: {event:?}"
-        );
+        assert!(event.is_none(), "exposure must wait for turn end: {event:?}");
         assert_eq!(
             pending.awaiting.len() + pending.collecting.len(),
             1,
@@ -21932,11 +21319,15 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_fable_workflow_exposes_exact_grok_workflow() {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, InteractionUpdate, McpArgs, McpToolCall, ToolCall, ToolCallStarted,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, InteractionUpdate, McpArgs, McpToolCall, ToolCall,
+                ToolCallStarted,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -21985,23 +21376,23 @@ mod tests {
                     tools[0].input.get("name").and_then(|v| v.as_str()),
                     Some("carve-bind-wave64")
                 );
-                assert_eq!(
-                    tools[0].input.get("agent_budget"),
-                    Some(&serde_json::json!(80))
-                );
-            }
+                assert_eq!(tools[0].input.get("agent_budget"), Some(&serde_json::json!(80)));
+            },
             other => panic!("expected grok workflow batch, got {other:?}"),
         }
     }
 
     #[tokio::test]
     async fn glob_tool_call_started_exposes_client_only() {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, GlobToolArgs, GlobToolCall, InteractionUpdate, ToolCall,
-            ToolCallStarted,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, GlobToolArgs, GlobToolCall, InteractionUpdate, ToolCall,
+                ToolCallStarted,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -22079,32 +21470,29 @@ mod tests {
             None,
         )
         .await;
-        assert!(
-            !cont,
-            "Glob has no ExecServerMessage arm; expose ClientOnly and end the segment"
-        );
+        assert!(!cont, "Glob has no ExecServerMessage arm; expose ClientOnly and end the segment");
         let event = event_rx.recv().await.expect("NativeToolBatch");
         match event {
             Ok(LiveRunEvent::NativeToolBatch(tools)) => {
                 assert_eq!(tools.len(), 1);
                 assert_eq!(tools[0].name, "Glob");
-                assert_eq!(
-                    tools[0].input.get("pattern").and_then(|v| v.as_str()),
-                    Some("**/*.rs")
-                );
-            }
+                assert_eq!(tools[0].input.get("pattern").and_then(|v| v.as_str()), Some("**/*.rs"));
+            },
             other => panic!("expected Glob NativeToolBatch, got {other:?}"),
         }
     }
 
     #[tokio::test]
     async fn task_tool_call_started_exposes_spawn_subagent_client_only() {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, InteractionUpdate, TaskToolCall, TaskToolCallArgsProto, ToolCall,
-            ToolCallStarted,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, InteractionUpdate, TaskToolCall, TaskToolCallArgsProto,
+                ToolCall, ToolCallStarted,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -22200,23 +21588,23 @@ mod tests {
                     tools[0].input.get("subagent_type").and_then(|v| v.as_str()),
                     Some("explore")
                 );
-                assert_eq!(
-                    tools[0].input.get("background"),
-                    Some(&serde_json::json!(true))
-                );
-            }
+                assert_eq!(tools[0].input.get("background"), Some(&serde_json::json!(true)));
+            },
             other => panic!("expected spawn_subagent NativeToolBatch, got {other:?}"),
         }
     }
 
     #[tokio::test]
     async fn task_tool_call_started_stays_transcript_when_unadvertised() {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, InteractionUpdate, TaskToolCall, TaskToolCallArgsProto, ToolCall,
-            ToolCallStarted,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, InteractionUpdate, TaskToolCall, TaskToolCallArgsProto,
+                ToolCall, ToolCallStarted,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -22316,12 +21704,15 @@ mod tests {
         background: Option<bool>,
         subagent_type: &str,
     ) -> super::super::connect::ConnectFrame {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, InteractionUpdate, TaskToolCall, TaskToolCallArgsProto, ToolCall,
-            ToolCallStarted,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, InteractionUpdate, TaskToolCall, TaskToolCallArgsProto,
+                ToolCall, ToolCallStarted,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -22356,12 +21747,15 @@ mod tests {
     }
 
     fn glob_started_frame(pattern: &str, dir: &str) -> super::super::connect::ConnectFrame {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, GlobToolArgs, GlobToolCall, InteractionUpdate, ToolCall,
-            ToolCallStarted,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, GlobToolArgs, GlobToolCall, InteractionUpdate, ToolCall,
+                ToolCallStarted,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -22391,12 +21785,15 @@ mod tests {
     }
 
     fn todo_write_started_frame() -> super::super::connect::ConnectFrame {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, InteractionUpdate, TodoItem, ToolCall, ToolCallStarted,
-            UpdateTodosArgs, UpdateTodosToolCall,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, InteractionUpdate, TodoItem, ToolCall, ToolCallStarted,
+                UpdateTodosArgs, UpdateTodosToolCall,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -22532,16 +21929,13 @@ mod tests {
         let (cont, event, _) =
             drive_native_task_frame(glob_started_frame("*", "/tmp/carve"), Some(&allowed), None)
                 .await;
-        assert!(
-            !cont,
-            "listing glob must expose list_dir and end the segment"
-        );
+        assert!(!cont, "listing glob must expose list_dir and end the segment");
         match event.expect("NativeToolBatch") {
             Ok(LiveRunEvent::NativeToolBatch(tools)) => {
                 assert_eq!(tools[0].name, "list_dir");
                 assert_eq!(tools[0].input["target_directory"], "/tmp/carve");
                 assert!(tools[0].input.get("pattern").is_none());
-            }
+            },
             other => panic!("expected list_dir, got {other:?}"),
         }
     }
@@ -22565,7 +21959,7 @@ mod tests {
                         .as_str()
                         .is_some_and(|s| !s.is_empty())
                 );
-            }
+            },
             other => panic!("expected run_terminal_command, got {other:?}"),
         }
     }
@@ -22580,12 +21974,9 @@ mod tests {
             Ok(LiveRunEvent::NativeToolBatch(tools)) => {
                 assert_eq!(tools[0].name, "TodoWrite");
                 assert_eq!(tools[0].input["todos"][0]["content"], "collect");
-                assert_eq!(
-                    tools[0].input["todos"][0]["activeForm"],
-                    "Working on collect"
-                );
+                assert_eq!(tools[0].input["todos"][0]["activeForm"], "Working on collect");
                 assert!(tools[0].input.get("merge").is_none());
-            }
+            },
             other => panic!("expected TodoWrite, got {other:?}"),
         }
     }
@@ -22601,18 +21992,21 @@ mod tests {
                 assert_eq!(tools[0].name, "todo_write");
                 assert_eq!(tools[0].input["todos"][0]["content"], "collect");
                 assert_eq!(tools[0].input["merge"], true);
-            }
+            },
             other => panic!("expected todo_write, got {other:?}"),
         }
     }
 
     fn web_search_started_frame(term: &str) -> super::super::connect::ConnectFrame {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, InteractionUpdate, ToolCall, ToolCallStarted, WebSearchArgs,
-            WebSearchToolCall,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, InteractionUpdate, ToolCall, ToolCallStarted, WebSearchArgs,
+                WebSearchToolCall,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -22642,12 +22036,15 @@ mod tests {
     }
 
     fn web_fetch_started_frame(url: &str) -> super::super::connect::ConnectFrame {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, FetchArgs, InteractionUpdate, ToolCall, ToolCallStarted,
-            WebFetchToolCall,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, FetchArgs, InteractionUpdate, ToolCall, ToolCallStarted,
+                WebFetchToolCall,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -22677,12 +22074,15 @@ mod tests {
     }
 
     fn create_plan_started_frame() -> super::super::connect::ConnectFrame {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, CreatePlanArgs, CreatePlanToolCall, InteractionUpdate, ToolCall,
-            ToolCallStarted,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, CreatePlanArgs, CreatePlanToolCall, InteractionUpdate,
+                ToolCall, ToolCallStarted,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -22715,8 +22115,9 @@ mod tests {
     }
 
     fn read_exec_frame(path: &str) -> super::super::connect::ConnectFrame {
-        use super::super::connect::encode_connect_frame;
         use prost::Message;
+
+        use super::super::connect::encode_connect_frame;
 
         let mut full = Vec::new();
         proto::AgentServerMessage {
@@ -22744,15 +22145,9 @@ mod tests {
     async fn native_read_none_allowed_throws_instead_of_inventing() {
         let (cont, event, pending) =
             drive_native_task_frame(read_exec_frame("/tmp/x"), None, None).await;
-        assert!(
-            cont,
-            "unadvertised native Read must throw and keep the stream"
-        );
+        assert!(cont, "unadvertised native Read must throw and keep the stream");
         assert!(event.is_none(), "must not invent a client Read: {event:?}");
-        assert!(
-            pending.is_empty(),
-            "must not queue invented Read: {pending:?}"
-        );
+        assert!(pending.is_empty(), "must not queue invented Read: {pending:?}");
     }
 
     #[tokio::test]
@@ -22776,7 +22171,7 @@ mod tests {
                 assert_eq!(tools[0].name, "web_search");
                 assert_eq!(tools[0].input["query"], "rust async");
                 assert!(tools[0].input.get("search_term").is_none());
-            }
+            },
             other => panic!("expected web_search, got {other:?}"),
         }
     }
@@ -22800,7 +22195,7 @@ mod tests {
                         .as_str()
                         .is_some_and(|p| !p.is_empty())
                 );
-            }
+            },
             other => panic!("expected WebFetch, got {other:?}"),
         }
     }
@@ -22815,7 +22210,7 @@ mod tests {
             Ok(LiveRunEvent::NativeToolBatch(tools)) => {
                 assert_eq!(tools[0].name, "ExitPlanMode");
                 assert_eq!(tools[0].input, serde_json::json!({"plan": "step 1"}));
-            }
+            },
             other => panic!("expected ExitPlanMode, got {other:?}"),
         }
     }
@@ -22834,7 +22229,7 @@ mod tests {
             Ok(LiveRunEvent::NativeToolBatch(tools)) => {
                 assert_eq!(tools[0].name, "web_fetch");
                 assert_eq!(tools[0].input["url"], "https://example.com/doc");
-            }
+            },
             other => panic!("expected web_fetch, got {other:?}"),
         }
     }
@@ -22849,7 +22244,7 @@ mod tests {
             Ok(LiveRunEvent::NativeToolBatch(tools)) => {
                 assert_eq!(tools[0].name, "exit_plan_mode");
                 assert_eq!(tools[0].input, serde_json::json!({}));
-            }
+            },
             other => panic!("expected exit_plan_mode, got {other:?}"),
         }
     }
@@ -22869,7 +22264,6 @@ mod tests {
             request_context: &request_context,
             decode_failures: &mut decode_failures,
             coalescer: &mut coalescer,
-            sand_empty_end: None,
         };
         let (cont, event, _) = drive_native_task_frame(
             web_search_started_frame("rust async"),
@@ -22881,15 +22275,18 @@ mod tests {
         match event.expect("NativeToolBatch") {
             Ok(LiveRunEvent::NativeToolBatch(tools)) => {
                 assert_eq!(tools[0].name, "web_search");
-            }
+            },
             other => panic!("expected web_search, got {other:?}"),
         }
     }
 
     fn xml_tool_use_frame(xml: &str) -> super::super::connect::ConnectFrame {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{AgentServerMessage, InteractionUpdate, TextDelta};
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{AgentServerMessage, InteractionUpdate, TextDelta},
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -22922,16 +22319,13 @@ mod tests {
         );
         let (cont, event, _) =
             drive_native_task_frame(xml_tool_use_frame(xml), Some(&allowed), None).await;
-        assert!(
-            !cont,
-            "parameter-style XML spawn_subagent must be ClientOnly, not transcript XML"
-        );
+        assert!(!cont, "parameter-style XML spawn_subagent must be ClientOnly, not transcript XML");
         match event.expect("NativeToolBatch") {
             Ok(LiveRunEvent::NativeToolBatch(tools)) => {
                 assert_eq!(tools[0].name, "spawn_subagent");
                 assert_eq!(tools[0].input["prompt"], "Read 40.txt completely.");
                 assert_eq!(tools[0].input["subagent_type"], "general-purpose");
-            }
+            },
             other => panic!("expected spawn_subagent from <parameter> XML, got {other:?}"),
         }
     }
@@ -22965,7 +22359,6 @@ mod tests {
             request_context: &request_context,
             decode_failures: &mut decode_failures,
             coalescer: &mut coalescer,
-            sand_empty_end: None,
         };
         let (request_tx, _request_rx) = mpsc::channel(4);
         let outbound = ClientOutbound::Bidi(request_tx);
@@ -23004,13 +22397,12 @@ mod tests {
             Some(&mut turn),
         )
         .await;
-        assert!(
-            cont,
-            "wrapped sibling XML must stay on the BiDi until expose"
-        );
+        assert!(cont, "wrapped sibling XML must stay on the BiDi until expose");
         while let Ok(event) = event_rx.try_recv() {
             match event {
-                Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text })) => {
+                Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                    text,
+                })) => {
                     assert!(
                         !text.contains("<tool_call")
                             && !text.contains("<tool_use")
@@ -23018,18 +22410,13 @@ mod tests {
                             && !text.contains("read_file"),
                         "wrapper XML must not leak as transcript: {text}"
                     );
-                }
+                },
                 other => panic!("unexpected event before expose: {other:?}"),
             }
         }
         assert!(
-            !expose_collected_tools(
-                &mut pending,
-                &pending_shared,
-                &mut sink,
-                &mut segment_replay
-            )
-            .await,
+            !expose_collected_tools(&mut pending, &pending_shared, &mut sink, &mut segment_replay)
+                .await,
             "wrapped siblings must tear down as one ClientOnly batch"
         );
         match event_rx.recv().await.expect("NativeToolBatch") {
@@ -23037,18 +22424,14 @@ mod tests {
                 let names: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
                 assert_eq!(
                     names,
-                    [
-                        "read_file",
-                        "get_command_or_subagent_output",
-                        "run_terminal_command"
-                    ],
+                    ["read_file", "get_command_or_subagent_output", "run_terminal_command"],
                     "{tools:?}"
                 );
                 assert!(
                     !names.contains(&"Glob"),
                     "unadvertised Glob must not be invented: {tools:?}"
                 );
-            }
+            },
             other => panic!("expected wrapped sibling batch, got {other:?}"),
         }
     }
@@ -23073,24 +22456,23 @@ mod tests {
             "malformed shell XML and unadvertised Glob must not become tools: {pending:?}"
         );
         match event {
-            None => {}
+            None => {},
             Some(Ok(LiveRunEvent::NativeToolBatch(tools))) => {
                 panic!("must not invent tools from rejected XML: {tools:?}");
-            }
-            Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text }))) => {
+            },
+            Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                text,
+            }))) => {
                 assert!(
                     !text.contains("<tool_use")
                         && !text.contains("<tool_call")
                         && !text.contains("<parameter"),
                     "rejected control XML must not become transcript: {text}"
                 );
-            }
+            },
             other => panic!("unexpected event for rejected XML: {other:?}"),
         }
-        assert!(
-            cont,
-            "quarantined XML must not tear the BiDi down as ClientOnly: {cont}"
-        );
+        assert!(cont, "quarantined XML must not tear the BiDi down as ClientOnly: {cont}");
     }
 
     #[tokio::test]
@@ -23108,16 +22490,18 @@ mod tests {
             "XML Glob must not become a client tool just because the name is listed: {pending:?}"
         );
         match event {
-            None => {}
+            None => {},
             Some(Ok(LiveRunEvent::NativeToolBatch(tools))) => {
                 panic!("must not invent XML Glob as NativeToolBatch: {tools:?}");
-            }
-            Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text }))) => {
+            },
+            Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                text,
+            }))) => {
                 assert!(
                     !text.contains("<tool_use") && !text.contains("<parameter"),
                     "unbridgeable recovered Glob must not be reconstructed as XML: {text}"
                 );
-            }
+            },
             other => panic!("unexpected event for unbridgeable Glob XML: {other:?}"),
         }
         assert!(cont, "dropped Glob XML must keep the BiDi open");
@@ -23132,15 +22516,12 @@ mod tests {
         );
         let (cont, event, _) =
             drive_native_task_frame(xml_tool_use_frame(xml), Some(&allowed), None).await;
-        assert!(
-            !cont,
-            "grok <tool_call> todo_write must be ClientOnly, not transcript text"
-        );
+        assert!(!cont, "grok <tool_call> todo_write must be ClientOnly, not transcript text");
         match event.expect("NativeToolBatch") {
             Ok(LiveRunEvent::NativeToolBatch(tools)) => {
                 assert_eq!(tools[0].name, "todo_write");
                 assert_eq!(tools[0].input["todos"][0]["content"], "x");
-            }
+            },
             other => panic!("expected todo_write from grok <tool_call> XML, got {other:?}"),
         }
     }
@@ -23151,15 +22532,12 @@ mod tests {
         let xml = r#"<tool_use id="ws-xml" name="web_search">{"query":"rust async"}</tool_use>"#;
         let (cont, event, _) =
             drive_native_task_frame(xml_tool_use_frame(xml), Some(&allowed), None).await;
-        assert!(
-            !cont,
-            "XML web_search must be ClientOnly, not transcript text"
-        );
+        assert!(!cont, "XML web_search must be ClientOnly, not transcript text");
         match event.expect("NativeToolBatch") {
             Ok(LiveRunEvent::NativeToolBatch(tools)) => {
                 assert_eq!(tools[0].name, "web_search");
                 assert_eq!(tools[0].input["query"], "rust async");
-            }
+            },
             other => panic!("expected web_search from XML, got {other:?}"),
         }
     }
@@ -23169,25 +22547,21 @@ mod tests {
         let xml = r#"<tool_use id="ws-xml" name="web_search">{"query":"rust async"}</tool_use>"#;
         let (cont, event, pending) =
             drive_native_task_frame(xml_tool_use_frame(xml), None, None).await;
-        assert!(
-            cont,
-            "allowed=None XML web_search must not tear down as ClientOnly"
-        );
-        assert!(
-            pending.is_empty(),
-            "must not queue invented web_search: {pending:?}"
-        );
+        assert!(cont, "allowed=None XML web_search must not tear down as ClientOnly");
+        assert!(pending.is_empty(), "must not queue invented web_search: {pending:?}");
         match event {
-            None => {}
+            None => {},
             Some(Ok(LiveRunEvent::NativeToolBatch(tools))) => {
                 panic!("allowed=None must not invent a client tool: {tools:?}");
-            }
-            Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text }))) => {
+            },
+            Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                text,
+            }))) => {
                 assert!(
                     !text.contains("<tool_use") && !text.contains("<parameter"),
                     "allowed=None XML must not leak as transcript: {text}"
                 );
-            }
+            },
             other => panic!("unexpected event for unadvertised XML web_search: {other:?}"),
         }
     }
@@ -23222,11 +22596,7 @@ mod tests {
                 }),
                 true,
             ),
-            (
-                "Edit",
-                serde_json::json!({"file_path": "/tmp/a.rs", "old_string": "one"}),
-                false,
-            ),
+            ("Edit", serde_json::json!({"file_path": "/tmp/a.rs", "old_string": "one"}), false),
         ];
         for (name, input, should_expose) in cases {
             let allowed = BTreeSet::from([name.to_string()]);
@@ -23242,7 +22612,7 @@ mod tests {
                     Ok(LiveRunEvent::NativeToolBatch(tools)) => {
                         assert_eq!(tools.len(), 1);
                         assert_eq!(tools[0].name, name);
-                    }
+                    },
                     other => panic!("expected {name} ClientOnly batch, got {other:?}"),
                 }
             } else {
@@ -23254,11 +22624,12 @@ mod tests {
     }
 
     fn web_search_query_frame(term: &str) -> super::super::connect::ConnectFrame {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, InteractionQuery, WebSearchArgs, WebSearchRequestQuery,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{AgentServerMessage, InteractionQuery, WebSearchArgs, WebSearchRequestQuery},
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -23284,11 +22655,7 @@ mod tests {
     async fn drive_live_frame_io(
         frame: super::super::connect::ConnectFrame,
         allowed: Option<&BTreeSet<String>>,
-    ) -> (
-        bool,
-        Option<Result<LiveRunEvent, String>>,
-        Option<bytes::Bytes>,
-    ) {
+    ) -> (bool, Option<Result<LiveRunEvent, String>>, Option<bytes::Bytes>) {
         let (request_tx, mut request_rx) = mpsc::channel(4);
         let outbound = ClientOutbound::Bidi(request_tx);
         let (event_tx, mut event_rx) = mpsc::channel(8);
@@ -23337,16 +22704,13 @@ mod tests {
         let (cont, event, reply) =
             drive_live_frame_io(web_search_query_frame("rust async"), Some(&allowed)).await;
         assert!(!cont, "advertised web_search query must tear down");
-        assert!(
-            reply.is_none(),
-            "must not auto-approve Cursor hosted search"
-        );
+        assert!(reply.is_none(), "must not auto-approve Cursor hosted search");
         match event.expect("NativeToolBatch") {
             Ok(LiveRunEvent::NativeToolBatch(tools)) => {
                 assert_eq!(tools[0].name, "web_search");
                 assert_eq!(tools[0].input["query"], "rust async");
                 assert!(tools[0].input.get("search_term").is_none());
-            }
+            },
             other => panic!("expected web_search, got {other:?}"),
         }
     }
@@ -23398,11 +22762,12 @@ mod tests {
 
     #[tokio::test]
     async fn create_plan_query_exposes_exit_plan_mode() {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, CreatePlanArgs, CreatePlanRequestQuery, InteractionQuery,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{AgentServerMessage, CreatePlanArgs, CreatePlanRequestQuery, InteractionQuery},
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -23435,7 +22800,7 @@ mod tests {
             Ok(LiveRunEvent::NativeToolBatch(tools)) => {
                 assert_eq!(tools[0].name, "exit_plan_mode");
                 assert_eq!(tools[0].input, serde_json::json!({}));
-            }
+            },
             other => panic!("expected exit_plan_mode, got {other:?}"),
         }
     }
@@ -23453,7 +22818,7 @@ mod tests {
                 assert_eq!(tools[0].input["run_in_background"], true);
                 assert!(tools[0].input.get("resume_from").is_none());
                 assert!(tools[0].input.get("background").is_none());
-            }
+            },
             other => panic!("expected Agent, got {other:?}"),
         }
     }
@@ -23475,12 +22840,13 @@ mod tests {
                 assert_eq!(
                     tools[0].input.get("subagent_type").and_then(|v| v.as_str()),
                     Some("general-purpose"),
-                    "Cursor puts the live model slug in Task.subagent_type; Claude Code Agent catalog rejects it"
+                    "Cursor puts the live model slug in Task.subagent_type; Claude Code Agent \
+                     catalog rejects it"
                 );
                 assert_eq!(tools[0].input["prompt"], "CARVE INITIAL A1585-0026");
                 assert_eq!(tools[0].input["run_in_background"], true);
                 assert!(tools[0].input.get("background").is_none());
-            }
+            },
             other => panic!("expected Agent, got {other:?}"),
         }
     }
@@ -23520,7 +22886,6 @@ mod tests {
             request_context: &request_context,
             decode_failures: &mut decode_failures,
             coalescer: &mut coalescer,
-            sand_empty_end: None,
         };
         let (cont, event, _) =
             drive_native_task_frame(frame, Some(&allowed), Some(&mut turn)).await;
@@ -23533,13 +22898,10 @@ mod tests {
                     tools[0].input.get("prompt").and_then(|v| v.as_str()),
                     Some("find TaskToolCall")
                 );
-                assert_eq!(
-                    tools[0].input.get("background"),
-                    Some(&serde_json::json!(false))
-                );
+                assert_eq!(tools[0].input.get("background"), Some(&serde_json::json!(false)));
                 assert!(tools[0].input.get("model").is_none());
                 assert!(tools[0].input.get("readonly").is_none());
-            }
+            },
             other => panic!("expected spawn_subagent NativeToolBatch, got {other:?}"),
         }
     }
@@ -23590,21 +22952,21 @@ mod tests {
         )
         .await;
         assert!(cont, "nested Task must stay in the Cursor child transcript");
-        assert!(
-            event_rx.try_recv().is_err(),
-            "nested Task must not emit spawn_subagent"
-        );
+        assert!(event_rx.try_recv().is_err(), "nested Task must not emit spawn_subagent");
         assert!(pending.is_empty());
     }
 
     #[tokio::test]
     async fn partial_tool_call_args_fill_empty_mcp_started_input() {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, InteractionUpdate, McpArgs, McpToolCall, PartialToolCall, ToolCall,
-            ToolCallStarted,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, InteractionUpdate, McpArgs, McpToolCall, PartialToolCall,
+                ToolCall, ToolCallStarted,
+            },
+        };
 
         fn frame_for(msg: AgentServerMessage) -> super::super::connect::ConnectFrame {
             let mut full = Vec::new();
@@ -23699,10 +23061,7 @@ mod tests {
         )
         .await;
         assert!(cont, "partial_tool_call must not tear down BiDi");
-        assert!(
-            event_rx.try_recv().is_err(),
-            "must wait for tool_call_started"
-        );
+        assert!(event_rx.try_recv().is_err(), "must wait for tool_call_started");
 
         let cont = drive(
             frame_for(AgentServerMessage {
@@ -23738,17 +23097,18 @@ mod tests {
                     Some("deep-research"),
                     "ClientOnly input must come from partial_tool_call args_text_delta"
                 );
-            }
+            },
             other => panic!("expected NativeToolBatch, got {other:?}"),
         }
     }
 
     fn task_nested_frame(nested: InteractionUpdate) -> super::super::connect::ConnectFrame {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, TaskToolCallDelta, ToolCallDelta, ToolCallDeltaUpdate,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{AgentServerMessage, TaskToolCallDelta, ToolCallDelta, ToolCallDeltaUpdate},
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -23862,10 +23222,7 @@ mod tests {
         )
         .await;
         assert!(cont, "nested partial_tool_call must not tear down BiDi");
-        assert!(
-            event_rx.try_recv().is_err(),
-            "must wait for nested tool_call_started"
-        );
+        assert!(event_rx.try_recv().is_err(), "must wait for nested tool_call_started");
 
         let cont = drive_task_frame(
             task_nested_frame(InteractionUpdate {
@@ -23898,7 +23255,7 @@ mod tests {
                     Some("deep-research"),
                     "ClientOnly input must come from nested task partial_tool_call"
                 );
-            }
+            },
             other => panic!("expected NativeToolBatch, got {other:?}"),
         }
     }
@@ -23934,9 +23291,11 @@ mod tests {
         assert!(cont, "nested text must not tear down BiDi");
         let event = event_rx.try_recv().expect("text delta");
         match event {
-            Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text })) => {
+            Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                text,
+            })) => {
                 assert_eq!(text, "from subagent");
-            }
+            },
             other => panic!("expected TextDelta, got {other:?}"),
         }
     }
@@ -23971,10 +23330,7 @@ mod tests {
         )
         .await;
         assert!(cont, "nested turn_ended must not end the parent Task");
-        assert!(
-            event_rx.try_recv().is_err(),
-            "nested turn_ended must not emit parent End/Usage"
-        );
+        assert!(event_rx.try_recv().is_err(), "nested turn_ended must not emit parent End/Usage");
     }
 
     #[tokio::test]
@@ -24026,15 +23382,14 @@ mod tests {
         assert!(cont, "capped nest must keep parent BiDi");
         let event = event_rx.try_recv().expect("visible text");
         match event {
-            Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text })) => {
+            Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                text,
+            })) => {
                 assert_eq!(text, "visible");
-            }
+            },
             other => panic!("expected visible TextDelta, got {other:?}"),
         }
-        assert!(
-            event_rx.try_recv().is_err(),
-            "second nested Task level must not surface"
-        );
+        assert!(event_rx.try_recv().is_err(), "second nested Task level must not surface");
     }
 
     async fn client_only_tools_from_mcp_started(
@@ -24042,11 +23397,15 @@ mod tests {
         name: &str,
         provider: &str,
     ) -> Vec<LiveNativeTool> {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, InteractionUpdate, McpArgs, McpToolCall, ToolCall, ToolCallStarted,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, InteractionUpdate, McpArgs, McpToolCall, ToolCall,
+                ToolCallStarted,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -24131,10 +23490,7 @@ mod tests {
             None,
         )
         .await;
-        assert!(
-            !cont,
-            "qualified MCP Workflow ({tool_name}) must end BiDi segment"
-        );
+        assert!(!cont, "qualified MCP Workflow ({tool_name}) must end BiDi segment");
         let event = event_rx.recv().await.expect("NativeToolBatch");
         match event {
             Ok(LiveRunEvent::NativeToolBatch(tools)) => tools,
@@ -24144,11 +23500,15 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_cursor_catalog_spawn_name_exposes_spawn_subagent() {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, InteractionUpdate, McpArgs, McpToolCall, ToolCall, ToolCallStarted,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, InteractionUpdate, McpArgs, McpToolCall, ToolCall,
+                ToolCallStarted,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -24195,17 +23555,21 @@ mod tests {
                     tools[0].input.get("prompt").and_then(|v| v.as_str()),
                     Some("find TaskToolCall")
                 );
-            }
+            },
             other => panic!("expected spawn_subagent, got {other:?}"),
         }
     }
 
     fn mcp_spawn_started_frame(call_id: &str, prompt: &str) -> super::super::connect::ConnectFrame {
-        use super::super::connect::{ConnectFrameDecoder, encode_connect_frame};
-        use super::super::proto::{
-            AgentServerMessage, InteractionUpdate, McpArgs, McpToolCall, ToolCall, ToolCallStarted,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::{ConnectFrameDecoder, encode_connect_frame},
+            proto::{
+                AgentServerMessage, InteractionUpdate, McpArgs, McpToolCall, ToolCall,
+                ToolCallStarted,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -24259,7 +23623,6 @@ mod tests {
             request_context: &request_context,
             decode_failures: &mut decode_failures,
             coalescer: &mut coalescer,
-            sand_empty_end: None,
         };
 
         let (request_tx, _request_rx) = mpsc::channel(4);
@@ -24307,22 +23670,13 @@ mod tests {
             );
         }
         assert!(
-            !expose_collected_tools(
-                &mut pending,
-                &pending_shared,
-                &mut sink,
-                &mut segment_replay
-            )
-            .await,
+            !expose_collected_tools(&mut pending, &pending_shared, &mut sink, &mut segment_replay)
+                .await,
             "lifecycle batch must tear down BiDi after both siblings"
         );
         match event_rx.recv().await.expect("NativeToolBatch") {
             Ok(LiveRunEvent::NativeToolBatch(tools)) => {
-                assert_eq!(
-                    tools.len(),
-                    2,
-                    "both sibling spawns must survive: {tools:?}"
-                );
+                assert_eq!(tools.len(), 2, "both sibling spawns must survive: {tools:?}");
                 assert!(tools.iter().all(|tool| tool.name == "spawn_subagent"));
                 let prompts: Vec<_> = tools
                     .iter()
@@ -24330,7 +23684,7 @@ mod tests {
                     .collect();
                 assert!(prompts.contains(&"first"), "{prompts:?}");
                 assert!(prompts.contains(&"second"), "{prompts:?}");
-            }
+            },
             other => panic!("expected sibling spawn batch, got {other:?}"),
         }
     }
@@ -24367,7 +23721,6 @@ mod tests {
             request_context: &request_context,
             decode_failures: &mut decode_failures,
             coalescer: &mut coalescer,
-            sand_empty_end: None,
         };
 
         let (request_tx, _request_rx) = mpsc::channel(4);
@@ -24418,18 +23771,10 @@ mod tests {
                 "XML lifecycle must not arm the MCP sibling flush after {call_id}"
             );
         }
+        assert!(event_rx.try_recv().is_err(), "XML spawns must not emit a batch until turn_ended");
         assert!(
-            event_rx.try_recv().is_err(),
-            "XML spawns must not emit a batch until turn_ended"
-        );
-        assert!(
-            !expose_collected_tools(
-                &mut pending,
-                &pending_shared,
-                &mut sink,
-                &mut segment_replay
-            )
-            .await,
+            !expose_collected_tools(&mut pending, &pending_shared, &mut sink, &mut segment_replay)
+                .await,
             "turn_ended flush must tear down BiDi after both XML spawns"
         );
         match event_rx.recv().await.expect("NativeToolBatch") {
@@ -24442,22 +23787,29 @@ mod tests {
                     .collect();
                 assert!(prompts.contains(&"first"), "{prompts:?}");
                 assert!(prompts.contains(&"second"), "{prompts:?}");
-            }
+            },
             other => panic!("expected XML spawn batch, got {other:?}"),
         }
     }
 
     #[tokio::test]
     async fn mcp_spawn_protobuf_value_args_are_clean_json() {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, InteractionUpdate, McpArgs, McpToolCall, ToolCall, ToolCallStarted,
-        };
         use prost::Message;
         use prost_types::value::Kind;
 
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, InteractionUpdate, McpArgs, McpToolCall, ToolCall,
+                ToolCallStarted,
+            },
+        };
+
         fn proto_value_bytes(kind: Kind) -> Vec<u8> {
-            prost_types::Value { kind: Some(kind) }.encode_to_vec()
+            prost_types::Value {
+                kind: Some(kind),
+            }
+            .encode_to_vec()
         }
 
         let mut full = Vec::new();
@@ -24533,11 +23885,8 @@ mod tests {
                     tools[0].input.get("subagent_type").and_then(|v| v.as_str()),
                     Some("general-purpose")
                 );
-                assert_eq!(
-                    tools[0].input.get("background"),
-                    Some(&serde_json::json!(true))
-                );
-            }
+                assert_eq!(tools[0].input.get("background"), Some(&serde_json::json!(true)));
+            },
             other => panic!("expected clean spawn_subagent, got {other:?}"),
         }
     }
@@ -24545,23 +23894,11 @@ mod tests {
     #[tokio::test]
     async fn mcp_qualified_workflow_name_exposes_client_only_as_workflow() {
         for (tool_name, name, provider) in [
-            (
-                "claude-local/Workflow",
-                "claude-local/Workflow",
-                "claude-local",
-            ),
+            ("claude-local/Workflow", "claude-local/Workflow", "claude-local"),
             ("claude-local:Workflow", "Workflow", "claude-local"),
             ("Workflow", "claude-local/Workflow", "claude-local"),
-            (
-                "mcp_claude-local_Workflow",
-                "mcp_claude-local_Workflow",
-                "claude-local",
-            ),
-            (
-                "mcp__claude-local__Workflow",
-                "mcp__claude-local__Workflow",
-                "claude-local",
-            ),
+            ("mcp_claude-local_Workflow", "mcp_claude-local_Workflow", "claude-local"),
+            ("mcp__claude-local__Workflow", "mcp__claude-local__Workflow", "claude-local"),
         ] {
             let tools = client_only_tools_from_mcp_started(tool_name, name, provider).await;
             assert_eq!(tools.len(), 1, "{tool_name} / {name}");
@@ -24569,10 +23906,7 @@ mod tests {
                 tools[0].name, "Workflow",
                 "Anthropic tool_use.name must be Workflow, not the qualified MCP name {tool_name}"
             );
-            assert_eq!(
-                tools[0].input.get("name").and_then(|v| v.as_str()),
-                Some("deep-research")
-            );
+            assert_eq!(tools[0].input.get("name").and_then(|v| v.as_str()), Some("deep-research"));
             assert!(
                 tools[0].input.get("provider_identifier").is_none(),
                 "Workflow Anthropic input must not include provider_identifier"
@@ -24585,9 +23919,12 @@ mod tests {
         // Regression: Fable often emits Workflow `<tool_use>` XML and turn_ended
         // in one InteractionUpdate. Queuing without exposing raced into
         // "pending native tools" and dropped the Anthropic tool_use (Out=0 hang).
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{AgentServerMessage, InteractionUpdate, TextDelta, TurnEnded};
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{AgentServerMessage, InteractionUpdate, TextDelta, TurnEnded},
+        };
 
         let xml = r#"<tool_use id="wf-1" name="Workflow">{"name":"deep-research"}</tool_use>"#;
         let mut full = Vec::new();
@@ -24680,7 +24017,7 @@ mod tests {
                     tools[0].input.get("name").and_then(|v| v.as_str()),
                     Some("deep-research")
                 );
-            }
+            },
             other => panic!("expected NativeToolBatch, got {other:?}"),
         }
         let shared = pending_shared.lock().unwrap();
@@ -24727,7 +24064,6 @@ mod tests {
             request_context: &request_context,
             decode_failures: &mut decode_failures,
             coalescer: &mut coalescer,
-            sand_empty_end: None,
         };
 
         let cont = process_live_frame(
@@ -24761,11 +24097,8 @@ mod tests {
                     tools[0].input.get("name").and_then(|v| v.as_str()),
                     Some("deep-research")
                 );
-                assert_eq!(
-                    tools[0].input.get("args").and_then(|v| v.as_str()),
-                    Some("why rust?")
-                );
-            }
+                assert_eq!(tools[0].input.get("args").and_then(|v| v.as_str()), Some("why rust?"));
+            },
             other => panic!("expected Workflow tool_use, got {other:?}"),
         }
         assert!(event_rx.try_recv().is_err(), "must not also emit End/note");
@@ -24817,7 +24150,6 @@ mod tests {
             request_context: &request_context,
             decode_failures: &mut decode_failures,
             coalescer: &mut coalescer,
-            sand_empty_end: None,
         };
 
         let cont = process_live_frame(
@@ -24856,10 +24188,7 @@ mod tests {
             error.contains(CONVERSATION_RESET_RETRY_NOTE),
             "the retry must replay from a fresh Cursor conversation: {error}"
         );
-        assert!(
-            event_rx.try_recv().is_err(),
-            "empty turn must not also emit End"
-        );
+        assert!(event_rx.try_recv().is_err(), "empty turn must not also emit End");
         assert!(pending.is_empty(), "must not queue a synthetic workflow");
         assert!(latest_checkpoint.is_none());
         assert!(kv_blobs.is_empty());
@@ -24903,14 +24232,12 @@ mod tests {
                 &pending_shared,
                 &terminal_error,
                 None,
-                "Continue from the completed tool results in this Cursor conversation. \
-                 Produce the final answer requested by the user now. \
-                 Do not repeat completed tool calls.",
+                "Continue from the completed tool results in this Cursor conversation. Produce \
+                 the final answer requested by the user now. Do not repeat completed tool calls.",
                 true,
                 Some(session_id),
                 &mut latest_checkpoint,
                 &mut kv_blobs,
-                None,
                 "turn_ended",
             )
             .await
@@ -24978,7 +24305,6 @@ mod tests {
                 Some(session_id),
                 &mut latest_checkpoint,
                 &mut kv_blobs,
-                None,
                 "turn_ended",
             )
             .await
@@ -25025,11 +24351,8 @@ mod tests {
         let _lease = super::super::conversation::pin(session_id, &conversation.conversation_id)
             .expect("pin test conversation");
         let (upstream_tx, upstream_rx) = mpsc::channel(8);
-        let (request_tx, mut request_rx) = mpsc::channel(if checkpoint_while_submit_is_blocked {
-            1
-        } else {
-            16
-        });
+        let (request_tx, mut request_rx) =
+            mpsc::channel(if checkpoint_while_submit_is_blocked { 1 } else { 16 });
         if checkpoint_while_submit_is_blocked {
             request_tx
                 .send(Ok(Bytes::new()))
@@ -25216,10 +24539,7 @@ mod tests {
     #[tokio::test]
     async fn newer_checkpoint_after_tool_result_submit_allows_checkpoint_retry() {
         let message = run_post_tool_checkpoint_scenario(false, true, false).await;
-        assert!(
-            message.contains(EMPTY_TURN_CHECKPOINT_RETRY_NOTE),
-            "{message}"
-        );
+        assert!(message.contains(EMPTY_TURN_CHECKPOINT_RETRY_NOTE), "{message}");
         assert!(!terminal_error_is_ambiguous_accept(&message), "{message}");
     }
 
@@ -25300,464 +24620,7 @@ mod tests {
             live_error_is_same_request_retryable(&error),
             "empty turn must trigger the bounded same-request retry path"
         );
-        assert!(
-            event_rx.try_recv().is_err(),
-            "empty turn must not also emit End"
-        );
-    }
-
-    #[test]
-    fn sand_quota_clean_end_needs_fresh_meter_and_two_consecutive_observations() {
-        let token = format!("sand-empty-quota-{}", uuid::Uuid::new_v4());
-        super::super::usage::store_sand_usage_evidence_for_test(
-            &token,
-            100.0,
-            Some(true),
-            Some("2099-09-02T20:12:42Z"),
-        );
-        let context = SandEmptyEndContext {
-            token: &token,
-            model_id: "gemini-3.1-pro",
-            client_type: "sand",
-            request_id: "test-sand-quota",
-            fresh_run: true,
-            opened_at: Instant::now(),
-        };
-
-        assert!(
-            classify_sand_quota_empty_end(Some(context), false, "flag_end").is_none(),
-            "one clean END remains eligible for the bounded fresh-conversation retry"
-        );
-        let error = classify_sand_quota_empty_end(Some(context), false, "flag_end")
-            .expect("the second quota-evidenced clean END must become a typed policy limit");
-        assert!(error.contains("ERROR_SAND_USER_RATE_LIMIT_EXCEEDED"));
-        assert!(crate::retry::is_policy_rate_limit(&error));
-        assert_eq!(crate::retry::classify_proxy_error_status(502, &error), 429);
-        assert!(!live_error_is_same_request_retryable(&error));
-    }
-
-    #[test]
-    fn delayed_sand_quota_clean_end_is_still_classified() {
-        // Real model admission can take tens of seconds before Cursor emits
-        // its payload-less FLAG_END.  That delay must not turn a known 100%
-        // meter into the generic 502 empty-turn error.
-        let token = format!("sand-delayed-empty-quota-{}", uuid::Uuid::new_v4());
-        super::super::usage::store_sand_usage_evidence_for_test(
-            &token,
-            100.0,
-            Some(true),
-            Some("2099-09-02T20:12:42Z"),
-        );
-        let context = SandEmptyEndContext {
-            token: &token,
-            model_id: "gemini-3.1-pro",
-            client_type: "sand",
-            request_id: "test-sand-delayed-quota",
-            fresh_run: true,
-            opened_at: Instant::now() - Duration::from_secs(45),
-        };
-
-        assert!(classify_sand_quota_empty_end(Some(context), false, "flag_end").is_none());
-        let error = classify_sand_quota_empty_end(Some(context), false, "flag_end")
-            .expect("the delayed second clean END must become a typed policy limit");
-        assert!(error.contains("ERROR_SAND_USER_RATE_LIMIT_EXCEEDED"));
-        assert_eq!(crate::retry::classify_proxy_error_status(502, &error), 429);
-    }
-
-    #[tokio::test]
-    async fn thinking_then_flag_end_does_not_mask_sand_quota_sequence() {
-        let token = format!("sand-thinking-quota-{}", uuid::Uuid::new_v4());
-        super::super::usage::store_sand_usage_evidence_for_test(&token, 100.0, Some(true), None);
-        let session_id = format!("sand-thinking-session-{}", uuid::Uuid::new_v4());
-
-        for attempt in 0..2 {
-            let mut decoder = ConnectFrameDecoder::new();
-            let thinking_frame = decoder
-                .push(super::super::test_frames::thinking_frame(
-                    "speculative reasoning",
-                ))
-                .unwrap()
-                .pop()
-                .unwrap();
-            let end_frame = ConnectFrame {
-                flags: FLAG_END,
-                payload: Bytes::new(),
-            };
-            let context = SandEmptyEndContext {
-                token: &token,
-                model_id: "gemini-3.6-flash-high",
-                client_type: "sand",
-                request_id: "test-thinking-quota",
-                fresh_run: true,
-                opened_at: Instant::now(),
-            };
-            let (request_tx, _request_rx) = mpsc::channel(2);
-            let outbound = ClientOutbound::Bidi(request_tx);
-            let (event_tx, mut event_rx) = mpsc::channel(4);
-            let mut sink = Some(event_tx);
-            let mut deferred = VecDeque::new();
-            let mut replay = SegmentReplayLog::default();
-            let mut pending = PendingExecState::default();
-            let pending_shared = Arc::new(Mutex::new(Vec::new()));
-            let terminal_error = Arc::new(Mutex::new(None));
-            let mut saw_text = false;
-            let mut useful = false;
-            let mut logical = LogicalToolTracker::default();
-            let mut last_progress = Instant::now();
-            let mut latest_checkpoint = None;
-            let mut kv_blobs = HashMap::new();
-            let mut xml_parser = CursorToolUseXmlParser::new(None);
-            let request_context = RequestContext::default();
-            let mut decode_failures = 0;
-            let mut coalescer = LiveDeltaCoalescer::default();
-            let mut post_tool_checkpoint = PostToolCheckpointEvidence::default();
-
-            let saw_text_before = saw_text;
-            let pending_was_empty = pending.is_empty();
-            {
-                let mut turn = LiveTurnCtx {
-                    session_id: &session_id,
-                    user_prompt: "ordinary prompt",
-                    compaction_mode: false,
-                    post_tool_checkpoint: &mut post_tool_checkpoint,
-                    request_context: &request_context,
-                    decode_failures: &mut decode_failures,
-                    coalescer: &mut coalescer,
-                    sand_empty_end: Some(context),
-                };
-                assert!(
-                    process_live_frame(
-                        thinking_frame,
-                        &outbound,
-                        &mut sink,
-                        &mut deferred,
-                        &mut replay,
-                        &mut pending,
-                        &pending_shared,
-                        &mut kv_blobs,
-                        &mut latest_checkpoint,
-                        &terminal_error,
-                        None,
-                        &mut saw_text,
-                        &mut useful,
-                        &mut logical,
-                        &mut last_progress,
-                        Duration::from_millis(25),
-                        &mut xml_parser,
-                        Some(&mut turn),
-                    )
-                    .await
-                );
-            }
-            assert!(useful, "thinking is transport progress");
-            assert!(!saw_text, "thinking is not client-visible answer text");
-            clear_sand_empty_end_sequence_on_progress(
-                context,
-                saw_text_before,
-                saw_text,
-                pending_was_empty,
-                pending.is_empty(),
-            );
-
-            {
-                let mut turn = LiveTurnCtx {
-                    session_id: &session_id,
-                    user_prompt: "ordinary prompt",
-                    compaction_mode: false,
-                    post_tool_checkpoint: &mut post_tool_checkpoint,
-                    request_context: &request_context,
-                    decode_failures: &mut decode_failures,
-                    coalescer: &mut coalescer,
-                    sand_empty_end: Some(context),
-                };
-                assert!(
-                    !process_live_frame(
-                        end_frame,
-                        &outbound,
-                        &mut sink,
-                        &mut deferred,
-                        &mut replay,
-                        &mut pending,
-                        &pending_shared,
-                        &mut kv_blobs,
-                        &mut latest_checkpoint,
-                        &terminal_error,
-                        None,
-                        &mut saw_text,
-                        &mut useful,
-                        &mut logical,
-                        &mut last_progress,
-                        Duration::from_millis(25),
-                        &mut xml_parser,
-                        Some(&mut turn),
-                    )
-                    .await
-                );
-            }
-
-            assert!(matches!(
-                event_rx.recv().await,
-                Some(Ok(LiveRunEvent::Cursor(
-                    CursorStreamEvent::ThinkingDelta { .. }
-                )))
-            ));
-            let error = event_rx.recv().await.unwrap().unwrap_err();
-            if attempt == 0 {
-                assert!(live_error_is_empty_turn_retry(&error), "{error}");
-            } else {
-                assert!(
-                    error.contains("ERROR_SAND_USER_RATE_LIMIT_EXCEEDED"),
-                    "{error}"
-                );
-                assert!(crate::retry::is_policy_rate_limit(&error));
-            }
-        }
-    }
-
-    #[test]
-    fn nonqualifying_sand_end_breaks_the_consecutive_quota_sequence() {
-        let token = format!("sand-nonqualifying-quota-{}", uuid::Uuid::new_v4());
-        super::super::usage::store_sand_usage_evidence_for_test(&token, 100.0, Some(true), None);
-        let context = SandEmptyEndContext {
-            token: &token,
-            model_id: "gemini-3.6-flash-high",
-            client_type: "sand",
-            request_id: "test-nonqualifying-quota",
-            fresh_run: true,
-            opened_at: Instant::now(),
-        };
-
-        assert!(classify_sand_quota_empty_end(Some(context), false, "flag_end").is_none());
-        assert!(
-            classify_sand_quota_empty_end(Some(context), false, "turn_ended").is_none(),
-            "a different terminal shape breaks the consecutive clean-END sequence"
-        );
-        assert!(classify_sand_quota_empty_end(Some(context), false, "flag_end").is_none());
-        assert!(classify_sand_quota_empty_end(Some(context), false, "flag_end").is_some());
-
-        super::super::usage::store_sand_usage_evidence_for_test(&token, 99.0, Some(true), None);
-        assert!(classify_sand_quota_empty_end(Some(context), false, "flag_end").is_none());
-        super::super::usage::store_sand_usage_evidence_for_test(&token, 100.0, Some(true), None);
-        assert!(
-            classify_sand_quota_empty_end(Some(context), false, "flag_end").is_none(),
-            "an under-quota observation must retire the prior sequence"
-        );
-
-        let continuation = SandEmptyEndContext {
-            fresh_run: false,
-            ..context
-        };
-        assert!(classify_sand_quota_empty_end(Some(continuation), false, "flag_end").is_none());
-        assert!(
-            classify_sand_quota_empty_end(Some(context), false, "flag_end").is_none(),
-            "a continuation observation must retire the prior fresh-run sequence"
-        );
-    }
-
-    #[test]
-    fn sand_empty_end_classifier_does_not_cross_route_quota_or_account_boundaries() {
-        let under_token = format!("sand-empty-under-{}", uuid::Uuid::new_v4());
-        super::super::usage::store_sand_usage_evidence_for_test(
-            &under_token,
-            99.0,
-            Some(true),
-            None,
-        );
-        let under = SandEmptyEndContext {
-            token: &under_token,
-            model_id: "gemini-3.6-flash-high",
-            client_type: "sand",
-            request_id: "test-boundaries-under",
-            fresh_run: true,
-            opened_at: Instant::now(),
-        };
-        assert!(classify_sand_quota_empty_end(Some(under), false, "flag_end").is_none());
-        assert!(classify_sand_quota_empty_end(Some(under), false, "flag_end").is_none());
-
-        let full_token = format!("sand-empty-full-{}", uuid::Uuid::new_v4());
-        super::super::usage::store_sand_usage_evidence_for_test(
-            &full_token,
-            100.0,
-            Some(false),
-            None,
-        );
-        let cli = SandEmptyEndContext {
-            token: &full_token,
-            model_id: "gemini-3.6-flash-high",
-            client_type: "cli",
-            request_id: "test-boundaries-cli",
-            fresh_run: true,
-            opened_at: Instant::now(),
-        };
-        assert!(classify_sand_quota_empty_end(Some(cli), false, "flag_end").is_none());
-        assert!(classify_sand_quota_empty_end(Some(cli), false, "flag_end").is_none());
-
-        let continuation = SandEmptyEndContext {
-            client_type: "sand",
-            fresh_run: false,
-            ..cli
-        };
-        assert!(
-            classify_sand_quota_empty_end(Some(continuation), false, "flag_end").is_none(),
-            "tool-result continuations keep their checkpoint-safe empty-turn path"
-        );
-
-        let switched_token = format!("sand-empty-switched-{}", uuid::Uuid::new_v4());
-        super::super::usage::store_sand_usage_evidence_for_test(
-            &switched_token,
-            100.0,
-            Some(false),
-            None,
-        );
-        let switched = SandEmptyEndContext {
-            token: &switched_token,
-            client_type: "sand",
-            fresh_run: true,
-            ..cli
-        };
-        assert!(
-            classify_sand_quota_empty_end(Some(switched), false, "flag_end").is_none(),
-            "a hot account switch must start a new evidence sequence"
-        );
-    }
-
-    #[test]
-    fn sand_empty_end_classifier_aggregates_independent_logical_requests() {
-        let token = format!("sand-empty-concurrent-{}", uuid::Uuid::new_v4());
-        super::super::usage::store_sand_usage_evidence_for_test(&token, 100.0, Some(true), None);
-        let first = SandEmptyEndContext {
-            token: &token,
-            model_id: "gemini-3.6-flash-high",
-            client_type: "sand",
-            request_id: "logical-request-a",
-            fresh_run: true,
-            opened_at: Instant::now(),
-        };
-        let second = SandEmptyEndContext {
-            request_id: "logical-request-b",
-            ..first
-        };
-
-        // Independent requests may complete their first hollow Run at the
-        // same time. The aggregate account/model evidence should open the
-        // breaker on the second distinct request instead of allowing every
-        // request in the wave to spend its own fresh-conversation retry.
-        assert!(classify_sand_quota_empty_end(Some(first), false, "flag_end").is_none());
-        let error = classify_sand_quota_empty_end(Some(second), false, "flag_end")
-            .expect("the second independent empty END should open the quota breaker");
-        assert!(
-            error.contains("two independent empty END observations"),
-            "{error}"
-        );
-        assert!(crate::retry::is_policy_rate_limit(&error));
-        // A single request's retry remains independently classified, so a
-        // later retry still receives the typed policy result even if the
-        // aggregate entry is retired by healthy progress from another run.
-        let first_error = classify_sand_quota_empty_end(Some(first), false, "flag_end")
-            .expect("the same request's consecutive empty ENDs remain policy evidence");
-        assert!(crate::retry::is_policy_rate_limit(&first_error));
-    }
-
-    #[test]
-    fn sand_empty_end_aggregate_does_not_count_the_same_request_twice() {
-        let token = format!("sand-empty-aggregate-dedupe-{}", uuid::Uuid::new_v4());
-        super::super::usage::store_sand_usage_evidence_for_test(&token, 100.0, Some(true), None);
-        let context = SandEmptyEndContext {
-            token: &token,
-            model_id: "gemini-3.6-flash-high",
-            client_type: "sand",
-            request_id: "same-logical-request",
-            fresh_run: true,
-            opened_at: Instant::now(),
-        };
-
-        assert!(classify_sand_quota_empty_end(Some(context), false, "flag_end").is_none());
-        // The per-request sequence still intentionally recognizes this as a
-        // consecutive retry, while the aggregate lane has only one distinct
-        // request id and therefore cannot produce an independent-wave signal.
-        let error = classify_sand_quota_empty_end(Some(context), false, "flag_end")
-            .expect("per-request evidence should remain available");
-        assert!(
-            error.contains("two consecutive empty END frames"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn cli_empty_end_uses_api_meter_for_quota_classification() {
-        let token = format!("cli-api-empty-quota-{}", uuid::Uuid::new_v4());
-        super::super::usage::store_api_usage_evidence_for_test(
-            &token,
-            100.0,
-            Some("2099-09-02T20:12:42Z"),
-        );
-        let context = SandEmptyEndContext {
-            token: &token,
-            model_id: "gemini-3.1-pro",
-            client_type: "cli",
-            request_id: "test-cli-api-quota",
-            fresh_run: true,
-            opened_at: Instant::now(),
-        };
-
-        // A single empty END remains retryable. The second one, with a fresh
-        // API meter at 100%, is the typed Cursor allowance response.
-        assert!(classify_sand_quota_empty_end(Some(context), false, "flag_end").is_none());
-        let error = classify_sand_quota_empty_end(Some(context), false, "flag_end")
-            .expect("CLI API quota should classify the second empty END");
-        assert!(
-            error.contains("ERROR_CURSOR_API_RATE_LIMIT_EXCEEDED"),
-            "{error}"
-        );
-        assert!(crate::retry::is_policy_rate_limit(&error));
-        assert_eq!(crate::retry::classify_proxy_error_status(502, &error), 429);
-    }
-
-    #[test]
-    fn sand_empty_end_sequence_survives_same_account_jwt_refresh() {
-        let first_token = sand_test_jwt("sand-refresh-account", 4_102_444_800);
-        let refreshed_token = sand_test_jwt("sand-refresh-account", 4_102_444_900);
-        super::super::usage::store_sand_usage_evidence_for_test(
-            &first_token,
-            100.0,
-            Some(false),
-            None,
-        );
-        let first = SandEmptyEndContext {
-            token: &first_token,
-            model_id: "gemini-3.6-flash-high",
-            client_type: "sand",
-            request_id: "test-jwt-refresh-quota",
-            fresh_run: true,
-            opened_at: Instant::now(),
-        };
-        let refreshed = SandEmptyEndContext {
-            token: &refreshed_token,
-            ..first
-        };
-
-        assert!(classify_sand_quota_empty_end(Some(first), false, "flag_end").is_none());
-        let error = classify_sand_quota_empty_end(Some(refreshed), false, "flag_end")
-            .expect("a JWT refresh for the same account must retain quota evidence");
-        assert!(error.contains("ERROR_SAND_USER_RATE_LIMIT_EXCEEDED"));
-    }
-
-    #[test]
-    fn healthy_sand_progress_breaks_the_empty_end_sequence() {
-        let token = format!("sand-empty-progress-{}", uuid::Uuid::new_v4());
-        super::super::usage::store_sand_usage_evidence_for_test(&token, 100.0, Some(true), None);
-        let context = SandEmptyEndContext {
-            token: &token,
-            model_id: "gemini-3.1-pro",
-            client_type: "sand",
-            request_id: "test-progress-quota",
-            fresh_run: true,
-            opened_at: Instant::now(),
-        };
-        assert!(classify_sand_quota_empty_end(Some(context), false, "flag_end").is_none());
-        clear_sand_empty_end_sequence(context);
-        assert!(classify_sand_quota_empty_end(Some(context), false, "flag_end").is_none());
-        assert!(classify_sand_quota_empty_end(Some(context), false, "flag_end").is_some());
+        assert!(event_rx.try_recv().is_err(), "empty turn must not also emit End");
     }
 
     #[tokio::test]
@@ -25788,15 +24651,11 @@ mod tests {
             None,
             &mut latest_checkpoint,
             &mut kv_blobs,
-            None,
             "test",
         )
         .await;
 
-        assert!(
-            !continued,
-            "an empty ordinary turn must terminate for retry"
-        );
+        assert!(!continued, "an empty ordinary turn must terminate for retry");
         let error = event_rx
             .try_recv()
             .expect("retryable empty-turn error")
@@ -25848,11 +24707,13 @@ mod tests {
                 "</tool_result>\nPlease summarize.</user>"
             ))
             .is_none(),
-            "tool-result text must not authorize a new synthetic Workflow when mixed with user text"
+            "tool-result text must not authorize a new synthetic Workflow when mixed with user \
+             text"
         );
         assert!(
             synthetic_workflow_from_prompt(
-                "<user>Continue <tool_result tool_use_id=\"wf-1\">Invoke: Workflow({ name: \"deep-research\" })"
+                "<user>Continue <tool_result tool_use_id=\"wf-1\">Invoke: Workflow({ name: \
+                 \"deep-research\" })"
             )
             .is_none(),
             "an unclosed tool result must be treated as tool output through EOF"
@@ -25863,7 +24724,8 @@ mod tests {
         );
         assert_eq!(
             strip_serialized_tool_results(
-                "<web_search_tool_result tool_use_id=\"x\">Run the \"deep-research\" workflow.</web_search_tool_result>"
+                "<web_search_tool_result tool_use_id=\"x\">Run the \"deep-research\" \
+                 workflow.</web_search_tool_result>"
             ),
             ""
         );
@@ -25898,9 +24760,11 @@ mod tests {
                 .is_empty()
         );
         match coalescer.flush() {
-            Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text }))) => {
+            Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                text,
+            }))) => {
                 assert_eq!(text, "hello world");
-            }
+            },
             other => panic!("expected merged text, got {other:?}"),
         }
     }
@@ -25922,21 +24786,26 @@ mod tests {
                 .is_empty()
         );
         match coalescer.flush() {
-            Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text }))) => {
+            Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                text,
+            }))) => {
                 assert_eq!(text, "after");
-            }
+            },
             other => panic!("expected post-tool text, got {other:?}"),
         }
     }
 
     #[tokio::test]
     async fn ask_user_question_advertised_exposes_client_only() {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, AskQuestionArgs, AskQuestionInteractionQuery, AskQuestionItem,
-            InteractionQuery,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, AskQuestionArgs, AskQuestionInteractionQuery, AskQuestionItem,
+                InteractionQuery,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -26007,10 +24876,7 @@ mod tests {
         )
         .await;
         assert!(!cont, "AskUserQuestion expose tears down like Workflow");
-        assert!(
-            request_rx.try_recv().is_err(),
-            "must not auto-reject advertised AskUserQuestion"
-        );
+        assert!(request_rx.try_recv().is_err(), "must not auto-reject advertised AskUserQuestion");
         let event = event_rx.try_recv().expect("NativeToolBatch");
         match event {
             Ok(LiveRunEvent::NativeToolBatch(tools)) => {
@@ -26040,19 +24906,22 @@ mod tests {
                     "AskUserQuestion options must be 2-4, got {}",
                     options.len()
                 );
-            }
+            },
             other => panic!("expected AskUserQuestion tool_use, got {other:?}"),
         }
     }
 
     #[tokio::test]
     async fn ask_question_unadvertised_is_rejected() {
-        use super::super::connect::encode_connect_frame;
-        use super::super::proto::{
-            AgentServerMessage, AskQuestionArgs, AskQuestionInteractionQuery, AskQuestionItem,
-            InteractionQuery,
-        };
         use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, AskQuestionArgs, AskQuestionInteractionQuery, AskQuestionItem,
+                InteractionQuery,
+            },
+        };
 
         let mut full = Vec::new();
         AgentServerMessage {
@@ -26170,7 +25039,6 @@ mod tests {
             request_context: &request_context,
             decode_failures: &mut decode_failures,
             coalescer: &mut coalescer,
-            sand_empty_end: None,
         };
         let frame = ConnectFrame {
             flags: super::super::connect::FLAG_GZIP,
@@ -26241,11 +25109,14 @@ mod tests {
         let _ = encoder.take_bytes();
         apply_live_run_event(
             &mut encoder,
-            LiveRunEvent::Cursor(CursorStreamEvent::OutputTokenDelta { tokens: 4 }),
+            LiveRunEvent::Cursor(CursorStreamEvent::OutputTokenDelta {
+                tokens: 4,
+            }),
         );
         assert!(
             encoder.take_bytes().is_empty(),
-            "OutputTokenDelta must stay a no-byte event so the keepalive path is the one that fires"
+            "OutputTokenDelta must stay a no-byte event so the keepalive path is the one that \
+             fires"
         );
     }
 
@@ -26290,10 +25161,7 @@ mod tests {
 
         // get() must not surface completed failures as "still generating"
         assert!(LiveRunRegistry::get(&session).is_none());
-        assert_eq!(
-            LiveRunRegistry::take_terminal_error(&session).as_deref(),
-            Some("idle timeout")
-        );
+        assert_eq!(LiveRunRegistry::take_terminal_error(&session).as_deref(), Some("idle timeout"));
         assert!(LiveRunRegistry::get(&session).is_none());
     }
 
@@ -26343,17 +25211,21 @@ mod tests {
         tokio::task::yield_now().await;
         let first = rx.recv().await.expect("first delta");
         match first {
-            Ok(LiveRunEvent::Cursor(CursorStreamEvent::ThinkingDelta { text })) => {
+            Ok(LiveRunEvent::Cursor(CursorStreamEvent::ThinkingDelta {
+                text,
+            })) => {
                 assert_eq!(text, "first");
-            }
+            },
             other => panic!("unexpected first event: {other:?}"),
         }
         assert!(send.await.expect("join"), "second send must succeed");
         let second = rx.recv().await.expect("second delta");
         match second {
-            Ok(LiveRunEvent::Cursor(CursorStreamEvent::ThinkingDelta { text })) => {
+            Ok(LiveRunEvent::Cursor(CursorStreamEvent::ThinkingDelta {
+                text,
+            })) => {
                 assert_eq!(text, "second-must-not-drop");
-            }
+            },
             other => panic!("unexpected second event: {other:?}"),
         }
     }
@@ -26363,17 +25235,14 @@ mod tests {
         use crate::monitor::{EndpointKind, MonitorHandle};
 
         let monitor = MonitorHandle::new(16);
-        monitor.request_started(
-            "req-live",
-            Some("sess".into()),
-            None,
-            EndpointKind::Messages,
-        );
+        monitor.request_started("req-live", Some("sess".into()), None, EndpointKind::Messages);
         monitor.upstream_started("req-live");
 
         let mut encoder = CursorSseEncoder::new("msg_test", "claude-fable-5");
         encoder.seed_estimated_input_tokens(1_200);
-        encoder.push_event(&CursorStreamEvent::OutputTokenDelta { tokens: 7 });
+        encoder.push_event(&CursorStreamEvent::OutputTokenDelta {
+            tokens: 7,
+        });
         let (input, output) = encoder.current_usage();
         assert_eq!(input, 1_200);
         assert_eq!(output, 7);
@@ -26395,7 +25264,9 @@ mod tests {
 
         apply_live_run_event(
             &mut encoder,
-            LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text: "A".into() }),
+            LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                text: "A".into(),
+            }),
         );
         let first = String::from_utf8(encoder.take_bytes()).unwrap();
         assert!(
@@ -26405,7 +25276,9 @@ mod tests {
 
         apply_live_run_event(
             &mut encoder,
-            LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text: "B".into() }),
+            LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                text: "B".into(),
+            }),
         );
         let second = String::from_utf8(encoder.take_bytes()).unwrap();
         assert!(
@@ -26546,10 +25419,7 @@ mod tests {
         };
         waiting.resolve_pi_edit_fallback(&exec);
         assert!(waiting.pi_edit_fallbacks.is_empty());
-        assert!(
-            waiting.is_empty(),
-            "matching field-47 must also clear any legacy logical marker"
-        );
+        assert!(waiting.is_empty(), "matching field-47 must also clear any legacy logical marker");
         assert!(waiting.resolved_pi_edit_keys.len() == 1);
     }
 
@@ -26575,10 +25445,7 @@ mod tests {
         };
         let mapped = super::super::native_tools::map_tool_call_started(&started).unwrap();
         let mut waiting = LogicalToolTracker::default();
-        assert_eq!(
-            waiting.remember_pi_edit_fallback(&started, &mapped),
-            Some(true)
-        );
+        assert_eq!(waiting.remember_pi_edit_fallback(&started, &mapped), Some(true));
         let fallback = waiting
             .take_pi_edit_fallbacks()
             .pop()
@@ -26601,13 +25468,12 @@ mod tests {
             PiEditResolution::AlreadyPromoted,
             "a late field-47 frame in the same segment must hit the promotion fence"
         );
-        waiting.mark_pi_edit_acknowledged(
-            "src/lib.rs",
-            match &native.kind {
-                CursorExecKind::PiEdit { edits, .. } => edits,
-                _ => unreachable!(),
-            },
-        );
+        waiting.mark_pi_edit_acknowledged("src/lib.rs", match &native.kind {
+            CursorExecKind::PiEdit {
+                edits, ..
+            } => edits,
+            _ => unreachable!(),
+        });
         assert_eq!(
             waiting.resolve_pi_edit_fallback(&native),
             PiEditResolution::AlreadyResolved,
@@ -26652,17 +25518,13 @@ mod tests {
         waiting.started("unrelated-call", "unrelated-model");
         waiting
             .resolved_pi_edit_keys
-            .insert(LogicalToolTracker::pi_edit_key(
-                "src/lib.rs",
-                match &native.kind {
-                    CursorExecKind::PiEdit { edits, .. } => edits,
-                    _ => unreachable!(),
-                },
-            ));
-        assert_eq!(
-            waiting.resolve_pi_edit_fallback(&native),
-            PiEditResolution::AlreadyResolved
-        );
+            .insert(LogicalToolTracker::pi_edit_key("src/lib.rs", match &native.kind {
+                CursorExecKind::PiEdit {
+                    edits, ..
+                } => edits,
+                _ => unreachable!(),
+            }));
+        assert_eq!(waiting.resolve_pi_edit_fallback(&native), PiEditResolution::AlreadyResolved);
         waiting.resolve_exec_exact(&native);
         assert_eq!(waiting.len(), 1, "unrelated marker must remain pending");
         assert!(waiting.named.contains("unrelated-call"));
@@ -26731,10 +25593,7 @@ mod tests {
         let mapped_first = super::super::native_tools::map_tool_call_started(&first).unwrap();
         let mapped_second = super::super::native_tools::map_tool_call_started(&second).unwrap();
         let mut waiting = LogicalToolTracker::default();
-        assert_eq!(
-            waiting.remember_pi_edit_fallback(&first, &mapped_first),
-            Some(true)
-        );
+        assert_eq!(waiting.remember_pi_edit_fallback(&first, &mapped_first), Some(true));
         assert_eq!(
             waiting.remember_pi_edit_fallback(&second, &mapped_second),
             Some(true),
@@ -26763,10 +25622,7 @@ mod tests {
         let first = make_exec(301);
         let second = make_exec(302);
         let mut waiting = LogicalToolTracker::default();
-        assert_eq!(
-            waiting.resolve_pi_edit_fallback(&first),
-            PiEditResolution::New
-        );
+        assert_eq!(waiting.resolve_pi_edit_fallback(&first), PiEditResolution::New);
         assert_eq!(
             waiting.resolve_pi_edit_fallback(&second),
             PiEditResolution::New,
@@ -26874,10 +25730,7 @@ mod tests {
         let allowed = BTreeSet::from(["str_replace_based_edit_tool".to_string()]);
         flush_pi_edit_fallbacks(&mut logical, &mut pending, Some(&allowed)).await;
         assert_eq!(pending.collecting.len(), 1);
-        assert!(matches!(
-            pending.collecting[0].kind,
-            CursorExecKind::ClientOnly
-        ));
+        assert!(matches!(pending.collecting[0].kind, CursorExecKind::ClientOnly));
 
         let (request_tx, mut request_rx) = mpsc::channel(8);
         let outbound = ClientOutbound::Bidi(request_tx);
@@ -27062,10 +25915,7 @@ mod tests {
         };
         let mapped = super::super::native_tools::map_tool_call_started(&started).unwrap();
         let mut waiting = LogicalToolTracker::default();
-        assert_eq!(
-            waiting.remember_pi_edit_fallback(&started, &mapped),
-            Some(true)
-        );
+        assert_eq!(waiting.remember_pi_edit_fallback(&started, &mapped), Some(true));
         assert_eq!(waiting.pi_edit_fallbacks.len(), 1);
 
         // A reconnect may replay the same marker with its result attached
@@ -27082,10 +25932,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        assert_eq!(
-            waiting.remember_pi_edit_fallback(&started, &mapped),
-            Some(false)
-        );
+        assert_eq!(waiting.remember_pi_edit_fallback(&started, &mapped), Some(false));
         assert!(waiting.pi_edit_fallbacks.is_empty());
         let allowed = BTreeSet::from(["str_replace_based_edit_tool".to_string()]);
         let mut pending = PendingExecState::default();
@@ -27122,18 +25969,16 @@ mod tests {
         flush_pi_edit_fallbacks(&mut waiting, &mut pending, Some(&allowed)).await;
         assert!(waiting.pi_edit_fallbacks.is_empty());
         assert_eq!(pending.collecting.len(), 1);
-        assert_eq!(
-            pending.collecting[0].claude_name,
-            "str_replace_based_edit_tool"
-        );
+        assert_eq!(pending.collecting[0].claude_name, "str_replace_based_edit_tool");
         assert_eq!(pending.collecting[0].claude_input["command"], "str_replace");
         assert_eq!(pending.collecting[0].claude_input["path"], "src/lib.rs");
     }
 
     #[tokio::test]
     async fn pi_edit_field63_only_turn_end_exposes_one_tool_use() {
-        use super::super::connect::{ConnectFrameDecoder, encode_connect_frame};
         use prost::Message;
+
+        use super::super::connect::{ConnectFrameDecoder, encode_connect_frame};
 
         let started = proto::ToolCallStarted {
             call_id: "pi-only-frame".into(),
@@ -27257,10 +26102,7 @@ mod tests {
         assert_eq!(pending.collecting.len(), 2);
         assert_eq!(pending.collecting[0].claude_input["old_str"], "one");
         assert_eq!(pending.collecting[1].claude_input["old_str"], "two");
-        assert_ne!(
-            pending.collecting[0].tool_use_id,
-            pending.collecting[1].tool_use_id
-        );
+        assert_ne!(pending.collecting[0].tool_use_id, pending.collecting[1].tool_use_id);
     }
 
     #[tokio::test]
@@ -27355,19 +26197,13 @@ mod tests {
         };
         let mapped = super::super::native_tools::map_tool_call_started(&started).unwrap();
         let mut waiting = LogicalToolTracker::default();
-        assert_eq!(
-            waiting.remember_pi_edit_fallback(&started, &mapped),
-            Some(true)
-        );
+        assert_eq!(waiting.remember_pi_edit_fallback(&started, &mapped), Some(true));
         let mut pending = PendingExecState::default();
         let only_multi = BTreeSet::from(["MultiEdit".to_string()]);
 
         flush_pi_edit_fallbacks(&mut waiting, &mut pending, Some(&only_multi)).await;
 
-        assert!(
-            pending.is_empty(),
-            "no incompatible tool_use should be emitted"
-        );
+        assert!(pending.is_empty(), "no incompatible tool_use should be emitted");
         assert_eq!(waiting.pi_edit_fallbacks.len(), 1);
         assert!(waiting.promoted_pi_edit_keys.is_empty());
 
@@ -27388,28 +26224,16 @@ mod tests {
                 }],
             },
         };
-        assert_eq!(
-            waiting.resolve_pi_edit_fallback(&native),
-            PiEditResolution::New
-        );
+        assert_eq!(waiting.resolve_pi_edit_fallback(&native), PiEditResolution::New);
     }
 
     #[test]
     fn tool_result_batch_encodes_each_result_and_close_in_pending_order() {
         let pending = vec![pending_exec(1, "tool-1"), pending_exec(2, "tool-2")];
-        let frames = encode_tool_result_batch(
-            &pending,
-            &[
-                (
-                    "tool-2".into(),
-                    serde_json::json!({"type":"tool_result","content":"two"}),
-                ),
-                (
-                    "tool-1".into(),
-                    serde_json::json!({"type":"tool_result","content":"one"}),
-                ),
-            ],
-        )
+        let frames = encode_tool_result_batch(&pending, &[
+            ("tool-2".into(), serde_json::json!({"type":"tool_result","content":"two"})),
+            ("tool-1".into(), serde_json::json!({"type":"tool_result","content":"one"})),
+        ])
         .unwrap();
         let body: Vec<u8> = frames.into_iter().flatten().collect();
         let decoded = super::super::client::decode_upstream_frames(&body).unwrap();
@@ -27548,13 +26372,10 @@ mod tests {
             panic!("expected native tool batch");
         };
         let tool_ids: Vec<String> = tools.iter().map(|tool| tool.tool_use_id.clone()).collect();
-        assert_eq!(
-            tool_ids,
-            [
-                "tool-11__cursor_run_multi-test-run",
-                "tool-12__cursor_run_multi-test-run"
-            ]
-        );
+        assert_eq!(tool_ids, [
+            "tool-11__cursor_run_multi-test-run",
+            "tool-12__cursor_run_multi-test-run"
+        ]);
         assert_eq!(handle.pending_tools().len(), 2);
 
         // Buffer more than the continuation sink capacity while Claude Code is
@@ -27611,14 +26432,8 @@ mod tests {
         let mut second_events = tokio::time::timeout(
             Duration::from_secs(1),
             handle.resume_batch(vec![
-                (
-                    tool_ids[1].clone(),
-                    serde_json::json!({"type":"tool_result","content":"two"}),
-                ),
-                (
-                    tool_ids[0].clone(),
-                    serde_json::json!({"type":"tool_result","content":"one"}),
-                ),
+                (tool_ids[1].clone(), serde_json::json!({"type":"tool_result","content":"two"})),
+                (tool_ids[0].clone(), serde_json::json!({"type":"tool_result","content":"one"})),
             ]),
         )
         .await
@@ -27636,10 +26451,7 @@ mod tests {
             let decoded = decoder.push(&frame).unwrap();
             client_messages.push(AgentClientMessage::decode(decoded[0].payload.as_ref()).unwrap());
         }
-        assert_eq!(
-            client_messages[0].exec_client_message.as_ref().unwrap().id,
-            11
-        );
+        assert_eq!(client_messages[0].exec_client_message.as_ref().unwrap().id, 11);
         assert_eq!(
             client_messages[1]
                 .exec_client_control_message
@@ -27651,10 +26463,7 @@ mod tests {
                 .id,
             11
         );
-        assert_eq!(
-            client_messages[2].exec_client_message.as_ref().unwrap().id,
-            12
-        );
+        assert_eq!(client_messages[2].exec_client_message.as_ref().unwrap().id, 12);
         assert_eq!(
             client_messages[3]
                 .exec_client_control_message
@@ -27736,7 +26545,9 @@ mod tests {
     async fn acknowledged_cancel_waits_for_a_full_driver_channel() {
         let (command_tx, mut command_rx) = mpsc::channel(1);
         command_tx
-            .try_send(RunCommand::Cancel { ack: None })
+            .try_send(RunCommand::Cancel {
+                ack: None,
+            })
             .expect("prefill command channel");
         let completed = Arc::new(AtomicBool::new(false));
         let handle = CursorLiveRunHandle {
@@ -27754,9 +26565,14 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             assert!(matches!(
                 command_rx.recv().await,
-                Some(RunCommand::Cancel { ack: None })
+                Some(RunCommand::Cancel {
+                    ack: None
+                })
             ));
-            let Some(RunCommand::Cancel { ack: Some(ack) }) = command_rx.recv().await else {
+            let Some(RunCommand::Cancel {
+                ack: Some(ack),
+            }) = command_rx.recv().await
+            else {
                 panic!("expected acknowledged cancellation");
             };
             completed.store(true, Ordering::Release);
@@ -27778,9 +26594,9 @@ mod tests {
             command_tx,
             pending: Arc::new(Mutex::new(Vec::new())),
             terminal_error: Arc::new(Mutex::new(Some(TerminalOutcome {
-                message:
-                    "Cursor live open timed out (response-less ResumeAction send is ambiguous)"
-                        .into(),
+                message: "Cursor live open timed out (response-less ResumeAction send is \
+                          ambiguous)"
+                    .into(),
                 created_at: Instant::now(),
             }))),
             completed: Arc::new(AtomicBool::new(true)),
@@ -27984,10 +26800,7 @@ mod tests {
         let error = tokio::time::timeout(
             Duration::from_secs(3),
             handle.resume_batch_within(
-                vec![(
-                    "tool-1".into(),
-                    serde_json::json!({"type":"tool_result","content":"done"}),
-                )],
+                vec![("tool-1".into(), serde_json::json!({"type":"tool_result","content":"done"}))],
                 Duration::from_millis(200),
             ),
         )
@@ -28003,7 +26816,10 @@ mod tests {
             "api_error"
         );
         let queued = command_rx.recv().await.expect("cancelled queued command");
-        let RunCommand::ResumeBatch { dispatch_state, .. } = &queued else {
+        let RunCommand::ResumeBatch {
+            dispatch_state, ..
+        } = &queued
+        else {
             panic!("expected queued resume");
         };
         assert_eq!(
@@ -28078,10 +26894,7 @@ mod tests {
             .cancel_and_wait()
             .await
             .expect("driver cancellation should be acknowledged");
-        assert!(
-            pump_dropped_rx.try_recv().is_ok(),
-            "ack must follow upstream pump destruction"
-        );
+        assert!(pump_dropped_rx.try_recv().is_ok(), "ack must follow upstream pump destruction");
         assert!(
             completed.load(Ordering::Acquire),
             "completed must mean teardown and persistence have finished"
@@ -28222,7 +27035,9 @@ mod tests {
         // Cancel command must be delivered so the driver can exit.
         assert!(matches!(
             command_rx.try_recv(),
-            Ok(RunCommand::Cancel { ack: None })
+            Ok(RunCommand::Cancel {
+                ack: None
+            })
         ));
         // Slot is free for a new turn (Claude Code retry after idle timeout).
         assert!(LiveRunRegistry::reserve(&session).is_some());
@@ -28324,7 +27139,9 @@ mod tests {
             .expect("identical retry attaches during heartbeat flood after SSE drop");
 
         command_tx
-            .send(RunCommand::Cancel { ack: None })
+            .send(RunCommand::Cancel {
+                ack: None,
+            })
             .await
             .expect("cancel driver");
         tokio::time::timeout(Duration::from_secs(2), driver)
@@ -28382,12 +27199,15 @@ mod tests {
                 LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text })
                     if text == "this send observes the dropped receiver"
             ),
-            "the retry must receive the delta that landed after the original consumer dropped: {replayed:?}"
+            "the retry must receive the delta that landed after the original consumer dropped: \
+             {replayed:?}"
         );
         assert!(!completed.load(Ordering::Acquire));
 
         command_tx
-            .send(RunCommand::Cancel { ack: None })
+            .send(RunCommand::Cancel {
+                ack: None,
+            })
             .await
             .expect("cancel driver");
         tokio::time::timeout(Duration::from_secs(2), driver)
@@ -28399,20 +27219,16 @@ mod tests {
     #[tokio::test]
     async fn terminal_error_waits_behind_buffered_events_without_being_dropped() {
         let (tx, mut rx) = mpsc::channel(1);
-        tx.send(Ok(LiveRunEvent::Cursor(
-            CursorStreamEvent::OutputTokenDelta { tokens: 1 },
-        )))
+        tx.send(Ok(LiveRunEvent::Cursor(CursorStreamEvent::OutputTokenDelta {
+            tokens: 1,
+        })))
         .await
         .unwrap();
         let terminal_error = Arc::new(Mutex::new(None));
         let mut sink = Some(tx);
 
-        report_terminal_error(
-            &mut sink,
-            &terminal_error,
-            "Cursor completion is ambiguous".into(),
-        )
-        .await;
+        report_terminal_error(&mut sink, &terminal_error, "Cursor completion is ambiguous".into())
+            .await;
 
         assert!(rx.recv().await.is_some(), "buffered event");
         let terminal = tokio::time::timeout(Duration::from_secs(1), rx.recv())
@@ -28537,7 +27353,9 @@ mod tests {
             conversation_checkpoint_update: None,
             interaction_update: Some(InteractionUpdate {
                 heartbeat: None,
-                text_delta: Some(TextDelta { text: text.into() }),
+                text_delta: Some(TextDelta {
+                    text: text.into(),
+                }),
                 ..Default::default()
             }),
             kv_server_message: None,
@@ -28736,12 +27554,12 @@ mod tests {
                 .await
                 .expect("superseded attach closes or receives the continuation")
             {
-                Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text })))
-                    if text == "one live continuation" =>
-                {
+                Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                    text,
+                }))) if text == "one live continuation" => {
                     live_continuations += 1;
-                }
-                None => {}
+                },
+                None => {},
                 other => panic!("unexpected post-attach event: {other:?}"),
             }
         }
@@ -28756,7 +27574,9 @@ mod tests {
 
         harness
             .command_tx
-            .send(RunCommand::Cancel { ack: None })
+            .send(RunCommand::Cancel {
+                ack: None,
+            })
             .await
             .expect("cancel retry-storm driver");
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -28939,10 +27759,7 @@ mod tests {
         // turn_ended is held until Connect END makes it authoritative.
         harness
             .upstream_tx
-            .send(Ok(Some(encode_connect_frame(
-                Vec::new(),
-                super::super::connect::FLAG_END,
-            ))))
+            .send(Ok(Some(encode_connect_frame(Vec::new(), super::super::connect::FLAG_END))))
             .await
             .expect("send END");
 
@@ -28975,10 +27792,7 @@ mod tests {
             "replay must start with the delivered text: {events:?}"
         );
         assert!(
-            matches!(
-                events.last(),
-                Some(LiveRunEvent::Cursor(CursorStreamEvent::End))
-            ),
+            matches!(events.last(), Some(LiveRunEvent::Cursor(CursorStreamEvent::End))),
             "replay must end with the Anthropic terminal End: {events:?}"
         );
 
@@ -29133,10 +27947,7 @@ mod tests {
             LiveRunRegistry::get_run(&session, None).is_none(),
             "cancelled terminal handles are intentionally hidden from attach"
         );
-        assert!(matches!(
-            LiveRunRegistry::probe_run(&session, None),
-            LiveRunProbe::Free
-        ));
+        assert!(matches!(LiveRunRegistry::probe_run(&session, None), LiveRunProbe::Free));
         assert!(
             LiveRunRegistry::running_generation(&session, None).is_none(),
             "probing a definitive cancellation must remove the hidden generation"
@@ -29176,7 +27987,9 @@ mod tests {
             &session,
             "replayable-generation",
             Some(Arc::new(vec![
-                LiveRunEvent::Cursor(CursorStreamEvent::TextDelta { text: "4".into() }),
+                LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
+                    text: "4".into(),
+                }),
                 LiveRunEvent::Cursor(CursorStreamEvent::End),
             ])),
         );
@@ -29203,10 +28016,7 @@ mod tests {
             events.recv().await,
             Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::End)))
         ));
-        assert!(
-            events.recv().await.is_none(),
-            "replayed response must terminate cleanly"
-        );
+        assert!(events.recv().await.is_none(), "replayed response must terminate cleanly");
 
         // The tombstone stays for further duplicates within the TTL, and a
         // NEW request (different fingerprint) releases it as before.
@@ -29243,10 +28053,7 @@ mod tests {
             LiveSlotClaim::CompletedNoReplay
         ));
         // Fingerprint-less callers keep the conservative classification.
-        assert!(matches!(
-            LiveRunRegistry::try_claim_run(&session, None),
-            LiveSlotClaim::Ambiguous
-        ));
+        assert!(matches!(LiveRunRegistry::try_claim_run(&session, None), LiveSlotClaim::Ambiguous));
         // A NEW operation releases the tombstone and claims the slot even on
         // paths that skip the handle_messages release preamble.
         let LiveSlotClaim::Reserved(reservation) =

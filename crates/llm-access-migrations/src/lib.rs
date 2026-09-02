@@ -389,6 +389,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_client_version_0152",
         sql: include_str!("../migrations/postgres/0073_codex_client_version_0152.sql"),
     },
+    SqlMigration {
+        version: 74,
+        name: "cursor_shared_control_plane",
+        sql: include_str!("../migrations/postgres/0074_cursor_shared_control_plane.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -1366,5 +1371,28 @@ mod tests {
         assert!(migration
             .sql
             .contains("idx_llm_cursor_accounts_one_selected"));
+    }
+
+    #[test]
+    fn postgres_migration_74_moves_cursor_to_shared_policy_tables() {
+        let migration = super::postgres_migrations()
+            .iter()
+            .find(|migration| migration.version == 74)
+            .expect("migration 74 registered");
+        assert_eq!(migration.name, "cursor_shared_control_plane");
+        assert!(migration.sql.contains("request_max_concurrency"));
+        assert!(migration.sql.contains("request_rpm_limit"));
+        assert!(migration.sql.contains("upstream_provider"));
+        assert!(migration.sql.contains("llm_keys_provider_type_check"));
+        assert!(migration
+            .sql
+            .contains("llm_account_groups_provider_type_check"));
+        assert!(migration
+            .sql
+            .contains("DROP TABLE IF EXISTS llm_cursor_acp_runtime"));
+        assert!(migration
+            .sql
+            .contains("DROP TABLE IF EXISTS llm_cursor_acp_sessions"));
+        assert!(migration.sql.contains("'cursor'"));
     }
 }

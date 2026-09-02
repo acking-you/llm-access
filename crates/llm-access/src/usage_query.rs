@@ -1,5 +1,7 @@
 //! Reusable usage query JSON contract for API and worker routes.
 
+#![cfg_attr(not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")), allow(dead_code))]
+
 use std::sync::{Arc, RwLock};
 
 use axum::{
@@ -697,7 +699,7 @@ fn normalize_proxy_traffic_query(
         .div_euclid(bucket_ms);
     if bucket_count > MAX_PROXY_TRAFFIC_BUCKETS {
         return Err(
-            "time range produces too many buckets; narrow the time range or increase bucket_ms"
+            "time range produces too many buckets; narrow the time range or increase bucket_ms",
         );
     }
     Ok(ProxyTrafficQuery {
@@ -767,10 +769,8 @@ fn normalize_kiro_latency_ranking_query(
 impl From<&UsageEvent> for AdminUsageEventView {
     fn from(value: &UsageEvent) -> Self {
         let latency_ms = usage_latency_ms(value);
-        let first_kiro_frame_ms = diagnostics_i32(
-            value,
-            &["kiro_runtime_response", "first_kiro_frame_ms"],
-        );
+        let first_kiro_frame_ms =
+            diagnostics_i32(value, &["kiro_runtime_response", "first_kiro_frame_ms"]);
         let downstream_disconnect_reason = value
             .stream
             .downstream_disconnect
@@ -844,10 +844,9 @@ impl From<&UsageEvent> for AdminUsageEventView {
 }
 
 fn diagnostics_i32(value: &UsageEvent, path: &[&str]) -> Option<i32> {
-    let mut current = serde_json::from_str::<serde_json::Value>(
-        value.routing_diagnostics_json.as_deref()?,
-    )
-    .ok()?;
+    let mut current =
+        serde_json::from_str::<serde_json::Value>(value.routing_diagnostics_json.as_deref()?)
+            .ok()?;
     for segment in path {
         current = current.get(*segment)?.clone();
     }
@@ -855,10 +854,9 @@ fn diagnostics_i32(value: &UsageEvent, path: &[&str]) -> Option<i32> {
 }
 
 fn diagnostics_string(value: &UsageEvent, path: &[&str]) -> Option<String> {
-    let mut current = serde_json::from_str::<serde_json::Value>(
-        value.routing_diagnostics_json.as_deref()?,
-    )
-    .ok()?;
+    let mut current =
+        serde_json::from_str::<serde_json::Value>(value.routing_diagnostics_json.as_deref()?)
+            .ok()?;
     for segment in path {
         current = current.get(*segment)?.clone();
     }

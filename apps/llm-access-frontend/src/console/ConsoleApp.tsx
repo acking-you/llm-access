@@ -13,7 +13,6 @@ import {
   Network,
   PanelLeftClose,
   PanelLeftOpen,
-  RadioTower,
   Search,
   Settings2,
   ShieldCheck,
@@ -34,7 +33,6 @@ import { JournalPage } from "./pages/JournalPage";
 import { KiroRuntimePage } from "./pages/KiroRuntimePage";
 import { ModerationPage } from "./pages/ModerationPage";
 import { MonitorPage } from "./pages/MonitorPage";
-import { CursorRuntimePage } from "./pages/CursorRuntimePage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ProxiesPage } from "./pages/ProxiesPage";
 import { PricingPage } from "./pages/PricingPage";
@@ -58,7 +56,9 @@ type RouteId =
   | "kiro-groups"
   | "kiro-models"
   | "kiro-upstreams"
-  | "cursor-runtime"
+  | "cursor-keys"
+  | "cursor-accounts"
+  | "cursor-groups"
   | "moderation"
   | "ai-review"
   | "runtime-settings"
@@ -90,7 +90,9 @@ const ROUTES: RouteDefinition[] = [
   { id: "kiro-groups", path: "/console/kiro/groups", label: "账号组", description: "Kiro 路由候选集合", icon: Boxes, group: "Kiro" },
   { id: "kiro-models", path: "/console/kiro/models", label: "模型目录", description: "内置覆盖与自定义模型", icon: Sparkles, group: "Kiro" },
   { id: "kiro-upstreams", path: "/console/kiro/upstreams", label: "Anthropic 通道", description: "直连通道、权重、模型和使用量", icon: Network, group: "Kiro" },
-  { id: "cursor-runtime", path: "/console/cursor/runtime", label: "运行与账号池", description: "AgentService/Run、号池和官方用量", icon: RadioTower, group: "Cursor" },
+  { id: "cursor-keys", path: "/console/cursor/keys", label: "Keys", description: "额度、路由和审核开关", icon: KeyRound, group: "Cursor" },
+  { id: "cursor-accounts", path: "/console/cursor/accounts", label: "账号池", description: "凭据、限流与共享代理", icon: Bot, group: "Cursor" },
+  { id: "cursor-groups", path: "/console/cursor/groups", label: "账号组", description: "Cursor 路由候选集合", icon: Boxes, group: "Cursor" },
   { id: "moderation", path: "/console/policy/moderation", label: "审核策略", description: "封禁、关键词、白名单与分类", icon: ShieldCheck, group: "策略" },
   { id: "ai-review", path: "/console/policy/ai-review", label: "AI Reviewer", description: "模型复核、Runs、Prompts 和事件", icon: BrainCircuit, group: "策略" },
   { id: "runtime-settings", path: "/console/system/runtime", label: "运行时配置", description: "完整 llm-access 运行参数", icon: Settings2, group: "系统" },
@@ -113,7 +115,8 @@ function routeDefinition(id: RouteId): RouteDefinition {
 function inventoryKind(route: RouteId): InventoryKind | null {
   const inventoryRoutes: InventoryKind[] = [
     "codex-keys", "codex-accounts", "codex-groups", "kiro-keys", "kiro-accounts",
-    "kiro-status", "kiro-groups", "kiro-models", "kiro-upstreams",
+    "kiro-status", "kiro-groups", "kiro-models", "kiro-upstreams", "cursor-keys",
+    "cursor-accounts", "cursor-groups",
   ];
   return inventoryRoutes.includes(route as InventoryKind) ? (route as InventoryKind) : null;
 }
@@ -287,7 +290,6 @@ function renderRoute(route: RouteId, navigate: (route: string) => void): ReactNo
     case "journal": return <JournalPage />;
     case "requests": return <RequestsPage />;
     case "kiro-runtime": return <KiroRuntimePage onNavigate={navigate} />;
-    case "cursor-runtime": return <CursorRuntimePage />;
     case "moderation": return <ModerationPage />;
     case "ai-review": return <AiReviewConsole />;
     case "runtime-settings": return <SettingsPage />;
