@@ -1,5 +1,6 @@
 //! Cursor AgentService/Run protocol and native-tool bridge.
 
+pub mod account_snapshot;
 pub mod anthropic;
 pub mod config;
 pub mod logging;

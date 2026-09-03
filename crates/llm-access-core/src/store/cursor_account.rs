@@ -44,7 +44,7 @@ impl CursorUpstream {
 }
 
 /// Admin-facing Cursor OAuth account.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AdminCursorAccount {
     /// Stable account name used by keys and groups.
     pub name: String,
@@ -74,10 +74,139 @@ pub struct AdminCursorAccount {
     pub proxy_config_id: Option<String>,
     /// Latest account/runtime error.
     pub last_error: Option<String>,
+    /// Last successful upstream identity, quota, model, and billed-cost
+    /// snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_snapshot: Option<AdminCursorUpstreamSnapshot>,
+    /// Timestamp of the last successful upstream snapshot refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_snapshot_at_ms: Option<i64>,
+    /// Latest upstream snapshot refresh error, without discarding last-good
+    /// data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_snapshot_error: Option<String>,
     /// Creation timestamp in Unix milliseconds.
     pub created_at_ms: i64,
     /// Update timestamp in Unix milliseconds.
     pub updated_at_ms: i64,
+}
+
+/// Identity reported by the selected Cursor or Grok account.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminCursorUpstreamIdentity {
+    /// Login email returned by the upstream identity endpoint.
+    pub email: Option<String>,
+    /// Stable upstream user identifier.
+    pub user_id: Option<String>,
+    /// Optional upstream first name.
+    pub first_name: Option<String>,
+    /// Optional upstream last name.
+    pub last_name: Option<String>,
+    /// Subscription tier reported by the upstream.
+    pub subscription_tier: Option<String>,
+}
+
+/// One model exposed to the selected upstream account.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminCursorUpstreamModel {
+    /// Exact model id accepted by the upstream request API.
+    pub model_id: String,
+    /// Optional alternate id rendered by the upstream client.
+    pub display_model_id: Option<String>,
+    /// Human-readable model name.
+    pub display_name: Option<String>,
+    /// Whether the catalog entry represents a max-context variant.
+    pub max_mode: Option<bool>,
+    /// Additional model aliases advertised by the upstream.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    /// Provider-advertised context window when available.
+    pub context_window: Option<u64>,
+    /// Provider-advertised output-token limit when available.
+    pub max_completion_tokens: Option<u64>,
+}
+
+/// Subscription metadata reported by Cursor's current Dashboard API.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminCursorUpstreamPlan {
+    /// Provider plan name.
+    pub name: Option<String>,
+    /// Provider-formatted subscription price label.
+    pub price_label: Option<String>,
+    /// Included usage amount in USD cents when provided.
+    pub included_amount_cents: Option<i64>,
+    /// Billing-cycle start timestamp in Unix milliseconds.
+    pub billing_cycle_start_ms: Option<i64>,
+    /// Billing-cycle end timestamp in Unix milliseconds.
+    pub billing_cycle_end_ms: Option<i64>,
+}
+
+/// Provider-reported allowance state for the current billing period.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AdminCursorUpstreamUsage {
+    /// Cursor included-usage percentage across all named/Auto buckets.
+    pub total_percent_used: Option<f64>,
+    /// Cursor Auto bucket usage percentage.
+    pub auto_percent_used: Option<f64>,
+    /// Cursor named/API bucket usage percentage.
+    pub api_percent_used: Option<f64>,
+    /// Grok included-credit usage percentage.
+    pub credit_usage_percent: Option<f64>,
+    /// Cursor provider-calculated cost over the represented billing window.
+    pub total_cost_cents: Option<f64>,
+    /// Grok legacy included-credit limit in USD cents.
+    pub included_limit_cents: Option<i64>,
+    /// Grok legacy included credits consumed in USD cents.
+    pub included_used_cents: Option<i64>,
+    /// Grok on-demand cap in USD cents.
+    pub on_demand_cap_cents: Option<i64>,
+    /// Grok on-demand usage in USD cents.
+    pub on_demand_used_cents: Option<i64>,
+    /// Grok prepaid balance in USD cents.
+    pub prepaid_balance_cents: Option<i64>,
+    /// Provider-formatted billing-period start.
+    pub period_start: Option<String>,
+    /// Provider-formatted billing-period end.
+    pub period_end: Option<String>,
+}
+
+/// Provider-billed Cursor usage for one exact model id.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AdminCursorModelBilledUsage {
+    /// Exact provider model intent.
+    pub model: String,
+    /// Non-cached input tokens billed in this period.
+    pub input_tokens: u64,
+    /// Output tokens billed in this period.
+    pub output_tokens: u64,
+    /// Prompt-cache write tokens billed in this period.
+    pub cache_write_tokens: u64,
+    /// Prompt-cache read tokens billed in this period.
+    pub cache_read_tokens: u64,
+    /// Actual charge returned by Cursor, not a locally guessed token price.
+    pub total_cost_cents: f64,
+}
+
+/// Last-good upstream account snapshot cached in the shared control plane.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AdminCursorUpstreamSnapshot {
+    /// Provider-reported account identity.
+    pub identity: AdminCursorUpstreamIdentity,
+    /// Provider-reported subscription plan.
+    pub plan: Option<AdminCursorUpstreamPlan>,
+    /// Provider-reported allowance and billing state.
+    pub usage: Option<AdminCursorUpstreamUsage>,
+    /// Exact model catalog available to this account.
+    #[serde(default)]
+    pub models: Vec<AdminCursorUpstreamModel>,
+    /// Provider-billed model totals for the represented period.
+    #[serde(default)]
+    pub model_billed_usage: Vec<AdminCursorModelBilledUsage>,
+    /// Provider field used for all cost values in this snapshot.
+    pub cost_source: Option<String>,
+    /// Optional non-fatal failures for secondary upstream data sources.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// New managed Cursor account.
@@ -112,7 +241,7 @@ pub struct NewAdminCursorAccount {
 }
 
 /// Mutable Cursor account policy.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AdminCursorAccountPatch {
     /// Replacement label.
     pub label: Option<Option<String>>,
@@ -136,8 +265,28 @@ pub struct AdminCursorAccountPatch {
     pub proxy_config_id: Option<Option<String>>,
     /// Replacement latest error.
     pub last_error: Option<Option<String>>,
+    /// Replacement last-good upstream snapshot.
+    pub upstream_snapshot: Option<Option<AdminCursorUpstreamSnapshot>>,
+    /// Replacement successful upstream snapshot refresh timestamp.
+    pub upstream_snapshot_at_ms: Option<Option<i64>>,
+    /// Replacement upstream snapshot refresh error.
+    pub upstream_snapshot_error: Option<Option<String>>,
     /// Update timestamp in Unix milliseconds.
     pub updated_at_ms: i64,
+}
+
+/// Secret account material used only by an authenticated administrative
+/// upstream refresh. It is never serialized into an admin HTTP response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminCursorAccountCredential {
+    /// Stable managed-account name.
+    pub name: String,
+    /// Provider adapter that owns this credential.
+    pub upstream_provider: CursorUpstream,
+    /// Secret provider credential JSON.
+    pub auth_json: String,
+    /// Resolved request proxy, if configured.
+    pub proxy: Option<ProviderProxyConfig>,
 }
 
 /// Cursor credential and policies resolved for one authenticated request.

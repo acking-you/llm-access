@@ -26,7 +26,8 @@ use super::{
     codex_status::CodexRateLimitStatus,
     config::AdminRuntimeConfig,
     cursor_account::{
-        AdminCursorAccount, AdminCursorAccountPatch, NewAdminCursorAccount, ProviderCursorRoute,
+        AdminCursorAccount, AdminCursorAccountCredential, AdminCursorAccountPatch,
+        NewAdminCursorAccount, ProviderCursorRoute,
     },
     groups::{
         AdminAccountGroup, AdminAccountGroupOption, AdminAccountGroupPatch, AdminAccountGroupsPage,
@@ -349,6 +350,13 @@ pub trait AdminCursorAccountStore: Send + Sync {
         &self,
         name: &str,
     ) -> anyhow::Result<Option<AdminCursorAccount>>;
+
+    /// Load secret credential material and its resolved proxy for an
+    /// authenticated administrative upstream refresh.
+    async fn get_admin_cursor_account_credential(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<Option<AdminCursorAccountCredential>>;
 
     /// Create one Cursor account.
     async fn create_admin_cursor_account(

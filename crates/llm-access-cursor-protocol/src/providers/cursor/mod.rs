@@ -3219,6 +3219,9 @@ fn live_event_commits_client_output(event: &LiveRunEvent) -> bool {
             CursorStreamEvent::NativeTool {
                 ..
             }
+            | CursorStreamEvent::HostedSearch {
+                ..
+            }
             | CursorStreamEvent::End,
         ) => true,
         LiveRunEvent::Cursor(

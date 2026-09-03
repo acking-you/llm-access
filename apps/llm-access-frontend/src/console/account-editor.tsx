@@ -268,6 +268,8 @@ function AccountIdentity(props: { provider: InventoryProvider; account: JsonObje
     { label: "上游", value: text(account.upstream_provider, "cursor") },
     { label: "Email", value: text(account.email) },
     { label: "User ID", value: text(account.user_id) },
+    { label: "订阅", value: text(pathValue(account, "upstream_snapshot.identity.subscription_tier"), text(pathValue(account, "upstream_snapshot.plan.name"))) },
+    { label: "上游快照", value: formatTime(account.upstream_snapshot_at_ms) },
     { label: "来源", value: text(account.source) },
     { label: "Access token", value: boolValue(account.has_access_token) ? "present" : "missing", tone: boolValue(account.has_access_token) ? "success" as const : "danger" as const },
     { label: "代理模式", value: text(account.proxy_mode, "inherit") },
@@ -287,6 +289,7 @@ function AccountIdentity(props: { provider: InventoryProvider; account: JsonObje
       {text(account.usage_error_message, "") ? <InlineNotice tone="warning">Usage 刷新错误：{text(account.usage_error_message)}</InlineNotice> : null}
       {text(account.issue_summary, "") ? <InlineNotice tone="danger">账号异常：{text(account.issue_summary)}</InlineNotice> : null}
       {text(pathValue(account, "cache.error_message"), "") ? <InlineNotice tone="warning">余额缓存错误：{text(pathValue(account, "cache.error_message"))}</InlineNotice> : null}
+      {text(account.upstream_snapshot_error, "") ? <InlineNotice tone="warning">上游账号刷新错误：{text(account.upstream_snapshot_error)}</InlineNotice> : null}
     </section>
   );
 }
@@ -298,6 +301,7 @@ function formatUsd(value: unknown): string {
 }
 
 function AccountUsageSection(props: {
+  provider: InventoryProvider;
   usage: JsonObject;
   loading: boolean;
   error: string | null;
@@ -311,7 +315,7 @@ function AccountUsageSection(props: {
   return (
     <section className="console-account-section console-account-usage">
       <div className="console-section-head">
-        <div><h3>累计 Token 与美元成本</h3><small>独立持久化，不受 Usage 日志保留天数影响；金额按当前模型价格配置折算。</small></div>
+        <div><h3>{props.provider === "cursor" ? "网关累计 Token 与本地估算" : "累计 Token 与美元成本"}</h3><small>{props.provider === "cursor" ? "这里按本地价格配置估算；Cursor/Grok 上游实际扣费以账号快照中的提供商账单为准。" : "独立持久化，不受 Usage 日志保留天数影响；金额按当前模型价格配置折算。"}</small></div>
         <button type="button" className="ghost" disabled={props.loading} onClick={props.onRefresh}><RefreshCw size={14} className={props.loading ? "spin" : undefined} />刷新</button>
       </div>
       {props.error ? <ErrorNotice error={props.error} /> : null}
@@ -342,6 +346,111 @@ function AccountUsageSection(props: {
           </tbody>
         </table>
       </div>
+    </section>
+  );
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function remainingPercent(used: unknown): number | null {
+  const value = finiteNumber(used);
+  return value === null ? null : Math.max(0, Math.min(100, 100 - value));
+}
+
+function formatCents(value: unknown): string {
+  const cents = finiteNumber(value);
+  return cents === null ? "—" : formatUsd(cents / 100);
+}
+
+function formatDateLike(value: unknown): string {
+  if (typeof value === "number") return formatTime(value);
+  if (typeof value !== "string" || !value) return "—";
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) ? formatTime(timestamp) : value;
+}
+
+function CursorUpstreamSection(props: { account: JsonObject }) {
+  const snapshot = isObject(props.account.upstream_snapshot) ? props.account.upstream_snapshot : null;
+  if (!snapshot) {
+    return (
+      <section className="console-account-section">
+        <div className="console-section-head"><h3>上游额度、模型与实际账单</h3></div>
+        <InlineNotice tone="info">尚无上游快照。点击“刷新上游信息”读取当前账号身份、额度、可用模型和提供商账单。</InlineNotice>
+      </section>
+    );
+  }
+  const provider = text(props.account.upstream_provider, "cursor");
+  const usage = isObject(snapshot.usage) ? snapshot.usage : {};
+  const plan = isObject(snapshot.plan) ? snapshot.plan : {};
+  const models = listAt(snapshot, "models");
+  const billed = listAt(snapshot, "model_billed_usage");
+  const totalRemaining = remainingPercent(usage.total_percent_used);
+  const autoRemaining = remainingPercent(usage.auto_percent_used);
+  const apiRemaining = remainingPercent(usage.api_percent_used);
+  const creditRemaining = remainingPercent(usage.credit_usage_percent);
+  const limitCents = finiteNumber(usage.included_limit_cents);
+  const usedCents = finiteNumber(usage.included_used_cents);
+  const warnings = Array.isArray(snapshot.warnings) ? snapshot.warnings.filter((value): value is string => typeof value === "string") : [];
+  return (
+    <section className="console-account-section">
+      <div className="console-section-head">
+        <div><h3>上游额度、模型与实际账单</h3><small>从当前账号的 Cursor Dashboard 或 Grok Billing API 读取并持久化；不会按模型名猜测上游扣费。</small></div>
+        <Pill tone="info">{provider === "grok" ? "Grok Billing" : "Cursor Dashboard"}</Pill>
+      </div>
+      {provider === "cursor" ? (
+        <>
+          <div className="console-quota-grid">
+            <div><span><b>总额度剩余</b><strong>{formatPercent(totalRemaining)}</strong></span><ProgressBar value={totalRemaining ?? 0} /></div>
+            <div><span><b>Auto 池剩余</b><strong>{formatPercent(autoRemaining)}</strong></span><ProgressBar value={autoRemaining ?? 0} tone="info" /></div>
+            <div><span><b>API / 指定模型池剩余</b><strong>{formatPercent(apiRemaining)}</strong></span><ProgressBar value={apiRemaining ?? 0} tone="info" /></div>
+          </div>
+          <div className="console-inline-metrics">
+            <span>账期实际扣费 <strong>{formatCents(usage.total_cost_cents)}</strong></span>
+            <span>套餐包含 <strong>{formatCents(plan.included_amount_cents)}</strong></span>
+            <span>账期结束 <strong>{formatTime(plan.billing_cycle_end_ms)}</strong></span>
+            <span>账号可用模型 <strong>{compactNumber(models.length)}</strong></span>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="console-quota-grid single">
+            <div><span><b>Credits 剩余</b><strong>{formatPercent(creditRemaining)}</strong></span><ProgressBar value={creditRemaining ?? 0} /></div>
+          </div>
+          <div className="console-inline-metrics">
+            <span>包含额度剩余 <strong>{limitCents !== null && usedCents !== null ? formatCents(Math.max(0, limitCents - usedCents)) : "—"}</strong></span>
+            <span>On-demand 已用 / 上限 <strong>{formatCents(usage.on_demand_used_cents)} / {formatCents(usage.on_demand_cap_cents)}</strong></span>
+            <span>预付余额 <strong>{formatCents(usage.prepaid_balance_cents)}</strong></span>
+            <span>账期结束 <strong>{formatDateLike(usage.period_end)}</strong></span>
+            <span>账号可用模型 <strong>{compactNumber(models.length)}</strong></span>
+          </div>
+        </>
+      )}
+      {warnings.map((warning) => <InlineNotice key={warning} tone="warning">{warning}</InlineNotice>)}
+      {billed.length > 0 ? (
+        <details className="console-usage-raw" open>
+          <summary>Cursor 账期内按模型实际扣费（{billed.length}）</summary>
+          <div className="console-table-wrap">
+            <table className="console-table console-account-usage-table">
+              <thead><tr><th>模型</th><th>输入</th><th>缓存写入</th><th>缓存读取</th><th>输出</th><th>实际扣费</th></tr></thead>
+              <tbody>{billed.map((row) => <tr key={text(row.model)}><td className="strong mono">{text(row.model)}</td><td className="tabular">{compactNumber(row.input_tokens)}</td><td className="tabular">{compactNumber(row.cache_write_tokens)}</td><td className="tabular">{compactNumber(row.cache_read_tokens)}</td><td className="tabular">{compactNumber(row.output_tokens)}</td><td className="tabular strong">{formatCents(row.total_cost_cents)}</td></tr>)}</tbody>
+            </table>
+          </div>
+        </details>
+      ) : null}
+      <details className="console-usage-raw">
+        <summary>当前账号可用模型（{models.length}）</summary>
+        <div className="console-table-wrap">
+          <table className="console-table console-account-usage-table">
+            <thead><tr><th>模型 ID</th><th>显示名称</th><th>Max</th><th>Context</th><th>最大输出</th></tr></thead>
+            <tbody>
+              {models.map((row) => <tr key={text(row.model_id)}><td className="strong mono">{text(row.model_id)}</td><td>{text(row.display_name, text(row.display_model_id))}</td><td>{row.max_mode === true ? "yes" : row.max_mode === false ? "no" : "—"}</td><td className="tabular">{row.context_window === null || row.context_window === undefined ? "—" : compactNumber(row.context_window)}</td><td className="tabular">{row.max_completion_tokens === null || row.max_completion_tokens === undefined ? "—" : compactNumber(row.max_completion_tokens)}</td></tr>)}
+              {models.length === 0 ? <tr><td colSpan={5}>上游未返回模型目录。</td></tr> : null}
+            </tbody>
+          </table>
+        </div>
+      </details>
     </section>
   );
 }
@@ -464,7 +573,8 @@ export function AccountEditor(props: AccountEditorProps) {
   return (
     <div className="console-account-editor">
       <AccountIdentity provider={props.provider} account={current} />
-      <AccountUsageSection usage={usage} loading={usageLoading} error={usageError} onRefresh={() => void loadUsage()} />
+      {props.provider === "cursor" ? <CursorUpstreamSection account={current} /> : null}
+      <AccountUsageSection provider={props.provider} usage={usage} loading={usageLoading} error={usageError} onRefresh={() => void loadUsage()} />
 
       {props.provider === "codex" ? (
         <>
@@ -579,6 +689,7 @@ export function AccountEditor(props: AccountEditorProps) {
           <section className="console-account-section">
             <div className="console-section-head"><h3>账号操作</h3></div>
             <div className="console-operation-grid">
+              <button type="button" className="ghost" disabled={busy} onClick={() => void mutate("刷新上游信息", `${accountBase}/refresh-upstream`, "POST")}><RefreshCw size={15} />刷新上游信息</button>
               <button type="button" className={statusDisabled ? "primary subtle" : "danger"} disabled={busy} onClick={() => void mutate(statusDisabled ? "启用账号" : "禁用账号", accountBase, "PATCH", { status: statusDisabled ? "active" : "disabled" }, { status: statusDisabled ? "active" : "disabled" })}><ShieldCheck size={15} />{statusDisabled ? "启用账号" : "禁用账号"}</button>
             </div>
           </section>

@@ -675,7 +675,7 @@ impl PostgresControlRepository {
         let row = self
             .client
             .query_one(
-                "SELECT COUNT(*) = 16 AS accounts_exist
+                "SELECT COUNT(*) = 19 AS accounts_exist
                  FROM information_schema.columns
                  WHERE table_schema = 'public'
                    AND table_name = 'llm_cursor_accounts'
@@ -683,7 +683,9 @@ impl PostgresControlRepository {
                        'account_id', 'upstream_provider', 'label', 'email', 'user_id',
                        'status', 'source', 'auth_json', 'request_max_concurrency',
                        'request_min_start_interval_ms', 'request_rpm_limit', 'proxy_mode',
-                       'proxy_config_id', 'last_error', 'created_at_ms', 'updated_at_ms'
+                       'proxy_config_id', 'last_error', 'upstream_snapshot_json',
+                       'upstream_snapshot_at_ms', 'upstream_snapshot_error',
+                       'created_at_ms', 'updated_at_ms'
                    )",
                 &[],
             )
@@ -694,8 +696,8 @@ impl PostgresControlRepository {
             return Ok(());
         }
         anyhow::bail!(
-            "Cursor account policy schema is missing; apply llm-access postgres migrations 71 and \
-             74 (llm_cursor_accounts)"
+            "Cursor account policy schema is missing; apply llm-access postgres migrations 71, \
+             74, and 75 (llm_cursor_accounts)"
         )
     }
 

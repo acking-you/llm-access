@@ -355,6 +355,18 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       { key: "upstream_provider", label: "上游", render: (row) => <Pill tone="info">{text(row.upstream_provider, "cursor")}</Pill> },
       statusColumn,
       { key: "email", label: "Email", render: (row) => text(row.email, "—") },
+      { key: "upstream_snapshot.usage", label: "剩余额度", render: (row) => {
+        const used = numberValue(
+          pathValue(row, text(row.upstream_provider, "cursor") === "grok" ? "upstream_snapshot.usage.credit_usage_percent" : "upstream_snapshot.usage.total_percent_used"),
+          Number.NaN,
+        );
+        return Number.isFinite(used) ? <strong className="tabular">{formatPercent(Math.max(0, Math.min(100, 100 - used)))}</strong> : "—";
+      } },
+      { key: "upstream_snapshot.models", label: "模型", render: (row) => <span className="tabular">{compactNumber(listAt(row.upstream_snapshot, "models").length)}</span> },
+      { key: "upstream_snapshot.usage.total_cost_cents", label: "账期实扣", render: (row) => {
+        const cents = numberValue(pathValue(row, "upstream_snapshot.usage.total_cost_cents"), Number.NaN);
+        return Number.isFinite(cents) ? `$${(cents / 100).toFixed(4)}` : "—";
+      } },
       { key: "has_access_token", label: "Access Token", render: (row) => <Pill tone={row.has_access_token ? "success" : "danger"}>{row.has_access_token ? "present" : "missing"}</Pill> },
       { key: "limits", label: "并发 / RPM / 间隔", render: (row) => <span className="mono small">{text(row.request_max_concurrency, "∞")} / {text(row.request_rpm_limit)} / {formatDuration(row.request_min_start_interval_ms)}</span> },
       { key: "proxy_mode", label: "代理", render: (row) => text(row.proxy_config_id, text(row.proxy_mode, "inherit")) },
@@ -801,7 +813,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
 
   const actions = (row: JsonObject): ReactNode => (
     <>
-      {props.kind === "codex-accounts" || props.kind === "kiro-accounts" ? (
+      {props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "cursor-accounts" ? (
         <button type="button" className="icon-btn ghost" title="配置账号" aria-label="配置账号" onClick={() => setSelected(row)}>
           <Pencil size={15} />
         </button>
@@ -817,7 +829,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           {action.icon === "probe" ? <ScanSearch size={15} /> : <RefreshCw size={15} />}
         </button>
       ))}
-      {config.patchable && props.kind !== "codex-accounts" && props.kind !== "kiro-accounts" ? (
+      {config.patchable && props.kind !== "codex-accounts" && props.kind !== "kiro-accounts" && props.kind !== "cursor-accounts" ? (
         <button type="button" className="icon-btn ghost" title="配置" aria-label="配置" onClick={() => keyProvider ? setSelected(row) : void openPatchDialog(row)}>
           <Pencil size={15} />
         </button>

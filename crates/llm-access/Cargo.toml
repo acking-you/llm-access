@@ -28,6 +28,7 @@ futures-util = "0.3"
 httpdate = "1"
 llm-access-codex = { path = "../llm-access-codex" }
 llm-access-codex-image = { path = "../llm-access-codex-image" }
+llm-access-cursor-protocol = { path = "../llm-access-cursor-protocol" }
 llm-access-anthropic-pool = { path = "../llm-access-anthropic-pool" }
 llm-access-core = { path = "../llm-access-core" }
 llm-access-kiro = { path = "../llm-access-kiro" }

@@ -9960,6 +9960,17 @@ async fn process_interaction_update(
         // ExecServerMessage.pi_edit_args carries the id needed for the
         // PiEdit result envelope.  Without this guard Claude receives a
         // duplicate ClientOnly Edit and Cursor keeps waiting on exec 503s.
+        let hosted_search = super::response::hosted_web_search_from_started(&started);
+        if let Some(search) = hosted_search.as_ref() {
+            if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
+                return false;
+            }
+            if !emit_cursor_or_defer(sink, deferred, replay, search.clone()).await {
+                return false;
+            }
+            *useful = true;
+            *last_progress = Instant::now();
+        }
         let pi_edit_exec_backed = started
             .tool_call
             .as_ref()
@@ -9976,7 +9987,7 @@ async fn process_interaction_update(
         // matched and leaves a phantom waiter that stalls the turn forever.
         // The fallback tracker records its own age and is removed when the
         // authoritative exec (or a completed field-63 result) arrives.
-        let skip_logical_start = pi_edit_exec_backed;
+        let skip_logical_start = pi_edit_exec_backed || hosted_search.is_some();
         if pi_edit_exec_backed && let Some(mapped) = map_tool_call_started(&started) {
             let _ = logical_tools_waiting.remember_pi_edit_fallback(&started, &mapped);
         }
@@ -21237,13 +21248,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_search_started_stays_on_cursor() {
+    async fn web_search_started_stays_on_cursor_and_is_visible_downstream() {
         let allowed = BTreeSet::from(["web_search".to_string()]);
         let (cont, event, pending) =
             drive_native_task_frame(web_search_started_frame("rust async"), Some(&allowed), None)
                 .await;
         assert!(cont, "WebSearch must remain on Cursor's hosted path");
-        assert!(event.is_none(), "must not expose downstream web_search: {event:?}");
+        match event.expect("hosted web search event") {
+            Ok(LiveRunEvent::Cursor(CursorStreamEvent::HostedSearch {
+                tool_use_id,
+                query,
+            })) => {
+                assert_eq!(tool_use_id, "srvtoolu_ws-1");
+                assert_eq!(query, "rust async");
+            },
+            other => panic!("expected hosted WebSearch visibility event, got {other:?}"),
+        }
         assert!(pending.is_empty());
     }
 

@@ -28,6 +28,12 @@ pub enum CursorStreamEvent {
         name: String,
         input: serde_json::Value,
     },
+    /// Search executed inside Cursor. It is observable by Claude Code but
+    /// must not pause for a downstream tool result.
+    HostedSearch {
+        tool_use_id: String,
+        query: String,
+    },
     Usage {
         input_tokens: u64,
         output_tokens: u64,
@@ -392,6 +398,7 @@ pub struct AnthropicJsonAcc {
     compaction_thinking_fallback: String,
     compaction_seen_text: bool,
     tools: Vec<(String, String, serde_json::Value)>,
+    hosted_searches: Vec<(String, String)>,
     input_tokens: u64,
     output_tokens: u64,
     cache_read: u64,
@@ -413,6 +420,7 @@ impl AnthropicJsonAcc {
             compaction_thinking_fallback: String::new(),
             compaction_seen_text: false,
             tools: Vec::new(),
+            hosted_searches: Vec::new(),
             input_tokens: 0,
             output_tokens: 0,
             cache_read: 0,
@@ -449,6 +457,10 @@ impl AnthropicJsonAcc {
                 name,
                 input,
             } => self.push_native_tool(tool_use_id.clone(), name.clone(), input.clone()),
+            CursorStreamEvent::HostedSearch {
+                tool_use_id,
+                query,
+            } => self.hosted_searches.push((tool_use_id.clone(), query.clone())),
             CursorStreamEvent::ThinkingDelta { text } if self.compaction_mode => {
                 if !self.compaction_seen_text {
                     self.compaction_thinking_fallback.push_str(text);
@@ -468,6 +480,7 @@ impl AnthropicJsonAcc {
         !self.text.is_empty()
             || (self.compaction_mode && !self.compaction_thinking_fallback.is_empty())
             || !self.tools.is_empty()
+            || !self.hosted_searches.is_empty()
     }
 
     pub fn usage_pair(&self) -> (u64, u64) {
@@ -491,7 +504,7 @@ impl AnthropicJsonAcc {
             std::mem::take(&mut self.text)
         };
         let mut content = Vec::new();
-        if !text.is_empty() || self.tools.is_empty() {
+        if !text.is_empty() || (self.tools.is_empty() && self.hosted_searches.is_empty()) {
             content.push(serde_json::json!({
                 "type": "text",
                 "text": text,
@@ -503,6 +516,19 @@ impl AnthropicJsonAcc {
                 "id": id,
                 "name": name,
                 "input": input,
+            }));
+        }
+        for (id, query) in &self.hosted_searches {
+            content.push(serde_json::json!({
+                "type": "server_tool_use",
+                "id": id,
+                "name": "web_search",
+                "input": {"query": query},
+            }));
+            content.push(serde_json::json!({
+                "type": "web_search_tool_result",
+                "tool_use_id": id,
+                "content": [],
             }));
         }
         let stop_reason = if self.tools.is_empty() {
@@ -524,7 +550,10 @@ impl AnthropicJsonAcc {
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
                 "cache_creation_input_tokens": cache_write_tokens,
-                "cache_read_input_tokens": cache_read_tokens
+                "cache_read_input_tokens": cache_read_tokens,
+                "server_tool_use": {
+                    "web_search_requests": self.hosted_searches.len()
+                }
             }
         })
     }
@@ -590,6 +619,7 @@ fn decode_cursor_upstream_with_allowed_mode(
     let mut compaction_thinking_fallback = String::new();
     let mut compaction_seen_text = false;
     let mut tool_content: Vec<serde_json::Value> = Vec::new();
+    let mut hosted_search_count = 0_u64;
     let mut final_input_tokens: u64 = 0;
     let mut final_output_tokens: u64 = 0;
     let mut final_cache_read: u64 = 0;
@@ -645,6 +675,23 @@ fn decode_cursor_upstream_with_allowed_mode(
                     "input": input,
                 }));
             }
+            CursorStreamEvent::HostedSearch {
+                tool_use_id,
+                query,
+            } => {
+                tool_content.push(serde_json::json!({
+                    "type": "server_tool_use",
+                    "id": tool_use_id,
+                    "name": "web_search",
+                    "input": {"query": query},
+                }));
+                tool_content.push(serde_json::json!({
+                    "type": "web_search_tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": [],
+                }));
+                hosted_search_count = hosted_search_count.saturating_add(1);
+            }
             CursorStreamEvent::End => break,
             _ => {}
         }
@@ -688,7 +735,10 @@ fn decode_cursor_upstream_with_allowed_mode(
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cache_creation_input_tokens": cache_write_tokens,
-            "cache_read_input_tokens": cache_read_tokens
+            "cache_read_input_tokens": cache_read_tokens,
+            "server_tool_use": {
+                "web_search_requests": hosted_search_count
+            }
         }
     }))
 }
@@ -791,9 +841,18 @@ fn push_interaction_stream_events(
         eos_seen = filtered.eos;
     }
 
-    // tool_call_started/completed belong to Cursor's UI transcript. Local
-    // execution is requested separately by ExecServerMessage and only that
-    // message carries the ids needed to return a native result.
+    // Most tool_call_started/completed frames belong only to Cursor's UI
+    // transcript. Hosted web search is the exception: Cursor performs it
+    // internally, but Claude Code still needs the Anthropic server-tool
+    // lifecycle so the call is visible rather than appearing as unexplained
+    // answer text.
+    if let Some(started) = update.tool_call_started.as_ref()
+        && let Some(search) = hosted_web_search_from_started(started)
+    {
+        events.push(search);
+    }
+    // Local execution is requested separately by ExecServerMessage and only
+    // that message carries the ids needed to return a native result.
     // Nested Task deltas (tag 2) carry another InteractionUpdate — flatten
     // one level so subagent text is not dropped. MCP arg accumulation for
     // ClientOnly lives on the live BiDi path.
@@ -868,6 +927,25 @@ fn push_interaction_stream_events(
         // rule after it has flushed pending XML/native tools.
         push_end_once(events, terminal_emitted);
     }
+}
+
+pub(crate) fn hosted_web_search_from_started(
+    started: &super::proto::ToolCallStarted,
+) -> Option<CursorStreamEvent> {
+    let args = started
+        .tool_call
+        .as_ref()?
+        .web_search_tool_call
+        .as_ref()?
+        .args
+        .as_ref()?;
+    let raw_id = (!args.tool_call_id.trim().is_empty())
+        .then_some(args.tool_call_id.trim())
+        .or_else(|| (!started.call_id.trim().is_empty()).then_some(started.call_id.trim()))?;
+    Some(CursorStreamEvent::HostedSearch {
+        tool_use_id: format!("srvtoolu_{raw_id}"),
+        query: args.search_term.clone(),
+    })
 }
 
 fn flush_eos_filter_at_depth(
@@ -1252,6 +1330,25 @@ mod tests {
         assert_eq!(json["stop_reason"], "end_turn");
         assert_eq!(json["usage"]["input_tokens"].as_u64(), Some(12));
         assert_eq!(json["usage"]["output_tokens"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn json_acc_exposes_cursor_hosted_web_search_without_client_pause() {
+        let mut acc = AnthropicJsonAcc::new(9);
+        acc.push(&CursorStreamEvent::HostedSearch {
+            tool_use_id: "srvtoolu_ws-1".into(),
+            query: "rust async".into(),
+        });
+        acc.push(&CursorStreamEvent::TextDelta {
+            text: "Search-backed answer".into(),
+        });
+        let json = acc.into_message_json("msg_search", "claude-fable-5-1");
+        assert_eq!(json["content"][1]["type"], "server_tool_use");
+        assert_eq!(json["content"][1]["name"], "web_search");
+        assert_eq!(json["content"][1]["input"]["query"], "rust async");
+        assert_eq!(json["content"][2]["type"], "web_search_tool_result");
+        assert_eq!(json["stop_reason"], "end_turn");
+        assert_eq!(json["usage"]["server_tool_use"]["web_search_requests"], 1);
     }
 
     #[test]

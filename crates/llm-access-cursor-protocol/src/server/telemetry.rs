@@ -1,0 +1,285 @@
+//! Request logging and lifecycle monitoring.
+
+use std::time::Instant;
+
+use axum::{body::Body, http::StatusCode, response::Response};
+use http_body_util::{BodyExt, StreamBody};
+use serde_json::{Value, json};
+
+use crate::{
+    logging::Logger,
+    monitor::{EndpointKind, MonitorHandle},
+};
+
+pub(super) fn monitor_response_body(response: Response, guard: RequestMonitorGuard) -> Response {
+    let status = response.status();
+    let (parts, body) = response.into_parts();
+    let stream =
+        futures_util::stream::unfold((body, guard), move |(mut body, mut guard)| async move {
+            match body.frame().await {
+                Some(Ok(frame)) => Some((Ok(frame), (body, guard))),
+                Some(Err(err)) => {
+                    guard.failed(status, err.to_string());
+                    Some((Err(err), (body, guard)))
+                },
+                None => {
+                    guard.completed(status);
+                    None
+                },
+            }
+        });
+    Response::from_parts(parts, Body::new(StreamBody::new(stream)))
+}
+
+pub(super) struct RequestLogContext<'a> {
+    pub(super) req_id: &'a str,
+    pub(super) provider: Option<&'a str>,
+    pub(super) model: Option<&'a str>,
+    pub(super) count_tokens: bool,
+    pub(super) status: StatusCode,
+    pub(super) started_at: Instant,
+}
+
+pub(super) fn log_request_completed(log: &Logger, ctx: RequestLogContext<'_>) {
+    log.info(
+        "request_completed",
+        Some(serde_json::Map::from_iter([
+            ("reqId".to_string(), json!(ctx.req_id)),
+            ("provider".to_string(), json!(ctx.provider)),
+            ("model".to_string(), json!(ctx.model)),
+            ("countTokens".to_string(), json!(ctx.count_tokens)),
+            ("status".to_string(), json!(ctx.status.as_u16())),
+            ("ms".to_string(), json!(ctx.started_at.elapsed().as_millis())),
+        ])),
+    );
+}
+
+pub(super) struct FailedResponseLogContext<'a> {
+    pub(super) req_id: &'a str,
+    pub(super) provider: Option<&'a str>,
+    pub(super) model: Option<&'a str>,
+    pub(super) count_tokens: bool,
+    pub(super) started_at: Instant,
+}
+
+pub(super) struct FailedResponseDetails {
+    pub(super) message: String,
+}
+
+pub(super) async fn record_failed_response(
+    log: &Logger,
+    ctx: FailedResponseLogContext<'_>,
+    response: Response,
+) -> (Response, Option<FailedResponseDetails>) {
+    if response.status().is_success() {
+        return (response, None);
+    }
+
+    let status = response.status();
+    let (parts, body) = response.into_parts();
+    let bytes = match body.collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(err) => {
+            log.info(
+                "request_failed",
+                Some(serde_json::Map::from_iter([
+                    ("reqId".to_string(), json!(ctx.req_id)),
+                    ("provider".to_string(), json!(ctx.provider)),
+                    ("model".to_string(), json!(ctx.model)),
+                    ("countTokens".to_string(), json!(ctx.count_tokens)),
+                    ("status".to_string(), json!(status.as_u16())),
+                    ("ms".to_string(), json!(ctx.started_at.elapsed().as_millis())),
+                    ("bodyReadError".to_string(), json!(err.to_string())),
+                ])),
+            );
+            return (Response::from_parts(parts, Body::empty()), None);
+        },
+    };
+
+    let response_body = response_body_value(&bytes);
+    let message = error_message_from_response(&response_body)
+        .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+    let fields = serde_json::Map::from_iter([
+        ("reqId".to_string(), json!(ctx.req_id)),
+        ("provider".to_string(), json!(ctx.provider)),
+        ("model".to_string(), json!(ctx.model)),
+        ("countTokens".to_string(), json!(ctx.count_tokens)),
+        ("status".to_string(), json!(status.as_u16())),
+        ("ms".to_string(), json!(ctx.started_at.elapsed().as_millis())),
+        ("message".to_string(), json!(message)),
+    ]);
+    log.info("request_failed", Some(fields));
+
+    (
+        Response::from_parts(parts, Body::from(bytes)),
+        Some(FailedResponseDetails {
+            message,
+        }),
+    )
+}
+
+pub(super) async fn finish_failed_request(
+    log: &Logger,
+    monitor: Option<&MonitorHandle>,
+    ctx: FailedResponseLogContext<'_>,
+    response: Response,
+    fallback_message: impl Into<String>,
+) -> Response {
+    let fallback_message = fallback_message.into();
+    let status = response.status();
+    log_request_completed(log, RequestLogContext {
+        req_id: ctx.req_id,
+        provider: ctx.provider,
+        model: ctx.model,
+        count_tokens: ctx.count_tokens,
+        status,
+        started_at: ctx.started_at,
+    });
+    let req_id = ctx.req_id;
+    let (response, details) = record_failed_response(log, ctx, response).await;
+    monitor_failed(
+        monitor,
+        req_id,
+        Some(status),
+        details
+            .as_ref()
+            .map(|details| details.message.as_str())
+            .unwrap_or(&fallback_message),
+    );
+    response
+}
+
+pub(super) async fn finish_provider_response(
+    log: &Logger,
+    ctx: FailedResponseLogContext<'_>,
+    response: Response,
+    mut guard: RequestMonitorGuard,
+) -> Response {
+    // provider response
+    // ├─ 2xx ─► stream wrapper ─► completed only after EOF
+    // │                         └► failed if body polling errors
+    // └─ 4xx/5xx ─► buffer once ─► reusable response body + failure details
+    let status = response.status();
+    log_request_completed(log, RequestLogContext {
+        req_id: ctx.req_id,
+        provider: ctx.provider,
+        model: ctx.model,
+        count_tokens: ctx.count_tokens,
+        status,
+        started_at: ctx.started_at,
+    });
+    if status.is_success() {
+        return monitor_response_body(response, guard);
+    }
+
+    let (response, details) = record_failed_response(log, ctx, response).await;
+    guard.failed(
+        status,
+        details
+            .map(|details| details.message)
+            .unwrap_or_else(|| format!("HTTP {}", status.as_u16())),
+    );
+    response
+}
+
+fn response_body_value(bytes: &[u8]) -> Value {
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(value) => json!({ "json": value }),
+        Err(_) => json!({ "text": String::from_utf8_lossy(bytes) }),
+    }
+}
+
+fn error_message_from_response(response_body: &Value) -> Option<String> {
+    response_body
+        .get("json")
+        .and_then(|body| body.get("error"))
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            response_body
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        })
+        .map(std::string::ToString::to_string)
+}
+
+pub(super) struct RequestMonitorGuard {
+    monitor: Option<MonitorHandle>,
+    req_id: String,
+}
+
+impl RequestMonitorGuard {
+    pub(super) fn new(monitor: Option<MonitorHandle>, req_id: String) -> Self {
+        Self {
+            monitor,
+            req_id,
+        }
+    }
+
+    fn completed(&mut self, status: StatusCode) {
+        if let Some(monitor) = self.monitor.take() {
+            monitor.request_completed(&self.req_id, status.as_u16(), None, None);
+        }
+    }
+
+    pub(super) fn failed(&mut self, status: StatusCode, error: String) {
+        if let Some(monitor) = self.monitor.take() {
+            monitor.request_failed(&self.req_id, Some(status.as_u16()), error);
+        }
+    }
+}
+
+impl Drop for RequestMonitorGuard {
+    fn drop(&mut self) {
+        if let Some(monitor) = self.monitor.as_ref() {
+            monitor.request_abandoned(
+                &self.req_id,
+                "Client response stream disconnected before completion",
+            );
+        }
+    }
+}
+
+pub(super) fn monitor_failed(
+    monitor: Option<&MonitorHandle>,
+    req_id: &str,
+    status: Option<StatusCode>,
+    error: impl Into<String>,
+) {
+    if let Some(monitor) = monitor {
+        monitor.request_failed(req_id, status.map(|status| status.as_u16()), error);
+    }
+}
+
+pub(super) fn start_request_monitor(
+    monitor: Option<&MonitorHandle>,
+    req_id: &str,
+    session_id: Option<String>,
+    endpoint: EndpointKind,
+    managed_cursor: Option<&crate::provider::ManagedCursorContext>,
+) {
+    if let Some(monitor) = monitor {
+        monitor.request_started(req_id, session_id, endpoint);
+        if let Some(context) = managed_cursor {
+            monitor.managed_context_resolved(req_id, context);
+        }
+    }
+}
+
+pub(super) fn provider_selected(
+    monitor: Option<&MonitorHandle>,
+    req_id: &str,
+    provider: &str,
+    model: &str,
+    effort: Option<String>,
+) {
+    let Some(monitor) = monitor else {
+        return;
+    };
+    monitor.provider_selected(req_id, provider, model, effort);
+    if provider == "cursor" {
+        monitor.client_type_resolved(req_id, crate::config::cursor_client_type_for_model(model));
+    }
+}

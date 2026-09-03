@@ -25,7 +25,10 @@ use super::{
         default_kiro_billable_model_multipliers_json, default_kiro_cache_policy_json,
         AdminRuntimeConfig,
     },
-    cursor_account::{AdminCursorAccount, AdminCursorAccountPatch, NewAdminCursorAccount},
+    cursor_account::{
+        AdminCursorAccount, AdminCursorAccountCredential, AdminCursorAccountPatch,
+        NewAdminCursorAccount,
+    },
     default_kiro_pool_strategy,
     groups::{AdminAccountGroup, AdminAccountGroupPatch, NewAdminAccountGroup},
     keys::{
@@ -105,6 +108,13 @@ impl AdminCursorAccountStore for EmptyAdminCursorAccountStore {
         &self,
         _name: &str,
     ) -> anyhow::Result<Option<AdminCursorAccount>> {
+        Ok(None)
+    }
+
+    async fn get_admin_cursor_account_credential(
+        &self,
+        _name: &str,
+    ) -> anyhow::Result<Option<AdminCursorAccountCredential>> {
         Ok(None)
     }
 

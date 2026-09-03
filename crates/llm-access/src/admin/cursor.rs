@@ -109,6 +109,10 @@ pub(super) fn router(state: CursorAdminState) -> axum::Router {
             "/admin/cursor-gateway/accounts/{name}/usage-rollup",
             axum::routing::get(get_account_usage),
         )
+        .route(
+            "/admin/cursor-gateway/accounts/{name}/refresh-upstream",
+            axum::routing::post(refresh_account_upstream),
+        )
         .with_state(state)
 }
 
@@ -386,7 +390,20 @@ async fn create_account(
         .create_admin_cursor_account(account)
         .await
     {
-        Ok(account) => Json(account).into_response(),
+        Ok(account) => match refresh_stored_account(&state, &account.name).await {
+            Ok(account) => Json(account).into_response(),
+            Err(error) => {
+                tracing::warn!(%error, account_name = %account.name, "initial Cursor account upstream refresh failed");
+                match state
+                    .admin_cursor_account_store
+                    .get_admin_cursor_account(&account.name)
+                    .await
+                {
+                    Ok(Some(account)) => Json(account).into_response(),
+                    _ => Json(account).into_response(),
+                }
+            },
+        },
         Err(error) => {
             tracing::warn!(%error, "failed to create Cursor account");
             internal_error("Failed to create Cursor account").into_response()
@@ -403,6 +420,9 @@ async fn patch_account(
     if let Err(response) = ensure_admin_access(&headers) {
         return response.into_response();
     }
+    let refresh_upstream = request.auth_json.is_some()
+        || request.proxy_mode.is_some()
+        || request.proxy_config_id.is_some();
     let upstream_provider = match state
         .admin_cursor_account_store
         .get_admin_cursor_account(&name)
@@ -424,6 +444,22 @@ async fn patch_account(
         .patch_admin_cursor_account(&name, patch)
         .await
     {
+        Ok(Some(account)) if refresh_upstream => {
+            match refresh_stored_account(&state, &name).await {
+                Ok(account) => Json(account).into_response(),
+                Err(error) => {
+                    tracing::warn!(%error, account_name = %name, "Cursor account changed but upstream refresh failed");
+                    match state
+                        .admin_cursor_account_store
+                        .get_admin_cursor_account(&name)
+                        .await
+                    {
+                        Ok(Some(account)) => Json(account).into_response(),
+                        _ => Json(account).into_response(),
+                    }
+                },
+            }
+        },
         Ok(Some(account)) => Json(account).into_response(),
         Ok(None) => not_found("Cursor account not found").into_response(),
         Err(error) => {
@@ -471,6 +507,88 @@ async fn get_account_usage(
         name,
     )
     .await
+}
+
+async fn refresh_account_upstream(
+    State(state): State<CursorAdminState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    match state
+        .admin_cursor_account_store
+        .get_admin_cursor_account(&name)
+        .await
+    {
+        Ok(Some(_)) => {},
+        Ok(None) => return not_found("Cursor account not found").into_response(),
+        Err(error) => {
+            tracing::warn!(%error, account_name = %name, "failed to load Cursor account");
+            return internal_error("Failed to load Cursor account").into_response();
+        },
+    }
+    match refresh_stored_account(&state, &name).await {
+        Ok(account) => Json(account).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, account_name = %name, "failed to refresh Cursor account upstream snapshot");
+            AdminHttpError {
+                status: StatusCode::BAD_GATEWAY,
+                message: "Failed to refresh Cursor/Grok upstream account data".to_string(),
+            }
+            .into_response()
+        },
+    }
+}
+
+async fn refresh_stored_account(
+    state: &CursorAdminState,
+    name: &str,
+) -> anyhow::Result<core_store::AdminCursorAccount> {
+    let credential = state
+        .admin_cursor_account_store
+        .get_admin_cursor_account_credential(name)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Cursor account not found"))?;
+    let refreshed = match llm_access_cursor_protocol::account_snapshot::fetch_admin_cursor_snapshot(
+        &credential,
+    )
+    .await
+    {
+        Ok(refreshed) => refreshed,
+        Err(error) => {
+            let safe_error = summarize_snapshot_error(&error.to_string());
+            state
+                .admin_cursor_account_store
+                .patch_admin_cursor_account(name, AdminCursorAccountPatch {
+                    upstream_snapshot_error: Some(Some(safe_error)),
+                    updated_at_ms: now_ms(),
+                    ..AdminCursorAccountPatch::default()
+                })
+                .await?;
+            return Err(error);
+        },
+    };
+    let updated_at_ms = now_ms();
+    state
+        .admin_cursor_account_store
+        .patch_admin_cursor_account(name, AdminCursorAccountPatch {
+            email: Some(refreshed.email),
+            user_id: Some(refreshed.user_id),
+            upstream_snapshot: Some(Some(refreshed.snapshot)),
+            upstream_snapshot_at_ms: Some(Some(updated_at_ms)),
+            upstream_snapshot_error: Some(None),
+            updated_at_ms,
+            ..AdminCursorAccountPatch::default()
+        })
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Cursor account not found"))
+}
+
+fn summarize_snapshot_error(error: &str) -> String {
+    let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    error.chars().take(512).collect()
 }
 
 fn normalize_key_patch_for_cursor(
@@ -595,6 +713,9 @@ fn normalize_account_patch(
         proxy_mode,
         proxy_config_id,
         last_error: None,
+        upstream_snapshot: None,
+        upstream_snapshot_at_ms: None,
+        upstream_snapshot_error: None,
         updated_at_ms: now_ms(),
     })
 }

@@ -810,6 +810,12 @@ pub fn start_cursor_tool_bridge(
                     Some(pending_from_native_tool(tool_use_id, &emit_name, &adapted));
                 paused = true;
             }
+            CursorStreamEvent::HostedSearch {
+                tool_use_id,
+                query,
+            } => {
+                framer.emit_hosted_web_search(tool_use_id, query);
+            }
             CursorStreamEvent::TextDelta { text } => {
                 let recovered = state.xml_parser.push(text);
                 for recovered_event in &recovered {
@@ -1128,6 +1134,12 @@ pub fn resume_cursor_tool_bridge(
                     framer.add_output_tokens(*tokens);
                 }
                 CursorStreamEvent::Session { .. } => {}
+                CursorStreamEvent::HostedSearch {
+                    tool_use_id,
+                    query,
+                } => {
+                    framer.emit_hosted_web_search(tool_use_id, query);
+                }
                 CursorStreamEvent::NativeTool {
                     tool_use_id,
                     name,
@@ -1627,6 +1639,37 @@ mod tests {
         assert!(matches!(pending, PendingCursorTool::Write { .. }));
         assert_eq!(pending.tool_use_id(), "native-write-1");
         assert_eq!(pending.input_json()["content"], "native content");
+    }
+
+    #[test]
+    fn hosted_search_is_visible_without_creating_a_client_tool_pause() {
+        let _lock = lock_bridge_registry_for_test();
+        BridgeRegistry::clear();
+        let events = vec![
+            CursorStreamEvent::HostedSearch {
+                tool_use_id: "srvtoolu_ws-1".into(),
+                query: "rust async".into(),
+            },
+            CursorStreamEvent::TextDelta {
+                text: "Search-backed answer".into(),
+            },
+            CursorStreamEvent::End,
+        ];
+        let (bytes, paused) = start_cursor_tool_bridge(
+            "msg-hosted-search",
+            "cursor-test",
+            "session-hosted-search",
+            &events,
+            Some(BTreeSet::new()),
+            Box::new(|| "unused".into()),
+        );
+        let rendered = String::from_utf8(bytes).unwrap();
+        assert!(!paused);
+        assert!(rendered.contains("server_tool_use"));
+        assert!(rendered.contains("web_search_tool_result"));
+        assert!(rendered.contains("Search-backed answer"));
+        assert!(rendered.contains("\"stop_reason\":\"end_turn\""));
+        assert!(BridgeRegistry::pending_tool("session-hosted-search").is_none());
     }
 
     #[test]

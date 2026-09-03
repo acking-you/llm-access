@@ -5,12 +5,13 @@ use async_trait::async_trait;
 use llm_access_core::{
     provider::RouteStrategy,
     store::{
-        self as core_store, AdminCursorAccount, AdminCursorAccountPatch, AdminCursorAccountStore,
+        self as core_store, AdminCursorAccount, AdminCursorAccountCredential,
+        AdminCursorAccountPatch, AdminCursorAccountStore, AdminCursorUpstreamSnapshot,
         AuthenticatedKey, CursorUpstream, NewAdminCursorAccount, ProviderCursorRoute,
     },
 };
 
-use super::{proxy_support::resolve_provider_proxy_config_from_context, PostgresControlRepository};
+use super::{PostgresControlRepository, proxy_support::resolve_provider_proxy_config_from_context};
 
 #[derive(Debug, Clone)]
 struct CursorAccountRecord {
@@ -28,6 +29,9 @@ struct CursorAccountRecord {
     proxy_mode: String,
     proxy_config_id: Option<String>,
     last_error: Option<String>,
+    upstream_snapshot_json: Option<String>,
+    upstream_snapshot_at_ms: Option<i64>,
+    upstream_snapshot_error: Option<String>,
     created_at_ms: i64,
     updated_at_ms: i64,
 }
@@ -42,6 +46,8 @@ impl PostgresControlRepository {
                         auth_json::text,
                         request_max_concurrency, request_min_start_interval_ms,
                         request_rpm_limit, proxy_mode, proxy_config_id, last_error,
+                        upstream_snapshot_json::text, upstream_snapshot_at_ms,
+                        upstream_snapshot_error,
                         created_at_ms, updated_at_ms
                  FROM llm_cursor_accounts
                  ORDER BY lower(COALESCE(label, email, account_id)), account_id",
@@ -64,6 +70,8 @@ impl PostgresControlRepository {
                         auth_json::text,
                         request_max_concurrency, request_min_start_interval_ms,
                         request_rpm_limit, proxy_mode, proxy_config_id, last_error,
+                        upstream_snapshot_json::text, upstream_snapshot_at_ms,
+                        upstream_snapshot_error,
                         created_at_ms, updated_at_ms
                  FROM llm_cursor_accounts
                  WHERE account_id = $1",
@@ -85,9 +93,10 @@ impl PostgresControlRepository {
                     account_id, upstream_provider, label, email, user_id, source, auth_json,
                     status, request_max_concurrency, request_min_start_interval_ms,
                     request_rpm_limit, proxy_mode, proxy_config_id, last_error,
+                    upstream_snapshot_json, upstream_snapshot_at_ms, upstream_snapshot_error,
                     created_at_ms, updated_at_ms
                  ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13,
-                           $14, $15, $16)
+                           $14, $15::jsonb, $16, $17, $18, $19)
                  ON CONFLICT(account_id) DO UPDATE SET
                     upstream_provider = EXCLUDED.upstream_provider,
                     label = EXCLUDED.label,
@@ -102,6 +111,9 @@ impl PostgresControlRepository {
                     proxy_mode = EXCLUDED.proxy_mode,
                     proxy_config_id = EXCLUDED.proxy_config_id,
                     last_error = EXCLUDED.last_error,
+                    upstream_snapshot_json = EXCLUDED.upstream_snapshot_json,
+                    upstream_snapshot_at_ms = EXCLUDED.upstream_snapshot_at_ms,
+                    upstream_snapshot_error = EXCLUDED.upstream_snapshot_error,
                     updated_at_ms = EXCLUDED.updated_at_ms",
                 &[
                     &record.name,
@@ -118,6 +130,9 @@ impl PostgresControlRepository {
                     &record.proxy_mode,
                     &record.proxy_config_id,
                     &record.last_error,
+                    &record.upstream_snapshot_json,
+                    &record.upstream_snapshot_at_ms,
+                    &record.upstream_snapshot_error,
                     &record.created_at_ms,
                     &record.updated_at_ms,
                 ],
@@ -150,6 +165,29 @@ impl AdminCursorAccountStore for PostgresControlRepository {
             .map(admin_cursor_account))
     }
 
+    async fn get_admin_cursor_account_credential(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<Option<AdminCursorAccountCredential>> {
+        let Some(record) = self.get_cursor_account_record(name).await? else {
+            return Ok(None);
+        };
+        let proxy_context = self
+            .load_provider_proxy_resolution_context(core_store::PROVIDER_CURSOR)
+            .await?;
+        let proxy = resolve_provider_proxy_config_from_context(
+            &record.proxy_mode,
+            record.proxy_config_id.as_deref(),
+            &proxy_context,
+        )?;
+        Ok(Some(AdminCursorAccountCredential {
+            name: record.name,
+            upstream_provider: record.upstream_provider,
+            auth_json: record.auth_json,
+            proxy,
+        }))
+    }
+
     async fn create_admin_cursor_account(
         &self,
         account: NewAdminCursorAccount,
@@ -171,6 +209,9 @@ impl AdminCursorAccountStore for PostgresControlRepository {
             proxy_mode: account.proxy_mode,
             proxy_config_id: account.proxy_config_id,
             last_error: None,
+            upstream_snapshot_json: None,
+            upstream_snapshot_at_ms: None,
+            upstream_snapshot_error: None,
             created_at_ms: account.created_at_ms,
             updated_at_ms: account.created_at_ms,
         };
@@ -211,6 +252,17 @@ impl AdminCursorAccountStore for PostgresControlRepository {
         let proxy_config_id = patch.proxy_config_id.flatten();
         let set_last_error = patch.last_error.is_some();
         let last_error = patch.last_error.flatten();
+        let set_upstream_snapshot = patch.upstream_snapshot.is_some();
+        let upstream_snapshot_json = patch
+            .upstream_snapshot
+            .flatten()
+            .map(|snapshot| serde_json::to_string(&snapshot))
+            .transpose()
+            .context("encode Cursor upstream snapshot")?;
+        let set_upstream_snapshot_at_ms = patch.upstream_snapshot_at_ms.is_some();
+        let upstream_snapshot_at_ms = patch.upstream_snapshot_at_ms.flatten();
+        let set_upstream_snapshot_error = patch.upstream_snapshot_error.is_some();
+        let upstream_snapshot_error = patch.upstream_snapshot_error.flatten();
 
         self.ensure_connection_alive()?;
         let row = self
@@ -228,12 +280,20 @@ impl AdminCursorAccountStore for PostgresControlRepository {
                      proxy_mode = CASE WHEN $18 THEN $19 ELSE proxy_mode END,
                      proxy_config_id = CASE WHEN $20 THEN $21 ELSE proxy_config_id END,
                      last_error = CASE WHEN $22 THEN $23 ELSE last_error END,
-                     updated_at_ms = $24
+                     upstream_snapshot_json = CASE
+                         WHEN $24 THEN $25::jsonb ELSE upstream_snapshot_json END,
+                     upstream_snapshot_at_ms = CASE
+                         WHEN $26 THEN $27 ELSE upstream_snapshot_at_ms END,
+                     upstream_snapshot_error = CASE
+                         WHEN $28 THEN $29 ELSE upstream_snapshot_error END,
+                     updated_at_ms = $30
                  WHERE account_id = $1
                  RETURNING account_id, upstream_provider, label, email, user_id, status, source,
                            auth_json::text, request_max_concurrency,
                            request_min_start_interval_ms, request_rpm_limit, proxy_mode,
-                           proxy_config_id, last_error, created_at_ms, updated_at_ms"#,
+                           proxy_config_id, last_error, upstream_snapshot_json::text,
+                           upstream_snapshot_at_ms, upstream_snapshot_error,
+                           created_at_ms, updated_at_ms"#,
                 &[
                     &name,
                     &set_label,
@@ -258,6 +318,12 @@ impl AdminCursorAccountStore for PostgresControlRepository {
                     &proxy_config_id,
                     &set_last_error,
                     &last_error,
+                    &set_upstream_snapshot,
+                    &upstream_snapshot_json,
+                    &set_upstream_snapshot_at_ms,
+                    &upstream_snapshot_at_ms,
+                    &set_upstream_snapshot_error,
+                    &upstream_snapshot_error,
                     &patch.updated_at_ms,
                 ],
             )
@@ -368,8 +434,11 @@ fn decode_cursor_account(row: super::PgRow) -> CursorAccountRecord {
         proxy_mode: row.get(11),
         proxy_config_id: row.get(12),
         last_error: row.get(13),
-        created_at_ms: row.get(14),
-        updated_at_ms: row.get(15),
+        upstream_snapshot_json: row.get(14),
+        upstream_snapshot_at_ms: row.get(15),
+        upstream_snapshot_error: row.get(16),
+        created_at_ms: row.get(17),
+        updated_at_ms: row.get(18),
     }
 }
 
@@ -398,6 +467,12 @@ fn admin_cursor_account(record: &CursorAccountRecord) -> AdminCursorAccount {
         proxy_mode: record.proxy_mode.clone(),
         proxy_config_id: record.proxy_config_id.clone(),
         last_error: record.last_error.clone(),
+        upstream_snapshot: record
+            .upstream_snapshot_json
+            .as_deref()
+            .and_then(|value| serde_json::from_str::<AdminCursorUpstreamSnapshot>(value).ok()),
+        upstream_snapshot_at_ms: record.upstream_snapshot_at_ms,
+        upstream_snapshot_error: record.upstream_snapshot_error.clone(),
         created_at_ms: record.created_at_ms,
         updated_at_ms: record.updated_at_ms,
     }

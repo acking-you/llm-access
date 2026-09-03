@@ -10,7 +10,20 @@
 
 use sha2::Digest;
 
+const LATEST_FABLE_BASE: &str = "claude-fable-5-1";
+const LATEST_FABLE_DEFAULT: &str = "claude-fable-5-1-thinking-max";
+
 pub const CURSOR_LEGACY_MODELS: &[&str] = &[
+    "claude-fable-5-1-low",
+    "claude-fable-5-1-medium",
+    "claude-fable-5-1-high",
+    "claude-fable-5-1-xhigh",
+    "claude-fable-5-1-max",
+    "claude-fable-5-1-thinking-low",
+    "claude-fable-5-1-thinking-medium",
+    "claude-fable-5-1-thinking-high",
+    "claude-fable-5-1-thinking-xhigh",
+    "claude-fable-5-1-thinking-max",
     "claude-opus-4-7",
     "claude-opus-4-8",
     "claude-opus-5",
@@ -78,14 +91,20 @@ pub fn apply_effort_to_cursor_model(model: &str, effort: Option<&str>) -> String
         ""
     };
     if is_fable_family(&stripped) {
+        let base = if is_fable_51_family(&stripped) || is_latest_fable_alias(&stripped) {
+            LATEST_FABLE_BASE
+        } else {
+            "claude-fable-5"
+        };
         let tier = match effort {
-            "low" | "fast" | "minimal" => "claude-fable-5-thinking-low",
-            "medium" => "claude-fable-5-thinking-medium",
-            "high" => "claude-fable-5-thinking-high",
-            "xhigh" | "max" => "claude-fable-5-thinking-max",
+            "low" | "fast" | "minimal" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            "xhigh" => "xhigh",
+            "max" => "max",
             _ => return model.to_string(),
         };
-        return format!("{tier}{marker}");
+        return format!("{base}-thinking-{tier}{marker}");
     }
     if matches!(stripped.as_str(), "composer-2.5" | "cursor-composer" | "cursor" | "cursor-agent")
         && matches!(effort, "low" | "fast")
@@ -145,9 +164,11 @@ pub fn resolve_cursor_model(model: &str) -> Result<CursorModelResolution, String
             model_id: model.to_string(),
             mode: CursorAgentMode::Agent,
         }),
-        // User-selected default: fable → claude-fable-5-thinking-max
-        "fable" | "claude-fable-5" => Ok(CursorModelResolution {
-            model_id: "claude-fable-5-thinking-max".to_string(),
+        // Fable 5.1 replaces Fable 5 in the current Cursor catalog. Accept
+        // common punctuation variants while always sending the exact CLI id.
+        "fable" | "fable-5.1" | "fable-5-1" | "claude-fable5.1" | "claude-fable-5.1"
+        | "claude-fable-5-1" | "claude-fable-5" => Ok(CursorModelResolution {
+            model_id: LATEST_FABLE_DEFAULT.to_string(),
             mode: CursorAgentMode::Agent,
         }),
         // Claude Desktop probes the Haiku alias even when another model is
@@ -212,7 +233,7 @@ pub fn resolve_cursor_model(model: &str) -> Result<CursorModelResolution, String
 
             Err(format!(
                 "unknown cursor model: {model}. Use cursor:<id> with a current CLI catalog id \
-                 (e.g. cursor:claude-fable-5-thinking-max, cursor:composer-2.5)"
+                 (e.g. cursor:claude-fable-5-1-thinking-max, cursor:composer-2.5)"
             ))
         },
     }
@@ -231,16 +252,21 @@ fn resolve_prefixed_cursor_model(
 
 /// Claude Code / ccstatusline treat bare `fable` as a ~200k window unless the
 /// Anthropic-facing id carries a `[1m]` / `(1M context)` marker. Cursor's Fable
-/// 5 run is always long-context, so echo that marker back on the Messages wire.
+/// runs are always long-context, so echo that marker back on the Messages wire.
 ///
-/// Response/`message_start` ids collapse to `claude-fable-5[1m]` so the
-/// statusline model display stays stable across thinking-* variants.
+/// Response/`message_start` ids collapse within the requested generation so
+/// the statusline model display stays stable across thinking-* variants.
 pub fn anthropic_wire_model(request_model: &str) -> String {
     let raw = request_model.trim();
     let base = strip_anthropic_context_suffix(raw);
     let base_ref = base.as_str();
     if is_fable_family(base_ref) || is_fable_family(raw) {
-        return "claude-fable-5[1m]".to_string();
+        let generation = if is_fable_51_family(base_ref) || is_latest_fable_alias(base_ref) {
+            LATEST_FABLE_BASE
+        } else {
+            "claude-fable-5"
+        };
+        return format!("{generation}[1m]");
     }
     // Preserve an explicit long-context marker the client already sent.
     if raw.contains("[1m]")
@@ -263,7 +289,7 @@ pub fn anthropic_list_model_id(catalog_or_alias: &str) -> String {
     let base = strip_anthropic_context_suffix(raw);
     if is_fable_family(&base) || is_fable_family(raw) {
         let catalog = match base.as_str() {
-            "fable" | "claude-fable-5" => "claude-fable-5",
+            alias if is_latest_fable_alias(alias) => LATEST_FABLE_BASE,
             other => other,
         };
         return format!("{catalog}[1m]");
@@ -274,10 +300,39 @@ pub fn anthropic_list_model_id(catalog_or_alias: &str) -> String {
 fn is_fable_family(model: &str) -> bool {
     let m = model.trim();
     m == "fable"
+        || m == "fable-5.1"
+        || m == "fable-5-1"
+        || m == "claude-fable5.1"
+        || m.starts_with("claude-fable5.1-")
+        || m == "claude-fable-5.1"
+        || m.starts_with("claude-fable-5.1-")
         || m == "claude-fable-5"
         || m.starts_with("claude-fable-5-")
         || m.starts_with("cursor:claude-fable-5")
         || m.starts_with("cursor-agent:claude-fable-5")
+}
+
+fn is_fable_51_family(model: &str) -> bool {
+    let model = model.trim();
+    model == LATEST_FABLE_BASE
+        || model.starts_with("claude-fable-5-1-")
+        || model == "claude-fable-5.1"
+        || model.starts_with("claude-fable-5.1-")
+        || model == "claude-fable5.1"
+        || model.starts_with("claude-fable5.1-")
+}
+
+fn is_latest_fable_alias(model: &str) -> bool {
+    matches!(
+        model.trim(),
+        "fable"
+            | "fable-5.1"
+            | "fable-5-1"
+            | "claude-fable5.1"
+            | "claude-fable-5.1"
+            | "claude-fable-5-1"
+            | "claude-fable-5"
+    )
 }
 
 /// Strip Claude Code long-context suffixes (`[1m]`, `[2m]`, `(1M context)`) so
@@ -577,8 +632,9 @@ pub fn cursor_anthropic_surface_models() -> Vec<String> {
             out.push(surface);
         }
     }
-    // Always advertise the Fable 1M wire id even if the live catalog is empty.
-    let fable_wire = anthropic_list_model_id("claude-fable-5");
+    // Always advertise the latest Fable 1M wire id even if the live catalog is
+    // empty.
+    let fable_wire = anthropic_list_model_id(LATEST_FABLE_BASE);
     if seen.insert(fable_wire.clone()) {
         out.push(fable_wire);
     }
@@ -663,11 +719,11 @@ mod tests {
     #[test]
     fn resolve_prefixed_fable_alias_to_catalog_id() {
         let r = resolve_cursor_model("cursor:claude-fable-5[1m]").unwrap();
-        assert_eq!(r.model_id, "claude-fable-5-thinking-max");
+        assert_eq!(r.model_id, LATEST_FABLE_DEFAULT);
         assert_eq!(r.mode, CursorAgentMode::Agent);
 
         let r = resolve_cursor_model("cursor-plan:fable[1m]").unwrap();
-        assert_eq!(r.model_id, "claude-fable-5-thinking-max");
+        assert_eq!(r.model_id, LATEST_FABLE_DEFAULT);
         assert_eq!(r.mode, CursorAgentMode::Plan);
     }
 
@@ -675,16 +731,21 @@ mod tests {
     fn apply_effort_remaps_fable_alias_for_grok_build_fast() {
         assert_eq!(
             apply_effort_to_cursor_model("claude-fable-5[1m]", Some("low")),
-            "claude-fable-5-thinking-low[1m]"
+            "claude-fable-5-1-thinking-low[1m]"
         );
         assert_eq!(
             apply_effort_to_cursor_model("claude-fable-5[1m]", Some("fast")),
-            "claude-fable-5-thinking-low[1m]"
+            "claude-fable-5-1-thinking-low[1m]"
         );
         let resolved =
             resolve_cursor_model(&apply_effort_to_cursor_model("claude-fable-5[1m]", Some("low")))
                 .unwrap();
-        assert_eq!(resolved.model_id, "claude-fable-5-thinking-low");
+        assert_eq!(resolved.model_id, "claude-fable-5-1-thinking-low");
+
+        assert_eq!(
+            apply_effort_to_cursor_model("claude-fable-5-1[1m]", Some("xhigh")),
+            "claude-fable-5-1-thinking-xhigh[1m]"
+        );
     }
 
     #[test]
@@ -696,11 +757,17 @@ mod tests {
         );
 
         let r = resolve_cursor_model("fable").unwrap();
-        assert_eq!(r.model_id, "claude-fable-5-thinking-max");
+        assert_eq!(r.model_id, LATEST_FABLE_DEFAULT);
         assert_eq!(r.mode, CursorAgentMode::Agent);
 
         let r = resolve_cursor_model("claude-fable-5").unwrap();
-        assert_eq!(r.model_id, "claude-fable-5-thinking-max");
+        assert_eq!(r.model_id, LATEST_FABLE_DEFAULT);
+
+        for alias in
+            ["fable-5.1", "fable-5-1", "claude-fable5.1", "claude-fable-5.1", "claude-fable-5-1"]
+        {
+            assert_eq!(resolve_cursor_model(alias).unwrap().model_id, LATEST_FABLE_DEFAULT);
+        }
 
         let r = resolve_cursor_model("claude-fable-5-thinking-high").unwrap();
         assert_eq!(r.model_id, "claude-fable-5-thinking-high");
@@ -724,27 +791,33 @@ mod tests {
     #[test]
     fn strips_1m_suffix_before_cursor_resolution() {
         let r = resolve_cursor_model("claude-fable-5[1m]").unwrap();
-        assert_eq!(r.model_id, "claude-fable-5-thinking-max");
+        assert_eq!(r.model_id, LATEST_FABLE_DEFAULT);
         let r = resolve_cursor_model("fable[1m]").unwrap();
-        assert_eq!(r.model_id, "claude-fable-5-thinking-max");
+        assert_eq!(r.model_id, LATEST_FABLE_DEFAULT);
         let r = resolve_cursor_model("claude-fable-5-thinking-max[1m]").unwrap();
         assert_eq!(r.model_id, "claude-fable-5-thinking-max");
     }
 
     #[test]
     fn anthropic_wire_model_marks_fable_as_1m() {
-        assert_eq!(anthropic_wire_model("fable"), "claude-fable-5[1m]");
-        assert_eq!(anthropic_wire_model("claude-fable-5"), "claude-fable-5[1m]");
+        assert_eq!(anthropic_wire_model("fable"), "claude-fable-5-1[1m]");
+        assert_eq!(anthropic_wire_model("claude-fable-5"), "claude-fable-5-1[1m]");
+        assert_eq!(anthropic_wire_model("claude-fable5.1"), "claude-fable-5-1[1m]");
+        assert_eq!(anthropic_wire_model("claude-fable-5-1-thinking-max"), "claude-fable-5-1[1m]");
         assert_eq!(anthropic_wire_model("claude-fable-5-thinking-max"), "claude-fable-5[1m]");
-        assert_eq!(anthropic_wire_model("claude-fable-5[1m]"), "claude-fable-5[1m]");
+        assert_eq!(anthropic_wire_model("claude-fable-5[1m]"), "claude-fable-5-1[1m]");
         assert_eq!(anthropic_wire_model("claude-fable-5-thinking-high[1m]"), "claude-fable-5[1m]");
         assert_eq!(anthropic_wire_model("composer-2.5"), "composer-2.5");
     }
 
     #[test]
     fn anthropic_list_model_id_keeps_effort_tier_with_1m() {
-        assert_eq!(anthropic_list_model_id("fable"), "claude-fable-5[1m]");
-        assert_eq!(anthropic_list_model_id("claude-fable-5"), "claude-fable-5[1m]");
+        assert_eq!(anthropic_list_model_id("fable"), "claude-fable-5-1[1m]");
+        assert_eq!(anthropic_list_model_id("claude-fable-5"), "claude-fable-5-1[1m]");
+        assert_eq!(
+            anthropic_list_model_id("claude-fable-5-1-thinking-max"),
+            "claude-fable-5-1-thinking-max[1m]"
+        );
         assert_eq!(
             anthropic_list_model_id("claude-fable-5-thinking-max"),
             "claude-fable-5-thinking-max[1m]"
@@ -762,8 +835,8 @@ mod tests {
         assert!(models.iter().any(|m| m == "claude-opus-5"));
         assert!(models.iter().any(|m| m == "claude-opus-5-thinking-high"));
         assert!(
-            models.iter().any(|m| m == "claude-fable-5[1m]"),
-            "missing claude-fable-5[1m] in {models:?}"
+            models.iter().any(|m| m == "claude-fable-5-1[1m]"),
+            "missing claude-fable-5-1[1m] in {models:?}"
         );
         // Bare fable catalog ids must not appear without the wire marker —
         // Claude Code gateway PE falls back to 200k without `[1m]`.
@@ -776,7 +849,8 @@ mod tests {
     #[test]
     fn wire_and_list_ids_round_trip_through_resolve() {
         for listed in [
-            "claude-fable-5[1m]",
+            "claude-fable-5-1[1m]",
+            "claude-fable-5-1-thinking-max[1m]",
             "claude-fable-5-thinking-max[1m]",
             "claude-fable-5-thinking-high[1m]",
         ] {
@@ -786,7 +860,12 @@ mod tests {
                 "{listed} → {}",
                 resolved.model_id
             );
-            assert_eq!(anthropic_wire_model(listed), "claude-fable-5[1m]");
+            let expected = if listed.starts_with("claude-fable-5-1") {
+                "claude-fable-5-1[1m]"
+            } else {
+                "claude-fable-5[1m]"
+            };
+            assert_eq!(anthropic_wire_model(listed), expected);
         }
     }
 

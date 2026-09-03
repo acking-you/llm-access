@@ -4648,6 +4648,7 @@ dependencies = [
  "llm-access-codex",
  "llm-access-codex-image",
  "llm-access-core",
+ "llm-access-cursor-protocol",
  "llm-access-kiro",
  "llm-access-store",
  "llm-access-support",

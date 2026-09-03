@@ -81,8 +81,10 @@ pub use config::{
     UpdateAdminRuntimeConfig, KIRO_BILLABLE_MODEL_FAMILIES,
 };
 pub use cursor_account::{
-    AdminCursorAccount, AdminCursorAccountPatch, CursorUpstream, NewAdminCursorAccount,
-    ProviderCursorRoute, DEFAULT_CURSOR_REQUEST_RPM_LIMIT,
+    AdminCursorAccount, AdminCursorAccountCredential, AdminCursorAccountPatch,
+    AdminCursorModelBilledUsage, AdminCursorUpstreamIdentity, AdminCursorUpstreamModel,
+    AdminCursorUpstreamPlan, AdminCursorUpstreamSnapshot, AdminCursorUpstreamUsage, CursorUpstream,
+    NewAdminCursorAccount, ProviderCursorRoute, DEFAULT_CURSOR_REQUEST_RPM_LIMIT,
 };
 pub use empty::{
     EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore,

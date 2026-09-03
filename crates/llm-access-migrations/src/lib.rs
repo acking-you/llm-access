@@ -394,6 +394,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "cursor_shared_control_plane",
         sql: include_str!("../migrations/postgres/0074_cursor_shared_control_plane.sql"),
     },
+    SqlMigration {
+        version: 75,
+        name: "cursor_upstream_snapshot",
+        sql: include_str!("../migrations/postgres/0075_cursor_upstream_snapshot.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -1371,6 +1376,9 @@ mod tests {
         assert!(migration
             .sql
             .contains("idx_llm_cursor_accounts_one_selected"));
+        assert!(migration
+            .sql
+            .contains("ADD COLUMN IF NOT EXISTS selected"));
     }
 
     #[test]
@@ -1394,5 +1402,17 @@ mod tests {
             .sql
             .contains("DROP TABLE IF EXISTS llm_cursor_acp_sessions"));
         assert!(migration.sql.contains("'cursor'"));
+    }
+
+    #[test]
+    fn postgres_migration_75_adds_cursor_upstream_snapshot() {
+        let migration = super::postgres_migrations()
+            .iter()
+            .find(|migration| migration.version == 75)
+            .expect("migration 75 registered");
+        assert_eq!(migration.name, "cursor_upstream_snapshot");
+        assert!(migration.sql.contains("upstream_snapshot_json"));
+        assert!(migration.sql.contains("upstream_snapshot_at_ms"));
+        assert!(migration.sql.contains("upstream_snapshot_error"));
     }
 }
