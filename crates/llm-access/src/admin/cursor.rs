@@ -560,9 +560,9 @@ async fn refresh_account_upstream(
 fn normalize_key_patch_for_cursor(
     mut request: PatchLlmGatewayKeyRequest,
 ) -> Result<AdminKeyPatch, AdminHttpError> {
-    // Cursor shares the common key route, quota, limits, and moderation
-    // fields. Provider-specific Codex/Kiro switches are intentionally ignored
-    // instead of creating a parallel key schema for this adapter.
+    // Cursor shares the common key route, quota, limits, moderation, and full
+    // request logging fields. Other Codex/Kiro-only switches are intentionally
+    // ignored instead of creating a parallel key schema for this adapter.
     request.public_visible = None;
     request.preferred_pool_strategy = None;
     request.kiro_anthropic_upstream_pool_mode = None;
@@ -571,7 +571,6 @@ fn normalize_key_patch_for_cursor(
     request.kiro_model_channel_preferences = None;
     request.codex_fast_enabled = None;
     request.codex_responses_lite_enabled = None;
-    request.codex_full_request_logging_enabled = None;
     request.codex_strict_session_rejection_enabled = None;
     request.codex_image_generation_enabled = None;
     request.codex_image_standalone_generation_enabled = None;
@@ -824,6 +823,19 @@ mod tests {
             .expect("request");
         let account = normalize_new_account(request).expect("account");
         assert_eq!(account.upstream_provider, core_store::CursorUpstream::Cursor);
+    }
+
+    #[test]
+    fn key_patch_preserves_full_request_logging_toggle() {
+        let request = serde_json::from_value::<PatchLlmGatewayKeyRequest>(serde_json::json!({
+            "codex_full_request_logging_enabled": true,
+            "codex_fast_enabled": true
+        }))
+        .expect("request");
+        let patch = normalize_key_patch_for_cursor(request).expect("Cursor key patch");
+
+        assert_eq!(patch.codex_full_request_logging_enabled, Some(true));
+        assert_eq!(patch.codex_fast_enabled, None);
     }
 
     #[test]
