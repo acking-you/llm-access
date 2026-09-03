@@ -572,24 +572,6 @@ impl AnthropicJsonAcc {
             std::mem::take(&mut self.text)
         };
         let mut content = Vec::new();
-        if !text.is_empty()
-            || (self.tools.is_empty()
-                && self.hosted_searches.is_empty()
-                && self.hosted_fetches.is_empty())
-        {
-            content.push(serde_json::json!({
-                "type": "text",
-                "text": text,
-            }));
-        }
-        for (id, name, input) in &self.tools {
-            content.push(serde_json::json!({
-                "type": "tool_use",
-                "id": id,
-                "name": name,
-                "input": input,
-            }));
-        }
         for (id, query) in &self.hosted_searches {
             content.push(serde_json::json!({
                 "type": "server_tool_use",
@@ -612,6 +594,24 @@ impl AnthropicJsonAcc {
                     .clone()
                     .unwrap_or_else(hosted_web_fetch_unavailable_result),
             );
+        }
+        if !text.is_empty()
+            || (self.tools.is_empty()
+                && self.hosted_searches.is_empty()
+                && self.hosted_fetches.is_empty())
+        {
+            content.push(serde_json::json!({
+                "type": "text",
+                "text": text,
+            }));
+        }
+        for (id, name, input) in &self.tools {
+            content.push(serde_json::json!({
+                "type": "tool_use",
+                "id": id,
+                "name": name,
+                "input": input,
+            }));
         }
         let stop_reason = if self.tools.is_empty() { "end_turn" } else { "tool_use" };
         let (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) =
@@ -825,11 +825,11 @@ fn decode_cursor_upstream_with_allowed_mode(
             final_cache_write,
         );
 
-    let mut content = Vec::new();
-    if !text_content.is_empty() || tool_content.is_empty() {
+    let had_tools = !tool_content.is_empty();
+    let mut content = tool_content;
+    if !text_content.is_empty() || !had_tools {
         content.push(serde_json::json!({"type": "text", "text": text_content}));
     }
-    content.extend(tool_content);
     let stop_reason = if content
         .iter()
         .any(|block| block.get("type").and_then(|value| value.as_str()) == Some("tool_use"))
@@ -1576,10 +1576,11 @@ mod tests {
             text: "Search-backed answer".into(),
         });
         let json = acc.into_message_json("msg_search", "claude-fable-5-1");
-        assert_eq!(json["content"][1]["type"], "server_tool_use");
-        assert_eq!(json["content"][1]["name"], "web_search");
-        assert_eq!(json["content"][1]["input"]["query"], "rust async");
-        assert_eq!(json["content"][2]["type"], "web_search_tool_result");
+        assert_eq!(json["content"][0]["type"], "server_tool_use");
+        assert_eq!(json["content"][0]["name"], "web_search");
+        assert_eq!(json["content"][0]["input"]["query"], "rust async");
+        assert_eq!(json["content"][1]["type"], "web_search_tool_result");
+        assert_eq!(json["content"][2]["type"], "text");
         assert_eq!(json["stop_reason"], "end_turn");
         assert_eq!(json["usage"]["server_tool_use"]["web_search_requests"], 1);
     }
@@ -1611,11 +1612,12 @@ mod tests {
             text: "Fetch-backed answer".into(),
         });
         let json = acc.into_message_json("msg_fetch", "claude-fable-5-1");
-        assert_eq!(json["content"][1]["type"], "server_tool_use");
-        assert_eq!(json["content"][1]["name"], "web_fetch");
-        assert_eq!(json["content"][1]["input"]["url"], "https://example.com/doc");
-        assert_eq!(json["content"][2]["type"], "web_fetch_tool_result");
-        assert_eq!(json["content"][2]["content"]["content"]["source"]["data"], "body");
+        assert_eq!(json["content"][0]["type"], "server_tool_use");
+        assert_eq!(json["content"][0]["name"], "web_fetch");
+        assert_eq!(json["content"][0]["input"]["url"], "https://example.com/doc");
+        assert_eq!(json["content"][1]["type"], "web_fetch_tool_result");
+        assert_eq!(json["content"][1]["content"]["content"]["source"]["data"], "body");
+        assert_eq!(json["content"][2]["type"], "text");
         assert_eq!(json["usage"]["server_tool_use"]["web_fetch_requests"], 1);
     }
 
@@ -1630,10 +1632,11 @@ mod tests {
             text: "The fetch timed out.".into(),
         });
         let json = acc.into_message_json("msg_fetch_timeout", "claude-fable-5-1");
-        assert_eq!(json["content"][1]["type"], "server_tool_use");
-        assert_eq!(json["content"][1]["name"], "web_fetch");
-        assert_eq!(json["content"][2]["type"], "web_fetch_tool_result");
-        assert_eq!(json["content"][2]["content"]["error_code"], "unavailable");
+        assert_eq!(json["content"][0]["type"], "server_tool_use");
+        assert_eq!(json["content"][0]["name"], "web_fetch");
+        assert_eq!(json["content"][1]["type"], "web_fetch_tool_result");
+        assert_eq!(json["content"][1]["content"]["error_code"], "unavailable");
+        assert_eq!(json["content"][2]["type"], "text");
         assert_eq!(json["usage"]["server_tool_use"]["web_fetch_requests"], 1);
     }
 
