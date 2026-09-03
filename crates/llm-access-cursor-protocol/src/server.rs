@@ -1,7 +1,4 @@
 use std::{
-    fs::{self, File},
-    io::Write,
-    path::{Path, PathBuf},
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
@@ -26,7 +23,6 @@ use crate::{
     provider::{ClaudeCodeAgentHeaders, RequestContext},
     registry::{Registry, normalize_incoming_model},
     session::{self},
-    traffic::{TrafficCaptureOptions, create_traffic_capture},
 };
 
 static PROCESS_STARTED_AT: LazyLock<String> = LazyLock::new(|| jiff::Timestamp::now().to_string());
@@ -253,14 +249,6 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
             );
         }
     }
-    let traffic = create_traffic_capture(TrafficCaptureOptions {
-        req_id: req_id.clone(),
-        session_id: session_id.clone(),
-        session_seq: None,
-        provider: Some(provider.name().to_string()),
-        state_dir_override: None,
-    })
-    .map(Arc::new);
     let client_request_id = header_text(&headers, "x-grok-req-id");
     let context = RequestContext {
         req_id: req_id.clone(),
@@ -274,7 +262,6 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         session_id,
         session_seq: None,
         provider: provider.name().to_string(),
-        traffic,
         monitor: state.monitor.clone(),
         managed_cursor,
         claude_code: claude_code_headers_from(&headers),
@@ -856,40 +843,6 @@ async fn dispatch_request(
         }
     }
 
-    let traffic = create_traffic_capture(TrafficCaptureOptions {
-        req_id: req_id.clone(),
-        session_id: session_id.clone(),
-        session_seq: current.as_ref().map(|s| s.seq),
-        provider: Some(provider.name().to_string()),
-        state_dir_override: None,
-    })
-    .map(Arc::new);
-
-    if let Some(capture) = traffic.as_ref() {
-        if let Some(monitor) = state.monitor.as_ref() {
-            monitor.traffic_capture_path(&req_id, capture.root().to_path_buf());
-        }
-        capture.write_json(
-            "000-metadata",
-            &json!({
-                "reqId": &req_id,
-                "sessionId": &session_id,
-                "sessionSeq": current.as_ref().map(|s| s.seq),
-                "kind": if count_tokens { "count_tokens" } else { "messages" },
-                "provider": provider.name(),
-                "model": &normalized_model,
-                "method": method.as_str(),
-                "path": &path,
-                "query": &query,
-                "headers": headers_to_record(&headers),
-            }),
-        );
-        capture.write_json(
-            "010-anthropic-request",
-            &serde_json::to_value(&body).unwrap_or_else(|_| json!({})),
-        );
-    }
-
     let client_request_id = header_text(&headers, "x-grok-req-id");
     let context = RequestContext {
         req_id: req_id.clone(),
@@ -898,7 +851,6 @@ async fn dispatch_request(
         session_id,
         session_seq: current.map(|s| s.seq),
         provider: provider.name().to_string(),
-        traffic,
         monitor: state.monitor.clone(),
         managed_cursor,
         claude_code,
@@ -1041,28 +993,7 @@ async fn record_failed_response(
     let response_body = response_body_value(&bytes);
     let message = error_message_from_response(&response_body)
         .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-    let document = json!({
-        "reqId": ctx.req_id,
-        "provider": ctx.provider,
-        "model": ctx.model,
-        "countTokens": ctx.count_tokens,
-        "status": status.as_u16(),
-        "elapsedMs": ctx.started_at.elapsed().as_millis(),
-        "message": message,
-        "response": response_body,
-    });
-    let error_file = if should_capture_failed_response(status, &message) {
-        let req_id = ctx.req_id.to_string();
-        let document = redact_error_value(document);
-        tokio::task::spawn_blocking(move || write_error_capture(&req_id, &document))
-            .await
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
-
-    let mut fields = serde_json::Map::from_iter([
+    let fields = serde_json::Map::from_iter([
         ("reqId".to_string(), json!(ctx.req_id)),
         ("provider".to_string(), json!(ctx.provider)),
         ("model".to_string(), json!(ctx.model)),
@@ -1071,9 +1002,6 @@ async fn record_failed_response(
         ("ms".to_string(), json!(ctx.started_at.elapsed().as_millis())),
         ("message".to_string(), json!(message)),
     ]);
-    if let Some(path) = error_file.as_ref() {
-        fields.insert("errorFile".to_string(), json!(path.display().to_string()));
-    }
     log.info("request_failed", Some(fields));
 
     (
@@ -1082,16 +1010,6 @@ async fn record_failed_response(
             message,
         }),
     )
-}
-
-fn should_capture_failed_response(status: StatusCode, message: &str) -> bool {
-    if status != StatusCode::SERVICE_UNAVAILABLE {
-        return true;
-    }
-    let lower = message.to_ascii_lowercase();
-    !lower.contains("cursor live generation concurrency saturated")
-        && !lower.contains("cursor live open concurrency saturated")
-        && !lower.contains("cursor live generation admission queue timed out")
 }
 
 fn response_body_value(bytes: &[u8]) -> Value {
@@ -1115,83 +1033,6 @@ fn error_message_from_response(response_body: &Value) -> Option<String> {
                 .filter(|text| !text.is_empty())
         })
         .map(std::string::ToString::to_string)
-}
-
-fn write_error_capture(req_id: &str, document: &Value) -> Option<PathBuf> {
-    let dir = crate::paths::state_dir().join("errors");
-    let max_files = std::env::var("CCP_ERROR_CAPTURE_MAX_FILES")
-        .ok()
-        .and_then(|raw| raw.parse::<usize>().ok())
-        .unwrap_or(1_000);
-    if max_files == 0 {
-        return None;
-    }
-    fs::create_dir_all(&dir).ok()?;
-    set_mode(&dir, 0o700);
-    let path = dir.join(format!("{}-{}.json", current_millis(), sanitize_path_part(req_id)));
-    let mut file = File::create(&path).ok()?;
-    set_mode(&path, 0o600);
-    let payload = serde_json::to_vec_pretty(document).ok()?;
-    file.write_all(&payload).ok()?;
-    file.write_all(b"\n").ok()?;
-    prune_error_captures(&dir, max_files);
-    Some(path)
-}
-
-fn prune_error_captures(dir: &Path, max_files: usize) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-        .collect();
-    if paths.len() <= max_files {
-        return;
-    }
-    paths.sort_unstable();
-    let remove_count = paths.len().saturating_sub(max_files);
-    for path in paths.into_iter().take(remove_count) {
-        let _ = fs::remove_file(path);
-    }
-}
-
-fn sanitize_path_part(raw: &str) -> String {
-    let sanitized: String = raw
-        .chars()
-        .map(
-            |ch| {
-                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') { ch } else { '_' }
-            },
-        )
-        .collect();
-    if sanitized.is_empty() { "unknown".to_string() } else { sanitized }
-}
-
-fn redact_error_value(value: Value) -> Value {
-    match value {
-        Value::Array(values) => Value::Array(values.into_iter().map(redact_error_value).collect()),
-        Value::Object(fields) => {
-            let mut out = Map::new();
-            for (key, value) in fields {
-                if REDACT_KEYS.contains(&key.to_lowercase().as_str()) {
-                    out.insert(key, redact_error_key(value));
-                } else {
-                    out.insert(key, redact_error_value(value));
-                }
-            }
-            Value::Object(out)
-        },
-        value => value,
-    }
-}
-
-fn redact_error_key(value: Value) -> Value {
-    match value {
-        Value::String(value) => Value::String(format!("[redacted len={}]", value.len())),
-        _ => Value::String("[redacted]".to_string()),
-    }
 }
 
 struct RequestMonitorGuard {
@@ -1514,16 +1355,6 @@ fn claude_code_headers_from(headers: &http::HeaderMap) -> ClaudeCodeAgentHeaders
     }
 }
 
-fn headers_to_record(headers: &http::HeaderMap) -> Value {
-    let mut out = Map::new();
-    for (key, value) in headers {
-        if let Ok(raw) = value.to_str() {
-            out.insert(key.as_str().to_string(), Value::String(raw.to_string()));
-        }
-    }
-    Value::Object(out)
-}
-
 fn redacted_query(uri: &http::Uri) -> Value {
     let mut out = Map::new();
     let Some(query) = uri.query() else {
@@ -1586,30 +1417,9 @@ fn current_millis() -> u64 {
         .as_millis() as u64
 }
 
-fn set_mode(path: &Path, mode: u32) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(path) {
-            let mut perm = meta.permissions();
-            perm.set_mode(mode);
-            let _ = fs::set_permissions(path, perm);
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, mode);
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashSet,
-        convert::Infallible,
-        sync::{Arc, Mutex},
-        time::{Duration, Instant},
-    };
+    use std::{collections::HashSet, convert::Infallible, sync::Arc, time::Duration};
 
     use axum::{
         body::Body,
@@ -1628,8 +1438,6 @@ mod tests {
         anthropic::{error::json_error, schema::MessagesRequest},
         monitor::{EndpointKind, MonitorHandle, RequestStatus},
     };
-
-    static ERROR_CAPTURE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[tokio::test]
     async fn dropped_response_body_is_abandoned_not_failed() {
@@ -1720,81 +1528,6 @@ mod tests {
             "metadata": {"user_id": user_id},
             "system": format!("# Environment\n - Primary working directory: {cwd}\n - Is a git repository: true")
         }))
-    }
-
-    #[test]
-    fn local_admission_overload_does_not_create_error_capture_files() {
-        let _guard = ERROR_CAPTURE_TEST_LOCK.lock().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let previous_state = std::env::var_os("XDG_STATE_HOME");
-        unsafe {
-            std::env::set_var("XDG_STATE_HOME", dir.path());
-        }
-
-        let response = Response::builder()
-            .status(StatusCode::SERVICE_UNAVAILABLE)
-            .body(Body::from(
-                r#"{"type":"error","error":{"type":"api_error","message":"Cursor live generation admission queue timed out"}}"#,
-            ))
-            .unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _ = runtime.block_on(super::record_failed_response(
-            &crate::logging::create_logger("test"),
-            super::FailedResponseLogContext {
-                req_id: "local-overload",
-                provider: Some("cursor"),
-                model: Some("fable"),
-                count_tokens: false,
-                started_at: Instant::now(),
-            },
-            response,
-        ));
-
-        let error_dir = dir.path().join(crate::paths::APP_DIR).join("errors");
-        assert!(
-            !error_dir.exists() || std::fs::read_dir(&error_dir).unwrap().next().is_none(),
-            "expected local overload to be logged without permanent per-request files"
-        );
-        unsafe {
-            match previous_state {
-                Some(value) => std::env::set_var("XDG_STATE_HOME", value),
-                None => std::env::remove_var("XDG_STATE_HOME"),
-            }
-        }
-    }
-
-    #[test]
-    fn error_capture_retention_is_bounded() {
-        let _guard = ERROR_CAPTURE_TEST_LOCK.lock().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let previous_state = std::env::var_os("XDG_STATE_HOME");
-        let previous_max = std::env::var_os("CCP_ERROR_CAPTURE_MAX_FILES");
-        unsafe {
-            std::env::set_var("XDG_STATE_HOME", dir.path());
-            std::env::set_var("CCP_ERROR_CAPTURE_MAX_FILES", "2");
-        }
-
-        for req_id in ["capture-a", "capture-b", "capture-c"] {
-            super::write_error_capture(req_id, &json!({"error": req_id}))
-                .expect("write error capture");
-        }
-        let error_dir = dir.path().join(crate::paths::APP_DIR).join("errors");
-        let retained = std::fs::read_dir(error_dir).unwrap().count();
-        assert!(retained <= 2, "retained {retained} capture files");
-
-        unsafe {
-            match previous_state {
-                Some(value) => std::env::set_var("XDG_STATE_HOME", value),
-                None => std::env::remove_var("XDG_STATE_HOME"),
-            }
-            match previous_max {
-                Some(value) => std::env::set_var("CCP_ERROR_CAPTURE_MAX_FILES", value),
-                None => std::env::remove_var("CCP_ERROR_CAPTURE_MAX_FILES"),
-            }
-        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use axum::response::Response;
 use llm_access_core::store::{CursorUpstream, ProviderProxyConfig};
 
-use crate::{anthropic::schema::MessagesRequest, monitor::MonitorHandle, traffic::TrafficCapture};
+use crate::{anthropic::schema::MessagesRequest, monitor::MonitorHandle};
 
 /// JSON body already buffered and validated by the shared llm-access policy
 /// boundary. Protocol handlers reuse it instead of reading and parsing the
@@ -343,7 +343,6 @@ pub struct RequestContext {
     pub session_id: Option<String>,
     pub session_seq: Option<u64>,
     pub provider: String,
-    pub traffic: Option<Arc<TrafficCapture>>,
     pub monitor: Option<MonitorHandle>,
     /// Shared llm-access key/account context for managed Cursor requests.
     pub managed_cursor: Option<ManagedCursorContext>,

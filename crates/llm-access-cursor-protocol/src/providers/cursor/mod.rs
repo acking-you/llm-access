@@ -6159,7 +6159,6 @@ mod tests {
             session_id: Some("compact-test-session".into()),
             session_seq: None,
             provider: "cursor".into(),
-            traffic: None,
             monitor: None,
             managed_cursor: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders::default(),
@@ -6175,7 +6174,6 @@ mod tests {
             session_id: session_id.map(str::to_owned),
             session_seq: None,
             provider: "cursor".into(),
-            traffic: None,
             monitor: None,
             managed_cursor: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders::default(),
@@ -7234,7 +7232,8 @@ mod tests {
 
     #[test]
     fn live_tool_result_matches_dual_id_newline_and_grok_sanitize() {
-        let pending_id = "call-72ee1731-4917-4d55-96f6-89841af2f48f-3\nfc_owTHooM-2dTqGa-65a125c0-aws_uw2_0__cursor_run_f7a036cf-3617-41b9";
+        let pending_id = "call-72ee1731-4917-4d55-96f6-89841af2f48f-3\\
+                          nfc_owTHooM-2dTqGa-65a125c0-aws_uw2_0__cursor_run_f7a036cf-3617-41b9";
         let grok_sanitized = pending_id.replace('\n', "_");
         let body: MessagesRequest = serde_json::from_value(serde_json::json!({
             "model": "cursor-grok-4.6-xhigh-fast",
@@ -8732,7 +8731,6 @@ mod tests {
             session_id: Some("parent-session".into()),
             session_seq: None,
             provider: "cursor".into(),
-            traffic: None,
             monitor: None,
             managed_cursor: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders {
@@ -8758,7 +8756,6 @@ mod tests {
             session_id: Some("shared-session".into()),
             session_seq: None,
             provider: "cursor".into(),
-            traffic: None,
             monitor: None,
             managed_cursor: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders::default(),
@@ -8771,7 +8768,6 @@ mod tests {
             session_id: Some("shared-session".into()),
             session_seq: None,
             provider: "cursor".into(),
-            traffic: None,
             monitor: None,
             managed_cursor: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders {
@@ -8811,7 +8807,6 @@ mod tests {
             session_id: Some(session.clone()),
             session_seq: None,
             provider: "cursor".into(),
-            traffic: None,
             monitor: None,
             managed_cursor: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders {
@@ -8834,7 +8829,6 @@ mod tests {
             session_id: Some(session.clone()),
             session_seq: None,
             provider: "cursor".into(),
-            traffic: None,
             monitor: None,
             managed_cursor: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders {

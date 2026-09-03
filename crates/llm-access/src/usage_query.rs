@@ -1,6 +1,9 @@
 //! Reusable usage query JSON contract for API and worker routes.
 
-#![cfg_attr(not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")), allow(dead_code))]
+#![cfg_attr(
+    not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")),
+    allow(dead_code, reason = "the API binary builds usage routes without an embedded DuckDB")
+)]
 
 use std::sync::{Arc, RwLock};
 
@@ -699,7 +702,7 @@ fn normalize_proxy_traffic_query(
         .div_euclid(bucket_ms);
     if bucket_count > MAX_PROXY_TRAFFIC_BUCKETS {
         return Err(
-            "time range produces too many buckets; narrow the time range or increase bucket_ms",
+            "time range produces too many buckets; narrow the time range or increase bucket_ms"
         );
     }
     Ok(ProxyTrafficQuery {

@@ -12,7 +12,6 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
@@ -127,8 +126,6 @@ pub struct ActiveRequest {
     pub output_tokens: Option<u64>,
     /// Terminal error when present.
     pub error: Option<String>,
-    /// Optional request traffic capture directory.
-    pub traffic_capture_path: Option<PathBuf>,
 }
 
 impl ActiveRequest {
@@ -191,8 +188,6 @@ pub struct CompletedRequest {
     pub output_tokens: Option<u64>,
     /// Terminal error when present.
     pub error: Option<String>,
-    /// Optional request traffic capture directory.
-    pub traffic_capture_path: Option<PathBuf>,
 }
 
 /// Current monitor state used by health checks and focused tests.
@@ -308,7 +303,6 @@ impl MonitorHandle {
                 input_tokens: None,
                 output_tokens: None,
                 error: None,
-                traffic_capture_path: None,
             });
         });
     }
@@ -402,13 +396,6 @@ impl MonitorHandle {
 
     /// Retained protocol hook; streaming progress starts the observable state.
     pub fn generation_started(&self, _request_id: impl AsRef<str>) {}
-
-    /// Attach the traffic-capture path.
-    pub fn traffic_capture_path(&self, request_id: impl AsRef<str>, path: PathBuf) {
-        self.update_active(request_id.as_ref(), |request| {
-            request.traffic_capture_path = Some(path);
-        });
-    }
 
     /// Add one stream progress sample.
     pub fn stream_progress(
@@ -579,7 +566,6 @@ impl MonitorHandle {
                 input_tokens: input_tokens.or(active.input_tokens),
                 output_tokens: output_tokens.or(active.output_tokens),
                 error: error.or(active.error),
-                traffic_capture_path: active.traffic_capture_path,
             };
             if let Some(tx) = store.completion_tx.as_ref() {
                 let _ = tx.send(completed.clone());

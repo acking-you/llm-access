@@ -13,7 +13,6 @@ pub mod registry;
 pub mod retry;
 pub mod server;
 pub mod session;
-pub mod traffic;
 
 pub use crate::{
     anthropic::{

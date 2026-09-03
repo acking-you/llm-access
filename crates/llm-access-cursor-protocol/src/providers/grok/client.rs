@@ -1,13 +1,8 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
 use futures_util::StreamExt;
 use http::StatusCode;
 use llm_access_core::store::ProviderProxyConfig;
-
-use crate::traffic::TrafficCapture;
 
 const DEFAULT_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
 const MAX_BUFFERED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -110,50 +105,20 @@ impl GrokClient {
         &self,
         access_token: &str,
         body: &[u8],
-        traffic: Option<Arc<TrafficCapture>>,
         extra_headers: &[(String, String)],
-        attempt: u8,
     ) -> Result<GrokResponse, GrokError> {
-        if let Some(capture) = traffic.as_ref() {
-            let body_value = serde_json::from_slice::<serde_json::Value>(body)
-                .unwrap_or(serde_json::Value::Null);
-            capture.write_json("020-upstream-request", &body_value);
-            capture.write_json("021-upstream-request-metadata", &serde_json::json!({
-                "method": "POST", "url": safe_url(&self.url), "provider": "grok", "transport": "http",
-                "headers": {"accept":"text/event-stream", "content-type":"application/json", "authorization":"[redacted]", "x-xai-token-auth":"[redacted]"},
-                "body_bytes": body.len(),
-            }));
-        }
-        let response = self
-            .attempt(access_token, body, attempt, traffic.as_deref(), extra_headers)
-            .await?;
-        Ok(self.captured_response(response, traffic.as_deref()))
-    }
-
-    fn captured_response(
-        &self,
-        response: reqwest::Response,
-        traffic: Option<&TrafficCapture>,
-    ) -> GrokResponse {
-        if let Some(capture) = traffic.as_ref() {
-            capture.write_json("030-upstream-response-headers", &serde_json::json!({
-                "status": response.status().as_u16(), "headers": safe_headers(response.headers()),
-            }));
-        }
-        GrokResponse {
+        let response = self.attempt(access_token, body, extra_headers).await?;
+        Ok(GrokResponse {
             response,
-        }
+        })
     }
 
     async fn attempt(
         &self,
         access: &str,
         body: &[u8],
-        attempt: u8,
-        traffic: Option<&TrafficCapture>,
         extra_headers: &[(String, String)],
     ) -> Result<reqwest::Response, GrokError> {
-        let started = Instant::now();
         let mut request = self
             .client
             .post(&self.url)
@@ -168,33 +133,23 @@ impl GrokClient {
                 request = request.header(name.as_str(), value.as_str());
             }
         }
-        let response = request.body(body.to_vec()).send().await.map_err(|_| {
-            capture_failure(traffic, "transport", "transport", attempt);
-            GrokError {
+        let response = request
+            .body(body.to_vec())
+            .send()
+            .await
+            .map_err(|_| GrokError {
                 status: StatusCode::BAD_GATEWAY,
                 retry_after: None,
                 message: "Grok upstream request failed".into(),
-            }
-        })?;
+            })?;
         let status = response.status();
-        if let Some(capture) = traffic {
-            capture.write_json("022-upstream-attempt", &serde_json::json!({"attempt":attempt,"status":status.as_u16(),"elapsed_ms":started.elapsed().as_millis(),"headers":safe_headers(response.headers())}));
-        }
         if !status.is_success() {
             let retry_after = response
                 .headers()
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            let (body, truncated) = read_rejected_body(response, 64 * 1024).await;
-            if let Some(capture) = traffic {
-                let detail = serde_json::from_slice::<serde_json::Value>(&body)
-                    .unwrap_or_else(|_| serde_json::json!({"body_bytes": body.len()}));
-                capture.write_json(
-                    "031-upstream-error-body",
-                    &serde_json::json!({"attempt":attempt,"status":status.as_u16(),"truncated":truncated,"body":detail}),
-                );
-            }
+            let (body, _) = read_rejected_body(response, 64 * 1024).await;
             let fallback = if status == StatusCode::UNAUTHORIZED {
                 "Grok upstream rejected the managed credential"
             } else {
@@ -310,40 +265,6 @@ async fn read_rejected_body(response: reqwest::Response, limit: usize) -> (Vec<u
         body.extend_from_slice(&chunk);
     }
     (body, false)
-}
-
-pub(super) fn capture_failure(
-    traffic: Option<&TrafficCapture>,
-    stage: &str,
-    kind: &str,
-    attempt: u8,
-) {
-    if let Some(capture) = traffic {
-        capture.write_json(
-            "060-grok-stream-error",
-            &serde_json::json!({"stage":stage,"kind":kind,"attempt":attempt}),
-        );
-    }
-}
-
-fn safe_headers(headers: &reqwest::header::HeaderMap) -> serde_json::Value {
-    let mut result = serde_json::Map::new();
-    for name in ["content-type", "content-length", "retry-after", "x-request-id"] {
-        if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) {
-            result.insert(name.to_string(), serde_json::Value::String(value.to_string()));
-        }
-    }
-    serde_json::Value::Object(result)
-}
-
-fn safe_url(raw: &str) -> String {
-    let Ok(mut url) = reqwest::Url::parse(raw) else {
-        return "[invalid-url]".into();
-    };
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_query(None);
-    url.to_string()
 }
 
 fn url_for(base_url: String) -> anyhow::Result<String> {

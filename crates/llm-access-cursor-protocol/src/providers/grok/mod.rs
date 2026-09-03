@@ -5,10 +5,7 @@ pub mod translate;
 
 use std::{
     convert::Infallible,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use async_trait::async_trait;
@@ -23,7 +20,7 @@ use futures_util::{Stream, StreamExt};
 use llm_access_core::store::CursorUpstream;
 
 use self::translate::{
-    accumulate::accumulate_response_with_traffic,
+    accumulate::accumulate_response,
     model_allowlist::{assert_allowed_model, resolve_model},
     request::translate_request,
     stream::{SseDecoder, StreamTranslator},
@@ -36,7 +33,6 @@ use crate::{
     monitor::MonitorHandle,
     provider::{CursorAccountPoolError, CursorAccountSelection, Provider, RequestContext},
     registry::GROK_MODELS,
-    traffic::StreamTrafficCapture,
 };
 
 pub struct GrokProvider {
@@ -76,7 +72,7 @@ impl GrokProvider {
 
         let mut selected_any = false;
         let mut last_error = None;
-        for (candidate_index, candidate) in candidates.into_iter().enumerate() {
+        for candidate in candidates {
             let selection = if selected_any {
                 match managed.select_failover(candidate, (MAX_GROK_ACCOUNT_ATTEMPTS - 1) as u32) {
                     Ok(Some(selection)) => selection,
@@ -101,7 +97,7 @@ impl GrokProvider {
             }
 
             match self
-                .post_selected(selection, body, extra_headers, ctx, candidate_index as u8 + 1)
+                .post_selected(selection, body, extra_headers, ctx)
                 .await
             {
                 Ok(response) => return Ok(response),
@@ -123,7 +119,6 @@ impl GrokProvider {
         body: &[u8],
         extra_headers: &[(String, String)],
         ctx: &RequestContext,
-        attempt: u8,
     ) -> Result<client::GrokResponse, client::GrokError> {
         let managed = ctx
             .managed_cursor
@@ -151,13 +146,7 @@ impl GrokProvider {
         )
         .map_err(|_| client::GrokError::unavailable("Grok transport is unavailable"))?;
         let first = client
-            .post_bytes_with_headers(
-                &credential.access_token,
-                body,
-                ctx.traffic.clone(),
-                extra_headers,
-                attempt,
-            )
+            .post_bytes_with_headers(&credential.access_token, body, extra_headers)
             .await;
         let error = match first {
             Ok(response) => return Ok(response),
@@ -177,13 +166,7 @@ impl GrokProvider {
             return Err(error);
         };
         client
-            .post_bytes_with_headers(
-                &refreshed.access_token,
-                body,
-                ctx.traffic.clone(),
-                extra_headers,
-                attempt.saturating_add(1),
-            )
+            .post_bytes_with_headers(&refreshed.access_token, body, extra_headers)
             .await
     }
 
@@ -277,26 +260,20 @@ impl Provider for GrokProvider {
                 requested,
                 ctx.monitor.clone(),
                 ctx.req_id.clone(),
-                ctx.traffic.clone(),
             )
         } else {
             let upstream_bytes = match upstream.into_bytes().await {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    write_error(ctx.traffic.as_deref(), "body_read", "transport");
                     return map_error(error);
                 },
             };
-            match accumulate_response_with_traffic(
+            match accumulate_response(
                 &upstream_bytes,
                 &format!("msg_{}", uuid::Uuid::new_v4().simple()),
                 &requested,
-                ctx.traffic.as_deref(),
             ) {
                 Ok(value) => {
-                    if let Some(traffic) = ctx.traffic.as_ref() {
-                        traffic.write_json("051-downstream-response", &value);
-                    }
                     if let Some(monitor) = ctx.monitor.as_ref() {
                         monitor.usage_updated(
                             &ctx.req_id,
@@ -310,10 +287,7 @@ impl Provider for GrokProvider {
                     }
                     (StatusCode::OK, Json(value)).into_response()
                 },
-                Err(error) => {
-                    write_error(ctx.traffic.as_deref(), "accumulate", "invalid_response");
-                    map_translation_error(error)
-                },
+                Err(error) => map_translation_error(error),
             }
         }
     }
@@ -500,9 +474,8 @@ fn stream_response(
     model: String,
     monitor: Option<MonitorHandle>,
     req_id: String,
-    traffic: Option<Arc<crate::traffic::TrafficCapture>>,
 ) -> Response {
-    stream_body(response.into_stream(), message_id, model, monitor, req_id, traffic)
+    stream_body(response.into_stream(), message_id, model, monitor, req_id)
 }
 
 fn stream_body<S>(
@@ -511,7 +484,6 @@ fn stream_body<S>(
     model: String,
     monitor: Option<MonitorHandle>,
     req_id: String,
-    traffic: Option<Arc<crate::traffic::TrafficCapture>>,
 ) -> Response
 where
     S: Stream<Item = Result<Bytes, client::GrokError>> + Unpin + Send + 'static,
@@ -527,8 +499,6 @@ where
         req_id,
         bytes: 0,
         chunks: 0,
-        stream_capture: traffic.as_ref().map(|traffic| traffic.stream_capture()),
-        traffic,
     };
     let stream = futures_util::stream::unfold(state, |mut state| async move {
         state
@@ -557,8 +527,6 @@ struct GrokStreamState<S> {
     req_id: String,
     bytes: u64,
     chunks: u64,
-    stream_capture: Option<StreamTrafficCapture>,
-    traffic: Option<Arc<crate::traffic::TrafficCapture>>,
 }
 
 impl<S> GrokStreamState<S>
@@ -600,7 +568,6 @@ where
                         return Some(self.fail_at("decoder", "incomplete_stream"));
                     }
                     self.terminal = true;
-                    self.finish_capture(true);
                     return None;
                 },
             };
@@ -623,15 +590,9 @@ where
                 let value: serde_json::Value = match serde_json::from_str(&event.data) {
                     Ok(value) => value,
                     Err(_) => {
-                        if let Some(capture) = self.stream_capture.as_mut() {
-                            capture.malformed("json", "malformed_event");
-                        }
                         return Some(self.fail_at("json", "malformed_event"));
                     },
                 };
-                if let Some(capture) = self.stream_capture.as_mut() {
-                    capture.upstream_event(event.event.as_deref(), &value);
-                }
                 let reduced = match self.reducer.push(value) {
                     Ok(events) => events,
                     Err(error) => {
@@ -667,13 +628,10 @@ where
                 }
                 if self.reducer.finished() {
                     self.terminal = true;
-                    self.capture_downstream(&out);
-                    self.finish_capture(true);
                     return if out.is_empty() { None } else { Some(out) };
                 }
             }
             if !out.is_empty() {
-                self.capture_downstream(&out);
                 return Some(out);
             }
         }
@@ -698,98 +656,17 @@ where
                 error_message,
             );
         }
-        if let Some(capture) = self.stream_capture.as_mut() {
-            capture.malformed(stage, kind);
-            capture.downstream_event(
-                "error",
-                serde_json::json!({
-                    "type":"error",
-                    "error":{"type":"api_error","code":error_code,"message":error_message}
-                }),
-            );
-        }
-        if let Some(traffic) = self.traffic.as_ref() {
-            traffic.write_json(
-                "060-grok-stream-error",
-                &serde_json::json!({
-                    "stage":stage,
-                    "kind":kind,
-                    "code":error_code,
-                    "message":error_message,
-                    "bytes":self.bytes,
-                    "chunks":self.chunks
-                }),
-            );
-        }
-        self.finish_capture(false);
+        let safe_error_message = client::sanitize_error_message(error_message);
+        tracing::warn!(
+            stage,
+            kind,
+            error_code,
+            error_message = safe_error_message,
+            bytes = self.bytes,
+            chunks = self.chunks,
+            "Grok stream failed"
+        );
         translate::stream::stream_error_with_details(error_code, error_message)
-    }
-
-    fn capture_downstream(&mut self, bytes: &[u8]) {
-        let Some(capture) = self.stream_capture.as_mut() else {
-            return;
-        };
-        let mut decoder = SseDecoder::default();
-        if let Ok(events) = decoder.push(bytes) {
-            for event in events {
-                if let Ok(data) = serde_json::from_str(&event.data) {
-                    capture.downstream_event(event.event.as_deref().unwrap_or("message"), data);
-                }
-            }
-        }
-    }
-
-    fn finish_capture(&mut self, completed: bool) {
-        if let (Some(capture), Some(traffic)) = (self.stream_capture.take(), self.traffic.as_ref())
-        {
-            capture.finish(
-                traffic,
-                serde_json::json!({
-                    "kind": if completed { "stream_completion" } else { "stream_error" },
-                    "bytes": self.bytes,
-                    "chunks": self.chunks,
-                }),
-            );
-        }
-    }
-}
-
-impl<S> Drop for GrokStreamState<S> {
-    fn drop(&mut self) {
-        if self.terminal || self.stream_capture.is_none() {
-            return;
-        }
-        if let Some(traffic) = self.traffic.as_ref() {
-            traffic.write_json(
-                "060-grok-stream-abandoned",
-                &serde_json::json!({
-                    "stage": "downstream",
-                    "kind": "client_disconnect",
-                    "reason": "downstream_body_dropped",
-                    "bytes": self.bytes,
-                    "chunks": self.chunks,
-                }),
-            );
-        }
-        if let (Some(capture), Some(traffic)) = (self.stream_capture.take(), self.traffic.as_ref())
-        {
-            capture.finish(
-                traffic,
-                serde_json::json!({
-                    "kind": "stream_abandoned",
-                    "reason": "downstream_body_dropped",
-                    "bytes": self.bytes,
-                    "chunks": self.chunks,
-                }),
-            );
-        }
-    }
-}
-
-fn write_error(traffic: Option<&crate::traffic::TrafficCapture>, stage: &str, kind: &str) {
-    if let Some(traffic) = traffic {
-        traffic
-            .write_json("060-grok-stream-error", &serde_json::json!({"stage":stage,"kind":kind}));
     }
 }
 
@@ -872,14 +749,10 @@ mod tests {
     };
 
     use http_body_util::BodyExt;
-    use tempfile::TempDir;
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::{
-        monitor::{EndpointKind, MonitorHandle},
-        traffic::test_capture,
-    };
+    use crate::monitor::{EndpointKind, MonitorHandle};
 
     struct ChannelStream(mpsc::Receiver<Result<Bytes, client::GrokError>>);
 
@@ -907,7 +780,6 @@ mod tests {
             "grok-4.5".into(),
             Some(monitor.clone()),
             "req_1".into(),
-            None,
         );
         let _ = response.into_body().collect().await.unwrap();
 
@@ -926,14 +798,8 @@ mod tests {
     #[tokio::test]
     async fn downstream_event_arrives_before_upstream_completion() {
         let (tx, rx) = mpsc::channel(2);
-        let response = stream_body(
-            ChannelStream(rx),
-            "msg_1".into(),
-            "grok-4.5".into(),
-            None,
-            "req_1".into(),
-            None,
-        );
+        let response =
+            stream_body(ChannelStream(rx), "msg_1".into(), "grok-4.5".into(), None, "req_1".into());
         let mut body = response.into_body();
 
         tx.send(Ok(Bytes::from_static(
@@ -979,138 +845,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropped_downstream_body_finalizes_partial_capture() {
-        let temp = TempDir::new().unwrap();
-        let traffic = Arc::new(test_capture(temp.path().join("traffic")));
-        let (tx, rx) = mpsc::channel(2);
-        let response = stream_body(
-            ChannelStream(rx),
-            "msg_1".into(),
-            "grok-4.5".into(),
-            None,
-            "req_1".into(),
-            Some(traffic),
-        );
-        let mut body = response.into_body();
-
-        tx.send(Ok(Bytes::from_static(
-            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
-        )))
-        .await
-        .unwrap();
-        let _ = body.frame().await.unwrap().unwrap();
-        drop(body);
-
-        let entries: Vec<_> = std::fs::read_dir(temp.path().join("traffic"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        let abandoned = entries
-            .iter()
-            .find(|path| path.to_string_lossy().contains("060-grok-stream-abandoned"))
-            .unwrap();
-        let summary = entries
-            .iter()
-            .find(|path| path.to_string_lossy().contains("061-grok-stream-summary"))
-            .unwrap();
-        let abandoned: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(abandoned).unwrap()).unwrap();
-        let summary: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(summary).unwrap()).unwrap();
-        assert_eq!(abandoned["kind"], "client_disconnect");
-        assert_eq!(summary["completion"]["kind"], "stream_abandoned");
-        assert_eq!(summary["completion"]["reason"], "downstream_body_dropped");
-        assert_eq!(summary["completion"]["chunks"], 1);
-        assert!(summary["upstream_events"]["captured"].as_u64().unwrap() > 0);
-        assert!(summary["downstream_events"]["captured"].as_u64().unwrap() > 0);
-    }
-
-    #[tokio::test]
-    async fn streaming_capture_writes_redacted_complete_artifacts() {
-        let temp = TempDir::new().unwrap();
-        let traffic = Arc::new(test_capture(temp.path().join("traffic")));
-        let upstream = futures_util::stream::iter(vec![Ok(Bytes::from_static(
-            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"first\"}\n\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"call_id\":\"call_1\",\"delta\":\"{}\"}\n\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
-        ))]);
-        let response = stream_body(
-            upstream,
-            "msg_1".into(),
-            "grok-4.5".into(),
-            None,
-            "req_1".into(),
-            Some(traffic),
-        );
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert!(String::from_utf8_lossy(&body).contains("tool_use"));
-        let names: Vec<_> = std::fs::read_dir(temp.path().join("traffic"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            names
-                .iter()
-                .any(|name| name.contains("032-upstream-response-body.sse"))
-        );
-        assert!(
-            names
-                .iter()
-                .any(|name| name.contains("061-grok-stream-summary"))
-        );
-    }
-
-    #[tokio::test]
-    async fn streaming_capture_records_fragmented_search_and_tool_events() {
-        let temp = TempDir::new().unwrap();
-        let traffic = Arc::new(test_capture(temp.path().join("traffic")));
-        let upstream = futures_util::stream::iter(vec![
-            Ok(Bytes::from_static(
-                b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"fir",
-            )),
-            Ok(Bytes::from_static(
-                b"st\"}\n\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"custom_tool_call\",\"name\":\"x_search\",\"id\":\"search_1\"}}\n\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"custom_tool_call\",\"name\":\"x_search\",\"id\":\"search_1\"}}\n\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"call_id\":\"call_1\",\"delta\":\"{}\"}\n\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
-            )),
-        ]);
-        let response = stream_body(
-            upstream,
-            "msg_1".into(),
-            "grok-4.5".into(),
-            None,
-            "req_1".into(),
-            Some(traffic),
-        );
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert!(String::from_utf8_lossy(&body).contains("tool_use"));
-        let captured = capture_contents(temp.path().join("traffic"));
-        assert!(captured.contains("x_search"));
-        assert!(captured.contains("function_call"));
-        assert!(captured.contains("stream_completion"));
-    }
-
-    #[tokio::test]
-    async fn streaming_capture_records_malformed_and_failed_streams() {
-        for (payload, stage) in [
-            (b"data: {bad json}\n\n".as_slice(), "json"),
-            (b"data: {\"type\":\"response.failed\",\"response\":{}}\n\n".as_slice(), "reducer"),
-        ] {
-            let temp = TempDir::new().unwrap();
-            let traffic = Arc::new(test_capture(temp.path().join("traffic")));
-            let response = stream_body(
-                futures_util::stream::iter(vec![Ok(Bytes::copy_from_slice(payload))]),
-                "msg_1".into(),
-                "grok-4.5".into(),
-                None,
-                "req_1".into(),
-                Some(traffic),
-            );
-            let body = response.into_body().collect().await.unwrap().to_bytes();
-            assert!(String::from_utf8_lossy(&body).contains("event: error"));
-            let captured = capture_contents(temp.path().join("traffic"));
-            assert!(captured.contains(&format!("\"stage\": \"{stage}\"")));
-            assert!(captured.contains("stream_error"));
-        }
-    }
-
-    #[tokio::test]
     async fn streaming_failed_event_preserves_upstream_error_details() {
         let response = stream_body(
             futures_util::stream::iter(vec![Ok(Bytes::from_static(
@@ -1120,7 +854,6 @@ mod tests {
             "grok-4.6".into(),
             None,
             "req_1".into(),
-            None,
         );
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let body = String::from_utf8(body.to_vec()).unwrap();
@@ -1185,70 +918,5 @@ mod tests {
                 "{status} {message}"
             );
         }
-    }
-
-    #[test]
-    fn non_streaming_malformed_capture_keeps_diagnostics() {
-        let temp = TempDir::new().unwrap();
-        let traffic = test_capture(temp.path().join("traffic"));
-        assert!(
-            accumulate_response_with_traffic(
-                b"data: {bad json}\n\n",
-                "msg_1",
-                "grok-4.5",
-                Some(&traffic),
-            )
-            .is_err()
-        );
-        let captured = capture_contents(temp.path().join("traffic"));
-        assert!(captured.contains("malformed_event"));
-        assert!(captured.contains("\"outcome\": \"error\""));
-    }
-
-    #[test]
-    fn transport_failure_capture_contains_no_credentials() {
-        let temp = TempDir::new().unwrap();
-        let traffic = test_capture(temp.path().join("traffic"));
-        client::capture_failure(Some(&traffic), "transport", "transport", 1);
-        let captured = capture_contents(temp.path().join("traffic"));
-        assert!(captured.contains("transport"));
-        for secret in ["Bearer token", "refresh-secret", "oauth-code", "person@example.com"] {
-            assert!(!captured.contains(secret));
-        }
-    }
-
-    fn capture_contents(root: std::path::PathBuf) -> String {
-        let mut captured = String::new();
-        let mut pending = vec![root];
-        while let Some(path) = pending.pop() {
-            for entry in std::fs::read_dir(path).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    pending.push(path);
-                } else {
-                    captured.push_str(&std::fs::read_to_string(path).unwrap());
-                }
-            }
-        }
-        captured
-    }
-
-    #[test]
-    fn non_streaming_capture_writes_response_and_redacts_secrets() {
-        let temp = TempDir::new().unwrap();
-        let traffic = test_capture(temp.path().join("traffic"));
-        let upstream = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\",\"access_token\":\"secret\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n";
-        let value = accumulate_response_with_traffic(upstream, "msg_1", "grok-4.5", Some(&traffic))
-            .unwrap();
-        traffic.write_json("051-downstream-response", &value);
-        let mut captured = String::new();
-        for entry in std::fs::read_dir(temp.path().join("traffic")).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_file() {
-                captured.push_str(&std::fs::read_to_string(path).unwrap());
-            }
-        }
-        assert!(captured.contains("[redacted len=6]"));
-        assert!(!captured.contains("secret"));
     }
 }

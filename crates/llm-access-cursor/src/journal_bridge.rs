@@ -179,7 +179,6 @@ mod tests {
             input_tokens: Some(12),
             output_tokens: Some(8),
             error: None,
-            traffic_capture_path: None,
         })
         .expect("shared key metadata");
 
@@ -226,7 +225,6 @@ mod tests {
             input_tokens: None,
             output_tokens: None,
             error: None,
-            traffic_capture_path: None,
         }
     }
 }
