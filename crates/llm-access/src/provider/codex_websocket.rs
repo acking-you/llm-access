@@ -229,6 +229,7 @@ pub async fn codex_websocket_entry(
         CodexRouteSelectionContext {
             endpoint: &upstream_path,
             limit_ids_by_account: &limit_ids_by_account,
+            models_by_account: &HashMap::new(),
         },
     )
     .await
@@ -799,6 +800,7 @@ async fn relay_websocket(
                                 CodexRouteSelectionContext {
                                     endpoint: "/v1/responses",
                                     limit_ids_by_account: &limit_ids_by_account,
+                                    models_by_account: &HashMap::new(),
                                 },
                             )
                             .await

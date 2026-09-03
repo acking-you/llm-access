@@ -65,7 +65,10 @@ use llm_access_kiro::scheduler::{KiroRequestLease, KiroRequestScheduler};
 
 use super::{
     codex_dispatch::dispatch_codex_proxy,
-    errors::{codex_all_routes_cooling_down_response, proxy_cooldown_key_for_route},
+    errors::{
+        codex_all_routes_cooling_down_response, codex_all_routes_overloaded_response,
+        proxy_cooldown_key_for_route,
+    },
     kiro_dispatch::dispatch_kiro_proxy,
     kiro_error::{kiro_json_error, AWS_BEDROCK_ALL_ACCOUNTS_COOLING_DOWN_MESSAGE},
     limiter::wait_for_limit,
@@ -105,6 +108,7 @@ pub(super) struct CodexRouteSelectionDiagnostics {
     pub reasons: BTreeSet<&'static str>,
     pub account_cooldown_count: u64,
     pub model_limit_cooldown_count: u64,
+    pub model_overload_cooldown_count: u64,
     pub account_concurrency_count: u64,
     pub shortest_cooldown_ms: Option<u64>,
 }
@@ -112,6 +116,7 @@ pub(super) struct CodexRouteSelectionDiagnostics {
 pub(super) struct CodexRouteSelectionContext<'a> {
     pub endpoint: &'a str,
     pub limit_ids_by_account: &'a HashMap<String, String>,
+    pub models_by_account: &'a HashMap<String, String>,
 }
 
 fn codex_selection_failure(
@@ -145,6 +150,7 @@ pub async fn select_codex_route_with_account_permit(
         let mut saw_limit = false;
         let mut saw_account_cooldown = false;
         let mut saw_limit_cooldown = false;
+        let mut saw_model_overload_cooldown = false;
         let mut saw_terminal_auth_error = false;
         let mut shortest_rejection: Option<LimitRejection> = None;
         let mut shortest_cooldown: Option<Duration> = None;
@@ -168,7 +174,19 @@ pub async fn select_codex_route_with_account_permit(
                         .cooldown_for_limit(&preferred_route.account_name, limit_id)
                 })
                 .is_some();
-            if !has_terminal_auth_error && !has_cooldown && !has_limit_cooldown {
+            let has_model_overload_cooldown = context
+                .models_by_account
+                .get(&preferred_route.account_name)
+                .and_then(|model| {
+                    codex_account_cooldowns
+                        .cooldown_for_model_overload(&preferred_route.account_name, model)
+                })
+                .is_some();
+            if !has_terminal_auth_error
+                && !has_cooldown
+                && !has_limit_cooldown
+                && !has_model_overload_cooldown
+            {
                 if let Ok(permit) = limiter.try_acquire(
                     format!(
                         "account:{}:{}",
@@ -264,6 +282,34 @@ pub async fn select_codex_route_with_account_permit(
                 );
                 continue;
             }
+            if let Some((model, cooldown)) = context
+                .models_by_account
+                .get(&route.account_name)
+                .and_then(|model| {
+                    codex_account_cooldowns
+                        .cooldown_for_model_overload(&route.account_name, model)
+                        .map(|cooldown| (model, cooldown))
+                })
+            {
+                saw_model_overload_cooldown = true;
+                diagnostics.reasons.insert("model_overload_cooldown");
+                diagnostics.model_overload_cooldown_count =
+                    diagnostics.model_overload_cooldown_count.saturating_add(1);
+                shortest_cooldown = shortest_wait(shortest_cooldown, cooldown.remaining);
+                diagnostics.shortest_cooldown_ms = Some(
+                    diagnostics
+                        .shortest_cooldown_ms
+                        .unwrap_or(u64::MAX)
+                        .min(cooldown.remaining.as_millis().min(u128::from(u64::MAX)) as u64),
+                );
+                tracing::debug!(
+                    account = %route.account_name,
+                    model,
+                    cooldown_remaining_ms = cooldown.remaining.as_millis() as u64,
+                    "skipping temporarily overloaded Codex account/model route"
+                );
+                continue;
+            }
             match limiter.try_acquire(
                 format!("account:{}:{}", ProviderType::Codex.as_storage_str(), route.account_name),
                 route.account_request_max_concurrency,
@@ -300,6 +346,15 @@ pub async fn select_codex_route_with_account_permit(
         if saw_limit {
             wait_for_limit(shortest_rejection.as_ref()).await;
             continue;
+        }
+        if saw_model_overload_cooldown {
+            return Err(codex_selection_failure(
+                codex_all_routes_overloaded_response(
+                    context.endpoint,
+                    shortest_cooldown.unwrap_or_else(|| Duration::from_secs(1)),
+                ),
+                &diagnostics,
+            ));
         }
         if saw_account_cooldown || saw_limit_cooldown {
             return Err(codex_selection_failure(

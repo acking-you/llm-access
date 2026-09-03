@@ -163,6 +163,56 @@ impl CodexAccountCooldowns {
             },
         }
     }
+
+    /// Return the remaining overload cooldown for one account/model route.
+    pub(super) fn cooldown_for_model_overload(
+        &self,
+        account_name: &str,
+        upstream_model: &str,
+    ) -> Option<ActiveCooldown> {
+        let key = model_limit_key(account_name, upstream_model)?;
+        let Ok(mut blocked_until) = self.overload_blocked_until.lock() else {
+            return None;
+        };
+        let blocked_until_at = blocked_until.get(&key).copied()?;
+        let remaining = blocked_until_at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            blocked_until.remove(&key);
+            return None;
+        }
+        Some(ActiveCooldown {
+            remaining,
+        })
+    }
+
+    /// Mark one account/model route as temporarily overloaded without
+    /// suppressing other models served by the same account.
+    pub(super) fn mark_model_overload_cooldown(
+        &self,
+        account_name: &str,
+        upstream_model: &str,
+        cooldown: Duration,
+    ) {
+        if cooldown.is_zero() {
+            return;
+        }
+        let Some(key) = model_limit_key(account_name, upstream_model) else {
+            return;
+        };
+        let Ok(mut blocked_until) = self.overload_blocked_until.lock() else {
+            return;
+        };
+        let Some(next_until) = codex_cooldown_deadline(cooldown) else {
+            return;
+        };
+        match blocked_until.get_mut(&key) {
+            Some(existing_until) if *existing_until >= next_until => {},
+            Some(existing_until) => *existing_until = next_until,
+            None => {
+                blocked_until.insert(key, next_until);
+            },
+        }
+    }
 }
 
 fn codex_cooldown_deadline(cooldown: Duration) -> Option<Instant> {

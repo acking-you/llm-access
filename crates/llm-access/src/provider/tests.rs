@@ -4397,7 +4397,6 @@ async fn fake_codex_responses_json_incomplete() -> Response {
         .expect("upstream incomplete json response")
 }
 
-
 async fn fake_codex_responses_empty_completed_output(
     State(captured): State<Arc<CapturedCodexUpstream>>,
     headers: HeaderMap,
@@ -5555,10 +5554,101 @@ async fn fake_codex_responses_chat_lifecycle_then_overload_sse(
         .expect("success upstream response")
 }
 
+async fn fake_codex_responses_lifecycle_close_then_success(
+    State(captured): State<Arc<CapturedCodexUpstream>>,
+    headers: HeaderMap,
+    request: Request<Body>,
+) -> Response {
+    let path = request.uri().path().to_string();
+    let query = request.uri().query().map(ToString::to_string);
+    let body = read_codex_upstream_request_body(&headers, request).await;
+    let body = serde_json::from_slice::<serde_json::Value>(&body).expect("upstream json");
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(ToString::to_string);
+    captured
+        .requests
+        .lock()
+        .expect("captured requests")
+        .push(captured_codex_request(&headers, path, query, body));
+
+    if authorization.as_deref() == Some("Bearer upstream-token-a") {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(format!(
+                "event: response.created\ndata: {}\n\n",
+                json!({
+                    "type": "response.created",
+                    "response": {
+                        "id": "resp_closed",
+                        "status": "in_progress",
+                        "model": "gpt-5.5",
+                        "output": []
+                    }
+                })
+            )))
+            .expect("structural prelude upstream response");
+    }
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from(format!(
+            "event: response.output_text.delta\ndata: {}\n\nevent: response.completed\ndata: \
+             {}\n\n",
+            json!({
+                "type": "response.output_text.delta",
+                "response_id": "resp_1",
+                "created": 123,
+                "model": "gpt-5.5",
+                "delta": "hello back"
+            }),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_1",
+                    "created_at": 123,
+                    "model": "gpt-5.5",
+                    "output": [{
+                        "type": "message",
+                        "content": [{
+                            "type": "output_text",
+                            "text": "hello back"
+                        }]
+                    }],
+                    "usage": {
+                        "input_tokens": 12,
+                        "output_tokens": 3
+                    }
+                }
+            })
+        )))
+        .expect("success upstream response")
+}
+
 async fn fake_codex_responses_long_lifecycle_then_overload_sse(
     State(captured): State<Arc<CapturedCodexUpstream>>,
     headers: HeaderMap,
     request: Request<Body>,
+) -> Response {
+    fake_codex_responses_lifecycle_then_overload_sse(captured, headers, request, 32).await
+}
+
+async fn fake_codex_responses_excessive_lifecycle_then_overload_sse(
+    State(captured): State<Arc<CapturedCodexUpstream>>,
+    headers: HeaderMap,
+    request: Request<Body>,
+) -> Response {
+    fake_codex_responses_lifecycle_then_overload_sse(captured, headers, request, 96).await
+}
+
+async fn fake_codex_responses_lifecycle_then_overload_sse(
+    captured: Arc<CapturedCodexUpstream>,
+    headers: HeaderMap,
+    request: Request<Body>,
+    lifecycle_count: usize,
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
@@ -5580,7 +5670,7 @@ async fn fake_codex_responses_long_lifecycle_then_overload_sse(
 
     if authorization.as_deref() == Some("Bearer upstream-token-a") {
         let mut body = String::new();
-        for index in 0..32 {
+        for index in 0..lifecycle_count {
             body.push_str(&format!(
                 "event: response.created\ndata: {}\n\n",
                 json!({
@@ -9258,18 +9348,73 @@ async fn codex_dispatch_fails_over_recoverable_overload_in_sse_stream() {
         "recoverable overload should fail over to the second account; client status={status}, \
          attempted accounts={auths:?}"
     );
+    assert_eq!(auths, vec![
+        "Bearer upstream-token-a".to_string(),
+        "Bearer upstream-token-a".to_string(),
+        "Bearer upstream-token-b".to_string(),
+        "Bearer upstream-token-b".to_string(),
+    ]);
     let overload_cooldown = state
         .codex_account_cooldowns
-        .cooldown_for_account("codex-a")
-        .expect("overloaded account should receive policy cooldown");
+        .cooldown_for_model_overload("codex-a", "gpt-5.5")
+        .expect("overloaded account/model should receive policy cooldown");
     assert!(overload_cooldown.remaining <= Duration::from_secs(17));
     assert!(overload_cooldown.remaining >= Duration::from_secs(12));
     let second_overload_cooldown = state
         .codex_account_cooldowns
-        .cooldown_for_account("codex-b")
-        .expect("each overloaded account should receive policy cooldown");
+        .cooldown_for_model_overload("codex-b", "gpt-5.5")
+        .expect("each overloaded account/model should receive policy cooldown");
     assert!(second_overload_cooldown.remaining <= Duration::from_secs(17));
     assert!(second_overload_cooldown.remaining >= Duration::from_secs(12));
+    assert!(state
+        .codex_account_cooldowns
+        .cooldown_for_account("codex-a")
+        .is_none());
+}
+
+#[tokio::test]
+async fn codex_dispatch_overload_cooldown_does_not_suppress_other_models() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("codex upstream env lock");
+    let captured = Arc::new(CapturedCodexUpstream::default());
+    let upstream_base =
+        spawn_codex_test_upstream(captured.clone(), post(fake_codex_responses_overload_sse)).await;
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream_base);
+
+    let state = super::ProviderState::new(Arc::new(TestStore), two_codex_route_store());
+    let first = super::provider_entry(
+        state.clone(),
+        codex_limit_test_request("gpt-5.5", "overload-session-a"),
+    )
+    .await;
+    let first_request_count = captured.requests.lock().expect("captured requests").len();
+    let same_model = super::provider_entry(
+        state.clone(),
+        codex_limit_test_request("gpt-5.5", "overload-session-b"),
+    )
+    .await;
+    let same_model_request_count = captured.requests.lock().expect("captured requests").len();
+    let other_model =
+        super::provider_entry(state, codex_limit_test_request("gpt-5.6-sol", "overload-session-c"))
+            .await;
+    let other_model_request_count = captured.requests.lock().expect("captured requests").len();
+
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+
+    assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(first_request_count, 4);
+    assert_eq!(same_model.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(same_model.headers().contains_key(header::RETRY_AFTER));
+    assert_eq!(same_model_request_count, first_request_count);
+    let same_model_body = to_bytes(same_model.into_body(), usize::MAX)
+        .await
+        .expect("local overload response body");
+    let same_model_body: serde_json::Value =
+        serde_json::from_slice(&same_model_body).expect("OpenAI JSON error");
+    assert_eq!(same_model_body["error"]["code"], "server_is_overloaded");
+    assert_eq!(other_model.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(other_model_request_count > same_model_request_count);
 }
 
 #[tokio::test]
@@ -9337,6 +9482,7 @@ async fn codex_dispatch_fails_over_chat_stream_error_before_first_client_chunk()
         .collect::<Vec<_>>();
     assert_eq!(auths, vec![
         "Bearer upstream-token-a".to_string(),
+        "Bearer upstream-token-a".to_string(),
         "Bearer upstream-token-b".to_string(),
     ]);
     let final_upstream_body = requests
@@ -9351,6 +9497,7 @@ async fn codex_dispatch_fails_over_chat_stream_error_before_first_client_chunk()
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 200);
     assert_eq!(events[0].quota_failover_count, 1);
+    assert_eq!(events[0].retry.same_account_retry_count, 1);
     assert_eq!(events[0].account_name.as_deref(), Some("codex-b"));
     let recorded_upstream_body: serde_json::Value = serde_json::from_str(
         events[0]
@@ -9367,13 +9514,58 @@ async fn codex_dispatch_fails_over_chat_stream_error_before_first_client_chunk()
 }
 
 #[tokio::test]
-async fn codex_dispatch_fails_over_responses_error_after_large_lifecycle_event() {
+async fn codex_dispatch_fails_over_when_structural_sse_prelude_closes() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("codex upstream env lock");
+    let captured = Arc::new(CapturedCodexUpstream::default());
+    let upstream_base = spawn_codex_test_upstream(
+        captured.clone(),
+        post(fake_codex_responses_lifecycle_close_then_success),
+    )
+    .await;
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream_base);
+
+    let state = super::ProviderState::new(Arc::new(TestStore), two_codex_route_store());
+    let response = super::provider_entry(
+        state.clone(),
+        codex_limit_test_request("gpt-5.5", "precommit-close-session"),
+    )
+    .await;
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("consume successful fallback stream");
+
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&body).contains("hello back"));
+    let auths = captured
+        .requests
+        .lock()
+        .expect("captured requests")
+        .iter()
+        .filter_map(|request| request.authorization.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(auths, vec![
+        "Bearer upstream-token-a".to_string(),
+        "Bearer upstream-token-b".to_string(),
+    ]);
+    assert!(state
+        .codex_account_cooldowns
+        .cooldown_for_account("codex-a")
+        .is_none());
+}
+
+#[tokio::test]
+async fn codex_dispatch_fails_over_responses_error_after_long_lifecycle_prelude() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("codex upstream env lock");
     let captured = Arc::new(CapturedCodexUpstream::default());
     let app = Router::new()
-        .route("/v1/responses", post(fake_codex_responses_chat_lifecycle_then_overload_sse))
+        .route("/v1/responses", post(fake_codex_responses_long_lifecycle_then_overload_sse))
         .with_state(captured.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -9430,6 +9622,7 @@ async fn codex_dispatch_fails_over_responses_error_after_large_lifecycle_event()
         .filter_map(|request| request.authorization.clone())
         .collect::<Vec<_>>();
     assert_eq!(auths, vec![
+        "Bearer upstream-token-a".to_string(),
         "Bearer upstream-token-a".to_string(),
         "Bearer upstream-token-b".to_string(),
     ]);
@@ -9509,6 +9702,7 @@ async fn codex_dispatch_fails_over_anthropic_stream_error_before_first_client_ch
         .collect::<Vec<_>>();
     assert_eq!(auths, vec![
         "Bearer upstream-token-a".to_string(),
+        "Bearer upstream-token-a".to_string(),
         "Bearer upstream-token-b".to_string(),
     ]);
     drop(requests);
@@ -9528,7 +9722,7 @@ async fn codex_dispatch_stops_preflight_buffering_after_lifecycle_event_cap() {
         .expect("codex upstream env lock");
     let captured = Arc::new(CapturedCodexUpstream::default());
     let app = Router::new()
-        .route("/v1/responses", post(fake_codex_responses_long_lifecycle_then_overload_sse))
+        .route("/v1/responses", post(fake_codex_responses_excessive_lifecycle_then_overload_sse))
         .with_state(captured.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -10844,7 +11038,6 @@ async fn codex_compact_rejects_http_continuation_fields_before_upstream() {
     assert_eq!(requests.len(), 1);
 }
 
-
 #[tokio::test]
 async fn codex_dispatch_rejects_invalid_anthropic_messages_with_json_error_and_usage() {
     let store = Arc::new(RecordingControlStore::default());
@@ -11287,6 +11480,7 @@ async fn codex_dispatch_streaming_mid_request_failure_does_not_cool_account() {
             .uri("/v1/chat/completions")
             .header(header::AUTHORIZATION, "Bearer codex-secret")
             .header(header::CONTENT_TYPE, "application/json")
+            .header("session_id", "failed-stream-session")
             .body(Body::from(
                 r#"{
                         "model": "gpt-5.5",
@@ -11319,10 +11513,20 @@ async fn codex_dispatch_streaming_mid_request_failure_does_not_cool_account() {
         .codex_account_cooldowns
         .cooldown_for_account("codex-a")
         .is_none());
+    let affinity_id = build_codex_affinity_id(
+        "key-2",
+        Some("failed-stream-session"),
+        Some(CodexResolvedSessionSource::HeaderSessionId),
+    )
+    .expect("explicit affinity id");
+    assert!(state
+        .codex_session_affinity
+        .lookup(&affinity_id, &CodexAffinityRuntimeConfig::default())
+        .is_none());
 }
 
 #[tokio::test]
-async fn codex_dispatch_stream_parse_failure_emits_terminal_error_and_records_details() {
+async fn codex_dispatch_precommit_stream_parse_failure_returns_http_error_and_records_details() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("codex upstream env lock");
@@ -11363,13 +11567,18 @@ async fn codex_dispatch_stream_parse_failure_emits_terminal_error_and_records_de
 
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
 
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
     let body = to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("response body");
     let body = String::from_utf8(body.to_vec()).expect("utf8 response");
-    assert!(body.contains("response.output_item.added"), "body: {body}");
-    assert!(body.contains("response.failed"), "body: {body}");
     assert!(body.contains("failed to parse codex upstream SSE event"), "body: {body}");
 
     wait_for_usage_event_count(store.as_ref(), 1).await;
@@ -11383,9 +11592,9 @@ async fn codex_dispatch_stream_parse_failure_emits_terminal_error_and_records_de
         .is_some_and(|message| message.contains("failed to parse codex upstream SSE event")));
     assert!(events[0].client_request_body_json.is_some());
     assert!(events[0].upstream_request_body_json.is_some());
-    assert_eq!(events[0].stream.stream_completed_cleanly, Some(false));
-    assert_eq!(events[0].stream.downstream_disconnect, Some(false));
-    assert_eq!(events[0].stream.final_event_type.as_deref(), Some("error"));
+    assert_eq!(events[0].stream.stream_completed_cleanly, None);
+    assert_eq!(events[0].stream.downstream_disconnect, None);
+    assert_eq!(events[0].stream.final_event_type, None);
     assert!(state
         .codex_account_cooldowns
         .cooldown_for_account("codex-a")
@@ -12544,6 +12753,7 @@ async fn codex_route_selection_skips_terminal_auth_error_routes() {
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &HashMap::new(),
+            models_by_account: &HashMap::new(),
         },
     )
     .await
@@ -12569,6 +12779,7 @@ async fn codex_route_selection_reports_account_cooldown_reason() {
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &HashMap::new(),
+            models_by_account: &HashMap::new(),
         },
     )
     .await
@@ -12605,6 +12816,7 @@ async fn codex_route_selection_reports_account_concurrency_wait() {
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &HashMap::new(),
+            models_by_account: &HashMap::new(),
         },
     )
     .await
@@ -12630,6 +12842,7 @@ async fn codex_route_selection_prefers_affinity_account_when_usable() {
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &HashMap::new(),
+            models_by_account: &HashMap::new(),
         },
     )
     .await
@@ -12658,6 +12871,7 @@ async fn codex_route_selection_spreads_new_sessions_to_least_bound_account() {
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &HashMap::new(),
+            models_by_account: &HashMap::new(),
         },
     )
     .await
@@ -12764,6 +12978,7 @@ async fn codex_route_selection_returns_bad_gateway_when_all_routes_have_terminal
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &HashMap::new(),
+            models_by_account: &HashMap::new(),
         },
     )
     .await
@@ -12794,6 +13009,72 @@ fn codex_model_limit_cooldown_is_scoped_to_account_and_limit() {
     assert!(cooldowns.cooldown_for_limit("codex-a", "limit_b").is_none());
 }
 
+#[test]
+fn codex_overload_cooldown_is_scoped_to_account_and_model() {
+    let cooldowns = CodexAccountCooldowns::default();
+    cooldowns.mark_model_overload_cooldown("codex-a", "gpt-5.5", Duration::from_secs(60));
+
+    assert!(cooldowns
+        .cooldown_for_model_overload("codex-a", "GPT-5.5")
+        .is_some());
+    assert!(cooldowns
+        .cooldown_for_model_overload("codex-a", "gpt-5.6-sol")
+        .is_none());
+    assert!(cooldowns
+        .cooldown_for_model_overload("codex-b", "gpt-5.5")
+        .is_none());
+    assert!(cooldowns.cooldown_for_account("codex-a").is_none());
+}
+
+#[tokio::test]
+async fn codex_route_selection_returns_retryable_503_when_model_routes_are_overloaded() {
+    let limiter = Arc::new(RequestLimiter::default());
+    let cooldowns = Arc::new(CodexAccountCooldowns::default());
+    cooldowns.mark_model_overload_cooldown("codex-a", "gpt-5.5", Duration::from_millis(1_500));
+    cooldowns.mark_model_overload_cooldown("codex-b", "gpt-5.5", Duration::from_millis(2_500));
+    let routes = vec![
+        codex_route_for_account("codex-a", "upstream-token-a"),
+        codex_route_for_account("codex-b", "upstream-token-b"),
+    ];
+    let models = HashMap::from([
+        ("codex-a".to_string(), "gpt-5.5".to_string()),
+        ("codex-b".to_string(), "gpt-5.5".to_string()),
+    ]);
+
+    let response = match select_codex_route_with_account_permit(
+        &limiter,
+        &cooldowns,
+        &routes,
+        &HashSet::new(),
+        None,
+        None,
+        CodexRouteSelectionContext {
+            endpoint: "/v1/responses",
+            limit_ids_by_account: &HashMap::new(),
+            models_by_account: &models,
+        },
+    )
+    .await
+    {
+        Ok(_) => panic!("all account/model routes should be overloaded"),
+        Err(response) => response,
+    };
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        Some("2")
+    );
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("OpenAI JSON error");
+    assert_eq!(body["error"]["code"], "server_is_overloaded");
+}
+
 #[tokio::test]
 async fn codex_route_selection_affinity_cannot_bypass_model_limit_cooldown() {
     let limiter = Arc::new(RequestLimiter::default());
@@ -12818,6 +13099,7 @@ async fn codex_route_selection_affinity_cannot_bypass_model_limit_cooldown() {
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &limits,
+            models_by_account: &HashMap::new(),
         },
     )
     .await
@@ -12852,6 +13134,7 @@ async fn codex_route_selection_returns_structured_shortest_model_cooldown() {
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &limits,
+            models_by_account: &HashMap::new(),
         },
     )
     .await
@@ -12914,6 +13197,7 @@ fn codex_cooldowns_clamp_extreme_external_durations_without_panicking() {
 
     cooldowns.mark_account_cooldown("codex-a", Duration::MAX);
     cooldowns.mark_limit_cooldown("codex-a", "codex_weekly", Duration::MAX);
+    cooldowns.mark_model_overload_cooldown("codex-a", "gpt-5.5", Duration::MAX);
 
     let account = cooldowns
         .cooldown_for_account("codex-a")
@@ -12921,8 +13205,12 @@ fn codex_cooldowns_clamp_extreme_external_durations_without_panicking() {
     let limit = cooldowns
         .cooldown_for_limit("codex-a", "codex_weekly")
         .expect("limit cooldown");
+    let overload = cooldowns
+        .cooldown_for_model_overload("codex-a", "gpt-5.5")
+        .expect("model overload cooldown");
     assert!(account.remaining <= maximum);
     assert!(limit.remaining <= maximum);
+    assert!(overload.remaining <= maximum);
 }
 
 #[tokio::test]

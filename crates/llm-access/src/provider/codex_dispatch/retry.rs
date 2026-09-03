@@ -17,6 +17,27 @@ use super::super::{
 
 const CODEX_HTTP_MAX_RETRIES: u64 = 4;
 
+pub(in crate::provider) fn record_codex_overload_retry(
+    meta: &mut ProviderUsageMetadata,
+    attempt: u64,
+    policy: &'static str,
+) -> std::time::Duration {
+    let delay = codex_http_retry_delay(attempt);
+    meta.record_same_account_retry(SameAccountRetryReason::CodexServerOverloaded, delay);
+    append_routing_diagnostic_event(
+        meta,
+        "codex_retry_events",
+        json!({
+            "reason": SameAccountRetryReason::CodexServerOverloaded.as_str(),
+            "status": StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            "attempt": attempt,
+            "delay_ms": delay.as_millis().min(u128::from(u64::MAX)) as u64,
+            "policy": policy,
+        }),
+    );
+    delay
+}
+
 #[derive(Debug)]
 pub(in crate::provider) enum CodexRequestSendError {
     Preparation(llm_access_codex::error::CodexGatewayError),
@@ -60,21 +81,7 @@ where
         // can reuse the connection. Retry-After is intentionally ignored to
         // stay aligned with codex-rs's fixed overload retry policy.
         let _ = response.bytes().await;
-        let delay = codex_http_retry_delay(attempt);
-        context
-            .meta
-            .record_same_account_retry(SameAccountRetryReason::CodexServerOverloaded, delay);
-        append_routing_diagnostic_event(
-            context.meta,
-            "codex_retry_events",
-            json!({
-                "reason": SameAccountRetryReason::CodexServerOverloaded.as_str(),
-                "status": StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-                "attempt": attempt,
-                "delay_ms": delay.as_millis().min(u128::from(u64::MAX)) as u64,
-                "policy": "codex_http_5xx",
-            }),
-        );
+        let delay = record_codex_overload_retry(context.meta, attempt, "codex_http_5xx");
         tokio::time::sleep(delay).await;
         let reservation = context
             .rpm_limiter

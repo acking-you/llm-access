@@ -52,6 +52,7 @@ pub(super) async fn adapt_codex_upstream_response(
         codex_session_rejection,
         moderation_gate,
         codex_account_cooldowns,
+        codex_session_affinity,
         affinity_config,
         upstream_error_cooldown,
         codex_affinity_id,
@@ -99,6 +100,7 @@ pub(super) async fn adapt_codex_upstream_response(
                     codex_session_rejection,
                     moderation_gate,
                     codex_account_cooldowns,
+                    codex_session_affinity,
                     affinity_config,
                     upstream_error_cooldown,
                     codex_affinity_id,
@@ -152,6 +154,7 @@ pub(super) async fn adapt_codex_upstream_response(
                         codex_session_rejection,
                         moderation_gate,
                         codex_account_cooldowns,
+                        codex_session_affinity,
                         affinity_config,
                         upstream_error_cooldown,
                         codex_affinity_id,
@@ -213,6 +216,12 @@ pub(super) async fn adapt_codex_upstream_response(
                     .into_response(),
             );
         }
+        remember_codex_affinity(
+            codex_session_affinity.as_ref(),
+            codex_affinity_id.as_ref(),
+            &route.account_name,
+            &affinity_config,
+        );
         let builder = Response::builder()
             .status(status)
             .header(header::CONTENT_TYPE, "application/json")
@@ -243,6 +252,7 @@ pub(super) async fn adapt_codex_upstream_response(
                 codex_session_rejection,
                 moderation_gate,
                 codex_account_cooldowns,
+                codex_session_affinity,
                 affinity_config,
                 upstream_error_cooldown,
                 codex_affinity_id,
@@ -276,6 +286,7 @@ pub(super) async fn adapt_codex_upstream_response(
             codex_session_rejection,
             moderation_gate,
             codex_account_cooldowns,
+            codex_session_affinity,
             affinity_config,
             upstream_error_cooldown,
             codex_affinity_id,
@@ -303,6 +314,7 @@ pub(super) async fn adapt_codex_upstream_response_from_parts(
         codex_session_rejection,
         moderation_gate,
         codex_account_cooldowns,
+        codex_session_affinity,
         affinity_config,
         upstream_error_cooldown,
         codex_affinity_id,
@@ -330,6 +342,7 @@ pub(super) async fn adapt_codex_upstream_response_from_parts(
                     codex_session_rejection,
                     moderation_gate,
                     codex_account_cooldowns,
+                    codex_session_affinity,
                     affinity_config,
                     upstream_error_cooldown,
                     codex_affinity_id,
@@ -426,6 +439,14 @@ pub(super) async fn adapt_codex_upstream_response_from_parts(
         return CodexUpstreamOutcome::Responded(
             (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to record codex usage: {err}"))
                 .into_response(),
+        );
+    }
+    if status.is_success() && success_error.is_none() {
+        remember_codex_affinity(
+            codex_session_affinity.as_ref(),
+            codex_affinity_id.as_ref(),
+            &route.account_name,
+            &affinity_config,
         );
     }
     if let Some(error) = success_error.as_ref() {
