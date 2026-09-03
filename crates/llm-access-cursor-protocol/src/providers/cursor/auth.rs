@@ -75,13 +75,14 @@ pub async fn refresh_managed_cursor_credential(
         .body("{}")
         .send()
         .await?;
-    if !response.status().is_success() {
+    let status = response.status();
+    if is_definitive_cursor_refresh_rejection(status) {
         return Ok(None);
     }
+    let response = response.error_for_status()?;
     let value = response.json::<serde_json::Value>().await?;
-    let Some(access_token) = json_string(&value, &["accessToken", "access_token"]) else {
-        return Ok(None);
-    };
+    let access_token = json_string(&value, &["accessToken", "access_token"])
+        .ok_or_else(|| anyhow::anyhow!("Cursor refresh response has no access token"))?;
     let rotated_refresh =
         json_string(&value, &["refreshToken", "refresh_token"]).or(credential.refresh_token);
     let expires_at_ms = token_expiry_ms(&access_token);
@@ -96,6 +97,15 @@ pub async fn refresh_managed_cursor_credential(
         client_id: credential.client_id,
         proxy: credential.proxy,
     }))
+}
+
+fn is_definitive_cursor_refresh_rejection(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::BAD_REQUEST
+            | reqwest::StatusCode::UNAUTHORIZED
+            | reqwest::StatusCode::FORBIDDEN
+    )
 }
 
 fn json_string(value: &serde_json::Value, names: &[&str]) -> Option<String> {
@@ -178,7 +188,10 @@ fn parse_jwt_claims(token: &str) -> Option<serde_json::Value> {
 mod tests {
     use llm_access_core::store::CursorUpstream;
 
-    use super::{cursor_account_digest, refresh_managed_cursor_credential};
+    use super::{
+        cursor_account_digest, is_definitive_cursor_refresh_rejection,
+        refresh_managed_cursor_credential,
+    };
     use crate::provider::CursorCredential;
 
     #[test]
@@ -203,5 +216,14 @@ mod tests {
         .await;
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn refresh_only_treats_account_rejections_as_dead_credentials() {
+        assert!(is_definitive_cursor_refresh_rejection(reqwest::StatusCode::BAD_REQUEST));
+        assert!(is_definitive_cursor_refresh_rejection(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(is_definitive_cursor_refresh_rejection(reqwest::StatusCode::FORBIDDEN));
+        assert!(!is_definitive_cursor_refresh_rejection(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(!is_definitive_cursor_refresh_rejection(reqwest::StatusCode::SERVICE_UNAVAILABLE));
     }
 }
