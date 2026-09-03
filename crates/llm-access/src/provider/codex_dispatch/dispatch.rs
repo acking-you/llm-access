@@ -43,7 +43,9 @@ use super::{
         codex_error_disposition::{codex_error_disposition, CodexErrorDisposition},
         codex_models::codex_openai_models_response,
         codex_sse::record_codex_preflight_failure,
-        codex_upstream_error::{classify_codex_upstream_failure, CodexClassifiedUpstreamError},
+        codex_upstream_error::{
+            classify_codex_upstream_failure, CodexClassifiedUpstreamError, CodexUpstreamErrorClass,
+        },
         errors::{
             codex_surface_error_body, codex_surface_error_response,
             randomized_same_account_retry_delay, SameAccountRetryReason,
@@ -51,7 +53,8 @@ use super::{
         limiter::{codex_key_limit_message, codex_key_limit_response, try_acquire_key_permit},
         route_selection::{
             hydrate_codex_route_for_dispatch, select_codex_route_with_account_permit,
-            CodexRouteSelectionContext, CodexRouteSelectionDiagnostics,
+            select_codex_same_account_retry_with_permit, CodexRouteSelectionContext,
+            CodexRouteSelectionDiagnostics,
         },
         usage_meta::{
             capture_client_request_body_json, capture_codex_account_installation_id,
@@ -603,13 +606,23 @@ pub async fn dispatch_codex_proxy(
     let account_attempt_limit = runtime_config.account_attempt_limit;
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
+    let mut same_account_overload_retries = HashSet::new();
+    let mut required_retry_route = None::<(String, String)>;
     let mut attempt_count = 0_usize;
     let mut last_upstream_rate_limit = None::<CodexClassifiedUpstreamError>;
     let mut shortest_local_rpm_rejection = None::<RpmLimitRejection>;
     'account_loop: loop {
         let route_started = Instant::now();
-        let (route, account_permit, selection_diagnostics) =
-            match select_codex_route_with_account_permit(
+        let selection = if let Some((account_name, rpm_identity)) = required_retry_route.as_ref() {
+            select_codex_same_account_retry_with_permit(
+                &request_limiter,
+                &routes,
+                account_name,
+                rpm_identity,
+            )
+            .await
+        } else {
+            select_codex_route_with_account_permit(
                 &request_limiter,
                 &codex_account_cooldowns,
                 &routes,
@@ -619,54 +632,61 @@ pub async fn dispatch_codex_proxy(
                 CodexRouteSelectionContext {
                     endpoint: &gateway_path,
                     limit_ids_by_account: &limit_ids_by_account,
+                    requested_model: prepared.model.as_deref(),
                 },
             )
             .await
-            {
-                Ok(value) => value,
-                Err(response) => {
-                    let diagnostics = response
-                        .extensions()
-                        .get::<CodexRouteSelectionDiagnostics>()
-                        .cloned()
-                        .unwrap_or_default();
-                    capture_codex_selection_diagnostics(&mut usage_meta, &diagnostics);
-                    if let Some(error) = last_upstream_rate_limit.as_ref() {
-                        capture_error_message(&mut usage_meta, &error.message);
-                        usage_meta.capture_error_class(error.class.as_str());
-                        capture_error_body(
-                            &mut usage_meta,
-                            &codex_surface_error_body(&gateway_path, error.status, &error.message),
-                        );
-                        let response = codex_saved_upstream_failure_response(&gateway_path, error);
-                        record_codex_terminal_failure_usage(
-                            control_store.as_ref(),
-                            &key,
-                            &prepared,
-                            &gateway_path,
-                            &body,
-                            response.status(),
-                            &mut usage_meta,
-                        )
-                        .await;
-                        return response;
-                    }
-                    if !diagnostics.reasons.is_empty() {
-                        record_codex_local_rejection_usage(
-                            control_store.as_ref(),
-                            &key,
-                            &prepared,
-                            &gateway_path,
-                            &body,
-                            &mut usage_meta,
-                            CodexLocalRejectionKind::AllRoutesCoolingDown,
-                        )
-                        .await;
-                    }
+        };
+        let (route, account_permit, selection_diagnostics) = match selection {
+            Ok(value) => value,
+            Err(response) => {
+                let diagnostics = response
+                    .extensions()
+                    .get::<CodexRouteSelectionDiagnostics>()
+                    .cloned()
+                    .unwrap_or_default();
+                capture_codex_selection_diagnostics(&mut usage_meta, &diagnostics);
+                if let Some(error) = last_upstream_rate_limit.as_ref() {
+                    capture_error_message(&mut usage_meta, &error.message);
+                    usage_meta.capture_error_class(error.class.as_str());
+                    capture_error_body(
+                        &mut usage_meta,
+                        &codex_surface_error_body(&gateway_path, error.status, &error.message),
+                    );
+                    let response = codex_saved_upstream_failure_response(&gateway_path, error);
+                    record_codex_terminal_failure_usage(
+                        control_store.as_ref(),
+                        &key,
+                        &prepared,
+                        &gateway_path,
+                        &body,
+                        response.status(),
+                        &mut usage_meta,
+                    )
+                    .await;
                     return response;
-                },
-            };
+                }
+                if !diagnostics.reasons.is_empty() {
+                    record_codex_local_rejection_usage(
+                        control_store.as_ref(),
+                        &key,
+                        &prepared,
+                        &gateway_path,
+                        &body,
+                        &mut usage_meta,
+                        if diagnostics.model_overload_cooldown_count > 0 {
+                            CodexLocalRejectionKind::AllRoutesOverloaded
+                        } else {
+                            CodexLocalRejectionKind::AllRoutesCoolingDown
+                        },
+                    )
+                    .await;
+                }
+                return response;
+            },
+        };
         capture_codex_selection_diagnostics(&mut usage_meta, &selection_diagnostics);
+        required_retry_route = None;
         usage_meta.add_routing_wait(clamp_duration_ms(route_started.elapsed()));
         attempt_count = attempt_count.saturating_add(1);
         let selected_rpm_identity = route.rpm_identity.clone();
@@ -988,6 +1008,7 @@ pub async fn dispatch_codex_proxy(
                         codex_session_rejection: Arc::clone(&codex_session_rejection),
                         moderation_gate: Arc::clone(&moderation_gate),
                         codex_account_cooldowns: Arc::clone(&codex_account_cooldowns),
+                        codex_session_affinity: Arc::clone(&codex_session_affinity),
                         affinity_config: runtime_config.affinity.clone(),
                         upstream_error_cooldown: runtime_config.upstream_error_cooldown,
                         codex_affinity_id: codex_affinity_id.clone(),
@@ -1000,12 +1021,8 @@ pub async fn dispatch_codex_proxy(
             .await;
         }
         if response.status().is_success() {
-            remember_codex_affinity(
-                codex_session_affinity.as_ref(),
-                codex_affinity_id.as_ref(),
-                &route.account_name,
-                &runtime_config.affinity,
-            );
+            let allow_same_account_overload_retry =
+                !same_account_overload_retries.contains(&route.rpm_identity);
             let permits = vec![
                 key_permit
                     .take()
@@ -1015,8 +1032,8 @@ pub async fn dispatch_codex_proxy(
             match classify_codex_upstream_outcome(
                 adapt_codex_upstream_response(response, CodexUpstreamResponseContext {
                     // Clone the loop-invariant state so it survives a failover
-                    // `continue` (the `Retry` arm re-enters the loop and reuses
-                    // these for the next account).
+                    // `continue` (a retry arm re-enters the loop and reuses
+                    // these for the next attempt).
                     prepared: prepared.clone(),
                     key: key.clone(),
                     route,
@@ -1024,6 +1041,7 @@ pub async fn dispatch_codex_proxy(
                     codex_session_rejection: Arc::clone(&codex_session_rejection),
                     moderation_gate: Arc::clone(&moderation_gate),
                     codex_account_cooldowns: Arc::clone(&codex_account_cooldowns),
+                    codex_session_affinity: Arc::clone(&codex_session_affinity),
                     affinity_config: runtime_config.affinity.clone(),
                     upstream_error_cooldown: runtime_config.upstream_error_cooldown,
                     codex_affinity_id: codex_affinity_id.clone(),
@@ -1036,13 +1054,14 @@ pub async fn dispatch_codex_proxy(
                 account_attempt_limit,
                 attempt_count,
                 runtime_config.upstream_error_cooldown,
+                allow_same_account_overload_retry,
             ) {
                 CodexLoopStep::Respond(response) => return response,
                 CodexLoopStep::Surface {
                     error,
                     ctx,
                 } => return record_codex_stream_preflight_failure(error, *ctx).await,
-                CodexLoopStep::Retry {
+                CodexLoopStep::RetryAccount {
                     usage_meta: retry_usage_meta,
                     key_permit: retry_key_permit,
                     upstream_rate_limit,
@@ -1052,6 +1071,21 @@ pub async fn dispatch_codex_proxy(
                     }
                     usage_meta = *retry_usage_meta;
                     key_permit = Some(retry_key_permit);
+                    continue;
+                },
+                CodexLoopStep::RetrySameAccount {
+                    usage_meta: retry_usage_meta,
+                    key_permit: retry_key_permit,
+                    account_name,
+                    rpm_identity,
+                    delay,
+                } => {
+                    required_retry_route = Some((account_name, rpm_identity.clone()));
+                    same_account_overload_retries.insert(rpm_identity);
+                    attempt_count = attempt_count.saturating_sub(1);
+                    usage_meta = *retry_usage_meta;
+                    key_permit = Some(retry_key_permit);
+                    tokio::time::sleep(delay).await;
                     continue;
                 },
             }
@@ -1120,12 +1154,8 @@ pub async fn dispatch_codex_proxy(
                     },
                 };
                 if response.status().is_success() {
-                    remember_codex_affinity(
-                        codex_session_affinity.as_ref(),
-                        codex_affinity_id.as_ref(),
-                        &route.account_name,
-                        &runtime_config.affinity,
-                    );
+                    let allow_same_account_overload_retry =
+                        !same_account_overload_retries.contains(&route.rpm_identity);
                     let permits = vec![
                         key_permit
                             .take()
@@ -1141,6 +1171,7 @@ pub async fn dispatch_codex_proxy(
                             codex_session_rejection: Arc::clone(&codex_session_rejection),
                             moderation_gate: Arc::clone(&moderation_gate),
                             codex_account_cooldowns: Arc::clone(&codex_account_cooldowns),
+                            codex_session_affinity: Arc::clone(&codex_session_affinity),
                             affinity_config: runtime_config.affinity.clone(),
                             upstream_error_cooldown: runtime_config.upstream_error_cooldown,
                             codex_affinity_id: codex_affinity_id.clone(),
@@ -1153,13 +1184,14 @@ pub async fn dispatch_codex_proxy(
                         account_attempt_limit,
                         attempt_count,
                         runtime_config.upstream_error_cooldown,
+                        allow_same_account_overload_retry,
                     ) {
                         CodexLoopStep::Respond(response) => return response,
                         CodexLoopStep::Surface {
                             error,
                             ctx,
                         } => return record_codex_stream_preflight_failure(error, *ctx).await,
-                        CodexLoopStep::Retry {
+                        CodexLoopStep::RetryAccount {
                             usage_meta: retry_usage_meta,
                             key_permit: retry_key_permit,
                             upstream_rate_limit,
@@ -1169,6 +1201,21 @@ pub async fn dispatch_codex_proxy(
                             }
                             usage_meta = *retry_usage_meta;
                             key_permit = Some(retry_key_permit);
+                            continue;
+                        },
+                        CodexLoopStep::RetrySameAccount {
+                            usage_meta: retry_usage_meta,
+                            key_permit: retry_key_permit,
+                            account_name,
+                            rpm_identity,
+                            delay,
+                        } => {
+                            required_retry_route = Some((account_name, rpm_identity.clone()));
+                            same_account_overload_retries.insert(rpm_identity);
+                            attempt_count = attempt_count.saturating_sub(1);
+                            usage_meta = *retry_usage_meta;
+                            key_permit = Some(retry_key_permit);
+                            tokio::time::sleep(delay).await;
                             continue;
                         },
                     }
@@ -1281,6 +1328,7 @@ pub async fn dispatch_codex_proxy(
                     codex_session_rejection: Arc::clone(&codex_session_rejection),
                     moderation_gate: Arc::clone(&moderation_gate),
                     codex_account_cooldowns: Arc::clone(&codex_account_cooldowns),
+                    codex_session_affinity: Arc::clone(&codex_session_affinity),
                     affinity_config: runtime_config.affinity.clone(),
                     upstream_error_cooldown: runtime_config.upstream_error_cooldown,
                     codex_affinity_id: codex_affinity_id.clone(),
@@ -1581,17 +1629,25 @@ enum CodexLoopStep {
         error: CodexClassifiedUpstreamError,
         ctx: Box<CodexStreamContext>,
     },
-    Retry {
+    RetryAccount {
         usage_meta: Box<ProviderUsageMetadata>,
         key_permit: LimitPermit,
         upstream_rate_limit: Option<CodexClassifiedUpstreamError>,
+    },
+    RetrySameAccount {
+        usage_meta: Box<ProviderUsageMetadata>,
+        key_permit: LimitPermit,
+        account_name: String,
+        rpm_identity: String,
+        delay: Duration,
     },
 }
 
 /// Applies the same disposition-driven cooldown + failover policy used by the
 /// non-2xx path to an in-stream failure surfaced via [`CodexUpstreamOutcome`].
-/// Returns `Retry` (caller restores `usage_meta`/`key_permit` and continues the
-/// loop) when another account can be tried, otherwise the response to return.
+/// Returns a retry step (caller restores `usage_meta`/`key_permit` and
+/// continues the loop) when the same or another account can be tried,
+/// otherwise the response to return.
 fn classify_codex_upstream_outcome(
     outcome: CodexUpstreamOutcome,
     routes: &[ProviderCodexRoute],
@@ -1599,6 +1655,7 @@ fn classify_codex_upstream_outcome(
     account_attempt_limit: usize,
     attempt_count: usize,
     configured_upstream_error_cooldown: Duration,
+    allow_same_account_overload_retry: bool,
 ) -> CodexLoopStep {
     let (error, mut ctx) = match outcome {
         CodexUpstreamOutcome::Responded(response) => return CodexLoopStep::Respond(response),
@@ -1612,6 +1669,27 @@ fn classify_codex_upstream_outcome(
     }
     let disposition = codex_error_disposition(&error);
     let account_name = ctx.route.account_name.clone();
+    if error.class == CodexUpstreamErrorClass::ServerOverloaded && allow_same_account_overload_retry
+    {
+        let rpm_identity = ctx.route.rpm_identity.clone();
+        let CodexStreamContext {
+            permits,
+            mut usage_meta,
+            ..
+        } = *ctx;
+        let delay = record_codex_overload_retry(&mut usage_meta, 1, "codex_sse_precommit");
+        let mut permits = permits.into_iter();
+        let key_permit = permits
+            .next()
+            .expect("codex key permit should be first in the stream context permits");
+        return CodexLoopStep::RetrySameAccount {
+            usage_meta: Box::new(usage_meta),
+            key_permit,
+            account_name,
+            rpm_identity,
+            delay,
+        };
+    }
     match disposition {
         CodexErrorDisposition::ReturnToClient {
             strict_session_block,
@@ -1672,7 +1750,7 @@ fn classify_codex_upstream_outcome(
             .expect("codex key permit should be first in the stream context permits");
         // The account permit (next item) is dropped here, releasing the slot
         // before the loop selects another account.
-        return CodexLoopStep::Retry {
+        return CodexLoopStep::RetryAccount {
             usage_meta: Box::new(usage_meta),
             key_permit,
             upstream_rate_limit,

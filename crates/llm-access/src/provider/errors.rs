@@ -301,6 +301,29 @@ pub fn codex_all_routes_cooling_down_response(endpoint: &str, shortest_wait: Dur
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to build error").into_response()
         })
 }
+pub fn codex_all_routes_overloaded_body(endpoint: &str) -> String {
+    let message = "All compatible Codex routes are temporarily overloaded";
+    codex_surface_error_body_with_code(
+        endpoint,
+        StatusCode::SERVICE_UNAVAILABLE,
+        message,
+        Some("server_is_overloaded"),
+    )
+}
+pub fn codex_all_routes_overloaded_response(endpoint: &str, shortest_wait: Duration) -> Response {
+    let retry_after = shortest_wait
+        .as_secs()
+        .saturating_add(u64::from(shortest_wait.subsec_nanos() > 0))
+        .max(1);
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::RETRY_AFTER, retry_after.to_string())
+        .body(Body::from(codex_all_routes_overloaded_body(endpoint)))
+        .unwrap_or_else(|_| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "failed to build error").into_response()
+        })
+}
 fn codex_endpoint_prefers_anthropic_errors(endpoint: &str) -> bool {
     endpoint == "/v1/messages" || endpoint.starts_with("/v1/messages?")
 }

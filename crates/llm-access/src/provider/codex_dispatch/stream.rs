@@ -36,35 +36,49 @@ use super::{
     *,
 };
 
-/// Upper bound on how many leading SSE events the dispatcher buffers while
-/// waiting for the first client-visible chunk. Codex normally emits only a
-/// couple of lifecycle events (`response.created`, `response.in_progress`)
-/// before content, so 16 leaves ample headroom while bounding both memory and
-/// time-to-first-byte if an upstream emits lifecycle events indefinitely.
-const CODEX_STREAM_PREFLIGHT_MAX_EVENTS: usize = 16;
-/// Committing lifecycle events immediately prevents failover when the upstream
-/// follows its normal `response.created`/`response.in_progress` prefix with an
-/// error. Keep the canonical two-event prefix buffered and decide on the first
-/// substantive event instead.
-const CODEX_STREAM_PREFLIGHT_LIFECYCLE_EVENTS: usize = 2;
+/// Upper bound on structural SSE events buffered before the first substantive
+/// output. This keeps HTTP-200 overload failures retryable across ordinary
+/// lifecycle preludes while bounding time-to-first-byte and memory.
+const CODEX_STREAM_PREFLIGHT_MAX_EVENTS: usize = 64;
+/// Maximum time to withhold downstream response headers while waiting for a
+/// retryable pre-commit SSE failure. After this grace period, buffered
+/// structural events are committed and the remaining stream is relayed.
+const CODEX_STREAM_PREFLIGHT_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 /// Companion byte cap for [`CODEX_STREAM_PREFLIGHT_MAX_EVENTS`]: stop buffering
 /// preflight events once their combined wire + encoded size reaches this, so a
 /// burst of large lifecycle payloads cannot grow the preflight buffer
 /// unbounded.
-const CODEX_STREAM_PREFLIGHT_MAX_BYTES: usize = 64 * 1024;
+const CODEX_STREAM_PREFLIGHT_MAX_BYTES: usize = 512 * 1024;
 
-fn is_codex_responses_lifecycle_event(event: &SseEvent) -> bool {
-    if matches!(event.event.trim(), "response.created" | "response.in_progress") {
-        return true;
-    }
-    serde_json::from_str::<Value>(&event.data)
+fn codex_event_type(event: &SseEvent) -> Option<String> {
+    if let Some(event_type) = serde_json::from_str::<Value>(&event.data)
         .ok()
-        .is_some_and(|value| {
-            matches!(
-                value.get("type").and_then(Value::as_str),
-                Some("response.created" | "response.in_progress")
-            )
-        })
+        .and_then(|value| value.get("type").and_then(Value::as_str).map(str::to_owned))
+    {
+        return Some(event_type);
+    }
+    let event_name = event.event.trim();
+    if !event_name.is_empty() && event_name != "message" {
+        return Some(event_name.to_string());
+    }
+    None
+}
+
+/// Events that establish response structure but do not contain generated text,
+/// reasoning, tool arguments, or other client-consumable output. Retrying is
+/// safe until the first non-structural event is observed.
+fn is_codex_retry_safe_precommit_event(event: &SseEvent) -> bool {
+    matches!(
+        codex_event_type(event).as_deref(),
+        Some(
+            "response.created"
+                | "response.queued"
+                | "response.in_progress"
+                | "response.output_item.added"
+                | "response.content_part.added"
+                | "response.reasoning_summary_part.added"
+        )
+    )
 }
 
 fn codex_stream_protocol_error(
@@ -168,10 +182,11 @@ pub(super) async fn stream_codex_upstream_response(
     let mut chat_metadata = ChatStreamMetadata::default();
     let mut anthropic_metadata = AnthropicStreamMetadata::default();
     let pre_subtraction_tokens = codex_usage_pre_subtraction_tokens(&ctx.usage_meta);
+    let preflight_deadline = tokio::time::Instant::now() + CODEX_STREAM_PREFLIGHT_GRACE;
     loop {
-        let event = match events.next().await {
-            Some(Ok(event)) => event,
-            Some(Err(err)) => {
+        let event = match tokio::time::timeout_at(preflight_deadline, events.next()).await {
+            Ok(Some(Ok(event))) => event,
+            Ok(Some(Err(err))) => {
                 let error = codex_stream_protocol_error(
                     StatusCode::BAD_GATEWAY,
                     format!("failed to parse codex upstream SSE event: {err}"),
@@ -181,7 +196,17 @@ pub(super) async fn stream_codex_upstream_response(
                     ctx: Box::new(ctx),
                 };
             },
-            None => break,
+            Ok(None) => {
+                let error = codex_stream_protocol_error(
+                    StatusCode::BAD_GATEWAY,
+                    "codex upstream stream closed before response.completed",
+                );
+                return CodexUpstreamOutcome::Failover {
+                    error,
+                    ctx: Box::new(ctx),
+                };
+            },
+            Err(_) => break,
         };
         if let Some(error) = classify_codex_sse_event_failure(
             status,
@@ -202,7 +227,7 @@ pub(super) async fn stream_codex_upstream_response(
             &mut anthropic_metadata,
             pre_subtraction_tokens,
         );
-        let has_client_chunk = !chunks.is_empty();
+        let retry_safe = is_codex_retry_safe_precommit_event(&event);
         preflight_bytes = preflight_bytes
             .saturating_add(event.event.len())
             .saturating_add(event.data.len())
@@ -211,15 +236,9 @@ pub(super) async fn stream_codex_upstream_response(
             event,
             chunks,
         });
-        let buffer_initial_lifecycle = preflight_events.len()
-            <= CODEX_STREAM_PREFLIGHT_LIFECYCLE_EVENTS
-            && preflight_events
-                .last()
-                .is_some_and(|preflight| is_codex_responses_lifecycle_event(&preflight.event));
-        if !buffer_initial_lifecycle
-            && (has_client_chunk
-                || preflight_events.len() >= CODEX_STREAM_PREFLIGHT_MAX_EVENTS
-                || preflight_bytes >= CODEX_STREAM_PREFLIGHT_MAX_BYTES)
+        if !retry_safe
+            || preflight_events.len() >= CODEX_STREAM_PREFLIGHT_MAX_EVENTS
+            || preflight_bytes >= CODEX_STREAM_PREFLIGHT_MAX_BYTES
         {
             break;
         }
@@ -233,10 +252,11 @@ pub(super) async fn stream_codex_upstream_response(
             control_store,
             codex_session_rejection,
             moderation_gate,
-        codex_account_cooldowns,
-        affinity_config,
-        upstream_error_cooldown,
-        codex_affinity_id,
+            codex_account_cooldowns,
+            codex_session_affinity,
+            affinity_config,
+            upstream_error_cooldown,
+            codex_affinity_id,
             permits,
             usage_meta,
         } = ctx;
@@ -255,8 +275,18 @@ pub(super) async fn stream_codex_upstream_response(
             state: StreamRecordState::Pending,
             record_committed: false,
         };
+        let mut affinity_recorded = false;
         for preflight in preflight_events {
             guard.usage_collector.observe_event(&preflight.event);
+            if !affinity_recorded && guard.usage_collector.completed_cleanly() {
+                remember_codex_affinity(
+                    codex_session_affinity.as_ref(),
+                    codex_affinity_id.as_ref(),
+                    &guard.route.account_name,
+                    &guard.affinity_config,
+                );
+                affinity_recorded = true;
+            }
             for bytes in preflight.chunks {
                 guard.observe_chunk(&bytes, Some(preflight.event.event.as_str()));
                 yield Ok::<Bytes, std::io::Error>(bytes);
@@ -331,6 +361,15 @@ pub(super) async fn stream_codex_upstream_response(
                         return;
                     }
                     guard.usage_collector.observe_event(&event);
+                    if !affinity_recorded && guard.usage_collector.completed_cleanly() {
+                        remember_codex_affinity(
+                            codex_session_affinity.as_ref(),
+                            codex_affinity_id.as_ref(),
+                            &guard.route.account_name,
+                            &guard.affinity_config,
+                        );
+                        affinity_recorded = true;
+                    }
                     let chunks = adapt_codex_event_to_client_chunks(
                         response_adapter,
                         &event,
@@ -443,6 +482,7 @@ pub(super) async fn record_codex_stream_preflight_failure(
         codex_session_rejection,
         moderation_gate,
         codex_account_cooldowns: _codex_account_cooldowns,
+        codex_session_affinity: _codex_session_affinity,
         affinity_config,
         upstream_error_cooldown: _upstream_error_cooldown,
         codex_affinity_id,
