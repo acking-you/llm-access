@@ -1522,10 +1522,15 @@ export function UsagePage() {
       gatewayApi.usageFilters().catch(() => ({})),
       gatewayApi.keys("codex", "?limit=200&offset=0").catch(() => ({})),
       gatewayApi.keys("kiro", "?limit=200&offset=0").catch(() => ({})),
-    ]).then(([options, codexKeySnapshot, kiroKeySnapshot]) => {
+      gatewayApi.keys("cursor", "?limit=200&offset=0").catch(() => ({})),
+    ]).then(([options, codexKeySnapshot, kiroKeySnapshot, cursorKeySnapshot]) => {
       if (!active) return;
       setFilterOptions(options);
-      const merged = [...listAt(codexKeySnapshot, "keys"), ...listAt(kiroKeySnapshot, "keys")];
+      const merged = [
+        ...listAt(codexKeySnapshot, "keys"),
+        ...listAt(kiroKeySnapshot, "keys"),
+        ...listAt(cursorKeySnapshot, "keys"),
+      ];
       setKeys(merged.filter((key, index) => merged.findIndex((candidate) => text(candidate.id) === text(key.id)) === index));
     });
     return () => { active = false; };

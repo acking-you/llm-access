@@ -78,7 +78,7 @@ impl SseDecoder {
         let event = parse_frame(&self.frame)?;
         self.frame.clear();
         self.line_start = 0;
-        Ok(Some(event))
+        Ok(event)
     }
 
     fn push_byte(&mut self, byte: u8) -> anyhow::Result<()> {
@@ -92,7 +92,9 @@ impl SseDecoder {
     fn end_line(&mut self, events: &mut Vec<SseEvent>) -> anyhow::Result<()> {
         if self.frame.len() == self.line_start {
             if !self.frame.is_empty() {
-                events.push(parse_frame(&self.frame)?);
+                if let Some(event) = parse_frame(&self.frame)? {
+                    events.push(event);
+                }
             }
             self.frame.clear();
             self.line_start = 0;
@@ -104,7 +106,7 @@ impl SseDecoder {
     }
 }
 
-fn parse_frame(frame: &[u8]) -> anyhow::Result<SseEvent> {
+fn parse_frame(frame: &[u8]) -> anyhow::Result<Option<SseEvent>> {
     let frame = std::str::from_utf8(frame)
         .map_err(|_| anyhow::anyhow!("SSE frame contains invalid UTF-8"))?;
     let mut event = None;
@@ -122,12 +124,14 @@ fn parse_frame(frame: &[u8]) -> anyhow::Result<SseEvent> {
         }
     }
     if data.is_empty() {
-        anyhow::bail!("SSE frame lacks data");
+        // Per the SSE dispatch algorithm, comments and field-only heartbeats
+        // with no data buffer do not dispatch an event.
+        return Ok(None);
     }
-    Ok(SseEvent {
+    Ok(Some(SseEvent {
         event,
         data: data.join("\n"),
-    })
+    }))
 }
 
 /// Encode one SSE frame, preserving optional standard fields.
@@ -216,5 +220,19 @@ mod tests {
                 data: "one\ntwo".into(),
             }]);
         }
+    }
+
+    #[test]
+    fn decoder_ignores_comment_only_heartbeats() {
+        let mut decoder = SseDecoder::default();
+        let events = decoder
+            .push(b": keepalive\n\ndata: payload\n\n")
+            .expect("comment heartbeat is valid SSE");
+
+        assert_eq!(events, vec![SseEvent {
+            event: None,
+            data: "payload".into(),
+        }]);
+        decoder.finish().expect("decoder ends at a frame boundary");
     }
 }

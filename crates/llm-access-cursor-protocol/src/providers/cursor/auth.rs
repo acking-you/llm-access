@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use base64::Engine;
-use llm_access_core::store::ProviderProxyConfig;
+use llm_access_core::store::{CursorUpstream, ProviderProxyConfig};
 use sha2::{Digest, Sha256};
 
 use crate::{config, provider::CursorCredential};
@@ -51,6 +51,9 @@ impl CursorAuth {
 pub async fn refresh_managed_cursor_credential(
     credential: CursorCredential,
 ) -> anyhow::Result<Option<CursorCredential>> {
+    if credential.upstream != CursorUpstream::Cursor {
+        anyhow::bail!("attempted Cursor refresh for a non-Cursor account");
+    }
     let Some(refresh_token) = credential
         .refresh_token
         .as_deref()
@@ -173,11 +176,32 @@ fn parse_jwt_claims(token: &str) -> Option<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::cursor_account_digest;
+    use llm_access_core::store::CursorUpstream;
+
+    use super::{cursor_account_digest, refresh_managed_cursor_credential};
+    use crate::provider::CursorCredential;
 
     #[test]
     fn opaque_tokens_have_distinct_stable_digests() {
         assert_eq!(cursor_account_digest("a"), cursor_account_digest("a"));
         assert_ne!(cursor_account_digest("a"), cursor_account_digest("b"));
+    }
+
+    #[tokio::test]
+    async fn refresh_rejects_non_cursor_credentials_before_network_io() {
+        let result = refresh_managed_cursor_credential(CursorCredential {
+            upstream: CursorUpstream::Grok,
+            account_name: "grok-account".into(),
+            access_token: "access".into(),
+            refresh_token: Some("refresh".into()),
+            api_key: None,
+            expires_at_ms: None,
+            issuer: None,
+            client_id: None,
+            proxy: None,
+        })
+        .await;
+
+        assert!(result.is_err());
     }
 }

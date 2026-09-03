@@ -1,10 +1,5 @@
 //! Codex OAuth refresh helpers for the standalone provider runtime.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, LazyLock, Mutex},
-};
-
 use anyhow::{anyhow, bail, Context};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
@@ -17,9 +12,6 @@ use serde_json::Value;
 
 const REFRESH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-
-static REFRESH_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone)]
 pub(crate) struct CodexCallContext {
@@ -63,7 +55,8 @@ pub(crate) async fn ensure_context_for_route(
         return Ok(initial.into_context());
     }
 
-    let refresh_lock = refresh_lock_for_account(&route.account_name)?;
+    let refresh_lock =
+        llm_access_support::refresh_lock::account_refresh_lock("codex", &route.account_name)?;
     let _guard = refresh_lock.lock().await;
     if let Some(cache) = llm_access_store::local_dispatch_cache::LocalDispatchCache::live() {
         if let Ok(Some(row)) = cache
@@ -519,16 +512,6 @@ pub(crate) fn provider_client(
 ) -> anyhow::Result<reqwest::Client> {
     Ok(llm_access_support::provider_http::apply_provider_proxy(reqwest::Client::builder(), proxy)?
         .build()?)
-}
-
-fn refresh_lock_for_account(account_name: &str) -> anyhow::Result<Arc<tokio::sync::Mutex<()>>> {
-    let mut locks = REFRESH_LOCKS
-        .lock()
-        .map_err(|_| anyhow!("codex refresh lock registry poisoned"))?;
-    Ok(locks
-        .entry(account_name.to_string())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone())
 }
 
 fn now_ms() -> i64 {

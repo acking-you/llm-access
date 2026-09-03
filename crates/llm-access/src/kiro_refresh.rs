@@ -57,8 +57,6 @@ const KIRO_STANDARD_PROFILE_REGIONS: &[&str] = &[
     "us-isof-east-1",
 ];
 
-static REFRESH_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 static REFRESH_COORDINATOR: LazyLock<RefreshCoordinator> = LazyLock::new(RefreshCoordinator::new);
 
 struct RefreshCoordinator {
@@ -382,7 +380,8 @@ async fn ensure_context_for_route_with_profile_requirement(
         });
     }
 
-    let refresh_lock = refresh_lock_for_account(&route.account_name)?;
+    let refresh_lock =
+        llm_access_support::refresh_lock::account_refresh_lock("kiro", &route.account_name)?;
     let _guard = refresh_lock.lock().await;
     let refresh_was_required = force_refresh || needs_refresh(&auth);
     if refresh_was_required {
@@ -1221,16 +1220,6 @@ fn is_terminal_refresh_auth_failure(status: u16, body: &str) -> bool {
         || (status == 400
             && body.contains("\"invalid_grant\"")
             && body.contains("Invalid refresh token provided"))
-}
-
-fn refresh_lock_for_account(account_name: &str) -> anyhow::Result<Arc<tokio::sync::Mutex<()>>> {
-    let mut locks = REFRESH_LOCKS
-        .lock()
-        .map_err(|_| anyhow!("kiro refresh lock registry poisoned"))?;
-    Ok(locks
-        .entry(account_name.to_string())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone())
 }
 
 fn social_refresh_user_agent(machine_id: &str) -> String {

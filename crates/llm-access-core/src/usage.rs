@@ -103,7 +103,9 @@ impl UsageUpstreamRequest {
 
 const REDACTED_VALUE: &str = "<redacted>";
 
-fn redacted_headers_json(headers: &HeaderMap) -> String {
+/// Serialize HTTP headers for durable diagnostics while removing credentials
+/// and other security-sensitive values.
+pub fn redacted_headers_json(headers: &HeaderMap) -> String {
     let mut map = BTreeMap::<String, Vec<String>>::new();
     for name in headers.keys() {
         let key = name.as_str().to_ascii_lowercase();

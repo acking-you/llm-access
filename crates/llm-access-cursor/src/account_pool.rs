@@ -30,7 +30,6 @@ pub struct SharedCursorAccountPool {
     request_limiter: Arc<RequestLimiter>,
     rpm_limiter: Arc<RpmLimiter>,
     candidates: Vec<(ProviderCursorRoute, CursorCredential)>,
-    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl SharedCursorAccountPool {
@@ -58,7 +57,6 @@ impl SharedCursorAccountPool {
             request_limiter,
             rpm_limiter,
             candidates,
-            refresh_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -119,7 +117,10 @@ impl CursorAccountPool for SharedCursorAccountPool {
         account_name: &str,
         rejected_access_token: &str,
     ) -> Result<Option<CursorCredential>, CursorAccountPoolError> {
-        let _guard = self.refresh_lock.lock().await;
+        let refresh_lock =
+            llm_access_support::refresh_lock::account_refresh_lock("cursor", account_name)
+                .map_err(internal_pool_error)?;
+        let _guard = refresh_lock.lock().await;
         let routes = self
             .routes
             .resolve_cursor_route_candidates(&self.key)

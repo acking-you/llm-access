@@ -180,41 +180,6 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
     };
     let body_bytes = prepared_json.bytes;
     let value = prepared_json.value;
-    let Some(model) = crate::openai::responses_model(&value) else {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            format!(
-                "Missing \"model\" in request body. {}",
-                state.registry.unknown_model_message()
-            ),
-        );
-    };
-    let normalized_model = normalize_incoming_model(&model);
-    let provider = match state.registry.provider_for_model(&normalized_model) {
-        Some(provider) => provider,
-        None => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                format!(
-                    "Unknown model \"{normalized_model}\". {}",
-                    state.registry.unknown_model_message()
-                ),
-            );
-        },
-    };
-    log.info(
-        "request",
-        Some(serde_json::Map::from_iter([
-            ("reqId".to_string(), json!(&req_id)),
-            ("clientRequestId".to_string(), json!(header_text(&headers, "x-grok-req-id"))),
-            ("grokConversationId".to_string(), json!(header_text(&headers, "x-grok-conv-id"))),
-            ("method".to_string(), json!("POST")),
-            ("path".to_string(), json!("/v1/responses")),
-            ("query".to_string(), json!({})),
-        ])),
-    );
     let converted = crate::openai::responses_to_messages(&value);
     let resolved_session = resolve_responses_session_id(&headers, &value, converted.as_ref().ok());
     if resolved_session.fallback {
@@ -231,13 +196,58 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
             ])),
         );
     }
-    let session_id = Some(resolved_session.session_id);
+    let session_id = Some(scope_managed_session_id(
+        resolved_session.session_id,
+        managed_cursor
+            .as_ref()
+            .map(|context| context.route.key_id.as_str()),
+    ));
     start_request_monitor(
         state.monitor.as_ref(),
         &req_id,
         session_id.clone(),
         EndpointKind::Responses,
         managed_cursor.as_ref(),
+    );
+    let mut request_guard = RequestMonitorGuard::new(state.monitor.clone(), req_id.clone());
+    let Some(model) = crate::openai::responses_model(&value) else {
+        let response = json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!(
+                "Missing \"model\" in request body. {}",
+                state.registry.unknown_model_message()
+            ),
+        );
+        request_guard.failed(response.status(), "Missing model".into());
+        return response;
+    };
+    let normalized_model = normalize_incoming_model(&model);
+    let provider = match state.registry.provider_for_model(&normalized_model) {
+        Some(provider) => provider,
+        None => {
+            let response = json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!(
+                    "Unknown model \"{normalized_model}\". {}",
+                    state.registry.unknown_model_message()
+                ),
+            );
+            request_guard.failed(response.status(), format!("Unknown model: {normalized_model}"));
+            return response;
+        },
+    };
+    log.info(
+        "request",
+        Some(serde_json::Map::from_iter([
+            ("reqId".to_string(), json!(&req_id)),
+            ("clientRequestId".to_string(), json!(header_text(&headers, "x-grok-req-id"))),
+            ("grokConversationId".to_string(), json!(header_text(&headers, "x-grok-conv-id"))),
+            ("method".to_string(), json!("POST")),
+            ("path".to_string(), json!("/v1/responses")),
+            ("query".to_string(), json!({})),
+        ])),
     );
     if let Some(monitor) = state.monitor.as_ref() {
         monitor.provider_selected(&req_id, provider.name(), &normalized_model, None);
@@ -265,7 +275,6 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         claude_code: claude_code_headers_from(&headers),
         hold_http_until_live_open: true,
     };
-    let mut request_guard = RequestMonitorGuard::new(state.monitor.clone(), req_id.clone());
     let response = if provider.name() == "grok" {
         shared_grok_provider()
             .handle_responses_raw(&body_bytes, normalized_model.clone(), context, &headers)
@@ -699,7 +708,12 @@ async fn dispatch_request(
             ])),
         );
     }
-    let session_id = Some(resolved_session.session_id);
+    let session_id = Some(scope_managed_session_id(
+        resolved_session.session_id,
+        managed_cursor
+            .as_ref()
+            .map(|context| context.route.key_id.as_str()),
+    ));
     start_request_monitor(
         state.monitor.as_ref(),
         &req_id,
@@ -1191,6 +1205,31 @@ fn hash_fallback_session(user_id: &str, cwd: &str, first_user: &str) -> String {
     format!("ccp-fb-{:x}", hasher.finalize())
 }
 
+/// Scope every managed continuation to the authenticated key before it enters
+/// process-wide live-run, tool-bridge, or checkpoint registries. Upstream
+/// accounts are intentionally shared by multiple keys, so account identity
+/// alone is not a tenant boundary.
+fn scope_managed_session_id(session_id: String, key_id: Option<&str>) -> String {
+    let Some(key_id) = key_id.map(str::trim).filter(|value| !value.is_empty()) else {
+        return session_id;
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"llm-access-cursor-session:v1\0");
+    hasher.update(
+        u64::try_from(key_id.len())
+            .unwrap_or(u64::MAX)
+            .to_be_bytes(),
+    );
+    hasher.update(key_id.as_bytes());
+    hasher.update(
+        u64::try_from(session_id.len())
+            .unwrap_or(u64::MAX)
+            .to_be_bytes(),
+    );
+    hasher.update(session_id.as_bytes());
+    format!("ccp-managed-{:x}", hasher.finalize())
+}
+
 fn first_user_message_fingerprint(body: &MessagesRequest) -> String {
     body.messages
         .iter()
@@ -1401,7 +1440,7 @@ mod tests {
         RequestMonitorGuard, advertised_surface_model, claude_code_headers_from,
         derive_fallback_session_id, header_text_all, monitor_response_body,
         parse_advertised_models, resolve_responses_session_id, resolve_session_id,
-        session_id_from_headers, wrap_anthropic_as_responses,
+        scope_managed_session_id, session_id_from_headers, wrap_anthropic_as_responses,
     };
     use crate::{
         anthropic::{error::json_error, schema::MessagesRequest},
@@ -1543,6 +1582,18 @@ mod tests {
         let resolved = resolve_session_id(session_id_from_headers(&headers), &body);
         assert_eq!(resolved.session_id, "header-session");
         assert!(!resolved.fallback);
+    }
+
+    #[test]
+    fn managed_session_ids_are_stable_and_key_scoped() {
+        let first = scope_managed_session_id("shared-session".into(), Some("key-a"));
+        let retry = scope_managed_session_id("shared-session".into(), Some("key-a"));
+        let other_key = scope_managed_session_id("shared-session".into(), Some("key-b"));
+
+        assert_eq!(first, retry);
+        assert_ne!(first, other_key);
+        assert!(first.starts_with("ccp-managed-"));
+        assert_eq!(scope_managed_session_id("shared-session".into(), None), "shared-session");
     }
 
     #[test]

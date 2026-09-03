@@ -934,93 +934,37 @@ fn request_context_from_cwd(
     cwd: Option<&str>,
     branch_hint: Option<&str>,
 ) -> super::proto::RequestContext {
-    // Remote Claude Code (LAN/WSL) sends its own cwd in <system-reminder>.
-    // Filling RequestContext with a path that does not exist on this host is
-    // useless; skip rather than advertise a ghost workspace.
-    let Some(cwd) = cwd.filter(|p| !p.is_empty() && std::path::Path::new(p).exists()) else {
+    // The cwd belongs to the remote client, not this gateway process. Never
+    // probe that path on the server: request text is client-controlled and
+    // must not become a local filesystem or Git metadata read primitive.
+    let Some(cwd) = cwd.map(str::trim).filter(|path| !path.is_empty()) else {
         return super::proto::RequestContext::default();
     };
-    let git = git_identity(std::path::Path::new(cwd), branch_hint);
     let env = super::proto::RequestContextEnv {
-        os_version: std::env::consts::OS.to_string(),
+        os_version: String::new(),
         workspace_paths: vec![cwd.to_string()],
-        shell: std::env::var("SHELL").unwrap_or_default(),
+        shell: String::new(),
         sandbox_enabled: false,
-        time_zone: std::env::var("TZ").unwrap_or_default(),
+        time_zone: String::new(),
         project_folder: cwd.to_string(),
         process_working_directory: cwd.to_string(),
     };
+    let git_repos = branch_hint
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
+        .map(|branch| super::proto::GitRepoInfo {
+            path: cwd.to_string(),
+            status: String::new(),
+            branch_name: branch.to_string(),
+            remote_url: None,
+        })
+        .into_iter()
+        .collect();
     super::proto::RequestContext {
         env: Some(env),
-        git_repos: git.into_iter().collect(),
+        git_repos,
         ..Default::default()
     }
-}
-
-fn git_identity(
-    cwd: &std::path::Path,
-    branch_hint: Option<&str>,
-) -> Option<super::proto::GitRepoInfo> {
-    let root = cwd
-        .ancestors()
-        .find(|ancestor| ancestor.join(".git").exists())?;
-    let git_dir = resolve_git_dir(root)?;
-    let branch = read_git_branch(&git_dir)
-        .or_else(|| branch_hint.map(str::to_string))
-        .unwrap_or_default();
-    let remote_url = read_git_remote_url(&git_dir);
-    Some(super::proto::GitRepoInfo {
-        path: root.to_string_lossy().into_owned(),
-        status: String::new(),
-        branch_name: branch,
-        remote_url,
-    })
-}
-
-fn resolve_git_dir(root: &std::path::Path) -> Option<std::path::PathBuf> {
-    let marker = root.join(".git");
-    if marker.is_dir() {
-        return Some(marker);
-    }
-    let contents = std::fs::read_to_string(&marker).ok()?;
-    let git_dir = contents.trim().strip_prefix("gitdir:")?.trim();
-    let git_dir = if std::path::Path::new(git_dir).is_absolute() {
-        std::path::PathBuf::from(git_dir)
-    } else {
-        root.join(git_dir)
-    };
-    Some(git_dir)
-}
-
-fn read_git_branch(git_dir: &std::path::Path) -> Option<String> {
-    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
-    let head = head.trim();
-    if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
-        let branch = branch.trim();
-        if !branch.is_empty() {
-            return Some(branch.to_string());
-        }
-    }
-    None
-}
-
-fn read_git_remote_url(git_dir: &std::path::Path) -> Option<String> {
-    let config = std::fs::read_to_string(git_dir.join("config")).ok()?;
-    let mut in_origin = false;
-    for line in config.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_origin = line.eq_ignore_ascii_case("[remote \"origin\"]");
-            continue;
-        }
-        if in_origin && let Some(url) = line.strip_prefix("url") {
-            let url = url.trim().trim_start_matches('=').trim();
-            if !url.is_empty() {
-                return Some(url.to_string());
-            }
-        }
-    }
-    None
 }
 
 fn branch_from_request(req: &MessagesRequest) -> Option<String> {
@@ -3342,10 +3286,7 @@ mod tests {
 
     #[test]
     fn request_context_populated_from_system_reminder() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir(tmp.path().join(".git")).unwrap();
-        std::fs::write(tmp.path().join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        let cwd = tmp.path().display().to_string();
+        let cwd = "/remote/client/project".to_string();
         let req: MessagesRequest = serde_json::from_value(serde_json::json!({
             "model": "fable",
             "messages": [{"role": "user", "content": [
@@ -3363,6 +3304,7 @@ mod tests {
         assert_eq!(ctx.git_repos.len(), 1);
         assert_eq!(ctx.git_repos[0].path, cwd);
         assert_eq!(ctx.git_repos[0].branch_name, "main");
+        assert_eq!(ctx.git_repos[0].remote_url, None);
         assert!(
             ctx.rules.is_empty() && ctx.agent_skills.is_empty(),
             "must not dump Claude system/skills into rules/agent_skills"

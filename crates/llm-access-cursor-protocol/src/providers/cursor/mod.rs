@@ -1933,8 +1933,8 @@ fn account_failover_replacement_token(
     None
 }
 
-/// 401-recovery refresh off the async workers: the refresh HTTP call is
-/// blocking (single-flighted in auth.rs), so run it on the blocking pool.
+/// Refresh the selected managed credential after a 401. The service-side
+/// account pool provides process-wide account-scoped single-flight.
 async fn force_refresh_cursor_auth_async(
     managed_cursor: Option<&ManagedCursorContext>,
     failed_access_token: String,

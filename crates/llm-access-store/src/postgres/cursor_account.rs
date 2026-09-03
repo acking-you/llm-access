@@ -183,45 +183,87 @@ impl AdminCursorAccountStore for PostgresControlRepository {
         name: &str,
         patch: AdminCursorAccountPatch,
     ) -> anyhow::Result<Option<AdminCursorAccount>> {
-        let Some(mut record) = self.get_cursor_account_record(name).await? else {
-            return Ok(None);
-        };
-        if let Some(label) = patch.label {
-            record.label = label;
-        }
-        if let Some(email) = patch.email {
-            record.email = email;
-        }
-        if let Some(user_id) = patch.user_id {
-            record.user_id = user_id;
-        }
-        if let Some(status) = patch.status {
-            record.status = status;
-        }
-        if let Some(auth_json) = patch.auth_json {
-            record.auth_json = auth_json;
-        }
-        if let Some(limit) = patch.request_max_concurrency {
-            record.request_max_concurrency = limit.map(|value| value as i64);
-        }
-        if let Some(interval) = patch.request_min_start_interval_ms {
-            record.request_min_start_interval_ms = interval.map(|value| value as i64);
-        }
-        if let Some(rpm) = patch.request_rpm_limit {
-            record.request_rpm_limit = rpm as i64;
-        }
-        if let Some(proxy_mode) = patch.proxy_mode {
-            record.proxy_mode = proxy_mode;
-        }
-        if let Some(proxy) = patch.proxy_config_id {
-            record.proxy_config_id = proxy;
-        }
-        if let Some(last_error) = patch.last_error {
-            record.last_error = last_error;
-        }
-        record.updated_at_ms = patch.updated_at_ms;
-        self.upsert_cursor_account_record(&record).await?;
-        Ok(Some(admin_cursor_account(&record)))
+        let set_label = patch.label.is_some();
+        let label = patch.label.flatten();
+        let set_email = patch.email.is_some();
+        let email = patch.email.flatten();
+        let set_user_id = patch.user_id.is_some();
+        let user_id = patch.user_id.flatten();
+        let set_status = patch.status.is_some();
+        let status = patch.status;
+        let set_auth_json = patch.auth_json.is_some();
+        let auth_json = patch.auth_json;
+        let set_request_max_concurrency = patch.request_max_concurrency.is_some();
+        let request_max_concurrency = patch
+            .request_max_concurrency
+            .flatten()
+            .map(|value| value as i64);
+        let set_request_min_start_interval_ms = patch.request_min_start_interval_ms.is_some();
+        let request_min_start_interval_ms = patch
+            .request_min_start_interval_ms
+            .flatten()
+            .map(|value| value as i64);
+        let set_request_rpm_limit = patch.request_rpm_limit.is_some();
+        let request_rpm_limit = patch.request_rpm_limit.map(|value| value as i64);
+        let set_proxy_mode = patch.proxy_mode.is_some();
+        let proxy_mode = patch.proxy_mode;
+        let set_proxy_config_id = patch.proxy_config_id.is_some();
+        let proxy_config_id = patch.proxy_config_id.flatten();
+        let set_last_error = patch.last_error.is_some();
+        let last_error = patch.last_error.flatten();
+
+        self.ensure_connection_alive()?;
+        let row = self
+            .client
+            .query_opt(
+                r#"UPDATE llm_cursor_accounts
+                 SET label = CASE WHEN $2 THEN $3 ELSE label END,
+                     email = CASE WHEN $4 THEN $5 ELSE email END,
+                     user_id = CASE WHEN $6 THEN $7 ELSE user_id END,
+                     status = CASE WHEN $8 THEN $9 ELSE status END,
+                     auth_json = CASE WHEN $10 THEN $11::jsonb ELSE auth_json END,
+                     request_max_concurrency = CASE WHEN $12 THEN $13 ELSE request_max_concurrency END,
+                     request_min_start_interval_ms = CASE WHEN $14 THEN $15 ELSE request_min_start_interval_ms END,
+                     request_rpm_limit = CASE WHEN $16 THEN $17 ELSE request_rpm_limit END,
+                     proxy_mode = CASE WHEN $18 THEN $19 ELSE proxy_mode END,
+                     proxy_config_id = CASE WHEN $20 THEN $21 ELSE proxy_config_id END,
+                     last_error = CASE WHEN $22 THEN $23 ELSE last_error END,
+                     updated_at_ms = $24
+                 WHERE account_id = $1
+                 RETURNING account_id, upstream_provider, label, email, user_id, status, source,
+                           auth_json::text, request_max_concurrency,
+                           request_min_start_interval_ms, request_rpm_limit, proxy_mode,
+                           proxy_config_id, last_error, created_at_ms, updated_at_ms"#,
+                &[
+                    &name,
+                    &set_label,
+                    &label,
+                    &set_email,
+                    &email,
+                    &set_user_id,
+                    &user_id,
+                    &set_status,
+                    &status,
+                    &set_auth_json,
+                    &auth_json,
+                    &set_request_max_concurrency,
+                    &request_max_concurrency,
+                    &set_request_min_start_interval_ms,
+                    &request_min_start_interval_ms,
+                    &set_request_rpm_limit,
+                    &request_rpm_limit,
+                    &set_proxy_mode,
+                    &proxy_mode,
+                    &set_proxy_config_id,
+                    &proxy_config_id,
+                    &set_last_error,
+                    &last_error,
+                    &patch.updated_at_ms,
+                ],
+            )
+            .await
+            .context("patch postgres Cursor account")?;
+        Ok(row.map(|row| admin_cursor_account(&decode_cursor_account(row))))
     }
 
     async fn delete_admin_cursor_account(
