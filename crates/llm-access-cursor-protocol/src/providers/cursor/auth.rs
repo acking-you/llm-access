@@ -69,7 +69,7 @@ pub async fn refresh_managed_cursor_credential(
     )?;
     let response = builder
         .build()?
-        .post(format!("{}/auth/refresh", config::cursor_base_url().trim_end_matches('/')))
+        .post(format!("{}/auth/refresh", config::cursor_auth_base_url().trim_end_matches('/')))
         .header("content-type", "application/json")
         .bearer_auth(refresh_token)
         .body("{}")

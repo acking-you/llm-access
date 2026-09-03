@@ -3861,7 +3861,7 @@ impl CursorHttpClient {
                 if std::env::var("CCP_CURSOR_DEBUG").is_ok() {
                     eprintln!(
                         "[ccp-cursor] BiDi Run failed ({}); falling back to RunSSE+BidiAppend",
-                        err.status
+                        err.client_message()
                     );
                 }
                 let h1 = CursorHttpClient::with_prefer_http1(true);
@@ -4010,6 +4010,10 @@ impl CursorHttpClient {
             .header("content-type", "application/connect+proto")
             .header("connect-protocol-version", "1")
             .header("connect-accept-encoding", "gzip")
+            // Current AgentService waits for end-of-request unless the bidi
+            // request advertises its frame compression. Frames may remain
+            // uncompressed (flag 0), matching the official Cursor CLI.
+            .header("connect-content-encoding", "gzip")
             .header("user-agent", "connect-es/1.6.1")
             .header("x-cursor-client-type", &identity.client_type)
             .header("x-cursor-client-version", &identity.client_version)
@@ -4050,7 +4054,12 @@ impl CursorHttpClient {
             .send()
             .await;
         heartbeat_task.abort();
-        let response = send_result.map_err(|e| CursorError::from_reqwest(e, self.timeout_secs))?;
+        let response = send_result.map_err(|error| {
+            if std::env::var_os("CCP_CURSOR_DEBUG").is_some() {
+                eprintln!("[ccp-cursor] BiDi transport error: {error:?}");
+            }
+            CursorError::from_reqwest(error, self.timeout_secs)
+        })?;
         let status = response.status().as_u16();
         if status >= 400 {
             let retry_after = retry_after_header(response.headers());

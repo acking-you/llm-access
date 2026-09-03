@@ -92,7 +92,7 @@ pub struct CursorHttpClient {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CursorReqwestMode {
     Http1Only,
-    Http2Alpn,
+    Http2Only,
     CleartextH2PriorKnowledge,
 }
 
@@ -102,7 +102,7 @@ pub(crate) fn cursor_reqwest_mode(prefer_http1: bool, is_cleartext: bool) -> Cur
     } else if prefer_http1 {
         CursorReqwestMode::Http1Only
     } else {
-        CursorReqwestMode::Http2Alpn
+        CursorReqwestMode::Http2Only
     }
 }
 
@@ -113,9 +113,11 @@ fn apply_cursor_reqwest_mode(
     match mode {
         CursorReqwestMode::CleartextH2PriorKnowledge => builder.http2_prior_knowledge(),
         CursorReqwestMode::Http1Only => builder.http1_only(),
-        // gRPC keepalive: do not PING more often than ~60s. 10s/15s closed the
-        // shared H2 connection (every live stream) when Clash delayed ACK.
-        CursorReqwestMode::Http2Alpn => builder
+        // The current Agent host is HTTP/2-only but still advertises HTTP/1.1
+        // during ALPN. Pin H2 so Hyper does not try to parse its wire response
+        // as HTTP/1. gRPC keepalive must remain no more frequent than ~60s.
+        CursorReqwestMode::Http2Only => builder
+            .http2_prior_knowledge()
             .http2_keep_alive_timeout(std::time::Duration::from_secs(20))
             .http2_keep_alive_while_idle(false)
             .http2_keep_alive_interval(std::time::Duration::from_secs(60)),
@@ -2370,7 +2372,7 @@ mod tests {
         assert_eq!(cursor_reqwest_mode(true, false), CursorReqwestMode::Http1Only);
         let http2 = CursorHttpClient::with_prefer_http1(false);
         assert!(!http2.prefers_http1());
-        assert_eq!(cursor_reqwest_mode(false, false), CursorReqwestMode::Http2Alpn);
+        assert_eq!(cursor_reqwest_mode(false, false), CursorReqwestMode::Http2Only);
         assert_eq!(cursor_reqwest_mode(true, true), CursorReqwestMode::CleartextH2PriorKnowledge);
     }
 
@@ -2423,6 +2425,16 @@ mod tests {
         assert!(
             preface.starts_with(b"PRI * HTTP/2.0"),
             "cleartext mock path must keep h2 prior knowledge, got {:?}",
+            String::from_utf8_lossy(&preface)
+        );
+    }
+
+    #[tokio::test]
+    async fn h2_only_mode_sends_pri_preface() {
+        let preface = collect_preface(CursorReqwestMode::Http2Only).await;
+        assert!(
+            preface.starts_with(b"PRI * HTTP/2.0"),
+            "Agent H2 mode must never negotiate HTTP/1.1, got {:?}",
             String::from_utf8_lossy(&preface)
         );
     }

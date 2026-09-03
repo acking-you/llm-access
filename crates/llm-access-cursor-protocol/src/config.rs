@@ -7,8 +7,9 @@
 
 const DEFAULT_GROK_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
 const DEFAULT_GROK_CLIENT_VERSION: &str = "0.2.93";
-const DEFAULT_CURSOR_BASE_URL: &str = "https://api2.cursor.sh";
-const DEFAULT_CURSOR_CLIENT_VERSION: &str = "cli-2026.07.16-899851b";
+const DEFAULT_CURSOR_BASE_URL: &str = "https://agentn.global.api5.cursor.sh";
+const DEFAULT_CURSOR_AUTH_BASE_URL: &str = "https://api2.cursor.sh";
+const DEFAULT_CURSOR_CLIENT_VERSION: &str = "cli-2026.08.25-3e8eec8";
 
 fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name)
@@ -35,6 +36,12 @@ pub fn grok_client_version() -> String {
 /// Cursor AgentService endpoint.
 pub fn cursor_base_url() -> String {
     non_empty_env("CCP_CURSOR_BASE_URL").unwrap_or_else(|| DEFAULT_CURSOR_BASE_URL.to_string())
+}
+
+/// Cursor OAuth refresh endpoint. Agent Run uses a separate, HTTP/2-only host.
+pub fn cursor_auth_base_url() -> String {
+    non_empty_env("CCP_CURSOR_AUTH_BASE_URL")
+        .unwrap_or_else(|| DEFAULT_CURSOR_AUTH_BASE_URL.to_string())
 }
 
 /// Cursor CLI version used in upstream protocol headers.
