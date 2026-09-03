@@ -22,7 +22,6 @@ use crate::{
     project,
     provider::{ClaudeCodeAgentHeaders, RequestContext},
     registry::{Registry, normalize_incoming_model},
-    session::{self},
 };
 
 static PROCESS_STARTED_AT: LazyLock<String> = LazyLock::new(|| jiff::Timestamp::now().to_string());
@@ -260,7 +259,6 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         // provider can still see the compaction marker.
         stainless_helper: header_text_all(&headers, "x-stainless-helper"),
         session_id,
-        session_seq: None,
         provider: provider.name().to_string(),
         monitor: state.monitor.clone(),
         managed_cursor,
@@ -597,7 +595,6 @@ async fn dispatch_request(
         );
     }
     let request_guard = RequestMonitorGuard::new(state.monitor.clone(), req_id.clone());
-    let now = current_millis();
     let prepared_json = match read_json_request(req).await {
         Ok(prepared) => prepared,
         Err(response) => {
@@ -711,14 +708,6 @@ async fn dispatch_request(
         managed_cursor.as_ref(),
     );
 
-    if let Some(project) = project::name_from_request(
-        body.extra.get("system"),
-        body.messages.iter().rev().map(|message| &message.content),
-    ) && let Some(monitor) = state.monitor.as_ref()
-    {
-        monitor.project_resolved(&req_id, project);
-    }
-
     let model = match body.model.as_deref() {
         Some(model) => model,
         None => {
@@ -765,12 +754,6 @@ async fn dispatch_request(
 
     let normalized_model = normalize_incoming_model(model);
     body.model = Some(normalized_model.clone());
-    let session_state = if let Some(session_id) = session_id.as_deref() {
-        session::existing_session(Some(session_id), now)
-    } else {
-        None
-    };
-
     let provider = state.registry.provider_for_model(&normalized_model);
 
     let provider = match provider {
@@ -828,12 +811,7 @@ async fn dispatch_request(
         .ok()
         .flatten()
         .map(str::to_string);
-    let current =
-        session::record_session_request(session_id.as_deref(), session_state.as_ref(), now);
     if let Some(monitor) = state.monitor.as_ref() {
-        if let Some(current) = current.as_ref() {
-            monitor.session_sequence_resolved(&req_id, current.seq);
-        }
         monitor.provider_selected(&req_id, provider.name(), &normalized_model, effort);
         if provider.name() == "cursor" {
             monitor.client_type_resolved(
@@ -849,7 +827,6 @@ async fn dispatch_request(
         client_request_id: client_request_id.clone(),
         stainless_helper: header_text_all(&headers, "x-stainless-helper"),
         session_id,
-        session_seq: current.map(|s| s.seq),
         provider: provider.name().to_string(),
         monitor: state.monitor.clone(),
         managed_cursor,
@@ -1091,7 +1068,7 @@ fn start_request_monitor(
     managed_cursor: Option<&crate::provider::ManagedCursorContext>,
 ) {
     if let Some(monitor) = monitor {
-        monitor.request_started(req_id, session_id, None, endpoint);
+        monitor.request_started(req_id, session_id, endpoint);
         if let Some(context) = managed_cursor {
             monitor.managed_context_resolved(req_id, context);
         }
@@ -1409,14 +1386,6 @@ async fn fallback_handler(method: axum::http::Method, uri: axum::http::Uri) -> R
     json_error(StatusCode::NOT_FOUND, "not_found", format!("No route for {method} {}", uri.path()))
 }
 
-fn current_millis() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
 #[cfg(test)]
 mod tests {
     use std::{collections::HashSet, convert::Infallible, sync::Arc, time::Duration};
@@ -1441,12 +1410,11 @@ mod tests {
 
     #[tokio::test]
     async fn dropped_response_body_is_abandoned_not_failed() {
-        let monitor = MonitorHandle::new(10);
+        let (monitor, mut completions) = MonitorHandle::with_completion_channel();
         let request_id = "client-cancelled";
         monitor.request_started(
             request_id,
             Some("session-client-cancelled".to_string()),
-            None,
             EndpointKind::Messages,
         );
         let pending = futures_util::stream::pending::<Result<Bytes, Infallible>>();
@@ -1464,25 +1432,22 @@ mod tests {
         // to a retry, so this must not be rendered as an HTTP/API failure.
         drop(response);
 
-        let state = monitor.snapshot();
-        assert!(state.active.is_empty());
-        assert_eq!(state.recent.len(), 1);
-        assert_eq!(state.recent[0].status, RequestStatus::Abandoned);
-        assert_eq!(state.recent[0].http_status, None);
+        let completed = completions.try_recv().expect("abandoned request");
+        assert_eq!(completed.status, RequestStatus::Abandoned);
+        assert_eq!(completed.http_status, None);
         assert_eq!(
-            state.recent[0].error.as_deref(),
+            completed.error.as_deref(),
             Some("Client response stream disconnected before completion")
         );
     }
 
     #[tokio::test]
     async fn response_body_read_error_remains_failed_after_wrapper_drop() {
-        let monitor = MonitorHandle::new(10);
+        let (monitor, mut completions) = MonitorHandle::with_completion_channel();
         let request_id = "body-read-error";
         monitor.request_started(
             request_id,
             Some("session-body-read-error".to_string()),
-            None,
             EndpointKind::Messages,
         );
         let stream = futures_util::stream::iter([
@@ -1502,18 +1467,16 @@ mod tests {
             .await
             .expect_err("the injected body reset must reach the consumer");
 
-        let state = monitor.snapshot();
-        assert!(state.active.is_empty());
-        assert_eq!(state.recent.len(), 1);
-        assert_eq!(state.recent[0].status, RequestStatus::Failed);
-        assert_eq!(state.recent[0].http_status, Some(200));
+        let completed = completions.try_recv().expect("failed request");
+        assert_eq!(completed.status, RequestStatus::Failed);
+        assert_eq!(completed.http_status, Some(200));
         assert!(
-            state.recent[0]
+            completed
                 .error
                 .as_deref()
                 .is_some_and(|message| message.contains("upstream body reset")),
             "unexpected monitor error: {:?}; body error: {error}",
-            state.recent[0].error
+            completed.error
         );
     }
 

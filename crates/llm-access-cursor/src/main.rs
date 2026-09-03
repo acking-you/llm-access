@@ -16,8 +16,9 @@ use llm_access_core::{
     },
 };
 use llm_access_cursor::{
+    AppState,
     config::{Cli, Command, ServeConfig},
-    journal_bridge, AppState,
+    journal_bridge,
 };
 use llm_access_cursor_protocol::monitor::MonitorHandle;
 use llm_access_store::postgres::PostgresControlRepository;
@@ -81,7 +82,7 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         }
     });
 
-    let (monitor, completions) = MonitorHandle::with_completion_channel(200);
+    let (monitor, completions) = MonitorHandle::with_completion_channel();
     tokio::spawn(journal_bridge::pump_completed_requests(completions, Arc::clone(&usage_journal)));
 
     let state = AppState {

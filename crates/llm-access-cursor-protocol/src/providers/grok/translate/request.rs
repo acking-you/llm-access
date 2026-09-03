@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 
-use serde::Serialize;
-use serde::ser::SerializeMap;
+use serde::{Serialize, ser::SerializeMap};
 use serde_json::Value;
 
 use crate::anthropic::schema::{Message, MessagesRequest};
@@ -35,16 +34,9 @@ pub struct GrokReasoning {
 #[serde(tag = "type")]
 pub enum GrokInputItem {
     #[serde(rename = "message")]
-    Message {
-        role: String,
-        content: Vec<GrokContentPart>,
-    },
+    Message { role: String, content: Vec<GrokContentPart> },
     #[serde(rename = "function_call")]
-    FunctionCall {
-        call_id: String,
-        name: String,
-        arguments: String,
-    },
+    FunctionCall { call_id: String, name: String, arguments: String },
     #[serde(rename = "function_call_output")]
     FunctionCallOutput { call_id: String, output: String },
 }
@@ -68,7 +60,9 @@ impl GrokContentPart {
 impl Serialize for GrokContentPart {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::InputText { text } => {
+            Self::InputText {
+                text,
+            } => {
                 if let Some(url) = text.strip_prefix(INPUT_IMAGE_SENTINEL) {
                     let mut map = serializer.serialize_map(Some(2))?;
                     map.serialize_entry("type", "input_image")?;
@@ -80,13 +74,15 @@ impl Serialize for GrokContentPart {
                     map.serialize_entry("text", text)?;
                     map.end()
                 }
-            }
-            Self::OutputText { text } => {
+            },
+            Self::OutputText {
+                text,
+            } => {
                 let mut map = serializer.serialize_map(Some(2))?;
                 map.serialize_entry("type", "output_text")?;
                 map.serialize_entry("text", text)?;
                 map.end()
-            }
+            },
         }
     }
 }
@@ -172,12 +168,15 @@ pub fn translate_request(
     if hosted_web_search {
         append_guidance(
             &mut instructions,
-            "For general web searches, use the hosted web_search tool. Do not use shell commands, HTTP clients, or local tools to search the web.",
+            "For general web searches, use the hosted web_search tool. Do not use shell commands, \
+             HTTP clients, or local tools to search the web.",
         );
     }
     append_guidance(
         &mut instructions,
-        "For requests to search X or Twitter, use the hosted x_search tool. XSearch accepts a query and supports allowed_x_handles, excluded_x_handles, from_date, and to_date filters. Do not use Bash, curl, HTTP clients, or general web_search for X searches.",
+        "For requests to search X or Twitter, use the hosted x_search tool. XSearch accepts a \
+         query and supports allowed_x_handles, excluded_x_handles, from_date, and to_date \
+         filters. Do not use Bash, curl, HTTP clients, or general web_search for X searches.",
     );
     let tool_choice = if force_x_search || force_web_search {
         Some(GrokToolChoice::Required("required".into()))
@@ -260,10 +259,7 @@ pub fn grok_compaction_headers_from_value(value: Option<&Value>) -> Vec<(String,
     thresholds.sort_unstable();
     vec![
         ("x-compaction-at".into(), thresholds[0].to_string()),
-        (
-            "x-compactions-remaining".into(),
-            thresholds.len().to_string(),
-        ),
+        ("x-compactions-remaining".into(), thresholds.len().to_string()),
     ]
 }
 
@@ -317,15 +313,9 @@ fn requests_web_search(req: &MessagesRequest) -> bool {
     let Some(text) = latest_user_text(req) else {
         return false;
     };
-    [
-        "search online",
-        "search the web",
-        "web search",
-        "look up online",
-        "look up on the web",
-    ]
-    .iter()
-    .any(|phrase| text.contains(phrase))
+    ["search online", "search the web", "web search", "look up online", "look up on the web"]
+        .iter()
+        .any(|phrase| text.contains(phrase))
 }
 
 fn reject_unknown_top_level(req: &MessagesRequest) -> anyhow::Result<()> {
@@ -374,7 +364,7 @@ fn parse_system(value: Option<&Value>) -> anyhow::Result<Option<String>> {
                 text.push_str(part);
             }
             Ok(Some(text))
-        }
+        },
         _ => anyhow::bail!("system must be text"),
     }
 }
@@ -391,14 +381,8 @@ fn parse_tools(value: Option<&Value>) -> anyhow::Result<Option<Vec<GrokTool>>> {
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("tool must be an object"))?;
         for key in obj.keys() {
-            if ![
-                "name",
-                "description",
-                "input_schema",
-                "cache_control",
-                "eager_input_streaming",
-            ]
-            .contains(&key.as_str())
+            if !["name", "description", "input_schema", "cache_control", "eager_input_streaming"]
+                .contains(&key.as_str())
             {
                 anyhow::bail!("unsupported tool field: {key}");
             }
@@ -420,11 +404,11 @@ fn parse_tools(value: Option<&Value>) -> anyhow::Result<Option<Vec<GrokTool>>> {
         if !names.insert(name.to_string()) {
             anyhow::bail!("duplicate tool name");
         }
-        if name == "WebSearch" {
+        if matches!(name, "WebSearch" | "web_search") {
             out.push(GrokTool::hosted("web_search"));
             continue;
         }
-        if name == "XSearch" {
+        if matches!(name, "XSearch" | "x_search") {
             out.push(GrokTool::hosted("x_search"));
             continue;
         }
@@ -474,7 +458,7 @@ fn parse_tool_choice(
                 r#type: "function".into(),
                 name: name.into(),
             }))
-        }
+        },
         _ => anyhow::bail!("unsupported tool_choice"),
     }
 }
@@ -502,11 +486,11 @@ fn parse_message(
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("content block type is invalid"))?;
         match (message.role.as_str(), typ) {
-            (_, "thinking") | (_, "redacted_thinking") => {}
+            (_, "thinking") | (_, "redacted_thinking") => {},
             (_, "image") => {
                 let image_url = image_url_from_block(object)?;
                 content.push(GrokContentPart::input_image(image_url));
-            }
+            },
             (_, "text") => {
                 if object
                     .keys()
@@ -520,19 +504,23 @@ fn parse_message(
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("text block is invalid"))?;
                 content.push(if message.role == "assistant" {
-                    GrokContentPart::OutputText { text: text.into() }
+                    GrokContentPart::OutputText {
+                        text: text.into(),
+                    }
                 } else {
-                    GrokContentPart::InputText { text: text.into() }
+                    GrokContentPart::InputText {
+                        text: text.into(),
+                    }
                 });
-            }
+            },
             ("assistant", "server_tool_use") => {
                 let name = object.get("name").and_then(Value::as_str);
                 if !matches!(name, Some("web_search" | "x_search")) {
                     anyhow::bail!("unsupported server tool use");
                 }
-            }
+            },
             ("assistant", "web_search_tool_result" | "x_search_tool_result")
-            | ("user", "web_search_tool_result" | "x_search_tool_result") => {}
+            | ("user", "web_search_tool_result" | "x_search_tool_result") => {},
             ("assistant", "compaction") => {
                 if object
                     .keys()
@@ -557,7 +545,7 @@ fn parse_message(
                         text: summary.to_string(),
                     }],
                 });
-            }
+            },
             ("assistant", "tool_use") => {
                 if object.keys().any(|key| {
                     !["type", "id", "name", "input", "cache_control"].contains(&key.as_str())
@@ -588,17 +576,11 @@ fn parse_message(
                     name: name.into(),
                     arguments: serde_json::to_string(input)?,
                 });
-            }
+            },
             ("user", "tool_result") => {
                 if object.keys().any(|key| {
-                    ![
-                        "type",
-                        "tool_use_id",
-                        "content",
-                        "is_error",
-                        "cache_control",
-                    ]
-                    .contains(&key.as_str())
+                    !["type", "tool_use_id", "content", "is_error", "cache_control"]
+                        .contains(&key.as_str())
                 }) {
                     anyhow::bail!("unsupported tool_result field");
                 }
@@ -655,14 +637,14 @@ fn parse_message(
                             );
                         }
                         texts.join("")
-                    }
+                    },
                     _ => anyhow::bail!("tool result supports text only"),
                 };
                 out.push(GrokInputItem::FunctionCallOutput {
                     call_id: id.into(),
                     output,
                 });
-            }
+            },
             _ => anyhow::bail!("unsupported content block: {typ}"),
         }
     }
@@ -772,29 +754,29 @@ mod tests {
     }
     #[test]
     fn grok_translation_maps_claude_web_search_to_hosted_web_search() {
-        let request: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model":"grok-4.5",
-            "messages":[{"role":"user","content":"search online for the project"}],
-            "tools":[{
-                "name":"WebSearch",
-                "description":"Search the web",
-                "input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}
-            }]
-        }))
-        .unwrap();
-        let translated =
-            serde_json::to_value(translate_request(&request, "grok-4.5".into()).unwrap()).unwrap();
-        assert_eq!(
-            translated["tools"],
-            serde_json::json!([{"type":"web_search"}])
-        );
-        assert!(
-            translated["instructions"]
-                .as_str()
-                .unwrap()
-                .contains("use the hosted web_search tool")
-        );
-        assert_eq!(translated["tool_choice"], "required");
+        for name in ["WebSearch", "web_search"] {
+            let request: MessagesRequest = serde_json::from_value(serde_json::json!({
+                "model":"grok-4.5",
+                "messages":[{"role":"user","content":"search online for the project"}],
+                "tools":[{
+                    "name":name,
+                    "description":"Search the web",
+                    "input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}
+                }]
+            }))
+            .unwrap();
+            let translated =
+                serde_json::to_value(translate_request(&request, "grok-4.5".into()).unwrap())
+                    .unwrap();
+            assert_eq!(translated["tools"], serde_json::json!([{"type":"web_search"}]), "{name}");
+            assert!(
+                translated["instructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains("use the hosted web_search tool")
+            );
+            assert_eq!(translated["tool_choice"], "required");
+        }
     }
 
     #[test]
@@ -810,10 +792,7 @@ mod tests {
         .unwrap();
         let translated =
             serde_json::to_value(translate_request(&request, "grok-4.5".into()).unwrap()).unwrap();
-        assert_eq!(
-            translated["tools"],
-            serde_json::json!([{"type":"x_search"}])
-        );
+        assert_eq!(translated["tools"], serde_json::json!([{"type":"x_search"}]));
         assert_eq!(translated["tool_choice"], "required");
         assert!(!translated.to_string().contains("\"name\":\"Bash\""));
     }
@@ -842,10 +821,7 @@ mod tests {
         .unwrap();
         let translated =
             serde_json::to_value(translate_request(&request, "grok-4.5".into()).unwrap()).unwrap();
-        assert_eq!(
-            translated["tools"],
-            serde_json::json!([{"type":"x_search"}])
-        );
+        assert_eq!(translated["tools"], serde_json::json!([{"type":"x_search"}]));
         assert_eq!(translated["tool_choice"], "required");
     }
 
@@ -859,13 +835,10 @@ mod tests {
         .unwrap();
         let translated = translate_request(&request, "grok-composer-2.5-fast".into()).unwrap();
         assert_eq!(translated.input.len(), 1);
-        assert_eq!(
-            grok_compaction_headers(&request),
-            vec![
-                ("x-compaction-at".into(), "100000".into()),
-                ("x-compactions-remaining".into(), "1".into())
-            ]
-        );
+        assert_eq!(grok_compaction_headers(&request), vec![
+            ("x-compaction-at".into(), "100000".into()),
+            ("x-compactions-remaining".into(), "1".into())
+        ]);
     }
 
     #[test]
@@ -878,13 +851,10 @@ mod tests {
                 {"type":"clear_tool_uses_20250919", "trigger":{"type":"input_tokens","value":300}}
             ]
         });
-        assert_eq!(
-            grok_compaction_headers_from_value(Some(&value)),
-            vec![
-                ("x-compaction-at".into(), "300".into()),
-                ("x-compactions-remaining".into(), "1".into())
-            ]
-        );
+        assert_eq!(grok_compaction_headers_from_value(Some(&value)), vec![
+            ("x-compaction-at".into(), "300".into()),
+            ("x-compactions-remaining".into(), "1".into())
+        ]);
         assert!(
             grok_compaction_headers_from_value(Some(&serde_json::json!({
                 "edits": true
@@ -1061,10 +1031,7 @@ mod tests {
             serde_json::to_value(translate_request(&request, "grok-4.5".into()).unwrap()).unwrap();
         assert_eq!(translated["input"][0]["content"][0]["type"], "input_text");
         assert_eq!(translated["input"][0]["content"][1]["type"], "input_image");
-        assert_eq!(
-            translated["input"][0]["content"][1]["image_url"],
-            "https://example.com/a.png"
-        );
+        assert_eq!(translated["input"][0]["content"][1]["image_url"], "https://example.com/a.png");
         assert!(!translated.to_string().contains("ccp:input_image:"));
     }
 

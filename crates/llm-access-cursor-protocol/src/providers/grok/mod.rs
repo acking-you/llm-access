@@ -182,7 +182,6 @@ impl GrokProvider {
         }
         if let Some(monitor) = &ctx.monitor {
             monitor.model_resolved(&ctx.req_id, &model);
-            monitor.upstream_started(&ctx.req_id);
         }
         let mut extra_headers = grok_passthrough_request_headers(inbound_headers);
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
@@ -239,7 +238,6 @@ impl Provider for GrokProvider {
         };
         if let Some(monitor) = &ctx.monitor {
             monitor.model_resolved(&ctx.req_id, &resolved);
-            monitor.upstream_started(&ctx.req_id);
         }
         let compaction_headers = translate::request::grok_compaction_headers(&body);
         let translated = match serde_json::to_vec(&translated) {
@@ -571,11 +569,6 @@ where
                     return None;
                 },
             };
-            if self.bytes == 0
-                && let Some(monitor) = self.monitor.as_ref()
-            {
-                monitor.generation_started(&self.req_id);
-            }
             self.bytes = self.bytes.saturating_add(chunk.len() as u64);
             self.chunks = self.chunks.saturating_add(1);
             if let Some(monitor) = self.monitor.as_ref() {
@@ -766,10 +759,9 @@ mod tests {
 
     #[tokio::test]
     async fn streaming_usage_updates_completed_monitor_request() {
-        let monitor = MonitorHandle::new(10);
-        monitor.request_started("req_1", Some("session_1".into()), Some(1), EndpointKind::Messages);
+        let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+        monitor.request_started("req_1", Some("session_1".into()), EndpointKind::Messages);
         monitor.provider_selected("req_1", "grok", "grok-4.5", None);
-        monitor.request_completed("req_1", 200, None, None);
 
         let upstream = futures_util::stream::iter(vec![Ok(Bytes::from_static(
             b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.output_text.done\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n\n",
@@ -782,13 +774,8 @@ mod tests {
             "req_1".into(),
         );
         let _ = response.into_body().collect().await.unwrap();
-
-        let snapshot = monitor.snapshot();
-        let request = snapshot
-            .recent
-            .iter()
-            .find(|request| request.request_id == "req_1")
-            .unwrap();
+        monitor.request_completed("req_1", 200, None, None);
+        let request = completions.try_recv().expect("completed request");
         assert_eq!(request.input_tokens, Some(12));
         assert_eq!(request.output_tokens, Some(3));
         assert!(request.streamed_bytes > 0);

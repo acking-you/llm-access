@@ -11,7 +11,6 @@ use tokio::sync::mpsc;
 use crate::{
     config,
     logging::create_logger,
-    paths,
     providers::cursor::{
         connect::{
             ConnectFrame, ConnectFrameDecoder, FLAG_END, FLAG_GZIP,
@@ -985,11 +984,6 @@ impl CursorHttpClient {
             ),
             &body_bytes,
         );
-        if std::env::var_os("CCP_CURSOR_DEBUG").is_some() && !body_bytes.is_empty() {
-            let dump = paths::state_dir().join("cursor-last-body.bin");
-            let _ = std::fs::write(&dump, &body_bytes);
-        }
-
         // Only accept a dropped stream when Cursor actually finished the turn.
         // Useful tokens without turn_ended / Connect END are an error — otherwise
         // Claude Code sees a successful end_turn and stops retrying.

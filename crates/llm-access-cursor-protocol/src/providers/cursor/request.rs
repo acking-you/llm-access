@@ -1,6 +1,7 @@
-use crate::anthropic::schema::{Message, MessagesRequest};
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
+
+use crate::anthropic::schema::{Message, MessagesRequest};
 
 /// A selected image extracted from the request content blocks.
 #[derive(Debug, Clone)]
@@ -21,7 +22,8 @@ pub struct CursorPromptOptions {
     /// the actual `RunRequest.mcp_tools` catalog; they are not duplicated in
     /// the text prompt.
     pub omit_tools: bool,
-    /// Only the latest user turn (used when ConversationState checkpoint exists).
+    /// Only the latest user turn (used when ConversationState checkpoint
+    /// exists).
     pub delta_only: bool,
 }
 
@@ -29,8 +31,9 @@ pub struct CursorPromptOptions {
 ///
 /// ## System on Cursor / Fable
 /// - Field 8 `custom_system_prompt` is **team-only** (else 502).
-/// - Embedding Claude Code's full system into `UserMessage` makes Fable treat it as
-///   **prompt injection** and waste turns (live 2026-07). Default: **do not embed**.
+/// - Embedding Claude Code's full system into `UserMessage` makes Fable treat
+///   it as **prompt injection** and waste turns (live 2026-07). Default: **do
+///   not embed**.
 /// - Anthropic top-level `system` is **not** sent to Cursor unless an env
 ///   opt-in is set (Fable treats a pasted system as prompt injection).
 /// - CLAUDE.md / rules / skills that Claude Code injects as user
@@ -39,8 +42,8 @@ pub struct CursorPromptOptions {
 /// - Agent tools still work via Anthropic tool schemas + native tool bridge.
 /// - Claude-local tools (`Workflow`, `Skill`, MCP names) stay advertised as
 ///   `RunRequest.mcp_tools`. When that field is populated, the XML `<tools>`
-///   dump does not duplicate those callable definitions; the Cursor catalog
-///   is the single source of truth for their names and schemas.
+///   dump does not duplicate those callable definitions; the Cursor catalog is
+///   the single source of truth for their names and schemas.
 /// - Anthropic `thinking` / `max_tokens` / `tool_choice` are **not** mapped
 ///   onto AgentRunRequest (no such proto fields; see proto.rs). Catalog
 ///   thinking/effort already go on `RequestedModel.parameters` via model.rs.
@@ -56,7 +59,8 @@ pub struct CursorPromptParts {
     pub custom_system_prompt: Option<String>,
     /// Conversation (+ optional system prefix + tools).
     pub user_text: String,
-    /// CLI RequestContext helper (cwd / git) for the exec reply path. Empty when unknown.
+    /// CLI RequestContext helper (cwd / git) for the exec reply path. Empty
+    /// when unknown.
     pub request_context: super::proto::RequestContext,
 }
 
@@ -91,10 +95,11 @@ const SYSTEM_CLOSE: &str = "===== END_CLAUDE_CODE_SYSTEM =====";
 /// native exec). Omitting these from the prompt dump avoids tens–hundreds of k
 /// tokens of duplicate schema.
 ///
-/// grok-build wire names (`read_file`, `web_search`, `web_fetch`, `write`,
-/// `list_dir`, `run_terminal_command`, …) must **not** be listed here. If they
+/// grok-build wire names (`read_file`, `write`, `list_dir`,
+/// `run_terminal_command`, …) must **not** be listed here. If they
 /// are treated as native, `omit_tools` hides them and XML `<tool_use>` recovery
-/// leaves them as text — the model then keeps calling Cursor Shell/Read/WebSearch.
+/// leaves them as text. WebSearch/WebFetch are the deliberate exception: both
+/// downstream spellings resolve to Cursor's hosted tools and stay upstream.
 const CURSOR_NATIVE_TOOL_NAMES: &[&str] = &[
     "Bash",
     "Shell",
@@ -119,7 +124,9 @@ const CURSOR_NATIVE_TOOL_NAMES: &[&str] = &[
     "Delete",
     "Ls",
     "WebSearch",
+    "web_search",
     "WebFetch",
+    "web_fetch",
     "Fetch",
     "TodoWrite",
     "TodoRead",
@@ -241,19 +248,11 @@ pub(crate) fn is_claude_client_only_tool_name(name: &str) -> bool {
 /// explicit so a foreign MCP tool cannot become a local editor by fuzzy
 /// matching.
 pub(crate) fn is_text_editor_tool_name(name: &str) -> bool {
-    let leaf = if is_claude_local_mcp_spelling(name) {
-        strip_mcp_provider_prefix(name)
-    } else {
-        name
-    };
-    [
-        "str_replace_based_edit_tool",
-        "str_replace_editor",
-        "StrReplace",
-        "StrReplaceTool",
-    ]
-    .iter()
-    .any(|candidate| candidate.eq_ignore_ascii_case(leaf))
+    let leaf =
+        if is_claude_local_mcp_spelling(name) { strip_mcp_provider_prefix(name) } else { name };
+    ["str_replace_based_edit_tool", "str_replace_editor", "StrReplace", "StrReplaceTool"]
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(leaf))
 }
 
 /// Pick the most capable text-editor spelling from an advertised tool set.
@@ -267,12 +266,8 @@ pub(crate) fn is_text_editor_tool_name(name: &str) -> bool {
 pub(crate) fn preferred_text_editor_name(
     allowed: &std::collections::BTreeSet<String>,
 ) -> Option<String> {
-    const PREFERRED: &[&str] = &[
-        "str_replace_based_edit_tool",
-        "StrReplace",
-        "StrReplaceTool",
-        "str_replace_editor",
-    ];
+    const PREFERRED: &[&str] =
+        &["str_replace_based_edit_tool", "StrReplace", "StrReplaceTool", "str_replace_editor"];
     // Prefer an exact/bare spelling first.  This is what Claude Code sends in
     // its `tools` array and avoids needlessly exposing the synthetic provider
     // prefix in the downstream `tool_use.name`.
@@ -311,13 +306,7 @@ pub(crate) fn claude_tool_aliases(name: &str) -> &'static [&'static str] {
     const GROUPS: &[&[&str]] = &[
         &["Agent", "Task"],
         &["TaskStop", "KillShell", "KillBash"],
-        &[
-            "TaskOutput",
-            "AgentOutputTool",
-            "BashOutputTool",
-            "AgentOutput",
-            "BashOutput",
-        ],
+        &["TaskOutput", "AgentOutputTool", "BashOutputTool", "AgentOutput", "BashOutput"],
         &["ListAgents", "ListPeers"],
         &["SendUserMessage", "Brief"],
         &["ListMcpResourcesTool", "ListMcpResources"],
@@ -387,8 +376,6 @@ const GROK_BUILD_CLIENT_TOOL_NAMES: &[&str] = &[
     "search_replace",
     "write",
     "grep",
-    "web_search",
-    "web_fetch",
     "ask_user_question",
     "enter_plan_mode",
     "exit_plan_mode",
@@ -639,8 +626,6 @@ fn grok_client_tool_uses_native_remap(name: &str) -> bool {
             | "todo_write"
             | "write"
             | "grep"
-            | "web_search"
-            | "web_fetch"
             | "ask_user_question"
             | "enter_plan_mode"
             | "exit_plan_mode"
@@ -836,16 +821,17 @@ pub fn claude_local_mcp_tools(req: &MessagesRequest) -> Option<super::proto::Mcp
                 .take(16_384)
                 .collect::<String>();
             if is_text_editor_tool_name(&name) && description.trim().is_empty() {
-                description = "Client-side text editor. Use command=view, create, str_replace, or insert with the documented path fields.".into();
+                description = "Client-side text editor. Use command=view, create, str_replace, or \
+                               insert with the documented path fields."
+                    .into();
             }
             let wire_name = cursor_mcp_wire_name(&name);
-            let input_schema = if is_text_editor_tool_name(&name)
-                && tool.get("input_schema").is_none()
-            {
-                text_editor_mcp_schema_value()
-            } else {
-                mcp_input_schema_value(tool)
-            };
+            let input_schema =
+                if is_text_editor_tool_name(&name) && tool.get("input_schema").is_none() {
+                    text_editor_mcp_schema_value()
+                } else {
+                    mcp_input_schema_value(tool)
+                };
             Some(super::proto::McpTool {
                 tool_name: wire_name.clone(),
                 provider_identifier: CLAUDE_LOCAL_MCP_PROVIDER.to_string(),
@@ -866,7 +852,9 @@ pub fn claude_local_mcp_tools(req: &MessagesRequest) -> Option<super::proto::Mcp
     if mapped.is_empty() {
         None
     } else {
-        Some(super::proto::McpTools { tools: mapped })
+        Some(super::proto::McpTools {
+            tools: mapped,
+        })
     }
 }
 
@@ -879,7 +867,9 @@ fn json_to_prost_struct(value: &serde_json::Value) -> Option<prost_types::Struct
     for (key, val) in map {
         fields.insert(key.clone(), json_to_prost_value(val));
     }
-    Some(prost_types::Struct { fields })
+    Some(prost_types::Struct {
+        fields,
+    })
 }
 
 fn json_to_prost_value(value: &serde_json::Value) -> prost_types::Value {
@@ -897,18 +887,18 @@ fn json_to_prost_value(value: &serde_json::Value) -> prost_types::Value {
             for (k, v) in map {
                 fields.insert(k.clone(), json_to_prost_value(v));
             }
-            Kind::StructValue(prost_types::Struct { fields })
-        }
+            Kind::StructValue(prost_types::Struct {
+                fields,
+            })
+        },
     };
-    prost_types::Value { kind: Some(kind) }
+    prost_types::Value {
+        kind: Some(kind),
+    }
 }
 
-const BRANCH_PREFIXES: [&str; 4] = [
-    "git branch --show-current:",
-    "Current branch:",
-    "Active branch:",
-    "Branch:",
-];
+const BRANCH_PREFIXES: [&str; 4] =
+    ["git branch --show-current:", "Current branch:", "Active branch:", "Branch:"];
 
 /// True when RequestContext carries cwd and/or git identity (not an empty {}).
 pub fn request_context_is_populated(ctx: &super::proto::RequestContext) -> bool {
@@ -919,7 +909,8 @@ pub fn request_context_is_populated(ctx: &super::proto::RequestContext) -> bool 
     }) || ctx.git_repos.iter().any(|repo| !repo.path.is_empty())
 }
 
-/// Build CLI `RequestContext` from Claude system / `<system-reminder>` (cwd, git).
+/// Build CLI `RequestContext` from Claude system / `<system-reminder>` (cwd,
+/// git).
 ///
 /// For the exec reply (`request_context_result`), not RunRequest. Does **not**
 /// copy the Claude system prompt into Cursor system, rules, or agent_skills.
@@ -931,7 +922,8 @@ pub fn cursor_request_context(req: &MessagesRequest) -> super::proto::RequestCon
     request_context_from_cwd(cwd.as_deref(), branch_hint.as_deref())
 }
 
-/// Best-effort parse when only UserMessage text is available (no Anthropic system).
+/// Best-effort parse when only UserMessage text is available (no Anthropic
+/// system).
 pub fn cursor_request_context_from_text(text: &str) -> super::proto::RequestContext {
     let cwd = crate::project::cwd_from_system(Some(&serde_json::Value::String(text.to_string())));
     let branch_hint = branch_from_text(text);
@@ -1084,7 +1076,8 @@ pub fn render_cursor_prompt_parts_with(
     let custom_system_prompt = if use_custom_system_prompt_field() {
         system.clone()
     } else {
-        // Default: omit Claude system from Cursor payload (avoids Fable injection loops).
+        // Default: omit Claude system from Cursor payload (avoids Fable injection
+        // loops).
         if !opts.delta_only
             && embed_system_in_user()
             && let Some(ref sys) = system
@@ -1162,7 +1155,8 @@ pub fn render_cursor_prompt_parts_with(
     }
 }
 
-/// Latest user text that is not solely *older* tool_result blocks (new Claude turn).
+/// Latest user text that is not solely *older* tool_result blocks (new Claude
+/// turn).
 ///
 /// Native exec results belong on the live BiDi stream, so historical
 /// tool_result-only messages are skipped when a newer user turn exists.
@@ -1175,11 +1169,7 @@ fn render_latest_user_delta(req: &MessagesRequest) -> Option<String> {
         .map(|content| scrub_injection_noise("user", &content))
         .filter(|content| !content.trim().is_empty())
         .collect::<Vec<_>>();
-    if rendered.is_empty() {
-        None
-    } else {
-        Some(rendered.join("\n\n"))
-    }
+    if rendered.is_empty() { None } else { Some(rendered.join("\n\n")) }
 }
 
 fn content_is_only_tool_results(message: &Message) -> bool {
@@ -1189,7 +1179,7 @@ fn content_is_only_tool_results(message: &Message) -> bool {
                 && blocks
                     .iter()
                     .all(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
-        }
+        },
         _ => false,
     }
 }
@@ -1213,7 +1203,7 @@ fn is_standalone_system_reminder(message: &Message) -> bool {
                 .filter_map(|block| block.get("text").and_then(|value| value.as_str()))
                 .collect::<String>();
             wrapped(&text)
-        }
+        },
         _ => false,
     }
 }
@@ -1290,7 +1280,7 @@ fn collect_text_for_compaction(value: &serde_json::Value, out: &mut String) {
                 collect_text_for_compaction(value, out);
                 out.push('\n');
             }
-        }
+        },
         serde_json::Value::Object(object) => {
             // Anthropic text blocks are the normal shape.  Accept nested
             // `content` wrappers as well because a few Claude Code releases
@@ -1301,8 +1291,8 @@ fn collect_text_for_compaction(value: &serde_json::Value, out: &mut String) {
             if let Some(content) = object.get("content") {
                 collect_text_for_compaction(content, out);
             }
-        }
-        _ => {}
+        },
+        _ => {},
     }
 }
 
@@ -1395,7 +1385,8 @@ pub(crate) fn request_has_orphaned_native_live_results(req: &MessagesRequest) ->
 /// Free-slot policy for generation-tagged native tool_results.
 /// Those ids belong to a dead Run (serve restart, cancel, conversation reset).
 /// Starting a fresh Cursor Run that replays Anthropic history is the recovery
-/// path; 409 makes grok-build / Claude Code retry the same dead payload forever.
+/// path; 409 makes grok-build / Claude Code retry the same dead payload
+/// forever.
 pub(crate) fn reject_orphaned_native_results_when_live_slot_is_free(req: &MessagesRequest) -> bool {
     let _ = request_has_orphaned_native_live_results(req);
     false
@@ -1458,7 +1449,8 @@ fn paragraph_is_injection_defense(para: &str) -> bool {
         || (p.contains("Cursor assistant") && (p.contains("Claude Code") || p.contains("identity")))
 }
 
-/// Full flat text (system + conversation + tools) for token estimates / legacy callers.
+/// Full flat text (system + conversation + tools) for token estimates / legacy
+/// callers.
 pub fn render_cursor_prompt(req: &MessagesRequest) -> String {
     let parts = render_cursor_prompt_parts(req);
     match parts.custom_system_prompt {
@@ -1510,7 +1502,7 @@ fn render_tools_block(req: &MessagesRequest, mode: ToolDumpMode) -> Option<Strin
                             .as_ref()
                             .is_some_and(|names| names.contains_key(name))
                         || (grok_build_request && grok_client_tool_uses_native_remap(name))
-                }
+                },
                 // MCP tools are already registered with full schemas in the
                 // composed Cursor catalog. Do not duplicate them in text;
                 // non-MCP client names are not callable and must not leak in.
@@ -1522,7 +1514,7 @@ fn render_tools_block(req: &MessagesRequest, mode: ToolDumpMode) -> Option<Strin
                     } else {
                         !local
                     }
-                }
+                },
                 ToolDumpMode::ClaudeLocalOnly => {
                     local
                         && if grok_build_request {
@@ -1536,7 +1528,7 @@ fn render_tools_block(req: &MessagesRequest, mode: ToolDumpMode) -> Option<Strin
                                 .as_ref()
                                 .is_some_and(|names| names.contains_key(name))
                         }
-                }
+                },
                 // MCP-backed Claude tools are already callable from the
                 // Cursor catalog. Grok's incompatible client aliases remain
                 // text-visible so its exact wire names can be recovered.
@@ -1548,7 +1540,7 @@ fn render_tools_block(req: &MessagesRequest, mode: ToolDumpMode) -> Option<Strin
                     } else {
                         false
                     }
-                }
+                },
             };
             if !include {
                 return None;
@@ -1602,7 +1594,7 @@ fn render_tools_block(req: &MessagesRequest, mode: ToolDumpMode) -> Option<Strin
             } else {
                 String::new()
             }
-        }
+        },
         ToolDumpMode::ClaudeLocalOnly => String::new(),
     };
     // Claude Code's native Write may be used for both existing and new files.
@@ -1649,11 +1641,13 @@ fn write_tool_hint(tools: &[serde_json::Value]) -> String {
     };
     if reads.is_empty() {
         format!(
-            "For an existing file, read it before calling {write_label}; a new file may be created directly with {write_label}.\n"
+            "For an existing file, read it before calling {write_label}; a new file may be \
+             created directly with {write_label}.\n"
         )
     } else {
         format!(
-            "For an existing file, call {read_label} first and then {write_label}; a new file may be created directly with {write_label}.\n"
+            "For an existing file, call {read_label} first and then {write_label}; a new file may \
+             be created directly with {write_label}.\n"
         )
     }
 }
@@ -1713,8 +1707,6 @@ fn tools_dump_preface(req: &MessagesRequest, mcp_catalog: bool) -> String {
             "write",
             "search_replace",
             "todo_write",
-            "web_search",
-            "web_fetch",
             "ask_user_question",
             "enter_plan_mode",
             "exit_plan_mode",
@@ -1743,10 +1735,13 @@ fn tools_dump_preface(req: &MessagesRequest, mcp_catalog: bool) -> String {
             }
         }
         if names.is_empty() {
-            "Use only the exact tool names advertised by this request; lifecycle tools stay under their registered catalog names.\n".to_string()
+            "Use only the exact tool names advertised by this request; lifecycle tools stay under \
+             their registered catalog names.\n"
+                .to_string()
         } else {
             format!(
-                "Call {} by those exact names; lifecycle tools stay under their registered catalog names.\n",
+                "Call {} by those exact names; lifecycle tools stay under their registered \
+                 catalog names.\n",
                 names.join(", ")
             )
         }
@@ -1763,9 +1758,9 @@ fn tools_dump_preface(req: &MessagesRequest, mcp_catalog: bool) -> String {
                 }
             }
         }
-        let mut text =
-            "Use only the exact tool names registered in the callable catalog; do not add a provider prefix."
-                .to_string();
+        let mut text = "Use only the exact tool names registered in the callable catalog; do not \
+                        add a provider prefix."
+            .to_string();
         if !preferences.is_empty() {
             text.push_str(" Prefer the registered ");
             text.push_str(&preferences.join(" and "));
@@ -1774,7 +1769,9 @@ fn tools_dump_preface(req: &MessagesRequest, mcp_catalog: bool) -> String {
         text.push('\n');
         text
     } else {
-        "Use only the exact Claude Code client tool names advertised in this request; do not invent aliases.\n".to_string()
+        "Use only the exact Claude Code client tool names advertised in this request; do not \
+         invent aliases.\n"
+            .to_string()
     }
 }
 
@@ -1831,7 +1828,8 @@ fn cursor_selected_images_with_history(
     images
 }
 
-/// User messages after the last assistant message (the in-flight Anthropic turn).
+/// User messages after the last assistant message (the in-flight Anthropic
+/// turn).
 fn current_turn_user_messages(req: &MessagesRequest) -> Vec<&crate::anthropic::schema::Message> {
     let mut trailing: Vec<&crate::anthropic::schema::Message> = Vec::new();
     for message in req.messages.iter().rev() {
@@ -1896,7 +1894,7 @@ fn render_system(req: &MessagesRequest) -> Option<String> {
                 return None;
             }
             parts.join("\n\n")
-        }
+        },
         _ => return None,
     };
     if text.is_empty() {
@@ -1908,11 +1906,7 @@ fn render_system(req: &MessagesRequest) -> Option<String> {
 fn render_message_content(message: &crate::anthropic::schema::Message) -> Option<String> {
     let blocks = message_blocks(message);
     let rendered: Vec<String> = blocks.iter().filter_map(render_block).collect();
-    if rendered.is_empty() {
-        None
-    } else {
-        Some(rendered.join("\n\n"))
-    }
+    if rendered.is_empty() { None } else { Some(rendered.join("\n\n")) }
 }
 
 fn render_block(block: &serde_json::Value) -> Option<String> {
@@ -1935,7 +1929,7 @@ fn render_block(block: &serde_json::Value) -> Option<String> {
                 .and_then(|value| value.as_str())
                 .unwrap_or("");
             Some(format!("<compaction>\n{content}\n</compaction>"))
-        }
+        },
         "image" | "input_image" | "image_url" => {
             let (raw, hinted_mime) = image_candidate(block)?;
             if let Some((data, mime_type)) = normalize_image_data(raw, hinted_mime) {
@@ -1943,7 +1937,7 @@ fn render_block(block: &serde_json::Value) -> Option<String> {
             } else {
                 Some(format!("[image: {raw}]"))
             }
-        }
+        },
         "tool_use" => {
             let id = block.get("id").and_then(|i| i.as_str()).unwrap_or("");
             let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("");
@@ -1951,10 +1945,8 @@ fn render_block(block: &serde_json::Value) -> Option<String> {
                 .get("input")
                 .and_then(|i| serde_json::to_string(i).ok())
                 .unwrap_or_else(|| "{}".to_string());
-            Some(format!(
-                "<tool_use id=\"{id}\" name=\"{name}\">\n{input}\n</tool_use>"
-            ))
-        }
+            Some(format!("<tool_use id=\"{id}\" name=\"{name}\">\n{input}\n</tool_use>"))
+        },
         "tool_result" => {
             let tool_use_id = block
                 .get("tool_use_id")
@@ -1967,9 +1959,10 @@ fn render_block(block: &serde_json::Value) -> Option<String> {
             let error_attr = if is_error { " is_error=\"true\"" } else { "" };
             let content = render_tool_result_content(block);
             Some(format!(
-                "<tool_result tool_use_id=\"{tool_use_id}\"{error_attr}>\n{content}\n</tool_result>"
+                "<tool_result \
+                 tool_use_id=\"{tool_use_id}\"{error_attr}>\n{content}\n</tool_result>"
             ))
-        }
+        },
         "server_tool_use" => {
             let id = block.get("id").and_then(|i| i.as_str()).unwrap_or("");
             let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("");
@@ -1980,7 +1973,7 @@ fn render_block(block: &serde_json::Value) -> Option<String> {
             Some(format!(
                 "<server_tool_use id=\"{id}\" name=\"{name}\">\n{input}\n</server_tool_use>"
             ))
-        }
+        },
         "web_search_tool_result" => {
             let tool_use_id = block
                 .get("tool_use_id")
@@ -1991,16 +1984,17 @@ fn render_block(block: &serde_json::Value) -> Option<String> {
                 .and_then(|c| serde_json::to_string(c).ok())
                 .unwrap_or_else(|| "{}".to_string());
             Some(format!(
-                "<web_search_tool_result tool_use_id=\"{tool_use_id}\">\n{content}\n</web_search_tool_result>"
+                "<web_search_tool_result \
+                 tool_use_id=\"{tool_use_id}\">\n{content}\n</web_search_tool_result>"
             ))
-        }
+        },
         _ => {
             // Unsupported block type - render as text placeholder
             block
                 .get("text")
                 .and_then(|t| t.as_str())
                 .map(|s| s.to_string())
-        }
+        },
     }
 }
 
@@ -2010,7 +2004,7 @@ fn render_tool_result_content(block: &serde_json::Value) -> String {
         Some(serde_json::Value::Array(arr)) => arr.clone(),
         Some(serde_json::Value::Object(object)) if object.contains_key("type") => {
             vec![serde_json::Value::Object(object.clone())]
-        }
+        },
         _ => return String::new(),
     };
 
@@ -2039,11 +2033,11 @@ fn message_blocks(message: &crate::anthropic::schema::Message) -> Vec<serde_json
     match &message.content {
         serde_json::Value::String(s) => {
             vec![serde_json::json!({"type": "text", "text": s})]
-        }
+        },
         serde_json::Value::Array(arr) => arr.clone(),
         serde_json::Value::Object(object) if object.contains_key("type") => {
             vec![serde_json::Value::Object(object.clone())]
-        }
+        },
         _ => Vec::new(),
     }
 }
@@ -2071,7 +2065,7 @@ fn collect_image_blocks(block: &serde_json::Value, images: &mut Vec<CursorSelect
             Some(serde_json::Value::Array(arr)) => arr.clone(),
             Some(serde_json::Value::Object(object)) if object.contains_key("type") => {
                 vec![serde_json::Value::Object(object.clone())]
-            }
+            },
             _ => return,
         };
         for child in &content {
@@ -2119,7 +2113,7 @@ fn image_candidate(block: &serde_json::Value) -> Option<(&str, Option<&str>)> {
                 .get("data")
                 .and_then(|value| value.as_str())
                 .map(|data| (data, None))
-        }
+        },
         "input_image" | "image_url" => {
             // Newer Claude Code clients may preserve the Anthropic image
             // source shape under `input_image.source` instead of converting
@@ -2154,7 +2148,7 @@ fn image_candidate(block: &serde_json::Value) -> Option<(&str, Option<&str>)> {
                 .or_else(|| object.get("data"))
                 .and_then(|value| value.as_str())
                 .map(|value| (value, hinted))
-        }
+        },
         _ => None,
     }
 }
@@ -2175,10 +2169,7 @@ fn normalize_image_data(raw: &str, hinted_mime: Option<&str>) -> Option<(String,
         {
             return None;
         }
-        (
-            metadata.split(';').next().filter(|mime| !mime.is_empty()),
-            encoded,
-        )
+        (metadata.split(';').next().filter(|mime| !mime.is_empty()), encoded)
     } else {
         (None, raw)
     };
@@ -2188,10 +2179,7 @@ fn normalize_image_data(raw: &str, hinted_mime: Option<&str>) -> Option<(String,
         .collect();
     let bytes = decode_base64_flexible(&compact)?;
     let mime_type = normalize_mime_type(hinted_mime.or(uri_mime), &bytes);
-    Some((
-        base64::engine::general_purpose::STANDARD.encode(bytes),
-        mime_type,
-    ))
+    Some((base64::engine::general_purpose::STANDARD.encode(bytes), mime_type))
 }
 
 fn decode_base64_flexible(value: &str) -> Option<Vec<u8>> {
@@ -2234,22 +2222,21 @@ fn sniff_image_mime(data: &[u8]) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::BTreeSet, sync::Mutex};
+
     use super::*;
-    use std::collections::BTreeSet;
-    use std::sync::Mutex;
 
     /// Serialize tests that mutate process-wide CCP_CURSOR_* env flags.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn reactive_compact_prompt() -> &'static str {
-        "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n\
-         - Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n\
-         - You already have all the context you need in the conversation above.\n\
-         - Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n\
-         - Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\
-         Your task is to create a detailed summary of this conversation.\n\
-         Before providing your final summary, wrap your analysis in <analysis> tags.\n\
-         <summary>"
+        "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, \
+         Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need \
+         in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — \
+         you will fail the task.\n- Your entire response must be plain text: an <analysis> block \
+         followed by a <summary> block.\nYour task is to create a detailed summary of this \
+         conversation.\nBefore providing your final summary, wrap your analysis in <analysis> \
+         tags.\n<summary>"
     }
 
     #[test]
@@ -2312,7 +2299,8 @@ mod tests {
         for content in [
             "/compact",
             "Please run this prompt:\nCRITICAL: Respond with TEXT ONLY. Do NOT call any tools.",
-            "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of this conversation.",
+            "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a \
+             detailed summary of this conversation.",
         ] {
             let req: MessagesRequest = serde_json::from_value(serde_json::json!({
                 "model": "gemini-3.1-pro",
@@ -2342,10 +2330,7 @@ mod tests {
 
     #[test]
     fn normalize_grok_build_lifecycle_name_accepts_cursor_mcp_spellings() {
-        assert_eq!(
-            normalize_grok_build_lifecycle_name("spawn_subagent"),
-            Some("spawn_subagent")
-        );
+        assert_eq!(normalize_grok_build_lifecycle_name("spawn_subagent"), Some("spawn_subagent"));
         assert_eq!(
             normalize_grok_build_lifecycle_name("mcp_claude-local_spawn_subagent"),
             Some("spawn_subagent")
@@ -2366,55 +2351,25 @@ mod tests {
             normalize_grok_build_lifecycle_name("mcp_claude-local_kill_command_or_subagent"),
             Some("kill_command_or_subagent")
         );
-        assert_eq!(
-            normalize_grok_build_lifecycle_name("mcp_evil_spawn_subagent"),
-            None
-        );
-        assert_eq!(
-            normalize_grok_build_lifecycle_name("evil/spawn_subagent"),
-            None
-        );
-        assert_eq!(
-            normalize_grok_build_lifecycle_name("mcp__other__spawn_subagent"),
-            None
-        );
+        assert_eq!(normalize_grok_build_lifecycle_name("mcp_evil_spawn_subagent"), None);
+        assert_eq!(normalize_grok_build_lifecycle_name("evil/spawn_subagent"), None);
+        assert_eq!(normalize_grok_build_lifecycle_name("mcp__other__spawn_subagent"), None);
         assert_eq!(normalize_grok_build_lifecycle_name("Task"), None);
     }
 
     #[test]
     fn strip_mcp_provider_prefix_handles_slash_and_colon() {
-        assert_eq!(
-            strip_mcp_provider_prefix("claude-local/Workflow"),
-            "Workflow"
-        );
-        assert_eq!(
-            strip_mcp_provider_prefix("claude-local:Workflow"),
-            "Workflow"
-        );
+        assert_eq!(strip_mcp_provider_prefix("claude-local/Workflow"), "Workflow");
+        assert_eq!(strip_mcp_provider_prefix("claude-local:Workflow"), "Workflow");
         assert_eq!(strip_mcp_provider_prefix("Workflow"), "Workflow");
         assert_eq!(strip_mcp_provider_prefix("mcp__x__y"), "mcp__x__y");
         assert_eq!(strip_mcp_provider_prefix("plugin/search"), "search");
         assert_eq!(strip_mcp_provider_prefix("a/b/c"), "a/b/c");
-        assert_eq!(
-            strip_mcp_provider_prefix("mcp_claude-local_Workflow"),
-            "Workflow"
-        );
-        assert_eq!(
-            strip_mcp_provider_prefix("mcp__claude-local__Workflow"),
-            "Workflow"
-        );
-        assert_eq!(
-            strip_mcp_provider_prefix("mcp_claude-local_web_search"),
-            "web_search"
-        );
-        assert_eq!(
-            strip_mcp_provider_prefix("mcp_claude-local_spawn_subagent"),
-            "spawn_subagent"
-        );
-        assert_eq!(
-            strip_mcp_provider_prefix("mcp_evil_Workflow"),
-            "mcp_evil_Workflow"
-        );
+        assert_eq!(strip_mcp_provider_prefix("mcp_claude-local_Workflow"), "Workflow");
+        assert_eq!(strip_mcp_provider_prefix("mcp__claude-local__Workflow"), "Workflow");
+        assert_eq!(strip_mcp_provider_prefix("mcp_claude-local_web_search"), "web_search");
+        assert_eq!(strip_mcp_provider_prefix("mcp_claude-local_spawn_subagent"), "spawn_subagent");
+        assert_eq!(strip_mcp_provider_prefix("mcp_evil_Workflow"), "mcp_evil_Workflow");
     }
 
     #[test]
@@ -2452,7 +2407,7 @@ mod tests {
                     schema.fields.contains_key("properties"),
                     "Workflow JSON Schema properties must be advertised on mcp_tools"
                 );
-            }
+            },
             other => panic!("input_schema must be Value.struct_value, got {other:?}"),
         }
     }
@@ -2475,18 +2430,9 @@ mod tests {
         .unwrap();
         let mcp = claude_local_mcp_tools(&req).expect("cursorless builtins must be registered");
         let names: Vec<&str> = mcp.tools.iter().map(|tool| tool.name.as_str()).collect();
-        for required in [
-            "Edit",
-            "MultiEdit",
-            "NotebookEdit",
-            "EnterPlanMode",
-            "LSP",
-            "CronCreate",
-        ] {
-            assert!(
-                names.contains(&required),
-                "{required} missing from {names:?}"
-            );
+        for required in ["Edit", "MultiEdit", "NotebookEdit", "EnterPlanMode", "LSP", "CronCreate"]
+        {
+            assert!(names.contains(&required), "{required} missing from {names:?}");
         }
         assert!(!names.contains(&"Read"), "Cursor Read remains native");
         assert!(!is_cursor_native_tool_name("Edit"));
@@ -2560,10 +2506,7 @@ mod tests {
         let mcp = claude_local_mcp_tools(&req).expect("built-ins must be registered");
         let registered: BTreeSet<&str> = mcp.tools.iter().map(|tool| tool.name.as_str()).collect();
         for name in names {
-            assert!(
-                registered.contains(name),
-                "{name} missing from {registered:?}"
-            );
+            assert!(registered.contains(name), "{name} missing from {registered:?}");
             assert!(is_client_only_tool_name(name));
         }
 
@@ -2612,7 +2555,8 @@ mod tests {
         assert_eq!(
             names,
             vec!["Task", "Workflow"],
-            "Claude Code Task must be on MCP (gemini has no other subagent tool); AskUserQuestion has a native remap"
+            "Claude Code Task must be on MCP (gemini has no other subagent tool); AskUserQuestion \
+             has a native remap"
         );
     }
 
@@ -2644,10 +2588,7 @@ mod tests {
         let mcp = claude_local_mcp_tools(&req).expect("source aliases must be registered");
         let registered: BTreeSet<&str> = mcp.tools.iter().map(|tool| tool.name.as_str()).collect();
         for name in names {
-            assert!(
-                registered.contains(name),
-                "{name} missing from {registered:?}"
-            );
+            assert!(registered.contains(name), "{name} missing from {registered:?}");
         }
         assert!(is_claude_client_only_tool_name("runworkflow"));
         assert!(claude_tool_names_equivalent("Brief", "SendUserMessage"));
@@ -2683,10 +2624,7 @@ mod tests {
             "kill_command_or_subagent",
             "wait_commands_or_subagents",
         ] {
-            assert!(
-                names.contains(&required),
-                "{required} must stay on mcp_tools: {names:?}"
-            );
+            assert!(names.contains(&required), "{required} must stay on mcp_tools: {names:?}");
         }
         assert!(
             names.contains(&"search_replace"),
@@ -2698,14 +2636,8 @@ mod tests {
                 "{remapped} has a native remap and must stay off MCP: {names:?}"
             );
         }
-        assert!(
-            !names.contains(&"task"),
-            "lowercase task alias must stay off MCP: {names:?}"
-        );
-        assert!(
-            !names.contains(&"AskUserQuestion"),
-            "AskUserQuestion stays off MCP: {names:?}"
-        );
+        assert!(!names.contains(&"task"), "lowercase task alias must stay off MCP: {names:?}");
+        assert!(!names.contains(&"AskUserQuestion"), "AskUserQuestion stays off MCP: {names:?}");
     }
 
     #[test]
@@ -2753,13 +2685,10 @@ mod tests {
         .unwrap();
         let mcp = claude_local_mcp_tools(&req).expect("Workflow and public lobster tool remain");
         let names: Vec<&str> = mcp.tools.iter().map(|tool| tool.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![
-                "Workflow",
-                "mcp__plugin_lobster-channel_lobster-channel__lobster_reply"
-            ]
-        );
+        assert_eq!(names, vec![
+            "Workflow",
+            "mcp__plugin_lobster-channel_lobster-channel__lobster_reply"
+        ]);
         assert!(is_model_visible_tool_name("Workflow"));
         assert!(!is_model_visible_tool_name("TaskOutput"));
         assert!(!is_model_visible_tool_name(
@@ -2854,25 +2783,18 @@ mod tests {
             }]
         }))
         .unwrap();
-        let parts = render_cursor_prompt_parts_with(
-            &req,
-            CursorPromptOptions {
-                omit_tools: true,
-                delta_only: false,
-            },
-        );
+        let parts = render_cursor_prompt_parts_with(&req, CursorPromptOptions {
+            omit_tools: true,
+            delta_only: false,
+        });
         assert!(
             parts
                 .user_text
                 .contains("Call read_file by those exact names")
         );
-        for absent in [
-            "run_terminal_command",
-            "list_dir",
-            "web_search",
-            "web_fetch",
-            "enter_plan_mode",
-        ] {
+        for absent in
+            ["run_terminal_command", "list_dir", "web_search", "web_fetch", "enter_plan_mode"]
+        {
             assert!(
                 !parts.user_text.contains(absent),
                 "unadvertised grok name leaked into preface: {absent}; {}",
@@ -3009,13 +2931,10 @@ mod tests {
             assert!(catalog.tools.iter().any(|tool| tool.name == wire));
             assert_eq!(wire, cursor_mcp_wire_name(&original));
         }
-        let parts = render_cursor_prompt_parts_with(
-            &req,
-            CursorPromptOptions {
-                omit_tools: true,
-                delta_only: false,
-            },
-        );
+        let parts = render_cursor_prompt_parts_with(&req, CursorPromptOptions {
+            omit_tools: true,
+            delta_only: false,
+        });
         assert!(!parts.user_text.contains("<tools>"));
         assert!(!parts.user_text.contains(long_name));
     }
@@ -3042,13 +2961,10 @@ mod tests {
         let wire = cursor_mcp_wire_name(original);
         let mcp = claude_local_mcp_tools(&req).expect("long MCP tool is registered");
         assert_eq!(mcp.tools[0].name, wire);
-        let parts = render_cursor_prompt_parts_with(
-            &req,
-            CursorPromptOptions {
-                omit_tools: true,
-                delta_only: false,
-            },
-        );
+        let parts = render_cursor_prompt_parts_with(&req, CursorPromptOptions {
+            omit_tools: true,
+            delta_only: false,
+        });
         assert!(
             !parts.user_text.contains("<tools>"),
             "a registered long MCP tool must not be duplicated in prompt: {}",
@@ -3125,7 +3041,7 @@ mod tests {
         match tool.input_schema.as_ref().and_then(|v| v.kind.as_ref()) {
             Some(prost_types::value::Kind::StructValue(schema)) => {
                 assert!(schema.fields.contains_key("type"));
-            }
+            },
             other => panic!("expected Value.struct_value, got {other:?}"),
         }
     }
@@ -3149,13 +3065,10 @@ mod tests {
             ]
         }))
         .unwrap();
-        let parts = render_cursor_prompt_parts_with(
-            &req,
-            CursorPromptOptions {
-                omit_tools: true,
-                delta_only: false,
-            },
-        );
+        let parts = render_cursor_prompt_parts_with(&req, CursorPromptOptions {
+            omit_tools: true,
+            delta_only: false,
+        });
         assert!(parts.user_text.contains("hello"));
         assert!(
             claude_local_mcp_tools(&req).is_some(),
@@ -3197,13 +3110,10 @@ mod tests {
             }]
         }))
         .unwrap();
-        let parts = render_cursor_prompt_parts_with(
-            &req,
-            CursorPromptOptions {
-                omit_tools: true,
-                delta_only: true,
-            },
-        );
+        let parts = render_cursor_prompt_parts_with(&req, CursorPromptOptions {
+            omit_tools: true,
+            delta_only: true,
+        });
         assert!(parts.user_text.contains("read this"));
         assert!(!parts.user_text.contains("<tools>"));
         assert!(!parts.user_text.contains("Workflow"));
@@ -3229,13 +3139,10 @@ mod tests {
         }))
         .unwrap();
         assert!(claude_local_mcp_tools(&req).is_none());
-        let parts = render_cursor_prompt_parts_with(
-            &req,
-            CursorPromptOptions {
-                omit_tools: true,
-                delta_only: true,
-            },
-        );
+        let parts = render_cursor_prompt_parts_with(&req, CursorPromptOptions {
+            omit_tools: true,
+            delta_only: true,
+        });
         assert!(parts.user_text.contains("delegate this"));
         assert!(!parts.user_text.contains("<tools>"));
         assert!(!parts.user_text.contains("Agent"));
@@ -3260,13 +3167,10 @@ mod tests {
         }))
         .unwrap();
         assert!(claude_local_mcp_tools(&req).is_none());
-        let parts = render_cursor_prompt_parts_with(
-            &req,
-            CursorPromptOptions {
-                omit_tools: true,
-                delta_only: true,
-            },
-        );
+        let parts = render_cursor_prompt_parts_with(&req, CursorPromptOptions {
+            omit_tools: true,
+            delta_only: true,
+        });
         assert!(parts.user_text.contains("read_file"));
         assert!(
             parts
@@ -3291,13 +3195,10 @@ mod tests {
         }))
         .unwrap();
         assert!(claude_local_mcp_tools(&req).is_some());
-        let parts = render_cursor_prompt_parts_with(
-            &req,
-            CursorPromptOptions {
-                omit_tools: true,
-                delta_only: false,
-            },
-        );
+        let parts = render_cursor_prompt_parts_with(&req, CursorPromptOptions {
+            omit_tools: true,
+            delta_only: false,
+        });
         assert!(
             parts
                 .user_text
@@ -3322,7 +3223,7 @@ mod tests {
     }
 
     #[test]
-    fn grok_build_tool_dump_prefers_client_names_over_cursor_natives() {
+    fn grok_build_tool_dump_keeps_hosted_search_on_cursor() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             std::env::remove_var("CCP_CURSOR_FORCE_TOOLS_IN_PROMPT");
@@ -3339,13 +3240,10 @@ mod tests {
             ]
         }))
         .unwrap();
-        let parts = render_cursor_prompt_parts_with(
-            &req,
-            CursorPromptOptions {
-                omit_tools: true,
-                delta_only: false,
-            },
-        );
+        let parts = render_cursor_prompt_parts_with(&req, CursorPromptOptions {
+            omit_tools: true,
+            delta_only: false,
+        });
         assert!(
             parts.user_text.contains("run_terminal_command"),
             "grok shell name must stay visible: {}",
@@ -3357,8 +3255,8 @@ mod tests {
             parts.user_text
         );
         assert!(
-            parts.user_text.contains("web_search"),
-            "grok search name must stay visible so Fable does not only see Cursor WebSearch: {}",
+            !parts.user_text.contains("web_search"),
+            "web_search must use Cursor's hosted tool, not a client-local alias: {}",
             parts.user_text
         );
         assert!(
@@ -3368,7 +3266,8 @@ mod tests {
         );
         assert!(
             !parts.user_text.contains("\"name\":\"spawn_subagent\""),
-            "MCP lifecycle tools must stay in Cursor's callable catalog, not be duplicated in text: {}",
+            "MCP lifecycle tools must stay in Cursor's callable catalog, not be duplicated in \
+             text: {}",
             parts.user_text
         );
         assert!(
@@ -3378,15 +3277,9 @@ mod tests {
             "preface must list grok names without teaching a dual catalog: {}",
             parts.user_text
         );
-        for banned in [
-            "Cursor-native",
-            "Cursor",
-            "MCP",
-            "bridge",
-            "Shell",
-            "Task",
-            "mcp_claude-local_",
-        ] {
+        for banned in
+            ["Cursor-native", "Cursor", "MCP", "bridge", "Shell", "Task", "mcp_claude-local_"]
+        {
             assert!(
                 !parts.user_text.contains(banned),
                 "preface must not teach {banned}: {}",
@@ -3420,10 +3313,7 @@ mod tests {
                 dump.contains("For an existing file"),
                 "write dump must explain existing files: {dump}"
             );
-            assert!(
-                dump.contains("call Read"),
-                "write dump must retain the read hint: {dump}"
-            );
+            assert!(dump.contains("call Read"), "write dump must retain the read hint: {dump}");
             assert!(
                 dump.contains("a new file may be created directly"),
                 "write dump must permit new files: {dump}"
@@ -3454,11 +3344,7 @@ mod tests {
     fn request_context_populated_from_system_reminder() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir(tmp.path().join(".git")).unwrap();
-        std::fs::write(
-            tmp.path().join(".git").join("HEAD"),
-            "ref: refs/heads/main\n",
-        )
-        .unwrap();
+        std::fs::write(tmp.path().join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         let cwd = tmp.path().display().to_string();
         let req: MessagesRequest = serde_json::from_value(serde_json::json!({
             "model": "fable",
@@ -3508,13 +3394,10 @@ mod tests {
             ]
         }))
         .unwrap();
-        let parts = render_cursor_prompt_parts_with(
-            &req,
-            CursorPromptOptions {
-                omit_tools: true,
-                delta_only: true,
-            },
-        );
+        let parts = render_cursor_prompt_parts_with(&req, CursorPromptOptions {
+            omit_tools: true,
+            delta_only: true,
+        });
         assert!(parts.user_text.contains("second question"));
         assert!(!parts.user_text.contains("first"));
         assert!(!parts.user_text.contains("<assistant>"));
@@ -3553,13 +3436,10 @@ mod tests {
         assert!(latest_user_is_only_tool_results(&req));
         assert!(request_has_client_only_tool_results(&req));
         assert!(!request_has_orphaned_native_live_results(&req));
-        let parts = render_cursor_prompt_parts_with(
-            &req,
-            CursorPromptOptions {
-                omit_tools: true,
-                delta_only: true,
-            },
-        );
+        let parts = render_cursor_prompt_parts_with(&req, CursorPromptOptions {
+            omit_tools: true,
+            delta_only: true,
+        });
         assert!(
             parts
                 .user_text
@@ -3698,9 +3578,7 @@ mod tests {
         }))
         .unwrap();
         assert!(!request_has_orphaned_native_live_results(&workflow));
-        assert!(!reject_orphaned_native_results_when_live_slot_is_free(
-            &workflow
-        ));
+        assert!(!reject_orphaned_native_results_when_live_slot_is_free(&workflow));
     }
 
     #[test]
@@ -3724,13 +3602,10 @@ mod tests {
             ]
         }))
         .unwrap();
-        let parts = render_cursor_prompt_parts_with(
-            &req,
-            CursorPromptOptions {
-                omit_tools: true,
-                delta_only: false,
-            },
-        );
+        let parts = render_cursor_prompt_parts_with(&req, CursorPromptOptions {
+            omit_tools: true,
+            delta_only: false,
+        });
         assert!(parts.user_text.contains("run /deep-research"));
         assert!(
             parts
@@ -3767,13 +3642,10 @@ mod tests {
         .unwrap();
         assert!(!latest_user_is_only_tool_results(&req));
         assert!(!request_has_client_only_tool_results(&req));
-        let parts = render_cursor_prompt_parts_with(
-            &req,
-            CursorPromptOptions {
-                omit_tools: true,
-                delta_only: true,
-            },
-        );
+        let parts = render_cursor_prompt_parts_with(&req, CursorPromptOptions {
+            omit_tools: true,
+            delta_only: true,
+        });
         assert!(parts.user_text.contains("next question"));
         assert!(!parts.user_text.contains("first"));
         assert!(!parts.user_text.contains("fn main() {}"));
@@ -3808,13 +3680,10 @@ mod tests {
             latest_user_is_only_tool_results(&req),
             "a trailing asynchronous reminder must not hide the resumable tool-result turn"
         );
-        let parts = render_cursor_prompt_parts_with(
-            &req,
-            CursorPromptOptions {
-                omit_tools: true,
-                delta_only: true,
-            },
-        );
+        let parts = render_cursor_prompt_parts_with(&req, CursorPromptOptions {
+            omit_tools: true,
+            delta_only: true,
+        });
         assert!(parts.user_text.contains("first result"));
         assert!(parts.user_text.contains("second result"));
         assert!(
@@ -3839,13 +3708,10 @@ mod tests {
         .unwrap();
 
         assert!(!latest_user_is_only_tool_results(&req));
-        let parts = render_cursor_prompt_parts_with(
-            &req,
-            CursorPromptOptions {
-                omit_tools: true,
-                delta_only: true,
-            },
-        );
+        let parts = render_cursor_prompt_parts_with(&req, CursorPromptOptions {
+            omit_tools: true,
+            delta_only: true,
+        });
         assert!(parts.user_text.contains("answer the actual question"));
         assert!(
             !parts.user_text.contains("Background work completed"),
@@ -3910,7 +3776,8 @@ mod tests {
             std::env::remove_var("CCP_CURSOR_EMBED_SYSTEM");
             std::env::remove_var("CCP_CURSOR_PACKAGED_SYSTEM");
         }
-        let reminder = "<system-reminder>\nAs you answer, follow the project's CLAUDE.md:\n# Project Rules\nAlways use tabs.\n</system-reminder>";
+        let reminder = "<system-reminder>\nAs you answer, follow the project's CLAUDE.md:\n# \
+                        Project Rules\nAlways use tabs.\n</system-reminder>";
         let req: MessagesRequest = serde_json::from_value(serde_json::json!({
             "model": "fable",
             "messages": [

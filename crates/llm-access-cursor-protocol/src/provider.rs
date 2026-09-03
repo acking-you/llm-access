@@ -341,7 +341,6 @@ pub struct RequestContext {
     /// operation on an isolated summary-only lane.
     pub stainless_helper: Option<String>,
     pub session_id: Option<String>,
-    pub session_seq: Option<u64>,
     pub provider: String,
     pub monitor: Option<MonitorHandle>,
     /// Shared llm-access key/account context for managed Cursor requests.

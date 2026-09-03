@@ -2244,15 +2244,6 @@ static LIVE_RUNS: LazyLock<Mutex<LiveRunMap>> = LazyLock::new(|| Mutex::new(Live
 pub struct LiveRunReservation {
     session_id: String,
     reservation_id: String,
-    /// Durable ledger owner while this reservation is replacing a live Run.
-    ///
-    /// A replacement keeps the previous Run's ledger record until its
-    /// cancellation reaches a definitive boundary.  During that window the
-    /// record is still owned by the previous `run_id`, not by this fresh
-    /// reservation UUID.  Carrying that owner lets `Drop` seal the record if
-    /// the cancellation future is abandoned instead of silently leaving a
-    /// Dispatched marker behind.
-    durable_owner_token: String,
     committed: bool,
     seal_on_drop: Arc<AtomicBool>,
     cancel: watch::Sender<bool>,
@@ -2261,41 +2252,15 @@ pub struct LiveRunReservation {
 
 pub(crate) struct LiveUpstreamOpenGuard {
     dispatched: Arc<AtomicBool>,
-    operation_key: String,
-    fingerprint: u64,
-    owner_token: String,
 }
 
 impl LiveUpstreamOpenGuard {
-    fn begin_dispatch(&self) -> std::io::Result<()> {
-        let applied = super::operation_ledger::mark_dispatched_if_owner(
-            &self.operation_key,
-            self.fingerprint,
-            &self.owner_token,
-        )?;
-        if !applied {
-            return Err(std::io::Error::other(
-                "Cursor operation dispatch owner changed before upstream open",
-            ));
-        }
+    fn begin_dispatch(&self) {
         self.dispatched.store(true, Ordering::Release);
-        Ok(())
     }
 }
 
 impl LiveRunReservation {
-    fn durable_owner_token(&self) -> &str {
-        &self.durable_owner_token
-    }
-
-    fn set_durable_owner_token(&mut self, owner_token: &str) {
-        self.durable_owner_token = owner_token.to_string();
-    }
-
-    fn reset_durable_owner_token(&mut self) {
-        self.durable_owner_token = self.reservation_id.clone();
-    }
-
     pub fn cancelled(&self) -> watch::Receiver<bool> {
         self.cancel.subscribe()
     }
@@ -2320,9 +2285,6 @@ impl LiveRunReservation {
     pub(crate) fn upstream_open_guard(&self) -> Arc<LiveUpstreamOpenGuard> {
         Arc::new(LiveUpstreamOpenGuard {
             dispatched: Arc::clone(&self.seal_on_drop),
-            operation_key: self.session_id.clone(),
-            fingerprint: self.operation_fingerprint,
-            owner_token: self.durable_owner_token.clone(),
         })
     }
 
@@ -2330,18 +2292,10 @@ impl LiveRunReservation {
         self.operation_fingerprint = fingerprint;
     }
 
-    pub(crate) fn begin_durable_operation(&self) -> super::operation_ledger::OperationAdmission {
-        super::operation_ledger::claim(
-            &self.session_id,
-            self.operation_fingerprint,
-            self.durable_owner_token(),
-        )
-    }
-
     /// Release a reservation after a definitive pre-acceptance failure.
     pub fn release(mut self) {
         self.abort();
-        let released = {
+        {
             let mut runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
             let owns_reservation = matches!(
                 runs.runs.get(&self.session_id),
@@ -2351,14 +2305,6 @@ impl LiveRunReservation {
             if owns_reservation {
                 runs.remove_key(&self.session_id);
             }
-            owns_reservation
-        };
-        if released {
-            clear_durable_operation(
-                &self.session_id,
-                self.operation_fingerprint,
-                self.durable_owner_token(),
-            );
         }
         self.committed = true;
     }
@@ -2366,7 +2312,7 @@ impl LiveRunReservation {
     /// Keep the slot occupied after an ambiguous open timeout so another POST
     /// cannot start a second Run.
     pub fn seal_ambiguous(mut self, until: Instant) {
-        let persisted_key = {
+        {
             let mut runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
             let owns_reservation = matches!(
                 runs.runs.get(&self.session_id),
@@ -2378,18 +2324,7 @@ impl LiveRunReservation {
                     until,
                     fingerprint: self.operation_fingerprint,
                 });
-                Some(self.session_id.clone())
-            } else {
-                None
             }
-        };
-        if let Some(key) = persisted_key {
-            persist_ambiguous_operation(
-                &key,
-                self.operation_fingerprint,
-                self.durable_owner_token(),
-                "Cursor live open acceptance is ambiguous",
-            );
         }
         self.committed = true;
     }
@@ -2421,59 +2356,8 @@ impl LiveRunReservation {
         // Owned Starting slots publish normally. A vacant slot (cancel removed
         // Starting while the open was in flight) must adopt the accepted Run:
         // dropping it would let a retry open a second Run for the same turn.
-        let claim_allows_publication = {
-            let mut runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
-            LiveRunRegistry::prune_finished(&mut runs);
-            match runs.runs.get(&self.session_id) {
-                Some(LiveRunEntry::Starting {
-                    reservation_id, ..
-                }) => reservation_id == &self.reservation_id,
-                None => true,
-                Some(_) => false,
-            }
-        };
-        if !claim_allows_publication {
-            persist_ambiguous_operation(
-                &self.session_id,
-                self.operation_fingerprint,
-                self.durable_owner_token(),
-                "Cursor live Run opened after its reservation owner changed; completion is \
-                 ambiguous",
-            );
-            self.committed = true;
-            return Err(handle);
-        }
-
-        let transferred = super::operation_ledger::transfer_owner_if(
-            &self.session_id,
-            self.operation_fingerprint,
-            self.durable_owner_token(),
-            handle.run_id(),
-        );
-        if !matches!(transferred, Ok(true)) {
-            let reason = match transferred {
-                Ok(false) => "durable operation owner changed before Run insertion".to_string(),
-                Err(error) => error.to_string(),
-                Ok(true) => unreachable!(),
-            };
-            store_terminal_error(
-                &handle.terminal_error,
-                &format!(
-                    "Cursor Run opened but durable ownership transfer failed; completion is \
-                     ambiguous: {reason}"
-                ),
-            );
-            persist_ambiguous_operation(
-                &self.session_id,
-                self.operation_fingerprint,
-                self.durable_owner_token(),
-                "Cursor Run opened but durable ownership transfer failed; completion is ambiguous",
-            );
-            self.committed = true;
-            return Err(handle);
-        }
-
         let mut runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
+        LiveRunRegistry::prune_finished(&mut runs);
         let still_allows_publication = match runs.runs.get(&self.session_id) {
             Some(LiveRunEntry::Starting {
                 reservation_id, ..
@@ -2482,13 +2366,6 @@ impl LiveRunReservation {
             Some(_) => false,
         };
         if !still_allows_publication {
-            drop(runs);
-            persist_ambiguous_operation(
-                &self.session_id,
-                self.operation_fingerprint,
-                handle.run_id(),
-                "Cursor Run owner changed during durable insertion; completion is ambiguous",
-            );
             self.committed = true;
             return Err(handle);
         }
@@ -2497,8 +2374,7 @@ impl LiveRunReservation {
         drop(runs);
 
         // The worker may finish before publication. Re-run the normal terminal
-        // transition after insertion so success is durably sealed exactly as it
-        // is for a later driver completion.
+        // transition after insertion.
         if handle.is_completed() && !handle.has_terminal_error() {
             LiveRunRegistry::seal_success_if(&self.session_id, handle.run_id(), None);
         }
@@ -2513,7 +2389,7 @@ impl Drop for LiveRunReservation {
         }
         self.abort();
         let seal = self.seal_on_drop.load(Ordering::Acquire);
-        let (persisted_key, clear_marker) = {
+        {
             let mut runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
             let owns_reservation = matches!(
                 runs.runs.get(&self.session_id),
@@ -2525,28 +2401,9 @@ impl Drop for LiveRunReservation {
                     until: Instant::now() + LIVE_AMBIGUOUS_OPEN_TTL,
                     fingerprint: self.operation_fingerprint,
                 });
-                (Some(self.session_id.clone()), false)
             } else if owns_reservation {
                 runs.remove_key(&self.session_id);
-                (None, true)
-            } else {
-                (None, false)
             }
-        };
-        if let Some(key) = persisted_key {
-            persist_ambiguous_operation(
-                &key,
-                self.operation_fingerprint,
-                self.durable_owner_token(),
-                "Cursor live request owner was dropped after upstream dispatch; completion is \
-                 ambiguous",
-            );
-        } else if clear_marker {
-            clear_durable_operation(
-                &self.session_id,
-                self.operation_fingerprint,
-                self.durable_owner_token(),
-            );
         }
     }
 }
@@ -2790,11 +2647,6 @@ impl LiveRunRegistry {
                         // never create an unscoped (zero-fingerprint)
                         // ambiguous tombstone.
                         reservation.set_operation_fingerprint(previous_fingerprint);
-                        // The durable record is still owned by the old Run
-                        // until cancellation succeeds. Carry that token
-                        // through the protected teardown window so an
-                        // abandoned request can seal the existing marker.
-                        reservation.set_durable_owner_token(handle.run_id());
                         LiveReplacementClaim::Reserved {
                             reservation,
                             superseded: Some(handle),
@@ -2891,16 +2743,6 @@ pub(crate) fn finish_replacement_after_cancel(
 ) -> Result<LiveRunReservation, CursorError> {
     match cancel_result {
         Ok(()) => {
-            clear_durable_operation(
-                &reservation.session_id,
-                handle.request_fingerprint(),
-                handle.run_id(),
-            );
-            // The old Run's token was needed only while cancellation was in
-            // flight.  A fresh operation must claim the ledger under this
-            // reservation's own token so late cleanup from the superseded Run
-            // cannot mutate the replacement record.
-            reservation.reset_durable_owner_token();
             reservation.disarm_on_drop();
             Ok(reservation)
         },
@@ -2912,13 +2754,6 @@ pub(crate) fn finish_replacement_after_cancel(
             // into a process-wide blocker for every later operation in the
             // same session (the Grok 409 storm after compact).
             reservation.set_operation_fingerprint(handle.request_fingerprint());
-            reservation.set_durable_owner_token(handle.run_id());
-            persist_ambiguous_operation(
-                &reservation.session_id,
-                handle.request_fingerprint(),
-                handle.run_id(),
-                &error.client_message(),
-            );
             reservation.seal_ambiguous(Instant::now() + LIVE_AMBIGUOUS_OPEN_TTL);
             Err(error)
         },
@@ -2938,8 +2773,7 @@ impl LiveRunRegistry {
         });
         Some(LiveRunReservation {
             session_id: key,
-            reservation_id: reservation_id.clone(),
-            durable_owner_token: reservation_id,
+            reservation_id,
             committed: false,
             seal_on_drop: Arc::new(AtomicBool::new(false)),
             cancel,
@@ -3005,11 +2839,6 @@ impl LiveRunRegistry {
         };
         match entry {
             Some(LiveRunEntry::Running(handle)) => {
-                mark_cancelled_operation(
-                    &key,
-                    &handle,
-                    "Cursor live run cancellation requested; completion is ambiguous",
-                );
                 handle.cancel();
                 true
             },
@@ -3062,12 +2891,6 @@ impl LiveRunRegistry {
         };
         match entry {
             Some(LiveRunEntry::Running(handle)) if handle.run_id() == expected_run_id => {
-                mark_cancelled_operation(
-                    &key,
-                    &handle,
-                    "Cursor live run cancellation requested for a stale generation; completion is \
-                     ambiguous",
-                );
                 handle.cancel();
                 true
             },
@@ -3101,11 +2924,6 @@ impl LiveRunRegistry {
             }
         };
         if let Some(handle) = handle {
-            mark_cancelled_operation(
-                &key,
-                &handle,
-                "Cursor live run cancellation requested; completion is ambiguous",
-            );
             handle.cancel();
             true
         } else {
@@ -3149,19 +2967,8 @@ impl LiveRunRegistry {
         if let Some(reservation) = reservation.as_mut() {
             let fingerprint = handle.request_fingerprint();
             if fingerprint != 0 {
-                // Keep the old durable owner through replacement startup. The
-                // caller will claim the fresh fingerprint under this owner,
-                // then `insert` transfers ownership to the new Run id. This
-                // prevents a late cancellation/terminal callback from
-                // clearing the replacement marker.
                 reservation.set_operation_fingerprint(fingerprint);
-                reservation.set_durable_owner_token(handle.run_id());
                 reservation.protect_on_drop();
-                mark_cancelled_operation(
-                    &key,
-                    &handle,
-                    "Cursor live run superseded; completion is ambiguous",
-                );
             }
         }
         handle.cancel();
@@ -3278,7 +3085,7 @@ impl LiveRunRegistry {
         let key = live_run_key(session_id, agent_id);
         let mut runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_finished(&mut runs);
-        let (error, sealed_fingerprint, owner_token) = match runs.runs.get(&key) {
+        let (error, sealed_fingerprint) = match runs.runs.get(&key) {
             Some(LiveRunEntry::Running(handle))
                 if handle.is_completed()
                     || handle.is_command_closed()
@@ -3296,25 +3103,15 @@ impl LiveRunRegistry {
                             .then(|| live_control_close_message(true).to_string())
                     })
                 });
-                (error, handle.request_fingerprint(), handle.run_id().to_string())
+                (error, handle.request_fingerprint())
             },
-            _ => (None, 0, String::new()),
+            _ => (None, 0),
         };
         if let Some(error) = error {
             // Plain policy 429s are not same-request-retryable and not
             // ambiguous, so they fall through to the remove-and-deliver arm:
             // slot freed immediately, verbatim message delivered once.
             if terminal_error_clears_live_slot(&error) {
-                // The registry and durable ledger describe the same active
-                // operation.  A retryable terminal outcome proves this owner
-                // reached a safe boundary, so release the durable marker
-                // while still holding the registry lock, then free the slot.
-                // This ordering closes the tiny race where a same-session
-                // retry could observe an empty registry and hit the old
-                // Dispatched marker before it was cleared. Leaving that
-                // marker behind turns an in-request fresh-history retry into a
-                // permanent ambiguous-operation rejection.
-                clear_durable_operation(&key, sealed_fingerprint, &owner_token);
                 runs.remove_key(&key);
                 return LiveRunProbe::Free;
             }
@@ -3323,10 +3120,7 @@ impl LiveRunRegistry {
                     until: Instant::now() + LIVE_AMBIGUOUS_OPEN_TTL,
                     fingerprint: sealed_fingerprint,
                 });
-                drop(runs);
-                persist_ambiguous_operation(&key, sealed_fingerprint, &owner_token, &error);
             } else {
-                clear_durable_operation(&key, sealed_fingerprint, &owner_token);
                 runs.remove_key(&key);
             }
             return LiveRunProbe::TerminalError(error);
@@ -3410,19 +3204,14 @@ impl LiveRunRegistry {
         expected_run_id: Option<&str>,
     ) -> Option<String> {
         let key = live_run_key(session_id, agent_id);
-        let operation_key = key.clone();
         let mut runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_finished(&mut runs);
-        let (error, fingerprint, owner_token) = match runs.runs.get(&key) {
+        let (error, fingerprint) = match runs.runs.get(&key) {
             Some(LiveRunEntry::Running(handle))
                 if handle.is_completed()
                     && expected_run_id.is_none_or(|expected| handle.run_id() == expected) =>
             {
-                (
-                    handle.take_terminal_error(),
-                    handle.request_fingerprint(),
-                    handle.run_id().to_string(),
-                )
+                (handle.take_terminal_error(), handle.request_fingerprint())
             },
             Some(LiveRunEntry::Starting {
                 ..
@@ -3433,8 +3222,8 @@ impl LiveRunRegistry {
             | Some(LiveRunEntry::Succeeded {
                 ..
             })
-            | None => (None, 0, String::new()),
-            Some(LiveRunEntry::Running(_)) => (None, 0, String::new()),
+            | None => (None, 0),
+            Some(LiveRunEntry::Running(_)) => (None, 0),
         };
         let allows_fresh_retry = error
             .as_deref()
@@ -3450,14 +3239,6 @@ impl LiveRunRegistry {
                 });
             } else {
                 runs.remove_key(&key);
-            }
-        }
-        drop(runs);
-        if let Some(message) = error.as_deref() {
-            if terminal_error_is_ambiguous_accept(message) {
-                persist_ambiguous_operation(&operation_key, fingerprint, &owner_token, message);
-            } else {
-                clear_durable_operation(&operation_key, fingerprint, &owner_token);
             }
         }
         if allows_fresh_retry { None } else { error }
@@ -3515,26 +3296,8 @@ impl LiveRunRegistry {
         let Some((key, handle, fingerprint)) = candidate else {
             return;
         };
-        // Zero is the unpublished sentinel. A Run that wins the start/insert
-        // race keeps its durable InFlight marker until insert observes the
-        // published fingerprint and records completion.
+        // Zero is the unpublished sentinel.
         if fingerprint == 0 {
-            return;
-        }
-        let completion =
-            super::operation_ledger::mark_completed_if_owner(&key, fingerprint, run_id);
-        if !matches!(completion, Ok(true)) {
-            let error = match completion {
-                Ok(false) => "durable operation owner changed before completion".to_string(),
-                Err(error) => error.to_string(),
-                Ok(true) => unreachable!(),
-            };
-            let message = format!(
-                "Cursor operation completion could not be durably recorded; completion is \
-                 ambiguous: {error}"
-            );
-            store_terminal_error(&handle.terminal_error, &message);
-            persist_ambiguous_operation(&key, fingerprint, run_id, &message);
             return;
         }
         let mut runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3696,16 +3459,7 @@ async fn race_initial_live_operation<T>(
         if let Some(guard) = upstream_open_guard {
             // This future is polled only after the cancellation-first select
             // establishes that no already-ready cancellation won.
-            guard.begin_dispatch().map_err(|error| {
-                CursorError::new(
-                    503,
-                    format!(
-                        "Cursor operation ledger could not commit dispatch; request was not sent: \
-                         {error}"
-                    ),
-                    None,
-                )
-            })?;
+            guard.begin_dispatch();
         }
         operation.await
     };
@@ -6102,58 +5856,6 @@ pub(crate) fn live_request_fingerprint(payload: &[u8]) -> u64 {
     fingerprint.max(1)
 }
 
-fn persist_ambiguous_operation(
-    operation_key: &str,
-    fingerprint: u64,
-    owner_token: &str,
-    message: &str,
-) {
-    if let Err(error) = super::operation_ledger::mark_ambiguous_if_owner(
-        operation_key,
-        fingerprint,
-        owner_token,
-        message,
-    ) {
-        crate::logging::create_logger("cursor").error(
-            "operation_ledger_persist_failed",
-            Some(serde_json::Map::from_iter([
-                ("state".into(), serde_json::json!("ambiguous")),
-                ("error".into(), serde_json::json!(error.to_string())),
-            ])),
-        );
-    }
-}
-
-/// Reconcile a Running entry that is removed before its driver can publish a
-/// terminal outcome. A cancellation request is not proof that Cursor did not
-/// accept the operation, so clearing the durable marker here would permit a
-/// duplicate dispatch after a process restart. Scope the tombstone to the
-/// exact operation and owner; stale callbacks from an older generation then
-/// fail the ledger compare-and-set instead of touching a replacement marker.
-fn mark_cancelled_operation(operation_key: &str, handle: &CursorLiveRunHandle, message: &str) {
-    let fingerprint = handle.request_fingerprint();
-    if fingerprint == 0 {
-        // Zero is the unpublished sentinel used by synthetic handles and by
-        // reservations before the upstream operation fingerprint is bound.
-        return;
-    }
-    persist_ambiguous_operation(operation_key, fingerprint, handle.run_id(), message);
-}
-
-fn clear_durable_operation(operation_key: &str, fingerprint: u64, owner_token: &str) {
-    if let Err(error) =
-        super::operation_ledger::clear_if_owner(operation_key, fingerprint, owner_token)
-    {
-        crate::logging::create_logger("cursor").error(
-            "operation_ledger_clear_failed",
-            Some(serde_json::Map::from_iter([(
-                "error".into(),
-                serde_json::json!(error.to_string()),
-            )])),
-        );
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveReconnectTransportAction {
     KeepTrying,
@@ -8453,112 +8155,16 @@ async fn drive_live_run(
                             accepted_fingerprint.as_ref()
                         {
                             let previous = target.load(Ordering::Acquire);
-                            match super::operation_ledger::prepare_stage_if_owner(
-                                &session_id,
-                                &run_id,
-                                previous,
-                                *fingerprint,
-                            ) {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    let message = "Cursor durable operation owner changed before tool-result resume; acceptance is ambiguous".to_string();
-                                    let _ = ack.send(Err(CursorError::new(
-                                        409,
-                                        message.clone(),
-                                        None,
-                                    )));
-                                    report_terminal_error(
-                                        &mut sink,
-                                        &terminal_error,
-                                        message,
-                                    )
-                                    .await;
-                                    break 'driver;
-                                }
-                                Err(error) => {
-                                    let _ = ack.send(Err(CursorError::new(
-                                        503,
-                                        format!(
-                                            "Cursor operation ledger is unavailable; tool results were not dispatched: {error}"
-                                        ),
-                                        None,
-                                    )));
-                                    continue;
-                                }
-                            }
-                            match super::operation_ledger::mark_dispatched_if_owner(
-                                &session_id,
-                                *fingerprint,
-                                &run_id,
-                            ) {
-                                Ok(true) => {}
-                                result => {
-                                    let reason = match result {
-                                        Ok(false) => {
-                                            "durable operation owner changed before dispatch"
-                                                .to_string()
-                                        }
-                                        Err(error) => error.to_string(),
-                                        Ok(true) => unreachable!(),
-                                    };
-                                    let rollback = super::operation_ledger::rollback_stage_if_owner(
-                                        &session_id,
-                                        &run_id,
-                                        *fingerprint,
-                                        previous,
-                                    );
-                                    let status = if matches!(rollback, Ok(true)) {
-                                        503
-                                    } else {
-                                        409
-                                    };
-                                    let message = format!(
-                                        "Cursor operation ledger could not commit tool-result dispatch; request was not sent: {reason}"
-                                    );
-                                    let _ = ack.send(Err(CursorError::new(
-                                        status,
-                                        message.clone(),
-                                        None,
-                                    )));
-                                    if status == 409 {
-                                        report_terminal_error(
-                                            &mut sink,
-                                            &terminal_error,
-                                            message,
-                                        )
-                                        .await;
-                                        break 'driver;
-                                    }
-                                    continue;
-                                }
-                            }
                             target.store(*fingerprint, Ordering::Release);
                             Some(previous)
                         } else {
                             None
                         };
                         if ack.send(Ok(())).is_err() {
-                            if let (Some((target, fingerprint)), Some(previous)) =
+                            if let (Some((target, _)), Some(previous)) =
                                 (accepted_fingerprint.as_ref(), previous_fingerprint)
                             {
                                 target.store(previous, Ordering::Release);
-                                if !matches!(
-                                    super::operation_ledger::rollback_stage_if_owner(
-                                        &session_id,
-                                        &run_id,
-                                        *fingerprint,
-                                        previous,
-                                    ),
-                                    Ok(true)
-                                ) {
-                                    report_terminal_error(
-                                        &mut sink,
-                                        &terminal_error,
-                                        "Cursor tool-result resume acknowledgement was abandoned and durable rollback failed; completion is ambiguous".into(),
-                                    )
-                                    .await;
-                                    break 'driver;
-                                }
                             }
                             continue;
                         }
@@ -9786,7 +9392,7 @@ async fn process_live_frame_impl(
             }
             return expose_collected_tools(pending, pending_shared, sink, replay).await;
         }
-        if let Some(exec) = hosted_query_client_only_exec(&query, allowed_tool_names) {
+        if let Some(exec) = create_plan_query_client_only_exec(&query, allowed_tool_names) {
             if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
                 return false;
             }
@@ -9795,8 +9401,8 @@ async fn process_live_frame_impl(
             }
             *last_progress = Instant::now();
             *useful = true;
-            // Do not auto-approve Cursor hosted search/fetch/plan. Expose
-            // immediately: Cursor blocks on InteractionResponse.
+            // CreatePlan is fulfilled by the downstream client. Expose it
+            // immediately because Cursor blocks on InteractionResponse.
             return expose_collected_tools(pending, pending_shared, sink, replay).await;
         }
         match encode_interaction_auto_response(&query) {
@@ -10485,16 +10091,14 @@ async fn process_interaction_update(
                     return expose_collected_tools(pending, pending_shared, sink, replay).await;
                 }
             }
-            if matches!(mapped.name.as_str(), "WebSearch" | "WebFetch" | "CreatePlan")
+            if mapped.name == "CreatePlan"
                 && let Some(emit_name) =
                     advertised_hosted_client_name(&mapped.name, allowed_tool_names)
             {
-                // Cursor hosted search/fetch/plan stay on Cursor unless we
-                // steal them here. grok-build has web_search / web_fetch /
-                // enter_plan_mode; Claude Code has WebSearch / WebFetch /
-                // CreatePlan. Expose immediately like Task: Cursor then
-                // sends InteractionQuery and would otherwise block until we
-                // auto-approve the hosted path.
+                // Plan-mode state belongs to the downstream client. Cursor's
+                // WebSearch/WebFetch deliberately do not enter this path:
+                // their InteractionQuery remains inside AgentService and is
+                // auto-approved below.
                 if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
                     return false;
                 }
@@ -11810,9 +11414,9 @@ fn advertised_ask_user_question(allowed: Option<&BTreeSet<String>>) -> Option<St
     advertised_hosted_client_name("AskUserQuestion", allowed)
 }
 
-/// Steal a Cursor hosted/native tool only when the client actually advertised
-/// an equivalent. `allowed=None` means no tool list — do not invent WebSearch
-/// / WebFetch / CreatePlan / AskUserQuestion.
+/// Resolve a downstream-owned tool only when the client advertised it.
+/// `allowed=None` means no tool list, so do not invent CreatePlan or
+/// AskUserQuestion.
 fn advertised_hosted_client_name(
     mapped_name: &str,
     allowed: Option<&BTreeSet<String>>,
@@ -11821,44 +11425,10 @@ fn advertised_hosted_client_name(
     resolve_advertised_name(mapped_name, Some(allowed))
 }
 
-fn hosted_query_client_only_exec(
+fn create_plan_query_client_only_exec(
     query: &InteractionQuery,
     allowed: Option<&BTreeSet<String>>,
 ) -> Option<PendingCursorExec> {
-    if let Some(search) = query.web_search_request_query.as_ref()
-        && let Some(emit_name) = advertised_hosted_client_name("WebSearch", allowed)
-    {
-        let args = search.args.as_ref();
-        let tool_use_id = args
-            .map(|a| a.tool_call_id.as_str())
-            .filter(|id| !id.is_empty())
-            .unwrap_or("web_search_query")
-            .to_string();
-        let query_text = args.map(|a| a.search_term.as_str()).unwrap_or("");
-        return Some(query_client_only_pending_exec(
-            query.id,
-            tool_use_id,
-            emit_name,
-            serde_json::json!({ "query": query_text }),
-        ));
-    }
-    if let Some(fetch) = query.web_fetch_request_query.as_ref()
-        && let Some(emit_name) = advertised_hosted_client_name("WebFetch", allowed)
-    {
-        let args = fetch.args.as_ref();
-        let tool_use_id = args
-            .map(|a| a.tool_call_id.as_str())
-            .filter(|id| !id.is_empty())
-            .unwrap_or("web_fetch_query")
-            .to_string();
-        let url = args.map(|a| a.url.as_str()).unwrap_or("");
-        return Some(query_client_only_pending_exec(
-            query.id,
-            tool_use_id,
-            emit_name,
-            serde_json::json!({ "url": url }),
-        ));
-    }
     if let Some(plan) = query.create_plan_request_query.as_ref()
         && let Some(emit_name) = advertised_hosted_client_name("CreatePlan", allowed)
     {
@@ -13110,9 +12680,6 @@ mod tests {
         let (_cancel_tx, mut cancel_rx) = watch::channel(true);
         let open_guard = Arc::new(LiveUpstreamOpenGuard {
             dispatched: Arc::new(AtomicBool::new(false)),
-            operation_key: "pre-cancelled-test".into(),
-            fingerprint: 1,
-            owner_token: "owner".into(),
         });
         let operation_polled = Arc::new(AtomicBool::new(false));
         let polled = Arc::clone(&operation_polled);
@@ -16489,46 +16056,6 @@ mod tests {
     }
 
     #[test]
-    fn retryable_terminal_error_clears_durable_marker_before_same_operation_retry() {
-        let _ledger = super::super::operation_ledger::OPERATION_LEDGER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let _registry = lock_live_registry_for_test();
-        let dir = tempfile::tempdir().unwrap();
-        let _restore = super::super::operation_ledger::test_operation_dir_guard(dir.path());
-        let session = format!("empty-turn-ledger-release-{}", uuid::Uuid::new_v4());
-        let key = live_run_key(&session, None);
-        let fingerprint = 0x7a11;
-        LiveRunRegistry::clear();
-        let handle = durable_running_handle(&session, "empty-turn-ledger-run", fingerprint);
-        store_terminal_error(
-            &handle.terminal_error,
-            "Cursor upstream finished this turn without text or tool calls; retry this turn \
-             (stale Cursor conversation reset; retry this message to continue)",
-        );
-        handle.completed.store(true, Ordering::Release);
-
-        assert!(matches!(LiveRunRegistry::probe_run(&session, None), LiveRunProbe::Free));
-        // The in-memory slot and durable operation marker must transition
-        // together.  A same-fingerprint fresh-history retry should be able to
-        // claim immediately rather than seeing the old Dispatched marker as
-        // an ambiguous 409/503 tombstone.
-        assert_eq!(
-            super::super::operation_ledger::admit(&key, fingerprint),
-            super::super::operation_ledger::OperationAdmission::Allowed
-        );
-        assert_eq!(
-            super::super::operation_ledger::claim(&key, fingerprint, "retry-owner"),
-            super::super::operation_ledger::OperationAdmission::Allowed
-        );
-        assert!(
-            super::super::operation_ledger::clear_if_owner(&key, fingerprint, "retry-owner")
-                .unwrap()
-        );
-        LiveRunRegistry::clear();
-    }
-
-    #[test]
     fn policy_rate_limit_429_is_terminal_never_seals_and_frees_the_slot() {
         let free_plan = "Connect error 429: ERROR_RATE_LIMITED_CHANGEABLE: Named models \
                          unavailable — Free plans can only use Auto. [resource_exhausted]";
@@ -17842,32 +17369,6 @@ mod tests {
         })
     }
 
-    fn durable_running_handle(
-        session: &str,
-        run_id: &str,
-        fingerprint: u64,
-    ) -> Arc<CursorLiveRunHandle> {
-        let key = live_run_key(session, None);
-        let mut reservation = LiveRunRegistry::reserve(session).expect("reserve");
-        reservation.set_operation_fingerprint(fingerprint);
-        assert_eq!(
-            reservation.begin_durable_operation(),
-            super::super::operation_ledger::OperationAdmission::Allowed
-        );
-        assert!(
-            super::super::operation_ledger::mark_dispatched_if_owner(
-                &key,
-                fingerprint,
-                reservation.durable_owner_token(),
-            )
-            .unwrap()
-        );
-        let handle = dummy_handle(run_id);
-        handle.set_request_fingerprint(fingerprint);
-        reservation.insert(Arc::clone(&handle)).expect("insert");
-        handle
-    }
-
     fn connected_dummy_handle(
         run_id: &str,
     ) -> (Arc<CursorLiveRunHandle>, mpsc::Receiver<RunCommand>) {
@@ -17892,7 +17393,7 @@ mod tests {
     }
 
     #[test]
-    fn live_request_fingerprint_is_stable_for_durable_replay() {
+    fn live_request_fingerprint_is_stable() {
         assert_eq!(live_request_fingerprint(b"operation"), 0x9bf5_a24e_4aa7_7998);
     }
 
@@ -17996,145 +17497,6 @@ mod tests {
             LiveRunRegistry::is_ambiguous_run(&session, None),
             "once an upstream open can have been accepted, cancellation must seal the slot"
         );
-        LiveRunRegistry::clear();
-    }
-
-    #[test]
-    fn ambiguous_reservation_is_durable_after_registry_reset() {
-        let _ledger = super::super::operation_ledger::OPERATION_LEDGER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let _registry = lock_live_registry_for_test();
-        let dir = tempfile::tempdir().unwrap();
-        let _restore = super::super::operation_ledger::test_operation_dir_guard(dir.path());
-        let session = format!("durable-ambiguous-{}", uuid::Uuid::new_v4());
-        LiveRunRegistry::clear();
-
-        let mut reservation = LiveRunRegistry::reserve(&session).expect("reserve");
-        reservation.set_operation_fingerprint(99);
-        assert_eq!(
-            reservation.begin_durable_operation(),
-            super::super::operation_ledger::OperationAdmission::Allowed
-        );
-        reservation.seal_ambiguous(Instant::now() + LIVE_AMBIGUOUS_OPEN_TTL);
-        LiveRunRegistry::clear();
-
-        // The durable marker is keyed by the registry run key, not the raw
-        // Claude session id.
-        assert!(matches!(
-            super::super::operation_ledger::admit(&live_run_key(&session, None), 99),
-            super::super::operation_ledger::OperationAdmission::Ambiguous(_)
-        ));
-    }
-
-    #[test]
-    fn stale_reservation_release_cannot_clear_new_owner_durable_marker() {
-        let _ledger = super::super::operation_ledger::OPERATION_LEDGER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let _registry = lock_live_registry_for_test();
-        let dir = tempfile::tempdir().unwrap();
-        let _restore = super::super::operation_ledger::test_operation_dir_guard(dir.path());
-        let session = format!("stale-release-{}", uuid::Uuid::new_v4());
-        let key = live_run_key(&session, None);
-        LiveRunRegistry::clear();
-
-        let mut stale = LiveRunRegistry::reserve(&session).expect("first reserve");
-        stale.set_operation_fingerprint(77);
-        assert_eq!(
-            stale.begin_durable_operation(),
-            super::super::operation_ledger::OperationAdmission::Allowed
-        );
-        {
-            let mut runs = LIVE_RUNS.lock().unwrap_or_else(|error| error.into_inner());
-            runs.remove_key(&key);
-        }
-        let mut replacement = LiveRunRegistry::reserve(&session).expect("replacement reserve");
-        replacement.set_operation_fingerprint(77);
-        assert!(
-            super::super::operation_ledger::transfer_owner_if(
-                &key,
-                77,
-                &stale.reservation_id,
-                &replacement.reservation_id,
-            )
-            .unwrap()
-        );
-
-        stale.release();
-
-        assert!(matches!(
-            super::super::operation_ledger::admit(&key, 77),
-            super::super::operation_ledger::OperationAdmission::Ambiguous(_)
-        ));
-        replacement.release();
-        LiveRunRegistry::clear();
-    }
-
-    #[test]
-    fn dropped_replacement_seals_the_superseded_durable_owner() {
-        let _ledger = super::super::operation_ledger::OPERATION_LEDGER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let _registry = lock_live_registry_for_test();
-        let dir = tempfile::tempdir().unwrap();
-        let _restore = super::super::operation_ledger::test_operation_dir_guard(dir.path());
-        let session = format!("replacement-drop-owner-{}", uuid::Uuid::new_v4());
-        let key = live_run_key(&session, None);
-        LiveRunRegistry::clear();
-
-        // Establish the same durable state as an accepted live Run: the
-        // reservation owner is transferred to the Cursor run id at insert.
-        let mut initial = LiveRunRegistry::reserve(&session).expect("initial reserve");
-        initial.set_operation_fingerprint(77);
-        assert_eq!(
-            initial.begin_durable_operation(),
-            super::super::operation_ledger::OperationAdmission::Allowed
-        );
-        assert!(
-            super::super::operation_ledger::mark_dispatched_if_owner(
-                &key,
-                77,
-                initial.durable_owner_token(),
-            )
-            .unwrap()
-        );
-        let old = dummy_handle("superseded-run");
-        old.set_request_fingerprint(77);
-        initial.insert(Arc::clone(&old)).expect("insert old run");
-
-        let LiveReplacementClaim::Reserved {
-            reservation,
-            superseded: Some(_superseded),
-        } = LiveRunRegistry::claim_replacement_for_run(&session, None, old.run_id())
-        else {
-            panic!("accepted run must be replaceable");
-        };
-        assert_eq!(reservation.durable_owner_token(), old.run_id());
-
-        // Simulate cancellation wait being abandoned while the replacement is
-        // protected. Drop must update the existing Dispatched record through
-        // the superseded run owner; using the fresh reservation UUID would
-        // fail the owner check and leave the marker permanently Dispatched.
-        reservation.protect_on_drop();
-        drop(reservation);
-        assert!(matches!(
-            super::super::operation_ledger::admit(&key, 77),
-            super::super::operation_ledger::OperationAdmission::Ambiguous(_)
-        ));
-
-        // A different operation can atomically rotate a known ambiguous
-        // marker. This is the distinguishing assertion: an uncleared
-        // Dispatched marker would reject this claim as Ambiguous.
-        let mut next =
-            LiveRunRegistry::claim_ambiguous_release_for_new_operation(&session, None, 88)
-                .expect("new operation should replace scoped tombstone");
-        next.set_operation_fingerprint(88);
-        assert_eq!(
-            next.begin_durable_operation(),
-            super::super::operation_ledger::OperationAdmission::Allowed
-        );
-        next.release();
         LiveRunRegistry::clear();
     }
 
@@ -18324,7 +17686,6 @@ mod tests {
             // Real reservations always carry the registry run key.
             session_id: live_run_key(&session, None),
             reservation_id: "stale".into(),
-            durable_owner_token: "stale".into(),
             committed: false,
             seal_on_drop: Arc::new(AtomicBool::new(false)),
             cancel,
@@ -19980,113 +19341,6 @@ mod tests {
         assert!(!LiveRunRegistry::cancel_running_only(&session, None));
         assert!(LiveRunRegistry::is_starting_run(&session, None));
         drop(reservation);
-        LiveRunRegistry::clear();
-    }
-
-    #[test]
-    fn cancel_run_marks_dispatched_owner_ambiguous() {
-        let _ledger = super::super::operation_ledger::OPERATION_LEDGER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let _registry = lock_live_registry_for_test();
-        let dir = tempfile::tempdir().unwrap();
-        let _restore = super::super::operation_ledger::test_operation_dir_guard(dir.path());
-        let session = format!("cancel-durable-{}", uuid::Uuid::new_v4());
-        let fingerprint = 401;
-        let key = live_run_key(&session, None);
-        LiveRunRegistry::clear();
-        let handle = durable_running_handle(&session, "cancel-durable-run", fingerprint);
-
-        assert!(LiveRunRegistry::cancel(&session));
-        assert!(handle.is_cancel_requested());
-        assert!(matches!(
-            super::super::operation_ledger::admit(&key, fingerprint),
-            super::super::operation_ledger::OperationAdmission::Ambiguous(_)
-        ));
-        LiveRunRegistry::clear();
-    }
-
-    #[test]
-    fn generation_bound_cancel_marks_only_the_matching_durable_owner() {
-        let _ledger = super::super::operation_ledger::OPERATION_LEDGER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let _registry = lock_live_registry_for_test();
-        let dir = tempfile::tempdir().unwrap();
-        let _restore = super::super::operation_ledger::test_operation_dir_guard(dir.path());
-        let session = format!("cancel-generation-durable-{}", uuid::Uuid::new_v4());
-        let fingerprint = 402;
-        let key = live_run_key(&session, None);
-        LiveRunRegistry::clear();
-        let old = durable_running_handle(&session, "cancel-generation-old", fingerprint);
-
-        assert!(LiveRunRegistry::cancel_run_if_generation(&session, None, old.run_id(),));
-        assert!(matches!(
-            super::super::operation_ledger::admit(&key, fingerprint),
-            super::super::operation_ledger::OperationAdmission::Ambiguous(_)
-        ));
-
-        // A stale generation id cannot touch a replacement or its durable
-        // owner. The old marker remains scoped ambiguous until a definitive
-        // terminal transition or expiry.
-        let replacement = durable_running_handle(&session, "cancel-generation-new", 403);
-        assert!(!LiveRunRegistry::cancel_run_if_generation(&session, None, old.run_id(),));
-        assert!(!replacement.is_cancel_requested());
-        LiveRunRegistry::clear();
-    }
-
-    #[test]
-    fn cancel_running_only_marks_dispatched_owner_ambiguous() {
-        let _ledger = super::super::operation_ledger::OPERATION_LEDGER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let _registry = lock_live_registry_for_test();
-        let dir = tempfile::tempdir().unwrap();
-        let _restore = super::super::operation_ledger::test_operation_dir_guard(dir.path());
-        let session = format!("cancel-running-only-durable-{}", uuid::Uuid::new_v4());
-        let fingerprint = 404;
-        let key = live_run_key(&session, None);
-        LiveRunRegistry::clear();
-        let handle = durable_running_handle(&session, "cancel-running-only-run", fingerprint);
-
-        assert!(LiveRunRegistry::cancel_running_only(&session, None));
-        assert!(handle.is_cancel_requested());
-        assert!(matches!(
-            super::super::operation_ledger::admit(&key, fingerprint),
-            super::super::operation_ledger::OperationAdmission::Ambiguous(_)
-        ));
-        LiveRunRegistry::clear();
-    }
-
-    #[test]
-    fn supersede_run_preserves_old_durable_owner_until_replacement_claim() {
-        let _ledger = super::super::operation_ledger::OPERATION_LEDGER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let _registry = lock_live_registry_for_test();
-        let dir = tempfile::tempdir().unwrap();
-        let _restore = super::super::operation_ledger::test_operation_dir_guard(dir.path());
-        let session = format!("supersede-durable-{}", uuid::Uuid::new_v4());
-        let fingerprint = 405;
-        let key = live_run_key(&session, None);
-        LiveRunRegistry::clear();
-        let handle = durable_running_handle(&session, "supersede-durable-old", fingerprint);
-
-        let replacement = LiveRunRegistry::supersede_run(&session, None).expect("replacement");
-        assert_eq!(replacement.durable_owner_token(), handle.run_id());
-        assert!(matches!(
-            super::super::operation_ledger::admit(&key, fingerprint),
-            super::super::operation_ledger::OperationAdmission::Ambiguous(_)
-        ));
-        assert!(handle.is_cancel_requested());
-
-        // Dropping the still-uncommitted replacement must retain the scoped
-        // ambiguous marker rather than clearing the old owner's record.
-        drop(replacement);
-        assert!(matches!(
-            super::super::operation_ledger::admit(&key, fingerprint),
-            super::super::operation_ledger::OperationAdmission::Ambiguous(_)
-        ));
         LiveRunRegistry::clear();
     }
 
@@ -21974,53 +21228,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_search_started_none_allowed_stays_transcript() {
+    async fn web_search_started_stays_on_cursor() {
+        let allowed = BTreeSet::from(["web_search".to_string()]);
         let (cont, event, pending) =
-            drive_native_task_frame(web_search_started_frame("rust async"), None, None).await;
-        assert!(cont, "allowed=None must not invent web_search");
-        assert!(event.is_none(), "no ClientOnly batch: {event:?}");
+            drive_native_task_frame(web_search_started_frame("rust async"), Some(&allowed), None)
+                .await;
+        assert!(cont, "WebSearch must remain on Cursor's hosted path");
+        assert!(event.is_none(), "must not expose downstream web_search: {event:?}");
         assert!(pending.is_empty());
     }
 
     #[tokio::test]
-    async fn web_search_started_exposes_web_search() {
-        let allowed = BTreeSet::from(["web_search".to_string()]);
-        let (cont, event, _) =
-            drive_native_task_frame(web_search_started_frame("rust async"), Some(&allowed), None)
-                .await;
-        assert!(!cont, "WebSearch must not stay on Cursor hosted search");
-        match event.expect("NativeToolBatch") {
-            Ok(LiveRunEvent::NativeToolBatch(tools)) => {
-                assert_eq!(tools[0].name, "web_search");
-                assert_eq!(tools[0].input["query"], "rust async");
-                assert!(tools[0].input.get("search_term").is_none());
-            },
-            other => panic!("expected web_search, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn web_fetch_tag37_exposes_claude_webfetch_with_prompt() {
+    async fn web_fetch_started_stays_on_cursor() {
         let allowed = BTreeSet::from(["WebFetch".to_string()]);
-        let (cont, event, _) = drive_native_task_frame(
+        let (cont, event, pending) = drive_native_task_frame(
             web_fetch_started_frame("https://example.com/doc"),
             Some(&allowed),
             None,
         )
         .await;
-        assert!(!cont, "WebFetch tag 37 must not be ignored");
-        match event.expect("NativeToolBatch") {
-            Ok(LiveRunEvent::NativeToolBatch(tools)) => {
-                assert_eq!(tools[0].name, "WebFetch");
-                assert_eq!(tools[0].input["url"], "https://example.com/doc");
-                assert!(
-                    tools[0].input["prompt"]
-                        .as_str()
-                        .is_some_and(|p| !p.is_empty())
-                );
-            },
-            other => panic!("expected WebFetch, got {other:?}"),
-        }
+        assert!(cont, "WebFetch must remain on Cursor's hosted path");
+        assert!(event.is_none(), "must not expose downstream WebFetch: {event:?}");
+        assert!(pending.is_empty());
     }
 
     #[tokio::test]
@@ -22039,25 +21268,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_fetch_tag37_exposes_web_fetch() {
-        let allowed = BTreeSet::from(["web_fetch".to_string()]);
-        let (cont, event, _) = drive_native_task_frame(
-            web_fetch_started_frame("https://example.com/doc"),
-            Some(&allowed),
-            None,
-        )
-        .await;
-        assert!(!cont, "WebFetch tag 37 must not be ignored");
-        match event.expect("NativeToolBatch") {
-            Ok(LiveRunEvent::NativeToolBatch(tools)) => {
-                assert_eq!(tools[0].name, "web_fetch");
-                assert_eq!(tools[0].input["url"], "https://example.com/doc");
-            },
-            other => panic!("expected web_fetch, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
     async fn create_plan_started_exposes_exit_plan_mode() {
         let allowed = BTreeSet::from(["enter_plan_mode".to_string(), "exit_plan_mode".to_string()]);
         let (cont, event, _) =
@@ -22069,37 +21279,6 @@ mod tests {
                 assert_eq!(tools[0].input, serde_json::json!({}));
             },
             other => panic!("expected exit_plan_mode, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn web_search_started_exposes_immediately_with_turn_ctx() {
-        let allowed = BTreeSet::from(["web_search".to_string()]);
-        let request_context = RequestContext::default();
-        let mut decode_failures = 0;
-        let mut coalescer = LiveDeltaCoalescer::default();
-        let mut post_tool_checkpoint = PostToolCheckpointEvidence::default();
-        let mut turn = LiveTurnCtx {
-            session_id: "sess-ws",
-            user_prompt: "search",
-            compaction_mode: false,
-            post_tool_checkpoint: &mut post_tool_checkpoint,
-            request_context: &request_context,
-            decode_failures: &mut decode_failures,
-            coalescer: &mut coalescer,
-        };
-        let (cont, event, _) = drive_native_task_frame(
-            web_search_started_frame("rust async"),
-            Some(&allowed),
-            Some(&mut turn),
-        )
-        .await;
-        assert!(!cont, "hosted WebSearch must not wait for turn_ended");
-        match event.expect("NativeToolBatch") {
-            Ok(LiveRunEvent::NativeToolBatch(tools)) => {
-                assert_eq!(tools[0].name, "web_search");
-            },
-            other => panic!("expected web_search, got {other:?}"),
         }
     }
 
@@ -22350,43 +21529,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn xml_web_search_exposes_web_search() {
+    async fn xml_web_search_is_not_exposed_to_downstream() {
         let allowed = BTreeSet::from(["web_search".to_string()]);
         let xml = r#"<tool_use id="ws-xml" name="web_search">{"query":"rust async"}</tool_use>"#;
-        let (cont, event, _) =
-            drive_native_task_frame(xml_tool_use_frame(xml), Some(&allowed), None).await;
-        assert!(!cont, "XML web_search must be ClientOnly, not transcript text");
-        match event.expect("NativeToolBatch") {
-            Ok(LiveRunEvent::NativeToolBatch(tools)) => {
-                assert_eq!(tools[0].name, "web_search");
-                assert_eq!(tools[0].input["query"], "rust async");
-            },
-            other => panic!("expected web_search from XML, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn xml_web_search_none_allowed_stays_transcript() {
-        let xml = r#"<tool_use id="ws-xml" name="web_search">{"query":"rust async"}</tool_use>"#;
         let (cont, event, pending) =
-            drive_native_task_frame(xml_tool_use_frame(xml), None, None).await;
-        assert!(cont, "allowed=None XML web_search must not tear down as ClientOnly");
+            drive_native_task_frame(xml_tool_use_frame(xml), Some(&allowed), None).await;
+        assert!(cont, "XML web_search must not become a downstream tool");
         assert!(pending.is_empty(), "must not queue invented web_search: {pending:?}");
-        match event {
-            None => {},
-            Some(Ok(LiveRunEvent::NativeToolBatch(tools))) => {
-                panic!("allowed=None must not invent a client tool: {tools:?}");
-            },
-            Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::TextDelta {
-                text,
-            }))) => {
-                assert!(
-                    !text.contains("<tool_use") && !text.contains("<parameter"),
-                    "allowed=None XML must not leak as transcript: {text}"
-                );
-            },
-            other => panic!("unexpected event for unadvertised XML web_search: {other:?}"),
-        }
+        assert!(!matches!(event, Some(Ok(LiveRunEvent::NativeToolBatch(_)))));
     }
 
     #[tokio::test]
@@ -22522,31 +21672,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_search_query_exposes_web_search_without_auto_approve() {
+    async fn web_search_query_always_uses_cursor_hosted_search() {
+        use prost::Message;
+
         let allowed = BTreeSet::from(["web_search".to_string()]);
         let (cont, event, reply) =
             drive_live_frame_io(web_search_query_frame("rust async"), Some(&allowed)).await;
-        assert!(!cont, "advertised web_search query must tear down");
-        assert!(reply.is_none(), "must not auto-approve Cursor hosted search");
-        match event.expect("NativeToolBatch") {
-            Ok(LiveRunEvent::NativeToolBatch(tools)) => {
-                assert_eq!(tools[0].name, "web_search");
-                assert_eq!(tools[0].input["query"], "rust async");
-                assert!(tools[0].input.get("search_term").is_none());
-            },
-            other => panic!("expected web_search, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn web_search_query_unadvertised_still_auto_approves() {
-        use prost::Message;
-
-        let allowed = BTreeSet::from(["Read".to_string()]);
-        let (cont, event, reply) =
-            drive_live_frame_io(web_search_query_frame("rust async"), Some(&allowed)).await;
-        assert!(cont, "unadvertised search stays on Cursor hosted path");
-        assert!(event.is_none(), "must not invent web_search: {event:?}");
+        assert!(cont, "search must stay on Cursor's hosted path");
+        assert!(event.is_none(), "must not expose downstream web_search: {event:?}");
         let reply = reply.expect("auto-approve frame");
         let decoded = super::super::client::decode_upstream_frames(&reply).unwrap();
         let message = AgentClientMessage::decode(decoded[0].payload.as_ref()).unwrap();
@@ -22557,29 +21690,7 @@ mod tests {
                 .and_then(|r| r.web_search_request_response.as_ref())
                 .and_then(|r| r.approved.as_ref())
                 .is_some(),
-            "unadvertised WebSearch must still auto-approve Cursor hosted search"
-        );
-    }
-
-    #[tokio::test]
-    async fn web_search_query_none_allowed_still_auto_approves() {
-        use prost::Message;
-
-        let (cont, event, reply) =
-            drive_live_frame_io(web_search_query_frame("rust async"), None).await;
-        assert!(cont, "missing tool list must not invent web_search");
-        assert!(event.is_none(), "must not invent web_search: {event:?}");
-        let reply = reply.expect("auto-approve frame");
-        let decoded = super::super::client::decode_upstream_frames(&reply).unwrap();
-        let message = AgentClientMessage::decode(decoded[0].payload.as_ref()).unwrap();
-        assert!(
-            message
-                .interaction_response
-                .as_ref()
-                .and_then(|r| r.web_search_request_response.as_ref())
-                .and_then(|r| r.approved.as_ref())
-                .is_some(),
-            "allowed=None must auto-approve Cursor hosted search, not emit WebSearch"
+            "advertised web_search must still auto-approve Cursor hosted search"
         );
     }
 
@@ -25057,9 +24168,8 @@ mod tests {
     fn live_encoder_seed_and_token_delta_reach_monitor() {
         use crate::monitor::{EndpointKind, MonitorHandle};
 
-        let monitor = MonitorHandle::new(16);
-        monitor.request_started("req-live", Some("sess".into()), None, EndpointKind::Messages);
-        monitor.upstream_started("req-live");
+        let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+        monitor.request_started("req-live", Some("sess".into()), EndpointKind::Messages);
 
         let mut encoder = CursorSseEncoder::new("msg_test", "claude-fable-5");
         encoder.seed_estimated_input_tokens(1_200);
@@ -25071,9 +24181,10 @@ mod tests {
         assert_eq!(output, 7);
 
         monitor.stream_progress("req-live", 64, 1, Some(input), Some(output));
-        let active = &monitor.snapshot().active[0];
-        assert_eq!(active.input_tokens, Some(1_200));
-        assert_eq!(active.output_tokens, Some(7));
+        monitor.request_completed("req-live", 200, None, None);
+        let completed = completions.try_recv().expect("completed request");
+        assert_eq!(completed.input_tokens, Some(1_200));
+        assert_eq!(completed.output_tokens, Some(7));
     }
 
     #[test]

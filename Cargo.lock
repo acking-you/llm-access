@@ -4818,7 +4818,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "flate2",
- "fs2",
  "futures-util",
  "hex",
  "http",

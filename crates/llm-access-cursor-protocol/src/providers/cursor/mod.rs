@@ -3,13 +3,11 @@ pub mod client;
 pub mod connect;
 pub mod conversation;
 pub mod exec_results;
-pub mod hosted_web_search;
 pub mod http1;
 pub(crate) mod identity;
 pub mod live;
 pub mod model;
 pub mod native_tools;
-pub(crate) mod operation_ledger;
 pub mod proto;
 pub mod request;
 pub mod response;
@@ -52,11 +50,6 @@ use crate::{
         client::{CursorError, CursorHttpClient, CursorRunOptions},
         connect::cursor_connect_error_is_missing_image,
         exec_results::PendingCursorExec,
-        hosted_web_search::{
-            extract_web_search_query, hosted_web_search_json_response,
-            hosted_web_search_sse_response, is_hosted_web_search_request,
-            maybe_handle_hosted_web_fetch, search_web,
-        },
         live::{
             CursorLiveRunHandle, EMPTY_TURN_CHECKPOINT_CONTINUE_PROMPT, EMPTY_TURN_RETRY_NOTE,
             LIVE_AMBIGUOUS_OPEN_TTL, LIVE_H2_OPEN_ATTEMPT, LiveEventResult, LiveReplacementClaim,
@@ -2434,37 +2427,6 @@ async fn start_live_events_with_retries_with_client_type(
         };
         let admission = admission.expect("live admission is present for a claimed slot");
         reservation.set_operation_fingerprint(operation_fingerprint);
-        match reservation.begin_durable_operation() {
-            operation_ledger::OperationAdmission::Allowed => {},
-            operation_ledger::OperationAdmission::DuplicateCompleted => {
-                reservation.release();
-                return Err(CursorError::new(
-                    409,
-                    "Cursor operation already completed; refusing duplicate replay",
-                    None,
-                ));
-            },
-            operation_ledger::OperationAdmission::Ambiguous(message) => {
-                reservation.release();
-                return Err(CursorError::new(
-                    409,
-                    format!("Cursor operation is unresolved; completion is ambiguous: {message}"),
-                    None,
-                ));
-            },
-            operation_ledger::OperationAdmission::Unavailable(error) => {
-                create_logger("cursor").error(
-                    "operation_ledger_begin_failed",
-                    Some(serde_json::Map::from_iter([("error".into(), serde_json::json!(error))])),
-                );
-                reservation.release();
-                return Err(CursorError::new(
-                    503,
-                    "Cursor operation ledger is unavailable; request was not dispatched",
-                    None,
-                ));
-            },
-        }
 
         // A request may have waited behind another generation while a policy
         // 429 arrived and opened the account/model breaker. Re-check directly
@@ -5222,31 +5184,6 @@ impl Provider for CursorProvider {
             BridgeRegistry::remove(&bridge_key);
         }
 
-        // Hosted search/fetch run after Cursor auth so a logged-out proxy is
-        // not an open SSRF/search endpoint. Incoming Anthropic tokens are still
-        // unused; the gate is the stored Cursor login on this host.
-        if is_hosted_web_search_request(&body) {
-            let query = extract_web_search_query(&body).unwrap_or_default();
-            if query.trim().is_empty() {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    "web_search requires a non-empty query",
-                );
-            }
-            let (hits, error) = match search_web(&query).await {
-                Ok(hits) => (hits, None),
-                Err(err) => (Vec::new(), Some(err)),
-            };
-            if want_stream {
-                return hosted_web_search_sse_response(message_id, wire_model, query, hits, error);
-            }
-            return hosted_web_search_json_response(message_id, wire_model, query, hits, error);
-        }
-        if let Some(resp) = maybe_handle_hosted_web_fetch(&body, &message_id, &wire_model).await {
-            return resp;
-        }
-
         // The registry work above may wait for a previous generation to
         // finish. Re-check before constructing any fresh live/buffered Run so
         // a policy 429 observed during that handoff is still surfaced as a
@@ -5345,9 +5282,6 @@ impl Provider for CursorProvider {
 
         let mut client =
             shared_cursor_http_client(continuation_key.as_deref(), auth.proxy.as_ref());
-        if let Some(monitor) = ctx.monitor.as_ref() {
-            monitor.upstream_started(&ctx.req_id);
-        }
         let mut token = auth.access_token.clone();
         // Keep the selected profile id (when present) as the stable state
         // partition. It survives bearer refreshes and is updated below only
@@ -6157,7 +6091,6 @@ mod tests {
             client_request_id: client_request_id.map(str::to_owned),
             stainless_helper: None,
             session_id: Some("compact-test-session".into()),
-            session_seq: None,
             provider: "cursor".into(),
             monitor: None,
             managed_cursor: None,
@@ -6172,7 +6105,6 @@ mod tests {
             client_request_id: None,
             stainless_helper: None,
             session_id: session_id.map(str::to_owned),
-            session_seq: None,
             provider: "cursor".into(),
             monitor: None,
             managed_cursor: None,
@@ -8729,7 +8661,6 @@ mod tests {
             client_request_id: None,
             stainless_helper: None,
             session_id: Some("parent-session".into()),
-            session_seq: None,
             provider: "cursor".into(),
             monitor: None,
             managed_cursor: None,
@@ -8754,7 +8685,6 @@ mod tests {
             client_request_id: None,
             stainless_helper: None,
             session_id: Some("shared-session".into()),
-            session_seq: None,
             provider: "cursor".into(),
             monitor: None,
             managed_cursor: None,
@@ -8766,7 +8696,6 @@ mod tests {
             client_request_id: None,
             stainless_helper: None,
             session_id: Some("shared-session".into()),
-            session_seq: None,
             provider: "cursor".into(),
             monitor: None,
             managed_cursor: None,
@@ -8805,7 +8734,6 @@ mod tests {
             client_request_id: None,
             stainless_helper: None,
             session_id: Some(session.clone()),
-            session_seq: None,
             provider: "cursor".into(),
             monitor: None,
             managed_cursor: None,
@@ -8827,7 +8755,6 @@ mod tests {
             client_request_id: None,
             stainless_helper: None,
             session_id: Some(session.clone()),
-            session_seq: None,
             provider: "cursor".into(),
             monitor: None,
             managed_cursor: None,

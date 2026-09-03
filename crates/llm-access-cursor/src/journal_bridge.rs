@@ -108,8 +108,6 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
             serde_json::json!({
                 "protocol": "cursor-agent-run",
                 "session_id": request.session_id,
-                "session_seq": request.session_seq,
-                "project": request.project,
                 "client_type": request.client_type,
                 "effort": request.effort,
                 "transport": request.provider,
@@ -151,8 +149,6 @@ mod tests {
         let event = event_from_completed(&CompletedRequest {
             request_id: "request-1".into(),
             session_id: Some("session-1".into()),
-            session_seq: Some(2),
-            project: None,
             provider: Some("cursor".into()),
             model: Some("claude-sonnet-4-5".into()),
             account_name: Some("cursor-account-a".into()),
@@ -169,7 +165,6 @@ mod tests {
             client_type: Some("cli".into()),
             effort: None,
             endpoint: EndpointKind::Messages,
-            started_at: now,
             finished_at: now,
             status: RequestStatus::Completed,
             http_status: Some(200),
@@ -202,8 +197,6 @@ mod tests {
         CompletedRequest {
             request_id: "request-1".into(),
             session_id: None,
-            session_seq: None,
-            project: None,
             provider: Some("cursor".into()),
             model: None,
             account_name: None,
@@ -215,7 +208,6 @@ mod tests {
             client_type: None,
             effort: None,
             endpoint: EndpointKind::Messages,
-            started_at: now,
             finished_at: now,
             status: RequestStatus::Completed,
             http_status: Some(200),

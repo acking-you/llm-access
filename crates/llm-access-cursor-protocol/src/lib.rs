@@ -12,7 +12,6 @@ pub mod providers;
 pub mod registry;
 pub mod retry;
 pub mod server;
-pub mod session;
 
 pub use crate::{
     anthropic::{
