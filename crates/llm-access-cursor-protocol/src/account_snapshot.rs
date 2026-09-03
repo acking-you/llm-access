@@ -1,0 +1,516 @@
+//! Administrative identity, allowance, catalog, and billed-usage snapshots.
+//!
+//! These calls run only on explicit operator refreshes or the low-frequency
+//! background maintenance loop. The durable control plane stores the
+//! last-good result so account list rendering never performs an upstream N+1
+//! request and transient failures do not erase useful state.
+
+use std::time::Duration;
+
+use anyhow::{Context, anyhow};
+use llm_access_core::store::{
+    AdminCursorAccountCredential, AdminCursorModelBilledUsage, AdminCursorUpstreamIdentity,
+    AdminCursorUpstreamModel, AdminCursorUpstreamPlan, AdminCursorUpstreamSnapshot,
+    AdminCursorUpstreamUsage, CursorUpstream,
+};
+use serde_json::{Value, json};
+
+const CURSOR_CONNECT_USER_AGENT: &str = "connect-es/1.6.1";
+
+/// Snapshot together with identity fields promoted onto the account row for
+/// search and compact inventory rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefreshedAdminCursorSnapshot {
+    pub email: Option<String>,
+    pub user_id: Option<String>,
+    pub snapshot: AdminCursorUpstreamSnapshot,
+}
+
+/// Query the upstream APIs owned by the credential's provider.
+pub async fn fetch_admin_cursor_snapshot(
+    credential: &AdminCursorAccountCredential,
+) -> anyhow::Result<RefreshedAdminCursorSnapshot> {
+    let auth: Value = serde_json::from_str(&credential.auth_json)
+        .context("managed Cursor account auth is not valid JSON")?;
+    let access_token = json_string(&auth, &["accessToken", "access_token", "access"])
+        .ok_or_else(|| anyhow!("managed Cursor account has no access token"))?;
+    let client = llm_access_support::provider_http::apply_provider_proxy(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30)),
+        credential.proxy.as_ref(),
+    )?
+    .build()
+    .context("build Cursor account snapshot client")?;
+
+    match credential.upstream_provider {
+        CursorUpstream::Cursor => fetch_cursor_snapshot(&client, &access_token).await,
+        CursorUpstream::Grok => fetch_grok_snapshot(&client, &access_token).await,
+    }
+}
+
+async fn fetch_cursor_snapshot(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> anyhow::Result<RefreshedAdminCursorSnapshot> {
+    let base = crate::config::cursor_auth_base_url();
+    let me_call = post_cursor_dashboard(client, &base, access_token, "GetMe", json!({}));
+    let plan_call = post_cursor_dashboard(client, &base, access_token, "GetPlanInfo", json!({}));
+    let usage_call =
+        post_cursor_dashboard(client, &base, access_token, "GetCurrentPeriodUsage", json!({}));
+    let models_call = post_cursor_agent(client, &base, access_token, "GetUsableModels", json!({}));
+    let (me, plan_result, usage_result, models_result) =
+        tokio::join!(me_call, plan_call, usage_call, models_call);
+    let me = me.context("fetch Cursor identity")?;
+    let mut warnings = Vec::new();
+    let current_usage = match usage_result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            warnings.push(format!("Cursor GetCurrentPeriodUsage failed: {error}"));
+            None
+        },
+    };
+    let models = match models_result {
+        Ok(value) => parse_cursor_models(&value),
+        Err(error) => {
+            warnings.push(format!("Cursor GetUsableModels failed: {error}"));
+            Vec::new()
+        },
+    };
+    let identity = AdminCursorUpstreamIdentity {
+        email: value_string(&me, "email"),
+        user_id: value_i64(&me, "userId").map(|value| value.to_string()),
+        first_name: value_string(&me, "firstName"),
+        last_name: value_string(&me, "lastName"),
+        subscription_tier: plan_result
+            .as_ref()
+            .ok()
+            .and_then(|value| value.pointer("/planInfo/planName"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    };
+    let plan = match plan_result {
+        Ok(plan) => Some(parse_cursor_plan(&plan, current_usage.as_ref().unwrap_or(&Value::Null))),
+        Err(error) => {
+            warnings.push(format!("Cursor GetPlanInfo failed: {error}"));
+            None
+        },
+    };
+    let mut usage = current_usage.as_ref().map(parse_cursor_usage);
+    let mut model_billed_usage = Vec::new();
+    let mut cost_source = None;
+    if let (Some(user_id), Some(start), Some(end)) = (
+        value_i64(&me, "userId"),
+        current_usage
+            .as_ref()
+            .and_then(|value| value_i64(value, "billingCycleStart")),
+        current_usage
+            .as_ref()
+            .and_then(|value| value_i64(value, "billingCycleEnd")),
+    ) {
+        let request = json!({
+            "teamId": 0,
+            "userId": user_id,
+            "startDate": start.to_string(),
+            "endDate": end.to_string(),
+        });
+        match post_cursor_dashboard(
+            client,
+            &base,
+            access_token,
+            "GetAggregatedUsageEvents",
+            request,
+        )
+        .await
+        {
+            Ok(aggregated) => {
+                if let Some(usage) = usage.as_mut() {
+                    usage.total_cost_cents = cursor_total_cost_cents(&aggregated);
+                }
+                model_billed_usage = parse_cursor_billed_usage(&aggregated);
+                cost_source = Some("cursor_dashboard_aggregated_usage_events".to_string());
+            },
+            Err(error) => warnings.push(format!("Cursor GetAggregatedUsageEvents failed: {error}")),
+        }
+    }
+
+    Ok(RefreshedAdminCursorSnapshot {
+        email: identity.email.clone(),
+        user_id: identity.user_id.clone(),
+        snapshot: AdminCursorUpstreamSnapshot {
+            identity,
+            plan,
+            usage,
+            models,
+            model_billed_usage,
+            cost_source,
+            warnings,
+        },
+    })
+}
+
+async fn fetch_grok_snapshot(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> anyhow::Result<RefreshedAdminCursorSnapshot> {
+    let base = crate::config::grok_base_url();
+    let version = crate::config::grok_client_version();
+    let user = get_grok(
+        client,
+        &format!("{}/user?include=subscription", base.trim_end_matches('/')),
+        access_token,
+        &version,
+        None,
+        None,
+    )
+    .await
+    .context("fetch Grok identity")?;
+    let user_id = value_string(&user, "userId")
+        .ok_or_else(|| anyhow!("Grok identity response has no userId"))?;
+    let email = value_string(&user, "email");
+    let models_url = format!("{}/models", base.trim_end_matches('/'));
+    let billing_url = format!("{}/billing?format=credits", base.trim_end_matches('/'));
+    let models_call =
+        get_grok(client, &models_url, access_token, &version, Some(&user_id), email.as_deref());
+    let billing_call =
+        get_grok(client, &billing_url, access_token, &version, Some(&user_id), email.as_deref());
+    let (models_result, billing_result) = tokio::join!(models_call, billing_call);
+    let mut warnings = Vec::new();
+    let models = match models_result {
+        Ok(value) => parse_grok_models(&value),
+        Err(error) => {
+            warnings.push(format!("Grok models refresh failed: {error}"));
+            Vec::new()
+        },
+    };
+    let usage = match billing_result {
+        Ok(value) => Some(parse_grok_usage(&value)),
+        Err(error) => {
+            warnings.push(format!("Grok billing refresh failed: {error}"));
+            None
+        },
+    };
+    let subscription_tier = value_string(&user, "subscriptionTier");
+    let identity = AdminCursorUpstreamIdentity {
+        email: email.clone(),
+        user_id: Some(user_id.clone()),
+        first_name: value_string(&user, "firstName"),
+        last_name: value_string(&user, "lastName"),
+        subscription_tier: subscription_tier.clone(),
+    };
+
+    Ok(RefreshedAdminCursorSnapshot {
+        email,
+        user_id: Some(user_id),
+        snapshot: AdminCursorUpstreamSnapshot {
+            identity,
+            plan: Some(AdminCursorUpstreamPlan {
+                name: subscription_tier,
+                ..AdminCursorUpstreamPlan::default()
+            }),
+            usage,
+            models,
+            model_billed_usage: Vec::new(),
+            cost_source: Some("grok_billing_credits".to_string()),
+            warnings,
+        },
+    })
+}
+
+async fn post_cursor_dashboard(
+    client: &reqwest::Client,
+    base: &str,
+    access_token: &str,
+    method: &str,
+    body: Value,
+) -> anyhow::Result<Value> {
+    post_connect_json(
+        client,
+        format!("{}/aiserver.v1.DashboardService/{method}", base.trim_end_matches('/')),
+        access_token,
+        body,
+    )
+    .await
+}
+
+async fn post_cursor_agent(
+    client: &reqwest::Client,
+    base: &str,
+    access_token: &str,
+    method: &str,
+    body: Value,
+) -> anyhow::Result<Value> {
+    post_connect_json(
+        client,
+        format!("{}/agent.v1.AgentService/{method}", base.trim_end_matches('/')),
+        access_token,
+        body,
+    )
+    .await
+}
+
+async fn post_connect_json(
+    client: &reqwest::Client,
+    url: String,
+    access_token: &str,
+    body: Value,
+) -> anyhow::Result<Value> {
+    let response = client
+        .post(url)
+        .bearer_auth(access_token)
+        .header("content-type", "application/json")
+        .header("connect-protocol-version", "1")
+        .header("user-agent", CURSOR_CONNECT_USER_AGENT)
+        .json(&body)
+        .send()
+        .await
+        .context("send Cursor Connect request")?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(anyhow!("Cursor upstream returned HTTP {}", status.as_u16()));
+    }
+    response
+        .json::<Value>()
+        .await
+        .context("decode Cursor Connect response")
+}
+
+async fn get_grok(
+    client: &reqwest::Client,
+    url: &str,
+    access_token: &str,
+    client_version: &str,
+    user_id: Option<&str>,
+    email: Option<&str>,
+) -> anyhow::Result<Value> {
+    let mut request = client
+        .get(url)
+        .bearer_auth(access_token)
+        .header("X-XAI-Token-Auth", "xai-grok-cli")
+        .header("x-grok-client-version", client_version)
+        .header("x-grok-client-mode", "interactive")
+        .header("x-grok-client-identifier", "grok-shell");
+    if let Some(user_id) = user_id {
+        request = request.header("x-userid", user_id);
+    }
+    if let Some(email) = email {
+        request = request.header("x-email", email);
+    }
+    let response = request.send().await.context("send Grok account request")?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(anyhow!("Grok upstream returned HTTP {}", status.as_u16()));
+    }
+    response
+        .json::<Value>()
+        .await
+        .context("decode Grok account response")
+}
+
+fn parse_cursor_plan(plan: &Value, current_usage: &Value) -> AdminCursorUpstreamPlan {
+    let value = plan.get("planInfo").unwrap_or(plan);
+    AdminCursorUpstreamPlan {
+        name: value_string(value, "planName"),
+        price_label: value_string(value, "price"),
+        included_amount_cents: value_i64(value, "includedAmountCents"),
+        billing_cycle_start_ms: value_i64(current_usage, "billingCycleStart"),
+        billing_cycle_end_ms: value_i64(current_usage, "billingCycleEnd")
+            .or_else(|| value_i64(value, "billingCycleEnd")),
+    }
+}
+
+fn parse_cursor_usage(value: &Value) -> AdminCursorUpstreamUsage {
+    let usage = value.get("planUsage").unwrap_or(&Value::Null);
+    AdminCursorUpstreamUsage {
+        total_percent_used: value_f64(usage, "totalPercentUsed"),
+        auto_percent_used: value_f64(usage, "autoPercentUsed"),
+        api_percent_used: value_f64(usage, "apiPercentUsed"),
+        ..AdminCursorUpstreamUsage::default()
+    }
+}
+
+fn parse_cursor_models(value: &Value) -> Vec<AdminCursorUpstreamModel> {
+    value
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let model_id = value_string(model, "modelId")?;
+            Some(AdminCursorUpstreamModel {
+                model_id,
+                display_model_id: value_string(model, "displayModelId"),
+                display_name: value_string(model, "displayName")
+                    .or_else(|| value_string(model, "displayNameShort")),
+                max_mode: model.get("maxMode").and_then(Value::as_bool),
+                aliases: model
+                    .get("aliases")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+                context_window: None,
+                max_completion_tokens: None,
+            })
+        })
+        .collect()
+}
+
+fn parse_cursor_billed_usage(value: &Value) -> Vec<AdminCursorModelBilledUsage> {
+    let mut usage = value
+        .get("aggregations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            Some(AdminCursorModelBilledUsage {
+                model: value_string(model, "modelIntent")?,
+                input_tokens: value_u64(model, "inputTokens").unwrap_or(0),
+                output_tokens: value_u64(model, "outputTokens").unwrap_or(0),
+                cache_write_tokens: value_u64(model, "cacheWriteTokens").unwrap_or(0),
+                cache_read_tokens: value_u64(model, "cacheReadTokens").unwrap_or(0),
+                total_cost_cents: value_f64(model, "totalCents").unwrap_or(0.0),
+            })
+        })
+        .collect::<Vec<_>>();
+    usage.sort_by(|left, right| {
+        right
+            .total_cost_cents
+            .total_cmp(&left.total_cost_cents)
+            .then_with(|| left.model.cmp(&right.model))
+    });
+    usage
+}
+
+fn cursor_total_cost_cents(value: &Value) -> Option<f64> {
+    value_f64(value, "totalCents").or_else(|| value_f64(value, "totalCostCents"))
+}
+
+fn parse_grok_models(value: &Value) -> Vec<AdminCursorUpstreamModel> {
+    value
+        .get("data")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let model_id = value_string(model, "model")
+                .or_else(|| value_string(model, "modelId"))
+                .or_else(|| value_string(model, "id"))?;
+            Some(AdminCursorUpstreamModel {
+                model_id,
+                display_model_id: value_string(model, "id"),
+                display_name: value_string(model, "name"),
+                max_mode: None,
+                aliases: Vec::new(),
+                context_window: value_u64(model, "contextWindow")
+                    .or_else(|| value_u64(model, "context_window")),
+                max_completion_tokens: value_u64(model, "maxCompletionTokens")
+                    .or_else(|| value_u64(model, "max_completion_tokens")),
+            })
+        })
+        .collect()
+}
+
+fn parse_grok_usage(value: &Value) -> AdminCursorUpstreamUsage {
+    let config = value.get("config").unwrap_or(&Value::Null);
+    let current_period = config.get("currentPeriod").unwrap_or(&Value::Null);
+    AdminCursorUpstreamUsage {
+        credit_usage_percent: value_f64(config, "creditUsagePercent"),
+        included_limit_cents: nested_cent(config, "monthlyLimit"),
+        included_used_cents: nested_cent(config, "used"),
+        on_demand_cap_cents: nested_cent(config, "onDemandCap"),
+        on_demand_used_cents: nested_cent(config, "onDemandUsed"),
+        prepaid_balance_cents: nested_cent(config, "prepaidBalance"),
+        period_start: value_string(current_period, "start")
+            .or_else(|| value_string(config, "billingPeriodStart")),
+        period_end: value_string(current_period, "end")
+            .or_else(|| value_string(config, "billingPeriodEnd")),
+        ..AdminCursorUpstreamUsage::default()
+    }
+}
+
+fn nested_cent(value: &Value, field: &str) -> Option<i64> {
+    value.get(field).and_then(|value| value_i64(value, "val"))
+}
+
+fn json_string(value: &Value, fields: &[&str]) -> Option<String> {
+    fields.iter().find_map(|field| value_string(value, field))
+}
+
+fn value_string(value: &Value, field: &str) -> Option<String> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn value_i64(value: &Value, field: &str) -> Option<i64> {
+    let value = value.get(field)?;
+    value
+        .as_i64()
+        .or_else(|| value.as_str()?.parse::<i64>().ok())
+}
+
+fn value_u64(value: &Value, field: &str) -> Option<u64> {
+    let value = value.get(field)?;
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.parse::<u64>().ok())
+}
+
+fn value_f64(value: &Value, field: &str) -> Option<f64> {
+    let value = value.get(field)?;
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_snapshot_parses_exact_provider_billed_costs() {
+        let value = json!({
+            "totalCents": 1.2345,
+            "aggregations": [{
+                "modelIntent": "claude-fable-5-1-thinking-max",
+                "inputTokens": "12",
+                "outputTokens": "3",
+                "cacheWriteTokens": "4",
+                "cacheReadTokens": "9",
+                "totalCents": 1.2345
+            }]
+        });
+        let rows = parse_cursor_billed_usage(&value);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model, "claude-fable-5-1-thinking-max");
+        assert_eq!(rows[0].cache_read_tokens, 9);
+        assert_eq!(rows[0].total_cost_cents, 1.2345);
+        assert_eq!(cursor_total_cost_cents(&value), Some(1.2345));
+    }
+
+    #[test]
+    fn grok_snapshot_accepts_percentage_and_legacy_cent_fields() {
+        let value = json!({
+            "config": {
+                "creditUsagePercent": 37.5,
+                "monthlyLimit": {"val": 2000},
+                "used": {"val": 750},
+                "prepaidBalance": {"val": 125},
+                "currentPeriod": {"start": "2026-09-01T00:00:00Z", "end": "2026-10-01T00:00:00Z"}
+            }
+        });
+        let usage = parse_grok_usage(&value);
+        assert_eq!(usage.credit_usage_percent, Some(37.5));
+        assert_eq!(usage.included_limit_cents, Some(2000));
+        assert_eq!(usage.prepaid_balance_cents, Some(125));
+        assert_eq!(usage.period_end.as_deref(), Some("2026-10-01T00:00:00Z"));
+    }
+}

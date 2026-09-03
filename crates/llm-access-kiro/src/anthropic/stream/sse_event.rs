@@ -18,11 +18,10 @@ impl SseEvent {
     /// Formats this event as a standard SSE text frame (`event: ...\ndata:
     /// ...\n\n`).
     pub fn to_sse_string(&self) -> String {
-        format!(
-            "event: {}\ndata: {}\n\n",
-            self.event,
-            serde_json::to_string(&self.data).unwrap_or_default()
+        String::from_utf8(
+            llm_access_support::sse::encode_json_sse(&self.event, &self.data).to_vec(),
         )
+        .expect("SSE JSON encoding is UTF-8")
     }
 }
 

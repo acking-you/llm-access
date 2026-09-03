@@ -290,11 +290,17 @@ def self_test() -> None:
     assert store.mode == "subset"
     assert store.clippy_crates == frozenset({"llm-access-store"})
     assert store.test_crates == frozenset(
-        {"llm-access", "llm-access-ai-review", "llm-access-codex-image", "llm-access-store"}
+        {
+            "llm-access",
+            "llm-access-ai-review",
+            "llm-access-codex-image",
+            "llm-access-cursor",
+            "llm-access-store",
+        }
     )
     codex = classify(["crates/llm-access-codex/src/request/mod.rs"])
     assert codex.test_crates == frozenset(
-        {"llm-access", "llm-access-codex", "llm-access-codex-image"}
+        {"llm-access", "llm-access-codex", "llm-access-codex-image", "llm-access-cursor"}
     )
     print("affected-crate selector self-test passed")
 

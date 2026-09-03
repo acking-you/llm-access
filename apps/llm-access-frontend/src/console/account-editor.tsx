@@ -1,6 +1,6 @@
 import { Activity, Bot, RefreshCw, RotateCcw, Save, ScanSearch, ShieldCheck } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
-import { gatewayApi } from "./gateway-api";
+import { gatewayApi, providerAdminRoot, type InventoryProvider } from "./gateway-api";
 import type { JsonObject, JsonValue } from "./model";
 import {
   boolValue,
@@ -18,7 +18,7 @@ import {
 import { ErrorNotice, InlineNotice, JsonInspector, KeyValueGrid, Pill, ProgressBar } from "./components";
 
 interface AccountEditorProps {
-  provider: "codex" | "kiro";
+  provider: InventoryProvider;
   account: JsonObject;
   proxies: JsonObject[];
   onUpdated: (account: JsonObject) => void;
@@ -52,6 +52,13 @@ interface KiroDraft {
   poolStrategy: string;
   proxy: string;
   probeModel: string;
+}
+
+interface CursorDraft {
+  requestMax: string;
+  requestRpm: string;
+  requestMin: string;
+  proxy: string;
 }
 
 function optionalNumberText(value: JsonValue | undefined): string {
@@ -104,6 +111,15 @@ function kiroDraft(account: JsonObject): KiroDraft {
     poolStrategy: text(account.pool_strategy, "balanced"),
     proxy: proxyChoice(account),
     probeModel: "claude-sonnet-4-6",
+  };
+}
+
+function cursorDraft(account: JsonObject): CursorDraft {
+  return {
+    requestMax: optionalNumberText(account.request_max_concurrency),
+    requestRpm: optionalNumberText(account.request_rpm_limit) || "30",
+    requestMin: optionalNumberText(account.request_min_start_interval_ms),
+    proxy: proxyChoice(account),
   };
 }
 
@@ -183,6 +199,19 @@ function kiroMutationBody(kiro: KiroDraft): JsonObject {
   };
 }
 
+function cursorMutationBody(cursor: CursorDraft): JsonObject {
+  const requestMax = parseInteger(cursor.requestMax, "最大并发", { optional: true, min: 1, max: 1024 });
+  const requestMin = parseInteger(cursor.requestMin, "最小起步间隔", { optional: true });
+  return {
+    request_max_concurrency: requestMax,
+    request_rpm_limit: parseInteger(cursor.requestRpm, "RPM", { min: 1 }),
+    request_min_start_interval_ms: requestMin,
+    request_max_concurrency_unlimited: requestMax === null,
+    request_min_start_interval_ms_unlimited: requestMin === null,
+    ...proxyPatch(cursor.proxy),
+  };
+}
+
 function ProxySelect(props: {
   value: string;
   proxies: JsonObject[];
@@ -205,9 +234,48 @@ function ProxySelect(props: {
   );
 }
 
-function AccountIdentity(props: { provider: "codex" | "kiro"; account: JsonObject }) {
+function AccountIdentity(props: { provider: InventoryProvider; account: JsonObject }) {
   const account = props.account;
-  const codex = props.provider === "codex";
+  const items = props.provider === "codex" ? [
+    { label: "Account ID", value: text(account.account_id) },
+    { label: "Email", value: text(account.email) },
+    { label: "Plan", value: text(account.plan_type) },
+    { label: "Installation ID", value: text(account.installation_id) },
+    { label: "Token 过期", value: formatTime(account.access_token_expires_at) },
+    { label: "Token 刷新", value: formatTime(account.last_refresh) },
+    { label: "Usage 检查", value: formatTime(account.last_usage_checked_at) },
+    { label: "Usage 成功", value: formatTime(account.last_usage_success_at) },
+    { label: "有效代理来源", value: text(account.effective_proxy_source) },
+    { label: "有效代理槽位", value: text(account.effective_proxy_config_name) },
+    { label: "有效代理 URL", value: text(account.effective_proxy_url) },
+  ] : props.provider === "kiro" ? [
+    { label: "Email", value: text(account.email) },
+    { label: "Provider", value: text(account.provider) },
+    { label: "Auth method", value: text(account.auth_method) },
+    { label: "Refresh token", value: boolValue(account.has_refresh_token) ? "present" : "missing", tone: boolValue(account.has_refresh_token) ? "success" as const : "danger" as const },
+    { label: "订阅", value: text(account.subscription_title, text(pathValue(account, "balance.subscription_title"))) },
+    { label: "Auth 过期", value: text(account.expires_at) },
+    { label: "Region", value: `${text(account.region)} / ${text(account.auth_region)} / ${text(account.api_region)}` },
+    { label: "Profile ARN", value: text(account.profile_arn) },
+    { label: "来源", value: text(account.source) },
+    { label: "最后导入", value: formatTime(account.last_imported_at) },
+    { label: "缓存状态", value: text(pathValue(account, "cache.status")) },
+    { label: "缓存成功", value: formatTime(pathValue(account, "cache.last_success_at")) },
+    { label: "有效代理来源", value: text(account.effective_proxy_source) },
+    { label: "有效代理槽位", value: text(account.effective_proxy_config_name) },
+    { label: "有效代理 URL", value: text(account.effective_proxy_url) },
+  ] : [
+    { label: "上游", value: text(account.upstream_provider, "cursor") },
+    { label: "Email", value: text(account.email) },
+    { label: "User ID", value: text(account.user_id) },
+    { label: "订阅", value: text(pathValue(account, "upstream_snapshot.identity.subscription_tier"), text(pathValue(account, "upstream_snapshot.plan.name"))) },
+    { label: "上游快照", value: formatTime(account.upstream_snapshot_at_ms) },
+    { label: "来源", value: text(account.source) },
+    { label: "Access token", value: boolValue(account.has_access_token) ? "present" : "missing", tone: boolValue(account.has_access_token) ? "success" as const : "danger" as const },
+    { label: "代理模式", value: text(account.proxy_mode, "inherit") },
+    { label: "代理槽位", value: text(account.proxy_config_id) },
+    { label: "更新时间", value: formatTime(account.updated_at_ms) },
+  ];
   return (
     <section className="console-account-section">
       <div className="console-section-head">
@@ -216,41 +284,12 @@ function AccountIdentity(props: { provider: "codex" | "kiro"; account: JsonObjec
           {text(account.status, boolValue(account.disabled) ? "disabled" : "active")}
         </Pill>
       </div>
-      <KeyValueGrid
-        items={codex ? [
-          { label: "Account ID", value: text(account.account_id) },
-          { label: "Email", value: text(account.email) },
-          { label: "Plan", value: text(account.plan_type) },
-          { label: "Installation ID", value: text(account.installation_id) },
-          { label: "Token 过期", value: formatTime(account.access_token_expires_at) },
-          { label: "Token 刷新", value: formatTime(account.last_refresh) },
-          { label: "Usage 检查", value: formatTime(account.last_usage_checked_at) },
-          { label: "Usage 成功", value: formatTime(account.last_usage_success_at) },
-          { label: "有效代理来源", value: text(account.effective_proxy_source) },
-          { label: "有效代理槽位", value: text(account.effective_proxy_config_name) },
-          { label: "有效代理 URL", value: text(account.effective_proxy_url) },
-        ] : [
-          { label: "Email", value: text(account.email) },
-          { label: "Provider", value: text(account.provider) },
-          { label: "Auth method", value: text(account.auth_method) },
-          { label: "Refresh token", value: boolValue(account.has_refresh_token) ? "present" : "missing", tone: boolValue(account.has_refresh_token) ? "success" : "danger" },
-          { label: "订阅", value: text(account.subscription_title, text(pathValue(account, "balance.subscription_title"))) },
-          { label: "Auth 过期", value: text(account.expires_at) },
-          { label: "Region", value: `${text(account.region)} / ${text(account.auth_region)} / ${text(account.api_region)}` },
-          { label: "Profile ARN", value: text(account.profile_arn) },
-          { label: "来源", value: text(account.source) },
-          { label: "最后导入", value: formatTime(account.last_imported_at) },
-          { label: "缓存状态", value: text(pathValue(account, "cache.status")) },
-          { label: "缓存成功", value: formatTime(pathValue(account, "cache.last_success_at")) },
-          { label: "有效代理来源", value: text(account.effective_proxy_source) },
-          { label: "有效代理槽位", value: text(account.effective_proxy_config_name) },
-          { label: "有效代理 URL", value: text(account.effective_proxy_url) },
-        ]}
-      />
+      <KeyValueGrid items={items} />
       {text(account.auth_refresh_error_message, "") ? <InlineNotice tone="warning">Token 刷新错误：{text(account.auth_refresh_error_message)}</InlineNotice> : null}
       {text(account.usage_error_message, "") ? <InlineNotice tone="warning">Usage 刷新错误：{text(account.usage_error_message)}</InlineNotice> : null}
       {text(account.issue_summary, "") ? <InlineNotice tone="danger">账号异常：{text(account.issue_summary)}</InlineNotice> : null}
       {text(pathValue(account, "cache.error_message"), "") ? <InlineNotice tone="warning">余额缓存错误：{text(pathValue(account, "cache.error_message"))}</InlineNotice> : null}
+      {text(account.upstream_snapshot_error, "") ? <InlineNotice tone="warning">上游账号刷新错误：{text(account.upstream_snapshot_error)}</InlineNotice> : null}
     </section>
   );
 }
@@ -262,6 +301,7 @@ function formatUsd(value: unknown): string {
 }
 
 function AccountUsageSection(props: {
+  provider: InventoryProvider;
   usage: JsonObject;
   loading: boolean;
   error: string | null;
@@ -275,7 +315,7 @@ function AccountUsageSection(props: {
   return (
     <section className="console-account-section console-account-usage">
       <div className="console-section-head">
-        <div><h3>累计 Token 与美元成本</h3><small>独立持久化，不受 Usage 日志保留天数影响；金额按当前模型价格配置折算。</small></div>
+        <div><h3>{props.provider === "cursor" ? "网关累计 Token 与本地估算" : "累计 Token 与美元成本"}</h3><small>{props.provider === "cursor" ? "这里按本地价格配置估算；Cursor/Grok 上游实际扣费以账号快照中的提供商账单为准。" : "独立持久化，不受 Usage 日志保留天数影响；金额按当前模型价格配置折算。"}</small></div>
         <button type="button" className="ghost" disabled={props.loading} onClick={props.onRefresh}><RefreshCw size={14} className={props.loading ? "spin" : undefined} />刷新</button>
       </div>
       {props.error ? <ErrorNotice error={props.error} /> : null}
@@ -310,11 +350,117 @@ function AccountUsageSection(props: {
   );
 }
 
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function remainingPercent(used: unknown): number | null {
+  const value = finiteNumber(used);
+  return value === null ? null : Math.max(0, Math.min(100, 100 - value));
+}
+
+function formatCents(value: unknown): string {
+  const cents = finiteNumber(value);
+  return cents === null ? "—" : formatUsd(cents / 100);
+}
+
+function formatDateLike(value: unknown): string {
+  if (typeof value === "number") return formatTime(value);
+  if (typeof value !== "string" || !value) return "—";
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) ? formatTime(timestamp) : value;
+}
+
+function CursorUpstreamSection(props: { account: JsonObject }) {
+  const snapshot = isObject(props.account.upstream_snapshot) ? props.account.upstream_snapshot : null;
+  if (!snapshot) {
+    return (
+      <section className="console-account-section">
+        <div className="console-section-head"><h3>上游额度、模型与实际账单</h3></div>
+        <InlineNotice tone="info">尚无上游快照。点击“刷新上游信息”读取当前账号身份、额度、可用模型和提供商账单。</InlineNotice>
+      </section>
+    );
+  }
+  const provider = text(props.account.upstream_provider, "cursor");
+  const usage = isObject(snapshot.usage) ? snapshot.usage : {};
+  const plan = isObject(snapshot.plan) ? snapshot.plan : {};
+  const models = listAt(snapshot, "models");
+  const billed = listAt(snapshot, "model_billed_usage");
+  const totalRemaining = remainingPercent(usage.total_percent_used);
+  const autoRemaining = remainingPercent(usage.auto_percent_used);
+  const apiRemaining = remainingPercent(usage.api_percent_used);
+  const creditRemaining = remainingPercent(usage.credit_usage_percent);
+  const limitCents = finiteNumber(usage.included_limit_cents);
+  const usedCents = finiteNumber(usage.included_used_cents);
+  const warnings = Array.isArray(snapshot.warnings) ? snapshot.warnings.filter((value): value is string => typeof value === "string") : [];
+  return (
+    <section className="console-account-section">
+      <div className="console-section-head">
+        <div><h3>上游额度、模型与实际账单</h3><small>从当前账号的 Cursor Dashboard 或 Grok Billing API 读取并持久化；不会按模型名猜测上游扣费。</small></div>
+        <Pill tone="info">{provider === "grok" ? "Grok Billing" : "Cursor Dashboard"}</Pill>
+      </div>
+      {provider === "cursor" ? (
+        <>
+          <div className="console-quota-grid">
+            <div><span><b>总额度剩余</b><strong>{formatPercent(totalRemaining)}</strong></span><ProgressBar value={totalRemaining ?? 0} /></div>
+            <div><span><b>Auto 池剩余</b><strong>{formatPercent(autoRemaining)}</strong></span><ProgressBar value={autoRemaining ?? 0} tone="info" /></div>
+            <div><span><b>API / 指定模型池剩余</b><strong>{formatPercent(apiRemaining)}</strong></span><ProgressBar value={apiRemaining ?? 0} tone="info" /></div>
+          </div>
+          <div className="console-inline-metrics">
+            <span>账期实际扣费 <strong>{formatCents(usage.total_cost_cents)}</strong></span>
+            <span>套餐包含 <strong>{formatCents(plan.included_amount_cents)}</strong></span>
+            <span>账期结束 <strong>{formatTime(plan.billing_cycle_end_ms)}</strong></span>
+            <span>账号可用模型 <strong>{compactNumber(models.length)}</strong></span>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="console-quota-grid single">
+            <div><span><b>Credits 剩余</b><strong>{formatPercent(creditRemaining)}</strong></span><ProgressBar value={creditRemaining ?? 0} /></div>
+          </div>
+          <div className="console-inline-metrics">
+            <span>包含额度剩余 <strong>{limitCents !== null && usedCents !== null ? formatCents(Math.max(0, limitCents - usedCents)) : "—"}</strong></span>
+            <span>On-demand 已用 / 上限 <strong>{formatCents(usage.on_demand_used_cents)} / {formatCents(usage.on_demand_cap_cents)}</strong></span>
+            <span>预付余额 <strong>{formatCents(usage.prepaid_balance_cents)}</strong></span>
+            <span>账期结束 <strong>{formatDateLike(usage.period_end)}</strong></span>
+            <span>账号可用模型 <strong>{compactNumber(models.length)}</strong></span>
+          </div>
+        </>
+      )}
+      {warnings.map((warning) => <InlineNotice key={warning} tone="warning">{warning}</InlineNotice>)}
+      {billed.length > 0 ? (
+        <details className="console-usage-raw" open>
+          <summary>Cursor 账期内按模型实际扣费（{billed.length}）</summary>
+          <div className="console-table-wrap">
+            <table className="console-table console-account-usage-table">
+              <thead><tr><th>模型</th><th>输入</th><th>缓存写入</th><th>缓存读取</th><th>输出</th><th>实际扣费</th></tr></thead>
+              <tbody>{billed.map((row) => <tr key={text(row.model)}><td className="strong mono">{text(row.model)}</td><td className="tabular">{compactNumber(row.input_tokens)}</td><td className="tabular">{compactNumber(row.cache_write_tokens)}</td><td className="tabular">{compactNumber(row.cache_read_tokens)}</td><td className="tabular">{compactNumber(row.output_tokens)}</td><td className="tabular strong">{formatCents(row.total_cost_cents)}</td></tr>)}</tbody>
+            </table>
+          </div>
+        </details>
+      ) : null}
+      <details className="console-usage-raw">
+        <summary>当前账号可用模型（{models.length}）</summary>
+        <div className="console-table-wrap">
+          <table className="console-table console-account-usage-table">
+            <thead><tr><th>模型 ID</th><th>显示名称</th><th>Max</th><th>Context</th><th>最大输出</th></tr></thead>
+            <tbody>
+              {models.map((row) => <tr key={text(row.model_id)}><td className="strong mono">{text(row.model_id)}</td><td>{text(row.display_name, text(row.display_model_id))}</td><td>{row.max_mode === true ? "yes" : row.max_mode === false ? "no" : "—"}</td><td className="tabular">{row.context_window === null || row.context_window === undefined ? "—" : compactNumber(row.context_window)}</td><td className="tabular">{row.max_completion_tokens === null || row.max_completion_tokens === undefined ? "—" : compactNumber(row.max_completion_tokens)}</td></tr>)}
+              {models.length === 0 ? <tr><td colSpan={5}>上游未返回模型目录。</td></tr> : null}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+  );
+}
+
 export function AccountEditor(props: AccountEditorProps) {
   const accountName = text(props.account.name);
   const [current, setCurrent] = useState(props.account);
   const [codex, setCodex] = useState(() => codexDraft(props.account));
   const [kiro, setKiro] = useState(() => kiroDraft(props.account));
+  const [cursor, setCursor] = useState(() => cursorDraft(props.account));
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -327,6 +473,7 @@ export function AccountEditor(props: AccountEditorProps) {
     setCurrent(props.account);
     setCodex(codexDraft(props.account));
     setKiro(kiroDraft(props.account));
+    setCursor(cursorDraft(props.account));
   }, [props.account]);
 
   const loadUsage = async () => {
@@ -405,14 +552,29 @@ export function AccountEditor(props: AccountEditorProps) {
     }
   };
 
-  const statusDisabled = props.provider === "codex" ? text(current.status) === "disabled" : boolValue(current.disabled);
-  const accountBase = `/admin/${props.provider === "codex" ? "llm" : "kiro"}-gateway/accounts/${encodeURIComponent(accountName)}`;
+  const saveCursor = async (event: FormEvent) => {
+    event.preventDefault();
+    try {
+      const body = sparsePatch(cursorMutationBody(cursor), cursorMutationBody(cursorDraft(current)));
+      if (isEmptyObject(body)) {
+        setSuccess("没有修改任何字段，未向服务端提交。");
+        return;
+      }
+      await mutate("保存 Cursor/Grok 账号设置", `/admin/cursor-gateway/accounts/${encodeURIComponent(accountName)}`, "PATCH", body, body);
+    } catch (validationError) {
+      setError(validationError instanceof Error ? validationError.message : String(validationError));
+    }
+  };
+
+  const statusDisabled = props.provider === "kiro" ? boolValue(current.disabled) : text(current.status) === "disabled";
+  const accountBase = `/admin/${providerAdminRoot(props.provider)}-gateway/accounts/${encodeURIComponent(accountName)}`;
   const busy = pending !== null;
 
   return (
     <div className="console-account-editor">
       <AccountIdentity provider={props.provider} account={current} />
-      <AccountUsageSection usage={usage} loading={usageLoading} error={usageError} onRefresh={() => void loadUsage()} />
+      {props.provider === "cursor" ? <CursorUpstreamSection account={current} /> : null}
+      <AccountUsageSection provider={props.provider} usage={usage} loading={usageLoading} error={usageError} onRefresh={() => void loadUsage()} />
 
       {props.provider === "codex" ? (
         <>
@@ -478,7 +640,7 @@ export function AccountEditor(props: AccountEditorProps) {
             </div>
           </section>
         </>
-      ) : (
+      ) : props.provider === "kiro" ? (
         <>
           <section className="console-account-section">
             <div className="console-section-head"><h3>Credits 与缓存</h3></div>
@@ -508,6 +670,27 @@ export function AccountEditor(props: AccountEditorProps) {
             <div className="console-operation-grid">
               <button type="button" className="ghost" disabled={busy} onClick={() => void mutate("刷新余额", `${accountBase}/balance`, "POST")}><RefreshCw size={15} />刷新余额</button>
               <button type="button" className={statusDisabled ? "primary subtle" : "danger"} disabled={busy} onClick={() => void mutate(statusDisabled ? "启用账号" : "禁用账号", accountBase, "PATCH", { status: statusDisabled ? "active" : "disabled" }, { disabled: !statusDisabled })}><ShieldCheck size={15} />{statusDisabled ? "启用账号" : "禁用账号"}</button>
+            </div>
+          </section>
+        </>
+      ) : (
+        <>
+          <form className="console-account-section" onSubmit={(event) => void saveCursor(event)}>
+            <div className="console-section-head"><h3>调度与代理</h3></div>
+            <div className="console-form-grid account-config">
+              <label className="console-form-field"><span>最大并发</span><input type="number" min="1" max="1024" value={cursor.requestMax} placeholder="不限制" onChange={(event) => setCursor({ ...cursor, requestMax: event.target.value })} /><small>账号可同时处理的请求数；留空表示不限制。</small></label>
+              <label className="console-form-field"><span>RPM</span><input type="number" min="1" required value={cursor.requestRpm} onChange={(event) => setCursor({ ...cursor, requestRpm: event.target.value })} /><small>每分钟允许启动的请求数。</small></label>
+              <label className="console-form-field"><span>最小起步间隔（ms）</span><input type="number" min="0" value={cursor.requestMin} placeholder="不限制" onChange={(event) => setCursor({ ...cursor, requestMin: event.target.value })} /><small>留空表示不设置额外间隔。</small></label>
+              <ProxySelect value={cursor.proxy} proxies={props.proxies} onChange={(proxy) => setCursor({ ...cursor, proxy })} />
+            </div>
+            <div className="console-form-actions"><button type="submit" className="primary" disabled={busy}><Save size={15} />{pending === "保存 Cursor/Grok 账号设置" ? "保存中…" : "保存账号设置"}</button></div>
+          </form>
+
+          <section className="console-account-section">
+            <div className="console-section-head"><h3>账号操作</h3></div>
+            <div className="console-operation-grid">
+              <button type="button" className="ghost" disabled={busy} onClick={() => void mutate("刷新上游信息", `${accountBase}/refresh-upstream`, "POST")}><RefreshCw size={15} />刷新上游信息</button>
+              <button type="button" className={statusDisabled ? "primary subtle" : "danger"} disabled={busy} onClick={() => void mutate(statusDisabled ? "启用账号" : "禁用账号", accountBase, "PATCH", { status: statusDisabled ? "active" : "disabled" }, { status: statusDisabled ? "active" : "disabled" })}><ShieldCheck size={15} />{statusDisabled ? "启用账号" : "禁用账号"}</button>
             </div>
           </section>
         </>

@@ -10,9 +10,9 @@ use llm_access_core::store::{
 };
 
 use super::{
-    json::{decode_optional_json, non_negative_i64_to_u64},
     CodexAccountSettings, CodexAdminAccountListRow, KiroAdminAccountListRow, PgRow,
     ProxyEndpointCheckRow,
+    json::{decode_optional_json, non_negative_i64_to_u64},
 };
 use crate::records::{
     CodexAccountRecord, KeyBundle, KeyRecord, KeyRouteConfig, KeyUsageRollup, KiroAccountRecord,
@@ -336,6 +336,7 @@ pub fn decode_admin_proxy_config_row(row: PgRow) -> AdminProxyConfig {
         can_edit_slot_metadata: true,
         latest_codex_check: None,
         latest_kiro_check: None,
+        latest_cursor_check: None,
         traffic_snapshot: None,
     }
 }

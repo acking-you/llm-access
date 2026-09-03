@@ -39,6 +39,7 @@ mod codex_account;
 mod codex_reset_credit;
 pub(crate) mod codex_routing;
 mod config;
+mod cursor_account;
 mod decode;
 mod dispatch;
 mod dispatch_apply;
@@ -668,6 +669,38 @@ impl PostgresControlRepository {
         Self::connect_without_migrations(database_url, request_cache_config).await
     }
 
+    /// Verify that the Cursor account-pool table has been migrated.
+    pub async fn verify_cursor_account_schema(&self) -> anyhow::Result<()> {
+        self.ensure_connection_alive()?;
+        let row = self
+            .client
+            .query_one(
+                "SELECT COUNT(*) = 19 AS accounts_exist
+                 FROM information_schema.columns
+                 WHERE table_schema = 'public'
+                   AND table_name = 'llm_cursor_accounts'
+                   AND column_name IN (
+                       'account_id', 'upstream_provider', 'label', 'email', 'user_id',
+                       'status', 'source', 'auth_json', 'request_max_concurrency',
+                       'request_min_start_interval_ms', 'request_rpm_limit', 'proxy_mode',
+                       'proxy_config_id', 'last_error', 'upstream_snapshot_json',
+                       'upstream_snapshot_at_ms', 'upstream_snapshot_error',
+                       'created_at_ms', 'updated_at_ms'
+                   )",
+                &[],
+            )
+            .await
+            .context("inspect Cursor account-pool schema")?;
+        let accounts_exist: bool = row.get("accounts_exist");
+        if accounts_exist {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "Cursor account policy schema is missing; apply llm-access postgres migrations 71, \
+             74, and 75 (llm_cursor_accounts)"
+        )
+    }
+
     /// Verify that Codex image gateway columns have already been migrated.
     pub async fn verify_codex_image_gateway_schema(&self) -> anyhow::Result<()> {
         let row = self
@@ -961,12 +994,12 @@ mod tests {
             AnthropicUpstreamChannelUsageDelta, CodexResetCreditAttemptState,
             CodexResetCreditClaimOutcome, CodexResetCreditClaimRequest,
             CodexResetCreditFinishOutcome, CodexResetCreditFinishRequest, CodexResetCreditStore,
-            ControlStore, KeyUsageRollupDelta, NewAdminAnthropicUpstreamChannel,
-            NewAdminProxyConfig, NewModerationAllowlistKeyword, NewModerationBannedSession,
-            NewModerationCategory, NewModerationKeyword, NewPublicAccountContributionRequest,
-            ProviderRouteStore, ProxyTrafficTotals, PublicSubmissionStore, PublicUsageStore,
-            UsageEventSink, UsageRollupBatch, UsageRollupBatchSink,
-            MODERATION_SESSION_STATUS_UNBANNED,
+            ControlStore, KeyUsageRollupDelta, MODERATION_SESSION_STATUS_UNBANNED,
+            NewAdminAnthropicUpstreamChannel, NewAdminProxyConfig, NewModerationAllowlistKeyword,
+            NewModerationBannedSession, NewModerationCategory, NewModerationKeyword,
+            NewPublicAccountContributionRequest, ProviderRouteStore, ProxyTrafficTotals,
+            PublicSubmissionStore, PublicUsageStore, UsageEventSink, UsageRollupBatch,
+            UsageRollupBatchSink,
         },
     };
     use serde::Serialize;
@@ -1794,9 +1827,11 @@ mod tests {
 
         assert_eq!(report.routes.len(), 1);
         assert_eq!(report.routes[0].account_name, "kiro-a");
-        assert!(!report.routes[0]
-            .model_group_preferred_account_names
-            .contains_key("claude-sonnet-4"));
+        assert!(
+            !report.routes[0]
+                .model_group_preferred_account_names
+                .contains_key("claude-sonnet-4")
+        );
         assert_eq!(report.timing.candidate_count, 1);
     }
 
@@ -2823,11 +2858,12 @@ mod tests {
                 .keyword,
             "timeline vulnerability"
         );
-        assert!(repo
-            .delete_moderation_allowlist_keyword(timeline_id)
-            .await
-            .expect("delete missing allowlist keyword")
-            .is_none());
+        assert!(
+            repo.delete_moderation_allowlist_keyword(timeline_id)
+                .await
+                .expect("delete missing allowlist keyword")
+                .is_none()
+        );
 
         // A referenced category cannot be deleted; an unreferenced one can.
         assert!(repo.delete_moderation_category("weapons").await.is_err());
@@ -2846,11 +2882,12 @@ mod tests {
             .await
             .expect("delete moderation keyword");
         assert_eq!(deleted.expect("deleted row").keyword, "build a bomb");
-        assert!(repo
-            .delete_moderation_keyword(bomb.id)
-            .await
-            .expect("delete missing keyword")
-            .is_none());
+        assert!(
+            repo.delete_moderation_keyword(bomb.id)
+                .await
+                .expect("delete missing keyword")
+                .is_none()
+        );
         assert_eq!(
             repo.list_moderation_keywords()
                 .await
@@ -2884,15 +2921,18 @@ mod tests {
                     .to_string(),
             banned_at_ms: now,
         };
-        assert!(repo
-            .record_moderation_banned_session(record.clone())
-            .await
-            .expect("record banned session"));
+        assert!(
+            repo.record_moderation_banned_session(record.clone())
+                .await
+                .expect("record banned session")
+        );
         // Duplicate hit_key: ON CONFLICT DO NOTHING -> not inserted again.
-        assert!(!repo
-            .record_moderation_banned_session(record.clone())
-            .await
-            .expect("record duplicate banned session"));
+        assert!(
+            !repo
+                .record_moderation_banned_session(record.clone())
+                .await
+                .expect("record duplicate banned session")
+        );
 
         let second = NewModerationBannedSession {
             hit_key: "hit-2".to_string(),
@@ -2901,10 +2941,11 @@ mod tests {
             session_id: "sess-2".to_string(),
             ..record.clone()
         };
-        assert!(repo
-            .record_moderation_banned_session(second)
-            .await
-            .expect("record second banned session"));
+        assert!(
+            repo.record_moderation_banned_session(second)
+                .await
+                .expect("record second banned session")
+        );
 
         let banned = repo
             .list_moderation_banned_sessions(
@@ -3012,10 +3053,11 @@ mod tests {
             banned_at_ms: now + 2,
             ..record.clone()
         };
-        assert!(repo
-            .record_moderation_banned_session(followup_same_session)
-            .await
-            .expect("record follow-up hit for same session"));
+        assert!(
+            repo.record_moderation_banned_session(followup_same_session)
+                .await
+                .expect("record follow-up hit for same session")
+        );
 
         // Runtime snapshot mirrors the in-memory gate contract exactly.
         let snapshot = repo
@@ -3054,10 +3096,11 @@ mod tests {
             banned_at_ms: now + 3,
             ..record.clone()
         };
-        assert!(repo
-            .record_moderation_banned_session(retired_keyword_hit.clone())
-            .await
-            .expect("record hit for keyword retirement"));
+        assert!(
+            repo.record_moderation_banned_session(retired_keyword_hit.clone())
+                .await
+                .expect("record hit for keyword retirement")
+        );
         let reviewed_keyword_hit = NewModerationBannedSession {
             hit_key: "hit-reviewed-keyword".to_string(),
             session_key: "codex:key-1:sess-reviewed-keyword".to_string(),
@@ -3066,10 +3109,11 @@ mod tests {
             banned_at_ms: now + 4,
             ..retired_keyword_hit
         };
-        assert!(repo
-            .record_moderation_banned_session(reviewed_keyword_hit)
-            .await
-            .expect("record reviewed hit for keyword retirement"));
+        assert!(
+            repo.record_moderation_banned_session(reviewed_keyword_hit)
+                .await
+                .expect("record reviewed hit for keyword retirement")
+        );
         let reviewed_before_delete = repo
             .list_moderation_banned_sessions(
                 AdminPageRequest {
@@ -3108,10 +3152,11 @@ mod tests {
             banned_at_ms: now + 6,
             ..record.clone()
         };
-        assert!(repo
-            .record_moderation_banned_session(upstream_policy_hit)
-            .await
-            .expect("record upstream policy hit"));
+        assert!(
+            repo.record_moderation_banned_session(upstream_policy_hit)
+                .await
+                .expect("record upstream policy hit")
+        );
         assert_eq!(
             repo.delete_moderation_keyword(free_id)
                 .await

@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -49,7 +49,7 @@ pub struct AuthenticatedKey {
 }
 
 /// Resolved proxy settings for one upstream provider request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProviderProxyConfig {
     /// Proxy URL accepted by `reqwest::Proxy`.
     pub proxy_url: String,

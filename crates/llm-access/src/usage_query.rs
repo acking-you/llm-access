@@ -1,18 +1,24 @@
 //! Reusable usage query JSON contract for API and worker routes.
 
+#![cfg_attr(
+    not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")),
+    allow(dead_code, reason = "the API binary builds usage routes without an embedded DuckDB")
+)]
+
 use std::sync::{Arc, RwLock};
 
 use axum::{
+    Json,
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    Json,
 };
 use llm_access_core::{
+    provider::ProviderType,
     store::{
-        KiroLatencyRankingQuery, ProxyTrafficQuery, UsageAnalyticsStore, UsageChartPoint,
-        UsageEventPage, UsageEventQuery, UsageEventSource, UsageEventStatusKind, UsageMetricsQuery,
-        DEFAULT_USAGE_ANALYTICS_RETENTION_DAYS,
+        DEFAULT_USAGE_ANALYTICS_RETENTION_DAYS, KiroLatencyRankingQuery, ProxyTrafficQuery,
+        UsageAnalyticsStore, UsageChartPoint, UsageEventPage, UsageEventQuery, UsageEventSource,
+        UsageEventStatusKind, UsageMetricsQuery,
     },
     usage::{UsageEvent, UsageUpstreamRequest},
 };
@@ -54,6 +60,8 @@ pub(crate) struct ListUsageEventsRequest {
     end_ms: Option<i64>,
     #[serde(default)]
     source: Option<String>,
+    #[serde(default)]
+    provider_type: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
     #[serde(default)]
@@ -260,7 +268,19 @@ pub(crate) async fn list_llm_usage_events(
     State(state): State<UsageQueryState>,
     Query(request): Query<ListUsageEventsRequest>,
 ) -> Response {
-    list_usage_events(state, request, None).await
+    let provider_type = request
+        .provider_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(value) = provider_type.as_deref() {
+        if ProviderType::from_storage_str(value).is_none() {
+            return (StatusCode::BAD_REQUEST, "provider_type must be `codex`, `kiro`, or `cursor`")
+                .into_response();
+        }
+    }
+    list_usage_events(state, request, provider_type.as_deref()).await
 }
 
 /// List Kiro usage events.
@@ -710,11 +730,7 @@ fn align_up_ms(value: i64, quantum_ms: i64) -> i64 {
 }
 
 fn normalize_required_usage_time_range(start_ms: i64, end_ms: i64) -> (i64, i64) {
-    if end_ms < start_ms {
-        (end_ms, start_ms)
-    } else {
-        (start_ms, end_ms)
-    }
+    if end_ms < start_ms { (end_ms, start_ms) } else { (start_ms, end_ms) }
 }
 
 fn normalize_kiro_latency_ranking_query(
@@ -752,10 +768,8 @@ fn normalize_kiro_latency_ranking_query(
 impl From<&UsageEvent> for AdminUsageEventView {
     fn from(value: &UsageEvent) -> Self {
         let latency_ms = usage_latency_ms(value);
-        let first_kiro_frame_ms = diagnostics_i32(
-            value,
-            &["kiro_runtime_response", "first_kiro_frame_ms"],
-        );
+        let first_kiro_frame_ms =
+            diagnostics_i32(value, &["kiro_runtime_response", "first_kiro_frame_ms"]);
         let downstream_disconnect_reason = value
             .stream
             .downstream_disconnect
@@ -829,10 +843,9 @@ impl From<&UsageEvent> for AdminUsageEventView {
 }
 
 fn diagnostics_i32(value: &UsageEvent, path: &[&str]) -> Option<i32> {
-    let mut current = serde_json::from_str::<serde_json::Value>(
-        value.routing_diagnostics_json.as_deref()?,
-    )
-    .ok()?;
+    let mut current =
+        serde_json::from_str::<serde_json::Value>(value.routing_diagnostics_json.as_deref()?)
+            .ok()?;
     for segment in path {
         current = current.get(*segment)?.clone();
     }
@@ -840,10 +853,9 @@ fn diagnostics_i32(value: &UsageEvent, path: &[&str]) -> Option<i32> {
 }
 
 fn diagnostics_string(value: &UsageEvent, path: &[&str]) -> Option<String> {
-    let mut current = serde_json::from_str::<serde_json::Value>(
-        value.routing_diagnostics_json.as_deref()?,
-    )
-    .ok()?;
+    let mut current =
+        serde_json::from_str::<serde_json::Value>(value.routing_diagnostics_json.as_deref()?)
+            .ok()?;
     for segment in path {
         current = current.get(*segment)?.clone();
     }
@@ -913,8 +925,9 @@ mod tests {
     use llm_access_core::store::{UsageEventPage, UsageEventSource, UsageEventStatusKind};
 
     use super::{
+        ListUsageEventsRequest, ProxyTrafficRequest, UsageMetricsRequest,
         normalize_proxy_traffic_query, normalize_usage_metrics_query, normalize_usage_query,
-        response_from_page, ListUsageEventsRequest, ProxyTrafficRequest, UsageMetricsRequest,
+        response_from_page,
     };
 
     #[test]
@@ -1039,6 +1052,13 @@ mod tests {
         assert_eq!(query.endpoint.as_deref(), Some("/v1/responses"));
         assert_eq!(query.status_code, Some(524));
         assert_eq!(query.status_kind, None);
+    }
+
+    #[test]
+    fn normalize_usage_query_accepts_cursor_provider() {
+        let query = normalize_usage_query(ListUsageEventsRequest::default(), Some("cursor"))
+            .expect("cursor provider should normalize");
+        assert_eq!(query.provider_type.as_deref(), Some("cursor"));
     }
 
     #[test]

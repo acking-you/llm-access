@@ -1,0 +1,39 @@
+[package]
+name = "llm-access-cursor-protocol"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "Cursor AgentService/Run protocol used by llm-access-cursor"
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+base64 = "0.22"
+bytes = { workspace = true }
+flate2 = "1.0"
+futures-util = "0.3"
+http = { workspace = true }
+http-body-util = "0.1"
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+llm-access-core = { path = "../llm-access-core" }
+llm-access-support = { path = "../llm-access-support" }
+once_cell = "1.20"
+prost = "0.13"
+prost-types = "0.13"
+rand = "0.8"
+regex-lite = "0.1"
+reqwest = { workspace = true, features = ["blocking", "stream"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+hex = "0.4"
+tempfile = "3.14"

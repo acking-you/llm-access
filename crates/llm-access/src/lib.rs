@@ -11,6 +11,8 @@ mod codex_reset_credit;
 mod codex_status;
 /// Command-line and environment configuration.
 pub mod config;
+/// Low-frequency Cursor and Grok account metadata snapshots.
+pub mod cursor_snapshot_refresh;
 mod email;
 mod geoip;
 /// Local Kiro endpoints.
@@ -39,25 +41,25 @@ mod submission;
 mod support;
 /// Usage-event helpers.
 pub mod usage;
-mod usage_journal;
+/// Shared producer-side usage journal used by every llm-access data plane.
+pub mod usage_journal;
 pub mod usage_query;
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 pub mod usage_worker;
 
-use std::{
-    path::PathBuf,
-    sync::{Arc, RwLock},
-};
+#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+use std::sync::RwLock;
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Context;
 use axum::{
+    Json, Router,
     body::Body,
-    extract::{ws::WebSocketUpgrade, State},
+    extract::{State, ws::WebSocketUpgrade},
     http::{HeaderMap, HeaderValue, Request, Uri},
     middleware,
     response::Response,
     routing::{any, delete, get, post},
-    Json, Router,
 };
 use config::{CliCommand, ServeConfig, StorageConfig};
 use llm_access_codex_image::{
@@ -67,10 +69,10 @@ use llm_access_codex_image::{
 };
 use llm_access_core::store::{
     AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
-    AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
-    AdminModerationStore, AdminProxyStore, AdminReviewQueueStore, CodexResetCreditStore,
-    PublicAccessStore, PublicCommunityStore, PublicStatusStore, PublicSubmissionStore,
-    PublicUsageStore,
+    AdminCodexAccountStore, AdminConfigStore, AdminCursorAccountStore, AdminKeyStore,
+    AdminKiroAccountStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
+    CodexResetCreditStore, PublicAccessStore, PublicCommunityStore, PublicStatusStore,
+    PublicSubmissionStore, PublicUsageStore,
 };
 use moderation::ModerationGate;
 use serde::Serialize;
@@ -116,6 +118,43 @@ struct HttpState {
     public_submit_guard: Arc<submission::PublicSubmitGuard>,
     public_status_store: Arc<dyn PublicStatusStore>,
     email_notifier: Option<Arc<email::EmailNotifier>>,
+}
+
+/// Minimal shared state for the Cursor-specific administration surface.
+///
+/// The main API and the Cursor data plane share the same durable control
+/// repository, but only `llm-access-cursor` mounts this HTTP router.
+#[derive(Clone)]
+pub struct CursorAdminState {
+    admin_config_store: Arc<dyn AdminConfigStore>,
+    admin_key_store: Arc<dyn AdminKeyStore>,
+    admin_account_group_store: Arc<dyn AdminAccountGroupStore>,
+    admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
+    admin_cursor_account_store: Arc<dyn AdminCursorAccountStore>,
+}
+
+impl CursorAdminState {
+    /// Assemble the Cursor administration surface from shared store traits.
+    pub fn new(
+        admin_config_store: Arc<dyn AdminConfigStore>,
+        admin_key_store: Arc<dyn AdminKeyStore>,
+        admin_account_group_store: Arc<dyn AdminAccountGroupStore>,
+        admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
+        admin_cursor_account_store: Arc<dyn AdminCursorAccountStore>,
+    ) -> Self {
+        Self {
+            admin_config_store,
+            admin_key_store,
+            admin_account_group_store,
+            admin_account_usage_store,
+            admin_cursor_account_store,
+        }
+    }
+}
+
+/// Build the local-only Cursor administration router.
+pub fn cursor_admin_router(state: CursorAdminState) -> Router {
+    admin::cursor_admin_router(state)
 }
 
 /// Run `llm-access` from process arguments.
@@ -702,19 +741,11 @@ fn parse_allowed_origins(value: &str) -> Option<Vec<HeaderValue>> {
         .split(',')
         .filter_map(|origin| {
             let origin = origin.trim();
-            if origin.is_empty() {
-                None
-            } else {
-                origin.parse::<HeaderValue>().ok()
-            }
+            if origin.is_empty() { None } else { origin.parse::<HeaderValue>().ok() }
         })
         .collect::<Vec<_>>();
 
-    if origins.is_empty() {
-        None
-    } else {
-        Some(origins)
-    }
+    if origins.is_empty() { None } else { Some(origins) }
 }
 
 async fn provider_entry_handler(
@@ -988,9 +1019,9 @@ mod tests {
 
     use async_trait::async_trait;
     use axum::{
-        body::{to_bytes, Body},
+        body::{Body, to_bytes},
         extract::connect_info::ConnectInfo,
-        http::{header, Request, StatusCode},
+        http::{Request, StatusCode, header},
     };
     use llm_access_core::store::{AuthenticatedKey, ControlStore};
     use tower::util::ServiceExt;
@@ -1089,12 +1120,16 @@ mod tests {
             .expect("response");
 
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(response
-            .headers()
-            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
-        assert!(response
-            .headers()
-            .contains_key(header::ACCESS_CONTROL_ALLOW_HEADERS));
+        assert!(
+            response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+        assert!(
+            response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_HEADERS)
+        );
     }
 
     #[tokio::test]
@@ -1311,14 +1346,18 @@ mod tests {
         assert_eq!(value["access"]["base_url"], "https://example.test/api/llm-gateway/v1");
         assert_eq!(value["access"]["model_catalog_path"], "/api/llm-gateway/model-catalog.json");
         assert!(value["access"]["keys"].as_array().expect("keys").is_empty());
-        assert!(value["account_contributions"]["contributions"]
-            .as_array()
-            .expect("contributions")
-            .is_empty());
-        assert!(value["sponsors"]["sponsors"]
-            .as_array()
-            .expect("sponsors")
-            .is_empty());
+        assert!(
+            value["account_contributions"]["contributions"]
+                .as_array()
+                .expect("contributions")
+                .is_empty()
+        );
+        assert!(
+            value["sponsors"]["sponsors"]
+                .as_array()
+                .expect("sponsors")
+                .is_empty()
+        );
         assert_eq!(cache_control.as_deref(), Some("public, max-age=10, stale-while-revalidate=30"));
     }
 
@@ -1426,7 +1465,9 @@ mod tests {
         let body = String::from_utf8(body.to_vec()).expect("utf8 body");
         assert!(body.contains(r#""sponsor_title":"Support StaticFlow""#));
         assert!(body.contains(r#""qq_group_number":"123456""#));
-        assert!(body.contains(r#""alipay_qr_url":"/api/llm-gateway/support-assets/alipay_qr.png""#));
+        assert!(
+            body.contains(r#""alipay_qr_url":"/api/llm-gateway/support-assets/alipay_qr.png""#)
+        );
     }
 
     #[tokio::test]
@@ -1582,6 +1623,22 @@ mod tests {
         assert_eq!(value["codex_client_version"], "0.152.0");
         assert_eq!(value["kiro_prefix_cache_mode"], "prefix_tree");
         assert_eq!(value["kiro_context_usage_min_request_tokens"], 15_000);
+    }
+
+    #[tokio::test]
+    async fn main_router_does_not_mount_cursor_admin_routes() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/cursor-gateway/accounts")
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -1776,10 +1833,12 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         assert!(value["id"].as_str().expect("id").starts_with("llm-key-"));
         assert_eq!(value["name"], "external codex");
-        assert!(value["secret"]
-            .as_str()
-            .expect("secret")
-            .starts_with("sfk_"));
+        assert!(
+            value["secret"]
+                .as_str()
+                .expect("secret")
+                .starts_with("sfk_")
+        );
         assert_eq!(value["status"], "active");
         assert_eq!(value["provider_type"], "codex");
         assert_eq!(value["public_visible"], true);
@@ -1956,12 +2015,16 @@ mod tests {
             .expect("body");
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         let bindings = value["bindings"].as_array().expect("bindings array");
-        assert!(bindings
-            .iter()
-            .any(|binding| binding["provider_type"] == "codex"));
-        assert!(bindings
-            .iter()
-            .any(|binding| binding["provider_type"] == "kiro"));
+        assert!(
+            bindings
+                .iter()
+                .any(|binding| binding["provider_type"] == "codex")
+        );
+        assert!(
+            bindings
+                .iter()
+                .any(|binding| binding["provider_type"] == "kiro")
+        );
     }
 
     #[tokio::test]
@@ -2210,9 +2273,11 @@ mod tests {
         assert_eq!(value["conflict_count"], 0);
         assert_eq!(value["results"][0]["status"], "pending");
         assert_eq!(value["results"][1]["status"], "pending");
-        assert!(value["results"][0]["request_id"]
-            .as_str()
-            .is_some_and(|value| value.starts_with("llmacct-")));
+        assert!(
+            value["results"][0]["request_id"]
+                .as_str()
+                .is_some_and(|value| value.starts_with("llmacct-"))
+        );
     }
 
     #[tokio::test]

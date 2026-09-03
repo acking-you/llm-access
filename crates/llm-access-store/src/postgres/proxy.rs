@@ -6,12 +6,14 @@ use std::collections::BTreeMap;
 use anyhow::Context;
 use async_trait::async_trait;
 use llm_access_core::store::{
-    self as core_store, default_proxy_bindings, AdminLegacyKiroProxyMigration, AdminProxyBinding,
-    AdminProxyConfig, AdminProxyConfigPatch, AdminProxyEndpointCheckUpdate, AdminProxyStore,
-    AdminProxyTrafficSnapshot, NewAdminProxyConfig, ProxyTrafficTotals,
+    self as core_store, AdminLegacyKiroProxyMigration, AdminProxyBinding, AdminProxyConfig,
+    AdminProxyConfigPatch, AdminProxyEndpointCheckUpdate, AdminProxyStore,
+    AdminProxyTrafficSnapshot, NewAdminProxyConfig, ProxyTrafficTotals, default_proxy_bindings,
 };
 
 use super::{
+    PostgresControlRepository, ProviderProxyResolutionContext, ProxyConfigNodeOverride,
+    ProxyEndpointCheckRow,
     decode::{decode_admin_proxy_config_row, decode_proxy_endpoint_check_row},
     json::non_negative_i64_to_u64,
     now_ms,
@@ -19,8 +21,6 @@ use super::{
         apply_proxy_config_node_override, apply_proxy_endpoint_checks,
         clear_legacy_kiro_proxy_json, legacy_proxy_json_string,
     },
-    PostgresControlRepository, ProviderProxyResolutionContext, ProxyConfigNodeOverride,
-    ProxyEndpointCheckRow,
 };
 use crate::records::KiroAccountRecord;
 
@@ -590,6 +590,7 @@ impl AdminProxyStore for PostgresControlRepository {
     ) -> anyhow::Result<Option<AdminProxyConfig>> {
         if update.provider_type != core_store::PROVIDER_CODEX
             && update.provider_type != core_store::PROVIDER_KIRO
+            && update.provider_type != core_store::PROVIDER_CURSOR
         {
             anyhow::bail!("unsupported proxy endpoint check provider `{}`", update.provider_type);
         }
@@ -749,7 +750,9 @@ impl AdminProxyStore for PostgresControlRepository {
 
     async fn list_admin_proxy_bindings(&self) -> anyhow::Result<Vec<AdminProxyBinding>> {
         let mut bindings = Vec::new();
-        for provider in [core_store::PROVIDER_CODEX, core_store::PROVIDER_KIRO] {
+        for provider in
+            [core_store::PROVIDER_CODEX, core_store::PROVIDER_KIRO, core_store::PROVIDER_CURSOR]
+        {
             bindings.push(self.load_admin_proxy_binding_cached(provider).await?);
         }
         Ok(bindings)

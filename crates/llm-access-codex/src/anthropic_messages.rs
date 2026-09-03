@@ -3,15 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use axum::body::Bytes;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use eventsource_stream::Event as SseEvent;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::{
-    error::{bad_request, bad_request_with_detail, CodexGatewayError, CodexGatewayResult},
+    MAX_OPENAI_TOOL_NAME_LEN,
+    error::{CodexGatewayError, CodexGatewayResult, bad_request, bad_request_with_detail},
     request::{normalize_reasoning_effort, normalize_tool_parameters_schema},
     types::OpenAiChatAdaptedRequest,
-    MAX_OPENAI_TOOL_NAME_LEN,
 };
 
 /// Stream-scoped state for converting responses SSE into Anthropic SSE.
@@ -433,11 +433,7 @@ fn convert_tool_result_content_to_responses_output(value: Option<&Value>) -> Res
             other => return Err(format!("unsupported tool_result content block `{other}`")),
         }
     }
-    if mapped.is_empty() {
-        Ok(Value::String(String::new()))
-    } else {
-        Ok(Value::Array(mapped))
-    }
+    if mapped.is_empty() { Ok(Value::String(String::new())) } else { Ok(Value::Array(mapped)) }
 }
 
 fn append_system_message(
@@ -1180,8 +1176,7 @@ pub fn convert_json_response_to_anthropic_message(
 }
 
 fn encode_named_json_sse_chunk(event_name: &str, value: &Value) -> Bytes {
-    let body = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
-    Bytes::from(format!("event: {event_name}\ndata: {body}\n\n"))
+    llm_access_support::sse::encode_json_sse(event_name, value)
 }
 
 fn stream_event_response_id(value: &Value) -> String {
@@ -1655,12 +1650,11 @@ pub fn convert_response_event_to_anthropic_sse_chunks(
 #[cfg(test)]
 mod tests {
     use eventsource_stream::Event as SseEvent;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     use super::{
-        adapt_anthropic_messages_request, anthropic_usage_from_response,
+        AnthropicStreamMetadata, adapt_anthropic_messages_request, anthropic_usage_from_response,
         convert_response_event_to_anthropic_sse_chunks, map_response_to_anthropic_message,
-        AnthropicStreamMetadata,
     };
 
     fn sse_event(value: Value) -> SseEvent {

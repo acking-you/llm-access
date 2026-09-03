@@ -1,5 +1,9 @@
 //! Runtime and notification support owned by the private LLM service.
 
 pub mod email;
+pub mod provider_auth;
+pub mod provider_http;
+pub mod refresh_lock;
 pub mod request_ids;
 pub mod runtime_logging;
+pub mod sse;

@@ -7,14 +7,15 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
+use fs2::FileExt;
 use llm_access_core::usage::UsageEvent;
 
 use crate::{
     config::JournalConfig,
     wire::{
-        BlockHeaderV1, FileFooterV1, FileHeaderV1, JournalUsageBatchV1, JournalUsageEventV1,
-        FILE_MAGIC_V1, FORMAT_VERSION_V1, SCHEMA_VERSION_V1,
+        BlockHeaderV1, FILE_MAGIC_V1, FORMAT_VERSION_V1, FileFooterV1, FileHeaderV1,
+        JournalUsageBatchV1, JournalUsageEventV1, SCHEMA_VERSION_V1,
     },
     writer_state::JournalWriterState,
 };
@@ -68,8 +69,27 @@ impl JournalWriter {
             .root_dir
             .join("active")
             .join(format!("usage-{file_sequence:012}.open"));
-        let mut file = File::create(&active_path)
-            .with_context(|| format!("failed to create journal `{}`", active_path.display()))?;
+        // Build and lock outside `active/`, then atomically publish the path.
+        // Recovery only scans `active/`, so it can never claim the inode in
+        // the otherwise unavoidable create-before-lock window.
+        let opening_path = config
+            .root_dir
+            .join(format!(".usage-{file_sequence:012}.opening"));
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&opening_path)
+            .with_context(|| {
+                format!("failed to create journal staging file `{}`", opening_path.display())
+            })?;
+        if let Err(error) = file.lock_exclusive().with_context(|| {
+            format!("failed to lock staged usage journal `{}`", opening_path.display())
+        }) {
+            drop(file);
+            let _ = fs::remove_file(&opening_path);
+            return Err(error);
+        }
         let created_at_ms = now_ms();
         let header = FileHeaderV1 {
             magic: *FILE_MAGIC_V1,
@@ -80,7 +100,15 @@ impl JournalWriter {
             writer_id: format!("pid-{}", std::process::id()),
             compression: "zstd".to_string(),
         };
-        write_file_header(&mut file, &header)?;
+        if let Err(error) = write_file_header(&mut file, &header).and_then(|_| {
+            fs::rename(&opening_path, &active_path).with_context(|| {
+                format!("failed to publish active journal `{}`", active_path.display())
+            })
+        }) {
+            drop(file);
+            let _ = fs::remove_file(&opening_path);
+            return Err(error);
+        }
 
         Ok(Self {
             config,
@@ -175,13 +203,15 @@ impl JournalWriter {
         self.file
             .sync_all()
             .with_context(|| format!("failed to sync journal `{}`", self.active_path.display()))?;
-        drop(self.file);
 
         let sealed_path = self
             .config
             .root_dir
             .join("sealed")
             .join(format!("usage-{:012}.journal", self.file_sequence));
+        // Keep the producer lease through the atomic rename. Releasing it
+        // first leaves a small window where orphan recovery can claim the
+        // still-visible active path and race this seal operation.
         fs::rename(&self.active_path, &sealed_path).with_context(|| {
             format!(
                 "failed to seal journal `{}` to `{}`",
@@ -189,6 +219,7 @@ impl JournalWriter {
                 sealed_path.display()
             )
         })?;
+        drop(self.file);
         Ok(sealed_path)
     }
 
@@ -321,7 +352,7 @@ mod tests {
 
     use super::JournalWriter;
     use crate::{
-        reader::JournalReader, retention, JournalConfig, RollupJournalReader, RollupJournalWriter,
+        JournalConfig, RollupJournalReader, RollupJournalWriter, reader::JournalReader, retention,
     };
 
     #[test]
@@ -362,11 +393,13 @@ mod tests {
             .append_batches(&[test_rollup_batch("rollup-batch-1")])
             .expect("append rollup batch");
         let sealed = writer.seal_current_file().expect("seal rollup file");
-        assert!(sealed
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("sealed file name")
-            .starts_with("rollup-"));
+        assert!(
+            sealed
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("sealed file name")
+                .starts_with("rollup-")
+        );
 
         let reader = RollupJournalReader::open(&sealed).expect("open rollup reader");
         let summary = reader.scan_summary().expect("scan rollup summary");
@@ -418,10 +451,11 @@ mod tests {
         let report = retention::enforce_retention(&config).expect("retention");
 
         assert_eq!(report.deleted_files, 1);
-        assert!(!dir
-            .path()
-            .join("sealed/usage-000000000001.journal")
-            .exists());
+        assert!(
+            !dir.path()
+                .join("sealed/usage-000000000001.journal")
+                .exists()
+        );
         assert!(dir.path().join("active/usage-000000000003.open").exists());
     }
 

@@ -31,14 +31,17 @@ control-plane paths to these local services:
 
 | Path | Default target |
 |---|---|
-| `/admin` | `http://127.0.0.1:39180` |
+| `/admin/cursor-gateway` | `http://127.0.0.1:19183` |
+| other `/admin` paths | `http://127.0.0.1:19182` |
 | `/healthz`, `/version` | `http://127.0.0.1:19182` |
 | `/api/ai-review` | `http://127.0.0.1:19190` |
 
-Override them with `LLM_ACCESS_ADMIN_TARGET`, `LLM_ACCESS_TARGET`, and
-`AI_REVIEW_TARGET`. A remote admin token can be entered from the connection
-indicator; it is held only in the current browser tab's `sessionStorage` and
-sent as `x-admin-token`.
+The Cursor target is a separate local pb-mapper subscription to the
+`llm-access-cursor` process. Override these targets with
+`LLM_ACCESS_CURSOR_ADMIN_TARGET`, `LLM_ACCESS_ADMIN_TARGET`,
+`LLM_ACCESS_TARGET`, and `AI_REVIEW_TARGET`. A remote admin token can be
+entered from the connection indicator; it is held only in the current browser
+tab's `sessionStorage` and sent as `x-admin-token`.
 
 The `/admin` proxy buffers each control-plane response before returning it.
 This keeps the response boundary intact when the preview service itself is

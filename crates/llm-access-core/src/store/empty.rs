@@ -5,6 +5,12 @@
 use async_trait::async_trait;
 
 use super::{
+    AdminAccountUsageSummary, AdminKiroModelProfile, AdminModelTokenPrice,
+    DEFAULT_AUTH_CACHE_TTL_SECONDS, DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
+    DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
+    DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY, DEFAULT_CODEX_STATUS_REFRESH_SECONDS,
+    DEFAULT_KIRO_CHANNEL_RPM_LIMIT, KEY_STATUS_ACTIVE, UpsertAdminKiroModelProfile,
+    UpsertAdminModelTokenPrice,
     anthropic_upstream::{
         AdminAnthropicUpstreamChannel, AdminAnthropicUpstreamChannelPatch,
         AdminAnthropicUpstreamChannelsPage, NewAdminAnthropicUpstreamChannel,
@@ -22,8 +28,12 @@ use super::{
     },
     codex_status::CodexRateLimitStatus,
     config::{
-        default_kiro_billable_model_multipliers_json, default_kiro_cache_policy_json,
-        AdminRuntimeConfig,
+        AdminRuntimeConfig, default_kiro_billable_model_multipliers_json,
+        default_kiro_cache_policy_json,
+    },
+    cursor_account::{
+        AdminCursorAccount, AdminCursorAccountCredential, AdminCursorAccountPatch,
+        NewAdminCursorAccount,
     },
     default_kiro_pool_strategy,
     groups::{AdminAccountGroup, AdminAccountGroupPatch, NewAdminAccountGroup},
@@ -44,8 +54,8 @@ use super::{
         NewModerationCategory, NewModerationKeyword,
     },
     proxy::{
-        default_proxy_binding, default_proxy_bindings, AdminProxyBinding, AdminProxyConfig,
-        AdminProxyConfigPatch, AdminProxyTrafficSnapshot, NewAdminProxyConfig,
+        AdminProxyBinding, AdminProxyConfig, AdminProxyConfigPatch, AdminProxyTrafficSnapshot,
+        NewAdminProxyConfig, default_proxy_binding, default_proxy_bindings,
     },
     public::{
         AdminAccountContributionRequest, AdminAccountContributionRequestsPage,
@@ -55,27 +65,22 @@ use super::{
         PublicAccessKey, PublicAccountContribution, PublicSponsor, PublicUsageLookupKey,
     },
     routes::{
-        codex_auth_access_token_expires_at_ms, AuthenticatedKey, ProviderCodexAuthUpdate,
-        ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute,
+        AuthenticatedKey, ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderKiroAuthUpdate,
+        ProviderKiroRoute, codex_auth_access_token_expires_at_ms,
     },
     traits::{
         AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
-        AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
-        AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
-        CodexResetCreditStore, ProviderRouteStore, PublicAccessStore, PublicCommunityStore,
-        PublicStatusStore, PublicSubmissionStore, PublicUsageStore, UsageAnalyticsStore,
-        UsageEventSink, UsageRollupBatchSink,
+        AdminCodexAccountStore, AdminConfigStore, AdminCursorAccountStore, AdminKeyStore,
+        AdminKiroAccountStore, AdminKiroModelStore, AdminModerationStore, AdminProxyStore,
+        AdminReviewQueueStore, CodexResetCreditStore, ProviderRouteStore, PublicAccessStore,
+        PublicCommunityStore, PublicStatusStore, PublicSubmissionStore, PublicUsageStore,
+        UsageAnalyticsStore, UsageEventSink, UsageRollupBatchSink,
     },
     usage::{
         AdminLegacyKiroProxyMigration, ProxyTrafficQuery, ProxyTrafficSnapshot, ProxyTrafficTotals,
         UsageChartPoint, UsageEventPage, UsageEventQuery, UsageEventTotals, UsageFilterOptions,
         UsageMetricsQuery, UsageMetricsSnapshot, UsageRollupApplyReport, UsageRollupBatch,
     },
-    AdminAccountUsageSummary, AdminKiroModelProfile, AdminModelTokenPrice,
-    UpsertAdminKiroModelProfile, UpsertAdminModelTokenPrice, DEFAULT_AUTH_CACHE_TTL_SECONDS,
-    DEFAULT_CODEX_ACCOUNT_RPM_LIMIT, DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
-    DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY, DEFAULT_CODEX_STATUS_REFRESH_SECONDS,
-    DEFAULT_KIRO_CHANNEL_RPM_LIMIT, KEY_STATUS_ACTIVE,
 };
 use crate::{provider::ProviderType, usage::UsageEvent};
 
@@ -90,6 +95,52 @@ pub struct EmptyCodexResetCreditStore;
 
 /// Empty account-usage store used by isolated unit tests.
 pub struct EmptyAdminAccountUsageStore;
+
+/// Empty Cursor account store used by isolated tests.
+pub struct EmptyAdminCursorAccountStore;
+
+#[async_trait]
+impl AdminCursorAccountStore for EmptyAdminCursorAccountStore {
+    async fn list_admin_cursor_accounts(&self) -> anyhow::Result<Vec<AdminCursorAccount>> {
+        Ok(Vec::new())
+    }
+
+    async fn get_admin_cursor_account(
+        &self,
+        _name: &str,
+    ) -> anyhow::Result<Option<AdminCursorAccount>> {
+        Ok(None)
+    }
+
+    async fn get_admin_cursor_account_credential(
+        &self,
+        _name: &str,
+    ) -> anyhow::Result<Option<AdminCursorAccountCredential>> {
+        Ok(None)
+    }
+
+    async fn create_admin_cursor_account(
+        &self,
+        _account: NewAdminCursorAccount,
+    ) -> anyhow::Result<AdminCursorAccount> {
+        anyhow::bail!("Cursor account store is not configured")
+    }
+
+    async fn patch_admin_cursor_account(
+        &self,
+        _name: &str,
+        _patch: AdminCursorAccountPatch,
+    ) -> anyhow::Result<Option<AdminCursorAccount>> {
+        Ok(None)
+    }
+
+    async fn delete_admin_cursor_account(
+        &self,
+        _name: &str,
+    ) -> anyhow::Result<Option<AdminCursorAccount>> {
+        Ok(None)
+    }
+}
 
 #[async_trait]
 impl AdminAccountUsageStore for EmptyAdminAccountUsageStore {
@@ -756,6 +807,7 @@ impl AdminProxyStore for EmptyAdminProxyStore {
             can_edit_slot_metadata: true,
             latest_codex_check: None,
             latest_kiro_check: None,
+            latest_cursor_check: None,
             traffic_snapshot: None,
         })
     }

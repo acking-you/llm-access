@@ -1,25 +1,17 @@
 //! Codex OAuth refresh helpers for the standalone provider runtime.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, LazyLock, Mutex},
-};
-
-use anyhow::{anyhow, bail, Context};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use anyhow::{Context, anyhow, bail};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use llm_access_core::store::{
-    is_terminal_codex_auth_error, ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderProxyConfig,
-    ProviderRouteStore, KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED,
+    KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED, ProviderCodexAuthUpdate, ProviderCodexRoute,
+    ProviderProxyConfig, ProviderRouteStore, is_terminal_codex_auth_error,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const REFRESH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-
-static REFRESH_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone)]
 pub(crate) struct CodexCallContext {
@@ -63,7 +55,8 @@ pub(crate) async fn ensure_context_for_route(
         return Ok(initial.into_context());
     }
 
-    let refresh_lock = refresh_lock_for_account(&route.account_name)?;
+    let refresh_lock =
+        llm_access_support::refresh_lock::account_refresh_lock("codex", &route.account_name)?;
     let _guard = refresh_lock.lock().await;
     if let Some(cache) = llm_access_store::local_dispatch_cache::LocalDispatchCache::live() {
         if let Ok(Some(row)) = cache
@@ -517,26 +510,8 @@ fn optional_string(value: &Value, fields: &[&str]) -> Option<String> {
 pub(crate) fn provider_client(
     proxy: Option<&ProviderProxyConfig>,
 ) -> anyhow::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder();
-    if let Some(proxy_config) = proxy {
-        let mut proxy = reqwest::Proxy::all(&proxy_config.proxy_url)?;
-        if let Some(username) = proxy_config.proxy_username.as_deref() {
-            proxy =
-                proxy.basic_auth(username, proxy_config.proxy_password.as_deref().unwrap_or(""));
-        }
-        builder = builder.proxy(proxy);
-    }
-    Ok(builder.build()?)
-}
-
-fn refresh_lock_for_account(account_name: &str) -> anyhow::Result<Arc<tokio::sync::Mutex<()>>> {
-    let mut locks = REFRESH_LOCKS
-        .lock()
-        .map_err(|_| anyhow!("codex refresh lock registry poisoned"))?;
-    Ok(locks
-        .entry(account_name.to_string())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone())
+    Ok(llm_access_support::provider_http::apply_provider_proxy(reqwest::Client::builder(), proxy)?
+        .build()?)
 }
 
 fn now_ms() -> i64 {
@@ -798,10 +773,12 @@ mod tests {
         assert!(err.to_string().contains("refresh disabled"));
         let updates = store.codex_updates.lock().expect("updates");
         assert_eq!(updates.len(), 1);
-        assert!(updates[0]
-            .last_error
-            .as_deref()
-            .is_some_and(|message| message.contains("refresh disabled")));
+        assert!(
+            updates[0]
+                .last_error
+                .as_deref()
+                .is_some_and(|message| message.contains("refresh disabled"))
+        );
     }
 
     fn codex_route_with_auth(auth_json: String) -> ProviderCodexRoute {

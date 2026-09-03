@@ -1,0 +1,929 @@
+pub mod auth;
+pub mod client;
+pub mod count_tokens;
+pub mod translate;
+
+use std::{
+    convert::Infallible,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use async_trait::async_trait;
+use axum::{
+    Json,
+    body::Body,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
+use llm_access_core::store::CursorUpstream;
+
+use self::translate::{
+    accumulate::accumulate_response,
+    model_allowlist::{assert_allowed_model, resolve_model},
+    request::translate_request,
+    stream::{SseDecoder, StreamTranslator},
+};
+use crate::{
+    anthropic::{
+        error::json_error,
+        schema::{CountTokensResponse, MessagesRequest},
+    },
+    monitor::MonitorHandle,
+    provider::{CursorAccountPoolError, CursorAccountSelection, Provider, RequestContext},
+    registry::GROK_MODELS,
+};
+
+pub struct GrokProvider {
+    base_url: String,
+    client_version: String,
+}
+
+const MAX_GROK_ACCOUNT_ATTEMPTS: usize = 3;
+static GROK_ROUTE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+impl GrokProvider {
+    pub fn new() -> Self {
+        Self {
+            base_url: crate::config::grok_base_url(),
+            client_version: crate::config::grok_client_version(),
+        }
+    }
+
+    async fn post_managed(
+        &self,
+        body: &[u8],
+        extra_headers: &[(String, String)],
+        ctx: &RequestContext,
+    ) -> Result<client::GrokResponse, client::GrokError> {
+        let Some(managed) = ctx.managed_cursor.as_ref() else {
+            return Err(client::GrokError::authentication(
+                "Grok requests require an llm-access managed key and account route",
+            ));
+        };
+        let mut candidates = managed.candidates(CursorUpstream::Grok);
+        if candidates.len() > 1 {
+            let offset =
+                GROK_ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
+            candidates.rotate_left(offset);
+        }
+        candidates.truncate(MAX_GROK_ACCOUNT_ATTEMPTS);
+
+        let mut selected_any = false;
+        let mut last_error = None;
+        for candidate in candidates {
+            let selection = if selected_any {
+                match managed.select_failover(candidate, (MAX_GROK_ACCOUNT_ATTEMPTS - 1) as u32) {
+                    Ok(Some(selection)) => selection,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        last_error = Some(pool_error(error));
+                        continue;
+                    },
+                }
+            } else {
+                match managed.select_initial(candidate) {
+                    Ok(selection) => selection,
+                    Err(error) => {
+                        last_error = Some(pool_error(error));
+                        continue;
+                    },
+                }
+            };
+            selected_any = true;
+            if let Some(monitor) = ctx.monitor.as_ref() {
+                monitor.account_selected(&ctx.req_id, &selection.credential.account_name);
+            }
+
+            match self
+                .post_selected(selection, body, extra_headers, ctx)
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error) if grok_error_uses_account_failover(&error) => {
+                    last_error = Some(error);
+                },
+                Err(error) => return Err(error),
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| {
+            client::GrokError::unavailable("No eligible Grok account is available for this key")
+        }))
+    }
+
+    async fn post_selected(
+        &self,
+        selection: CursorAccountSelection,
+        body: &[u8],
+        extra_headers: &[(String, String)],
+        ctx: &RequestContext,
+    ) -> Result<client::GrokResponse, client::GrokError> {
+        let managed = ctx
+            .managed_cursor
+            .as_ref()
+            .expect("managed Grok selection requires managed context");
+        let mut credential = selection.credential;
+        let mut refreshed = false;
+        if auth::grok_credential_needs_refresh(&credential) {
+            credential = managed
+                .refresh_current(&credential.access_token)
+                .await
+                .map_err(pool_error)?
+                .ok_or_else(|| {
+                    client::GrokError::authentication(
+                        "Managed Grok credential is expired and cannot be refreshed",
+                    )
+                })?;
+            refreshed = true;
+        }
+
+        let client = client::GrokClient::new(
+            self.base_url.clone(),
+            self.client_version.clone(),
+            credential.proxy.as_ref(),
+        )
+        .map_err(|_| client::GrokError::unavailable("Grok transport is unavailable"))?;
+        let first = client
+            .post_bytes_with_headers(&credential.access_token, body, extra_headers)
+            .await;
+        let error = match first {
+            Ok(response) => {
+                if let Some(monitor) = ctx.monitor.as_ref() {
+                    monitor.upstream_headers_received(&ctx.req_id);
+                }
+                return Ok(response);
+            },
+            Err(error) => error,
+        };
+        if error.status != StatusCode::UNAUTHORIZED || refreshed {
+            return Err(error);
+        }
+
+        // A 401 is the sole same-account replay: refreshing rotates the
+        // credential, while all transport/capacity retries switch accounts.
+        let Some(refreshed) = managed
+            .refresh_current(&credential.access_token)
+            .await
+            .map_err(pool_error)?
+        else {
+            return Err(error);
+        };
+        if let Some(monitor) = ctx.monitor.as_ref() {
+            monitor.same_account_retry(&ctx.req_id, "oauth_401_refresh");
+        }
+        let response = client
+            .post_bytes_with_headers(&refreshed.access_token, body, extra_headers)
+            .await?;
+        if let Some(monitor) = ctx.monitor.as_ref() {
+            monitor.upstream_headers_received(&ctx.req_id);
+        }
+        Ok(response)
+    }
+
+    pub async fn handle_responses_raw(
+        &self,
+        body: &[u8],
+        model: String,
+        ctx: RequestContext,
+        inbound_headers: &HeaderMap,
+    ) -> Response {
+        if let Err(error) = assert_allowed_model(&resolve_model(&model)) {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
+        }
+        if let Some(monitor) = &ctx.monitor {
+            monitor.model_resolved(&ctx.req_id, &model);
+        }
+        let mut extra_headers = grok_passthrough_request_headers(inbound_headers);
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+            for (name, value) in translate::request::grok_compaction_headers_from_value(
+                value.get("context_management"),
+            ) {
+                if !extra_headers
+                    .iter()
+                    .any(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+                {
+                    extra_headers.push((name, value));
+                }
+            }
+        }
+        let upstream = match self.post_managed(body, &extra_headers, &ctx).await {
+            Ok(response) => response,
+            Err(error) => return map_error(error),
+        };
+        passthrough_stream(upstream, ctx.monitor.clone(), ctx.req_id.clone(), model)
+    }
+}
+impl Default for GrokProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl Provider for GrokProvider {
+    fn name(&self) -> &'static str {
+        "grok"
+    }
+    fn supported_models(&self) -> Vec<String> {
+        GROK_MODELS
+            .iter()
+            .map(|model| (*model).to_string())
+            .collect()
+    }
+    async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
+        let requested = body.model.clone().unwrap_or_else(|| "grok-4.5".into());
+        let resolved = resolve_model(&requested);
+        if let Err(error) = assert_allowed_model(&resolved) {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
+        }
+        let translated = match translate_request(&body, resolved.clone()) {
+            Ok(value) => value,
+            Err(error) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    error.to_string(),
+                );
+            },
+        };
+        if let Some(monitor) = &ctx.monitor {
+            monitor.model_resolved(&ctx.req_id, &resolved);
+        }
+        let compaction_headers = translate::request::grok_compaction_headers(&body);
+        let translated = match serde_json::to_vec(&translated) {
+            Ok(translated) => translated,
+            Err(error) => return map_translation_error(error.into()),
+        };
+        let upstream = match self
+            .post_managed(&translated, &compaction_headers, &ctx)
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => return map_error(error),
+        };
+        if body.stream {
+            stream_response(
+                upstream,
+                format!("msg_{}", uuid::Uuid::new_v4().simple()),
+                requested,
+                ctx.monitor.clone(),
+                ctx.req_id.clone(),
+            )
+        } else {
+            let upstream_bytes = match upstream.into_bytes().await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return map_error(error);
+                },
+            };
+            match accumulate_response(
+                &upstream_bytes,
+                &format!("msg_{}", uuid::Uuid::new_v4().simple()),
+                &requested,
+            ) {
+                Ok(value) => {
+                    if let Some(monitor) = ctx.monitor.as_ref() {
+                        monitor.usage_updated(
+                            &ctx.req_id,
+                            value
+                                .pointer("/usage/input_tokens")
+                                .and_then(|v| v.as_u64()),
+                            value
+                                .pointer("/usage/output_tokens")
+                                .and_then(|v| v.as_u64()),
+                        );
+                    }
+                    (StatusCode::OK, Json(value)).into_response()
+                },
+                Err(error) => map_translation_error(error),
+            }
+        }
+    }
+
+    async fn handle_count_tokens(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
+        let requested = body.model.clone().unwrap_or_else(|| "grok-4.5".into());
+        let resolved = resolve_model(&requested);
+        if let Err(error) = assert_allowed_model(&resolved) {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
+        }
+        let translated = match translate_request(&body, resolved) {
+            Ok(value) => value,
+            Err(error) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    error.to_string(),
+                );
+            },
+        };
+        let tokens = count_tokens::count_tokens(&translated);
+        if let Some(monitor) = ctx.monitor.as_ref() {
+            monitor.usage_updated(&ctx.req_id, Some(tokens), None);
+        }
+        (
+            StatusCode::OK,
+            Json(CountTokensResponse {
+                input_tokens: tokens,
+            }),
+        )
+            .into_response()
+    }
+}
+
+const PASSTHROUGH_REQUEST_HEADERS: &[&str] = &[
+    "x-grok-conv-id",
+    "x-grok-req-id",
+    "x-grok-session-id",
+    "x-grok-agent-id",
+    "x-grok-turn-idx",
+    "x-grok-doom-loop-check",
+    "x-compaction-at",
+    "x-compactions-remaining",
+    "x-grok-model-override",
+];
+
+const PASSTHROUGH_RESPONSE_HEADERS: &[&str] = &[
+    "x-grok-context-window",
+    "x-grok-max-completion-tokens",
+    "x-should-retry",
+    "retry-after",
+    "x-request-id",
+];
+
+pub use self::client::{extract_upstream_error_message, is_context_window_overflow};
+
+pub fn is_passthrough_request_header(name: &str) -> bool {
+    PASSTHROUGH_REQUEST_HEADERS
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(name))
+}
+
+pub fn grok_passthrough_request_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for name in PASSTHROUGH_REQUEST_HEADERS {
+        let Some(value) = headers.get(*name).and_then(|value| value.to_str().ok()) else {
+            continue;
+        };
+        let value = value.trim();
+        if !passthrough_header_value_ok(name, value) {
+            continue;
+        }
+        out.push(((*name).to_string(), value.to_string()));
+    }
+    out
+}
+
+fn passthrough_header_value_ok(name: &str, value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 256
+        || !value
+            .chars()
+            .all(|ch| ch.is_ascii() && !ch.is_ascii_control())
+    {
+        return false;
+    }
+    match name {
+        "x-compactions-remaining" => {
+            value.len() <= 8 && value.chars().all(|ch| ch.is_ascii_digit())
+        },
+        "x-grok-model-override" => {
+            value.len() <= 128
+                && !value.contains("..")
+                && !value.contains('/')
+                && value.chars().all(|ch| {
+                    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | ':' | '[' | ']')
+                })
+        },
+        _ => true,
+    }
+}
+
+pub fn grok_passthrough_failed_event(model: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "response.failed",
+        "sequence_number": 0,
+        "response": {
+            "id": "resp_upstream",
+            "object": "response",
+            "created_at": 0,
+            "model": model,
+            "status": "failed",
+            "output": [],
+            "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "input_tokens_details": { "cached_tokens": 0 },
+                "output_tokens_details": { "reasoning_tokens": 0 }
+            },
+            "error": {
+                "code": "server_error",
+                "message": "Grok upstream stream failed"
+            }
+        }
+    })
+}
+
+fn grok_passthrough_failed_sse(model: &str) -> Bytes {
+    let event = grok_passthrough_failed_event(model);
+    Bytes::from(format!("data: {event}\n\n"))
+}
+
+fn passthrough_stream(
+    response: client::GrokResponse,
+    monitor: Option<MonitorHandle>,
+    req_id: String,
+    model: String,
+) -> Response {
+    let upstream = response.into_response();
+    let mut builder = Response::builder()
+        .header(http::header::CONTENT_TYPE, "text/event-stream")
+        .header(http::header::CACHE_CONTROL, "no-cache");
+    for name in PASSTHROUGH_RESPONSE_HEADERS {
+        if let Some(value) = upstream.headers().get(*name) {
+            builder = builder.header(*name, value);
+        }
+    }
+    let stream = upstream.bytes_stream().map(move |item| match item {
+        Ok(chunk) => {
+            if let Some(monitor) = monitor.as_ref() {
+                monitor.stream_progress(&req_id, chunk.len() as u64, 1, None, None);
+            }
+            Ok::<Bytes, Infallible>(chunk)
+        },
+        Err(_) => {
+            if let Some(monitor) = monitor.as_ref() {
+                monitor.request_failed(
+                    &req_id,
+                    Some(StatusCode::BAD_GATEWAY.as_u16()),
+                    "Grok upstream response stream failed",
+                );
+            }
+            Ok(grok_passthrough_failed_sse(&model))
+        },
+    });
+    builder.body(Body::from_stream(stream)).unwrap_or_else(|_| {
+        (
+            [
+                (http::header::CONTENT_TYPE, "text/event-stream"),
+                (http::header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(futures_util::stream::once(async {
+                Ok::<Bytes, Infallible>(grok_passthrough_failed_sse("grok"))
+            })),
+        )
+            .into_response()
+    })
+}
+
+fn stream_response(
+    response: client::GrokResponse,
+    message_id: String,
+    model: String,
+    monitor: Option<MonitorHandle>,
+    req_id: String,
+) -> Response {
+    stream_body(response.into_stream(), message_id, model, monitor, req_id)
+}
+
+fn stream_body<S>(
+    upstream: S,
+    message_id: String,
+    model: String,
+    monitor: Option<MonitorHandle>,
+    req_id: String,
+) -> Response
+where
+    S: Stream<Item = Result<Bytes, client::GrokError>> + Unpin + Send + 'static,
+{
+    let state = GrokStreamState {
+        upstream,
+        decoder: SseDecoder::default(),
+        reducer: translate::reducer::Reducer::default(),
+        translator: StreamTranslator::new(message_id, model),
+        terminal: false,
+        error_sent: false,
+        monitor,
+        req_id,
+        bytes: 0,
+        chunks: 0,
+    };
+    let stream = futures_util::stream::unfold(state, |mut state| async move {
+        state
+            .next_output()
+            .await
+            .map(|bytes| (Ok::<Bytes, Infallible>(Bytes::from(bytes)), state))
+    });
+    (
+        [
+            (http::header::CONTENT_TYPE, "text/event-stream"),
+            (http::header::CACHE_CONTROL, "no-cache"),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+struct GrokStreamState<S> {
+    upstream: S,
+    decoder: SseDecoder,
+    reducer: translate::reducer::Reducer,
+    translator: StreamTranslator,
+    terminal: bool,
+    error_sent: bool,
+    monitor: Option<MonitorHandle>,
+    req_id: String,
+    bytes: u64,
+    chunks: u64,
+}
+
+impl<S> GrokStreamState<S>
+where
+    S: Stream<Item = Result<Bytes, client::GrokError>> + Unpin,
+{
+    async fn next_output(&mut self) -> Option<Vec<u8>> {
+        if self.terminal {
+            return None;
+        }
+        if self.error_sent {
+            self.terminal = true;
+            return None;
+        }
+        loop {
+            let chunk = match tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                self.upstream.next(),
+            )
+            .await
+            {
+                Err(_) => {
+                    return Some(crate::anthropic::sse::encode_sse_event(
+                        Some("ping"),
+                        r#"{"type":"ping"}"#,
+                    ));
+                },
+                Ok(Some(Ok(chunk))) => chunk,
+                Ok(Some(Err(error))) => {
+                    return Some(self.fail_at_with_details(
+                        "transport",
+                        "upstream_stream",
+                        "api_error",
+                        &error.message,
+                    ));
+                },
+                Ok(None) => {
+                    if self.decoder.finish().is_err() || !self.reducer.finished() {
+                        return Some(self.fail_at("decoder", "incomplete_stream"));
+                    }
+                    self.terminal = true;
+                    return None;
+                },
+            };
+            self.bytes = self.bytes.saturating_add(chunk.len() as u64);
+            self.chunks = self.chunks.saturating_add(1);
+            if let Some(monitor) = self.monitor.as_ref() {
+                monitor.stream_progress(&self.req_id, chunk.len() as u64, 1, None, None);
+            }
+            let events = match self.decoder.push(&chunk) {
+                Ok(events) => events,
+                Err(_) => return Some(self.fail_at("decoder", "malformed_sse")),
+            };
+            let mut out = Vec::new();
+            for event in events {
+                let value: serde_json::Value = match serde_json::from_str(&event.data) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        return Some(self.fail_at("json", "malformed_event"));
+                    },
+                };
+                let reduced = match self.reducer.push(value) {
+                    Ok(events) => events,
+                    Err(error) => {
+                        if let Some(details) =
+                            error.downcast_ref::<translate::reducer::UpstreamStreamError>()
+                        {
+                            return Some(self.fail_at_with_details(
+                                "reducer",
+                                "upstream_failed",
+                                &details.code,
+                                &details.message,
+                            ));
+                        }
+                        return Some(self.fail_at("reducer", "invalid_event"));
+                    },
+                };
+                let usage = reduced.iter().find_map(|event| match event {
+                    translate::reducer::ReducerEvent::Finish {
+                        input_tokens,
+                        cache_read_tokens,
+                        output_tokens,
+                        ..
+                    } => Some((*input_tokens, *cache_read_tokens, *output_tokens)),
+                    _ => None,
+                });
+                match self.translator.render(reduced) {
+                    Ok(bytes) => out.extend(bytes),
+                    Err(_) => return Some(self.fail_at("render", "invalid_event")),
+                }
+                if let Some((input_tokens, cache_read_tokens, output_tokens)) = usage
+                    && let Some(monitor) = self.monitor.as_ref()
+                {
+                    monitor.usage_updated_with_cache(
+                        &self.req_id,
+                        Some(input_tokens),
+                        Some(cache_read_tokens),
+                        None,
+                        Some(output_tokens),
+                    );
+                }
+                if self.reducer.finished() {
+                    self.terminal = true;
+                    return if out.is_empty() { None } else { Some(out) };
+                }
+            }
+            if !out.is_empty() {
+                return Some(out);
+            }
+        }
+    }
+
+    fn fail_at(&mut self, stage: &str, kind: &str) -> Vec<u8> {
+        self.fail_at_with_details(stage, kind, "api_error", "Grok stream is invalid")
+    }
+
+    fn fail_at_with_details(
+        &mut self,
+        stage: &str,
+        kind: &str,
+        error_code: &str,
+        error_message: &str,
+    ) -> Vec<u8> {
+        self.error_sent = true;
+        if let Some(monitor) = self.monitor.as_ref() {
+            monitor.request_failed(
+                &self.req_id,
+                Some(StatusCode::BAD_GATEWAY.as_u16()),
+                error_message,
+            );
+        }
+        let safe_error_message = client::sanitize_error_message(error_message);
+        tracing::warn!(
+            stage,
+            kind,
+            error_code,
+            error_message = safe_error_message,
+            bytes = self.bytes,
+            chunks = self.chunks,
+            "Grok stream failed"
+        );
+        translate::stream::stream_error_with_details(error_code, error_message)
+    }
+}
+
+pub fn mapped_upstream_status(status: StatusCode) -> StatusCode {
+    if status.is_client_error() { status } else { StatusCode::BAD_GATEWAY }
+}
+
+fn map_translation_error(error: anyhow::Error) -> Response {
+    if let Some(details) = error.downcast_ref::<translate::reducer::UpstreamStreamError>() {
+        return map_upstream_failure(&details.code, &details.message);
+    }
+    json_error(StatusCode::BAD_GATEWAY, "api_error", "Grok response is invalid")
+}
+
+fn map_upstream_failure(code: &str, message: &str) -> Response {
+    if is_context_window_overflow(message) || is_context_window_overflow(code) {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", message);
+    }
+    json_error(StatusCode::BAD_GATEWAY, "api_error", message)
+}
+
+fn pool_error(error: CursorAccountPoolError) -> client::GrokError {
+    client::GrokError {
+        status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+        retry_after: error.retry_after_secs.map(|seconds| seconds.to_string()),
+        message: error.message,
+    }
+}
+
+/// Classify failures that are safe to replay on a different managed account.
+/// Invalid requests, context overflow, billing blocks, and global capacity
+/// sheds stay terminal; no transport error is retried on the same account.
+fn grok_error_uses_account_failover(error: &client::GrokError) -> bool {
+    if error.status == StatusCode::UNAUTHORIZED {
+        return true;
+    }
+    if is_context_window_overflow(&error.message)
+        || crate::retry::is_billing_block(&error.message)
+        || crate::retry::is_capacity_shed(&error.message)
+    {
+        return false;
+    }
+    error.status == StatusCode::TOO_MANY_REQUESTS
+        || crate::retry::should_retry_upstream(error.status.as_u16(), &error.message)
+}
+
+fn map_error(error: client::GrokError) -> Response {
+    if error.status == StatusCode::PAYLOAD_TOO_LARGE || is_context_window_overflow(&error.message) {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", error.message);
+    }
+    let status = mapped_upstream_status(error.status);
+    match status {
+        StatusCode::UNAUTHORIZED => {
+            json_error(StatusCode::UNAUTHORIZED, "authentication_error", error.message)
+        },
+        StatusCode::TOO_MANY_REQUESTS => {
+            let response =
+                json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", error.message);
+            if let Some(retry_after) = error.retry_after {
+                ([(http::header::RETRY_AFTER, retry_after)], response).into_response()
+            } else {
+                response
+            }
+        },
+        StatusCode::PAYMENT_REQUIRED | StatusCode::FORBIDDEN => {
+            json_error(status, "permission_error", error.message)
+        },
+        StatusCode::BAD_REQUEST => json_error(status, "invalid_request_error", error.message),
+        status if status.is_client_error() => json_error(status, "api_error", error.message),
+        _ => json_error(StatusCode::BAD_GATEWAY, "api_error", error.message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    use http_body_util::BodyExt;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::monitor::{EndpointKind, MonitorHandle};
+
+    struct ChannelStream(mpsc::Receiver<Result<Bytes, client::GrokError>>);
+
+    impl Stream for ChannelStream {
+        type Item = Result<Bytes, client::GrokError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_usage_updates_completed_monitor_request() {
+        let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+        monitor.request_started("req_1", Some("session_1".into()), EndpointKind::Messages);
+        monitor.provider_selected("req_1", "grok", "grok-4.5", None);
+
+        let upstream = futures_util::stream::iter(vec![Ok(Bytes::from_static(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.output_text.done\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":4},\"output_tokens\":3}}}\n\n",
+        ))]);
+        let response = stream_body(
+            upstream,
+            "msg_1".into(),
+            "grok-4.5".into(),
+            Some(monitor.clone()),
+            "req_1".into(),
+        );
+        let _ = response.into_body().collect().await.unwrap();
+        monitor.request_completed("req_1", 200, None, None);
+        let request = completions.try_recv().expect("completed request");
+        assert_eq!(request.input_tokens, Some(8));
+        assert_eq!(request.cache_read_tokens, Some(4));
+        assert_eq!(request.output_tokens, Some(3));
+        assert!(request.streamed_bytes > 0);
+        assert!(request.stream_chunks > 0);
+    }
+
+    #[tokio::test]
+    async fn downstream_event_arrives_before_upstream_completion() {
+        let (tx, rx) = mpsc::channel(2);
+        let response =
+            stream_body(ChannelStream(rx), "msg_1".into(), "grok-4.5".into(), None, "req_1".into());
+        let mut body = response.into_body();
+
+        tx.send(Ok(Bytes::from_static(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"first\"}\n\n",
+        )))
+        .await
+        .unwrap();
+
+        let first = tokio::time::timeout(Duration::from_millis(250), body.frame())
+            .await
+            .expect("downstream body waited for upstream completion")
+            .expect("downstream body ended before its first event")
+            .expect("downstream body frame failed")
+            .into_data()
+            .expect("first downstream frame was not data");
+        let first = String::from_utf8(first.to_vec()).unwrap();
+        assert!(first.contains("event: message_start"));
+        assert!(first.contains("first"));
+
+        tx.send(Ok(Bytes::from_static(
+            b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+        )))
+        .await
+        .unwrap();
+        let terminal = tokio::time::timeout(Duration::from_millis(250), body.frame())
+            .await
+            .expect("downstream completion timed out")
+            .expect("downstream completion was missing")
+            .expect("downstream completion frame failed")
+            .into_data()
+            .expect("downstream completion frame was not data");
+        assert!(
+            String::from_utf8(terminal.to_vec())
+                .unwrap()
+                .contains("event: message_stop")
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), body.frame())
+                .await
+                .expect("downstream EOF waited for upstream EOF")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_failed_event_preserves_upstream_error_details() {
+        let response = stream_body(
+            futures_util::stream::iter(vec![Ok(Bytes::from_static(
+                b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"prompt is too long for the context window\"}}}\n\n",
+            ))]),
+            "msg_1".into(),
+            "grok-4.6".into(),
+            None,
+            "req_1".into(),
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("context_length_exceeded"), "{body}");
+        assert!(body.contains("prompt is too long for the context window"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn context_overflow_maps_to_request_too_large() {
+        let response = map_error(client::GrokError {
+            status: StatusCode::BAD_REQUEST,
+            retry_after: None,
+            message: "prompt is too long for the context window".into(),
+        });
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["type"], "request_too_large");
+        assert_eq!(body["error"]["message"], "prompt is too long for the context window");
+
+        let response = map_error(client::GrokError {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            retry_after: None,
+            message: "payload too large".into(),
+        });
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["type"], "request_too_large");
+    }
+
+    #[test]
+    fn retryable_grok_failures_switch_accounts() {
+        for (status, message) in [
+            (StatusCode::UNAUTHORIZED, "expired bearer"),
+            (StatusCode::TOO_MANY_REQUESTS, "account quota exhausted"),
+            (StatusCode::BAD_GATEWAY, "upstream transport failed"),
+            (StatusCode::SERVICE_UNAVAILABLE, "upstream unavailable"),
+        ] {
+            assert!(
+                grok_error_uses_account_failover(&client::GrokError {
+                    status,
+                    retry_after: None,
+                    message: message.into(),
+                }),
+                "{status} {message}"
+            );
+        }
+
+        for (status, message) in [
+            (StatusCode::BAD_REQUEST, "invalid request"),
+            (StatusCode::PAYLOAD_TOO_LARGE, "context window exceeded"),
+            (StatusCode::TOO_MANY_REQUESTS, "unpaid invoice"),
+            (StatusCode::TOO_MANY_REQUESTS, "high load; switch to another model"),
+        ] {
+            assert!(
+                !grok_error_uses_account_failover(&client::GrokError {
+                    status,
+                    retry_after: None,
+                    message: message.into(),
+                }),
+                "{status} {message}"
+            );
+        }
+    }
+}

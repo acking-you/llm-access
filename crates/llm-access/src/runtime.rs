@@ -1,27 +1,28 @@
 //! Runtime startup validation for the standalone LLM access service.
 
+#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::RwLock,
     time::{Duration, Instant},
 };
+use std::{path::PathBuf, sync::Arc};
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use async_trait::async_trait;
 use llm_access_core::store::{
     AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
     AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
     AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
-    CodexResetCreditStore, ControlStore, EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore,
-    EmptyAdminAnthropicUpstreamStore, EmptyAdminCodexAccountStore, EmptyAdminConfigStore,
-    EmptyAdminKeyStore, EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore,
-    EmptyAdminModerationStore, EmptyAdminProxyStore, EmptyAdminReviewQueueStore,
-    EmptyCodexResetCreditStore, EmptyProviderRouteStore, EmptyPublicAccessStore,
-    EmptyPublicCommunityStore, EmptyPublicStatusStore, EmptyPublicSubmissionStore,
-    EmptyPublicUsageStore, ProviderRouteStore, PublicAccessStore, PublicCommunityStore,
-    PublicStatusStore, PublicSubmissionStore, PublicUsageStore, DEFAULT_CODEX_CLIENT_VERSION,
+    CodexResetCreditStore, ControlStore, DEFAULT_CODEX_CLIENT_VERSION, EmptyAdminAccountGroupStore,
+    EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore, EmptyAdminCodexAccountStore,
+    EmptyAdminConfigStore, EmptyAdminKeyStore, EmptyAdminKiroAccountStore,
+    EmptyAdminKiroModelStore, EmptyAdminModerationStore, EmptyAdminProxyStore,
+    EmptyAdminReviewQueueStore, EmptyCodexResetCreditStore, EmptyProviderRouteStore,
+    EmptyPublicAccessStore, EmptyPublicCommunityStore, EmptyPublicStatusStore,
+    EmptyPublicSubmissionStore, EmptyPublicUsageStore, ProviderRouteStore, PublicAccessStore,
+    PublicCommunityStore, PublicStatusStore, PublicSubmissionStore, PublicUsageStore,
 };
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use llm_access_core::store::{
@@ -37,7 +38,7 @@ use llm_access_store::{
 };
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use tokio::{
-    sync::{mpsc, watch, Mutex},
+    sync::{Mutex, mpsc, watch},
     task::JoinHandle,
     time,
 };
@@ -47,7 +48,7 @@ use crate::rollup_backlog::UsageRollupBacklog;
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use crate::usage_journal::JournalUsageEventSink;
 use crate::{
-    config::{resolve_request_cache_config, StorageConfig},
+    config::{StorageConfig, resolve_request_cache_config},
     geoip::GeoIpResolver,
     kiro_latency::KiroLatencyRanker,
 };
@@ -685,14 +686,6 @@ impl LlmAccessRuntime {
         self.usage_journal_sink.clone()
     }
 
-    /// No producer journal sink is available without DuckDB runtime support.
-    #[cfg(not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")))]
-    pub(crate) fn usage_journal_sink(
-        &self,
-    ) -> Option<Arc<crate::usage_journal::JournalUsageEventSink>> {
-        None
-    }
-
     /// Public submission store used by unauthenticated public endpoints.
     pub fn public_submission_store(&self) -> Arc<dyn PublicSubmissionStore> {
         Arc::clone(&self.public_submission_store)
@@ -748,6 +741,7 @@ fn usage_flush_config(runtime_config: &AdminRuntimeConfig) -> UsageFlushConfig {
     }
 }
 
+#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 fn estimate_usage_event_bytes(event: &UsageEvent) -> usize {
     event.event_id.len()
         + event.provider_type.as_storage_str().len()
@@ -2341,9 +2335,11 @@ mod tests {
         config.usage_journal_dir = std::path::PathBuf::from("/mnt/llm-access/usage-journal");
 
         let err = super::validate_state_root(&config).expect_err("shared journal must fail");
-        assert!(err
-            .to_string()
-            .contains("usage journal dir `/mnt/llm-access/usage-journal` must stay on local disk"));
+        assert!(
+            err.to_string().contains(
+                "usage journal dir `/mnt/llm-access/usage-journal` must stay on local disk"
+            )
+        );
 
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
@@ -3020,10 +3016,12 @@ mod tests {
 
         assert_eq!(*rollup_sink.attempts.lock().await, 1);
         assert_eq!(rollup_backlog.sealed_file_count().expect("sealed count"), 0);
-        assert!(rollup_backlog
-            .read_all_pending_batches()
-            .expect("pending batches")
-            .is_empty());
+        assert!(
+            rollup_backlog
+                .read_all_pending_batches()
+                .expect("pending batches")
+                .is_empty()
+        );
         assert!(pending_rollups.delta_for_key("key-runtime").is_none());
     }
 

@@ -1,0 +1,310 @@
+//! Small immutable key and route snapshot for the Cursor/Grok data plane.
+//!
+//! Cursor and Grok pools intentionally contain only a few accounts. The
+//! process therefore rebuilds the complete dispatch view at a low frequency
+//! and serves every normal request from local memory. Postgres remains the
+//! source of truth, but it is never consulted on the request path.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use arc_swap::ArcSwap;
+use llm_access_core::store::{
+    AdminCursorAccountStore, AdminKey, AdminKeyStore, AuthenticatedKey, CursorUpstream,
+    PROTOCOL_ANTHROPIC, PROVIDER_CURSOR, ProviderCursorRoute, ProviderRouteStore,
+};
+use llm_access_support::provider_auth::{
+    ProviderAccessRequirement, ProviderAuthError, validate_provider_key,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+/// The shortest allowed automatic snapshot refresh interval.
+pub const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug, Clone)]
+struct DispatchEntry {
+    key: AuthenticatedKey,
+    routes: Arc<[ProviderCursorRoute]>,
+}
+
+#[derive(Debug, Default)]
+struct DispatchSnapshot {
+    by_hash: HashMap<String, Arc<DispatchEntry>>,
+    by_key_id: HashMap<String, Arc<DispatchEntry>>,
+    models: Arc<[(String, String)]>,
+    loaded_at_ms: i64,
+}
+
+/// Safe operational summary of the active local snapshot.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct CursorDispatchSnapshotStats {
+    /// Monotonic successful refresh generation.
+    pub generation: u64,
+    /// Number of Cursor keys in the snapshot.
+    pub key_count: usize,
+    /// Total resolved account routes across all keys.
+    pub route_count: usize,
+    /// Account-entitled model ids available to `/v1/models`.
+    pub model_count: usize,
+    /// Unix timestamp of the successful load.
+    pub loaded_at_ms: i64,
+}
+
+/// Postgres-backed loader used only by startup and refresh operations.
+#[derive(Clone)]
+pub struct CursorDispatchSource {
+    keys: Arc<dyn AdminKeyStore>,
+    routes: Arc<dyn ProviderRouteStore>,
+    accounts: Arc<dyn AdminCursorAccountStore>,
+}
+
+impl CursorDispatchSource {
+    /// Assemble a source from the shared administrative and route stores.
+    pub fn new(
+        keys: Arc<dyn AdminKeyStore>,
+        routes: Arc<dyn ProviderRouteStore>,
+        accounts: Arc<dyn AdminCursorAccountStore>,
+    ) -> Self {
+        Self {
+            keys,
+            routes,
+            accounts,
+        }
+    }
+
+    async fn load(&self) -> anyhow::Result<DispatchSnapshot> {
+        let keys = self.keys.list_admin_keys().await?;
+        let mut snapshot = DispatchSnapshot {
+            loaded_at_ms: now_ms(),
+            ..DispatchSnapshot::default()
+        };
+        for admin_key in keys
+            .into_iter()
+            .filter(|key| key.provider_type == PROVIDER_CURSOR)
+        {
+            let key_hash = admin_key.key_hash.clone();
+            let key = authenticated_key(admin_key);
+            let routes = self.routes.resolve_cursor_route_candidates(&key).await?;
+            let entry = Arc::new(DispatchEntry {
+                key: key.clone(),
+                routes: routes.into(),
+            });
+            snapshot.by_hash.insert(key_hash, Arc::clone(&entry));
+            snapshot.by_key_id.insert(key.key_id.clone(), entry);
+        }
+        let mut models = std::collections::BTreeSet::new();
+        for account in self
+            .accounts
+            .list_admin_cursor_accounts()
+            .await?
+            .into_iter()
+            .filter(|account| account.status == "active")
+        {
+            let provider = match account.upstream_provider {
+                CursorUpstream::Cursor => "cursor",
+                CursorUpstream::Grok => "grok",
+            };
+            if let Some(upstream) = account.upstream_snapshot {
+                models.extend(
+                    upstream
+                        .models
+                        .into_iter()
+                        .map(|model| (model.model_id, provider.to_string())),
+                );
+            }
+        }
+        snapshot.models = models.into_iter().collect::<Vec<_>>().into();
+        Ok(snapshot)
+    }
+}
+
+/// Atomically replaceable, last-good local dispatch snapshot.
+pub struct CursorDispatchCache {
+    source: CursorDispatchSource,
+    snapshot: ArcSwap<DispatchSnapshot>,
+    generation: AtomicU64,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+impl CursorDispatchCache {
+    /// Load the initial snapshot. Startup fails instead of accepting traffic
+    /// with an accidentally empty view when Postgres is unavailable.
+    pub async fn initialize(source: CursorDispatchSource) -> anyhow::Result<Arc<Self>> {
+        let snapshot = source.load().await?;
+        Ok(Arc::new(Self {
+            source,
+            snapshot: ArcSwap::from_pointee(snapshot),
+            generation: AtomicU64::new(1),
+            refresh_lock: tokio::sync::Mutex::new(()),
+        }))
+    }
+
+    /// Refresh the full view and atomically publish it. A failed load never
+    /// replaces the current last-good snapshot.
+    pub async fn refresh_now(&self) -> anyhow::Result<CursorDispatchSnapshotStats> {
+        // Admin mutations and the periodic task may overlap. Serialize full
+        // rebuilds so an older background load cannot publish after the
+        // post-mutation refresh and leave the data plane stale for 30 minutes.
+        let _refresh_guard = self.refresh_lock.lock().await;
+        let replacement = self.source.load().await?;
+        self.snapshot.store(Arc::new(replacement));
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        Ok(self.stats())
+    }
+
+    /// Authenticate against the local key snapshot.
+    pub fn authenticate(
+        &self,
+        secret: &str,
+        requirement: ProviderAccessRequirement,
+    ) -> Result<AuthenticatedKey, ProviderAuthError> {
+        let snapshot = self.snapshot.load();
+        authenticate_snapshot(&snapshot, secret, requirement)
+    }
+
+    /// Resolve one already-authenticated key entirely from local memory.
+    pub fn routes_for_key(&self, key_id: &str) -> Option<Arc<[ProviderCursorRoute]>> {
+        self.snapshot
+            .load()
+            .by_key_id
+            .get(key_id)
+            .map(|entry| Arc::clone(&entry.routes))
+    }
+
+    /// Return the model catalog already loaded alongside the dispatch view.
+    pub fn advertised_models(&self) -> Arc<[(String, String)]> {
+        Arc::clone(&self.snapshot.load().models)
+    }
+
+    /// Return a credential-free diagnostic summary.
+    pub fn stats(&self) -> CursorDispatchSnapshotStats {
+        let snapshot = self.snapshot.load();
+        CursorDispatchSnapshotStats {
+            generation: self.generation.load(Ordering::Relaxed),
+            key_count: snapshot.by_key_id.len(),
+            route_count: snapshot
+                .by_key_id
+                .values()
+                .map(|entry| entry.routes.len())
+                .sum(),
+            model_count: snapshot.models.len(),
+            loaded_at_ms: snapshot.loaded_at_ms,
+        }
+    }
+}
+
+fn authenticate_snapshot(
+    snapshot: &DispatchSnapshot,
+    secret: &str,
+    requirement: ProviderAccessRequirement,
+) -> Result<AuthenticatedKey, ProviderAuthError> {
+    let hash = sha256_hex(secret.as_bytes());
+    let entry = snapshot
+        .by_hash
+        .get(&hash)
+        .ok_or(ProviderAuthError::InvalidSecret)?;
+    validate_provider_key(&entry.key, requirement)?;
+    Ok(entry.key.clone())
+}
+
+fn authenticated_key(key: AdminKey) -> AuthenticatedKey {
+    let quota_billable_limit = i64::try_from(key.quota_billable_limit).unwrap_or(i64::MAX);
+    AuthenticatedKey {
+        key_id: key.id,
+        key_name: key.name,
+        provider_type: key.provider_type,
+        protocol_family: PROTOCOL_ANTHROPIC.to_string(),
+        status: key.status,
+        quota_billable_limit,
+        billable_tokens_used: quota_billable_limit.saturating_sub(key.remaining_billable),
+        codex_responses_lite_enabled: false,
+        codex_full_request_logging_enabled: false,
+        kiro_thinking_guard_enabled: false,
+    }
+}
+
+fn sha256_hex(value: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(value))
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use llm_access_core::provider::{ProtocolFamily, ProviderType};
+
+    use super::*;
+
+    fn requirement() -> ProviderAccessRequirement {
+        ProviderAccessRequirement {
+            provider_type: Some(ProviderType::Cursor),
+            protocol_family: Some(ProtocolFamily::Anthropic),
+            allow_x_api_key: true,
+        }
+    }
+
+    fn snapshot(secret: &str, status: &str, remaining: i64) -> DispatchSnapshot {
+        let key = AuthenticatedKey {
+            key_id: "key-1".into(),
+            key_name: "Cursor key".into(),
+            provider_type: PROVIDER_CURSOR.into(),
+            protocol_family: PROTOCOL_ANTHROPIC.into(),
+            status: status.into(),
+            quota_billable_limit: 100,
+            billable_tokens_used: 100_i64.saturating_sub(remaining),
+            codex_responses_lite_enabled: false,
+            codex_full_request_logging_enabled: false,
+            kiro_thinking_guard_enabled: false,
+        };
+        let entry = Arc::new(DispatchEntry {
+            key,
+            routes: Arc::from([]),
+        });
+        DispatchSnapshot {
+            by_hash: HashMap::from([(sha256_hex(secret.as_bytes()), Arc::clone(&entry))]),
+            by_key_id: HashMap::from([("key-1".into(), entry)]),
+            models: Arc::from([]),
+            loaded_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn local_snapshot_auth_applies_shared_status_and_quota_policy() {
+        let active = snapshot("secret", "active", 20);
+        assert_eq!(
+            authenticate_snapshot(&active, "secret", requirement())
+                .expect("active key")
+                .key_id,
+            "key-1"
+        );
+        assert!(matches!(
+            authenticate_snapshot(&active, "wrong", requirement()),
+            Err(ProviderAuthError::InvalidSecret)
+        ));
+        assert!(matches!(
+            authenticate_snapshot(&snapshot("secret", "disabled", 20), "secret", requirement()),
+            Err(ProviderAuthError::InactiveKey)
+        ));
+        assert!(matches!(
+            authenticate_snapshot(&snapshot("secret", "active", 0), "secret", requirement()),
+            Err(ProviderAuthError::QuotaExhausted { .. })
+        ));
+    }
+
+    #[test]
+    fn automatic_refresh_floor_is_thirty_minutes() {
+        assert_eq!(MIN_REFRESH_INTERVAL, Duration::from_secs(30 * 60));
+    }
+}

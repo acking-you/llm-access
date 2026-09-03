@@ -4,20 +4,20 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
         Mutex,
+        atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use llm_access_core::{
     store::{AdminRuntimeConfig, UsageEventSink},
     usage::UsageEvent,
 };
 use llm_usage_journal::{
-    recover_orphan_active_files, retention, JournalConfig, JournalStatusSnapshot, JournalWriter,
+    JournalConfig, JournalStatusSnapshot, JournalWriter, recover_orphan_active_files, retention,
 };
 
 /// Writer abstraction used to keep diagnostic write failures non-fatal.
@@ -33,17 +33,14 @@ pub(crate) trait JournalUsageWriter: Send {
 }
 
 /// Usage-event sink that writes compact local journal files.
-pub(crate) struct JournalUsageEventSink {
+pub struct JournalUsageEventSink {
     writer: Mutex<Box<dyn JournalUsageWriter>>,
     write_failures_total: AtomicU64,
 }
 
 impl JournalUsageEventSink {
     /// Open a journal sink using the current runtime settings.
-    pub(crate) fn open(
-        root_dir: PathBuf,
-        runtime_config: &AdminRuntimeConfig,
-    ) -> anyhow::Result<Self> {
+    pub fn open(root_dir: PathBuf, runtime_config: &AdminRuntimeConfig) -> anyhow::Result<Self> {
         Ok(Self::from_writer(DiskJournalUsageWriter::open(root_dir, runtime_config)?))
     }
 
@@ -63,7 +60,7 @@ impl JournalUsageEventSink {
     }
 
     /// Return producer-side journal status.
-    pub(crate) fn status_snapshot(&self) -> anyhow::Result<JournalStatusSnapshot> {
+    pub fn status_snapshot(&self) -> anyhow::Result<JournalStatusSnapshot> {
         let writer = self
             .writer
             .lock()
@@ -72,7 +69,7 @@ impl JournalUsageEventSink {
     }
 
     /// Run producer-side maintenance without requiring new usage events.
-    pub(crate) fn maintain(&self) {
+    pub fn maintain(&self) {
         let result = self
             .writer
             .lock()

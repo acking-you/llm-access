@@ -160,7 +160,7 @@ export function MonitorPage() {
 
       <Toolbar>
         <label className="console-compact-field"><span>时间范围</span><select value={windowKey} onChange={(event) => setWindowKey(event.target.value)}>{Object.keys(WINDOWS).map((key) => <option key={key}>{key}</option>)}</select></label>
-        <label className="console-compact-field"><span>Provider</span><select value={provider} onChange={(event) => setProvider(event.target.value)}><option value="all">全部</option><option value="codex">Codex</option><option value="kiro">Kiro</option></select></label>
+        <label className="console-compact-field"><span>Provider</span><select value={provider} onChange={(event) => setProvider(event.target.value)}><option value="all">全部</option><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option></select></label>
         <label className="console-compact-field"><span>Source</span><select value={source} onChange={(event) => setSource(event.target.value)}><option value="all">全部</option><option value="journal">Journal</option><option value="analytics">Analytics</option></select></label>
         <label className="console-compact-field"><span>Proxy ID</span><input value={proxyConfigId} onChange={(event) => setProxyConfigId(event.target.value)} placeholder="全部出口" /></label>
       </Toolbar>

@@ -49,7 +49,10 @@ export type InventoryKind =
   | "kiro-status"
   | "kiro-groups"
   | "kiro-models"
-  | "kiro-upstreams";
+  | "kiro-upstreams"
+  | "cursor-keys"
+  | "cursor-accounts"
+  | "cursor-groups";
 
 interface RowAction {
   label: string;
@@ -319,6 +322,81 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       { label: "测试模型", path: (row) => `/admin/kiro-gateway/anthropic-upstreams/${encodeURIComponent(text(row.name))}/test`, method: "POST", template: { model: "claude-sonnet-4-6" }, description: "发送最小模型探测。", icon: "probe" },
     ],
   },
+  "cursor-keys": {
+    eyebrow: "CURSOR ACCESS",
+    title: "Cursor Keys",
+    description: "复用 llm-access 的额度、账号组、路由、并发和审核策略。",
+    basePath: "/admin/cursor-gateway/keys",
+    listKey: "keys",
+    idField: "id",
+    columns: keyColumns,
+    supportsServerSearch: true,
+    patchable: true,
+    deletable: true,
+    create: {
+      label: "创建 Key",
+      path: "/admin/cursor-gateway/keys",
+      description: "服务端生成 Cursor Key secret；该 Key 同时适用于 Cursor 与 Grok 数据面。",
+      template: { name: "", quota_billable_limit: 0, request_max_concurrency: null, request_min_start_interval_ms: null },
+    },
+  },
+  "cursor-accounts": {
+    eyebrow: "CURSOR POOL",
+    title: "Cursor / Grok 账号池",
+    description: "两种上游各自选号和发请求；账号策略、限流与代理统一存储在 llm-access 控制面。",
+    basePath: "/admin/cursor-gateway/accounts",
+    listKey: "accounts",
+    idField: "name",
+    supportsServerSearch: true,
+    patchable: true,
+    deletable: true,
+    columns: [
+      nameColumn,
+      { key: "upstream_provider", label: "上游", render: (row) => <Pill tone="info">{text(row.upstream_provider, "cursor")}</Pill> },
+      statusColumn,
+      { key: "email", label: "Email", render: (row) => text(row.email, "—") },
+      { key: "upstream_snapshot.usage", label: "剩余额度", render: (row) => {
+        const used = numberValue(
+          pathValue(row, text(row.upstream_provider, "cursor") === "grok" ? "upstream_snapshot.usage.credit_usage_percent" : "upstream_snapshot.usage.total_percent_used"),
+          Number.NaN,
+        );
+        return Number.isFinite(used) ? <strong className="tabular">{formatPercent(Math.max(0, Math.min(100, 100 - used)))}</strong> : "—";
+      } },
+      { key: "upstream_snapshot.models", label: "模型", render: (row) => <span className="tabular">{compactNumber(listAt(row.upstream_snapshot, "models").length)}</span> },
+      { key: "upstream_snapshot.usage.total_cost_cents", label: "账期实扣", render: (row) => {
+        const cents = numberValue(pathValue(row, "upstream_snapshot.usage.total_cost_cents"), Number.NaN);
+        return Number.isFinite(cents) ? `$${(cents / 100).toFixed(4)}` : "—";
+      } },
+      { key: "has_access_token", label: "Access Token", render: (row) => <Pill tone={row.has_access_token ? "success" : "danger"}>{row.has_access_token ? "present" : "missing"}</Pill> },
+      { key: "limits", label: "并发 / RPM / 间隔", render: (row) => <span className="mono small">{text(row.request_max_concurrency, "∞")} / {text(row.request_rpm_limit)} / {formatDuration(row.request_min_start_interval_ms)}</span> },
+      { key: "proxy_mode", label: "代理", render: (row) => text(row.proxy_config_id, text(row.proxy_mode, "inherit")) },
+      { key: "updated_at_ms", label: "更新时间", render: (row) => <span className="mono small">{formatTime(row.updated_at_ms)}</span> },
+    ],
+    create: {
+      label: "导入 Cursor",
+      path: "/admin/cursor-gateway/accounts",
+      description: "凭据保存在共享账号表；列表与日志不会回显 Token。",
+      template: { name: "", upstream_provider: "cursor", label: null, email: null, user_id: null, auth_json: { accessToken: "", refreshToken: "", apiKey: "" }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
+    },
+    secondaryCreates: [{
+      label: "导入 Grok",
+      path: "/admin/cursor-gateway/accounts",
+      description: "Grok 与 Cursor 复用账号策略、组、Key 和代理；仅凭据与上游请求实现独立。",
+      template: { name: "", upstream_provider: "grok", label: null, email: null, user_id: null, auth_json: { access: "", refresh: "", expires_at_ms: null, issuer: "https://auth.x.ai", client_id: "b1a00492-073a-47ea-816f-4c329264a828" }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
+    }],
+  },
+  "cursor-groups": {
+    eyebrow: "CURSOR ROUTING",
+    title: "Cursor 账号组",
+    description: "复用共享账号组，将稳定候选集合绑定到 Cursor Keys。",
+    basePath: "/admin/cursor-gateway/account-groups",
+    listKey: "groups",
+    idField: "id",
+    patchable: true,
+    deletable: true,
+    columns: configsPlaceholderGroups(),
+    create: { label: "创建账号组", path: "/admin/cursor-gateway/account-groups", description: "账号名必须来自共享 Cursor 账号池。", template: { name: "", account_names: [] } },
+  },
 };
 
 function configsPlaceholderGroups(): Column[] {
@@ -331,7 +409,7 @@ function configsPlaceholderGroups(): Column[] {
 }
 
 function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
-  if (kind === "codex-keys" || kind === "kiro-keys") {
+  if (kind === "codex-keys" || kind === "kiro-keys" || kind === "cursor-keys") {
     return {
       name: row.name ?? "",
       status: row.status ?? "active",
@@ -371,8 +449,23 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
       kiro_billable_model_multipliers_override_json: row.kiro_billable_model_multipliers_override_json ?? null,
     };
   }
-  if (kind === "codex-groups" || kind === "kiro-groups") {
+  if (kind === "codex-groups" || kind === "kiro-groups" || kind === "cursor-groups") {
     return { name: row.name ?? "", account_names: row.account_names ?? [] };
+  }
+  if (kind === "cursor-accounts") {
+    return {
+      label: row.label ?? null,
+      email: row.email ?? null,
+      user_id: row.user_id ?? null,
+      status: row.status ?? "active",
+      request_max_concurrency: row.request_max_concurrency ?? null,
+      request_min_start_interval_ms: row.request_min_start_interval_ms ?? null,
+      request_rpm_limit: row.request_rpm_limit ?? 30,
+      request_max_concurrency_unlimited: row.request_max_concurrency === null,
+      request_min_start_interval_ms_unlimited: row.request_min_start_interval_ms === null,
+      proxy_mode: row.proxy_mode ?? "inherit",
+      proxy_config_id: row.proxy_config_id ?? null,
+    };
   }
   if (kind === "kiro-models") {
     return {
@@ -412,7 +505,7 @@ interface DialogState {
   sparse?: boolean;
 }
 
-async function fetchAllAccountOptions(provider: "codex" | "kiro"): Promise<{ accounts: JsonObject[]; summary: JsonObject }> {
+async function fetchAllAccountOptions(provider: "codex" | "kiro" | "cursor"): Promise<{ accounts: JsonObject[]; summary: JsonObject }> {
   const accounts: JsonObject[] = [];
   let summary: JsonObject = {};
   let offset = 0;
@@ -427,7 +520,7 @@ async function fetchAllAccountOptions(provider: "codex" | "kiro"): Promise<{ acc
   return { accounts, summary };
 }
 
-async function fetchAllGroups(provider: "codex" | "kiro"): Promise<JsonObject[]> {
+async function fetchAllGroups(provider: "codex" | "kiro" | "cursor"): Promise<JsonObject[]> {
   const groups: JsonObject[] = [];
   let offset = 0;
   for (;;) {
@@ -485,8 +578,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
       if (props.kind === "codex-accounts" && unhealthyOnly) query.set("unhealthy_only", "true");
       if (props.kind === "kiro-status" && issue) query.set("issue", issue);
       const resourceRequest = gatewayApi.request<JsonObject>(`${config.basePath}?${query.toString()}`);
-      if (props.kind === "codex-keys" || props.kind === "kiro-keys") {
-        const provider = props.kind === "codex-keys" ? "codex" : "kiro";
+      if (props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys") {
+        const provider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : "cursor";
         try {
           const [groups, accountInventory, models, upstreams] = await Promise.all([
             fetchAllGroups(provider),
@@ -509,8 +602,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           setError(`Key 库存已加载，但账号与账号组选项暂时不可用：${detail}`);
         }
       }
-      if (props.kind === "codex-groups" || props.kind === "kiro-groups") {
-        const provider = props.kind === "codex-groups" ? "codex" : "kiro";
+      if (props.kind === "codex-groups" || props.kind === "kiro-groups" || props.kind === "cursor-groups") {
+        const provider = props.kind === "codex-groups" ? "codex" : props.kind === "kiro-groups" ? "kiro" : "cursor";
         try {
           const accountInventory = await fetchAllAccountOptions(provider);
           setKeyAccountOptions(accountInventory.accounts);
@@ -522,7 +615,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           setError(`账号组已加载，但账号选项暂时不可用：${detail}`);
         }
       }
-      if (props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "kiro-upstreams") {
+      if (props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "cursor-accounts" || props.kind === "kiro-upstreams") {
         try {
           setProxyConfigs(listAt(await gatewayApi.proxyConfigs(), "proxy_configs"));
         } catch (proxyError) {
@@ -564,6 +657,10 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const total = numberValue(snapshot.total, rows.length);
   const summary = pathValue(snapshot, "summary") as JsonObject | undefined;
   const dialogFieldOptions = useMemo(() => ({
+    upstream_provider: [
+      { value: "cursor", label: "Cursor Agent" },
+      { value: "grok", label: "Grok CLI" },
+    ],
     account_group_id: [
       { value: "", label: "不绑定账号组" },
       ...keyGroupOptions.map((group) => ({ value: text(group.id), label: `${text(group.name)} · ${compactNumber(group.account_count)} accounts` })),
@@ -594,8 +691,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   }), [keyAccountOptions]);
   const resetCreditRows = resetCredits ? listAt(resetCredits.details, "credits") : [];
   const mutationPath = (row: JsonObject) => `${config.basePath}/${encodeURIComponent(text(row[config.idField]))}`;
-  const accountProvider = props.kind === "codex-accounts" ? "codex" : props.kind === "kiro-accounts" ? "kiro" : null;
-  const keyProvider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : null;
+  const accountProvider = props.kind === "codex-accounts" ? "codex" : props.kind === "kiro-accounts" ? "kiro" : props.kind === "cursor-accounts" ? "cursor" : null;
+  const keyProvider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : null;
   const accountWorkspaceOpen = accountProvider !== null && selected !== null;
   const keyWorkspaceOpen = keyProvider !== null && selected !== null;
   const resourceWorkspaceOpen = accountWorkspaceOpen || keyWorkspaceOpen;
@@ -716,7 +813,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
 
   const actions = (row: JsonObject): ReactNode => (
     <>
-      {props.kind === "codex-accounts" || props.kind === "kiro-accounts" ? (
+      {props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "cursor-accounts" ? (
         <button type="button" className="icon-btn ghost" title="配置账号" aria-label="配置账号" onClick={() => setSelected(row)}>
           <Pencil size={15} />
         </button>
@@ -732,7 +829,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           {action.icon === "probe" ? <ScanSearch size={15} /> : <RefreshCw size={15} />}
         </button>
       ))}
-      {config.patchable && props.kind !== "codex-accounts" && props.kind !== "kiro-accounts" ? (
+      {config.patchable && props.kind !== "codex-accounts" && props.kind !== "kiro-accounts" && props.kind !== "cursor-accounts" ? (
         <button type="button" className="icon-btn ghost" title="配置" aria-label="配置" onClick={() => keyProvider ? setSelected(row) : void openPatchDialog(row)}>
           <Pencil size={15} />
         </button>
@@ -880,7 +977,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
                 ))}
               </div>
             ) : null}
-            {props.kind === "codex-keys" || props.kind === "kiro-keys" ? (
+            {props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys" ? (
               <section className="console-account-section">
                 <div className="console-section-head">
                   <h3>完整 Key</h3>
@@ -961,9 +1058,9 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         initialValue={dialog?.template}
         pending={dialogPending}
         error={dialogError}
-        fieldOptions={props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "kiro-upstreams" ? dialogFieldOptions : undefined}
-        fieldMultiOptions={props.kind === "codex-groups" || props.kind === "kiro-groups" ? dialogFieldMultiOptions : undefined}
-        wide={props.kind !== "codex-groups" && props.kind !== "kiro-groups"}
+        fieldOptions={props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys" || props.kind === "cursor-accounts" || props.kind === "kiro-upstreams" ? dialogFieldOptions : undefined}
+        fieldMultiOptions={props.kind === "codex-groups" || props.kind === "kiro-groups" || props.kind === "cursor-groups" ? dialogFieldMultiOptions : undefined}
+        wide={props.kind !== "codex-groups" && props.kind !== "kiro-groups" && props.kind !== "cursor-groups"}
         sparse={dialog?.sparse === true}
         onClose={() => { if (!dialogPending) setDialog(null); }}
         onSubmit={(value) => void executeDialog(value)}

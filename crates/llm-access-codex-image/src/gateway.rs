@@ -20,16 +20,16 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use axum::{
-    body::{to_bytes, Body, Bytes},
-    http::{header, HeaderMap, Method, Request, Response, StatusCode},
+    body::{Body, Bytes, to_bytes},
+    http::{HeaderMap, Method, Request, Response, StatusCode, header},
     response::IntoResponse,
 };
 use bytes::BytesMut;
@@ -40,17 +40,17 @@ use llm_access_core::{
     provider::{ProtocolFamily, ProviderType},
     rpm_limiter::{RpmLimitRejection, RpmLimiter},
     store::{
-        codex_access_token_expires_at_ms, AdminConfigStore, AuthenticatedKey, ControlStore,
-        ProviderCodexRoute, ProviderProxyConfig, ProviderRouteStore, KEY_STATUS_ACTIVE,
+        AdminConfigStore, AuthenticatedKey, ControlStore, KEY_STATUS_ACTIVE, ProviderCodexRoute,
+        ProviderProxyConfig, ProviderRouteStore, codex_access_token_expires_at_ms,
     },
     usage::{UsageEvent, UsageStreamDetails, UsageTiming, UsageUpstreamRequest},
 };
 use serde_json::Value;
 
 use crate::{
-    dispatch::{eligible_image_routes, should_failover_status, ImageGatewayMode},
+    dispatch::{ImageGatewayMode, eligible_image_routes, should_failover_status},
     limiter::{ImageAccountLimiter, ImageKeyLimitRejection, ImageKeyLimiter},
-    logging::{build_image_log_event, ImageLogInput, ImageLogWriter, UpstreamLogInput},
+    logging::{ImageLogInput, ImageLogWriter, UpstreamLogInput, build_image_log_event},
     request::{normalize_image_gateway_path, parse_image_request, upstream_image_path},
     util::{lock_unpoisoned, now_ms},
 };
@@ -160,13 +160,13 @@ impl CodexImageGateway {
         let body = match to_bytes(request.into_body(), MAX_IMAGE_REQUEST_BODY_BYTES).await {
             Ok(body) => body,
             Err(_) => {
-                return (StatusCode::BAD_REQUEST, "invalid image request body").into_response()
+                return (StatusCode::BAD_REQUEST, "invalid image request body").into_response();
             },
         };
         let payload = match serde_json::from_slice::<Value>(&body) {
             Ok(payload) => payload,
             Err(_) => {
-                return (StatusCode::BAD_REQUEST, "request body must be valid JSON").into_response()
+                return (StatusCode::BAD_REQUEST, "request body must be valid JSON").into_response();
             },
         };
         let image_request = match parse_image_request(endpoint, payload) {
@@ -977,19 +977,11 @@ fn add_image_upstream_headers(
 }
 
 fn provider_client(proxy: Option<&ProviderProxyConfig>) -> anyhow::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(32)
         .tcp_keepalive(Duration::from_secs(30));
-    if let Some(proxy_config) = proxy {
-        let mut proxy = reqwest::Proxy::all(&proxy_config.proxy_url)?;
-        if let Some(username) = proxy_config.proxy_username.as_deref() {
-            proxy =
-                proxy.basic_auth(username, proxy_config.proxy_password.as_deref().unwrap_or(""));
-        }
-        builder = builder.proxy(proxy);
-    }
-    Ok(builder.build()?)
+    Ok(llm_access_support::provider_http::apply_provider_proxy(builder, proxy)?.build()?)
 }
 
 fn proxy_client_key(proxy_config: &ProviderProxyConfig) -> String {
@@ -1269,8 +1261,8 @@ mod tests {
     use llm_access_core::{
         provider::RouteStrategy,
         store::{
-            AuthenticatedKey, ProviderCodexRoute, DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,
-            KEY_STATUS_ACTIVE,
+            AuthenticatedKey, DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY, KEY_STATUS_ACTIVE,
+            ProviderCodexRoute,
         },
     };
     use serde_json::json;

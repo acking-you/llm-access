@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use axum::body::Bytes;
 use eventsource_stream::Event as SseEvent;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::{
     anthropic_messages::map_response_to_anthropic_message,
@@ -1143,9 +1143,11 @@ mod tests {
             json!("{}")
         );
         assert_eq!(done_chunk["choices"][0]["delta"]["tool_calls"][0]["index"], json!(0));
-        assert!(done_chunk["choices"][0]["delta"]["tool_calls"][0]["function"]
-            .get("name")
-            .is_none());
+        assert!(
+            done_chunk["choices"][0]["delta"]["tool_calls"][0]["function"]
+                .get("name")
+                .is_none()
+        );
         assert_eq!(
             done_chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],
             json!("{\"k\":1}")
@@ -1596,29 +1598,12 @@ impl SseUsageCollector {
 
 /// Re-encode a parsed SSE event so it can be forwarded downstream unchanged.
 pub fn encode_sse_event(event: &SseEvent) -> Bytes {
-    let mut encoded = String::new();
-    if !event.event.is_empty() {
-        encoded.push_str("event: ");
-        encoded.push_str(&event.event);
-        encoded.push('\n');
-    }
-    if !event.id.is_empty() {
-        encoded.push_str("id: ");
-        encoded.push_str(&event.id);
-        encoded.push('\n');
-    }
-    if let Some(retry) = event.retry {
-        encoded.push_str("retry: ");
-        encoded.push_str(&retry.as_millis().to_string());
-        encoded.push('\n');
-    }
-    for line in event.data.split('\n') {
-        encoded.push_str("data: ");
-        encoded.push_str(line);
-        encoded.push('\n');
-    }
-    encoded.push('\n');
-    Bytes::from(encoded)
+    llm_access_support::sse::encode_sse_fields(
+        (!event.event.is_empty()).then_some(event.event.as_str()),
+        &event.data,
+        (!event.id.is_empty()).then_some(event.id.as_str()),
+        event.retry,
+    )
 }
 
 /// Re-encode an SSE event after applying a recursive model alias rewrite.
@@ -1683,7 +1668,7 @@ mod sse_usage_collector_tests {
     use eventsource_stream::Event;
     use serde_json::json;
 
-    use super::{extract_usage_from_bytes, SseUsageCollector};
+    use super::{SseUsageCollector, extract_usage_from_bytes};
 
     #[test]
     fn extracts_current_codex_cache_write_and_rollout_budget_usage() {

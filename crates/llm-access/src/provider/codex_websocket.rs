@@ -6,20 +6,20 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use axum::{
     body::Bytes,
     extract::ws::{Message as DownstreamMessage, WebSocket, WebSocketUpgrade},
-    http::{header, HeaderMap, Method, StatusCode, Uri},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
 use llm_access_codex::{
     request::{
-        align_responses_lite_prefix_ids, apply_cpa_execution_request_identity,
+        CodexRequestPolicy, align_responses_lite_prefix_ids, apply_cpa_execution_request_identity,
         extract_last_message_content, force_account_installation_id,
         is_codex_usage_pre_subtraction_candidate, prepare_responses_websocket_request,
-        resolve_codex_session, validate_codex_identity_headers, CodexRequestPolicy,
+        resolve_codex_session, validate_codex_identity_headers,
     },
     response::{extract_usage_from_bytes, subtract_openai_usage_in_value},
     types::{CodexResolvedSessionSource, GatewayResponseAdapter, PreparedGatewayRequest},
@@ -27,62 +27,57 @@ use llm_access_codex::{
 use llm_access_core::store::{
     AuthenticatedKey, ControlStore, ProviderCodexRoute, ProviderProxyConfig, ProviderRouteStore,
 };
-use rustls::{pki_types::ServerName, ClientConfig, RootCertStore};
-use serde_json::{json, Value};
+use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
 };
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::{
-    client_async_tls_with_config, proxy::connect_via_proxy, Connector, MaybeTlsStream,
-    WebSocketStream,
+    Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
+    proxy::connect_via_proxy,
 };
 use tungstenite::{
+    Error as WebSocketError,
     client::IntoClientRequest,
-    extensions::{compression::deflate::DeflateConfig, ExtensionsConfig},
+    extensions::{ExtensionsConfig, compression::deflate::DeflateConfig},
     protocol::{Message as UpstreamMessage, WebSocketConfig},
     proxy::ProxyConfig,
-    Error as WebSocketError,
 };
 
 use super::{
-    build_codex_affinity_id,
+    CodexAccountCooldowns, CodexAffinityRuntimeConfig, CodexAuthSnapshot, CodexSessionAffinity,
+    LimitPermit, ProviderDispatchDeps, ProviderState, ProviderUsageMetadata, RequestLimiter,
+    RpmLimiter, build_codex_affinity_id,
     codex_auth::{
         codex_upstream_base_url, codex_websocket_upstream_headers, compute_codex_upstream_url,
         load_codex_dispatch_runtime_config,
     },
     codex_content_review::{
-        apply_codex_content_reviews, CodexContentGate, CodexContentReviewInput,
+        CodexContentGate, CodexContentReviewInput, apply_codex_content_reviews,
     },
     codex_dispatch::{codex_status_for_error_class, maybe_record_codex_upstream_policy_ban},
     codex_environment::apply_route_default_environment,
     codex_sse::{missing_codex_usage, record_codex_usage},
     codex_upstream_error::classify_codex_sse_event_failure,
-    entry::{
-        is_active_key, is_quota_exhausted, key_matches_route, presented_secret,
-        quota_exhausted_response,
-    },
+    entry::{auth_error_response, authenticate_request},
     limiter::{codex_key_limit_message, codex_key_limit_response, try_acquire_key_permit},
     route_selection::{
-        codex_model_overload_for_route, hydrate_codex_route_for_dispatch,
-        select_codex_route_with_account_permit, CodexRouteSelectionContext,
-        CodexRouteSelectionDiagnostics,
+        CodexRouteSelectionContext, CodexRouteSelectionDiagnostics, codex_model_overload_for_route,
+        hydrate_codex_route_for_dispatch, select_codex_route_with_account_permit,
     },
     structured_review::review_failure_status,
     usage_meta::{capture_codex_account_installation_id, merge_routing_diagnostics_json},
-    CodexAccountCooldowns, CodexAffinityRuntimeConfig, CodexAuthSnapshot, CodexSessionAffinity,
-    LimitPermit, ProviderDispatchDeps, ProviderState, ProviderUsageMetadata, RequestLimiter,
-    RpmLimiter,
 };
 use crate::{
     codex_refresh,
     geoip::GeoIpResolver,
     moderation::{
+        MODERATION_PROVIDER_CODEX, ModerationDecision, ModerationGate, ModerationRequest,
         enforce_existing_moderation_ban, moderation_blocked_message,
         moderation_text_for_codex_dynamic_body, moderation_text_for_json_body,
-        screen_key_codex_dynamic_cyber_moderation, screen_key_moderation, ModerationDecision,
-        ModerationGate, ModerationRequest, MODERATION_PROVIDER_CODEX,
+        screen_key_codex_dynamic_cyber_moderation, screen_key_moderation,
     },
 };
 
@@ -139,29 +134,13 @@ pub async fn codex_websocket_entry(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    let Some(secret) = presented_secret(&headers, uri.path()).map(str::to_owned) else {
-        return (StatusCode::UNAUTHORIZED, "missing bearer token").into_response();
-    };
-    let key = match state.authenticate_bearer_secret(&secret).await {
-        Ok(Some(key)) => key,
-        Ok(None) => return (StatusCode::UNAUTHORIZED, "invalid bearer token").into_response(),
-        Err(err) if llm_access_store::postgres::is_dispatch_cache_not_ready(&err) => {
-            return super::errors::dispatch_cache_not_ready_response(uri.path());
-        },
-        Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "authentication backend error")
-                .into_response();
-        },
-    };
-    if !is_active_key(&key) {
-        return (StatusCode::FORBIDDEN, "llm key is not active").into_response();
-    }
-    if !key_matches_route(&key, uri.path()) {
-        return (StatusCode::FORBIDDEN, "llm key does not match provider route").into_response();
-    }
-    if is_quota_exhausted(&key) {
-        return quota_exhausted_response(&key);
-    }
+    let authenticated =
+        match authenticate_request(state.control_store.as_ref(), &headers, uri.path()).await {
+            Ok(authenticated) => authenticated,
+            Err(error) => return auth_error_response(error, uri.path()),
+        };
+    let key = authenticated.key;
+    let secret = authenticated.secret;
     let Some(upstream_path) = normalized_websocket_path(uri.path()) else {
         return (StatusCode::NOT_FOUND, "unsupported codex websocket endpoint").into_response();
     };
@@ -1764,11 +1743,7 @@ fn terminal_response_event(text: &str) -> Option<&'static str> {
 }
 
 fn codex_environment_error_type(status: StatusCode) -> &'static str {
-    if status.is_client_error() {
-        "invalid_websocket_request"
-    } else {
-        "gateway_error"
-    }
+    if status.is_client_error() { "invalid_websocket_request" } else { "gateway_error" }
 }
 
 async fn send_local_error(
@@ -1895,9 +1870,11 @@ mod tests {
         };
         let request = server.await.expect("websocket test server task");
 
-        assert!(request
-            .to_ascii_lowercase()
-            .contains("sec-websocket-extensions: permessage-deflate"));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("sec-websocket-extensions: permessage-deflate")
+        );
         assert_eq!(failure.status, Some(StatusCode::GONE));
         assert_eq!(failure.body.as_deref(), Some(br#"{"error":"session ended"}"#.as_slice()));
         assert_eq!(failure.headers["x-request-id"], "request-1");
@@ -1994,9 +1971,11 @@ mod tests {
         assert_eq!(response.status(), StatusCode::GONE);
         assert_eq!(response.headers()["x-request-id"], "request-1");
         assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
-        assert!(!response
-            .headers()
-            .contains_key(header::SEC_WEBSOCKET_ACCEPT));
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::SEC_WEBSOCKET_ACCEPT)
+        );
         assert!(!response.headers().contains_key(header::SET_COOKIE));
     }
 
@@ -2089,14 +2068,18 @@ mod tests {
                     .expect("disabled websocket Lite request");
             assert!(!use_responses_lite, "model={model}");
             assert!(disabled.get("instructions").is_some());
-            assert!(disabled["client_metadata"]
-                .get("ws_request_header_x_openai_internal_codex_responses_lite")
-                .is_none());
+            assert!(
+                disabled["client_metadata"]
+                    .get("ws_request_header_x_openai_internal_codex_responses_lite")
+                    .is_none()
+            );
             assert_eq!(disabled["client_metadata"]["source"], "test");
             assert_eq!(disabled["access_programs"], json!({"cyber": "standard"}));
-            assert!(disabled["input"]
-                .as_array()
-                .is_some_and(|input| input.iter().all(|item| item["type"] != "additional_tools")));
+            assert!(
+                disabled["input"].as_array().is_some_and(|input| input
+                    .iter()
+                    .all(|item| item["type"] != "additional_tools"))
+            );
         }
     }
 

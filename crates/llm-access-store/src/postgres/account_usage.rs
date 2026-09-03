@@ -1,6 +1,6 @@
 //! Durable upstream-account usage views and configurable model prices.
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use llm_access_core::{
     provider::ProviderType,
@@ -25,6 +25,9 @@ impl PostgresControlRepository {
             },
             ProviderType::Kiro => {
                 "SELECT EXISTS(SELECT 1 FROM llm_kiro_accounts WHERE account_name = $1) AS exists"
+            },
+            ProviderType::Cursor => {
+                "SELECT EXISTS(SELECT 1 FROM llm_cursor_accounts WHERE account_id = $1) AS exists"
             },
         };
         let row = query(sql)

@@ -19,9 +19,9 @@ use sqlx_core::{query::query, query_builder::QueryBuilder, row::Row};
 use sqlx_postgres::Postgres;
 
 use super::{
+    PostgresControlRepository, USAGE_ROLLUP_BATCH_ROW_LIMIT, UsageProxyAttribution,
     aggregate_usage_rollup_deltas, decode::decode_codex_account_settings,
-    json::optional_json_string_any, now_ms, PostgresControlRepository, UsageProxyAttribution,
-    USAGE_ROLLUP_BATCH_ROW_LIMIT,
+    json::optional_json_string_any, now_ms,
 };
 
 impl PostgresControlRepository {
@@ -777,6 +777,10 @@ fn account_model_usage_upsert_builder(
             (v.provider_type = 'kiro' AND EXISTS (
                 SELECT 1 FROM llm_kiro_accounts a WHERE a.account_name = v.account_name
             ))
+            OR
+            (v.provider_type = 'cursor' AND EXISTS (
+                SELECT 1 FROM llm_cursor_accounts a WHERE a.account_id = v.account_name
+            ))
          ON CONFLICT (provider_type, account_name, model) DO UPDATE SET
             input_uncached_tokens =
                 llm_account_model_usage_rollups.input_uncached_tokens
@@ -883,5 +887,30 @@ impl UsageRollupBatchSink for PostgresControlRepository {
         .context("prune postgres usage rollup applied batch markers")?
         .rows_affected();
         Ok(deleted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AccountModelUsageRollupDelta, account_model_usage_upsert_builder};
+
+    #[test]
+    fn cursor_account_rollup_matches_the_account_id_column() {
+        let delta = AccountModelUsageRollupDelta {
+            provider_type: "cursor".to_string(),
+            account_name: "cursor-a".to_string(),
+            model: "claude-fable-5-1-thinking-max".to_string(),
+            input_uncached_tokens: 1,
+            input_cached_tokens: 2,
+            output_tokens: 3,
+            billable_tokens: 6,
+            usage_missing_events: 0,
+            last_used_at_ms: Some(1),
+        };
+
+        let builder = account_model_usage_upsert_builder(&[delta], 1);
+        let sql = builder.sql();
+        assert!(sql.as_str().contains("a.account_id = v.account_name"));
+        assert!(!sql.as_str().contains("a.name = v.account_name"));
     }
 }

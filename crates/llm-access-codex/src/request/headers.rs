@@ -1,12 +1,11 @@
 //! HTTP header utilities: header/IP/origin/url parsing from inbound proxy
 //! headers.
 
-
-use std::{collections::BTreeMap, net::IpAddr};
+use std::net::IpAddr;
 
 use axum::http::header;
 use http::HeaderMap;
-/// Read one trimmed header value as UTF-8 text.
+
 /// Read one trimmed header value as UTF-8 text.
 pub fn extract_header_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
@@ -16,32 +15,12 @@ pub fn extract_header_value(headers: &HeaderMap, name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
         .map(ToString::to_string)
 }
-/// Serialize request headers into a stable JSON object for admin diagnostics.
+/// Serialize request headers into a redacted JSON object for admin diagnostics.
 ///
-/// These values are intentionally captured from the original inbound request so
-/// operators can inspect what the reverse proxy and client actually sent. The
-/// serialized JSON is stored in the usage ledger only; it is **not** reused as
-/// an upstream header set when the gateway later calls the Codex backend.
+/// The snapshot is stored in the usage ledger, so authentication and cookie
+/// values must never be retained verbatim.
 pub fn serialize_headers_json(headers: &HeaderMap) -> String {
-    let mut map = BTreeMap::<String, Vec<String>>::new();
-    for name in headers.keys() {
-        let key = name.as_str().to_string();
-        let values = headers
-            .get_all(name)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
-        if !values.is_empty() {
-            map.insert(key, values);
-        }
-    }
-    serde_json::to_string(&map).unwrap_or_else(|err| {
-        tracing::warn!("Failed to serialize LLM gateway request headers to JSON: {err}");
-        "{}".to_string()
-    })
+    llm_access_core::usage::redacted_headers_json(headers)
 }
 /// Builds the operator-facing absolute URL when proxy headers are available.
 ///
@@ -160,4 +139,25 @@ pub fn external_origin(headers: &HeaderMap) -> Option<String> {
         .filter(|value| !value.is_empty())
         .unwrap_or("http");
     Some(format!("{scheme}://{host}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use http::{HeaderMap, HeaderValue};
+
+    use super::serialize_headers_json;
+
+    #[test]
+    fn usage_header_snapshot_redacts_credentials() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Bearer secret"));
+        headers.insert("x-api-key", HeaderValue::from_static("api-secret"));
+        headers.insert("user-agent", HeaderValue::from_static("test-client"));
+
+        let value: serde_json::Value =
+            serde_json::from_str(&serialize_headers_json(&headers)).expect("valid header JSON");
+        assert_eq!(value["authorization"][0], "<redacted>");
+        assert_eq!(value["x-api-key"][0], "<redacted>");
+        assert_eq!(value["user-agent"][0], "test-client");
+    }
 }

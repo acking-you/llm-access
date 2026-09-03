@@ -42,7 +42,7 @@
 
 use axum::{body::Bytes, http::StatusCode};
 use llm_access_codex::types::GatewayResponseAdapter;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::{
     codex_upstream_error::CodexClassifiedUpstreamError,
@@ -117,11 +117,11 @@ fn stream_error_object(
 }
 
 fn encode_sse_event(event: &str, payload: &Value) -> Bytes {
-    Bytes::from(format!("event: {event}\ndata: {}\n\n", encode_json(payload)))
+    llm_access_support::sse::encode_sse(Some(event), &encode_json(payload))
 }
 
 fn encode_sse_data(data: &str) -> Bytes {
-    Bytes::from(format!("data: {data}\n\n"))
+    llm_access_support::sse::encode_sse(None, data)
 }
 
 fn encode_json(value: &Value) -> String {

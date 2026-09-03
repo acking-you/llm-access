@@ -4,22 +4,22 @@ use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc, LazyLock, Mutex,
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration as StdDuration, Instant},
 };
 
-use anyhow::{anyhow, bail, Context};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use anyhow::{Context, anyhow, bail};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, Utc};
 use llm_access_core::store::{
-    ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderProxyConfig, ProviderRouteStore,
-    KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED,
+    KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED, ProviderKiroAuthUpdate, ProviderKiroRoute,
+    ProviderProxyConfig, ProviderRouteStore,
 };
 use llm_access_kiro::{
     auth_file::{
-        KiroAuthRecord, DEFAULT_KIRO_VERSION, DEFAULT_NODE_VERSION, DEFAULT_SYSTEM_VERSION,
+        DEFAULT_KIRO_VERSION, DEFAULT_NODE_VERSION, DEFAULT_SYSTEM_VERSION, KiroAuthRecord,
     },
     machine_id,
     wire::{
@@ -57,8 +57,6 @@ const KIRO_STANDARD_PROFILE_REGIONS: &[&str] = &[
     "us-isof-east-1",
 ];
 
-static REFRESH_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 static REFRESH_COORDINATOR: LazyLock<RefreshCoordinator> = LazyLock::new(RefreshCoordinator::new);
 
 struct RefreshCoordinator {
@@ -382,7 +380,8 @@ async fn ensure_context_for_route_with_profile_requirement(
         });
     }
 
-    let refresh_lock = refresh_lock_for_account(&route.account_name)?;
+    let refresh_lock =
+        llm_access_support::refresh_lock::account_refresh_lock("kiro", &route.account_name)?;
     let _guard = refresh_lock.lock().await;
     let refresh_was_required = force_refresh || needs_refresh(&auth);
     if refresh_was_required {
@@ -747,11 +746,7 @@ fn profile_regions_to_query(auth: &KiroAuthRecord) -> Vec<&'static str> {
         .copied()
         .filter(|region| aws_partition_for_region(region) == idc_partition)
         .collect();
-    if filtered.is_empty() {
-        vec!["us-east-1", "eu-central-1"]
-    } else {
-        filtered
-    }
+    if filtered.is_empty() { vec!["us-east-1", "eu-central-1"] } else { filtered }
 }
 
 fn aws_partition_for_region(region: &str) -> &'static str {
@@ -1184,16 +1179,8 @@ async fn refresh_idc(
 }
 
 fn provider_client(proxy: Option<&ProviderProxyConfig>) -> anyhow::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder();
-    if let Some(proxy_config) = proxy {
-        let mut proxy = reqwest::Proxy::all(&proxy_config.proxy_url)?;
-        if let Some(username) = proxy_config.proxy_username.as_deref() {
-            proxy =
-                proxy.basic_auth(username, proxy_config.proxy_password.as_deref().unwrap_or(""));
-        }
-        builder = builder.proxy(proxy);
-    }
-    Ok(builder.build()?)
+    Ok(llm_access_support::provider_http::apply_provider_proxy(reqwest::Client::builder(), proxy)?
+        .build()?)
 }
 
 fn derive_refreshed_expires_at(
@@ -1229,16 +1216,6 @@ fn is_terminal_refresh_auth_failure(status: u16, body: &str) -> bool {
         || (status == 400
             && body.contains("\"invalid_grant\"")
             && body.contains("Invalid refresh token provided"))
-}
-
-fn refresh_lock_for_account(account_name: &str) -> anyhow::Result<Arc<tokio::sync::Mutex<()>>> {
-    let mut locks = REFRESH_LOCKS
-        .lock()
-        .map_err(|_| anyhow!("kiro refresh lock registry poisoned"))?;
-    Ok(locks
-        .entry(account_name.to_string())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone())
 }
 
 fn social_refresh_user_agent(machine_id: &str) -> String {
@@ -1289,16 +1266,16 @@ fn now_ms() -> i64 {
 )]
 mod tests {
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
     };
 
     use axum::{
+        Json, Router,
         extract::{Query, State},
-        http::{header, StatusCode},
+        http::{StatusCode, header},
         response::IntoResponse,
         routing::{get, post},
-        Json, Router,
     };
     use llm_access_core::store::{
         EmptyProviderRouteStore, ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderProxyConfig,
@@ -1635,12 +1612,14 @@ mod tests {
             update.last_error.as_deref(),
             Some("authentication credentials rejected: 401 Unauthorized")
         );
-        assert!(!update
-            .last_error
-            .as_deref()
-            .expect("last error")
-            .to_ascii_lowercase()
-            .contains("kiro"));
+        assert!(
+            !update
+                .last_error
+                .as_deref()
+                .expect("last error")
+                .to_ascii_lowercase()
+                .contains("kiro")
+        );
         let disabled: serde_json::Value =
             serde_json::from_str(&update.auth_json).expect("parse disabled auth");
         assert_eq!(disabled["disabled"], true);
@@ -1871,13 +1850,17 @@ mod tests {
             .await
             .expect_err("account cooldown should remain retryable");
 
-        assert!(first
-            .to_string()
-            .contains("AWS Bedrock authentication refresh"));
+        assert!(
+            first
+                .to_string()
+                .contains("AWS Bedrock authentication refresh")
+        );
         assert!(!first.to_string().to_ascii_lowercase().contains("kiro"));
-        assert!(second
-            .to_string()
-            .contains("AWS Bedrock authentication refresh"));
+        assert!(
+            second
+                .to_string()
+                .contains("AWS Bedrock authentication refresh")
+        );
         assert_eq!(state.calls.load(Ordering::SeqCst), 1);
         clear_kiro_upstream_envs();
     }
@@ -1915,12 +1898,14 @@ mod tests {
             .acquire(&route_a)
             .await
             .expect("first proxy permit");
-        assert!(tokio::time::timeout(
-            std::time::Duration::from_millis(20),
-            coordinator.acquire(&route_a),
-        )
-        .await
-        .is_err());
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                coordinator.acquire(&route_a),
+            )
+            .await
+            .is_err()
+        );
         let proxy_b = tokio::time::timeout(
             std::time::Duration::from_millis(100),
             coordinator.acquire(&route_b),
@@ -1950,12 +1935,14 @@ mod tests {
         });
 
         let first = coordinator.acquire(&route_a).await.expect("first permit");
-        assert!(tokio::time::timeout(
-            std::time::Duration::from_millis(20),
-            coordinator.acquire(&route_b),
-        )
-        .await
-        .is_err());
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                coordinator.acquire(&route_b),
+            )
+            .await
+            .is_err()
+        );
         drop(first);
         tokio::time::timeout(std::time::Duration::from_millis(100), coordinator.acquire(&route_b))
             .await

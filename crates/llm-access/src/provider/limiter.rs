@@ -9,9 +9,9 @@ use axum::{http::StatusCode, response::Response};
 use llm_access_core::store::AuthenticatedKey;
 
 use super::{
-    errors::codex_surface_error_response_with_code, kiro_error::kiro_json_error, ActiveCooldown,
-    AnthropicChannelCooldowns, CodexAccountCooldowns, LimitPermit, LimitRejection, RequestLimiter,
-    CODEX_MAX_REQUEST_PATH_COOLDOWN,
+    ActiveCooldown, AnthropicChannelCooldowns, CODEX_MAX_REQUEST_PATH_COOLDOWN,
+    CodexAccountCooldowns, LimitPermit, LimitRejection, RequestLimiter,
+    errors::codex_surface_error_response_with_code, kiro_error::kiro_json_error,
 };
 
 impl Drop for LimitPermit {
@@ -25,7 +25,8 @@ impl Drop for LimitPermit {
     }
 }
 impl RequestLimiter {
-    pub(super) fn try_acquire(
+    /// Try to acquire one request slot for a stable key or account scope.
+    pub fn try_acquire(
         self: &Arc<Self>,
         scope: String,
         max_concurrency: Option<u64>,

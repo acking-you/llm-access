@@ -1,0 +1,31 @@
+[package]
+name = "llm-access-cursor"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+arc-swap = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+clap = { workspace = true }
+http-body = "1"
+llm-access = { path = "../llm-access", default-features = false }
+llm-access-codex = { path = "../llm-access-codex" }
+llm-access-core = { path = "../llm-access-core" }
+llm-access-cursor-protocol = { path = "../llm-access-cursor-protocol" }
+llm-access-store = { path = "../llm-access-store", default-features = false }
+llm-access-support = { path = "../llm-access-support" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"

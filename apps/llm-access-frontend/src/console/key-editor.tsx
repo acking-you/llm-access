@@ -8,12 +8,12 @@ import {
   ProgressBar,
   StructuredValueEditor,
 } from "./components";
-import { gatewayApi } from "./gateway-api";
+import { gatewayApi, type InventoryProvider } from "./gateway-api";
 import type { JsonObject, JsonValue } from "./model";
 import { asArray, asObject, boolValue, compactNumber, formatTime, isEmptyObject, isObject, numberValue, sparsePatch, text } from "./model";
 
 interface KeyEditorProps {
-  provider: "codex" | "kiro";
+  provider: InventoryProvider;
   keyItem: JsonObject;
   accounts: JsonObject[];
   groups: JsonObject[];
@@ -120,11 +120,11 @@ function draftFromKey(keyItem: JsonObject): KeyDraft {
   };
 }
 
-function keyMutationBody(provider: "codex" | "kiro", draft: KeyDraft): JsonObject {
+function keyMutationBody(provider: InventoryProvider, draft: KeyDraft): JsonObject {
   const quotaLimit = parseOptionalInteger(draft.quota, "Billable 额度");
   if (quotaLimit === null) throw new Error("Billable 额度不能为空。");
-  const requestMax = provider === "codex" ? parseOptionalInteger(draft.requestMax, "最大并发") : null;
-  const requestMin = provider === "codex" ? parseOptionalInteger(draft.requestMin, "最小起步间隔") : null;
+  const requestMax = provider !== "kiro" ? parseOptionalInteger(draft.requestMax, "最大并发") : null;
+  const requestMin = provider !== "kiro" ? parseOptionalInteger(draft.requestMin, "最小起步间隔") : null;
   return {
     name: draft.name.trim(),
     status: draft.status,
@@ -133,7 +133,6 @@ function keyMutationBody(provider: "codex" | "kiro", draft: KeyDraft): JsonObjec
     account_group_id: draft.accountGroupId || null,
     fixed_account_name: draft.fixedAccountName || null,
     auto_account_names: draft.autoAccountNames,
-    model_name_map: draft.modelNameMap,
     moderation_enabled: draft.moderationEnabled,
     ...(provider === "codex" ? {
       public_visible: draft.publicVisible,
@@ -148,7 +147,7 @@ function keyMutationBody(provider: "codex" | "kiro", draft: KeyDraft): JsonObjec
       codex_image_generation_enabled: draft.codexImageGenerationEnabled,
       codex_image_standalone_generation_enabled: draft.codexImageStandaloneGenerationEnabled,
       codex_image_direct_generation_enabled: draft.codexImageDirectGenerationEnabled,
-    } : {
+    } : provider === "kiro" ? {
       preferred_pool_strategy: draft.preferredPoolStrategy,
       kiro_request_validation_enabled: draft.kiroRequestValidationEnabled,
       kiro_cache_estimation_enabled: draft.kiroCacheEstimationEnabled,
@@ -164,6 +163,12 @@ function keyMutationBody(provider: "codex" | "kiro", draft: KeyDraft): JsonObjec
       kiro_model_channel_preferences: draft.modelChannelPreferences,
       kiro_cache_policy_override_json: draft.cachePolicyOverrideEnabled ? JSON.stringify(draft.cachePolicy) : null,
       kiro_billable_model_multipliers_override_json: draft.billableMultiplierOverrideEnabled ? JSON.stringify(draft.billableMultipliers) : null,
+      model_name_map: draft.modelNameMap,
+    } : {
+      request_max_concurrency: requestMax,
+      request_min_start_interval_ms: requestMin,
+      request_max_concurrency_unlimited: requestMax === null,
+      request_min_start_interval_ms_unlimited: requestMin === null,
     }),
   };
 }
@@ -353,7 +358,7 @@ export function KeyEditor(props: KeyEditorProps) {
         return;
       }
       setSaving(true);
-      const root = props.provider === "codex" ? "llm" : "kiro";
+      const root = props.provider === "codex" ? "llm" : props.provider;
       const result = await gatewayApi.mutate(`/admin/${root}-gateway/keys/${encodeURIComponent(text(current.id))}`, "PATCH", body);
       setCurrent(result);
       setDraft(draftFromKey(result));
@@ -384,12 +389,12 @@ export function KeyEditor(props: KeyEditorProps) {
       {props.provider === "kiro" ? <CandidateHealth keyItem={current} accounts={props.accounts} groups={props.groups} accountSummary={props.accountSummary} /> : null}
 
       <section className="console-key-section">
-        <div className="console-section-head"><div><h3>基础配置</h3><p>{props.provider === "codex" ? "Key 名称、状态、额度和并发限制。" : "Key 名称、状态和 Billable 额度。"}</p></div></div>
+        <div className="console-section-head"><div><h3>基础配置</h3><p>{props.provider === "kiro" ? "Key 名称、状态和 Billable 额度。" : "Key 名称、状态、额度和并发限制。"}</p></div></div>
         <div className="console-form-grid account-config">
           <label className="console-form-field"><span>名称</span><input value={draft.name} required onChange={(event) => update({ name: event.target.value })} /></label>
           <label className="console-form-field"><span>状态</span><select value={draft.status} onChange={(event) => update({ status: event.target.value })}><option value="active">Active</option><option value="disabled">Disabled</option></select></label>
           <label className="console-form-field"><span>Billable 额度</span><input type="number" min="0" required value={draft.quota} onChange={(event) => update({ quota: event.target.value })} /></label>
-          {props.provider === "codex" ? <><label className="console-form-field"><span>最大并发</span><input type="number" min="0" value={draft.requestMax} placeholder="不限制" onChange={(event) => update({ requestMax: event.target.value })} /><small>留空表示不限制。</small></label><label className="console-form-field"><span>最小起步间隔（ms）</span><input type="number" min="0" value={draft.requestMin} placeholder="不限制" onChange={(event) => update({ requestMin: event.target.value })} /><small>留空表示不额外限制。</small></label><ToggleField checked={draft.publicVisible} label="公开可见" description={draft.publicVisible ? "当前会出现在公开 Key 列表。" : "仅管理控制台可见。"} onChange={(publicVisible) => update({ publicVisible })} /></> : null}
+          {props.provider !== "kiro" ? <><label className="console-form-field"><span>最大并发</span><input type="number" min="0" value={draft.requestMax} placeholder="不限制" onChange={(event) => update({ requestMax: event.target.value })} /><small>留空表示不限制。</small></label><label className="console-form-field"><span>最小起步间隔（ms）</span><input type="number" min="0" value={draft.requestMin} placeholder="不限制" onChange={(event) => update({ requestMin: event.target.value })} /><small>留空表示不额外限制。</small></label>{props.provider === "codex" ? <ToggleField checked={draft.publicVisible} label="公开可见" description={draft.publicVisible ? "当前会出现在公开 Key 列表。" : "仅管理控制台可见。"} onChange={(publicVisible) => update({ publicVisible })} /> : null}</> : null}
         </div>
       </section>
 
@@ -405,14 +410,14 @@ export function KeyEditor(props: KeyEditorProps) {
         {draft.routeStrategy === "auto" && !draft.accountGroupId ? <AccountPicker accounts={props.accounts} value={draft.autoAccountNames} onChange={(autoAccountNames) => update({ autoAccountNames })} /> : null}
       </section>
 
-      <section className="console-key-section">
+      {props.provider !== "cursor" ? <section className="console-key-section">
         <div className="console-section-head"><div><h3>模型映射与偏好</h3><p>每条规则独立编辑，目标模型、账号组和直连通道均可从现有资源选择。</p></div></div>
         <div className="console-key-mapping-stack">
           <MappingEditor title="模型名称映射" description="将客户端模型名映射到实际模型。" value={draft.modelNameMap} valueOptions={modelOptions} onChange={(modelNameMap) => update({ modelNameMap })} />
           {props.provider === "kiro" ? <MappingEditor title="模型账号组偏好" description="指定模型优先使用的账号组。" value={draft.modelGroupPreferences} keyOptions={modelOptions} valueOptions={groupOptions} onChange={(modelGroupPreferences) => update({ modelGroupPreferences })} /> : null}
           {props.provider === "kiro" ? <MappingEditor title="模型直连通道偏好" description="指定模型优先使用的 Anthropic 通道。" value={draft.modelChannelPreferences} keyOptions={modelOptions} valueOptions={channelOptions} onChange={(modelChannelPreferences) => update({ modelChannelPreferences })} /> : null}
         </div>
-      </section>
+      </section> : null}
 
       <section className="console-key-section">
         <div className="console-section-head"><div><h3>功能与诊断开关</h3><p>所有 Key 级能力集中在这里，状态可直接辨认。</p></div></div>

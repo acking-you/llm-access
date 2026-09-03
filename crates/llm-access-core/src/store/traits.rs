@@ -14,10 +14,10 @@ use super::{
         ProviderAnthropicUpstreamResolution, ProviderAnthropicUpstreamRoute,
     },
     codex_account::{
-        apply_admin_codex_account_query, summarize_admin_accounts, AdminCodexAccount,
-        AdminCodexAccountPageQuery, AdminCodexAccountPatch, AdminCodexAccountsPage,
-        AdminCodexImportJobDetail, AdminCodexImportJobItemResult, AdminCodexImportJobSummary,
-        CodexStatusRefreshTarget, NewAdminCodexAccount, NewAdminCodexImportJob,
+        AdminCodexAccount, AdminCodexAccountPageQuery, AdminCodexAccountPatch,
+        AdminCodexAccountsPage, AdminCodexImportJobDetail, AdminCodexImportJobItemResult,
+        AdminCodexImportJobSummary, CodexStatusRefreshTarget, NewAdminCodexAccount,
+        NewAdminCodexImportJob, apply_admin_codex_account_query, summarize_admin_accounts,
     },
     codex_reset_credit::{
         CodexResetCreditClaimOutcome, CodexResetCreditClaimRequest, CodexResetCreditFinishOutcome,
@@ -25,13 +25,17 @@ use super::{
     },
     codex_status::CodexRateLimitStatus,
     config::AdminRuntimeConfig,
+    cursor_account::{
+        AdminCursorAccount, AdminCursorAccountCredential, AdminCursorAccountPatch,
+        NewAdminCursorAccount, ProviderCursorRoute,
+    },
     groups::{
         AdminAccountGroup, AdminAccountGroupOption, AdminAccountGroupPatch, AdminAccountGroupsPage,
         NewAdminAccountGroup,
     },
     keys::{
-        apply_admin_key_query, summarize_admin_keys, AdminKey, AdminKeyPageQuery, AdminKeyPatch,
-        AdminKeysPage, AdminPageRequest, NewAdminKey,
+        AdminKey, AdminKeyPageQuery, AdminKeyPatch, AdminKeysPage, AdminPageRequest, NewAdminKey,
+        apply_admin_key_query, summarize_admin_keys,
     },
     kiro_account::{
         AdminKiroAccount, AdminKiroAccountPageQuery, AdminKiroAccountPatch, AdminKiroAccountsPage,
@@ -233,6 +237,14 @@ pub trait ProviderRouteStore: Send + Sync {
         account_name: &str,
     ) -> anyhow::Result<Option<ProviderCodexRoute>>;
 
+    /// Resolve Cursor account candidates allowed by an authenticated key.
+    async fn resolve_cursor_route_candidates(
+        &self,
+        _key: &AuthenticatedKey,
+    ) -> anyhow::Result<Vec<ProviderCursorRoute>> {
+        Ok(Vec::new())
+    }
+
     /// Resolve the Kiro account to use for an authenticated key.
     async fn resolve_kiro_route(
         &self,
@@ -325,6 +337,45 @@ pub trait ProviderRouteStore: Send + Sync {
     ) -> anyhow::Result<()> {
         Ok(())
     }
+}
+
+/// Admin CRUD for managed Cursor OAuth accounts.
+#[async_trait]
+pub trait AdminCursorAccountStore: Send + Sync {
+    /// List all Cursor accounts.
+    async fn list_admin_cursor_accounts(&self) -> anyhow::Result<Vec<AdminCursorAccount>>;
+
+    /// Get one Cursor account by its stable name.
+    async fn get_admin_cursor_account(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<Option<AdminCursorAccount>>;
+
+    /// Load secret credential material and its resolved proxy for an
+    /// authenticated administrative upstream refresh.
+    async fn get_admin_cursor_account_credential(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<Option<AdminCursorAccountCredential>>;
+
+    /// Create one Cursor account.
+    async fn create_admin_cursor_account(
+        &self,
+        account: NewAdminCursorAccount,
+    ) -> anyhow::Result<AdminCursorAccount>;
+
+    /// Patch one Cursor account.
+    async fn patch_admin_cursor_account(
+        &self,
+        name: &str,
+        patch: AdminCursorAccountPatch,
+    ) -> anyhow::Result<Option<AdminCursorAccount>>;
+
+    /// Delete one Cursor account.
+    async fn delete_admin_cursor_account(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<Option<AdminCursorAccount>>;
 }
 
 /// Admin direct Anthropic upstream channel management queries used by the Kiro
@@ -448,7 +499,7 @@ pub trait AdminModerationStore: Send + Sync {
     /// Delete one keyword by id and release its unreviewed active bans. Returns
     /// the deleted keyword when found.
     async fn delete_moderation_keyword(&self, id: i64)
-        -> anyhow::Result<Option<ModerationKeyword>>;
+    -> anyhow::Result<Option<ModerationKeyword>>;
 
     /// List all configured allowlist phrases for runtime snapshots.
     async fn list_moderation_allowlist_keywords(

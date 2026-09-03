@@ -12,6 +12,7 @@ mod codex_account;
 mod codex_reset_credit;
 mod codex_status;
 mod config;
+mod cursor_account;
 mod empty;
 mod groups;
 mod keys;
@@ -35,32 +36,32 @@ pub use account_usage::{
     UpsertAdminModelTokenPrice,
 };
 pub use anthropic_upstream::{
-    canonical_anthropic_upstream_pool_mode, cap_anthropic_cache_read_tokens,
-    default_anthropic_upstream_pool_mode, normalize_anthropic_upstream_pool_mode,
-    validate_anthropic_cache_hit_rate_limits, AdminAnthropicUpstreamChannel,
+    ANTHROPIC_CACHE_HIT_RATE_BASIS_POINTS, ANTHROPIC_UPSTREAM_POOL_MODE_DISABLED,
+    ANTHROPIC_UPSTREAM_POOL_MODE_KIRO_BEFORE_ANTHROPIC, ANTHROPIC_UPSTREAM_POOL_MODE_ONLY,
+    ANTHROPIC_UPSTREAM_POOL_MODE_PREFERRED_BEFORE_KIRO, AdminAnthropicUpstreamChannel,
     AdminAnthropicUpstreamChannelPatch, AdminAnthropicUpstreamChannelsPage,
     AdminAnthropicUpstreamModelsStatusUpdate, AdminAnthropicUpstreamProbeTarget,
     AdminAnthropicUpstreamTestStatusUpdate, AdminAnthropicUpstreamUsageRollup,
     AnthropicCacheHitRateLimit, AnthropicUpstreamChannelUsageDelta,
-    NewAdminAnthropicUpstreamChannel, ProviderAnthropicUpstreamResolution,
-    ProviderAnthropicUpstreamRoute, ANTHROPIC_CACHE_HIT_RATE_BASIS_POINTS,
-    ANTHROPIC_UPSTREAM_POOL_MODE_DISABLED, ANTHROPIC_UPSTREAM_POOL_MODE_KIRO_BEFORE_ANTHROPIC,
-    ANTHROPIC_UPSTREAM_POOL_MODE_ONLY, ANTHROPIC_UPSTREAM_POOL_MODE_PREFERRED_BEFORE_KIRO,
     DEFAULT_ANTHROPIC_UPSTREAM_BASE_URL, DEFAULT_ANTHROPIC_UPSTREAM_MAX_CONCURRENCY,
     DEFAULT_ANTHROPIC_UPSTREAM_MIN_START_INTERVAL_MS, DEFAULT_ANTHROPIC_UPSTREAM_RPM_LIMIT,
     DEFAULT_ANTHROPIC_UPSTREAM_WEIGHT, MAX_ANTHROPIC_CACHE_HIT_RATE_LIMITS,
+    NewAdminAnthropicUpstreamChannel, ProviderAnthropicUpstreamResolution,
+    ProviderAnthropicUpstreamRoute, canonical_anthropic_upstream_pool_mode,
+    cap_anthropic_cache_read_tokens, default_anthropic_upstream_pool_mode,
+    normalize_anthropic_upstream_pool_mode, validate_anthropic_cache_hit_rate_limits,
 };
 pub use codex_account::{
     AdminAccountsSummary, AdminCodexAccount, AdminCodexAccountPageQuery, AdminCodexAccountPatch,
     AdminCodexAccountSortMode, AdminCodexAccountsPage, AdminCodexImportJobDetail,
     AdminCodexImportJobItem, AdminCodexImportJobItemResult, AdminCodexImportJobSummary,
-    CodexDefaultEnvironment, CodexStatusRefreshTarget, NewAdminCodexAccount,
-    NewAdminCodexImportJob, NewAdminCodexImportJobItem, CODEX_DEFAULT_ENVIRONMENT_VERSION,
+    CODEX_DEFAULT_ENVIRONMENT_VERSION, CodexDefaultEnvironment, CodexStatusRefreshTarget,
+    NewAdminCodexAccount, NewAdminCodexImportJob, NewAdminCodexImportJobItem,
 };
 pub use codex_reset_credit::{
+    CODEX_RESET_CREDIT_CREDIT_ID_MAX_BYTES, CODEX_RESET_CREDIT_IDEMPOTENCY_KEY_MAX_BYTES,
     CodexResetCreditAttemptResult, CodexResetCreditAttemptState, CodexResetCreditClaimOutcome,
     CodexResetCreditClaimRequest, CodexResetCreditFinishOutcome, CodexResetCreditFinishRequest,
-    CODEX_RESET_CREDIT_CREDIT_ID_MAX_BYTES, CODEX_RESET_CREDIT_IDEMPOTENCY_KEY_MAX_BYTES,
     MAX_CODEX_RESET_CREDIT_LEASE_MS,
 };
 pub use codex_status::{
@@ -68,6 +69,7 @@ pub use codex_status::{
     CodexRateLimitWindow,
 };
 pub use config::{
+    AdminRuntimeConfig, KIRO_BILLABLE_MODEL_FAMILIES, UpdateAdminRuntimeConfig,
     compute_billable_tokens, compute_kiro_billable_tokens, default_kiro_billable_model_multipliers,
     default_kiro_billable_model_multipliers_json, default_kiro_cache_kmodels_json,
     default_kiro_cache_policy_json, default_kiro_stream_idle_timeout_ms,
@@ -76,17 +78,22 @@ pub use config::{
     default_kiro_thinking_guard_refusal_response_en,
     default_kiro_thinking_guard_refusal_response_zh, default_kiro_thinking_guard_timeout_ms,
     default_kiro_upstream_headers_timeout_ms, is_kiro_billable_model_family,
-    parse_kiro_billable_model_multipliers_with_defaults, AdminRuntimeConfig,
-    UpdateAdminRuntimeConfig, KIRO_BILLABLE_MODEL_FAMILIES,
+    parse_kiro_billable_model_multipliers_with_defaults,
+};
+pub use cursor_account::{
+    AdminCursorAccount, AdminCursorAccountCredential, AdminCursorAccountPatch,
+    AdminCursorModelBilledUsage, AdminCursorUpstreamIdentity, AdminCursorUpstreamModel,
+    AdminCursorUpstreamPlan, AdminCursorUpstreamSnapshot, AdminCursorUpstreamUsage, CursorUpstream,
+    DEFAULT_CURSOR_REQUEST_RPM_LIMIT, NewAdminCursorAccount, ProviderCursorRoute,
 };
 pub use empty::{
     EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore,
-    EmptyAdminCodexAccountStore, EmptyAdminConfigStore, EmptyAdminKeyStore,
-    EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore, EmptyAdminModerationStore,
-    EmptyAdminProxyStore, EmptyAdminReviewQueueStore, EmptyCodexResetCreditStore,
-    EmptyProviderRouteStore, EmptyPublicAccessStore, EmptyPublicCommunityStore,
-    EmptyPublicStatusStore, EmptyPublicSubmissionStore, EmptyPublicUsageStore,
-    EmptyUsageAnalyticsStore, NoopUsageEventSink, NoopUsageRollupBatchSink,
+    EmptyAdminCodexAccountStore, EmptyAdminConfigStore, EmptyAdminCursorAccountStore,
+    EmptyAdminKeyStore, EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore,
+    EmptyAdminModerationStore, EmptyAdminProxyStore, EmptyAdminReviewQueueStore,
+    EmptyCodexResetCreditStore, EmptyProviderRouteStore, EmptyPublicAccessStore,
+    EmptyPublicCommunityStore, EmptyPublicStatusStore, EmptyPublicSubmissionStore,
+    EmptyPublicUsageStore, EmptyUsageAnalyticsStore, NoopUsageEventSink, NoopUsageRollupBatchSink,
 };
 pub use groups::{
     AdminAccountGroup, AdminAccountGroupOption, AdminAccountGroupPatch, AdminAccountGroupsPage,
@@ -97,39 +104,40 @@ pub use keys::{
     AdminKiroKeyCandidateCreditSummary, AdminPageRequest, NewAdminKey,
 };
 pub use kiro_account::{
-    classify_admin_kiro_account_issue, kiro_error_is_auth_401, AdminKiroAccount,
+    ADMIN_KIRO_ACCOUNT_ISSUE_ABNORMAL, ADMIN_KIRO_ACCOUNT_ISSUE_AUTH_401,
+    ADMIN_KIRO_ACCOUNT_ISSUE_DISABLED, ADMIN_KIRO_ACCOUNT_ISSUE_ERROR, AdminKiroAccount,
     AdminKiroAccountIssue, AdminKiroAccountPageQuery, AdminKiroAccountPatch, AdminKiroAccountsPage,
     AdminKiroBalanceView, AdminKiroCacheView, AdminKiroStatusCacheUpdate, KiroStatusRefreshTarget,
-    NewAdminKiroAccount, ADMIN_KIRO_ACCOUNT_ISSUE_ABNORMAL, ADMIN_KIRO_ACCOUNT_ISSUE_AUTH_401,
-    ADMIN_KIRO_ACCOUNT_ISSUE_DISABLED, ADMIN_KIRO_ACCOUNT_ISSUE_ERROR,
+    NewAdminKiroAccount, classify_admin_kiro_account_issue, kiro_error_is_auth_401,
 };
 pub use kiro_model_profile::{
-    AdminKiroModelProfile, KiroSystemPromptTokenOffset, UpsertAdminKiroModelProfile,
-    DEFAULT_KIRO_SYSTEM_PROMPT_TOKEN_OFFSET, KIRO_MODEL_PROFILE_KIND_BUILTIN_OVERRIDE,
-    KIRO_MODEL_PROFILE_KIND_CUSTOM, MIN_KIRO_INPUT_TOKENS_AFTER_SYSTEM_PROMPT_OFFSET,
+    AdminKiroModelProfile, DEFAULT_KIRO_SYSTEM_PROMPT_TOKEN_OFFSET,
+    KIRO_MODEL_PROFILE_KIND_BUILTIN_OVERRIDE, KIRO_MODEL_PROFILE_KIND_CUSTOM,
+    KiroSystemPromptTokenOffset, MIN_KIRO_INPUT_TOKENS_AFTER_SYSTEM_PROMPT_OFFSET,
+    UpsertAdminKiroModelProfile,
 };
 pub use kiro_model_routing::{
-    kiro_model_channel_preference, kiro_model_group_preference,
-    normalize_kiro_model_channel_preferences, normalize_kiro_model_group_preferences,
-    KiroModelChannelPreferences, KiroModelGroupPreferences,
+    KiroModelChannelPreferences, KiroModelGroupPreferences, kiro_model_channel_preference,
+    kiro_model_group_preference, normalize_kiro_model_channel_preferences,
+    normalize_kiro_model_group_preferences,
 };
 pub use moderation::{
-    page_moderation_allowlist_keywords, page_moderation_keywords,
     AdminModerationBannedSessionPageQuery, AdminModerationKeywordPageQuery,
-    ModerationAllowlistKeyword, ModerationAllowlistKeywordsPage, ModerationBannedSession,
-    ModerationBannedSessionDetail, ModerationBannedSessionRef, ModerationBannedSessionsPage,
-    ModerationCategory, ModerationKeyword, ModerationKeywordImportOutcome, ModerationKeywordsPage,
-    ModerationRuntimeSnapshot, ModerationSuppressedHit, NewModerationAllowlistKeyword,
-    NewModerationBannedSession, NewModerationCategory, NewModerationKeyword,
     MODERATION_CATEGORY_SEVERITY_CRITICAL, MODERATION_CATEGORY_SEVERITY_MEDIUM,
     MODERATION_KEYWORD_SOURCE_JSON, MODERATION_KEYWORD_SOURCE_TXT,
     MODERATION_SESSION_STATUS_BANNED, MODERATION_SESSION_STATUS_UNBANNED,
-    MODERATION_UPSTREAM_POLICY_HASH_PREFIX,
+    MODERATION_UPSTREAM_POLICY_HASH_PREFIX, ModerationAllowlistKeyword,
+    ModerationAllowlistKeywordsPage, ModerationBannedSession, ModerationBannedSessionDetail,
+    ModerationBannedSessionRef, ModerationBannedSessionsPage, ModerationCategory,
+    ModerationKeyword, ModerationKeywordImportOutcome, ModerationKeywordsPage,
+    ModerationRuntimeSnapshot, ModerationSuppressedHit, NewModerationAllowlistKeyword,
+    NewModerationBannedSession, NewModerationCategory, NewModerationKeyword,
+    page_moderation_allowlist_keywords, page_moderation_keywords,
 };
 pub use proxy::{
-    default_proxy_bindings, AdminProxyBinding, AdminProxyConfig, AdminProxyConfigPatch,
-    AdminProxyEndpointCheck, AdminProxyEndpointCheckUpdate, AdminProxyTrafficSnapshot,
-    NewAdminProxyConfig,
+    AdminProxyBinding, AdminProxyConfig, AdminProxyConfigPatch, AdminProxyEndpointCheck,
+    AdminProxyEndpointCheckUpdate, AdminProxyTrafficSnapshot, NewAdminProxyConfig,
+    default_proxy_bindings,
 };
 pub use public::{
     AdminAccountContributionRequest, AdminAccountContributionRequestsPage, AdminReviewQueueAction,
@@ -139,19 +147,19 @@ pub use public::{
     PublicUsageLookupKey,
 };
 pub use routes::{
+    AuthenticatedKey, CodexRouteResolveReport, CodexRouteResolveTiming, DispatchLayerSample,
+    DispatchResolvePass, KiroRouteResolveReport, KiroRouteResolveTiming, ProviderCodexAuthUpdate,
+    ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderProxyConfig,
     codex_access_token_expires_at_ms, codex_auth_access_token_expires_at_ms,
-    codex_auth_principal_id, is_terminal_codex_auth_error, jwt_expiry_unix_ms, AuthenticatedKey,
-    CodexRouteResolveReport, CodexRouteResolveTiming, DispatchLayerSample, DispatchResolvePass,
-    KiroRouteResolveReport, KiroRouteResolveTiming, ProviderCodexAuthUpdate, ProviderCodexRoute,
-    ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderProxyConfig,
+    codex_auth_principal_id, is_terminal_codex_auth_error, jwt_expiry_unix_ms,
 };
 pub use traits::{
     AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
-    AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
-    AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
-    CodexResetCreditStore, ControlStore, ProviderRouteStore, PublicAccessStore,
-    PublicCommunityStore, PublicStatusStore, PublicSubmissionStore, PublicUsageStore,
-    UsageAnalyticsStore, UsageEventSink, UsageRollupBatchSink,
+    AdminCodexAccountStore, AdminConfigStore, AdminCursorAccountStore, AdminKeyStore,
+    AdminKiroAccountStore, AdminKiroModelStore, AdminModerationStore, AdminProxyStore,
+    AdminReviewQueueStore, CodexResetCreditStore, ControlStore, ProviderRouteStore,
+    PublicAccessStore, PublicCommunityStore, PublicStatusStore, PublicSubmissionStore,
+    PublicUsageStore, UsageAnalyticsStore, UsageEventSink, UsageRollupBatchSink,
 };
 pub use usage::{
     AccountModelUsageRollupDelta, AdminLegacyKiroProxyMigration, KeyUsageRollupDelta,
@@ -347,6 +355,8 @@ pub const KEY_STATUS_DISABLED: &str = "disabled";
 pub const PROVIDER_CODEX: &str = "codex";
 /// Kiro provider string used by current admin key records.
 pub const PROVIDER_KIRO: &str = "kiro";
+/// Cursor provider string used by managed key and account records.
+pub const PROVIDER_CURSOR: &str = "cursor";
 /// OpenAI-compatible protocol family.
 pub const PROTOCOL_OPENAI: &str = "openai";
 /// Anthropic-compatible protocol family.

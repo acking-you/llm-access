@@ -45,8 +45,8 @@ mod util;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -56,7 +56,7 @@ use async_trait::async_trait;
 use axum::http::Method;
 use axum::{
     body::{Body, Bytes},
-    http::{header, HeaderMap, Request, StatusCode},
+    http::{HeaderMap, Request, StatusCode, header},
     response::Response,
 };
 pub(crate) use client::anthropic_upstream_client;
@@ -75,19 +75,19 @@ pub(crate) use codex_models::{
 #[cfg(test)]
 use codex_session_affinity::CodexAffinitySource;
 pub(crate) use codex_session_affinity::{
-    build_codex_affinity_id, CodexAffinityId, CodexAffinityRuntimeConfig, CodexSessionAffinity,
+    CodexAffinityId, CodexAffinityRuntimeConfig, CodexSessionAffinity, build_codex_affinity_id,
 };
 use codex_session_rejection::CodexSessionRejection;
 pub use codex_websocket::codex_websocket_entry;
 pub use entry::{provider_entry, provider_entry_handler};
 pub(crate) use errors::retry_after_header_duration;
-use errors::{anthropic_json_error, summarize_error_bytes};
 #[cfg(test)]
 use errors::{
-    codex_http_retry_delay, daily_request_limit_cooldown, kiro_rate_limit_cooldown,
-    kiro_retry_after_hint_duration, kiro_text_is_content_length_exceeded,
-    randomized_same_account_retry_delay, transient_invalid_model_cooldown, SameAccountRetryReason,
+    SameAccountRetryReason, codex_http_retry_delay, daily_request_limit_cooldown,
+    kiro_rate_limit_cooldown, kiro_retry_after_hint_duration, kiro_text_is_content_length_exceeded,
+    randomized_same_account_retry_delay, transient_invalid_model_cooldown,
 };
+use errors::{anthropic_json_error, summarize_error_bytes};
 pub(crate) use kiro_dispatch::call_kiro_generate_for_route;
 #[cfg(test)]
 use kiro_dispatch::{account_names_for_kiro_routing_identity, call_kiro_mcp_for_route};
@@ -129,8 +129,8 @@ use llm_access_kiro::{
 use lru::LruCache;
 #[cfg(test)]
 use route_selection::{
-    select_codex_route_with_account_permit, select_kiro_route_with_account_permit,
-    selection_ordered_kiro_routes, CodexRouteSelectionContext,
+    CodexRouteSelectionContext, select_codex_route_with_account_permit,
+    select_kiro_route_with_account_permit, selection_ordered_kiro_routes,
 };
 use serde_json::Value;
 
@@ -350,19 +350,27 @@ struct LimitScope {
     last_start: Option<Instant>,
 }
 
-struct LimitPermit {
+/// Drop guard for one admitted key or account request.
+pub struct LimitPermit {
     limiter: Arc<RequestLimiter>,
     scope: String,
 }
 
+/// Structured reason a shared key/account request limit rejected admission.
 #[derive(Debug, Clone)]
-struct LimitRejection {
-    reason: &'static str,
-    in_flight: u64,
-    max_concurrency: Option<u64>,
-    min_start_interval_ms: Option<u64>,
-    wait: Option<Duration>,
-    elapsed_since_last_start_ms: Option<u64>,
+pub struct LimitRejection {
+    /// Stable rejection category.
+    pub reason: &'static str,
+    /// Current in-flight request count for the scope.
+    pub in_flight: u64,
+    /// Configured concurrency limit, when any.
+    pub max_concurrency: Option<u64>,
+    /// Configured minimum start interval, when any.
+    pub min_start_interval_ms: Option<u64>,
+    /// Recommended wait before retrying admission.
+    pub wait: Option<Duration>,
+    /// Time since the previous admitted start.
+    pub elapsed_since_last_start_ms: Option<u64>,
 }
 
 #[derive(Default)]

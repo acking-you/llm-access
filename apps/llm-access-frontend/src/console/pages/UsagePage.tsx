@@ -31,6 +31,7 @@ import {
 } from "../model";
 
 interface UsageFilters {
+  provider: "" | "codex" | "kiro" | "cursor";
   keyId: string;
   model: string;
   account: string;
@@ -150,6 +151,7 @@ const PAGE_SIZE = 10;
 const PAYLOAD_PREVIEW_CHARACTERS = 16_000;
 
 const DEFAULT_FILTERS: UsageFilters = {
+  provider: "",
   keyId: "",
   model: "",
   account: "",
@@ -163,6 +165,7 @@ const DEFAULT_FILTERS: UsageFilters = {
 
 function usageFilterCount(filters: UsageFilters): number {
   return [
+    filters.provider,
     filters.start || filters.end,
     filters.keyId,
     filters.account,
@@ -1491,7 +1494,7 @@ export function UsagePage() {
     setError(null);
     try {
       setSnapshot(await gatewayApi.usage({
-        provider: "codex",
+        provider: applied.provider,
         limit: PAGE_SIZE,
         offset,
         key_id: applied.keyId,
@@ -1519,10 +1522,15 @@ export function UsagePage() {
       gatewayApi.usageFilters().catch(() => ({})),
       gatewayApi.keys("codex", "?limit=200&offset=0").catch(() => ({})),
       gatewayApi.keys("kiro", "?limit=200&offset=0").catch(() => ({})),
-    ]).then(([options, codexKeySnapshot, kiroKeySnapshot]) => {
+      gatewayApi.keys("cursor", "?limit=200&offset=0").catch(() => ({})),
+    ]).then(([options, codexKeySnapshot, kiroKeySnapshot, cursorKeySnapshot]) => {
       if (!active) return;
       setFilterOptions(options);
-      const merged = [...listAt(codexKeySnapshot, "keys"), ...listAt(kiroKeySnapshot, "keys")];
+      const merged = [
+        ...listAt(codexKeySnapshot, "keys"),
+        ...listAt(kiroKeySnapshot, "keys"),
+        ...listAt(cursorKeySnapshot, "keys"),
+      ];
       setKeys(merged.filter((key, index) => merged.findIndex((candidate) => text(candidate.id) === text(key.id)) === index));
     });
     return () => { active = false; };
@@ -1535,7 +1543,10 @@ export function UsagePage() {
     setDetail(row);
     setDetailLoading(true);
     try {
-      const next = await gatewayApi.usageDetail("codex", text(row.id, ""));
+      const next = await gatewayApi.usageDetail(
+        (text(row.provider_type) || applied.provider) as "codex" | "kiro" | "cursor" | "",
+        text(row.id, ""),
+      );
       if (detailRequest.current === requestId) setDetail(next);
     } catch (detailError) {
       if (detailRequest.current === requestId) {
@@ -1639,6 +1650,7 @@ export function UsagePage() {
         <form className="console-usage-filter" onSubmit={applyFilters}>
           <div className="console-usage-filter-primary">
             <DateTimeRangeFilter start={draft.start} end={draft.end} onChange={(range) => updateDraft(range)} />
+            <div className="console-usage-compact-field"><select aria-label="Provider" value={draft.provider} onChange={(event) => updateDraft({ provider: event.target.value as UsageFilters["provider"] })}><option value="">全部 Provider</option><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option></select></div>
             <div className="console-usage-compact-field"><select aria-label="Key" value={draft.keyId} onChange={(event) => updateDraft({ keyId: event.target.value })}><option value="">全部 Key</option>{keys.map((key) => <option key={text(key.id)} value={text(key.id)}>{text(key.name)} · {text(key.id)}</option>)}</select></div>
             <div className="console-usage-compact-field"><input aria-label="账号" list="usage-accounts" value={draft.account} onChange={(event) => updateDraft({ account: event.target.value })} placeholder="全部账号" /></div>
             <div className="console-usage-compact-field"><input aria-label="模型" list="usage-models" value={draft.model} onChange={(event) => updateDraft({ model: event.target.value })} placeholder="全部模型" /></div>

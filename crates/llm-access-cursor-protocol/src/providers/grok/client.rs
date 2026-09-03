@@ -1,0 +1,304 @@
+use std::{sync::Arc, time::Duration};
+
+use futures_util::StreamExt;
+use http::StatusCode;
+use llm_access_core::store::ProviderProxyConfig;
+
+const DEFAULT_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
+const MAX_BUFFERED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+pub struct GrokClient {
+    client: Arc<reqwest::Client>,
+    url: String,
+    client_version: String,
+}
+
+pub struct GrokResponse {
+    response: reqwest::Response,
+}
+pub struct GrokError {
+    pub status: StatusCode,
+    pub retry_after: Option<String>,
+    pub message: String,
+}
+
+impl GrokError {
+    pub fn authentication(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            retry_after: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            retry_after: None,
+            message: message.into(),
+        }
+    }
+}
+
+impl GrokResponse {
+    pub fn into_response(self) -> reqwest::Response {
+        self.response
+    }
+
+    pub fn into_stream(
+        self,
+    ) -> impl futures_util::Stream<Item = Result<bytes::Bytes, GrokError>> + Send {
+        self.response.bytes_stream().map(|chunk| {
+            chunk.map_err(|_| GrokError {
+                status: StatusCode::BAD_GATEWAY,
+                retry_after: None,
+                message: "Grok upstream stream failed".into(),
+            })
+        })
+    }
+
+    pub async fn into_bytes(self) -> Result<Vec<u8>, GrokError> {
+        let mut stream = self.into_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if bytes.len().saturating_add(chunk.len()) > MAX_BUFFERED_RESPONSE_BYTES {
+                return Err(GrokError {
+                    status: StatusCode::BAD_GATEWAY,
+                    retry_after: None,
+                    message: "Grok upstream response exceeds the size limit".into(),
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+}
+
+impl GrokClient {
+    pub fn new(
+        base_url: String,
+        client_version: String,
+        proxy: Option<&ProviderProxyConfig>,
+    ) -> anyhow::Result<Self> {
+        let builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Duration::from_secs(30));
+        let client = Arc::new(
+            llm_access_support::provider_http::apply_provider_proxy(builder, proxy)?.build()?,
+        );
+        Ok(Self::with_shared(url_for(base_url)?, client_version, client))
+    }
+
+    fn with_shared(url: String, client_version: String, client: Arc<reqwest::Client>) -> Self {
+        Self {
+            client,
+            url,
+            client_version,
+        }
+    }
+
+    pub async fn post_bytes_with_headers(
+        &self,
+        access_token: &str,
+        body: &[u8],
+        extra_headers: &[(String, String)],
+    ) -> Result<GrokResponse, GrokError> {
+        let response = self.attempt(access_token, body, extra_headers).await?;
+        Ok(GrokResponse {
+            response,
+        })
+    }
+
+    async fn attempt(
+        &self,
+        access: &str,
+        body: &[u8],
+        extra_headers: &[(String, String)],
+    ) -> Result<reqwest::Response, GrokError> {
+        let mut request = self
+            .client
+            .post(&self.url)
+            .header("accept", "text/event-stream")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {access}"))
+            .header("x-xai-token-auth", "xai-grok-cli")
+            .header("x-grok-client-identifier", "grok-shell")
+            .header("x-grok-client-version", &self.client_version);
+        for (name, value) in extra_headers {
+            if super::is_passthrough_request_header(name) {
+                request = request.header(name.as_str(), value.as_str());
+            }
+        }
+        let response = request
+            .body(body.to_vec())
+            .send()
+            .await
+            .map_err(|_| GrokError {
+                status: StatusCode::BAD_GATEWAY,
+                retry_after: None,
+                message: "Grok upstream request failed".into(),
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let (body, _) = read_rejected_body(response, 64 * 1024).await;
+            let fallback = if status == StatusCode::UNAUTHORIZED {
+                "Grok upstream rejected the managed credential"
+            } else {
+                "Grok upstream rejected the request"
+            };
+            return Err(GrokError {
+                status,
+                retry_after,
+                message: extract_upstream_error_message(&body, fallback),
+            });
+        }
+        Ok(response)
+    }
+}
+
+pub fn extract_upstream_error_message(body: &[u8], fallback: &str) -> String {
+    let parsed = serde_json::from_slice::<serde_json::Value>(body).ok();
+    let raw = parsed
+        .as_ref()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .or_else(|| value.pointer("/response/error/message"))
+                .or_else(|| value.get("message"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .unwrap_or(fallback);
+    sanitize_error_message(raw)
+}
+
+/// Returns whether an upstream Grok error indicates that the prompt exceeded
+/// the model's usable context or compaction budget.
+pub fn is_context_window_overflow(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    let matched = [
+        "context window",
+        "context length",
+        "prompt is too long",
+        "prompt too long",
+        "too long for this model",
+        "maximum prompt length",
+        "input is too long",
+        "input too long",
+        "too many tokens",
+        "token limit exceeded",
+        "maximum context",
+        "max context",
+        "maximum number of tokens",
+        "exceeds context",
+        "context overflow",
+        "compaction failed",
+        "context_length_exceeded",
+        "context_window_exceeded",
+        "prompt_too_long",
+        "too_many_tokens",
+        "compaction_failed",
+    ]
+    .iter()
+    .any(|needle| value.contains(needle));
+    matched || (value.contains("current message") && value.contains("exceeds budget"))
+}
+
+pub(crate) fn sanitize_error_message(raw: &str) -> String {
+    let truncated: String = raw.chars().take(512).collect();
+    let mut out = String::new();
+    let mut words = truncated.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if word.eq_ignore_ascii_case("bearer")
+            && let Some(next) = words.peek()
+            && looks_like_secret(next)
+        {
+            out.push_str("Bearer [redacted]");
+            words.next();
+            continue;
+        }
+        if looks_like_secret(word) {
+            out.push_str("[redacted]");
+            continue;
+        }
+        out.push_str(word);
+    }
+    if out.is_empty() { "Grok upstream rejected the request".into() } else { out }
+}
+
+fn looks_like_secret(token: &str) -> bool {
+    let trimmed =
+        token.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_');
+    (trimmed.starts_with("sk-") && trimmed.len() > 8)
+        || (trimmed.starts_with("xai-") && trimmed.len() > 12)
+        || {
+            let mut parts = token.split('.');
+            matches!(
+                (parts.next(), parts.next(), parts.next(), parts.next()),
+                (Some(header), Some(payload), Some(signature), None)
+                    if header.starts_with("eyJ") && !payload.is_empty() && !signature.is_empty()
+            )
+        }
+}
+
+async fn read_rejected_body(response: reqwest::Response, limit: usize) -> (Vec<u8>, bool) {
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else { break };
+        let remaining = limit.saturating_sub(body.len());
+        if chunk.len() > remaining {
+            body.extend_from_slice(&chunk[..remaining]);
+            return (body, true);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    (body, false)
+}
+
+fn url_for(base_url: String) -> anyhow::Result<String> {
+    responses_url(&base_url)
+}
+fn responses_url(base_url: &str) -> anyhow::Result<String> {
+    let base_url = if base_url.trim().is_empty() { DEFAULT_BASE_URL } else { base_url.trim() };
+    let mut url = reqwest::Url::parse(base_url)?;
+    let path = url.path().trim_end_matches('/');
+    if !path.ends_with("/responses") {
+        url.set_path(&format!("{path}/responses"));
+    }
+    Ok(url.to_string().trim_end_matches('/').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::responses_url;
+    #[test]
+    fn responses_url_appends_responses_to_base_path() {
+        assert_eq!(
+            responses_url("http://127.0.0.1:8080/v1").unwrap(),
+            "http://127.0.0.1:8080/v1/responses"
+        );
+    }
+    #[test]
+    fn responses_url_preserves_responses_endpoint() {
+        assert_eq!(
+            responses_url("https://example.com/custom/responses/").unwrap(),
+            "https://example.com/custom/responses"
+        );
+    }
+    #[test]
+    fn responses_url_rejects_invalid_url() {
+        assert!(responses_url(":invalid").is_err());
+    }
+}

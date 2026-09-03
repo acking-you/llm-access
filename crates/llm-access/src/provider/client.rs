@@ -3,14 +3,15 @@
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use llm_access_core::store::ProviderProxyConfig;
+use llm_access_support::provider_http::apply_provider_proxy;
 
 use super::{
-    kiro_media, ProviderClientCacheKey, ANTHROPIC_UPSTREAM_CLIENT_CACHE,
-    DEFAULT_ANTHROPIC_UPSTREAM_CLIENT, DEFAULT_PROVIDER_CLIENT,
+    ANTHROPIC_UPSTREAM_CLIENT_CACHE, DEFAULT_ANTHROPIC_UPSTREAM_CLIENT, DEFAULT_PROVIDER_CLIENT,
     DEFAULT_PROVIDER_CLIENT_CACHE_CAPACITY, DEFAULT_PROVIDER_CLIENT_POOL_IDLE_TIMEOUT_SECONDS,
     DEFAULT_PROVIDER_CLIENT_POOL_MAX_IDLE_PER_HOST, MAX_PROVIDER_CLIENT_CACHE_CAPACITY,
     MAX_PROVIDER_CLIENT_POOL_IDLE_TIMEOUT_SECONDS, MAX_PROVIDER_CLIENT_POOL_MAX_IDLE_PER_HOST,
-    MIN_PROVIDER_CLIENT_POOL_IDLE_TIMEOUT_SECONDS, PROVIDER_CLIENT_CACHE,
+    MIN_PROVIDER_CLIENT_POOL_IDLE_TIMEOUT_SECONDS, PROVIDER_CLIENT_CACHE, ProviderClientCacheKey,
+    kiro_media,
 };
 
 pub fn build_provider_client(
@@ -34,21 +35,6 @@ fn provider_client_builder() -> reqwest::ClientBuilder {
         .pool_idle_timeout(provider_client_pool_idle_timeout())
         .pool_max_idle_per_host(provider_client_pool_max_idle_per_host())
         .tcp_keepalive(Duration::from_secs(30))
-}
-
-fn apply_provider_proxy(
-    mut builder: reqwest::ClientBuilder,
-    proxy: Option<&ProviderProxyConfig>,
-) -> anyhow::Result<reqwest::ClientBuilder> {
-    if let Some(proxy_config) = proxy {
-        let mut proxy = reqwest::Proxy::all(&proxy_config.proxy_url)?;
-        if let Some(username) = proxy_config.proxy_username.as_deref() {
-            proxy =
-                proxy.basic_auth(username, proxy_config.proxy_password.as_deref().unwrap_or(""));
-        }
-        builder = builder.proxy(proxy);
-    }
-    Ok(builder)
 }
 
 pub fn provider_client(proxy: Option<&ProviderProxyConfig>) -> anyhow::Result<reqwest::Client> {
@@ -135,8 +121,8 @@ pub fn provider_client_pool_max_idle_per_host() -> usize {
 #[cfg(test)]
 mod tests {
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     };
 
     use tokio::{
