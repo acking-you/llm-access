@@ -3241,6 +3241,9 @@ fn live_event_commits_client_output(event: &LiveRunEvent) -> bool {
             | CursorStreamEvent::HostedFetch {
                 ..
             }
+            | CursorStreamEvent::HostedFetchStarted {
+                ..
+            }
             | CursorStreamEvent::End,
         ) => true,
         LiveRunEvent::Cursor(

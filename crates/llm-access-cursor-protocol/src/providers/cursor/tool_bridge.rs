@@ -862,7 +862,13 @@ pub fn start_cursor_tool_bridge(
                 url,
                 result_content,
             } => {
-                framer.emit_hosted_web_fetch(tool_use_id, url, result_content);
+                framer.emit_hosted_web_fetch_result(tool_use_id, url, result_content);
+            },
+            CursorStreamEvent::HostedFetchStarted {
+                tool_use_id,
+                url,
+            } => {
+                framer.emit_hosted_web_fetch_start(tool_use_id, url);
             },
             CursorStreamEvent::TextDelta {
                 text,
@@ -1217,7 +1223,13 @@ pub fn resume_cursor_tool_bridge(
                     url,
                     result_content,
                 } => {
-                    framer.emit_hosted_web_fetch(tool_use_id, url, result_content);
+                    framer.emit_hosted_web_fetch_result(tool_use_id, url, result_content);
+                },
+                CursorStreamEvent::HostedFetchStarted {
+                    tool_use_id,
+                    url,
+                } => {
+                    framer.emit_hosted_web_fetch_start(tool_use_id, url);
                 },
                 CursorStreamEvent::NativeTool {
                     tool_use_id,

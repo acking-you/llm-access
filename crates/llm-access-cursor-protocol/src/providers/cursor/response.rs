@@ -37,8 +37,14 @@ pub enum CursorStreamEvent {
         tool_use_id: String,
         query: String,
     },
+    /// Start of a fetch executed inside Cursor. Emit this immediately so a
+    /// failed or timed-out hosted fetch remains visible downstream.
+    HostedFetchStarted {
+        tool_use_id: String,
+        url: String,
+    },
     /// Fetch executed inside Cursor. Like hosted search, this is surfaced as
-    /// an Anthropic server-tool lifecycle without pausing downstream.
+    /// an Anthropic server-tool result without pausing downstream.
     HostedFetch {
         tool_use_id: String,
         url: String,
@@ -413,7 +419,7 @@ pub struct AnthropicJsonAcc {
     compaction_seen_text: bool,
     tools: Vec<(String, String, serde_json::Value)>,
     hosted_searches: Vec<(String, String)>,
-    hosted_fetches: Vec<(String, String, serde_json::Value)>,
+    hosted_fetches: Vec<(String, String, Option<serde_json::Value>)>,
     input_tokens: u64,
     output_tokens: u64,
     cache_read: u64,
@@ -489,8 +495,32 @@ impl AnthropicJsonAcc {
                 url,
                 result_content,
             } => {
-                self.hosted_fetches
-                    .push((tool_use_id.clone(), url.clone(), result_content.clone()))
+                if let Some(fetch) = self
+                    .hosted_fetches
+                    .iter_mut()
+                    .find(|(id, _, _)| id == tool_use_id)
+                {
+                    fetch.2 = Some(result_content.clone());
+                } else {
+                    self.hosted_fetches.push((
+                        tool_use_id.clone(),
+                        url.clone(),
+                        Some(result_content.clone()),
+                    ));
+                }
+            },
+            CursorStreamEvent::HostedFetchStarted {
+                tool_use_id,
+                url,
+            } => {
+                if !self
+                    .hosted_fetches
+                    .iter()
+                    .any(|(id, _, _)| id == tool_use_id)
+                {
+                    self.hosted_fetches
+                        .push((tool_use_id.clone(), url.clone(), None));
+                }
             },
             CursorStreamEvent::ThinkingDelta {
                 text,
@@ -574,7 +604,14 @@ impl AnthropicJsonAcc {
             }));
         }
         for (id, url, result_content) in &self.hosted_fetches {
-            push_hosted_fetch_blocks(&mut content, id, url, result_content.clone());
+            push_hosted_fetch_start(&mut content, id, url);
+            push_hosted_fetch_result(
+                &mut content,
+                id,
+                result_content
+                    .clone()
+                    .unwrap_or_else(hosted_web_fetch_unavailable_result),
+            );
         }
         let stop_reason = if self.tools.is_empty() { "end_turn" } else { "tool_use" };
         let (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) =
@@ -663,6 +700,7 @@ fn decode_cursor_upstream_with_allowed_mode(
     let mut tool_content: Vec<serde_json::Value> = Vec::new();
     let mut hosted_search_count = 0_u64;
     let mut hosted_fetch_count = 0_u64;
+    let mut pending_hosted_fetches = Vec::new();
     let mut final_input_tokens: u64 = 0;
     let mut final_output_tokens: u64 = 0;
     let mut final_cache_read: u64 = 0;
@@ -746,17 +784,33 @@ fn decode_cursor_upstream_with_allowed_mode(
                 url,
                 result_content,
             } => {
-                push_hosted_fetch_blocks(
-                    &mut tool_content,
-                    tool_use_id,
-                    url,
-                    result_content.clone(),
-                );
-                hosted_fetch_count = hosted_fetch_count.saturating_add(1);
+                if !pending_hosted_fetches.iter().any(|id| id == tool_use_id) {
+                    push_hosted_fetch_start(&mut tool_content, tool_use_id, url);
+                    hosted_fetch_count = hosted_fetch_count.saturating_add(1);
+                }
+                push_hosted_fetch_result(&mut tool_content, tool_use_id, result_content.clone());
+                pending_hosted_fetches.retain(|id| id != tool_use_id);
+            },
+            CursorStreamEvent::HostedFetchStarted {
+                tool_use_id,
+                url,
+            } => {
+                if !pending_hosted_fetches.iter().any(|id| id == tool_use_id) {
+                    push_hosted_fetch_start(&mut tool_content, tool_use_id, url);
+                    pending_hosted_fetches.push(tool_use_id.clone());
+                    hosted_fetch_count = hosted_fetch_count.saturating_add(1);
+                }
             },
             CursorStreamEvent::End => break,
             _ => {},
         }
+    }
+    for tool_use_id in pending_hosted_fetches {
+        push_hosted_fetch_result(
+            &mut tool_content,
+            &tool_use_id,
+            hosted_web_fetch_unavailable_result(),
+        );
     }
 
     if compaction_mode && text_content.is_empty() {
@@ -907,7 +961,7 @@ fn push_interaction_stream_events(
     }
 
     // Most tool_call_started/completed frames belong only to Cursor's UI
-    // transcript. Hosted web search is the exception: Cursor performs it
+    // transcript. Hosted web tools are the exception: Cursor performs them
     // internally, but Claude Code still needs the Anthropic server-tool
     // lifecycle so the call is visible rather than appearing as unexplained
     // answer text.
@@ -915,6 +969,11 @@ fn push_interaction_stream_events(
         && let Some(search) = hosted_web_search_from_started(started)
     {
         events.push(search);
+    }
+    if let Some(started) = update.tool_call_started.as_ref()
+        && let Some(fetch) = hosted_web_fetch_from_started(started)
+    {
+        events.push(fetch);
     }
     if let Some(completed) = update.tool_call_completed.as_ref()
         && let Some(fetch) = hosted_web_fetch_from_completed(completed)
@@ -1067,18 +1126,50 @@ pub(crate) fn hosted_web_fetch_from_completed(
     })
 }
 
-fn push_hosted_fetch_blocks(
-    content: &mut Vec<serde_json::Value>,
-    id: &str,
-    url: &str,
-    result_content: serde_json::Value,
-) {
+pub(crate) fn hosted_web_fetch_from_started(
+    started: &super::proto::ToolCallStarted,
+) -> Option<CursorStreamEvent> {
+    let tool_call = started.tool_call.as_ref()?;
+    let args = tool_call
+        .web_fetch_tool_call
+        .as_ref()
+        .and_then(|fetch| fetch.args.as_ref())
+        .or_else(|| {
+            tool_call
+                .fetch_tool_call
+                .as_ref()
+                .and_then(|fetch| fetch.args.as_ref())
+        })?;
+    let raw_id = (!args.tool_call_id.trim().is_empty())
+        .then_some(args.tool_call_id.trim())
+        .or_else(|| (!started.call_id.trim().is_empty()).then_some(started.call_id.trim()))?;
+    Some(CursorStreamEvent::HostedFetchStarted {
+        tool_use_id: format!("srvtoolu_{raw_id}"),
+        url: args.url.clone(),
+    })
+}
+
+fn hosted_web_fetch_unavailable_result() -> serde_json::Value {
+    serde_json::json!({
+        "type": "web_fetch_tool_result_error",
+        "error_code": "unavailable"
+    })
+}
+
+fn push_hosted_fetch_start(content: &mut Vec<serde_json::Value>, id: &str, url: &str) {
     content.push(serde_json::json!({
         "type": "server_tool_use",
         "id": id,
         "name": "web_fetch",
         "input": {"url": url},
     }));
+}
+
+fn push_hosted_fetch_result(
+    content: &mut Vec<serde_json::Value>,
+    id: &str,
+    result_content: serde_json::Value,
+) {
     content.push(serde_json::json!({
         "type": "web_fetch_tool_result",
         "tool_use_id": id,
@@ -1496,6 +1587,10 @@ mod tests {
     #[test]
     fn json_acc_exposes_cursor_hosted_web_fetch_with_document() {
         let mut acc = AnthropicJsonAcc::new(9);
+        acc.push(&CursorStreamEvent::HostedFetchStarted {
+            tool_use_id: "srvtoolu_wf-1".into(),
+            url: "https://example.com/doc".into(),
+        });
         acc.push(&CursorStreamEvent::HostedFetch {
             tool_use_id: "srvtoolu_wf-1".into(),
             url: "https://example.com/doc".into(),
@@ -1521,6 +1616,24 @@ mod tests {
         assert_eq!(json["content"][1]["input"]["url"], "https://example.com/doc");
         assert_eq!(json["content"][2]["type"], "web_fetch_tool_result");
         assert_eq!(json["content"][2]["content"]["content"]["source"]["data"], "body");
+        assert_eq!(json["usage"]["server_tool_use"]["web_fetch_requests"], 1);
+    }
+
+    #[test]
+    fn json_acc_keeps_timed_out_hosted_web_fetch_visible() {
+        let mut acc = AnthropicJsonAcc::new(9);
+        acc.push(&CursorStreamEvent::HostedFetchStarted {
+            tool_use_id: "srvtoolu_wf-timeout".into(),
+            url: "https://example.com/slow".into(),
+        });
+        acc.push(&CursorStreamEvent::TextDelta {
+            text: "The fetch timed out.".into(),
+        });
+        let json = acc.into_message_json("msg_fetch_timeout", "claude-fable-5-1");
+        assert_eq!(json["content"][1]["type"], "server_tool_use");
+        assert_eq!(json["content"][1]["name"], "web_fetch");
+        assert_eq!(json["content"][2]["type"], "web_fetch_tool_result");
+        assert_eq!(json["content"][2]["content"]["error_code"], "unavailable");
         assert_eq!(json["usage"]["server_tool_use"]["web_fetch_requests"], 1);
     }
 

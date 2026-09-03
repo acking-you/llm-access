@@ -1279,6 +1279,7 @@ fn body_has_useful_content(body: &[u8]) -> bool {
                 CursorStreamEvent::ThinkingDelta { text } if !text.is_empty()
             ) || matches!(e, CursorStreamEvent::NativeTool { .. })
                 || matches!(e, CursorStreamEvent::HostedSearch { .. })
+                || matches!(e, CursorStreamEvent::HostedFetchStarted { .. })
                 || matches!(e, CursorStreamEvent::HostedFetch { .. })
                 || matches!(e, CursorStreamEvent::Usage { .. } | CursorStreamEvent::End)
         }),

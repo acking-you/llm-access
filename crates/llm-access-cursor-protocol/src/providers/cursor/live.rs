@@ -9961,14 +9961,22 @@ async fn process_interaction_update(
         // PiEdit result envelope.  Without this guard Claude receives a
         // duplicate ClientOnly Edit and Cursor keeps waiting on exec 503s.
         let hosted_search = super::response::hosted_web_search_from_started(&started);
-        let hosted_fetch = started.tool_call.as_ref().is_some_and(|tool| {
-            tool.web_fetch_tool_call.is_some() || tool.fetch_tool_call.is_some()
-        });
+        let hosted_fetch = super::response::hosted_web_fetch_from_started(&started);
         if let Some(search) = hosted_search.as_ref() {
             if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
                 return false;
             }
             if !emit_cursor_or_defer(sink, deferred, replay, search.clone()).await {
+                return false;
+            }
+            *useful = true;
+            *last_progress = Instant::now();
+        }
+        if let Some(fetch) = hosted_fetch.as_ref() {
+            if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
+                return false;
+            }
+            if !emit_cursor_or_defer(sink, deferred, replay, fetch.clone()).await {
                 return false;
             }
             *useful = true;
@@ -9990,7 +9998,8 @@ async fn process_interaction_update(
         // matched and leaves a phantom waiter that stalls the turn forever.
         // The fallback tracker records its own age and is removed when the
         // authoritative exec (or a completed field-63 result) arrives.
-        let skip_logical_start = pi_edit_exec_backed || hosted_search.is_some() || hosted_fetch;
+        let skip_logical_start =
+            pi_edit_exec_backed || hosted_search.is_some() || hosted_fetch.is_some();
         if pi_edit_exec_backed && let Some(mapped) = map_tool_call_started(&started) {
             let _ = logical_tools_waiting.remember_pi_edit_fallback(&started, &mapped);
         }
@@ -21342,7 +21351,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_fetch_started_stays_on_cursor() {
+    async fn web_fetch_started_stays_on_cursor_and_is_visible_downstream() {
         let allowed = BTreeSet::from(["WebFetch".to_string()]);
         let (cont, event, pending) = drive_native_task_frame(
             web_fetch_started_frame("https://example.com/doc"),
@@ -21351,7 +21360,16 @@ mod tests {
         )
         .await;
         assert!(cont, "WebFetch must remain on Cursor's hosted path");
-        assert!(event.is_none(), "must not expose downstream WebFetch: {event:?}");
+        match event.expect("hosted web fetch start") {
+            Ok(LiveRunEvent::Cursor(CursorStreamEvent::HostedFetchStarted {
+                tool_use_id,
+                url,
+            })) => {
+                assert_eq!(tool_use_id, "srvtoolu_wf-37");
+                assert_eq!(url, "https://example.com/doc");
+            },
+            other => panic!("expected hosted WebFetch start event, got {other:?}"),
+        }
         assert!(pending.is_empty());
     }
 
