@@ -1,8 +1,9 @@
 # llm-access Cursor/Grok data plane
 
-This binary keeps only the request behavior that must differ between Cursor
-AgentService/Run and Grok's Responses transport. It does not own a second
-administration system.
+This binary owns the Cursor/Grok HTTP boundary: both the provider data plane
+and `/admin/cursor-gateway/*`. It does not own a second persistence or policy
+implementation; the administration surface and request path use the same
+shared store traits and Neon control repository as llm-access.
 
 ```mermaid
 flowchart TD
@@ -14,7 +15,8 @@ flowchart TD
     Grok --> Monitor
     Monitor --> Journal[Shared usage journal]
     Journal --> Worker[llm-access usage worker]
-    Console[llm-access operator console] --> Control[(Shared Neon control plane)]
+    Console[llm-access operator console] --> Admin[Cursor admin HTTP]
+    Admin --> Control[(Shared Neon control plane)]
     Control --> Gate
     Control --> Route
 ```
@@ -33,9 +35,11 @@ value. The Cursor process has no provider-specific proxy environment switch or
 second proxy configuration format.
 
 The process exposes `/v1/messages`, `/v1/messages/count_tokens`,
-`/v1/responses`, and `/v1/models`. The production Caddy integration publishes
-these under `/api/cursor-gateway/v1/*` and strips the gateway prefix before
-forwarding to the loopback listener.
+`/v1/responses`, `/v1/models`, and the local-only
+`/admin/cursor-gateway/*` management surface. Production Caddy publishes only
+the data-plane routes under `/api/cursor-gateway/v1/*` and strips the gateway
+prefix before forwarding to the loopback listener. The admin routes remain
+reachable only through the dedicated local pb-mapper subscription.
 
 ## Shared request and stream primitives
 

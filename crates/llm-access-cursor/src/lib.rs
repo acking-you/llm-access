@@ -1,8 +1,9 @@
 //! Cursor AgentService/Run and Grok protocol data plane.
 //!
-//! This crate deliberately owns only provider-specific request dispatch and
-//! candidate ordering. Authentication, keys, groups, account policy,
-//! moderation, proxies, limits, and usage storage are shared with `llm-access`.
+//! This crate owns the Cursor-specific data-plane and local administration HTTP
+//! surfaces. Authentication, keys, groups, account policy, moderation,
+//! proxies, limits, and usage storage still use the shared llm-access
+//! implementations and control repository.
 //!
 //! ```text
 //! client
@@ -42,6 +43,9 @@ use llm_access_cursor_protocol::monitor::MonitorHandle;
 /// Shared process state for the thin Cursor/Grok data plane.
 #[derive(Clone)]
 pub struct AppState {
+    /// Cursor-owned local administration surface backed by the shared control
+    /// repository.
+    pub admin: llm_access::CursorAdminState,
     /// Shared key and quota store.
     pub control_store: Arc<dyn ControlStore>,
     /// Shared key/group/account/proxy route store.

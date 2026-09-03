@@ -6,6 +6,8 @@ import react from "@vitejs/plugin-react";
 const llmAccessTarget = process.env.LLM_ACCESS_TARGET || "http://127.0.0.1:19182";
 const llmAccessAdminTarget =
   process.env.LLM_ACCESS_ADMIN_TARGET || llmAccessTarget;
+const cursorAdminTarget =
+  process.env.LLM_ACCESS_CURSOR_ADMIN_TARGET || "http://127.0.0.1:19183";
 const aiReviewTarget = process.env.AI_REVIEW_TARGET || "http://127.0.0.1:19190";
 const MIN_GZIP_BYTES = 1_024;
 
@@ -153,6 +155,7 @@ function bufferedProxy(target: string): ProxyOptions {
 
 const proxy = {
   "/api/ai-review": bufferedProxy(aiReviewTarget),
+  "/admin/cursor-gateway": bufferedProxy(cursorAdminTarget),
   "/admin": bufferedProxy(llmAccessAdminTarget),
   "/healthz": llmAccessTarget,
   "/version": llmAccessTarget,

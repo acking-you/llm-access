@@ -42,7 +42,9 @@ StaticFlow's Yew admin.
 - Codex keys: `/console/codex/keys`, same InventoryPage + dialog + key-editor
   path.
 - Local preview: `127.0.0.1:19191` (`pnpm --dir apps/llm-access-frontend
-  preview`). The Vite `/admin` proxy targets StaticFlow `:39180` by default.
+  preview`). The Vite proxy sends `/admin/cursor-gateway/*` to the dedicated
+  local Cursor subscription on `:19183`; other `/admin/*` paths use the main
+  llm-access subscription on `:19182`.
 
 A StaticFlow `/admin/kiro-gateway/keys` or `/admin/llm-gateway/keys` URL is a
 handoff into this console unless the parent frontend was built with

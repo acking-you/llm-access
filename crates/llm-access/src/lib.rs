@@ -96,7 +96,6 @@ struct HttpState {
     admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
     admin_proxy_store: Arc<dyn AdminProxyStore>,
     admin_codex_account_store: Arc<dyn AdminCodexAccountStore>,
-    admin_cursor_account_store: Arc<dyn AdminCursorAccountStore>,
     admin_kiro_account_store: Arc<dyn AdminKiroAccountStore>,
     admin_kiro_model_store: Arc<dyn llm_access_core::store::AdminKiroModelStore>,
     kiro_model_registry: Arc<kiro_models::KiroModelRegistry>,
@@ -117,6 +116,43 @@ struct HttpState {
     public_submit_guard: Arc<submission::PublicSubmitGuard>,
     public_status_store: Arc<dyn PublicStatusStore>,
     email_notifier: Option<Arc<email::EmailNotifier>>,
+}
+
+/// Minimal shared state for the Cursor-specific administration surface.
+///
+/// The main API and the Cursor data plane share the same durable control
+/// repository, but only `llm-access-cursor` mounts this HTTP router.
+#[derive(Clone)]
+pub struct CursorAdminState {
+    admin_config_store: Arc<dyn AdminConfigStore>,
+    admin_key_store: Arc<dyn AdminKeyStore>,
+    admin_account_group_store: Arc<dyn AdminAccountGroupStore>,
+    admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
+    admin_cursor_account_store: Arc<dyn AdminCursorAccountStore>,
+}
+
+impl CursorAdminState {
+    /// Assemble the Cursor administration surface from shared store traits.
+    pub fn new(
+        admin_config_store: Arc<dyn AdminConfigStore>,
+        admin_key_store: Arc<dyn AdminKeyStore>,
+        admin_account_group_store: Arc<dyn AdminAccountGroupStore>,
+        admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
+        admin_cursor_account_store: Arc<dyn AdminCursorAccountStore>,
+    ) -> Self {
+        Self {
+            admin_config_store,
+            admin_key_store,
+            admin_account_group_store,
+            admin_account_usage_store,
+            admin_cursor_account_store,
+        }
+    }
+}
+
+/// Build the local-only Cursor administration router.
+pub fn cursor_admin_router(state: CursorAdminState) -> Router {
+    admin::cursor_admin_router(state)
 }
 
 /// Run `llm-access` from process arguments.
@@ -251,7 +287,6 @@ pub fn router_with_simulator(
         admin_account_usage_store: runtime.admin_account_usage_store(),
         admin_proxy_store: runtime.admin_proxy_store(),
         admin_codex_account_store: runtime.admin_codex_account_store(),
-        admin_cursor_account_store: runtime.admin_cursor_account_store(),
         admin_kiro_account_store: runtime.admin_kiro_account_store(),
         admin_kiro_model_store: runtime.admin_kiro_model_store(),
         kiro_model_registry: runtime.kiro_model_registry(),
@@ -560,42 +595,6 @@ pub fn router_with_simulator(
         .route(
             "/admin/kiro-gateway/accounts/{name}/probe-model",
             post(admin::probe_admin_kiro_account_model),
-        )
-        .route(
-            "/admin/cursor-gateway/keys",
-            get(admin::list_admin_cursor_keys).post(admin::create_admin_cursor_key),
-        )
-        .route(
-            "/admin/cursor-gateway/keys/{key_id}",
-            axum::routing::patch(admin::patch_admin_cursor_key)
-                .delete(admin::delete_admin_cursor_key),
-        )
-        .route(
-            "/admin/cursor-gateway/account-groups",
-            get(admin::list_admin_cursor_account_groups)
-                .post(admin::create_admin_cursor_account_group),
-        )
-        .route(
-            "/admin/cursor-gateway/account-group-options",
-            get(admin::list_admin_cursor_account_group_options),
-        )
-        .route(
-            "/admin/cursor-gateway/account-groups/{group_id}",
-            axum::routing::patch(admin::patch_admin_cursor_account_group)
-                .delete(admin::delete_admin_cursor_account_group),
-        )
-        .route(
-            "/admin/cursor-gateway/accounts",
-            get(admin::list_admin_cursor_accounts).post(admin::create_admin_cursor_account),
-        )
-        .route(
-            "/admin/cursor-gateway/accounts/{name}",
-            axum::routing::patch(admin::patch_admin_cursor_account)
-                .delete(admin::delete_admin_cursor_account),
-        )
-        .route(
-            "/admin/cursor-gateway/accounts/{name}/usage-rollup",
-            get(admin::get_admin_cursor_account_usage),
         )
         .route("/api/llm-gateway/access", get(public::get_llm_gateway_access))
         .route("/api/llm-gateway/public-page", get(public::get_llm_gateway_public_page))
@@ -1620,6 +1619,22 @@ mod tests {
         assert_eq!(value["codex_client_version"], "0.152.0");
         assert_eq!(value["kiro_prefix_cache_mode"], "prefix_tree");
         assert_eq!(value["kiro_context_usage_min_request_tokens"], 15_000);
+    }
+
+    #[tokio::test]
+    async fn main_router_does_not_mount_cursor_admin_routes() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/cursor-gateway/accounts")
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

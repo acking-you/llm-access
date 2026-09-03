@@ -11,14 +11,13 @@ use llm_access::{
 use llm_access_core::{
     rpm_limiter::RpmLimiter,
     store::{
-        AdminConfigStore, AdminCursorAccountStore, AdminModerationStore, ControlStore,
-        ProviderRouteStore,
+        AdminAccountGroupStore, AdminAccountUsageStore, AdminConfigStore, AdminCursorAccountStore,
+        AdminKeyStore, AdminModerationStore, ControlStore, ProviderRouteStore,
     },
 };
 use llm_access_cursor::{
-    AppState,
     config::{Cli, Command, ServeConfig},
-    journal_bridge,
+    journal_bridge, AppState,
 };
 use llm_access_cursor_protocol::monitor::MonitorHandle;
 use llm_access_store::postgres::PostgresControlRepository;
@@ -85,7 +84,15 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     let (monitor, completions) = MonitorHandle::with_completion_channel();
     tokio::spawn(journal_bridge::pump_completed_requests(completions, Arc::clone(&usage_journal)));
 
+    let admin = llm_access::CursorAdminState::new(
+        repository.clone() as Arc<dyn AdminConfigStore>,
+        repository.clone() as Arc<dyn AdminKeyStore>,
+        repository.clone() as Arc<dyn AdminAccountGroupStore>,
+        repository.clone() as Arc<dyn AdminAccountUsageStore>,
+        repository.clone() as Arc<dyn AdminCursorAccountStore>,
+    );
     let state = AppState {
+        admin,
         control_store: repository.clone() as Arc<dyn ControlStore>,
         route_store: repository.clone() as Arc<dyn ProviderRouteStore>,
         account_store: repository.clone() as Arc<dyn AdminCursorAccountStore>,

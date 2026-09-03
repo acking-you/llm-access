@@ -44,14 +44,16 @@ use crate::{account_pool::SharedCursorAccountPool, error::CursorGatewayError, Ap
 
 const REQUEST_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
-/// Build the data-plane router. Administrative APIs intentionally remain on
-/// the main `llm-access` service.
+/// Build the Cursor-owned data-plane and administration router.
 pub fn router(state: AppState) -> Router {
+    let admin = llm_access::cursor_admin_router(state.admin.clone());
     let protocol = llm_access_cursor_protocol::server::app_with_monitor(
         Arc::new(Registry::new()),
         Some(state.monitor.clone()),
     );
-    protocol.layer(from_fn_with_state(state, shared_policy_gate))
+    protocol
+        .layer(from_fn_with_state(state, shared_policy_gate))
+        .merge(admin)
 }
 
 async fn shared_policy_gate(
