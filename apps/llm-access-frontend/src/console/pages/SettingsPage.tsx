@@ -90,6 +90,14 @@ const FIELD_METADATA: Record<string, FieldMetadata> = {
     max: 120_000,
     step: 1_000,
   },
+  moderation_fallback_base_url: {
+    label: "审核拒绝 Fallback URL",
+    description: "AI 审核明确拒绝后使用的 Cursor-compatible HTTP(S) origin；Responses、Chat Completions 与 Messages 会保持原协议转发。",
+  },
+  moderation_fallback_model: {
+    label: "审核拒绝 Fallback 模型",
+    description: "覆盖原请求模型；默认使用本地 Cursor/Grok 服务真实支持的 grok-4.6。",
+  },
   dispatch_cache_max_bytes: {
     label: "Dispatch 本地 replica 预算（bytes）",
     description: "进程内选路工作集上限。保存后立即按 LRU 淘汰账号 view 和 token；key hash 不会被淘汰。Valkey 仍保存完整共享面。",
@@ -121,7 +129,7 @@ const SECTIONS: Record<SectionKey, { title: string }> = {
 
 function sectionFor(key: string): SectionKey {
   if (key === "dispatch_cache_max_bytes") return "dispatch";
-  if (key === "kiro_thinking_guard_codex_key_id" || key === "kiro_thinking_guard_timeout_ms") return "review";
+  if (key === "kiro_thinking_guard_codex_key_id" || key === "kiro_thinking_guard_timeout_ms" || key.startsWith("moderation_fallback_")) return "review";
   if (key.startsWith("codex_")) return "codex";
   if (key.startsWith("kiro_")) return "kiro";
   if (key.startsWith("usage_") || key.startsWith("duckdb_")) return "usage";
@@ -195,10 +203,12 @@ export function SettingsPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  const [fallbackApiKey, setFallbackApiKey] = useState("");
 
   const applySource = (config: JsonObject) => {
     setSource(config);
     setDraft(structuredClone(config));
+    setFallbackApiKey("");
   };
 
   const load = useCallback(async () => {
@@ -218,12 +228,12 @@ export function SettingsPage() {
   const grouped = useMemo(() => {
     const result: Record<SectionKey, Array<[string, JsonValue]>> = { core: [], dispatch: [], review: [], codex: [], kiro: [], usage: [] };
     Object.entries(draft).forEach(([key, value]) => {
-      if (key !== THINKING_GUARD_KEYWORDS_KEY) result[sectionFor(key)].push([key, value]);
+      if (key !== THINKING_GUARD_KEYWORDS_KEY && key !== "moderation_fallback_api_key_configured") result[sectionFor(key)].push([key, value]);
     });
     return result;
   }, [draft]);
 
-  const dirty = JSON.stringify(source) !== JSON.stringify(draft);
+  const dirty = JSON.stringify(source) !== JSON.stringify(draft) || fallbackApiKey.length > 0;
   const guardKeywords = thinkingGuardKeywords(draft[THINKING_GUARD_KEYWORDS_KEY]);
   const guardKeywordError = loading ? null : thinkingGuardKeywordError(draft[THINKING_GUARD_KEYWORDS_KEY]);
   const guardKeywordCount = Object.values(guardKeywords).reduce((total, phrases) => total + phrases.length, 0);
@@ -268,6 +278,7 @@ export function SettingsPage() {
     setSaved(false);
     try {
       const patch = sparsePatch(draft, source);
+      if (fallbackApiKey.length > 0) patch.moderation_fallback_api_key = fallbackApiKey;
       if (isEmptyObject(patch)) {
         applySource(source);
         return;
@@ -324,11 +335,37 @@ export function SettingsPage() {
               <p>所有策略分类统一采用保守判定：实际动作、可疑环境或非低风险都会阻断；虚构、授权、研究等自述包装不构成免责。</p>
               <a href="/console/policy/moderation">管理 Codex 关键词与分类</a>
             </section>
+            <section>
+              <span>Codex / Kiro</span>
+              <strong>审核拒绝 Fallback</strong>
+              <p>仅当 Key 同时开启审核与 fallback，且 codex-auto-review 明确拒绝时，才按原接口协议转发到全局 Cursor 服务。</p>
+            </section>
           </div>
           <div className="console-review-pipeline" aria-label="统一 Review 流程">
             <span><b>1</b>关键词召回</span><i>→</i><span><b>2</b>筛选与截断</span><i>→</i><span><b>3</b>结构化 Review</span><i>→</i><span><b>4</b>按结论执行</span>
           </div>
         </div>
+      </Panel>
+
+      <Panel title="审核拒绝 Fallback 凭据">
+        <label className="console-field">
+          <span>
+            <strong>Fallback API Key</strong>
+            <small>
+              {source.moderation_fallback_api_key_configured === true
+                ? "已配置。服务端只返回配置状态；输入新值会覆盖现有密钥。"
+                : "尚未配置。开启 per-key fallback 前必须先写入本地 Cursor 服务密钥。"}
+            </small>
+          </span>
+          <input
+            aria-label="审核拒绝 Fallback API Key"
+            type="password"
+            autoComplete="new-password"
+            value={fallbackApiKey}
+            onChange={(event) => setFallbackApiKey(event.target.value)}
+            placeholder={source.moderation_fallback_api_key_configured === true ? "输入新密钥以覆盖" : "输入本地 Cursor API Key"}
+          />
+        </label>
       </Panel>
 
       <Panel title="Kiro Thinking Guard 关键词">

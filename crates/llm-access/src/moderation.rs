@@ -100,8 +100,8 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
     sync::{
-        Arc, RwLock,
         atomic::{AtomicI64, AtomicU64, Ordering},
+        Arc, RwLock,
     },
     time::Duration,
 };
@@ -109,8 +109,8 @@ use std::{
 use axum::http::HeaderMap;
 use llm_access_core::{
     moderation::{
-        ModerationMatch, ModerationMatcher, extract_codex_dynamic_moderation_text,
-        extract_moderation_text, normalize_moderation_text,
+        extract_codex_dynamic_moderation_text, extract_moderation_text, normalize_moderation_text,
+        ModerationMatch, ModerationMatcher,
     },
     store::{
         AdminModerationStore, AuthenticatedKey, EmptyAdminModerationStore,
@@ -258,7 +258,11 @@ impl ModerationGate {
         // matcher avoids cloning the ~350k-entry dictionary on no-op refreshes.
         let reusable_matcher = {
             let state = self.state.read().expect("moderation gate lock poisoned");
-            if state.keyword_set_hash == keyword_set_hash { state.matcher.clone() } else { None }
+            if state.keyword_set_hash == keyword_set_hash {
+                state.matcher.clone()
+            } else {
+                None
+            }
         };
         let matcher = match reusable_matcher {
             Some(existing) => Some(existing),
@@ -975,20 +979,20 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use std::sync::{
-        Mutex,
         atomic::{AtomicBool, Ordering},
+        Mutex,
     };
 
     use async_trait::async_trait;
     use axum::http::{HeaderMap, HeaderValue};
     use llm_access_core::store::{
+        page_moderation_allowlist_keywords, page_moderation_keywords,
         AdminModerationBannedSessionPageQuery, AdminModerationKeywordPageQuery, AdminPageRequest,
         ModerationAllowlistKeyword, ModerationAllowlistKeywordsPage, ModerationBannedSession,
         ModerationBannedSessionDetail, ModerationBannedSessionRef, ModerationBannedSessionsPage,
         ModerationCategory, ModerationKeyword, ModerationKeywordImportOutcome,
         ModerationKeywordsPage, ModerationRuntimeSnapshot, ModerationSuppressedHit,
         NewModerationAllowlistKeyword, NewModerationCategory, NewModerationKeyword,
-        page_moderation_allowlist_keywords, page_moderation_keywords,
     };
     use serde_json::json;
 
@@ -1212,6 +1216,7 @@ mod tests {
             status: "active".to_string(),
             quota_billable_limit: 0,
             billable_tokens_used: 0,
+            moderation_fallback_enabled: false,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             kiro_thinking_guard_enabled: false,

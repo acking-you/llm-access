@@ -404,6 +404,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "cursor_usage_pricing",
         sql: include_str!("../migrations/postgres/0076_cursor_usage_pricing.sql"),
     },
+    SqlMigration {
+        version: 77,
+        name: "moderation_fallback",
+        sql: include_str!("../migrations/postgres/0077_moderation_fallback.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -486,70 +491,50 @@ mod tests {
         assert_eq!(migrations.len(), 8);
         assert_eq!(migrations[0].version, 1);
         assert_eq!(migrations[0].name, "init");
-        assert!(
-            !migrations[0]
-                .sql
-                .contains("CREATE INDEX IF NOT EXISTS idx_usage_events")
-        );
-        assert!(
-            !migrations[0]
-                .sql
-                .contains("CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_events")
-        );
+        assert!(!migrations[0]
+            .sql
+            .contains("CREATE INDEX IF NOT EXISTS idx_usage_events"));
+        assert!(!migrations[0]
+            .sql
+            .contains("CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_events"));
         assert_eq!(migrations[1].version, 2);
         assert_eq!(migrations[1].name, "drop_explicit_art_indexes");
-        assert!(
-            migrations[1]
-                .sql
-                .contains("DROP INDEX IF EXISTS idx_usage_events_source_event_id")
-        );
+        assert!(migrations[1]
+            .sql
+            .contains("DROP INDEX IF EXISTS idx_usage_events_source_event_id"));
         assert_eq!(migrations[2].version, 3);
         assert_eq!(migrations[2].name, "proxy_traffic_rollups");
-        assert!(
-            migrations[2]
-                .sql
-                .contains("CREATE TABLE IF NOT EXISTS proxy_traffic_rollups_hourly")
-        );
+        assert!(migrations[2]
+            .sql
+            .contains("CREATE TABLE IF NOT EXISTS proxy_traffic_rollups_hourly"));
         assert_eq!(migrations[3].version, 4);
         assert_eq!(migrations[3].name, "usage_error_classification");
-        assert!(
-            migrations[3]
-                .sql
-                .contains("ADD COLUMN IF NOT EXISTS error_class")
-        );
-        assert!(
-            migrations[3]
-                .sql
-                .contains("ADD COLUMN IF NOT EXISTS session_blocked")
-        );
+        assert!(migrations[3]
+            .sql
+            .contains("ADD COLUMN IF NOT EXISTS error_class"));
+        assert!(migrations[3]
+            .sql
+            .contains("ADD COLUMN IF NOT EXISTS session_blocked"));
         assert_eq!(migrations[4].version, 5);
         assert_eq!(migrations[4].name, "usage_image_metrics");
-        assert!(
-            migrations[4]
-                .sql
-                .contains("ADD COLUMN IF NOT EXISTS response_image_count")
-        );
+        assert!(migrations[4]
+            .sql
+            .contains("ADD COLUMN IF NOT EXISTS response_image_count"));
         assert_eq!(migrations[5].version, 6);
         assert_eq!(migrations[5].name, "usage_retry_details");
-        assert!(
-            migrations[5]
-                .sql
-                .contains("ADD COLUMN IF NOT EXISTS same_account_retry_count")
-        );
+        assert!(migrations[5]
+            .sql
+            .contains("ADD COLUMN IF NOT EXISTS same_account_retry_count"));
         assert_eq!(migrations[6].version, 7);
         assert_eq!(migrations[6].name, "usage_upstream_request");
-        assert!(
-            migrations[6]
-                .sql
-                .contains("ADD COLUMN IF NOT EXISTS upstream_request_headers_json")
-        );
+        assert!(migrations[6]
+            .sql
+            .contains("ADD COLUMN IF NOT EXISTS upstream_request_headers_json"));
         assert_eq!(migrations[7].version, 8);
         assert_eq!(migrations[7].name, "usage_route_resolve");
-        assert!(
-            migrations[7]
-                .sql
-                .contains("ADD COLUMN IF NOT EXISTS route_resolve_ms")
-        );
+        assert!(migrations[7]
+            .sql
+            .contains("ADD COLUMN IF NOT EXISTS route_resolve_ms"));
         assert!(!super::duckdb_schema_sql().contains("cdc_"));
     }
 
@@ -559,16 +544,12 @@ mod tests {
 
         assert_eq!(migrations[0].version, 1);
         assert_eq!(migrations[0].name, "init");
-        assert!(
-            migrations[0]
-                .sql
-                .contains("CREATE TABLE IF NOT EXISTS llm_keys")
-        );
-        assert!(
-            migrations
-                .iter()
-                .any(|migration| migration.sql.contains("llm_runtime_config"))
-        );
+        assert!(migrations[0]
+            .sql
+            .contains("CREATE TABLE IF NOT EXISTS llm_keys"));
+        assert!(migrations
+            .iter()
+            .any(|migration| migration.sql.contains("llm_runtime_config")));
     }
 
     #[test]
@@ -579,16 +560,12 @@ mod tests {
             .find(|migration| migration.version == 42)
             .expect("migration 42 registered");
         assert_eq!(migration.name, "moderation_content_group");
-        assert!(
-            migration
-                .sql
-                .contains("ADD COLUMN IF NOT EXISTS content_group_key")
-        );
-        assert!(
-            migration
-                .sql
-                .contains("idx_llm_moderation_banned_sessions_content_group")
-        );
+        assert!(migration
+            .sql
+            .contains("ADD COLUMN IF NOT EXISTS content_group_key"));
+        assert!(migration
+            .sql
+            .contains("idx_llm_moderation_banned_sessions_content_group"));
     }
 
     #[test]
@@ -683,16 +660,12 @@ mod tests {
             .expect("migration 72 registered");
 
         assert_eq!(migration.name, "codex_upstream_error_cooldown_60_seconds");
-        assert!(
-            migration
-                .sql
-                .contains("ALTER COLUMN codex_upstream_error_cooldown_seconds SET DEFAULT 60")
-        );
-        assert!(
-            migration
-                .sql
-                .contains("codex_upstream_error_cooldown_seconds = 600")
-        );
+        assert!(migration
+            .sql
+            .contains("ALTER COLUMN codex_upstream_error_cooldown_seconds SET DEFAULT 60"));
+        assert!(migration
+            .sql
+            .contains("codex_upstream_error_cooldown_seconds = 600"));
     }
 
     #[test]
@@ -735,16 +708,12 @@ mod tests {
 
         assert_eq!(migration.version, 11);
         assert!(migration.sql.contains("llm_proxy_config_node_overrides"));
-        assert!(
-            migration
-                .sql
-                .contains("PRIMARY KEY (proxy_config_id, node_id)")
-        );
-        assert!(
-            migration
-                .sql
-                .contains("REFERENCES llm_proxy_configs(proxy_config_id)")
-        );
+        assert!(migration
+            .sql
+            .contains("PRIMARY KEY (proxy_config_id, node_id)"));
+        assert!(migration
+            .sql
+            .contains("REFERENCES llm_proxy_configs(proxy_config_id)"));
     }
 
     #[test]
@@ -756,11 +725,9 @@ mod tests {
             .expect("kiro remote media migration exists");
 
         assert_eq!(migration.version, 13);
-        assert!(
-            migration
-                .sql
-                .contains("kiro_remote_media_resolution_enabled")
-        );
+        assert!(migration
+            .sql
+            .contains("kiro_remote_media_resolution_enabled"));
     }
 
     #[test]
@@ -785,21 +752,15 @@ mod tests {
             .expect("usage catalog migration exists");
 
         assert_eq!(migration.version, 15);
-        assert!(
-            migration
-                .sql
-                .contains("CREATE TABLE IF NOT EXISTS llm_usage_segments")
-        );
-        assert!(
-            migration
-                .sql
-                .contains("CREATE TABLE IF NOT EXISTS llm_usage_segment_events")
-        );
-        assert!(
-            migration
-                .sql
-                .contains("CREATE TABLE IF NOT EXISTS llm_usage_segment_key_rollups")
-        );
+        assert!(migration
+            .sql
+            .contains("CREATE TABLE IF NOT EXISTS llm_usage_segments"));
+        assert!(migration
+            .sql
+            .contains("CREATE TABLE IF NOT EXISTS llm_usage_segment_events"));
+        assert!(migration
+            .sql
+            .contains("CREATE TABLE IF NOT EXISTS llm_usage_segment_key_rollups"));
     }
 
     #[test]
@@ -824,11 +785,9 @@ mod tests {
             .expect("kiro context usage threshold migration exists");
 
         assert_eq!(migration.version, 18);
-        assert!(
-            migration
-                .sql
-                .contains("kiro_context_usage_min_request_tokens")
-        );
+        assert!(migration
+            .sql
+            .contains("kiro_context_usage_min_request_tokens"));
         assert!(migration.sql.contains("DEFAULT 15000"));
     }
 
@@ -841,11 +800,9 @@ mod tests {
             .expect("kiro protected content validation migration exists");
 
         assert_eq!(migration.version, 20);
-        assert!(
-            migration
-                .sql
-                .contains("kiro_protected_content_validation_enabled")
-        );
+        assert!(migration
+            .sql
+            .contains("kiro_protected_content_validation_enabled"));
         assert!(migration.sql.contains("DEFAULT FALSE"));
     }
 
@@ -885,11 +842,9 @@ mod tests {
 
         assert_eq!(migration.version, 23);
         assert!(migration.sql.contains("codex_session_affinity_enabled"));
-        assert!(
-            migration
-                .sql
-                .contains("codex_fallback_affinity_prefix_bytes")
-        );
+        assert!(migration
+            .sql
+            .contains("codex_fallback_affinity_prefix_bytes"));
     }
 
     #[test]
@@ -901,16 +856,12 @@ mod tests {
             .expect("proxy traffic snapshot migration exists");
 
         assert_eq!(migration.version, 27);
-        assert!(
-            migration
-                .sql
-                .contains("CREATE TABLE IF NOT EXISTS llm_proxy_config_traffic_snapshots")
-        );
-        assert!(
-            migration
-                .sql
-                .contains("REFERENCES llm_proxy_configs(proxy_config_id) ON DELETE CASCADE")
-        );
+        assert!(migration
+            .sql
+            .contains("CREATE TABLE IF NOT EXISTS llm_proxy_config_traffic_snapshots"));
+        assert!(migration
+            .sql
+            .contains("REFERENCES llm_proxy_configs(proxy_config_id) ON DELETE CASCADE"));
         assert!(migration.sql.contains("total_bytes BIGINT NOT NULL"));
     }
 
@@ -936,11 +887,9 @@ mod tests {
 
         assert_eq!(migration.version, 47);
         assert!(migration.sql.contains("codex_client_version = '0.144.1'"));
-        assert!(
-            migration
-                .sql
-                .contains("WHERE codex_client_version = '0.142.0'")
-        );
+        assert!(migration
+            .sql
+            .contains("WHERE codex_client_version = '0.142.0'"));
     }
 
     #[test]
@@ -953,11 +902,9 @@ mod tests {
 
         assert_eq!(migration.version, 57);
         assert!(migration.sql.contains("codex_client_version = '0.148.0'"));
-        assert!(
-            migration
-                .sql
-                .contains("codex_client_version IN ('0.144.1', '0.146.0')")
-        );
+        assert!(migration
+            .sql
+            .contains("codex_client_version IN ('0.144.1', '0.146.0')"));
     }
 
     #[test]
@@ -970,11 +917,9 @@ mod tests {
 
         assert_eq!(migration.version, 63);
         assert!(migration.sql.contains("codex_client_version = '0.149.0'"));
-        assert!(
-            migration
-                .sql
-                .contains("WHERE codex_client_version = '0.148.0'")
-        );
+        assert!(migration
+            .sql
+            .contains("WHERE codex_client_version = '0.148.0'"));
     }
 
     #[test]
@@ -987,11 +932,9 @@ mod tests {
 
         assert_eq!(migration.version, 69);
         assert!(migration.sql.contains("codex_client_version = '0.150.1'"));
-        assert!(
-            migration
-                .sql
-                .contains("WHERE codex_client_version = '0.149.0'")
-        );
+        assert!(migration
+            .sql
+            .contains("WHERE codex_client_version = '0.149.0'"));
     }
 
     #[test]
@@ -1004,11 +947,9 @@ mod tests {
 
         assert_eq!(migration.version, 73);
         assert!(migration.sql.contains("codex_client_version = '0.152.0'"));
-        assert!(
-            migration
-                .sql
-                .contains("WHERE codex_client_version = '0.150.1'")
-        );
+        assert!(migration
+            .sql
+            .contains("WHERE codex_client_version = '0.150.1'"));
     }
 
     #[test]
@@ -1020,11 +961,9 @@ mod tests {
             .expect("codex strict session rejection migration exists");
 
         assert_eq!(migration.version, 29);
-        assert!(
-            migration
-                .sql
-                .contains("codex_strict_session_rejection_enabled")
-        );
+        assert!(migration
+            .sql
+            .contains("codex_strict_session_rejection_enabled"));
         assert!(migration.sql.contains("DEFAULT FALSE"));
     }
 
@@ -1064,11 +1003,9 @@ mod tests {
             .expect("codex image direct toggle migration exists");
 
         assert_eq!(migration.version, 32);
-        assert!(
-            migration
-                .sql
-                .contains("codex_image_direct_generation_enabled")
-        );
+        assert!(migration
+            .sql
+            .contains("codex_image_direct_generation_enabled"));
         assert!(migration.sql.contains("DEFAULT TRUE"));
         assert!(migration.sql.contains("DEFAULT FALSE"));
     }
@@ -1083,16 +1020,12 @@ mod tests {
 
         assert_eq!(migration.version, 33);
         assert!(migration.sql.contains("kiro_anthropic_upstream_pool_mode"));
-        assert!(
-            migration
-                .sql
-                .contains("CREATE TABLE IF NOT EXISTS llm_anthropic_upstream_channels")
-        );
-        assert!(
-            migration
-                .sql
-                .contains("llm_anthropic_upstream_channel_usage_rollups")
-        );
+        assert!(migration
+            .sql
+            .contains("CREATE TABLE IF NOT EXISTS llm_anthropic_upstream_channels"));
+        assert!(migration
+            .sql
+            .contains("llm_anthropic_upstream_channel_usage_rollups"));
         assert!(migration.sql.contains("DEFAULT 'disabled'"));
     }
 
@@ -1106,11 +1039,9 @@ mod tests {
 
         assert_eq!(migration.version, 44);
         assert!(migration.sql.contains("kiro_before_anthropic"));
-        assert!(
-            migration
-                .sql
-                .contains("ck_llm_key_route_config_anthropic_pool_mode")
-        );
+        assert!(migration
+            .sql
+            .contains("ck_llm_key_route_config_anthropic_pool_mode"));
     }
 
     #[test]
@@ -1122,17 +1053,13 @@ mod tests {
             .expect("kiro model channel preferences migration exists");
 
         assert_eq!(migration.version, 45);
-        assert!(
-            migration
-                .sql
-                .contains("kiro_model_channel_preferences_json")
-        );
+        assert!(migration
+            .sql
+            .contains("kiro_model_channel_preferences_json"));
         assert!(migration.sql.contains("DEFAULT '{}'::jsonb"));
-        assert!(
-            migration
-                .sql
-                .contains("ck_llm_key_route_config_kiro_model_channel_preferences_object")
-        );
+        assert!(migration
+            .sql
+            .contains("ck_llm_key_route_config_kiro_model_channel_preferences_object"));
     }
 
     #[test]
@@ -1144,28 +1071,20 @@ mod tests {
             .expect("migration 46 registered");
 
         assert_eq!(migration.name, "codex_reset_credit_attempts");
-        assert!(
-            migration
-                .sql
-                .contains("CREATE TABLE IF NOT EXISTS llm_codex_reset_credit_attempts")
-        );
+        assert!(migration
+            .sql
+            .contains("CREATE TABLE IF NOT EXISTS llm_codex_reset_credit_attempts"));
         assert!(migration.sql.contains("idempotency_key TEXT PRIMARY KEY"));
-        assert!(
-            migration
-                .sql
-                .contains("state IN ('processing', 'completed', 'retryable', 'failed')")
-        );
+        assert!(migration
+            .sql
+            .contains("state IN ('processing', 'completed', 'retryable', 'failed')"));
         assert!(migration.sql.contains("claim_token TEXT NOT NULL"));
-        assert!(
-            migration
-                .sql
-                .contains("lease_expires_at_ms BIGINT NOT NULL")
-        );
-        assert!(
-            migration
-                .sql
-                .contains("upstream_attempt_count BIGINT NOT NULL")
-        );
+        assert!(migration
+            .sql
+            .contains("lease_expires_at_ms BIGINT NOT NULL"));
+        assert!(migration
+            .sql
+            .contains("upstream_attempt_count BIGINT NOT NULL"));
         assert!(migration.sql.contains("actor_fingerprint TEXT NOT NULL"));
         assert!(migration.sql.contains("finished_at_ms BIGINT"));
 
@@ -1217,11 +1136,9 @@ mod tests {
             .expect("moderation ai review migration exists");
 
         assert_eq!(migration.version, 39);
-        assert!(
-            migration
-                .sql
-                .contains("llm_moderation_ai_review_model_profiles")
-        );
+        assert!(migration
+            .sql
+            .contains("llm_moderation_ai_review_model_profiles"));
         assert!(migration.sql.contains("llm_moderation_ai_review_events"));
     }
 
@@ -1246,16 +1163,12 @@ mod tests {
             .expect("migration 49 registered");
 
         assert_eq!(migration.name, "ai_review_manual_api_key");
-        assert!(
-            migration
-                .sql
-                .contains("llm_moderation_ai_review_model_profiles")
-        );
-        assert!(
-            migration
-                .sql
-                .contains("ADD COLUMN IF NOT EXISTS api_key TEXT")
-        );
+        assert!(migration
+            .sql
+            .contains("llm_moderation_ai_review_model_profiles"));
+        assert!(migration
+            .sql
+            .contains("ADD COLUMN IF NOT EXISTS api_key TEXT"));
     }
 
     #[test]
@@ -1267,11 +1180,9 @@ mod tests {
             .expect("migration 50 registered");
 
         assert_eq!(migration.name, "codex_upstream_error_cooldown");
-        assert!(
-            migration
-                .sql
-                .contains("codex_upstream_error_cooldown_seconds")
-        );
+        assert!(migration
+            .sql
+            .contains("codex_upstream_error_cooldown_seconds"));
         assert!(migration.sql.contains("BETWEEN 0 AND 604800"));
     }
 
@@ -1300,11 +1211,9 @@ mod tests {
         assert_eq!(migration.name, "anthropic_cache_hit_rate_limits");
         assert!(migration.sql.contains("cache_hit_rate_limits JSONB"));
         assert!(migration.sql.contains("DEFAULT '[]'::jsonb"));
-        assert!(
-            migration
-                .sql
-                .contains("jsonb_typeof(cache_hit_rate_limits) = 'array'")
-        );
+        assert!(migration
+            .sql
+            .contains("jsonb_typeof(cache_hit_rate_limits) = 'array'"));
     }
 
     #[test]
@@ -1316,11 +1225,9 @@ mod tests {
             .expect("migration 53 registered");
 
         assert_eq!(migration.name, "moderation_allowlist");
-        assert!(
-            migration
-                .sql
-                .contains("CREATE TABLE IF NOT EXISTS llm_moderation_allowlist_keywords")
-        );
+        assert!(migration
+            .sql
+            .contains("CREATE TABLE IF NOT EXISTS llm_moderation_allowlist_keywords"));
         assert!(migration.sql.contains("keyword TEXT NOT NULL UNIQUE"));
     }
 
@@ -1334,18 +1241,14 @@ mod tests {
 
         assert_eq!(migration.name, "kiro_thinking_guard");
         assert!(migration.sql.contains("kiro_thinking_guard_enabled"));
-        assert!(
-            migration
-                .sql
-                .contains("DROP COLUMN IF EXISTS kiro_protected_content_validation_enabled")
-        );
+        assert!(migration
+            .sql
+            .contains("DROP COLUMN IF EXISTS kiro_protected_content_validation_enabled"));
         assert!(migration.sql.contains("kiro_thinking_guard_codex_key_id"));
         assert!(migration.sql.contains("kiro_thinking_guard_keywords_json"));
-        assert!(
-            migration
-                .sql
-                .contains("ADD COLUMN IF NOT EXISTS kiro_thinking_guard_codex_key_id")
-        );
+        assert!(migration
+            .sql
+            .contains("ADD COLUMN IF NOT EXISTS kiro_thinking_guard_codex_key_id"));
         assert!(migration.sql.contains("FROM pg_constraint"));
     }
 
@@ -1361,11 +1264,9 @@ mod tests {
         assert!(migration.sql.contains("installation_id UUID"));
         assert!(migration.sql.contains("gen_random_uuid()"));
         assert!(migration.sql.contains("SET NOT NULL"));
-        assert!(
-            migration
-                .sql
-                .contains("idx_llm_codex_accounts_installation_id")
-        );
+        assert!(migration
+            .sql
+            .contains("idx_llm_codex_accounts_installation_id"));
     }
 
     #[test]
@@ -1393,16 +1294,12 @@ mod tests {
         assert_eq!(migration.name, "kiro_stream_timeouts");
         assert!(migration.sql.contains("kiro_stream_idle_timeout_ms"));
         assert!(migration.sql.contains("DEFAULT 30000"));
-        assert!(
-            migration
-                .sql
-                .contains("kiro_upstream_headers_timeout_ms SET DEFAULT 30000")
-        );
-        assert!(
-            migration
-                .sql
-                .contains("kiro_upstream_headers_timeout_ms = 60000")
-        );
+        assert!(migration
+            .sql
+            .contains("kiro_upstream_headers_timeout_ms SET DEFAULT 30000"));
+        assert!(migration
+            .sql
+            .contains("kiro_upstream_headers_timeout_ms = 60000"));
     }
 
     #[test]
@@ -1415,11 +1312,9 @@ mod tests {
 
         assert_eq!(migration.name, "kiro_stream_idle_timeout_90s");
         assert!(migration.sql.contains("SET DEFAULT 90000"));
-        assert!(
-            migration
-                .sql
-                .contains("kiro_stream_idle_timeout_ms = 30000")
-        );
+        assert!(migration
+            .sql
+            .contains("kiro_stream_idle_timeout_ms = 30000"));
     }
 
     #[test]
@@ -1432,11 +1327,9 @@ mod tests {
 
         assert_eq!(migration.name, "kiro_auth_refresh_concurrency");
         assert!(migration.sql.contains("kiro_auth_refresh_max_concurrency"));
-        assert!(
-            migration
-                .sql
-                .contains("kiro_auth_refresh_per_proxy_max_concurrency")
-        );
+        assert!(migration
+            .sql
+            .contains("kiro_auth_refresh_per_proxy_max_concurrency"));
         assert!(migration.sql.contains("DEFAULT 8"));
         assert!(migration.sql.contains("DEFAULT 1"));
     }
@@ -1461,11 +1354,9 @@ mod tests {
             .find(|migration| migration.version == 68)
             .expect("migration 68 registered");
         assert_eq!(migration.name, "codex_usage_pre_subtraction");
-        assert!(
-            migration
-                .sql
-                .contains("codex_usage_pre_subtraction_enabled")
-        );
+        assert!(migration
+            .sql
+            .contains("codex_usage_pre_subtraction_enabled"));
         assert!(migration.sql.contains("DEFAULT 3560"));
     }
 
@@ -1492,11 +1383,9 @@ mod tests {
         assert_eq!(migration.name, "cursor_accounts");
         assert!(migration.sql.contains("llm_cursor_accounts"));
         assert!(migration.sql.contains("auth_json"));
-        assert!(
-            migration
-                .sql
-                .contains("idx_llm_cursor_accounts_one_selected")
-        );
+        assert!(migration
+            .sql
+            .contains("idx_llm_cursor_accounts_one_selected"));
         assert!(migration.sql.contains("ADD COLUMN IF NOT EXISTS selected"));
     }
 
@@ -1511,21 +1400,15 @@ mod tests {
         assert!(migration.sql.contains("request_rpm_limit"));
         assert!(migration.sql.contains("upstream_provider"));
         assert!(migration.sql.contains("llm_keys_provider_type_check"));
-        assert!(
-            migration
-                .sql
-                .contains("llm_account_groups_provider_type_check")
-        );
-        assert!(
-            migration
-                .sql
-                .contains("DROP TABLE IF EXISTS llm_cursor_acp_runtime")
-        );
-        assert!(
-            migration
-                .sql
-                .contains("DROP TABLE IF EXISTS llm_cursor_acp_sessions")
-        );
+        assert!(migration
+            .sql
+            .contains("llm_account_groups_provider_type_check"));
+        assert!(migration
+            .sql
+            .contains("DROP TABLE IF EXISTS llm_cursor_acp_runtime"));
+        assert!(migration
+            .sql
+            .contains("DROP TABLE IF EXISTS llm_cursor_acp_sessions"));
         assert!(migration.sql.contains("'cursor'"));
     }
 
@@ -1560,15 +1443,24 @@ mod tests {
         assert!(migration.sql.contains("'gemini-3.7-flash', ARRAY["));
         assert!(migration.sql.contains("'kimi-k3', ARRAY["));
         assert!(migration.sql.contains("'glm-5.2', ARRAY["));
-        assert!(
-            migration
-                .sql
-                .contains("CROSS JOIN LATERAL unnest(suffixes) AS variants(suffix)")
-        );
-        assert!(
-            migration
-                .sql
-                .contains("ON CONFLICT (provider_type, model) DO NOTHING")
-        );
+        assert!(migration
+            .sql
+            .contains("CROSS JOIN LATERAL unnest(suffixes) AS variants(suffix)"));
+        assert!(migration
+            .sql
+            .contains("ON CONFLICT (provider_type, model) DO NOTHING"));
+    }
+
+    #[test]
+    fn postgres_migration_77_adds_moderation_fallback() {
+        let migration = super::postgres_migrations()
+            .iter()
+            .find(|migration| migration.version == 77)
+            .expect("migration 77 registered");
+        assert_eq!(migration.name, "moderation_fallback");
+        assert!(migration.sql.contains("moderation_fallback_enabled"));
+        assert!(migration.sql.contains("http://127.0.0.1:19090"));
+        assert!(migration.sql.contains("moderation_fallback_api_key"));
+        assert!(migration.sql.contains("DEFAULT 'grok-4.6'"));
     }
 }

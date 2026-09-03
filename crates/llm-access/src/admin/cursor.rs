@@ -581,6 +581,7 @@ fn normalize_key_patch_for_cursor(
     request.kiro_full_request_logging_enabled = None;
     request.kiro_policy_fallback_enabled = None;
     request.kiro_policy_fallback_model = None;
+    request.moderation_fallback_enabled = None;
     request.kiro_remote_media_resolution_enabled = None;
     request.kiro_latency_routing_enabled = None;
     request.kiro_thinking_guard_enabled = None;

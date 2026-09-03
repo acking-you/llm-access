@@ -20,16 +20,16 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, anyhow};
+use anyhow::{anyhow, Context};
 use axum::{
-    body::{Body, Bytes, to_bytes},
-    http::{HeaderMap, Method, Request, Response, StatusCode, header},
+    body::{to_bytes, Body, Bytes},
+    http::{header, HeaderMap, Method, Request, Response, StatusCode},
     response::IntoResponse,
 };
 use bytes::BytesMut;
@@ -40,17 +40,17 @@ use llm_access_core::{
     provider::{ProtocolFamily, ProviderType},
     rpm_limiter::{RpmLimitRejection, RpmLimiter},
     store::{
-        AdminConfigStore, AuthenticatedKey, ControlStore, KEY_STATUS_ACTIVE, ProviderCodexRoute,
-        ProviderProxyConfig, ProviderRouteStore, codex_access_token_expires_at_ms,
+        codex_access_token_expires_at_ms, AdminConfigStore, AuthenticatedKey, ControlStore,
+        ProviderCodexRoute, ProviderProxyConfig, ProviderRouteStore, KEY_STATUS_ACTIVE,
     },
     usage::{UsageEvent, UsageStreamDetails, UsageTiming, UsageUpstreamRequest},
 };
 use serde_json::Value;
 
 use crate::{
-    dispatch::{ImageGatewayMode, eligible_image_routes, should_failover_status},
+    dispatch::{eligible_image_routes, should_failover_status, ImageGatewayMode},
     limiter::{ImageAccountLimiter, ImageKeyLimitRejection, ImageKeyLimiter},
-    logging::{ImageLogInput, ImageLogWriter, UpstreamLogInput, build_image_log_event},
+    logging::{build_image_log_event, ImageLogInput, ImageLogWriter, UpstreamLogInput},
     request::{normalize_image_gateway_path, parse_image_request, upstream_image_path},
     util::{lock_unpoisoned, now_ms},
 };
@@ -166,7 +166,8 @@ impl CodexImageGateway {
         let payload = match serde_json::from_slice::<Value>(&body) {
             Ok(payload) => payload,
             Err(_) => {
-                return (StatusCode::BAD_REQUEST, "request body must be valid JSON").into_response();
+                return (StatusCode::BAD_REQUEST, "request body must be valid JSON")
+                    .into_response();
             },
         };
         let image_request = match parse_image_request(endpoint, payload) {
@@ -1261,8 +1262,8 @@ mod tests {
     use llm_access_core::{
         provider::RouteStrategy,
         store::{
-            AuthenticatedKey, DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY, KEY_STATUS_ACTIVE,
-            ProviderCodexRoute,
+            AuthenticatedKey, ProviderCodexRoute, DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,
+            KEY_STATUS_ACTIVE,
         },
     };
     use serde_json::json;
@@ -1410,6 +1411,7 @@ mod tests {
             status: KEY_STATUS_ACTIVE.to_string(),
             quota_billable_limit: 10,
             billable_tokens_used: 0,
+            moderation_fallback_enabled: false,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             kiro_thinking_guard_enabled: false,
@@ -1439,6 +1441,7 @@ mod tests {
             status: KEY_STATUS_ACTIVE.to_string(),
             quota_billable_limit: 10,
             billable_tokens_used: 0,
+            moderation_fallback_enabled: false,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             kiro_thinking_guard_enabled: false,

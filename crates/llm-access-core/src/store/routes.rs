@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -46,6 +46,9 @@ pub struct AuthenticatedKey {
     pub codex_full_request_logging_enabled: bool,
     /// Whether latest-user-turn Kiro probe review is enabled.
     pub kiro_thinking_guard_enabled: bool,
+    /// Whether an AI-reviewed moderation rejection falls back to the global
+    /// Cursor-compatible target.
+    pub moderation_fallback_enabled: bool,
 }
 
 /// Resolved proxy settings for one upstream provider request.

@@ -189,8 +189,21 @@ impl StructuredReviewPolicy for CodexContentReviewPolicy {
 
 pub(super) enum CodexContentGate {
     Allow { diagnostics: Option<Value> },
-    Block { review_id: String, diagnostics: Option<Value> },
+    Block { review_id: String, diagnostics: Option<Value>, source: ModerationBlockSource },
     ReviewFailed { review_id: String, kind: &'static str, message: String, diagnostics: Value },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModerationBlockSource {
+    ExistingBan,
+    Reviewed,
+    ReviewerUnavailable,
+}
+
+impl ModerationBlockSource {
+    pub(super) fn allows_fallback(self) -> bool {
+        matches!(self, Self::ExistingBan | Self::Reviewed)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -224,6 +237,7 @@ pub(super) async fn apply_codex_content_reviews(
                 return CodexContentGate::Block {
                     review_id,
                     diagnostics: None,
+                    source: ModerationBlockSource::ExistingBan,
                 };
             },
             ModerationScreening::Review(candidate) => candidates.push(candidate),
@@ -262,6 +276,7 @@ pub(super) async fn apply_codex_content_reviews(
                 CodexContentGate::Block {
                     review_id,
                     diagnostics: Some(diagnostics),
+                    source: ModerationBlockSource::Reviewed,
                 }
             } else {
                 let mut diagnostics = diagnostics;
@@ -331,6 +346,7 @@ pub(super) async fn apply_codex_content_reviews(
                     return CodexContentGate::Block {
                         review_id,
                         diagnostics: Some(diagnostics),
+                        source: ModerationBlockSource::ReviewerUnavailable,
                     };
                 }
             }

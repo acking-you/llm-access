@@ -601,6 +601,7 @@ function fieldLabel(key: string): string {
     request_max_concurrency_unlimited: "并发不限制",
     request_min_start_interval_ms_unlimited: "起步间隔不限制",
     moderation_enabled: "内容审核",
+    moderation_fallback_enabled: "审核拒绝 Fallback",
     codex_fast_enabled: "Codex Fast",
     codex_responses_lite_enabled: "Responses Lite",
     codex_full_request_logging_enabled: "Codex 完整请求日志",

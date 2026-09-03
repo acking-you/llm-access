@@ -103,6 +103,8 @@ pub(crate) struct CachedAuthenticatedKey {
     pub codex_full_request_logging_enabled: bool,
     #[serde(default)]
     pub kiro_thinking_guard_enabled: bool,
+    #[serde(default)]
+    pub moderation_fallback_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -572,19 +574,17 @@ mod codex_image_cache_tests {
 }
 
 impl RequestCache {
-    // v2: authenticated-key payloads gained the Kiro thinking-guard enablement
-    // bit. Do not decode pre-migration entries as guard-disabled for six hours.
-    const AUTH_CACHE_NAMESPACE: &str = "auth:v2";
+    // v3: authenticated-key payloads gained the reviewed-moderation fallback
+    // bit. Do not decode pre-migration entries as fallback-disabled for six hours.
+    const AUTH_CACHE_NAMESPACE: &str = "auth:v3";
     #[cfg(feature = "duckdb-runtime")]
     // v3: segment totals gained credit_total / credit_missing_events.
     const USAGE_CATALOG_CACHE_NAMESPACE: &str = "usage:catalog:v3";
-    // v6: Postgres migration 0073 updates the Codex client version outside the
-    // cache write-through path, so the namespace must not reuse pre-migration
-    // data for up to the six-hour runtime-config TTL.
-    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v6";
-    // v3: the default stream-idle timeout increased to 90 seconds. Do not
-    // retain request snapshots carrying the short-lived 30-second policy.
-    const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v3";
+    // v7: runtime config gained the global moderation-fallback target and
+    // credential, so old cached records must not silently supply empty values.
+    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v7";
+    // v4: key route snapshots gained the reviewed-moderation fallback bit.
+    const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v4";
 
     pub(crate) fn new(config: RequestCacheConfig) -> anyhow::Result<Self> {
         let client = redis::Client::open(config.url.clone())
@@ -1168,6 +1168,7 @@ mod tests {
             status: "active".to_string(),
             quota_billable_limit: 1000,
             billable_tokens_used: 10,
+            moderation_fallback_enabled: false,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             kiro_thinking_guard_enabled: false,
@@ -1322,10 +1323,10 @@ mod tests {
         })
         .expect("build request cache");
 
-        assert_eq!(cache.auth_key("secret-hash"), "llma:test:auth:v2:secret-hash".to_string());
+        assert_eq!(cache.auth_key("secret-hash"), "llma:test:auth:v3:secret-hash".to_string());
         assert_eq!(
             cache.request_snapshot_key("codex", "key-1"),
-            "llma:test:req:v3:codex:key-1".to_string()
+            "llma:test:req:v4:codex:key-1".to_string()
         );
         assert_eq!(
             cache.account_view_key("kiro", "acct-1", "core"),
@@ -1382,7 +1383,7 @@ mod tests {
             "llma:test:usage:catalog:v3:filter-options:start:-:end:-:key:-:provider:-:filters:-"
                 .to_string()
         );
-        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v6".to_string());
+        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v7".to_string());
         assert_eq!(cache.codex_status_key(), "llma:test:status:codex".to_string());
     }
 
@@ -1396,6 +1397,7 @@ mod tests {
             status: "active".to_string(),
             quota_billable_limit: 1234,
             billable_tokens_used: 321,
+            moderation_fallback_enabled: false,
             codex_responses_lite_enabled: false,
             codex_full_request_logging_enabled: true,
             kiro_thinking_guard_enabled: false,

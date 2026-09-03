@@ -513,6 +513,25 @@ pub(crate) fn apply_runtime_config_update(
         .as_deref()
         .map(normalize_optional_string)
         .unwrap_or(current.kiro_thinking_guard_codex_key_id);
+    let moderation_fallback_base_url = match request.moderation_fallback_base_url {
+        Some(value) => normalize_moderation_fallback_base_url(&value)?,
+        None => current.moderation_fallback_base_url,
+    };
+    let moderation_fallback_api_key = request
+        .moderation_fallback_api_key
+        .map(|value| value.trim().to_string())
+        .unwrap_or(current.moderation_fallback_api_key);
+    if moderation_fallback_api_key.len() > 4_096 {
+        return Err(bad_request("moderation_fallback_api_key must not exceed 4096 bytes"));
+    }
+    let moderation_fallback_model = request
+        .moderation_fallback_model
+        .unwrap_or(current.moderation_fallback_model)
+        .trim()
+        .to_string();
+    if moderation_fallback_model.is_empty() || moderation_fallback_model.len() > 128 {
+        return Err(bad_request("moderation_fallback_model must contain 1 to 128 bytes"));
+    }
     let kiro_thinking_guard_keywords = request
         .kiro_thinking_guard_keywords
         .unwrap_or(current.kiro_thinking_guard_keywords);
@@ -619,6 +638,10 @@ pub(crate) fn apply_runtime_config_update(
         kiro_cache_snapshot_max_tokens,
         kiro_cache_snapshot_max_anchor_entries,
         kiro_thinking_guard_codex_key_id,
+        moderation_fallback_base_url,
+        moderation_fallback_api_key_configured: !moderation_fallback_api_key.is_empty(),
+        moderation_fallback_api_key,
+        moderation_fallback_model,
         kiro_thinking_guard_keywords,
         kiro_thinking_guard_timeout_ms,
         kiro_thinking_guard_identity_response_zh,
@@ -626,6 +649,26 @@ pub(crate) fn apply_runtime_config_update(
         kiro_thinking_guard_refusal_response_zh,
         kiro_thinking_guard_refusal_response_en,
     })
+}
+
+fn normalize_moderation_fallback_base_url(raw: &str) -> Result<String, AdminHttpError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url = url::Url::parse(trimmed)
+        .map_err(|_| bad_request("moderation_fallback_base_url must be a valid URL"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        return Err(bad_request(
+            "moderation_fallback_base_url must be an HTTP(S) origin without credentials, path, \
+             query, or fragment",
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 
@@ -656,11 +699,19 @@ pub(crate) fn validate_i64_range(
 }
 
 pub(crate) fn validate_max(field: &str, value: u64, max: u64) -> Result<(), AdminHttpError> {
-    if value <= max { Ok(()) } else { Err(bad_request(&format!("{field} is out of range"))) }
+    if value <= max {
+        Ok(())
+    } else {
+        Err(bad_request(&format!("{field} is out of range")))
+    }
 }
 
 pub(crate) fn validate_positive(field: &str, value: u64) -> Result<(), AdminHttpError> {
-    if value > 0 { Ok(()) } else { Err(bad_request(&format!("{field} must be positive"))) }
+    if value > 0 {
+        Ok(())
+    } else {
+        Err(bad_request(&format!("{field} must be positive")))
+    }
 }
 
 pub(crate) fn normalize_usage_query_bind_addr(value: &str) -> Result<String, AdminHttpError> {

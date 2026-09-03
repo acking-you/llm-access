@@ -34,6 +34,7 @@ mod kiro_thinking_guard;
 mod kiro_timeout;
 mod kiro_usage;
 mod limiter;
+mod moderation_fallback;
 mod route_selection;
 mod state;
 mod stream_guards;
@@ -45,8 +46,8 @@ mod util;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
-        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -56,7 +57,7 @@ use async_trait::async_trait;
 use axum::http::Method;
 use axum::{
     body::{Body, Bytes},
-    http::{HeaderMap, Request, StatusCode, header},
+    http::{header, HeaderMap, Request, StatusCode},
     response::Response,
 };
 pub(crate) use client::anthropic_upstream_client;
@@ -75,19 +76,19 @@ pub(crate) use codex_models::{
 #[cfg(test)]
 use codex_session_affinity::CodexAffinitySource;
 pub(crate) use codex_session_affinity::{
-    CodexAffinityId, CodexAffinityRuntimeConfig, CodexSessionAffinity, build_codex_affinity_id,
+    build_codex_affinity_id, CodexAffinityId, CodexAffinityRuntimeConfig, CodexSessionAffinity,
 };
 use codex_session_rejection::CodexSessionRejection;
 pub use codex_websocket::codex_websocket_entry;
 pub use entry::{provider_entry, provider_entry_handler};
 pub(crate) use errors::retry_after_header_duration;
+use errors::{anthropic_json_error, summarize_error_bytes};
 #[cfg(test)]
 use errors::{
-    SameAccountRetryReason, codex_http_retry_delay, daily_request_limit_cooldown,
-    kiro_rate_limit_cooldown, kiro_retry_after_hint_duration, kiro_text_is_content_length_exceeded,
-    randomized_same_account_retry_delay, transient_invalid_model_cooldown,
+    codex_http_retry_delay, daily_request_limit_cooldown, kiro_rate_limit_cooldown,
+    kiro_retry_after_hint_duration, kiro_text_is_content_length_exceeded,
+    randomized_same_account_retry_delay, transient_invalid_model_cooldown, SameAccountRetryReason,
 };
-use errors::{anthropic_json_error, summarize_error_bytes};
 pub(crate) use kiro_dispatch::call_kiro_generate_for_route;
 #[cfg(test)]
 use kiro_dispatch::{account_names_for_kiro_routing_identity, call_kiro_mcp_for_route};
@@ -129,8 +130,8 @@ use llm_access_kiro::{
 use lru::LruCache;
 #[cfg(test)]
 use route_selection::{
-    CodexRouteSelectionContext, select_codex_route_with_account_permit,
-    select_kiro_route_with_account_permit, selection_ordered_kiro_routes,
+    select_codex_route_with_account_permit, select_kiro_route_with_account_permit,
+    selection_ordered_kiro_routes, CodexRouteSelectionContext,
 };
 use serde_json::Value;
 
@@ -160,7 +161,7 @@ const MAX_PROVIDER_CLIENT_POOL_IDLE_TIMEOUT_SECONDS: u64 = 3600;
 const DEFAULT_PROVIDER_CLIENT_POOL_MAX_IDLE_PER_HOST: usize = 4;
 const MAX_PROVIDER_CLIENT_POOL_MAX_IDLE_PER_HOST: usize = 16;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct CodexDispatchRuntimeConfig {
     client_version: String,
     account_attempt_limit: usize,
@@ -169,6 +170,7 @@ struct CodexDispatchRuntimeConfig {
     usage_pre_subtraction_enabled: bool,
     usage_pre_subtraction_tokens: u64,
     affinity: CodexAffinityRuntimeConfig,
+    moderation_fallback: moderation_fallback::ModerationFallbackConfig,
 }
 
 fn declared_http_content_length(headers: &HeaderMap) -> Option<u64> {

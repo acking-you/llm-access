@@ -30,6 +30,7 @@ use super::{
     DEFAULT_KIRO_STATUS_REFRESH_MAX_INTERVAL_SECONDS,
     DEFAULT_KIRO_STATUS_REFRESH_MIN_INTERVAL_SECONDS, DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS,
     DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS, DEFAULT_MAX_REQUEST_BODY_BYTES,
+    DEFAULT_MODERATION_FALLBACK_BASE_URL, DEFAULT_MODERATION_FALLBACK_MODEL,
     DEFAULT_USAGE_ANALYTICS_RETENTION_DAYS, DEFAULT_USAGE_EVENT_FLUSH_BATCH_SIZE,
     DEFAULT_USAGE_EVENT_FLUSH_INTERVAL_SECONDS, DEFAULT_USAGE_EVENT_FLUSH_MAX_BUFFER_BYTES,
     DEFAULT_USAGE_JOURNAL_BLOCK_MAX_EVENTS, DEFAULT_USAGE_JOURNAL_BLOCK_TARGET_UNCOMPRESSED_BYTES,
@@ -177,6 +178,18 @@ pub struct AdminRuntimeConfig {
     /// Dedicated Codex API key shared by structured policy-review adapters.
     #[serde(default)]
     pub kiro_thinking_guard_codex_key_id: Option<String>,
+    /// Cursor-compatible service origin used after a reviewed moderation block.
+    #[serde(default = "default_moderation_fallback_base_url")]
+    pub moderation_fallback_base_url: String,
+    /// API key sent only to the moderation fallback service.
+    #[serde(default, skip_serializing)]
+    pub moderation_fallback_api_key: String,
+    /// Whether a moderation fallback API key is configured.
+    #[serde(default)]
+    pub moderation_fallback_api_key_configured: bool,
+    /// Model sent to the moderation fallback service.
+    #[serde(default = "default_moderation_fallback_model")]
+    pub moderation_fallback_model: String,
     /// Classified phrases which trigger Kiro thinking-guard review.
     #[serde(default = "default_kiro_thinking_guard_keywords")]
     pub kiro_thinking_guard_keywords: BTreeMap<String, Vec<String>>,
@@ -284,6 +297,10 @@ impl Default for AdminRuntimeConfig {
             kiro_cache_snapshot_max_tokens: DEFAULT_KIRO_CACHE_SNAPSHOT_MAX_TOKENS,
             kiro_cache_snapshot_max_anchor_entries: DEFAULT_KIRO_CACHE_SNAPSHOT_MAX_ANCHOR_ENTRIES,
             kiro_thinking_guard_codex_key_id: None,
+            moderation_fallback_base_url: default_moderation_fallback_base_url(),
+            moderation_fallback_api_key: String::new(),
+            moderation_fallback_api_key_configured: false,
+            moderation_fallback_model: default_moderation_fallback_model(),
             kiro_thinking_guard_keywords: default_kiro_thinking_guard_keywords(),
             kiro_thinking_guard_timeout_ms: default_kiro_thinking_guard_timeout_ms(),
             kiro_thinking_guard_identity_response_zh:
@@ -488,6 +505,15 @@ pub struct UpdateAdminRuntimeConfig {
     /// Dedicated Codex API key used for Kiro thinking-guard reviews.
     #[serde(default)]
     pub kiro_thinking_guard_codex_key_id: Option<String>,
+    /// Cursor-compatible service origin used after a reviewed moderation block.
+    #[serde(default)]
+    pub moderation_fallback_base_url: Option<String>,
+    /// API key sent only to the moderation fallback service.
+    #[serde(default)]
+    pub moderation_fallback_api_key: Option<String>,
+    /// Model sent to the moderation fallback service.
+    #[serde(default)]
+    pub moderation_fallback_model: Option<String>,
     /// Classified phrases which trigger Kiro thinking-guard review.
     #[serde(default)]
     pub kiro_thinking_guard_keywords: Option<BTreeMap<String, Vec<String>>>,
@@ -514,6 +540,16 @@ pub struct UpdateAdminRuntimeConfig {
 /// Default Kiro thinking-guard review timeout.
 pub const fn default_kiro_thinking_guard_timeout_ms() -> u64 {
     60_000
+}
+
+/// Default local Cursor-compatible service origin for moderation fallback.
+pub fn default_moderation_fallback_base_url() -> String {
+    DEFAULT_MODERATION_FALLBACK_BASE_URL.to_string()
+}
+
+/// Default Cursor/Grok model for moderation fallback.
+pub fn default_moderation_fallback_model() -> String {
+    DEFAULT_MODERATION_FALLBACK_MODEL.to_string()
 }
 
 /// Default deadline for receiving Kiro upstream HTTP response headers.
@@ -921,6 +957,30 @@ mod tests {
         let config = super::AdminRuntimeConfig::default();
 
         assert_eq!(config.codex_upstream_error_cooldown_seconds, 60);
+    }
+
+    #[test]
+    fn admin_runtime_config_uses_local_cursor_moderation_fallback_defaults() {
+        let config = super::AdminRuntimeConfig::default();
+
+        assert_eq!(config.moderation_fallback_base_url, "http://127.0.0.1:19090");
+        assert_eq!(config.moderation_fallback_model, "grok-4.6");
+        assert!(config.moderation_fallback_api_key.is_empty());
+        assert!(!config.moderation_fallback_api_key_configured);
+    }
+
+    #[test]
+    fn admin_runtime_config_never_serializes_moderation_fallback_secret() {
+        let config = super::AdminRuntimeConfig {
+            moderation_fallback_api_key: "cursor-secret".to_string(),
+            moderation_fallback_api_key_configured: true,
+            ..Default::default()
+        };
+
+        let value = serde_json::to_value(config).expect("serialize runtime config");
+        assert_eq!(value["moderation_fallback_api_key_configured"], true);
+        assert!(value.get("moderation_fallback_api_key").is_none());
+        assert!(!value.to_string().contains("cursor-secret"));
     }
 
     #[test]

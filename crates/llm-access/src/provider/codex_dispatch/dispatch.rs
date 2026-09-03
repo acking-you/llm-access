@@ -20,7 +20,7 @@ use llm_access_codex::{
         prepare_codex_http_request_body, prepare_gateway_request_from_bytes_with_policy,
         CodexRequestPolicy,
     },
-    types::CodexResolvedSessionSource,
+    types::{CodexResolvedSessionSource, GatewayResponseAdapter, PreparedGatewayRequest},
 };
 use llm_access_core::store::{
     is_terminal_codex_auth_error, AuthenticatedKey, ControlStore, ProviderCodexRoute,
@@ -51,6 +51,10 @@ use super::{
             randomized_same_account_retry_delay, SameAccountRetryReason,
         },
         limiter::{codex_key_limit_message, codex_key_limit_response, try_acquire_key_permit},
+        moderation_fallback::{
+            dispatch_moderation_fallback, is_moderation_fallback_hop, ModerationFallbackConfig,
+            ModerationFallbackInput, ModerationFallbackResponseAdapter,
+        },
         route_selection::{
             hydrate_codex_route_for_dispatch, select_codex_route_with_account_permit,
             select_codex_same_account_retry_with_permit, CodexRouteSelectionContext,
@@ -166,6 +170,7 @@ pub async fn dispatch_codex_proxy(
     let upstream_base = codex_upstream_base_url();
     let method = request.method().clone();
     let request_headers = request.headers().clone();
+    let moderation_fallback_hop = is_moderation_fallback_hop(&request_headers);
     let runtime_config = match load_codex_dispatch_runtime_config(admin_config_store.as_ref()).await
     {
         Ok(config) => config,
@@ -402,6 +407,26 @@ pub async fn dispatch_codex_proxy(
             codex_session_id,
             &body,
         ) {
+            if routes[0].moderation_enabled
+                && key.moderation_fallback_enabled
+                && !moderation_fallback_hop
+            {
+                return dispatch_codex_review_fallback(CodexReviewFallbackInput {
+                    key: &key,
+                    route: &routes[0],
+                    prepared: &prepared,
+                    endpoint: &gateway_path,
+                    query: query.trim_start_matches('?'),
+                    headers: &request_headers,
+                    body: &body,
+                    review_id: &review_id,
+                    review_diagnostics: None,
+                    fallback_config: runtime_config.moderation_fallback.clone(),
+                    usage_meta,
+                    deps: &review_deps,
+                })
+                .await;
+            }
             usage_meta.mark_session_blocked();
             let message = moderation_blocked_message(&review_id);
             return codex_surface_error_response(&gateway_path, StatusCode::FORBIDDEN, &message);
@@ -464,9 +489,30 @@ pub async fn dispatch_codex_proxy(
             CodexContentGate::Block {
                 review_id,
                 diagnostics,
+                source,
             } => {
-                if let Some(diagnostics) = diagnostics {
+                if let Some(diagnostics) = diagnostics.as_ref() {
                     tracing::info!(review_id, diagnostics = %diagnostics, "Codex content review blocked request");
+                }
+                if key.moderation_fallback_enabled
+                    && source.allows_fallback()
+                    && !moderation_fallback_hop
+                {
+                    return dispatch_codex_review_fallback(CodexReviewFallbackInput {
+                        key: &key,
+                        route: &routes[0],
+                        prepared: &prepared,
+                        endpoint: &gateway_path,
+                        query: query.trim_start_matches('?'),
+                        headers: &request_headers,
+                        body: &body,
+                        review_id: &review_id,
+                        review_diagnostics: diagnostics.as_ref(),
+                        fallback_config: runtime_config.moderation_fallback.clone(),
+                        usage_meta,
+                        deps: &review_deps,
+                    })
+                    .await;
                 }
                 usage_meta.mark_session_blocked();
                 let message = moderation_blocked_message(&review_id);
@@ -1342,6 +1388,144 @@ pub async fn dispatch_codex_proxy(
     }
 }
 
+struct CodexReviewFallbackInput<'a> {
+    key: &'a AuthenticatedKey,
+    route: &'a ProviderCodexRoute,
+    prepared: &'a PreparedGatewayRequest,
+    endpoint: &'a str,
+    query: &'a str,
+    headers: &'a axum::http::HeaderMap,
+    body: &'a Bytes,
+    review_id: &'a str,
+    review_diagnostics: Option<&'a serde_json::Value>,
+    fallback_config: ModerationFallbackConfig,
+    usage_meta: ProviderUsageMetadata,
+    deps: &'a ProviderDispatchDeps,
+}
+
+fn prepare_codex_moderation_fallback(
+    prepared: &PreparedGatewayRequest,
+    raw_client_body: &Bytes,
+) -> Result<(Bytes, ModerationFallbackResponseAdapter), String> {
+    if prepared.response_adapter != GatewayResponseAdapter::ChatCompletions {
+        // `PreparedGatewayRequest` retains the exact client protocol body after
+        // local content decoding. Prefer it over the wire bytes so zstd-encoded
+        // Responses/Messages requests are not forwarded as compressed JSON
+        // after the content-encoding header has been removed.
+        return Ok((
+            prepared
+                .client_request_body
+                .as_ref()
+                .unwrap_or(raw_client_body)
+                .clone(),
+            ModerationFallbackResponseAdapter::Passthrough,
+        ));
+    }
+    let mut value = serde_json::from_slice::<serde_json::Value>(&prepared.request_body)
+        .map_err(|error| format!("failed to decode normalized fallback request: {error}"))?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| "normalized fallback request is not a JSON object".to_string())?;
+    object.insert("stream".to_string(), serde_json::Value::Bool(prepared.wants_stream));
+    let body = serde_json::to_vec(&value)
+        .map(Bytes::from)
+        .map_err(|error| format!("failed to encode normalized fallback request: {error}"))?;
+    Ok((body, ModerationFallbackResponseAdapter::ResponsesToChat {
+        tool_name_restore_map: prepared.tool_name_restore_map.clone(),
+    }))
+}
+
+async fn dispatch_codex_review_fallback(input: CodexReviewFallbackInput<'_>) -> Response {
+    let CodexReviewFallbackInput {
+        key,
+        route,
+        prepared,
+        endpoint,
+        query,
+        headers,
+        body,
+        review_id,
+        review_diagnostics,
+        fallback_config,
+        mut usage_meta,
+        deps,
+    } = input;
+    let (fallback_body, response_adapter) = match prepare_codex_moderation_fallback(prepared, body)
+    {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let message = format!("failed to prepare moderation fallback request: {error}");
+            capture_client_request_body_json(&mut usage_meta, body);
+            capture_error_message(&mut usage_meta, &message);
+            usage_meta.capture_error_class("moderation_fallback_request_adaptation");
+            record_codex_preflight_failure(CodexPreflightFailureRecord {
+                control_store: deps.control_store.as_ref(),
+                key,
+                endpoint,
+                model: prepared
+                    .client_visible_model
+                    .clone()
+                    .or_else(|| prepared.model.clone()),
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                meta: &mut usage_meta,
+            })
+            .await;
+            return codex_surface_error_response(
+                endpoint,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &message,
+            );
+        },
+    };
+    let permit = match try_acquire_key_permit(
+        &deps.request_limiter,
+        key,
+        route.request_max_concurrency,
+        route.request_min_start_interval_ms,
+    ) {
+        Ok(permit) => permit,
+        Err(rejection) => {
+            let message = codex_key_limit_message(&rejection);
+            let response = codex_key_limit_response(endpoint, &message);
+            capture_codex_route_rejection(&mut usage_meta, "key_concurrency");
+            record_codex_local_rejection_usage(
+                deps.control_store.as_ref(),
+                key,
+                prepared,
+                endpoint,
+                body,
+                &mut usage_meta,
+                CodexLocalRejectionKind::KeyConcurrency {
+                    message: &message,
+                },
+            )
+            .await;
+            return response;
+        },
+    };
+    dispatch_moderation_fallback(ModerationFallbackInput {
+        key: key.clone(),
+        provider_type: llm_access_core::provider::ProviderType::Codex,
+        endpoint: endpoint.to_string(),
+        query: (!query.is_empty()).then(|| query.to_string()),
+        original_model: prepared
+            .client_visible_model
+            .clone()
+            .or_else(|| prepared.model.clone()),
+        request_headers: headers.clone(),
+        client_body: body.clone(),
+        body: fallback_body,
+        response_adapter,
+        config: fallback_config,
+        permit,
+        usage_meta,
+        control_store: Arc::clone(&deps.control_store),
+        review_id: review_id.to_string(),
+        review_diagnostics: review_diagnostics.map(ToString::to_string),
+    })
+    .await
+}
+
 /// One account attempt owns exactly one initial RPM reservation plus any
 /// codex-rs-compatible 503 retries. Keeping request construction and
 /// reservation in one helper prevents the normal, auth-refresh, and encrypted
@@ -1822,6 +2006,47 @@ fn log_codex_error_disposition(
         error_message = %error.message,
         "codex upstream error classified"
     );
+}
+
+#[cfg(test)]
+mod moderation_fallback_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn passthrough_fallback_uses_the_locally_decoded_client_body() {
+        let decoded = Bytes::from_static(br#"{"model":"gpt-5.5","stream":true}"#);
+        let prepared = PreparedGatewayRequest {
+            original_path: "/v1/responses".to_string(),
+            upstream_path: "/backend-api/codex/responses".to_string(),
+            method: Method::POST,
+            client_request_body: Some(decoded.clone()),
+            request_body: decoded.clone(),
+            model: Some("gpt-5.5".to_string()),
+            client_visible_model: None,
+            wants_stream: true,
+            force_upstream_stream: false,
+            content_type: "application/json".to_string(),
+            response_adapter: GatewayResponseAdapter::Responses,
+            use_responses_lite: false,
+            thread_anchor: None,
+            resolved_session_id: None,
+            resolved_session_source: None,
+            upstream_session_id: None,
+            forked_from_thread_id: None,
+            tool_name_restore_map: BTreeMap::new(),
+            billable_multiplier: 1,
+            last_message_content: None,
+        };
+
+        let (fallback_body, response_adapter) =
+            prepare_codex_moderation_fallback(&prepared, &Bytes::from_static(b"compressed-wire"))
+                .expect("prepare fallback");
+
+        assert_eq!(fallback_body, decoded);
+        assert!(matches!(response_adapter, ModerationFallbackResponseAdapter::Passthrough));
+    }
 }
 
 #[cfg(test)]

@@ -5,12 +5,6 @@
 use async_trait::async_trait;
 
 use super::{
-    AdminAccountUsageSummary, AdminKiroModelProfile, AdminModelTokenPrice,
-    DEFAULT_AUTH_CACHE_TTL_SECONDS, DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
-    DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
-    DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY, DEFAULT_CODEX_STATUS_REFRESH_SECONDS,
-    DEFAULT_KIRO_CHANNEL_RPM_LIMIT, KEY_STATUS_ACTIVE, UpsertAdminKiroModelProfile,
-    UpsertAdminModelTokenPrice,
     anthropic_upstream::{
         AdminAnthropicUpstreamChannel, AdminAnthropicUpstreamChannelPatch,
         AdminAnthropicUpstreamChannelsPage, NewAdminAnthropicUpstreamChannel,
@@ -28,8 +22,8 @@ use super::{
     },
     codex_status::CodexRateLimitStatus,
     config::{
-        AdminRuntimeConfig, default_kiro_billable_model_multipliers_json,
-        default_kiro_cache_policy_json,
+        default_kiro_billable_model_multipliers_json, default_kiro_cache_policy_json,
+        AdminRuntimeConfig,
     },
     cursor_account::{
         AdminCursorAccount, AdminCursorAccountCredential, AdminCursorAccountPatch,
@@ -54,8 +48,8 @@ use super::{
         NewModerationCategory, NewModerationKeyword,
     },
     proxy::{
-        AdminProxyBinding, AdminProxyConfig, AdminProxyConfigPatch, AdminProxyTrafficSnapshot,
-        NewAdminProxyConfig, default_proxy_binding, default_proxy_bindings,
+        default_proxy_binding, default_proxy_bindings, AdminProxyBinding, AdminProxyConfig,
+        AdminProxyConfigPatch, AdminProxyTrafficSnapshot, NewAdminProxyConfig,
     },
     public::{
         AdminAccountContributionRequest, AdminAccountContributionRequestsPage,
@@ -65,8 +59,8 @@ use super::{
         PublicAccessKey, PublicAccountContribution, PublicSponsor, PublicUsageLookupKey,
     },
     routes::{
-        AuthenticatedKey, ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderKiroAuthUpdate,
-        ProviderKiroRoute, codex_auth_access_token_expires_at_ms,
+        codex_auth_access_token_expires_at_ms, AuthenticatedKey, ProviderCodexAuthUpdate,
+        ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute,
     },
     traits::{
         AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
@@ -81,6 +75,11 @@ use super::{
         UsageChartPoint, UsageEventPage, UsageEventQuery, UsageEventTotals, UsageFilterOptions,
         UsageMetricsQuery, UsageMetricsSnapshot, UsageRollupApplyReport, UsageRollupBatch,
     },
+    AdminAccountUsageSummary, AdminKiroModelProfile, AdminModelTokenPrice,
+    UpsertAdminKiroModelProfile, UpsertAdminModelTokenPrice, DEFAULT_AUTH_CACHE_TTL_SECONDS,
+    DEFAULT_CODEX_ACCOUNT_RPM_LIMIT, DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
+    DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY, DEFAULT_CODEX_STATUS_REFRESH_SECONDS,
+    DEFAULT_KIRO_CHANNEL_RPM_LIMIT, KEY_STATUS_ACTIVE,
 };
 use crate::{provider::ProviderType, usage::UsageEvent};
 
@@ -689,6 +688,7 @@ impl AdminKeyStore for EmptyAdminKeyStore {
             request_max_concurrency: key.request_max_concurrency,
             request_min_start_interval_ms: key.request_min_start_interval_ms,
             moderation_enabled: true,
+            moderation_fallback_enabled: false,
             codex_fast_enabled: true,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,

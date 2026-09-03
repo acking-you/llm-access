@@ -132,6 +132,9 @@ pub async fn load_codex_dispatch_runtime_config(
             usage_pre_subtraction_enabled: config.codex_usage_pre_subtraction_enabled,
             usage_pre_subtraction_tokens: config.codex_usage_pre_subtraction_tokens,
             affinity: CodexAffinityRuntimeConfig::from_admin_config(&config),
+            moderation_fallback: super::moderation_fallback::ModerationFallbackConfig::from(
+                &config,
+            ),
         }),
         Err(_) => {
             Err((StatusCode::INTERNAL_SERVER_ERROR, "runtime config store error").into_response())

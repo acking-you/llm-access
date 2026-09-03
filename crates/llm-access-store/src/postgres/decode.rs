@@ -10,9 +10,9 @@ use llm_access_core::store::{
 };
 
 use super::{
+    json::{decode_optional_json, non_negative_i64_to_u64},
     CodexAccountSettings, CodexAdminAccountListRow, KiroAdminAccountListRow, PgRow,
     ProxyEndpointCheckRow,
-    json::{decode_optional_json, non_negative_i64_to_u64},
 };
 use crate::records::{
     CodexAccountRecord, KeyBundle, KeyRecord, KeyRouteConfig, KeyUsageRollup, KiroAccountRecord,
@@ -97,6 +97,9 @@ pub fn decode_runtime_config_row(row: PgRow) -> anyhow::Result<RuntimeConfigReco
         dispatch_cache_max_bytes: row.get(73),
         codex_usage_pre_subtraction_enabled: row.get(74),
         codex_usage_pre_subtraction_tokens: row.get(75),
+        moderation_fallback_base_url: row.get(76),
+        moderation_fallback_api_key: row.get(77),
+        moderation_fallback_model: row.get(78),
     })
 }
 
@@ -139,6 +142,9 @@ fn decode_key_bundle(row: &PgRow) -> anyhow::Result<KeyBundle> {
             request_max_concurrency: row.get(16),
             request_min_start_interval_ms: row.get(17),
             moderation_enabled: row.get_optional_bool("moderation_enabled").unwrap_or(true),
+            moderation_fallback_enabled: row
+                .get_optional_bool("moderation_fallback_enabled")
+                .unwrap_or(false),
             codex_fast_enabled: row.get::<_, Option<bool>>(18).unwrap_or(true),
             codex_responses_lite_enabled: row
                 .get_optional_bool("codex_responses_lite_enabled")
@@ -242,6 +248,7 @@ pub fn admin_key_from_bundle(bundle: &KeyBundle) -> AdminKey {
             .request_min_start_interval_ms
             .and_then(non_negative_i64_to_u64),
         moderation_enabled: bundle.route.moderation_enabled,
+        moderation_fallback_enabled: bundle.route.moderation_fallback_enabled,
         codex_fast_enabled: bundle.route.codex_fast_enabled,
         codex_responses_lite_enabled: bundle.route.codex_responses_lite_enabled,
         codex_full_request_logging_enabled: bundle.route.codex_full_request_logging_enabled,

@@ -37,11 +37,19 @@ use super::{
         build_route_payload, prepare_direct_anthropic_payload, DirectAnthropicPreparedPayload,
     },
     client::anthropic_upstream_client,
+    codex_content_review::{
+        apply_codex_content_reviews, CodexContentGate, CodexContentReviewInput,
+    },
     errors::anthropic_json_error,
     kiro_error::kiro_json_error,
     kiro_model::{kiro_affinity_session_id, resolve_kiro_request_session},
     kiro_protocol::normalized_kiro_messages_path,
     limiter::{kiro_key_limit_response, try_acquire_key_permit},
+    moderation_fallback::{
+        dispatch_moderation_fallback, is_moderation_fallback_hop, ModerationFallbackConfig,
+        ModerationFallbackInput, ModerationFallbackResponseAdapter,
+    },
+    structured_review::{review_failure_status, ReviewSourceIdentity},
     usage_meta::{
         capture_client_request_body_json, capture_error_bytes, capture_error_message,
         capture_upstream_request_body_json, captured_body_json, merge_routing_diagnostics_json,
@@ -52,8 +60,8 @@ use super::{
     MAX_PROVIDER_PROXY_BODY_BYTES,
 };
 use crate::moderation::{
-    enforce_key_moderation, moderation_blocked_message, moderation_text_for_kiro,
-    ModerationDecision, ModerationRequest, MODERATION_PROVIDER_KIRO,
+    moderation_blocked_message, moderation_text_for_kiro, screen_key_moderation, ModerationRequest,
+    MODERATION_PROVIDER_KIRO,
 };
 
 static DIRECT_ANTHROPIC_SCHEDULER: LazyLock<Mutex<SmoothWeightedRoundRobin>> =
@@ -436,21 +444,28 @@ async fn dispatch_anthropic_upstream_routes(
         resolve_kiro_request_session(&replay.headers, preflight.request.metadata.as_ref());
     let source_session_id = resolved_session.conversation_id.clone();
     let moderation_session_id = kiro_affinity_session_id(&resolved_session);
-    if let Some(response) = enforce_direct_anthropic_moderation(
+    usage_meta = match enforce_direct_anthropic_moderation(
         DirectAnthropicModerationInput {
-            moderation_enabled: routes[0].moderation_enabled,
+            route: &routes[0],
             key: &key,
             endpoint: public_path,
             model: &original_model,
+            source_session_id: &source_session_id,
             request_headers: &replay.headers,
             body: &replay.body,
             payload: &preflight.request,
             session_id: moderation_session_id,
         },
         &deps,
-    ) {
-        return AnthropicUpstreamDispatchOutcome::Handled(response);
-    }
+        usage_meta,
+    )
+    .await
+    {
+        DirectAnthropicModerationOutcome::Allow(meta) => *meta,
+        DirectAnthropicModerationOutcome::Handled(response) => {
+            return AnthropicUpstreamDispatchOutcome::Handled(response)
+        },
+    };
     let preflight_stats = direct_anthropic_preflight_stats(&preflight);
     if preflight_stats.normalized() {
         tracing::info!(
@@ -735,34 +750,35 @@ async fn note_direct_channel_failure(
     }
 }
 
-/// Enforce the keyword moderation gate on the direct Anthropic upstream path.
-///
-/// The Anthropic-upstream pool short-circuits `dispatch_kiro_proxy` before its
-/// own moderation check runs, so this path re-applies the same gate through the
-/// shared [`enforce_key_moderation`] flow (see `crate::moderation`). Returns a
-/// rejection response when the session is banned or a keyword fires, else
-/// `None` to continue to upstream dispatch.
+/// Apply the same structured moderation review used by the native Kiro path.
+/// The direct Anthropic pool short-circuits `dispatch_kiro_proxy`, so it must
+/// perform review and the reviewed-rejection fallback before selecting a
+/// direct channel.
 struct DirectAnthropicModerationInput<'a> {
-    moderation_enabled: bool,
+    route: &'a ProviderAnthropicUpstreamRoute,
     key: &'a AuthenticatedKey,
     endpoint: &'a str,
     model: &'a str,
+    source_session_id: &'a str,
     request_headers: &'a HeaderMap,
     body: &'a Bytes,
     payload: &'a llm_access_kiro::anthropic::types::MessagesRequest,
     session_id: Option<&'a str>,
 }
 
-fn enforce_direct_anthropic_moderation(
+enum DirectAnthropicModerationOutcome {
+    Allow(Box<ProviderUsageMetadata>),
+    Handled(axum::response::Response),
+}
+
+async fn enforce_direct_anthropic_moderation(
     input: DirectAnthropicModerationInput<'_>,
     deps: &ProviderDispatchDeps,
-) -> Option<axum::response::Response> {
+    mut usage_meta: ProviderUsageMetadata,
+) -> DirectAnthropicModerationOutcome {
     let client_ip = extract_client_ip_from_headers(input.request_headers);
-    // Route-selected flow:
-    //   authenticated key -> direct Anthropic Kiro route -> per-key switch
-    //                                                   \-> global gate
-    match enforce_key_moderation(
-        input.moderation_enabled,
+    let screening = screen_key_moderation(
+        input.route.moderation_enabled,
         &deps.moderation_gate,
         ModerationRequest {
             provider: MODERATION_PROVIDER_KIRO,
@@ -775,14 +791,113 @@ fn enforce_direct_anthropic_moderation(
             client_ip: &client_ip,
         },
         || moderation_text_for_kiro(input.payload),
-    ) {
-        ModerationDecision::Block {
-            review_id,
-        } => {
-            let message = moderation_blocked_message(&review_id);
-            Some(kiro_json_error(StatusCode::FORBIDDEN, "permission_error", &message))
+    );
+    match apply_codex_content_reviews(
+        [screening],
+        &deps.moderation_gate,
+        input.key,
+        CodexContentReviewInput {
+            client_body: input.body,
+            normalized_body: input.body,
+            source_identity: Some(ReviewSourceIdentity {
+                session_id: input.source_session_id,
+                parent_thread_id: input.source_session_id,
+            }),
+            excluded_codex_account_name: None,
         },
-        ModerationDecision::Allow => None,
+        deps,
+    )
+    .await
+    {
+        CodexContentGate::Allow {
+            diagnostics: Some(diagnostics),
+        } => {
+            merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
+            DirectAnthropicModerationOutcome::Allow(Box::new(usage_meta))
+        },
+        CodexContentGate::Allow {
+            diagnostics: None,
+        } => DirectAnthropicModerationOutcome::Allow(Box::new(usage_meta)),
+        CodexContentGate::Block {
+            review_id,
+            diagnostics,
+            source,
+        } => {
+            if input.key.moderation_fallback_enabled
+                && source.allows_fallback()
+                && !is_moderation_fallback_hop(input.request_headers)
+            {
+                let runtime_config = match deps.admin_config_store.get_admin_runtime_config().await
+                {
+                    Ok(config) => config,
+                    Err(error) => {
+                        let message =
+                            format!("moderation fallback runtime config unavailable: {error}");
+                        return DirectAnthropicModerationOutcome::Handled(kiro_json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "api_error",
+                            &message,
+                        ));
+                    },
+                };
+                let permit = match try_acquire_key_permit(
+                    &deps.request_limiter,
+                    input.key,
+                    input.route.request_max_concurrency,
+                    input.route.request_min_start_interval_ms,
+                ) {
+                    Ok(permit) => permit,
+                    Err(rejection) => {
+                        return DirectAnthropicModerationOutcome::Handled(kiro_key_limit_response(
+                            &rejection,
+                        ))
+                    },
+                };
+                let response = dispatch_moderation_fallback(ModerationFallbackInput {
+                    key: input.key.clone(),
+                    provider_type: ProviderType::Kiro,
+                    endpoint: input.endpoint.to_string(),
+                    query: None,
+                    original_model: Some(input.model.to_string()),
+                    request_headers: input.request_headers.clone(),
+                    client_body: input.body.clone(),
+                    body: input.body.clone(),
+                    response_adapter: ModerationFallbackResponseAdapter::Passthrough,
+                    config: ModerationFallbackConfig::from(&runtime_config),
+                    permit,
+                    usage_meta,
+                    control_store: Arc::clone(&deps.control_store),
+                    review_id,
+                    review_diagnostics: diagnostics.map(|value| value.to_string()),
+                })
+                .await;
+                return DirectAnthropicModerationOutcome::Handled(response);
+            }
+            if let Some(diagnostics) = diagnostics {
+                merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
+            }
+            let message = moderation_blocked_message(&review_id);
+            DirectAnthropicModerationOutcome::Handled(kiro_json_error(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                &message,
+            ))
+        },
+        CodexContentGate::ReviewFailed {
+            review_id,
+            kind,
+            message,
+            diagnostics,
+        } => {
+            let status = review_failure_status(kind);
+            merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
+            let message = format!("moderation review {review_id} failed: {message}");
+            DirectAnthropicModerationOutcome::Handled(kiro_json_error(
+                status,
+                "api_error",
+                &message,
+            ))
+        },
     }
 }
 

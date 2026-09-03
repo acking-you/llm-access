@@ -542,6 +542,7 @@ pub(crate) fn normalize_key_patch(
         request_max_concurrency,
         request_min_start_interval_ms,
         moderation_enabled: request.moderation_enabled,
+        moderation_fallback_enabled: request.moderation_fallback_enabled,
         codex_fast_enabled: request.codex_fast_enabled,
         codex_responses_lite_enabled: request.codex_responses_lite_enabled,
         codex_full_request_logging_enabled: request.codex_full_request_logging_enabled,
@@ -566,7 +567,11 @@ pub(crate) fn normalize_key_patch(
 
 pub(crate) fn normalize_name(raw: &str) -> Result<String, AdminHttpError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() { Err(bad_request("name is required")) } else { Ok(trimmed.to_string()) }
+    if trimmed.is_empty() {
+        Err(bad_request("name is required"))
+    } else {
+        Ok(trimmed.to_string())
+    }
 }
 
 pub(crate) fn normalize_status(raw: &str) -> Result<String, AdminHttpError> {
@@ -598,7 +603,11 @@ pub(crate) fn validate_provider_type(provider_type: &str) -> Result<(), AdminHtt
 
 pub(crate) fn normalize_optional_string(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 pub(crate) fn normalize_optional_string_option(raw: Option<&str>) -> Option<String> {
@@ -633,7 +642,11 @@ pub(crate) fn normalize_account_names(
         .collect::<Result<Vec<_>, _>>()?;
     names.sort();
     names.dedup();
-    if names.is_empty() { Ok(None) } else { Ok(Some(names)) }
+    if names.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(names))
+    }
 }
 
 pub(crate) fn normalize_auto_account_names(values: Vec<String>) -> Option<Vec<String>> {
@@ -644,7 +657,11 @@ pub(crate) fn normalize_auto_account_names(values: Vec<String>) -> Option<Vec<St
         .collect::<Vec<_>>();
     names.sort();
     names.dedup();
-    if names.is_empty() { None } else { Some(names) }
+    if names.is_empty() {
+        None
+    } else {
+        Some(names)
+    }
 }
 
 pub(crate) fn normalize_proxy_mode(raw: &str) -> Result<String, AdminHttpError> {

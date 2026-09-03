@@ -8,21 +8,21 @@ use std::{
 };
 use std::{path::PathBuf, sync::Arc};
 
-use anyhow::{Context, anyhow};
+use anyhow::{anyhow, Context};
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use async_trait::async_trait;
 use llm_access_core::store::{
     AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
     AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
     AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
-    CodexResetCreditStore, ControlStore, DEFAULT_CODEX_CLIENT_VERSION, EmptyAdminAccountGroupStore,
-    EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore, EmptyAdminCodexAccountStore,
-    EmptyAdminConfigStore, EmptyAdminKeyStore, EmptyAdminKiroAccountStore,
-    EmptyAdminKiroModelStore, EmptyAdminModerationStore, EmptyAdminProxyStore,
-    EmptyAdminReviewQueueStore, EmptyCodexResetCreditStore, EmptyProviderRouteStore,
-    EmptyPublicAccessStore, EmptyPublicCommunityStore, EmptyPublicStatusStore,
-    EmptyPublicSubmissionStore, EmptyPublicUsageStore, ProviderRouteStore, PublicAccessStore,
-    PublicCommunityStore, PublicStatusStore, PublicSubmissionStore, PublicUsageStore,
+    CodexResetCreditStore, ControlStore, EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore,
+    EmptyAdminAnthropicUpstreamStore, EmptyAdminCodexAccountStore, EmptyAdminConfigStore,
+    EmptyAdminKeyStore, EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore,
+    EmptyAdminModerationStore, EmptyAdminProxyStore, EmptyAdminReviewQueueStore,
+    EmptyCodexResetCreditStore, EmptyProviderRouteStore, EmptyPublicAccessStore,
+    EmptyPublicCommunityStore, EmptyPublicStatusStore, EmptyPublicSubmissionStore,
+    EmptyPublicUsageStore, ProviderRouteStore, PublicAccessStore, PublicCommunityStore,
+    PublicStatusStore, PublicSubmissionStore, PublicUsageStore, DEFAULT_CODEX_CLIENT_VERSION,
 };
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use llm_access_core::store::{
@@ -38,7 +38,7 @@ use llm_access_store::{
 };
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use tokio::{
-    sync::{Mutex, mpsc, watch},
+    sync::{mpsc, watch, Mutex},
     task::JoinHandle,
     time,
 };
@@ -48,7 +48,7 @@ use crate::rollup_backlog::UsageRollupBacklog;
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use crate::usage_journal::JournalUsageEventSink;
 use crate::{
-    config::{StorageConfig, resolve_request_cache_config},
+    config::{resolve_request_cache_config, StorageConfig},
     geoip::GeoIpResolver,
     kiro_latency::KiroLatencyRanker,
 };
@@ -2335,11 +2335,9 @@ mod tests {
         config.usage_journal_dir = std::path::PathBuf::from("/mnt/llm-access/usage-journal");
 
         let err = super::validate_state_root(&config).expect_err("shared journal must fail");
-        assert!(
-            err.to_string().contains(
-                "usage journal dir `/mnt/llm-access/usage-journal` must stay on local disk"
-            )
-        );
+        assert!(err
+            .to_string()
+            .contains("usage journal dir `/mnt/llm-access/usage-journal` must stay on local disk"));
 
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
@@ -2763,6 +2761,7 @@ mod tests {
             status: "active".to_string(),
             quota_billable_limit: 100,
             billable_tokens_used: 5,
+            moderation_fallback_enabled: false,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             kiro_thinking_guard_enabled: false,
@@ -3016,12 +3015,10 @@ mod tests {
 
         assert_eq!(*rollup_sink.attempts.lock().await, 1);
         assert_eq!(rollup_backlog.sealed_file_count().expect("sealed count"), 0);
-        assert!(
-            rollup_backlog
-                .read_all_pending_batches()
-                .expect("pending batches")
-                .is_empty()
-        );
+        assert!(rollup_backlog
+            .read_all_pending_batches()
+            .expect("pending batches")
+            .is_empty());
         assert!(pending_rollups.delta_for_key("key-runtime").is_none());
     }
 

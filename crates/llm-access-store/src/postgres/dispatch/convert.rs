@@ -111,6 +111,7 @@ pub(crate) fn key_entry_from_bundle(
         resolve_model_group_prefs(&model_group_preference_group_ids, &selected, groups);
     let mut policy = KeyRoutePolicy {
         moderation_enabled: bundle.route.moderation_enabled,
+        moderation_fallback_enabled: bundle.route.moderation_fallback_enabled,
         request_validation_enabled: bundle.route.kiro_request_validation_enabled,
         cache_estimation_enabled: bundle.route.kiro_cache_estimation_enabled,
         zero_cache_debug_enabled: bundle.route.kiro_zero_cache_debug_enabled,
@@ -380,6 +381,7 @@ pub(super) fn authenticated_key_from_entry(key: &KeyDispatchEntry) -> CachedAuth
         codex_responses_lite_enabled: key.codex_responses_lite_enabled,
         codex_full_request_logging_enabled: key.codex_full_request_logging_enabled,
         kiro_thinking_guard_enabled: key.kiro_thinking_guard_enabled,
+        moderation_fallback_enabled: key.policy.moderation_fallback_enabled,
     }
 }
 

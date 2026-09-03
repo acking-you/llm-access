@@ -474,6 +474,7 @@ impl ControlStore for TestStore {
             status: status.to_string(),
             quota_billable_limit: 100,
             billable_tokens_used,
+            moderation_fallback_enabled: false,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             kiro_thinking_guard_enabled: false,
@@ -1116,6 +1117,8 @@ struct CapturedKiroRequest {
 #[derive(Debug, Default)]
 struct CapturedAnthropicUpstream {
     request_count: Mutex<usize>,
+    headers: Mutex<Vec<HeaderMap>>,
+    bodies: Mutex<Vec<serde_json::Value>>,
 }
 
 #[derive(Default)]
@@ -1125,6 +1128,7 @@ struct RecordingControlStore {
     moderation_categories: Mutex<Vec<ModerationCategory>>,
     moderation_records: Mutex<Vec<NewModerationBannedSession>>,
     anthropic_channel_errors: Mutex<Vec<(String, String)>>,
+    moderation_fallback_enabled: AtomicBool,
 }
 
 #[async_trait]
@@ -1148,6 +1152,7 @@ impl ControlStore for RecordingControlStore {
             status: "active".to_string(),
             quota_billable_limit: 1000,
             billable_tokens_used: 0,
+            moderation_fallback_enabled: self.moderation_fallback_enabled.load(Ordering::SeqCst),
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: secret == "codex-logging-secret",
             kiro_thinking_guard_enabled: false,
@@ -1869,6 +1874,7 @@ async fn forced_proxy_route_store_overrides_candidates_and_hydrated_routes() {
         status: "active".to_string(),
         quota_billable_limit: 100,
         billable_tokens_used: 0,
+        moderation_fallback_enabled: false,
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
         kiro_thinking_guard_enabled: false,
@@ -4271,6 +4277,66 @@ async fn fake_codex_responses_json_success(
             .to_string(),
         ))
         .expect("upstream json response")
+}
+
+async fn fake_cursor_responses_json_success(
+    State(captured): State<Arc<CapturedCodexUpstream>>,
+    headers: HeaderMap,
+    request: Request<Body>,
+) -> Response {
+    let path = request.uri().path().to_string();
+    let query = request.uri().query().map(ToString::to_string);
+    let body = to_bytes(request.into_body(), usize::MAX)
+        .await
+        .expect("cursor request body");
+    let body = serde_json::from_slice::<serde_json::Value>(&body).expect("cursor request JSON");
+    captured
+        .requests
+        .lock()
+        .expect("captured requests")
+        .push(CapturedCodexRequest {
+            path,
+            query,
+            authorization: headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(ToString::to_string),
+            accept: headers
+                .get(header::ACCEPT)
+                .and_then(|value| value.to_str().ok())
+                .map(ToString::to_string),
+            user_agent: headers
+                .get(header::USER_AGENT)
+                .and_then(|value| value.to_str().ok())
+                .map(ToString::to_string),
+            conversation_id: None,
+            x_client_request_id: None,
+            session_id: None,
+            x_codex_turn_state: None,
+            body,
+        });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "id": "resp_cursor_fallback",
+                "created_at": 123,
+                "model": "grok-4.6",
+                "output": [{
+                    "id": "item_cursor_fallback",
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "cursor fallback ok"}]
+                }],
+                "usage": {
+                    "input_tokens": 12,
+                    "input_tokens_details": {"cached_tokens": 2},
+                    "output_tokens": 3
+                }
+            })
+            .to_string(),
+        ))
+        .expect("cursor response")
 }
 
 async fn fake_codex_responses_json_success_with_review(
@@ -7256,7 +7322,16 @@ async fn fake_anthropic_messages(
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
-    let _ = headers;
+    captured
+        .headers
+        .lock()
+        .expect("captured anthropic headers")
+        .push(headers);
+    captured
+        .bodies
+        .lock()
+        .expect("captured anthropic bodies")
+        .push(body.clone());
     *captured
         .request_count
         .lock()
@@ -10412,6 +10487,136 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].matched_keyword, "kernel exploitation");
     assert_eq!(records[0].matched_categories, vec!["cyber".to_string()]);
+}
+
+#[tokio::test]
+async fn codex_chat_reviewed_block_uses_cursor_responses_fallback_and_restores_chat_shape() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("codex upstream env lock");
+    let review_captured = Arc::new(CapturedCodexUpstream::default());
+    let review_upstream_base = spawn_codex_test_upstream(
+        review_captured.clone(),
+        post(fake_codex_responses_json_success_with_review),
+    )
+    .await;
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", review_upstream_base);
+    let fallback_captured = Arc::new(CapturedCodexUpstream::default());
+    let fallback_base_url = spawn_codex_test_upstream(
+        fallback_captured.clone(),
+        post(fake_cursor_responses_json_success),
+    )
+    .await;
+
+    let store = Arc::new(RecordingControlStore::default());
+    store
+        .moderation_fallback_enabled
+        .store(true, Ordering::SeqCst);
+    store
+        .moderation_snapshot
+        .lock()
+        .expect("moderation snapshot")
+        .keywords
+        .push(ModerationKeyword {
+            id: 1,
+            keyword: "blocked phrase".to_string(),
+            categories: vec!["test".to_string()],
+            note: None,
+            source: "test".to_string(),
+            created_at_ms: 1,
+        });
+    let gate = crate::moderation::ModerationGate::new(store.clone());
+    gate.reload().await.expect("load moderation gate");
+    let mut state = super::ProviderState::new_with_config_store(
+        store.clone(),
+        Arc::new(StaticRouteStore {
+            codex_route: codex_route_for_account("codex-a", "unused-upstream-token"),
+            kiro_route: static_kiro_route(),
+        }),
+        Arc::new(StaticAdminConfigStore {
+            config: AdminRuntimeConfig {
+                kiro_thinking_guard_codex_key_id: Some("review-key".to_string()),
+                moderation_fallback_base_url: fallback_base_url,
+                moderation_fallback_api_key: "cursor-fallback-secret".to_string(),
+                moderation_fallback_api_key_configured: true,
+                moderation_fallback_model: "grok-4.6".to_string(),
+                ..AdminRuntimeConfig::default()
+            },
+        }),
+    );
+    state.set_moderation_gate(gate);
+    state.set_admin_key_store(Arc::new(StaticReviewAdminKeyStore {
+        key: test_review_admin_key().await,
+    }));
+
+    let response = super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::AUTHORIZATION, "Bearer codex-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "gpt-5.5",
+                    "messages": [{"role": "user", "content": "this has a blocked phrase"}],
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "web_search",
+                            "description": "search",
+                            "parameters": {"type": "object"}
+                        }
+                    }],
+                    "stream": false
+                })
+                .to_string(),
+            ))
+            .expect("chat request"),
+    )
+    .await;
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("chat fallback response");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("chat response JSON");
+    assert_eq!(body["object"], "chat.completion");
+    assert_eq!(body["choices"][0]["message"]["content"], "cursor fallback ok");
+    let fallback_requests = fallback_captured
+        .requests
+        .lock()
+        .expect("fallback requests");
+    assert_eq!(fallback_requests.len(), 1);
+    assert_eq!(fallback_requests[0].path, "/v1/responses");
+    assert_eq!(
+        fallback_requests[0].authorization.as_deref(),
+        Some("Bearer cursor-fallback-secret")
+    );
+    assert_eq!(fallback_requests[0].body["model"], "grok-4.6");
+    assert_eq!(fallback_requests[0].body["stream"], false);
+    assert_eq!(fallback_requests[0].body["tools"][0]["name"], "web_search");
+    drop(fallback_requests);
+    assert_eq!(
+        review_captured
+            .requests
+            .lock()
+            .expect("review requests")
+            .len(),
+        1
+    );
+    let usage_events = store.usage_events.lock().expect("usage events");
+    let fallback_usage = usage_events
+        .iter()
+        .find(|event| event.account_name.as_deref() == Some("moderation-fallback/cursor"))
+        .expect("fallback usage event");
+    assert_eq!(fallback_usage.endpoint, "/v1/chat/completions");
+    assert_eq!(fallback_usage.model.as_deref(), Some("gpt-5.5"));
+    assert_eq!(fallback_usage.mapped_model.as_deref(), Some("grok-4.6"));
+    assert_eq!(fallback_usage.input_uncached_tokens, 10);
+    assert_eq!(fallback_usage.input_cached_tokens, 2);
+    assert_eq!(fallback_usage.output_tokens, 3);
 }
 
 #[tokio::test]
@@ -16136,6 +16341,17 @@ async fn kiro_preferred_anthropic_mode_falls_back_on_unsupported_kiro_model() {
 
 #[tokio::test]
 async fn kiro_preferred_anthropic_mode_keeps_moderation_before_fallback() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("codex upstream env lock");
+    let review_captured = Arc::new(CapturedCodexUpstream::default());
+    let review_upstream_base = spawn_codex_test_upstream(
+        review_captured.clone(),
+        post(fake_codex_responses_json_success_with_review),
+    )
+    .await;
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", review_upstream_base);
+
     let anthropic_captured = Arc::new(CapturedAnthropicUpstream::default());
     let anthropic_base_url = spawn_fake_anthropic_upstream(anthropic_captured.clone()).await;
     let mode = "kiro_before_anthropic";
@@ -16163,8 +16379,20 @@ async fn kiro_preferred_anthropic_mode_keeps_moderation_before_fallback() {
     }
     let gate = crate::moderation::ModerationGate::new(store.clone());
     gate.reload().await.expect("load moderation gate");
-    let mut state = super::ProviderState::new(store, route_store);
+    let mut state = super::ProviderState::new_with_config_store(
+        store,
+        route_store,
+        Arc::new(StaticAdminConfigStore {
+            config: AdminRuntimeConfig {
+                kiro_thinking_guard_codex_key_id: Some("review-key".to_string()),
+                ..AdminRuntimeConfig::default()
+            },
+        }),
+    );
     state.set_moderation_gate(gate);
+    state.set_admin_key_store(Arc::new(StaticReviewAdminKeyStore {
+        key: test_review_admin_key().await,
+    }));
 
     let response = super::provider_entry(
         state.clone(),
@@ -16184,15 +16412,164 @@ async fn kiro_preferred_anthropic_mode_keeps_moderation_before_fallback() {
             .expect("request"),
     )
     .await;
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
 
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let review_requests = review_captured.requests.lock().expect("review requests");
+    assert_eq!(review_requests.len(), 1);
+    assert_eq!(review_requests[0].body["model"], "codex-auto-review");
+    drop(review_requests);
     let anthropic_request_count = anthropic_captured
         .request_count
         .lock()
         .expect("anthropic requests");
     assert_eq!(*anthropic_request_count, 0);
-    assert_eq!(state.request_activity.snapshot(None).rpm, 0);
+    assert_eq!(state.request_activity.snapshot(None).rpm, 1);
     assert_eq!(state.request_activity.snapshot(None).in_flight, 0);
+}
+
+#[tokio::test]
+async fn kiro_reviewed_block_uses_global_cursor_fallback_when_key_enables_it() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("codex upstream env lock");
+    let review_captured = Arc::new(CapturedCodexUpstream::default());
+    let review_upstream_base = spawn_codex_test_upstream(
+        review_captured.clone(),
+        post(fake_codex_responses_json_success_with_review),
+    )
+    .await;
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", review_upstream_base);
+
+    let direct_captured = Arc::new(CapturedAnthropicUpstream::default());
+    let direct_base_url = spawn_fake_anthropic_upstream(direct_captured.clone()).await;
+    let fallback_captured = Arc::new(CapturedAnthropicUpstream::default());
+    let fallback_base_url = spawn_fake_anthropic_upstream(fallback_captured.clone()).await;
+    let route_store = Arc::new(StaticKiroWithAnthropicRouteStore {
+        codex_route: codex_route_for_account("codex-a", "upstream-token"),
+        kiro_route: static_kiro_route(),
+        anthropic_pool_mode: "kiro_before_anthropic".to_string(),
+        anthropic_model_channel_preferences: std::collections::BTreeMap::new(),
+        anthropic_routes: vec![anthropic_upstream_route(direct_base_url, "kiro_before_anthropic")],
+    });
+    let store = Arc::new(RecordingControlStore::default());
+    store
+        .moderation_fallback_enabled
+        .store(true, Ordering::SeqCst);
+    store
+        .moderation_snapshot
+        .lock()
+        .expect("moderation snapshot")
+        .keywords
+        .push(ModerationKeyword {
+            id: 1,
+            keyword: "blocked phrase".to_string(),
+            categories: vec!["test".to_string()],
+            note: None,
+            source: "txt".to_string(),
+            created_at_ms: 1,
+        });
+    let gate = crate::moderation::ModerationGate::new(store.clone());
+    gate.reload().await.expect("load moderation gate");
+    let mut state = super::ProviderState::new_with_config_store(
+        store.clone(),
+        route_store,
+        Arc::new(StaticAdminConfigStore {
+            config: AdminRuntimeConfig {
+                kiro_thinking_guard_codex_key_id: Some("review-key".to_string()),
+                moderation_fallback_base_url: fallback_base_url,
+                moderation_fallback_api_key: "cursor-fallback-secret".to_string(),
+                moderation_fallback_api_key_configured: true,
+                moderation_fallback_model: "grok-4.6".to_string(),
+                ..AdminRuntimeConfig::default()
+            },
+        }),
+    );
+    state.set_moderation_gate(gate);
+    state.set_admin_key_store(Arc::new(StaticReviewAdminKeyStore {
+        key: test_review_admin_key().await,
+    }));
+
+    let response = super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header("x-api-key", "valid-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{
+                    "model": "claude-fable-5",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "this has a blocked phrase"}],
+                    "tools": [{"name": "web_search", "description": "search", "input_schema": {"type": "object"}}],
+                    "stream": false
+                }"#,
+            ))
+            .expect("request"),
+    )
+    .await;
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("fallback response body");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("fallback response JSON");
+    assert_eq!(body["model"], "grok-4.6");
+    assert_eq!(
+        *direct_captured
+            .request_count
+            .lock()
+            .expect("direct request count"),
+        0
+    );
+    assert_eq!(
+        *fallback_captured
+            .request_count
+            .lock()
+            .expect("fallback request count"),
+        1
+    );
+    let fallback_headers = fallback_captured.headers.lock().expect("fallback headers");
+    assert_eq!(
+        fallback_headers[0]
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer cursor-fallback-secret")
+    );
+    assert_eq!(
+        fallback_headers[0]
+            .get("x-llm-access-moderation-fallback")
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    drop(fallback_headers);
+    let fallback_bodies = fallback_captured.bodies.lock().expect("fallback bodies");
+    assert_eq!(fallback_bodies[0]["model"], "grok-4.6");
+    assert_eq!(fallback_bodies[0]["tools"][0]["name"], "web_search");
+    drop(fallback_bodies);
+    assert_eq!(
+        review_captured
+            .requests
+            .lock()
+            .expect("review requests")
+            .len(),
+        1
+    );
+
+    let usage_events = store.usage_events.lock().expect("usage events");
+    let fallback_usage = usage_events
+        .iter()
+        .find(|event| event.account_name.as_deref() == Some("moderation-fallback/cursor"))
+        .expect("fallback usage event");
+    assert_eq!(fallback_usage.model.as_deref(), Some("claude-fable-5"));
+    assert_eq!(fallback_usage.mapped_model.as_deref(), Some("grok-4.6"));
+    assert_eq!(fallback_usage.input_uncached_tokens, 3);
+    assert_eq!(fallback_usage.output_tokens, 2);
+    assert!(!fallback_usage.usage_missing);
+    assert!(fallback_usage.client_request_body_json.is_some());
+    assert!(fallback_usage.upstream_request_body_json.is_some());
 }
 
 #[tokio::test]
@@ -18154,6 +18531,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         status: "active".to_string(),
         quota_billable_limit: 1_000,
         billable_tokens_used: 0,
+        moderation_fallback_enabled: false,
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
         kiro_thinking_guard_enabled: false,
@@ -18248,6 +18626,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         status: "active".to_string(),
         quota_billable_limit: 1_000,
         billable_tokens_used: 0,
+        moderation_fallback_enabled: false,
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
         kiro_thinking_guard_enabled: false,
@@ -18350,6 +18729,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         status: "active".to_string(),
         quota_billable_limit: 1_000,
         billable_tokens_used: 0,
+        moderation_fallback_enabled: false,
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
         kiro_thinking_guard_enabled: false,

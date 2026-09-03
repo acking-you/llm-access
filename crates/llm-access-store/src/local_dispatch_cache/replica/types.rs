@@ -175,6 +175,7 @@ impl KeyDispatchEntry {
             codex_responses_lite_enabled: self.codex_responses_lite_enabled,
             codex_full_request_logging_enabled: self.codex_full_request_logging_enabled,
             kiro_thinking_guard_enabled: self.kiro_thinking_guard_enabled,
+            moderation_fallback_enabled: self.policy.moderation_fallback_enabled,
         }
     }
 
@@ -195,6 +196,8 @@ pub struct KeyRoutePolicy {
     pub stream_idle_timeout_ms: u64,
     /// Moderation enabled.
     pub moderation_enabled: bool,
+    /// Reviewed moderation fallback enabled.
+    pub moderation_fallback_enabled: bool,
     /// Request validation.
     pub request_validation_enabled: bool,
     /// Cache estimation.
@@ -273,6 +276,7 @@ impl Default for KeyRoutePolicy {
             upstream_headers_timeout_ms: DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS,
             stream_idle_timeout_ms: DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS,
             moderation_enabled: true,
+            moderation_fallback_enabled: false,
             request_validation_enabled: true,
             cache_estimation_enabled: true,
             zero_cache_debug_enabled: false,

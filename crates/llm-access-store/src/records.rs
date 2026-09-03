@@ -69,6 +69,8 @@ pub struct KeyRouteConfig {
     pub request_min_start_interval_ms: Option<i64>,
     /// Whether keyword moderation blocks requests for this key.
     pub moderation_enabled: bool,
+    /// Whether an AI-reviewed moderation rejection uses the global fallback.
+    pub moderation_fallback_enabled: bool,
     /// Whether Codex fast/priority requests are enabled for this key.
     pub codex_fast_enabled: bool,
     /// Whether model profiles may activate Responses Lite for this key.
@@ -293,6 +295,15 @@ pub struct RuntimeConfigRecord {
     /// Dedicated Codex key id for Kiro thinking-guard review.
     #[serde(default)]
     pub kiro_thinking_guard_codex_key_id: Option<String>,
+    /// Cursor-compatible service origin used after a reviewed moderation block.
+    #[serde(default = "core_store::default_moderation_fallback_base_url")]
+    pub moderation_fallback_base_url: String,
+    /// API key sent only to the moderation fallback service.
+    #[serde(default)]
+    pub moderation_fallback_api_key: String,
+    /// Model sent to the moderation fallback service.
+    #[serde(default = "core_store::default_moderation_fallback_model")]
+    pub moderation_fallback_model: String,
     /// Classified Kiro thinking-guard phrases as JSON.
     #[serde(default = "default_kiro_thinking_guard_keywords_json")]
     pub kiro_thinking_guard_keywords_json: String,
@@ -587,6 +598,9 @@ impl Default for RuntimeConfigRecord {
             kiro_cache_snapshot_max_anchor_entries:
                 default_kiro_cache_snapshot_max_anchor_entries_i64(),
             kiro_thinking_guard_codex_key_id: None,
+            moderation_fallback_base_url: core_store::default_moderation_fallback_base_url(),
+            moderation_fallback_api_key: String::new(),
+            moderation_fallback_model: core_store::default_moderation_fallback_model(),
             kiro_thinking_guard_keywords_json: default_kiro_thinking_guard_keywords_json(),
             kiro_thinking_guard_timeout_ms: default_kiro_thinking_guard_timeout_ms_i64(),
             kiro_thinking_guard_identity_response_zh:
@@ -686,6 +700,10 @@ impl RuntimeConfigRecord {
             kiro_cache_snapshot_max_anchor_entries: self.kiro_cache_snapshot_max_anchor_entries
                 as u64,
             kiro_thinking_guard_codex_key_id: self.kiro_thinking_guard_codex_key_id.clone(),
+            moderation_fallback_base_url: self.moderation_fallback_base_url.clone(),
+            moderation_fallback_api_key: self.moderation_fallback_api_key.clone(),
+            moderation_fallback_api_key_configured: !self.moderation_fallback_api_key.is_empty(),
+            moderation_fallback_model: self.moderation_fallback_model.clone(),
             kiro_thinking_guard_keywords: serde_json::from_str(
                 &self.kiro_thinking_guard_keywords_json,
             )
@@ -793,6 +811,9 @@ impl RuntimeConfigRecord {
         self.kiro_cache_snapshot_max_anchor_entries =
             config.kiro_cache_snapshot_max_anchor_entries as i64;
         self.kiro_thinking_guard_codex_key_id = config.kiro_thinking_guard_codex_key_id.clone();
+        self.moderation_fallback_base_url = config.moderation_fallback_base_url.clone();
+        self.moderation_fallback_api_key = config.moderation_fallback_api_key.clone();
+        self.moderation_fallback_model = config.moderation_fallback_model.clone();
         self.kiro_thinking_guard_keywords_json =
             serde_json::to_string(&config.kiro_thinking_guard_keywords)
                 .expect("Kiro thinking-guard keywords should serialize");

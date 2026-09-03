@@ -83,6 +83,10 @@ pub struct AdminKey {
     /// Whether keyword moderation blocks requests for this key.
     #[serde(default = "default_true")]
     pub moderation_enabled: bool,
+    /// Whether an AI-reviewed moderation rejection falls back to the global
+    /// Cursor-compatible target.
+    #[serde(default)]
+    pub moderation_fallback_enabled: bool,
     /// Whether Codex fast/priority requests are allowed for this key.
     pub codex_fast_enabled: bool,
     /// Whether model profiles may activate Responses Lite for this key.
@@ -418,6 +422,8 @@ pub struct AdminKeyPatch {
     pub request_min_start_interval_ms: Option<Option<u64>>,
     /// New per-key moderation gate toggle.
     pub moderation_enabled: Option<bool>,
+    /// New AI-reviewed moderation fallback toggle.
+    pub moderation_fallback_enabled: Option<bool>,
     /// New Codex fast toggle.
     pub codex_fast_enabled: Option<bool>,
     /// New Codex Responses Lite toggle.
@@ -498,6 +504,7 @@ mod tests {
             request_max_concurrency: None,
             request_min_start_interval_ms: None,
             moderation_enabled: true,
+            moderation_fallback_enabled: false,
             codex_fast_enabled: true,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,

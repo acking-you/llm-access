@@ -14,7 +14,10 @@ use axum::{
 };
 use futures_util::StreamExt;
 use llm_access_codex::request::external_origin;
-use llm_access_core::store::{AuthenticatedKey, ProviderKiroRoute, ProviderRouteStore};
+use llm_access_core::{
+    provider::ProviderType,
+    store::{AuthenticatedKey, ProviderKiroRoute, ProviderRouteStore},
+};
 use llm_access_kiro::{
     anthropic::{
         converter::{
@@ -41,6 +44,9 @@ use super::{
         maybe_dispatch_anthropic_upstream_pool, AnthropicUpstreamDispatchOutcome,
     },
     client::provider_client,
+    codex_content_review::{
+        apply_codex_content_reviews, CodexContentGate, CodexContentReviewInput,
+    },
     errors::{
         anthropic_json_error_body, kiro_chunk_contains_content_length_exceeded,
         kiro_proactive_compact_message, kiro_proactive_compact_response,
@@ -78,8 +84,13 @@ use super::{
         record_kiro_usage, record_kiro_websearch_usage,
     },
     limiter::{kiro_key_limit_response, try_acquire_key_permit},
+    moderation_fallback::{
+        dispatch_moderation_fallback, is_moderation_fallback_hop, ModerationFallbackConfig,
+        ModerationFallbackInput, ModerationFallbackResponseAdapter,
+    },
     route_selection::{hydrate_kiro_route_for_dispatch, select_kiro_route_with_account_permit},
     stream_guards::{non_stream_kiro_response, stream_kiro_upstream_response},
+    structured_review::{review_failure_status, ReviewSourceIdentity},
     usage_meta::{
         capture_client_request_body_json, capture_error_body, capture_error_bytes,
         capture_error_message, capture_upstream_request_body_json, merge_routing_diagnostics_json,
@@ -96,8 +107,8 @@ use super::{
 use crate::{
     kiro_refresh,
     moderation::{
-        enforce_key_moderation, moderation_blocked_message, moderation_text_for_kiro,
-        ModerationDecision, ModerationRequest, MODERATION_PROVIDER_KIRO,
+        moderation_blocked_message, moderation_text_for_kiro, screen_key_moderation,
+        ModerationRequest, MODERATION_PROVIDER_KIRO,
     },
 };
 
@@ -107,6 +118,82 @@ const KIRO_FIRST_EVENT_IDLE_MAX_RETRIES: usize = 1;
 enum PreparedKiroMessagesResponse {
     Stream(KiroPeekedStream),
     NonStream(reqwest::Response),
+}
+
+struct KiroReviewFallbackInput<'a> {
+    key: &'a AuthenticatedKey,
+    route: &'a ProviderKiroRoute,
+    endpoint: &'a str,
+    query: Option<&'a str>,
+    headers: &'a HeaderMap,
+    body: &'a Bytes,
+    original_model: &'a str,
+    review_id: &'a str,
+    review_diagnostics: Option<&'a serde_json::Value>,
+    fallback_config: ModerationFallbackConfig,
+    usage_meta: ProviderUsageMetadata,
+    deps: &'a ProviderDispatchDeps,
+}
+
+async fn dispatch_kiro_review_fallback(input: KiroReviewFallbackInput<'_>) -> Response {
+    let KiroReviewFallbackInput {
+        key,
+        route,
+        endpoint,
+        query,
+        headers,
+        body,
+        original_model,
+        review_id,
+        review_diagnostics,
+        fallback_config,
+        mut usage_meta,
+        deps,
+    } = input;
+    let permit = match try_acquire_key_permit(
+        &deps.request_limiter,
+        key,
+        route.request_max_concurrency,
+        route.request_min_start_interval_ms,
+    ) {
+        Ok(permit) => permit,
+        Err(rejection) => {
+            let response = kiro_key_limit_response(&rejection);
+            capture_client_request_body_json(&mut usage_meta, body);
+            capture_error_message(&mut usage_meta, "Kiro key request limit reached");
+            usage_meta.capture_error_class("key_concurrency");
+            record_kiro_preflight_failure(KiroPreflightFailureRecord {
+                control_store: deps.control_store.as_ref(),
+                key,
+                route,
+                endpoint,
+                model: original_model,
+                status: StatusCode::TOO_MANY_REQUESTS,
+                meta: &mut usage_meta,
+                cache_simulator: deps.kiro_cache_simulator.as_ref(),
+            })
+            .await;
+            return response;
+        },
+    };
+    dispatch_moderation_fallback(ModerationFallbackInput {
+        key: key.clone(),
+        provider_type: ProviderType::Kiro,
+        endpoint: endpoint.to_string(),
+        query: query.map(ToString::to_string),
+        original_model: Some(original_model.to_string()),
+        request_headers: headers.clone(),
+        client_body: body.clone(),
+        body: body.clone(),
+        response_adapter: ModerationFallbackResponseAdapter::Passthrough,
+        config: fallback_config,
+        permit,
+        usage_meta,
+        control_store: Arc::clone(&deps.control_store),
+        review_id: review_id.to_string(),
+        review_diagnostics: review_diagnostics.map(ToString::to_string),
+    })
+    .await
 }
 
 #[derive(Debug)]
@@ -370,15 +457,13 @@ pub async fn dispatch_kiro_proxy(
         moderation_gate,
         kiro_model_registry,
     } = deps;
-    let account_attempt_limit = match admin_config_store.get_admin_runtime_config().await {
+    let runtime_config = match admin_config_store.get_admin_runtime_config().await {
         Ok(config) => {
             kiro_refresh::configure_refresh_concurrency(
                 config.kiro_auth_refresh_max_concurrency,
                 config.kiro_auth_refresh_per_proxy_max_concurrency,
             );
-            usize::try_from(config.account_failure_retry_limit)
-                .unwrap_or(usize::MAX)
-                .max(1)
+            config
         },
         Err(_) => {
             return kiro_json_error(
@@ -388,6 +473,9 @@ pub async fn dispatch_kiro_proxy(
             )
         },
     };
+    let account_attempt_limit = usize::try_from(runtime_config.account_failure_retry_limit)
+        .unwrap_or(usize::MAX)
+        .max(1);
     let mut usage_meta = ProviderUsageMetadata::from_request_parts(
         request.method(),
         request.uri(),
@@ -450,6 +538,7 @@ pub async fn dispatch_kiro_proxy(
     let request_uri = request.uri().clone();
     let request_version = request.version();
     let request_headers = request.headers().clone();
+    let moderation_fallback_hop = is_moderation_fallback_hop(&request_headers);
     let body_read_started = Instant::now();
     let body = match to_bytes(request.into_body(), MAX_PROVIDER_PROXY_BODY_BYTES).await {
         Ok(body) => body,
@@ -551,9 +640,7 @@ pub async fn dispatch_kiro_proxy(
     //                                \-> global keyword/session gate
     // The switch stays on the route; the global gate keeps only keyword/session
     // snapshot state.
-    if let ModerationDecision::Block {
-        review_id,
-    } = enforce_key_moderation(
+    let moderation_screening = screen_key_moderation(
         routes[0].moderation_enabled,
         &moderation_gate,
         ModerationRequest {
@@ -567,9 +654,100 @@ pub async fn dispatch_kiro_proxy(
             client_ip: &usage_meta.client_ip,
         },
         || moderation_text_for_kiro(&payload),
-    ) {
-        let message = moderation_blocked_message(&review_id);
-        return kiro_json_error(StatusCode::FORBIDDEN, "permission_error", &message);
+    );
+    match apply_codex_content_reviews(
+        [moderation_screening],
+        &moderation_gate,
+        &key,
+        CodexContentReviewInput {
+            client_body: &body,
+            normalized_body: &body,
+            source_identity: Some(ReviewSourceIdentity {
+                session_id: &moderation_session_id,
+                parent_thread_id: &moderation_session_id,
+            }),
+            excluded_codex_account_name: None,
+        },
+        &guard_deps,
+    )
+    .await
+    {
+        CodexContentGate::Allow {
+            diagnostics: Some(diagnostics),
+        } => merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string()),
+        CodexContentGate::Allow {
+            diagnostics: None,
+        } => {},
+        CodexContentGate::Block {
+            review_id,
+            diagnostics,
+            source,
+        } => {
+            if key.moderation_fallback_enabled
+                && source.allows_fallback()
+                && !moderation_fallback_hop
+            {
+                return dispatch_kiro_review_fallback(KiroReviewFallbackInput {
+                    key: &key,
+                    route: &routes[0],
+                    endpoint: public_path,
+                    query: request_uri.query(),
+                    headers: &request_headers,
+                    body: &body,
+                    original_model: &requested_model,
+                    review_id: &review_id,
+                    review_diagnostics: diagnostics.as_ref(),
+                    fallback_config: ModerationFallbackConfig::from(&runtime_config),
+                    usage_meta,
+                    deps: &guard_deps,
+                })
+                .await;
+            }
+            if let Some(diagnostics) = diagnostics.as_ref() {
+                merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
+            }
+            let message = moderation_blocked_message(&review_id);
+            capture_client_request_body_json(&mut usage_meta, &body);
+            capture_error_message(&mut usage_meta, &message);
+            usage_meta.mark_session_blocked();
+            record_kiro_preflight_failure(KiroPreflightFailureRecord {
+                control_store: control_store.as_ref(),
+                key: &key,
+                route: &routes[0],
+                endpoint: public_path,
+                model: &requested_model,
+                status: StatusCode::FORBIDDEN,
+                meta: &mut usage_meta,
+                cache_simulator: kiro_cache_simulator.as_ref(),
+            })
+            .await;
+            return kiro_json_error(StatusCode::FORBIDDEN, "permission_error", &message);
+        },
+        CodexContentGate::ReviewFailed {
+            review_id,
+            kind,
+            message,
+            diagnostics,
+        } => {
+            let status = review_failure_status(kind);
+            merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
+            let message = format!("moderation review {review_id} failed: {message}");
+            capture_client_request_body_json(&mut usage_meta, &body);
+            capture_error_message(&mut usage_meta, &message);
+            usage_meta.capture_error_class(kind);
+            record_kiro_preflight_failure(KiroPreflightFailureRecord {
+                control_store: control_store.as_ref(),
+                key: &key,
+                route: &routes[0],
+                endpoint: public_path,
+                model: &requested_model,
+                status,
+                meta: &mut usage_meta,
+                cache_simulator: kiro_cache_simulator.as_ref(),
+            })
+            .await;
+            return kiro_json_error(status, "api_error", &message);
+        },
     }
     if routes[0].remote_media_resolution_enabled {
         if let Err(err) = resolve_kiro_remote_media_sources(&mut payload).await {

@@ -9,17 +9,17 @@ use std::{
 };
 
 use axum::{
-    Router,
-    body::{Body, Bytes, to_bytes},
+    body::{to_bytes, Body, Bytes},
     extract::{Request, State},
     http::{HeaderMap, Method},
-    middleware::{Next, from_fn_with_state},
+    middleware::{from_fn_with_state, Next},
     response::{IntoResponse, Response},
+    Router,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use llm_access::{
     moderation::{
-        ModerationDecision, ModerationRequest, enforce_key_moderation, moderation_blocked_message,
+        enforce_key_moderation, moderation_blocked_message, ModerationDecision, ModerationRequest,
     },
     provider::LimitRejection,
 };
@@ -38,10 +38,10 @@ use llm_access_cursor_protocol::{
     registry::Registry,
 };
 use llm_access_support::provider_auth::{
-    ProviderAccessRequirement, ProviderAuthError, presented_secret,
+    presented_secret, ProviderAccessRequirement, ProviderAuthError,
 };
 
-use crate::{AppState, account_pool::SharedCursorAccountPool, error::CursorGatewayError};
+use crate::{account_pool::SharedCursorAccountPool, error::CursorGatewayError, AppState};
 
 const REQUEST_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -437,6 +437,7 @@ mod tests {
             status: "active".into(),
             quota_billable_limit: 100,
             billable_tokens_used: 0,
+            moderation_fallback_enabled: false,
             codex_responses_lite_enabled: false,
             codex_full_request_logging_enabled: false,
             kiro_thinking_guard_enabled: false,

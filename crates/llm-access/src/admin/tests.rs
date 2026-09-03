@@ -210,6 +210,7 @@ fn empty_key_patch_request() -> PatchLlmGatewayKeyRequest {
         request_max_concurrency_unlimited: false,
         request_min_start_interval_ms_unlimited: false,
         moderation_enabled: None,
+        moderation_fallback_enabled: None,
         codex_fast_enabled: None,
         codex_responses_lite_enabled: None,
         codex_full_request_logging_enabled: None,
@@ -264,6 +265,7 @@ fn sample_kiro_key(policy_override_json: Option<String>) -> core_store::AdminKey
         request_max_concurrency: None,
         request_min_start_interval_ms: None,
         moderation_enabled: true,
+        moderation_fallback_enabled: false,
         codex_fast_enabled: true,
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
@@ -537,6 +539,16 @@ fn normalize_key_patch_accepts_moderation_toggle() {
     let patch = normalize_key_patch(request).expect("moderation toggle");
 
     assert_eq!(patch.moderation_enabled, Some(false));
+}
+
+#[test]
+fn normalize_key_patch_accepts_moderation_fallback_toggle() {
+    let mut request = empty_key_patch_request();
+    request.moderation_fallback_enabled = Some(true);
+
+    let patch = normalize_key_patch(request).expect("moderation fallback toggle");
+
+    assert_eq!(patch.moderation_fallback_enabled, Some(true));
 }
 
 #[test]
@@ -895,6 +907,38 @@ fn runtime_config_update_accepts_codex_affinity_settings() {
     assert_eq!(updated.codex_fallback_affinity_ttl_seconds, 900);
     assert_eq!(updated.codex_fallback_affinity_prefix_bytes, 2_048);
     assert_eq!(updated.codex_fallback_affinity_min_body_bytes, 64);
+}
+
+#[test]
+fn runtime_config_update_accepts_moderation_fallback_target_and_secret() {
+    let updated =
+        apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
+            moderation_fallback_base_url: Some(" http://127.0.0.1:19090/ ".to_string()),
+            moderation_fallback_api_key: Some(" cursor-secret ".to_string()),
+            moderation_fallback_model: Some(" grok-4.6 ".to_string()),
+            ..UpdateAdminRuntimeConfig::default()
+        })
+        .expect("moderation fallback config should be valid");
+
+    assert_eq!(updated.moderation_fallback_base_url, "http://127.0.0.1:19090");
+    assert_eq!(updated.moderation_fallback_api_key, "cursor-secret");
+    assert!(updated.moderation_fallback_api_key_configured);
+    assert_eq!(updated.moderation_fallback_model, "grok-4.6");
+}
+
+#[test]
+fn runtime_config_update_rejects_moderation_fallback_url_with_path() {
+    let error =
+        apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
+            moderation_fallback_base_url: Some("http://127.0.0.1:19090/v1".to_string()),
+            ..UpdateAdminRuntimeConfig::default()
+        })
+        .expect_err("fallback URL must be an origin");
+
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert!(error
+        .message
+        .contains("without credentials, path, query, or fragment"));
 }
 
 #[test]
@@ -1816,6 +1860,7 @@ fn validate_model_channel_preferences_accepts_known_channel() {
 fn normalize_kiro_key_patch_preserves_shared_moderation_toggle() {
     let patch = normalize_kiro_key_patch(PatchLlmGatewayKeyRequest {
         moderation_enabled: Some(false),
+        moderation_fallback_enabled: Some(true),
         codex_fast_enabled: Some(true),
         codex_responses_lite_enabled: Some(false),
         codex_full_request_logging_enabled: Some(true),
@@ -1824,6 +1869,7 @@ fn normalize_kiro_key_patch_preserves_shared_moderation_toggle() {
     .expect("kiro key patch should normalize");
 
     assert_eq!(patch.moderation_enabled, Some(false));
+    assert_eq!(patch.moderation_fallback_enabled, Some(true));
     assert_eq!(patch.codex_fast_enabled, None);
     assert_eq!(patch.codex_responses_lite_enabled, None);
     assert_eq!(patch.codex_full_request_logging_enabled, None);

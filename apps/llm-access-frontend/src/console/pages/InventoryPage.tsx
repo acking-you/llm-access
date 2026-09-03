@@ -429,6 +429,7 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
       request_max_concurrency_unlimited: row.request_max_concurrency === null,
       request_min_start_interval_ms_unlimited: row.request_min_start_interval_ms === null,
       moderation_enabled: row.moderation_enabled ?? false,
+      moderation_fallback_enabled: row.moderation_fallback_enabled ?? false,
       codex_fast_enabled: row.codex_fast_enabled ?? false,
       codex_responses_lite_enabled: row.codex_responses_lite_enabled ?? false,
       codex_full_request_logging_enabled: row.codex_full_request_logging_enabled ?? false,
