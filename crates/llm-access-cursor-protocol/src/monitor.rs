@@ -483,14 +483,22 @@ impl MonitorHandle {
     /// Record the first response frame observed by the downstream body.
     pub fn first_downstream_frame(&self, request_id: impl AsRef<str>) {
         self.update_active(request_id.as_ref(), |request| {
-            if request.request_metadata.timing.first_sse_write_ms.is_none() {
-                request.request_metadata.timing.first_sse_write_ms = Some(
-                    request
-                        .started_instant
-                        .elapsed()
-                        .as_millis()
-                        .min(i64::MAX as u128) as i64,
-                );
+            if !request
+                .request_metadata
+                .phase_ms
+                .contains_key("response_first_write")
+            {
+                request
+                    .request_metadata
+                    .timing
+                    .first_sse_write_ms
+                    .get_or_insert_with(|| {
+                        request
+                            .started_instant
+                            .elapsed()
+                            .as_millis()
+                            .min(i64::MAX as u128) as i64
+                    });
                 mark_phase(request, "response_first_write");
             }
         });
@@ -767,6 +775,7 @@ impl MonitorHandle {
                     .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
                     .and_then(|body| {
                         body.get("type")
+                            .or_else(|| body.get("object"))
                             .and_then(serde_json::Value::as_str)
                             .map(str::to_string)
                     })
@@ -1094,5 +1103,37 @@ mod tests {
                 .is_some_and(|body| body.contains("response.output_text.delta"))
         );
         assert!(!completed.response_body_truncated);
+    }
+
+    #[test]
+    fn downstream_first_write_phase_survives_earlier_provider_progress() {
+        let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+        monitor.request_started("req", None, EndpointKind::Responses);
+        monitor.stream_progress("req", 10, 1, Some(2), Some(3));
+        monitor.first_downstream_frame("req");
+        monitor.request_completed("req", 200, Some(2), Some(3));
+
+        let completed = completions.try_recv().expect("terminal event");
+        assert!(
+            completed
+                .request_metadata
+                .phase_ms
+                .contains_key("response_first_write")
+        );
+    }
+
+    #[test]
+    fn one_shot_responses_object_is_retained_as_terminal_type() {
+        let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+        monitor.request_started("req", None, EndpointKind::Responses);
+        monitor.update_active("req", |request| {
+            request.request_metadata.full_request_logging_enabled = true;
+            request.response_body = Some(Vec::new());
+        });
+        monitor.response_body_chunk("req", br#"{"object":"response","status":"completed"}"#);
+        monitor.request_completed("req", 200, Some(2), Some(3));
+
+        let completed = completions.try_recv().expect("terminal event");
+        assert_eq!(completed.final_event_type.as_deref(), Some("response"));
     }
 }
