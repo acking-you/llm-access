@@ -1,4 +1,4 @@
-//! Disk-backed control-rollup backlog for the API process.
+//! Disk-backed control-rollup backlog shared by usage-producing processes.
 
 use std::{
     fs,
@@ -6,31 +6,32 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use llm_access_core::store::UsageRollupBatch;
 use llm_usage_journal::{
-    recover_orphan_active_rollup_files, rollup::parse_rollup_sequence_from_file_name,
-    JournalConfig, RollupJournalReader, RollupJournalWriter,
+    JournalConfig, RollupJournalReader, RollupJournalWriter, recover_orphan_active_rollup_files,
+    rollup::parse_rollup_sequence_from_file_name,
 };
 
 use crate::usage_journal::journal_config_from_runtime;
 
 /// Durable backlog rooted under the usage journal directory.
 #[derive(Debug)]
-pub(crate) struct UsageRollupBacklog {
+pub struct UsageRollupBacklog {
     config: JournalConfig,
     writer: Option<RollupJournalWriter>,
 }
 
 /// One claimed rollup backlog file currently being applied.
 #[derive(Debug)]
-pub(crate) struct ClaimedRollupBacklogFile {
+pub struct ClaimedRollupBacklogFile {
     path: PathBuf,
     sealed_path: PathBuf,
 }
 
 /// Result of scanning durable control-rollup backlog files.
 #[derive(Debug, Clone, Default)]
+#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled", test))]
 pub(crate) struct UsageRollupBacklogLoadReport {
     pub(crate) sealed_file_count: usize,
     pub(crate) loaded_file_count: usize,
@@ -41,14 +42,14 @@ pub(crate) struct UsageRollupBacklogLoadReport {
 
 impl ClaimedRollupBacklogFile {
     /// Current consuming path.
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 }
 
 impl UsageRollupBacklog {
     /// Open the disk backlog and restore any abandoned claims.
-    pub(crate) fn open(
+    pub fn open(
         usage_journal_dir: PathBuf,
         runtime_config: &llm_access_core::store::AdminRuntimeConfig,
     ) -> anyhow::Result<Self> {
@@ -98,7 +99,7 @@ impl UsageRollupBacklog {
 
     /// Append batches and immediately seal them so the replay path only scans
     /// immutable files.
-    pub(crate) fn append_batches(&mut self, batches: &[UsageRollupBatch]) -> anyhow::Result<()> {
+    pub fn append_batches(&mut self, batches: &[UsageRollupBatch]) -> anyhow::Result<()> {
         if batches.is_empty() {
             return Ok(());
         }
@@ -114,6 +115,7 @@ impl UsageRollupBacklog {
 
     /// Stream pending batches from sealed files one file at a time. Unreadable
     /// files are quarantined so one corrupt backlog cannot block startup.
+    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled", test))]
     pub(crate) fn for_each_pending_batch(
         &self,
         mut on_batch: impl FnMut(&UsageRollupBatch) -> anyhow::Result<()>,
@@ -161,7 +163,7 @@ impl UsageRollupBacklog {
     }
 
     /// Claim the oldest sealed backlog file for application.
-    pub(crate) fn claim_next(&self) -> anyhow::Result<Option<ClaimedRollupBacklogFile>> {
+    pub fn claim_next(&self) -> anyhow::Result<Option<ClaimedRollupBacklogFile>> {
         let Some(sealed_path) = self.pending_sealed_paths()?.into_iter().next() else {
             return Ok(None);
         };
@@ -188,7 +190,7 @@ impl UsageRollupBacklog {
     }
 
     /// Read batches from a claimed backlog file.
-    pub(crate) fn read_claim(
+    pub fn read_claim(
         &self,
         claim: &ClaimedRollupBacklogFile,
     ) -> anyhow::Result<Vec<UsageRollupBatch>> {
@@ -196,14 +198,14 @@ impl UsageRollupBacklog {
     }
 
     /// Mark a claim as applied by deleting its consuming file.
-    pub(crate) fn complete_claim(&self, claim: ClaimedRollupBacklogFile) -> anyhow::Result<()> {
+    pub fn complete_claim(&self, claim: ClaimedRollupBacklogFile) -> anyhow::Result<()> {
         fs::remove_file(&claim.path).with_context(|| {
             format!("failed to delete applied rollup backlog `{}`", claim.path.display())
         })
     }
 
     /// Return a failed claim to the sealed queue.
-    pub(crate) fn restore_claim(&self, claim: ClaimedRollupBacklogFile) -> anyhow::Result<()> {
+    pub fn restore_claim(&self, claim: ClaimedRollupBacklogFile) -> anyhow::Result<()> {
         if claim.sealed_path.exists() {
             return Err(anyhow!(
                 "cannot restore rollup backlog claim `{}` because sealed target `{}` exists",
@@ -227,10 +229,7 @@ impl UsageRollupBacklog {
     }
 
     /// Move an unreadable claimed file out of the replay queue.
-    pub(crate) fn quarantine_claim(
-        &self,
-        claim: ClaimedRollupBacklogFile,
-    ) -> anyhow::Result<PathBuf> {
+    pub fn quarantine_claim(&self, claim: ClaimedRollupBacklogFile) -> anyhow::Result<PathBuf> {
         self.quarantine_path(&claim.path)
     }
 
@@ -239,6 +238,7 @@ impl UsageRollupBacklog {
         Ok(self.pending_sealed_paths()?.len())
     }
 
+    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled", test))]
     fn quarantine_sealed_path(&self, path: &Path) -> anyhow::Result<PathBuf> {
         self.quarantine_path(path)
     }
@@ -391,6 +391,7 @@ fn unique_bad_path(root: &Path, source_path: &Path) -> anyhow::Result<PathBuf> {
     ))
 }
 
+#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled", test))]
 fn push_sample(samples: &mut Vec<String>, value: String) {
     if samples.len() >= 8 || samples.iter().any(|existing| existing == &value) {
         return;

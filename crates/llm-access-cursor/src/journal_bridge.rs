@@ -1,15 +1,24 @@
 //! Convert terminal Cursor/Grok protocol events into shared usage records.
 
-use std::{sync::Arc, time::UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{Duration, UNIX_EPOCH},
+};
 
-use llm_access::usage_journal::JournalUsageEventSink;
+use anyhow::Context;
+use llm_access::{rollup_backlog::UsageRollupBacklog, usage_journal::JournalUsageEventSink};
 use llm_access_core::{
     provider::{ProtocolFamily, ProviderType, RouteStrategy},
-    store::UsageEventSink,
+    store::{UsageEventSink, UsageRollupBatch, UsageRollupBatchSink},
     usage::{UsageEvent, UsageStreamDetails},
 };
 use llm_access_cursor_protocol::monitor::{CompletedRequest, EndpointKind, RequestStatus};
 use tokio::sync::mpsc;
+
+use crate::dispatch_snapshot::CursorDispatchCache;
+
+const PERSIST_RETRY_DELAY: Duration = Duration::from_secs(1);
+const ROLLUP_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Drain the monitor's completion channel into the same durable journal used
 /// by the main `llm-access` API process.
@@ -19,23 +28,127 @@ use tokio::sync::mpsc;
 pub async fn pump_completed_requests(
     mut completions: mpsc::UnboundedReceiver<CompletedRequest>,
     journal: Arc<JournalUsageEventSink>,
+    rollup_sink: Arc<dyn UsageRollupBatchSink>,
+    dispatch: Arc<CursorDispatchCache>,
+    mut rollup_backlog: UsageRollupBacklog,
 ) {
-    while let Some(request) = completions.recv().await {
-        let Some(event) = event_from_completed(&request) else {
-            tracing::error!(
-                request_id = %request.request_id,
-                "dropping Cursor usage event without shared key metadata"
-            );
-            continue;
-        };
-        if let Err(error) = journal.append_usage_event(&event).await {
-            tracing::error!(
-                request_id = %request.request_id,
-                %error,
-                "failed to append Cursor usage event"
-            );
+    let mut retry_tick = tokio::time::interval(ROLLUP_RETRY_INTERVAL);
+    retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            request = completions.recv() => {
+                let Some(request) = request else {
+                    break;
+                };
+                let Some(event) = event_from_completed(&request) else {
+                    tracing::error!(
+                        request_id = %request.request_id,
+                        "dropping Cursor usage event without shared key metadata"
+                    );
+                    continue;
+                };
+                append_journal_until_durable(journal.as_ref(), &event).await;
+                dispatch.apply_key_billable_usage(&event.key_id, event.billable_tokens);
+                let batch = match rollup_batch_for_event(&event) {
+                    Ok(batch) => batch,
+                    Err(error) => {
+                        tracing::error!(
+                            event_id = %event.event_id,
+                            "failed to aggregate Cursor usage rollup: {error:#}"
+                        );
+                        continue;
+                    },
+                };
+                if let Err(error) = rollup_sink
+                    .apply_usage_rollup_batches(std::slice::from_ref(&batch))
+                    .await
+                {
+                    tracing::error!(
+                        event_id = %event.event_id,
+                        batch_id = %batch.batch_id,
+                        "failed to apply Cursor usage rollup; parking durable retry: {error:#}"
+                    );
+                    append_rollup_until_durable(&mut rollup_backlog, &batch).await;
+                }
+            },
+            _ = retry_tick.tick() => {
+                if let Err(error) = drain_rollup_backlog(rollup_sink.as_ref(), &rollup_backlog).await {
+                    tracing::warn!("Cursor usage rollup backlog retry remains pending: {error:#}");
+                }
+            },
         }
     }
+}
+
+fn rollup_batch_for_event(event: &UsageEvent) -> anyhow::Result<UsageRollupBatch> {
+    UsageRollupBatch::from_usage_events(
+        format!("llm-access-cursor:event:{}", event.event_id),
+        Some("llm-access-cursor".to_string()),
+        event.created_at_ms,
+        std::slice::from_ref(event),
+    )
+}
+
+async fn append_journal_until_durable(journal: &JournalUsageEventSink, event: &UsageEvent) {
+    loop {
+        match journal.append_usage_event(event).await {
+            Ok(()) => return,
+            Err(error) => {
+                tracing::error!(
+                    event_id = %event.event_id,
+                    "failed to append Cursor usage event; retrying: {error:#}"
+                );
+                tokio::time::sleep(PERSIST_RETRY_DELAY).await;
+            },
+        }
+    }
+}
+
+async fn append_rollup_until_durable(backlog: &mut UsageRollupBacklog, batch: &UsageRollupBatch) {
+    loop {
+        match backlog.append_batches(std::slice::from_ref(batch)) {
+            Ok(()) => return,
+            Err(error) => {
+                tracing::error!(
+                    batch_id = %batch.batch_id,
+                    "failed to persist Cursor usage rollup backlog; retrying: {error:#}"
+                );
+                tokio::time::sleep(PERSIST_RETRY_DELAY).await;
+            },
+        }
+    }
+}
+
+async fn drain_rollup_backlog(
+    rollup_sink: &dyn UsageRollupBatchSink,
+    backlog: &UsageRollupBacklog,
+) -> anyhow::Result<()> {
+    while let Some(claim) = backlog.claim_next()? {
+        let claim_path = claim.path().display().to_string();
+        let batches = match backlog.read_claim(&claim) {
+            Ok(batches) => batches,
+            Err(error) => {
+                let bad_path = backlog.quarantine_claim(claim)?;
+                tracing::error!(
+                    path = %claim_path,
+                    bad_path = %bad_path.display(),
+                    "quarantined unreadable Cursor usage rollup backlog: {error:#}"
+                );
+                continue;
+            },
+        };
+        if let Err(error) = rollup_sink.apply_usage_rollup_batches(&batches).await {
+            backlog.restore_claim(claim)?;
+            return Err(error).context("apply Cursor usage rollup backlog");
+        }
+        backlog.complete_claim(claim)?;
+        tracing::info!(
+            path = %claim_path,
+            batch_count = batches.len(),
+            "applied Cursor usage rollup backlog"
+        );
+    }
+    Ok(())
 }
 
 fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
@@ -122,6 +235,11 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         client_ip,
         ip_region: "unknown".into(),
         request_headers_json,
+        upstream_request: request.request_metadata.upstream_request.clone(),
+        last_message_content: request.request_metadata.last_message_content.clone(),
+        client_request_body_json: request.request_metadata.client_request_body_json.clone(),
+        upstream_request_body_json: request.request_metadata.upstream_request_body_json.clone(),
+        full_request_json: request.request_metadata.full_request_json.clone(),
         routing_diagnostics_json: Some(
             serde_json::json!({
                 "protocol": "cursor-agent-run",
@@ -134,16 +252,18 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
                 "timing_phases_ms": request.request_metadata.phase_ms,
                 "cache_read_tokens": request.cache_read_tokens,
                 "cache_write_tokens": request.cache_write_tokens,
+                "response_body_truncated": request.response_body_truncated,
             })
             .to_string(),
         ),
         error_message: request.error.clone(),
+        response_body: request.response_body.clone(),
         timing,
         stream: UsageStreamDetails {
             stream_completed_cleanly: Some(request.status == RequestStatus::Completed),
             downstream_disconnect: Some(request.status == RequestStatus::Abandoned),
+            final_event_type: request.final_event_type.clone(),
             bytes_streamed: Some(request.streamed_bytes.min(i64::MAX as u64) as i64),
-            ..UsageStreamDetails::default()
         },
         ..UsageEvent::default()
     })
@@ -158,7 +278,7 @@ mod tests {
         provider::ManagedRequestMetadata,
     };
 
-    use super::event_from_completed;
+    use super::{event_from_completed, rollup_batch_for_event};
 
     #[test]
     fn completion_keeps_shared_route_identity() {
@@ -179,6 +299,15 @@ mod tests {
                 client_ip: "198.51.100.20".into(),
                 request_headers_json: r#"{"x-request-id":["request-1"]}"#.into(),
                 request_body_bytes: Some(128),
+                last_message_content: Some("hello".into()),
+                client_request_body_json: Some(r#"{"model":"claude"}"#.into()),
+                full_request_json: Some(r#"{"model":"claude"}"#.into()),
+                upstream_request_body_json: Some(r#"{"model":"claude-upstream"}"#.into()),
+                upstream_request: llm_access_core::usage::UsageUpstreamRequest {
+                    method: Some("POST".into()),
+                    url: Some("https://upstream.example/v1/messages".into()),
+                    headers_json: Some(r#"{"authorization":["<redacted>"]}"#.into()),
+                },
                 ..ManagedRequestMetadata::default()
             },
             client_type: Some("cli".into()),
@@ -197,6 +326,9 @@ mod tests {
             quota_failover_count: 0,
             retry: Default::default(),
             error: None,
+            response_body: Some(r#"{"type":"message"}"#.into()),
+            response_body_truncated: false,
+            final_event_type: Some("message_stop".into()),
         })
         .expect("shared key metadata");
 
@@ -207,6 +339,24 @@ mod tests {
         assert_eq!(event.stream.bytes_streamed, Some(512));
         assert_eq!(event.client_ip, "198.51.100.20");
         assert_eq!(event.request_body_bytes, Some(128));
+        assert_eq!(event.last_message_content.as_deref(), Some("hello"));
+        assert_eq!(event.client_request_body_json.as_deref(), Some(r#"{"model":"claude"}"#));
+        assert_eq!(
+            event.upstream_request.url.as_deref(),
+            Some("https://upstream.example/v1/messages")
+        );
+        assert_eq!(event.response_body.as_deref(), Some(r#"{"type":"message"}"#));
+        assert_eq!(event.stream.final_event_type.as_deref(), Some("message_stop"));
+
+        let batch = rollup_batch_for_event(&event).expect("rollup batch");
+        assert_eq!(batch.batch_id, "llm-access-cursor:event:request-1");
+        assert_eq!(batch.source_event_count, 1);
+        assert_eq!(batch.deltas.len(), 1);
+        assert_eq!(batch.deltas[0].key_id, "key-a");
+        assert_eq!(batch.deltas[0].input_uncached_tokens, 12);
+        assert_eq!(batch.deltas[0].input_cached_tokens, 8);
+        assert_eq!(batch.deltas[0].output_tokens, 8);
+        assert_eq!(batch.deltas[0].billable_tokens, 28);
     }
 
     #[test]
@@ -246,6 +396,9 @@ mod tests {
             quota_failover_count: 0,
             retry: Default::default(),
             error: None,
+            response_body: None,
+            response_body_truncated: false,
+            final_event_type: None,
         }
     }
 }

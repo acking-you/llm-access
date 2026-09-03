@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use llm_access_core::usage::UsageRetryDetails;
+use llm_access_core::usage::{UsageRetryDetails, UsageUpstreamRequest};
 use llm_access_support::sse::SseDecoder;
 use tokio::sync::mpsc;
 
@@ -114,6 +114,18 @@ struct ActiveRequest {
     pub retry: UsageRetryDetails,
     /// Terminal error when present.
     pub error: Option<String>,
+    /// Full downstream response bytes when diagnostic capture is enabled.
+    pub response_body: Option<Vec<u8>>,
+    /// Whether response capture exceeded its bounded in-memory limit.
+    pub response_body_truncated: bool,
+    /// Incomplete downstream line retained for SSE event-name parsing.
+    pub response_event_line_buffer: Vec<u8>,
+    /// Whether the current SSE line exceeded the event-name parser bound.
+    pub response_event_line_overflow: bool,
+    /// Last named downstream event observed on the public wire.
+    pub final_event_type: Option<String>,
+    /// Boundary used to measure the next named request-chain phase.
+    last_phase_instant: Instant,
 }
 
 /// Immutable terminal request snapshot consumed by usage accounting.
@@ -173,9 +185,18 @@ pub struct CompletedRequest {
     pub retry: UsageRetryDetails,
     /// Terminal error when present.
     pub error: Option<String>,
+    /// Full downstream response body when diagnostic capture was enabled and
+    /// remained within the bounded capture limit.
+    pub response_body: Option<String>,
+    /// Whether full response capture was disabled after exceeding the limit.
+    pub response_body_truncated: bool,
+    /// Last named downstream SSE event or one-shot response type.
+    pub final_event_type: Option<String>,
 }
 
 const MAX_RESPONSES_USAGE_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CAPTURED_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RESPONSE_EVENT_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResponsesUsageWireFormat {
@@ -310,6 +331,12 @@ impl MonitorHandle {
                 quota_failover_count: 0,
                 retry: UsageRetryDetails::default(),
                 error: None,
+                response_body: None,
+                response_body_truncated: false,
+                response_event_line_buffer: Vec::new(),
+                response_event_line_overflow: false,
+                final_event_type: None,
+                last_phase_instant: Instant::now(),
             });
         });
     }
@@ -326,9 +353,14 @@ impl MonitorHandle {
             request.account_group_id_at_event = context.route.account_group_id_at_event.clone();
             request.route_strategy_at_event = Some(context.route.route_strategy_at_event.clone());
             request.request_metadata = context.request_metadata.clone();
+            request.response_body = context
+                .request_metadata
+                .full_request_logging_enabled
+                .then(Vec::new);
             if let Some(started_at) = context.request_metadata.started_at {
                 request.started_instant = started_at;
             }
+            request.last_phase_instant = Instant::now();
         });
     }
 
@@ -341,6 +373,17 @@ impl MonitorHandle {
                 .is_some_and(|current| current != account_name)
             {
                 request.quota_failover_count = request.quota_failover_count.saturating_add(1);
+                mark_phase(request, format!("account_failover_{}", request.quota_failover_count));
+            } else if request.account_name.is_none() {
+                let account_selection_ms = mark_phase(request, "account_selection");
+                request.request_metadata.timing.routing_wait_ms = Some(
+                    request
+                        .request_metadata
+                        .timing
+                        .routing_wait_ms
+                        .unwrap_or(0)
+                        .saturating_add(account_selection_ms),
+                );
             }
             request.account_name = Some(account_name.to_string());
         });
@@ -357,6 +400,7 @@ impl MonitorHandle {
         let provider = provider.into();
         let model = model.into();
         self.update_active(request_id.as_ref(), |request| {
+            mark_phase(request, "provider_selection");
             request.provider = Some(provider);
             request.model = Some(model);
             request.effort = effort;
@@ -379,24 +423,48 @@ impl MonitorHandle {
     pub fn model_resolved(&self, request_id: impl AsRef<str>, model: impl Into<String>) {
         let model = model.into();
         self.update_active(request_id.as_ref(), |request| {
+            mark_phase(request, "model_resolution");
             request.mapped_model = Some(model);
+        });
+    }
+
+    /// Record the exact safe upstream request metadata and, when enabled, its
+    /// JSON body.
+    pub fn upstream_request_resolved(
+        &self,
+        request_id: impl AsRef<str>,
+        upstream_request: UsageUpstreamRequest,
+        body: Option<&[u8]>,
+    ) {
+        self.update_active(request_id.as_ref(), |request| {
+            request.request_metadata.upstream_request = upstream_request;
+            if request.request_metadata.full_request_logging_enabled
+                && let Some(body) = body
+                && let Ok(body) = std::str::from_utf8(body)
+            {
+                request.request_metadata.upstream_request_body_json = Some(body.to_string());
+            }
         });
     }
 
     /// Record the point when the upstream response becomes available.
     pub fn upstream_headers_received(&self, request_id: impl AsRef<str>) {
         self.update_active(request_id.as_ref(), |request| {
-            request
+            if request
                 .request_metadata
                 .timing
                 .upstream_headers_ms
-                .get_or_insert_with(|| {
+                .is_none()
+            {
+                request.request_metadata.timing.upstream_headers_ms = Some(
                     request
                         .started_instant
                         .elapsed()
                         .as_millis()
-                        .min(i64::MAX as u128) as i64
-                });
+                        .min(i64::MAX as u128) as i64,
+                );
+                mark_phase(request, "upstream_headers_wait");
+            }
         });
     }
 
@@ -415,17 +483,38 @@ impl MonitorHandle {
     /// Record the first response frame observed by the downstream body.
     pub fn first_downstream_frame(&self, request_id: impl AsRef<str>) {
         self.update_active(request_id.as_ref(), |request| {
-            request
-                .request_metadata
-                .timing
-                .first_sse_write_ms
-                .get_or_insert_with(|| {
+            if request.request_metadata.timing.first_sse_write_ms.is_none() {
+                request.request_metadata.timing.first_sse_write_ms = Some(
                     request
                         .started_instant
                         .elapsed()
                         .as_millis()
-                        .min(i64::MAX as u128) as i64
-                });
+                        .min(i64::MAX as u128) as i64,
+                );
+                mark_phase(request, "response_first_write");
+            }
+        });
+    }
+
+    /// Observe bytes on the final public response wire for full-body capture
+    /// and terminal event diagnostics. This never changes the bytes sent to
+    /// the client.
+    pub fn response_body_chunk(&self, request_id: impl AsRef<str>, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.update_active(request_id.as_ref(), |request| {
+            if let Some(response_body) = request.response_body.as_mut() {
+                if response_body.len().saturating_add(bytes.len())
+                    <= MAX_CAPTURED_RESPONSE_BODY_BYTES
+                {
+                    response_body.extend_from_slice(bytes);
+                } else {
+                    request.response_body = None;
+                    request.response_body_truncated = true;
+                }
+            }
+            record_response_event_lines(request, bytes);
         });
     }
 
@@ -656,9 +745,10 @@ impl MonitorHandle {
         error: Option<String>,
     ) {
         self.update(|store| {
-            let Some(active) = store.active.remove(request_id) else {
+            let Some(mut active) = store.active.remove(request_id) else {
                 return;
             };
+            mark_phase(&mut active, "response_finish");
             let latency = active.started_instant.elapsed();
             let latency_ms = latency.as_millis().min(i64::MAX as u128) as i64;
             let mut request_metadata = active.request_metadata;
@@ -668,6 +758,19 @@ impl MonitorHandle {
                 request_metadata.timing.post_headers_body_ms =
                     Some(latency_ms.saturating_sub(headers_ms));
             }
+            let response_body = active
+                .response_body
+                .and_then(|body| String::from_utf8(body).ok());
+            let final_event_type = active.final_event_type.or_else(|| {
+                response_body
+                    .as_deref()
+                    .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+                    .and_then(|body| {
+                        body.get("type")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    })
+            });
             let completed = CompletedRequest {
                 request_id: active.request_id,
                 session_id: active.session_id,
@@ -696,6 +799,9 @@ impl MonitorHandle {
                 quota_failover_count: active.quota_failover_count,
                 retry: active.retry,
                 error: error.or(active.error),
+                response_body,
+                response_body_truncated: active.response_body_truncated,
+                final_event_type,
             };
             let _ = store.completion_tx.send(completed);
         });
@@ -713,6 +819,63 @@ impl MonitorHandle {
                 action(request);
             }
         });
+    }
+}
+
+fn mark_phase(request: &mut ActiveRequest, label: impl Into<String>) -> i64 {
+    let now = Instant::now();
+    let elapsed_ms = now
+        .saturating_duration_since(request.last_phase_instant)
+        .as_millis()
+        .min(i64::MAX as u128) as i64;
+    request
+        .request_metadata
+        .phase_ms
+        .insert(label.into(), elapsed_ms);
+    request.last_phase_instant = now;
+    elapsed_ms
+}
+
+fn record_response_event_lines(request: &mut ActiveRequest, bytes: &[u8]) {
+    for byte in bytes {
+        if *byte == b'\n' {
+            if !request.response_event_line_overflow {
+                record_response_event_line(request);
+            }
+            request.response_event_line_buffer.clear();
+            request.response_event_line_overflow = false;
+            continue;
+        }
+        if request.response_event_line_overflow {
+            continue;
+        }
+        if request.response_event_line_buffer.len() < MAX_RESPONSE_EVENT_LINE_BYTES {
+            request.response_event_line_buffer.push(*byte);
+        } else {
+            request.response_event_line_buffer.clear();
+            request.response_event_line_overflow = true;
+        }
+    }
+}
+
+fn record_response_event_line(request: &mut ActiveRequest) {
+    let line = String::from_utf8_lossy(&request.response_event_line_buffer);
+    let line = line.trim();
+    if let Some(event) = line
+        .strip_prefix("event:")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        request.final_event_type = Some(event.to_string());
+        return;
+    }
+    let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+        return;
+    };
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(data)
+        && let Some(event) = value.get("type").and_then(serde_json::Value::as_str)
+    {
+        request.final_event_type = Some(event.to_string());
     }
 }
 
@@ -889,5 +1052,47 @@ mod tests {
                 .is_some()
         );
         assert!(completed.request_metadata.timing.stream_finish_ms.is_some());
+        for phase in [
+            "provider_selection",
+            "model_resolution",
+            "account_selection",
+            "upstream_headers_wait",
+            "response_first_write",
+            "response_finish",
+        ] {
+            assert!(
+                completed.request_metadata.phase_ms.contains_key(phase),
+                "missing phase {phase}"
+            );
+        }
+    }
+
+    #[test]
+    fn full_response_capture_preserves_terminal_wire_event() {
+        let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+        monitor.request_started("req", None, EndpointKind::Responses);
+        monitor.update_active("req", |request| {
+            request.request_metadata.full_request_logging_enabled = true;
+            request.response_body = Some(Vec::new());
+        });
+        monitor.response_body_chunk(
+            "req",
+            b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\"}\n\n",
+        );
+        monitor.response_body_chunk(
+            "req",
+            b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
+        );
+        monitor.request_completed("req", 200, Some(3), Some(2));
+
+        let completed = completions.try_recv().expect("terminal event");
+        assert_eq!(completed.final_event_type.as_deref(), Some("response.completed"));
+        assert!(
+            completed
+                .response_body
+                .as_deref()
+                .is_some_and(|body| body.contains("response.output_text.delta"))
+        );
+        assert!(!completed.response_body_truncated);
     }
 }

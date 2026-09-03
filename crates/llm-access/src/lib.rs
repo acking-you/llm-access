@@ -31,8 +31,7 @@ pub mod provider;
 mod public;
 mod refresh_scheduler;
 mod request_context;
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-mod rollup_backlog;
+pub mod rollup_backlog;
 /// LLM-owned route classification.
 pub mod routes;
 /// Runtime startup validation.

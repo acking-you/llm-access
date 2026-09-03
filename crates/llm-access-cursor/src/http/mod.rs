@@ -138,6 +138,8 @@ async fn shared_policy_gate(
             ..llm_access_core::usage::UsageTiming::default()
         },
         phase_ms,
+        full_request_logging_enabled: key.codex_full_request_logging_enabled,
+        ..ManagedRequestMetadata::default()
     };
     let context = ManagedCursorContext::new(
         ManagedRouteMetadata {
@@ -213,6 +215,13 @@ async fn prepare_request(
         .request_metadata
         .phase_ms
         .insert("request_json_parse".to_string(), json_parse_ms);
+    context.request_metadata.last_message_content = last_user_message_content(&value);
+    if context.request_metadata.full_request_logging_enabled {
+        let body_json = String::from_utf8(bytes.to_vec())
+            .map_err(|_| CursorGatewayError::invalid_request("request body is not UTF-8 JSON"))?;
+        context.request_metadata.client_request_body_json = Some(body_json.clone());
+        context.request_metadata.full_request_json = Some(body_json);
+    }
     let model = value
         .get("model")
         .and_then(serde_json::Value::as_str)
@@ -337,6 +346,46 @@ fn elapsed_ms(started_at: Instant) -> i64 {
     started_at.elapsed().as_millis().min(i64::MAX as u128) as i64
 }
 
+fn last_user_message_content(value: &serde_json::Value) -> Option<String> {
+    if let Some(input) = value.get("input").and_then(serde_json::Value::as_str) {
+        return non_empty_truncated(input);
+    }
+    ["messages", "input"].into_iter().find_map(|field| {
+        value
+            .get(field)
+            .and_then(serde_json::Value::as_array)
+            .and_then(|items| {
+                items.iter().rev().find_map(|item| {
+                    (item.get("role").and_then(serde_json::Value::as_str) == Some("user"))
+                        .then(|| content_text(item.get("content")?))
+                        .flatten()
+                })
+            })
+    })
+}
+
+fn content_text(value: &serde_json::Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return non_empty_truncated(text);
+    }
+    let joined = value
+        .as_array()?
+        .iter()
+        .filter_map(|part| {
+            part.get("text")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| part.get("content").and_then(serde_json::Value::as_str))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    non_empty_truncated(&joined)
+}
+
+fn non_empty_truncated(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.chars().take(2_048).collect())
+}
+
 fn attach_context(response: Response, context: ManagedCursorContext) -> Response {
     response.map(|body| {
         Body::new(ContextBody {
@@ -376,7 +425,7 @@ mod tests {
     use llm_access_core::store::AuthenticatedKey;
     use llm_access_support::provider_auth::validate_provider_key;
 
-    use super::cursor_access_requirement;
+    use super::{cursor_access_requirement, last_user_message_content};
 
     #[test]
     fn rejects_non_cursor_keys() {
@@ -393,5 +442,22 @@ mod tests {
             kiro_thinking_guard_enabled: false,
         };
         assert!(validate_provider_key(&key, cursor_access_requirement()).is_err());
+    }
+
+    #[test]
+    fn last_user_content_supports_messages_and_responses_shapes() {
+        let messages = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "old"},
+                {"role": "assistant", "content": "reply"},
+                {"role": "user", "content": [{"type": "text", "text": "latest"}]}
+            ]
+        });
+        assert_eq!(last_user_message_content(&messages).as_deref(), Some("latest"));
+
+        let responses = serde_json::json!({
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "search"}]}]
+        });
+        assert_eq!(last_user_message_content(&responses).as_deref(), Some("search"));
     }
 }

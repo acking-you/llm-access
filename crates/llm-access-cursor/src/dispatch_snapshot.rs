@@ -34,7 +34,7 @@ struct DispatchEntry {
     routes: Arc<[ProviderCursorRoute]>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct DispatchSnapshot {
     by_hash: HashMap<String, Arc<DispatchEntry>>,
     by_key_id: HashMap<String, Arc<DispatchEntry>>,
@@ -183,6 +183,20 @@ impl CursorDispatchCache {
         Arc::clone(&self.snapshot.load().models)
     }
 
+    /// Apply one completed request's billable usage to the local key view.
+    ///
+    /// Durable accounting is written asynchronously to Postgres. Updating the
+    /// immutable snapshot here keeps quota admission correct between the
+    /// deliberately infrequent 30-minute control-plane refreshes.
+    pub fn apply_key_billable_usage(&self, key_id: &str, billable_tokens: i64) {
+        let billable_tokens = billable_tokens.max(0);
+        if billable_tokens == 0 {
+            return;
+        }
+        self.snapshot
+            .rcu(|current| snapshot_with_usage_delta(current, key_id, billable_tokens));
+    }
+
     /// Return a credential-free diagnostic summary.
     pub fn stats(&self) -> CursorDispatchSnapshotStats {
         let snapshot = self.snapshot.load();
@@ -198,6 +212,32 @@ impl CursorDispatchCache {
             loaded_at_ms: snapshot.loaded_at_ms,
         }
     }
+}
+
+fn snapshot_with_usage_delta(
+    current: &Arc<DispatchSnapshot>,
+    key_id: &str,
+    billable_tokens: i64,
+) -> Arc<DispatchSnapshot> {
+    let Some(current_entry) = current.by_key_id.get(key_id) else {
+        return Arc::clone(current);
+    };
+    let mut replacement = (**current).clone();
+    let mut next_entry = (**current_entry).clone();
+    next_entry.key.billable_tokens_used = next_entry
+        .key
+        .billable_tokens_used
+        .saturating_add(billable_tokens.max(0));
+    let next_entry = Arc::new(next_entry);
+    replacement
+        .by_key_id
+        .insert(key_id.to_string(), Arc::clone(&next_entry));
+    for entry in replacement.by_hash.values_mut() {
+        if entry.key.key_id == key_id {
+            *entry = Arc::clone(&next_entry);
+        }
+    }
+    Arc::new(replacement)
 }
 
 fn authenticate_snapshot(
@@ -216,6 +256,11 @@ fn authenticate_snapshot(
 
 fn authenticated_key(key: AdminKey) -> AuthenticatedKey {
     let quota_billable_limit = i64::try_from(key.quota_billable_limit).unwrap_or(i64::MAX);
+    // Cursor keys share the existing protocol-specific diagnostic switches.
+    // Enabling either switch opts the standalone Cursor/Grok process into
+    // full payload capture for both of its public protocols.
+    let full_request_logging_enabled =
+        key.codex_full_request_logging_enabled || key.kiro_full_request_logging_enabled;
     AuthenticatedKey {
         key_id: key.id,
         key_name: key.name,
@@ -225,7 +270,7 @@ fn authenticated_key(key: AdminKey) -> AuthenticatedKey {
         quota_billable_limit,
         billable_tokens_used: quota_billable_limit.saturating_sub(key.remaining_billable),
         codex_responses_lite_enabled: false,
-        codex_full_request_logging_enabled: false,
+        codex_full_request_logging_enabled: full_request_logging_enabled,
         kiro_thinking_guard_enabled: false,
     }
 }
@@ -306,5 +351,16 @@ mod tests {
     #[test]
     fn automatic_refresh_floor_is_thirty_minutes() {
         assert_eq!(MIN_REFRESH_INTERVAL, Duration::from_secs(30 * 60));
+    }
+
+    #[test]
+    fn local_usage_delta_closes_quota_without_waiting_for_refresh() {
+        let updated =
+            snapshot_with_usage_delta(&Arc::new(snapshot("secret", "active", 20)), "key-1", 20);
+
+        assert!(matches!(
+            authenticate_snapshot(&updated, "secret", requirement()),
+            Err(ProviderAuthError::QuotaExhausted { .. })
+        ));
     }
 }

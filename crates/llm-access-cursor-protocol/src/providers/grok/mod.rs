@@ -145,6 +145,19 @@ impl GrokProvider {
             credential.proxy.as_ref(),
         )
         .map_err(|_| client::GrokError::unavailable("Grok transport is unavailable"))?;
+        if let Some(monitor) = ctx.monitor.as_ref() {
+            match client.usage_request(extra_headers) {
+                Ok(upstream_request) => {
+                    monitor.upstream_request_resolved(&ctx.req_id, upstream_request, Some(body));
+                },
+                Err(error) => {
+                    tracing::warn!(
+                        request_id = %ctx.req_id,
+                        "failed to snapshot Grok upstream request metadata: {error:#}"
+                    );
+                },
+            }
+        }
         let first = client
             .post_bytes_with_headers(&credential.access_token, body, extra_headers)
             .await;

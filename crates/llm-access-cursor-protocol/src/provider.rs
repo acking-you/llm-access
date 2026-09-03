@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use axum::response::Response;
 use llm_access_core::{
     store::{CursorUpstream, ProviderProxyConfig},
-    usage::UsageTiming,
+    usage::{UsageTiming, UsageUpstreamRequest},
 };
 
 use crate::{anthropic::schema::MessagesRequest, monitor::MonitorHandle};
@@ -105,6 +105,20 @@ pub struct ManagedRequestMetadata {
     pub timing: UsageTiming,
     /// Additional named phases retained in routing diagnostics.
     pub phase_ms: BTreeMap<String, i64>,
+    /// Whether this key opted into heavyweight request/response payload
+    /// capture. The outer service resolves the provider-specific key flags;
+    /// protocol adapters only honor the resulting request-local decision.
+    pub full_request_logging_enabled: bool,
+    /// Exact validated client JSON body when full request logging is enabled.
+    pub client_request_body_json: Option<String>,
+    /// Canonical full request body shown by the usage inspector.
+    pub full_request_json: Option<String>,
+    /// Exact upstream JSON body when the selected transport uses JSON.
+    pub upstream_request_body_json: Option<String>,
+    /// Safe metadata for the final upstream request.
+    pub upstream_request: UsageUpstreamRequest,
+    /// Latest user content retained for the compact usage list.
+    pub last_message_content: Option<String>,
 }
 
 /// Account-entitled model ids supplied by the managed service's local

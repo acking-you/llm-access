@@ -33,8 +33,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::FutureExt;
-use http::StatusCode;
-use llm_access_core::store::CursorUpstream;
+use http::{HeaderMap, HeaderValue, StatusCode};
+use llm_access_core::{store::CursorUpstream, usage::UsageUpstreamRequest};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -4946,6 +4946,11 @@ impl Provider for CursorProvider {
         let mut auth = CursorAuth::from_managed(selection.credential);
         if let Some(monitor) = ctx.monitor.as_ref() {
             monitor.account_selected(&ctx.req_id, &account_key);
+            monitor.upstream_request_resolved(
+                &ctx.req_id,
+                cursor_agent_run_usage_request(&client_type),
+                None,
+            );
         }
 
         if matches!(auth.expires, Some(expires) if expires <= now_ms() + 60_000) {
@@ -5909,6 +5914,34 @@ impl Provider for CursorProvider {
     }
 }
 
+fn cursor_agent_run_usage_request(client_type: &str) -> UsageUpstreamRequest {
+    let Ok(url) = reqwest::Url::parse(&format!(
+        "{}/agent.v1.AgentService/Run",
+        crate::config::cursor_base_url().trim_end_matches('/')
+    )) else {
+        return UsageUpstreamRequest::default();
+    };
+    let mut headers = HeaderMap::new();
+    for (name, value) in [
+        ("authorization", "Bearer <redacted>"),
+        ("content-type", "application/connect+proto"),
+        ("connect-protocol-version", "1"),
+        ("connect-accept-encoding", "gzip"),
+        ("user-agent", "connect-es/1.6.1"),
+        ("x-cursor-streaming", "true"),
+    ] {
+        headers
+            .insert(http::header::HeaderName::from_static(name), HeaderValue::from_static(value));
+    }
+    if let Ok(value) = HeaderValue::from_str(client_type) {
+        headers.insert("x-cursor-client-type", value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&crate::config::cursor_client_version()) {
+        headers.insert("x-cursor-client-version", value);
+    }
+    UsageUpstreamRequest::from_http_request("POST", &url, &headers)
+}
+
 fn count_sse_events(bytes: &[u8]) -> u64 {
     String::from_utf8_lossy(bytes).matches("event:").count() as u64
 }
@@ -6033,6 +6066,25 @@ mod tests {
     };
 
     static POLICY_RATE_LIMIT_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    #[test]
+    fn cursor_usage_request_keeps_protocol_metadata_and_redacts_auth() {
+        let request = cursor_agent_run_usage_request("sand");
+
+        assert_eq!(request.method.as_deref(), Some("POST"));
+        assert!(
+            request
+                .url
+                .as_deref()
+                .is_some_and(|url| url.ends_with("/agent.v1.AgentService/Run"))
+        );
+        let headers: serde_json::Value =
+            serde_json::from_str(request.headers_json.as_deref().expect("headers"))
+                .expect("valid headers JSON");
+        assert_eq!(headers["authorization"][0], "<redacted>");
+        assert_eq!(headers["content-type"][0], "application/connect+proto");
+        assert_eq!(headers["x-cursor-client-type"][0], "sand");
+    }
 
     #[test]
     fn xai_compact_request_ids_are_detected_without_matching_other_operations() {

@@ -6,13 +6,14 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Context;
 use clap::Parser;
 use llm_access::{
-    moderation::ModerationGate, provider::RequestLimiter, usage_journal::JournalUsageEventSink,
+    moderation::ModerationGate, provider::RequestLimiter, rollup_backlog::UsageRollupBacklog,
+    usage_journal::JournalUsageEventSink,
 };
 use llm_access_core::{
     rpm_limiter::RpmLimiter,
     store::{
         AdminAccountGroupStore, AdminAccountUsageStore, AdminConfigStore, AdminCursorAccountStore,
-        AdminKeyStore, AdminModerationStore, ProviderRouteStore,
+        AdminKeyStore, AdminModerationStore, ProviderRouteStore, UsageRollupBatchSink,
     },
 };
 use llm_access_cursor::{
@@ -73,6 +74,12 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         JournalUsageEventSink::open(journal_dir, &runtime_config)
             .context("open shared usage journal")?,
     );
+    // The raw-event journal is intentionally shared with the main API, but
+    // each process needs its own rollup writer/claim namespace so concurrent
+    // sequence allocation and replay cannot race.
+    let rollup_backlog =
+        UsageRollupBacklog::open(config.journal_dir().join("cursor"), &runtime_config)
+            .context("open Cursor usage rollup backlog")?;
     tokio::spawn({
         let journal = Arc::clone(&usage_journal);
         async move {
@@ -84,7 +91,6 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     });
 
     let (monitor, completions) = MonitorHandle::with_completion_channel();
-    tokio::spawn(journal_bridge::pump_completed_requests(completions, Arc::clone(&usage_journal)));
 
     let dispatch = CursorDispatchCache::initialize(CursorDispatchSource::new(
         repository.clone() as Arc<dyn AdminKeyStore>,
@@ -93,6 +99,13 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     ))
     .await
     .context("load initial local Cursor dispatch snapshot")?;
+    tokio::spawn(journal_bridge::pump_completed_requests(
+        completions,
+        Arc::clone(&usage_journal),
+        repository.clone() as Arc<dyn UsageRollupBatchSink>,
+        Arc::clone(&dispatch),
+        rollup_backlog,
+    ));
     let refresh_interval =
         Duration::from_secs(config.refresh_interval_seconds).max(MIN_REFRESH_INTERVAL);
     let account_store = repository.clone() as Arc<dyn AdminCursorAccountStore>;

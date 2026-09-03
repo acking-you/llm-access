@@ -1033,6 +1033,55 @@ function TimingBreakdown(props: { detail: JsonObject }) {
   );
 }
 
+const CURSOR_REQUEST_PHASE_LABELS: Record<string, string> = {
+  authenticate: "Key 鉴权",
+  route_snapshot: "本地路由 Snapshot",
+  key_limit_admit: "Key 并发准入",
+  request_body_read: "读取请求 Body",
+  request_json_parse: "JSON 解析",
+  moderation: "内容审核",
+  pre_handler_total: "Handler 前累计",
+  provider_selection: "Provider 选择",
+  model_resolution: "模型解析",
+  account_selection: "账号选择",
+  upstream_headers_wait: "等待上游响应头",
+  response_first_write: "首个下游输出",
+  response_finish: "完成剩余响应",
+};
+
+const CURSOR_REQUEST_PHASE_ORDER = Object.keys(CURSOR_REQUEST_PHASE_LABELS);
+
+function CursorRequestChainBreakdown(props: { detail: JsonObject; diagnostics: JsonObject }) {
+  if (text(props.diagnostics.protocol, "") !== "cursor-agent-run") return null;
+  const phases = asObject(props.diagnostics.timing_phases_ms);
+  const keys = [
+    ...CURSOR_REQUEST_PHASE_ORDER.filter((key) => typeof phases[key] === "number" && Number.isFinite(phases[key])),
+    ...Object.keys(phases)
+      .filter((key) => !CURSOR_REQUEST_PHASE_ORDER.includes(key) && typeof phases[key] === "number" && Number.isFinite(phases[key]))
+      .sort(),
+  ];
+  if (keys.length === 0) return null;
+  const total = Math.max(1, numberValue(props.detail.latency_ms));
+  return (
+    <section className="console-usage-section">
+      <div className="console-section-head"><h3>Cursor / Grok 请求链路</h3></div>
+      <p className="console-muted">从本地鉴权、Snapshot 路由、账号准入到上游首包和下游完成的逐段耗时；全程不查询请求路径上的 PostgreSQL 或 Valkey。</p>
+      <div className="console-timing-list">
+        {keys.map((key) => {
+          const value = Math.max(0, numberValue(phases[key]));
+          return (
+            <div key={key}>
+              <span>{CURSOR_REQUEST_PHASE_LABELS[key] ?? key}</span>
+              <div><i style={{ width: `${Math.max(1.5, Math.min(100, value / total * 100))}%` }} /></div>
+              <LatencyValue value={value} kind="phase" />
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
 function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObject }) {
   const kiro = asObject(props.diagnostics.kiro_route_resolve);
   const codex = asObject(props.diagnostics.codex_route_resolve);
@@ -1417,6 +1466,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       {runtime ? <KiroRuntimeErrorDetail runtime={runtime} /> : null}
 
       <TimingBreakdown detail={detail} />
+      <CursorRequestChainBreakdown detail={detail} diagnostics={diagnostics} />
       <RouteResolveBreakdown detail={detail} diagnostics={diagnostics} />
 
       <DetailSection title="Token、Credit 与特殊状态">

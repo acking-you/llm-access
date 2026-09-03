@@ -18,7 +18,8 @@ pub(super) fn monitor_response_body(response: Response, guard: RequestMonitorGua
         futures_util::stream::unfold((body, guard), move |(mut body, mut guard)| async move {
             match body.frame().await {
                 Some(Ok(frame)) => {
-                    if frame.data_ref().is_some_and(|data| !data.is_empty()) {
+                    if let Some(data) = frame.data_ref().filter(|data| !data.is_empty()) {
+                        guard.response_body_chunk(data);
                         guard.first_downstream_frame();
                     }
                     Some((Ok(frame), (body, guard)))
@@ -69,6 +70,7 @@ pub(super) struct FailedResponseLogContext<'a> {
 
 pub(super) struct FailedResponseDetails {
     pub(super) message: String,
+    pub(super) response_body: String,
 }
 
 pub(super) async fn record_failed_response(
@@ -114,11 +116,13 @@ pub(super) async fn record_failed_response(
         ("message".to_string(), json!(message)),
     ]);
     log.info("request_failed", Some(fields));
+    let response_body = String::from_utf8_lossy(&bytes).into_owned();
 
     (
         Response::from_parts(parts, Body::from(bytes)),
         Some(FailedResponseDetails {
             message,
+            response_body,
         }),
     )
 }
@@ -142,6 +146,11 @@ pub(super) async fn finish_failed_request(
     });
     let req_id = ctx.req_id;
     let (response, details) = record_failed_response(log, ctx, response).await;
+    if let Some(details) = details.as_ref()
+        && let Some(monitor) = monitor
+    {
+        monitor.response_body_chunk(req_id, details.response_body.as_bytes());
+    }
     monitor_failed(
         monitor,
         req_id,
@@ -178,6 +187,9 @@ pub(super) async fn finish_provider_response(
     }
 
     let (response, details) = record_failed_response(log, ctx, response).await;
+    if let Some(details) = details.as_ref() {
+        guard.response_body_chunk(details.response_body.as_bytes());
+    }
     guard.failed(
         status,
         details
@@ -232,6 +244,12 @@ impl RequestMonitorGuard {
     fn first_downstream_frame(&self) {
         if let Some(monitor) = self.monitor.as_ref() {
             monitor.first_downstream_frame(&self.req_id);
+        }
+    }
+
+    fn response_body_chunk(&self, bytes: &[u8]) {
+        if let Some(monitor) = self.monitor.as_ref() {
+            monitor.response_body_chunk(&self.req_id, bytes);
         }
     }
 

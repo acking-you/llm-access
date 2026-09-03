@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use futures_util::StreamExt;
 use http::StatusCode;
-use llm_access_core::store::ProviderProxyConfig;
+use llm_access_core::{store::ProviderProxyConfig, usage::UsageUpstreamRequest};
 
 const DEFAULT_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
 const MAX_BUFFERED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -113,27 +113,28 @@ impl GrokClient {
         })
     }
 
+    /// Build the redacted metadata view from the same request builder used by
+    /// the live transport.
+    pub fn usage_request(
+        &self,
+        extra_headers: &[(String, String)],
+    ) -> anyhow::Result<UsageUpstreamRequest> {
+        let request = self.request_builder("<redacted>", extra_headers).build()?;
+        Ok(UsageUpstreamRequest::from_http_request(
+            request.method().as_str(),
+            request.url(),
+            request.headers(),
+        ))
+    }
+
     async fn attempt(
         &self,
         access: &str,
         body: &[u8],
         extra_headers: &[(String, String)],
     ) -> Result<reqwest::Response, GrokError> {
-        let mut request = self
-            .client
-            .post(&self.url)
-            .header("accept", "text/event-stream")
-            .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {access}"))
-            .header("x-xai-token-auth", "xai-grok-cli")
-            .header("x-grok-client-identifier", "grok-shell")
-            .header("x-grok-client-version", &self.client_version);
-        for (name, value) in extra_headers {
-            if super::is_passthrough_request_header(name) {
-                request = request.header(name.as_str(), value.as_str());
-            }
-        }
-        let response = request
+        let response = self
+            .request_builder(access, extra_headers)
             .body(body.to_vec())
             .send()
             .await
@@ -162,6 +163,28 @@ impl GrokClient {
             });
         }
         Ok(response)
+    }
+
+    fn request_builder(
+        &self,
+        access: &str,
+        extra_headers: &[(String, String)],
+    ) -> reqwest::RequestBuilder {
+        let mut request = self
+            .client
+            .post(&self.url)
+            .header("accept", "text/event-stream")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {access}"))
+            .header("x-xai-token-auth", "xai-grok-cli")
+            .header("x-grok-client-identifier", "grok-shell")
+            .header("x-grok-client-version", &self.client_version);
+        for (name, value) in extra_headers {
+            if super::is_passthrough_request_header(name) {
+                request = request.header(name.as_str(), value.as_str());
+            }
+        }
+        request
     }
 }
 
@@ -282,7 +305,10 @@ fn responses_url(base_url: &str) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::responses_url;
+    use std::sync::Arc;
+
+    use super::{GrokClient, responses_url};
+
     #[test]
     fn responses_url_appends_responses_to_base_path() {
         assert_eq!(
@@ -300,5 +326,25 @@ mod tests {
     #[test]
     fn responses_url_rejects_invalid_url() {
         assert!(responses_url(":invalid").is_err());
+    }
+
+    #[test]
+    fn usage_request_uses_live_endpoint_and_redacts_authorization() {
+        let client = GrokClient::with_shared(
+            "https://cli-chat-proxy.grok.com/v1/responses".into(),
+            "1.2.3".into(),
+            Arc::new(reqwest::Client::new()),
+        );
+
+        let request = client.usage_request(&[]).expect("usage request");
+
+        assert_eq!(request.method.as_deref(), Some("POST"));
+        assert_eq!(request.url.as_deref(), Some("https://cli-chat-proxy.grok.com/v1/responses"));
+        let headers: serde_json::Value =
+            serde_json::from_str(request.headers_json.as_deref().expect("headers"))
+                .expect("valid headers JSON");
+        assert_eq!(headers["authorization"][0], "<redacted>");
+        assert_eq!(headers["content-type"][0], "application/json");
+        assert_eq!(headers["x-grok-client-version"][0], "1.2.3");
     }
 }
