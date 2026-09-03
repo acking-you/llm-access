@@ -1365,24 +1365,48 @@ impl AnthropicToResponses {
                 }]
             }));
         }
+        let mut indexed_output = Vec::new();
         if let Some(item_id) = &self.text_item_id {
-            output.push(json!({
-                "type": "message",
-                "id": item_id,
-                "role": "assistant",
-                "status": "completed",
-                "content": [{
-                    "type": "output_text",
-                    "text": self.text,
-                    "annotations": [],
-                    "logprobs": []
-                }]
-            }));
+            indexed_output.push((
+                self.text_output_index.unwrap_or(usize::MAX),
+                json!({
+                    "type": "message",
+                    "id": item_id,
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{
+                        "type": "output_text",
+                        "text": self.text,
+                        "annotations": [],
+                        "logprobs": []
+                    }]
+                }),
+            ));
         }
-        output.extend(self.output_items.iter().cloned().map(|mut item| {
+        for (fallback_index, mut item) in self.output_items.iter().cloned().enumerate() {
             item["status"] = json!("completed");
-            item
-        }));
+            let item_id = item.get("id").and_then(Value::as_str);
+            let output_index = match item.get("type").and_then(Value::as_str) {
+                Some("function_call") => self
+                    .tool_item_ids
+                    .iter()
+                    .position(|id| Some(id.as_str()) == item_id)
+                    .map(|tool_index| self.tool_output_index(tool_index)),
+                Some("web_search_call") => self
+                    .hosted_tools
+                    .iter()
+                    .find(|tool| Some(tool.item_id.as_str()) == item_id)
+                    .map(|tool| tool.output_index),
+                Some("message") if item_id == self.compaction_item_id.as_deref() => {
+                    self.compaction_output_index
+                },
+                _ => None,
+            }
+            .unwrap_or(fallback_index);
+            indexed_output.push((output_index, item));
+        }
+        indexed_output.sort_by_key(|(index, _)| *index);
+        output.extend(indexed_output.into_iter().map(|(_, item)| item));
         Value::Array(output)
     }
 
@@ -1775,6 +1799,9 @@ mod tests {
         assert_eq!(calls[0]["action"]["query"], "rust async");
         assert_eq!(calls[1]["action"]["type"], "open_page");
         assert_eq!(calls[1]["action"]["url"], "https://example.com/doc");
+        assert_eq!(response["output"][0]["type"], "web_search_call");
+        assert_eq!(response["output"][1]["type"], "web_search_call");
+        assert_eq!(response["output"][2]["type"], "message");
     }
 
     #[test]
