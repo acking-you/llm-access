@@ -37,6 +37,13 @@ pub enum CursorStreamEvent {
         tool_use_id: String,
         query: String,
     },
+    /// Fetch executed inside Cursor. Like hosted search, this is surfaced as
+    /// an Anthropic server-tool lifecycle without pausing downstream.
+    HostedFetch {
+        tool_use_id: String,
+        url: String,
+        result_content: serde_json::Value,
+    },
     Usage {
         input_tokens: u64,
         output_tokens: u64,
@@ -406,6 +413,7 @@ pub struct AnthropicJsonAcc {
     compaction_seen_text: bool,
     tools: Vec<(String, String, serde_json::Value)>,
     hosted_searches: Vec<(String, String)>,
+    hosted_fetches: Vec<(String, String, serde_json::Value)>,
     input_tokens: u64,
     output_tokens: u64,
     cache_read: u64,
@@ -429,6 +437,7 @@ impl AnthropicJsonAcc {
             compaction_seen_text: false,
             tools: Vec::new(),
             hosted_searches: Vec::new(),
+            hosted_fetches: Vec::new(),
             input_tokens: 0,
             output_tokens: 0,
             cache_read: 0,
@@ -475,6 +484,14 @@ impl AnthropicJsonAcc {
             } => self
                 .hosted_searches
                 .push((tool_use_id.clone(), query.clone())),
+            CursorStreamEvent::HostedFetch {
+                tool_use_id,
+                url,
+                result_content,
+            } => {
+                self.hosted_fetches
+                    .push((tool_use_id.clone(), url.clone(), result_content.clone()))
+            },
             CursorStreamEvent::ThinkingDelta {
                 text,
             } if self.compaction_mode => {
@@ -501,6 +518,7 @@ impl AnthropicJsonAcc {
             || (self.compaction_mode && !self.compaction_thinking_fallback.is_empty())
             || !self.tools.is_empty()
             || !self.hosted_searches.is_empty()
+            || !self.hosted_fetches.is_empty()
     }
 
     pub fn usage_pair(&self) -> (u64, u64) {
@@ -524,7 +542,11 @@ impl AnthropicJsonAcc {
             std::mem::take(&mut self.text)
         };
         let mut content = Vec::new();
-        if !text.is_empty() || (self.tools.is_empty() && self.hosted_searches.is_empty()) {
+        if !text.is_empty()
+            || (self.tools.is_empty()
+                && self.hosted_searches.is_empty()
+                && self.hosted_fetches.is_empty())
+        {
             content.push(serde_json::json!({
                 "type": "text",
                 "text": text,
@@ -551,6 +573,9 @@ impl AnthropicJsonAcc {
                 "content": [],
             }));
         }
+        for (id, url, result_content) in &self.hosted_fetches {
+            push_hosted_fetch_blocks(&mut content, id, url, result_content.clone());
+        }
         let stop_reason = if self.tools.is_empty() { "end_turn" } else { "tool_use" };
         let (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) =
             self.normalized_usage();
@@ -568,7 +593,8 @@ impl AnthropicJsonAcc {
                 "cache_creation_input_tokens": cache_write_tokens,
                 "cache_read_input_tokens": cache_read_tokens,
                 "server_tool_use": {
-                    "web_search_requests": self.hosted_searches.len()
+                    "web_search_requests": self.hosted_searches.len(),
+                    "web_fetch_requests": self.hosted_fetches.len()
                 }
             }
         })
@@ -636,6 +662,7 @@ fn decode_cursor_upstream_with_allowed_mode(
     let mut compaction_seen_text = false;
     let mut tool_content: Vec<serde_json::Value> = Vec::new();
     let mut hosted_search_count = 0_u64;
+    let mut hosted_fetch_count = 0_u64;
     let mut final_input_tokens: u64 = 0;
     let mut final_output_tokens: u64 = 0;
     let mut final_cache_read: u64 = 0;
@@ -714,6 +741,19 @@ fn decode_cursor_upstream_with_allowed_mode(
                 }));
                 hosted_search_count = hosted_search_count.saturating_add(1);
             },
+            CursorStreamEvent::HostedFetch {
+                tool_use_id,
+                url,
+                result_content,
+            } => {
+                push_hosted_fetch_blocks(
+                    &mut tool_content,
+                    tool_use_id,
+                    url,
+                    result_content.clone(),
+                );
+                hosted_fetch_count = hosted_fetch_count.saturating_add(1);
+            },
             CursorStreamEvent::End => break,
             _ => {},
         }
@@ -759,7 +799,8 @@ fn decode_cursor_upstream_with_allowed_mode(
             "cache_creation_input_tokens": cache_write_tokens,
             "cache_read_input_tokens": cache_read_tokens,
             "server_tool_use": {
-                "web_search_requests": hosted_search_count
+                "web_search_requests": hosted_search_count,
+                "web_fetch_requests": hosted_fetch_count
             }
         }
     }))
@@ -875,6 +916,11 @@ fn push_interaction_stream_events(
     {
         events.push(search);
     }
+    if let Some(completed) = update.tool_call_completed.as_ref()
+        && let Some(fetch) = hosted_web_fetch_from_completed(completed)
+    {
+        events.push(fetch);
+    }
     // Local execution is requested separately by ExecServerMessage and only
     // that message carries the ids needed to return a native result.
     // Nested Task deltas (tag 2) carry another InteractionUpdate — flatten
@@ -970,6 +1016,74 @@ pub(crate) fn hosted_web_search_from_started(
         tool_use_id: format!("srvtoolu_{raw_id}"),
         query: args.search_term.clone(),
     })
+}
+
+pub(crate) fn hosted_web_fetch_from_completed(
+    completed: &super::proto::ToolCallCompleted,
+) -> Option<CursorStreamEvent> {
+    let tool_call = completed.tool_call.as_ref()?;
+    let (args, result) = if let Some(fetch) = tool_call.web_fetch_tool_call.as_ref() {
+        (fetch.args.as_ref(), fetch.result.as_ref())
+    } else {
+        let fetch = tool_call.fetch_tool_call.as_ref()?;
+        (fetch.args.as_ref(), fetch.result.as_ref())
+    };
+    let args = args?;
+    let result = result?;
+    let raw_id = (!args.tool_call_id.trim().is_empty())
+        .then_some(args.tool_call_id.trim())
+        .or_else(|| (!completed.call_id.trim().is_empty()).then_some(completed.call_id.trim()))?;
+    let result_content = if let Some(success) = result.success.as_ref() {
+        serde_json::json!({
+            "type": "web_fetch_result",
+            "url": if success.url.is_empty() { args.url.as_str() } else { success.url.as_str() },
+            "content": {
+                "type": "document",
+                "source": {
+                    "type": "text",
+                    "media_type": "text/plain",
+                    "data": success.markdown
+                },
+                "title": null,
+                "citations": {"enabled": false}
+            },
+            "retrieved_at": null
+        })
+    } else if result.rejected.is_some() {
+        serde_json::json!({
+            "type": "web_fetch_tool_result_error",
+            "error_code": "url_not_allowed"
+        })
+    } else {
+        serde_json::json!({
+            "type": "web_fetch_tool_result_error",
+            "error_code": "unavailable"
+        })
+    };
+    Some(CursorStreamEvent::HostedFetch {
+        tool_use_id: format!("srvtoolu_{raw_id}"),
+        url: args.url.clone(),
+        result_content,
+    })
+}
+
+fn push_hosted_fetch_blocks(
+    content: &mut Vec<serde_json::Value>,
+    id: &str,
+    url: &str,
+    result_content: serde_json::Value,
+) {
+    content.push(serde_json::json!({
+        "type": "server_tool_use",
+        "id": id,
+        "name": "web_fetch",
+        "input": {"url": url},
+    }));
+    content.push(serde_json::json!({
+        "type": "web_fetch_tool_result",
+        "tool_use_id": id,
+        "content": result_content
+    }));
 }
 
 fn flush_eos_filter_at_depth(
@@ -1377,6 +1491,37 @@ mod tests {
         assert_eq!(json["content"][2]["type"], "web_search_tool_result");
         assert_eq!(json["stop_reason"], "end_turn");
         assert_eq!(json["usage"]["server_tool_use"]["web_search_requests"], 1);
+    }
+
+    #[test]
+    fn json_acc_exposes_cursor_hosted_web_fetch_with_document() {
+        let mut acc = AnthropicJsonAcc::new(9);
+        acc.push(&CursorStreamEvent::HostedFetch {
+            tool_use_id: "srvtoolu_wf-1".into(),
+            url: "https://example.com/doc".into(),
+            result_content: serde_json::json!({
+                "type": "web_fetch_result",
+                "url": "https://example.com/doc",
+                "content": {
+                    "type": "document",
+                    "source": {
+                        "type": "text",
+                        "media_type": "text/plain",
+                        "data": "body"
+                    }
+                }
+            }),
+        });
+        acc.push(&CursorStreamEvent::TextDelta {
+            text: "Fetch-backed answer".into(),
+        });
+        let json = acc.into_message_json("msg_fetch", "claude-fable-5-1");
+        assert_eq!(json["content"][1]["type"], "server_tool_use");
+        assert_eq!(json["content"][1]["name"], "web_fetch");
+        assert_eq!(json["content"][1]["input"]["url"], "https://example.com/doc");
+        assert_eq!(json["content"][2]["type"], "web_fetch_tool_result");
+        assert_eq!(json["content"][2]["content"]["content"]["source"]["data"], "body");
+        assert_eq!(json["usage"]["server_tool_use"]["web_fetch_requests"], 1);
     }
 
     #[test]

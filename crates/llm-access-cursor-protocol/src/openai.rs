@@ -244,6 +244,11 @@ fn convert_tools(tools: &Value) -> anyhow::Result<Value> {
                 "description": "Search the web",
                 "input_schema": {"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}
             })),
+            "web_fetch" => out.push(json!({
+                "name": "WebFetch",
+                "description": "Fetch and read a web page",
+                "input_schema": {"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}
+            })),
             "x_search" => out.push(json!({
                 "name": "XSearch",
                 "description": "Search X",
@@ -380,6 +385,66 @@ fn convert_input(input: Option<&Value>) -> anyhow::Result<(Vec<Message>, Vec<Str
                         "tool_use_id": id,
                         "content": content
                     }]),
+                });
+            },
+            "web_search_call" => {
+                let id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("web_search_call lacks id"))?;
+                let tool_use_id = if id.starts_with("srvtoolu_") {
+                    id.to_string()
+                } else {
+                    format!("srvtoolu_{id}")
+                };
+                let action = item.get("action").cloned().unwrap_or_else(|| json!({}));
+                let action_type = action
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("search");
+                let (name, input, result_type, result_content) = if action_type == "open_page" {
+                    let url = action.get("url").cloned().unwrap_or_else(|| json!(""));
+                    (
+                        "web_fetch",
+                        json!({"url": url}),
+                        "web_fetch_tool_result",
+                        json!({
+                            "type": "web_fetch_result",
+                            "url": url,
+                            "content": {
+                                "type": "document",
+                                "source": {"type": "text", "media_type": "text/plain", "data": ""},
+                                "title": null,
+                                "citations": {"enabled": false}
+                            },
+                            "retrieved_at": null
+                        }),
+                    )
+                } else {
+                    (
+                        "web_search",
+                        json!({
+                            "query": action.get("query").cloned().unwrap_or_else(|| json!(""))
+                        }),
+                        "web_search_tool_result",
+                        json!([]),
+                    )
+                };
+                messages.push(Message {
+                    role: "assistant".into(),
+                    content: json!([
+                        {
+                            "type": "server_tool_use",
+                            "id": tool_use_id,
+                            "name": name,
+                            "input": input
+                        },
+                        {
+                            "type": result_type,
+                            "tool_use_id": tool_use_id,
+                            "content": result_content
+                        }
+                    ]),
                 });
             },
             // Responses may carry a compaction result as a standalone item.
@@ -544,8 +609,20 @@ pub struct AnthropicToResponses {
     compaction_output_index: Option<usize>,
     compaction_active_index: Option<usize>,
     tool_item_ids: Vec<String>,
+    hosted_tools: Vec<HostedResponsesTool>,
     output_items: Vec<Value>,
     stop_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct HostedResponsesTool {
+    anthropic_index: usize,
+    tool_use_id: String,
+    item_id: String,
+    name: String,
+    arguments: String,
+    output_index: usize,
+    completed: bool,
 }
 
 impl AnthropicToResponses {
@@ -698,6 +775,19 @@ impl AnthropicToResponses {
                     },
                     Some("input_json_delta") => {
                         if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
+                            let content_index = value
+                                .get("index")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(usize::MAX as u64)
+                                as usize;
+                            if let Some(hosted) = self
+                                .hosted_tools
+                                .iter_mut()
+                                .find(|tool| tool.anthropic_index == content_index)
+                            {
+                                hosted.arguments.push_str(partial);
+                                return Vec::new();
+                            }
                             let index = self.tool_index.saturating_sub(1);
                             let tool_item_id = self.tool_item_ids.get(index).map(String::as_str);
                             if let Some(item) = self.output_items.iter_mut().find(|item| {
@@ -795,6 +885,16 @@ impl AnthropicToResponses {
                         "output_index": output_index,
                         "item": item
                     }))
+                } else if block.get("type").and_then(Value::as_str) == Some("server_tool_use") {
+                    self.start_hosted_tool(
+                        value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize,
+                        &block,
+                    )
+                } else if matches!(
+                    block.get("type").and_then(Value::as_str),
+                    Some("web_search_tool_result" | "web_fetch_tool_result")
+                ) {
+                    self.finish_hosted_tool(&block)
                 } else {
                     Vec::new()
                 }
@@ -900,6 +1000,127 @@ impl AnthropicToResponses {
             "content_index": 0,
             "delta": text,
             "logprobs": []
+        })));
+        out
+    }
+
+    fn start_hosted_tool(&mut self, anthropic_index: usize, block: &Value) -> Vec<u8> {
+        let tool_use_id = block
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let name = block
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("web_search")
+            .to_string();
+        let item_id = format!(
+            "ws_{}",
+            tool_use_id
+                .strip_prefix("srvtoolu_")
+                .unwrap_or(&tool_use_id)
+        );
+        let output_index = self.allocate_output_index();
+        let item = json!({
+            "type": "web_search_call",
+            "id": item_id,
+            "status": "in_progress"
+        });
+        self.output_items.push(item.clone());
+        self.hosted_tools.push(HostedResponsesTool {
+            anthropic_index,
+            tool_use_id,
+            item_id: item_id.clone(),
+            name,
+            arguments: String::new(),
+            output_index,
+            completed: false,
+        });
+        let mut out = self.emit(json!({
+            "type": "response.output_item.added",
+            "output_index": output_index,
+            "item": item
+        }));
+        out.extend(self.emit(json!({
+            "type": "response.web_search_call.in_progress",
+            "output_index": output_index,
+            "item_id": item_id
+        })));
+        out.extend(self.emit(json!({
+            "type": "response.web_search_call.searching",
+            "output_index": output_index,
+            "item_id": item_id
+        })));
+        out
+    }
+
+    fn finish_hosted_tool(&mut self, block: &Value) -> Vec<u8> {
+        let tool_use_id = block
+            .get("tool_use_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(index) = self
+            .hosted_tools
+            .iter()
+            .position(|tool| tool.tool_use_id == tool_use_id && !tool.completed)
+        else {
+            return Vec::new();
+        };
+        let (item_id, output_index, action) = {
+            let tool = &self.hosted_tools[index];
+            let arguments = serde_json::from_str::<Value>(&tool.arguments).unwrap_or_else(|_| {
+                if tool.name == "web_fetch" { json!({"url": ""}) } else { json!({"query": ""}) }
+            });
+            let action = if tool.name == "web_fetch" {
+                json!({
+                    "type": "open_page",
+                    "url": arguments.get("url").and_then(Value::as_str)
+                })
+            } else {
+                let sources = block
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|result| {
+                        result
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .map(|url| json!({"type": "url", "url": url}))
+                    })
+                    .collect::<Vec<_>>();
+                json!({
+                    "type": "search",
+                    "query": arguments.get("query").and_then(Value::as_str).unwrap_or(""),
+                    "sources": sources
+                })
+            };
+            (tool.item_id.clone(), tool.output_index, action)
+        };
+        let item = json!({
+            "type": "web_search_call",
+            "id": item_id,
+            "status": "completed",
+            "action": action
+        });
+        if let Some(stored) = self
+            .output_items
+            .iter_mut()
+            .find(|stored| stored.get("id").and_then(Value::as_str) == Some(item_id.as_str()))
+        {
+            *stored = item.clone();
+        }
+        self.hosted_tools[index].completed = true;
+        let mut out = self.emit(json!({
+            "type": "response.web_search_call.completed",
+            "output_index": output_index,
+            "item_id": item_id
+        }));
+        out.extend(self.emit(json!({
+            "type": "response.output_item.done",
+            "output_index": output_index,
+            "item": item
         })));
         out
     }
@@ -1318,6 +1539,45 @@ fn anthropic_message_to_sse(value: &Value, model: &str) -> Vec<u8> {
                     .to_string(),
                 ));
             },
+            "server_tool_use" => {
+                events.extend(encode_sse_event(
+                    Some("content_block_start"),
+                    &json!({
+                        "type": "content_block_start",
+                        "index": index,
+                        "content_block": {
+                            "type": "server_tool_use",
+                            "id": block.get("id").cloned().unwrap_or(json!("")),
+                            "name": block.get("name").cloned().unwrap_or(json!("web_search"))
+                        }
+                    })
+                    .to_string(),
+                ));
+                let input = block.get("input").cloned().unwrap_or(json!({}));
+                events.extend(encode_sse_event(
+                    Some("content_block_delta"),
+                    &json!({
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": input.to_string()
+                        }
+                    })
+                    .to_string(),
+                ));
+            },
+            "web_search_tool_result" | "web_fetch_tool_result" => {
+                events.extend(encode_sse_event(
+                    Some("content_block_start"),
+                    &json!({
+                        "type": "content_block_start",
+                        "index": index,
+                        "content_block": block
+                    })
+                    .to_string(),
+                ));
+            },
             "thinking" => {
                 let text = block.get("thinking").and_then(Value::as_str).unwrap_or("");
                 events.extend(encode_sse_event(
@@ -1456,6 +1716,98 @@ mod tests {
         assert_eq!(request.messages.len(), 3);
         assert_eq!(request.extra["output_config"]["effort"], "high");
         assert_eq!(request.extra["tools"][0]["name"], "lookup");
+    }
+
+    #[test]
+    fn responses_to_messages_maps_hosted_web_tools_and_history() {
+        let body = json!({
+            "model": "claude-fable-5-1",
+            "input": [
+                {"type":"web_search_call","id":"ws_search","status":"completed","action":{
+                    "type":"search","query":"rust async","sources":[]
+                }},
+                {"type":"web_search_call","id":"ws_fetch","status":"completed","action":{
+                    "type":"open_page","url":"https://example.com/doc"
+                }}
+            ],
+            "tools": [{"type":"web_search"}, {"type":"web_fetch"}]
+        });
+        let request = responses_to_messages(&body).unwrap();
+        assert_eq!(request.extra["tools"][0]["name"], "WebSearch");
+        assert_eq!(request.extra["tools"][1]["name"], "WebFetch");
+        assert_eq!(request.messages[0].content[0]["name"], "web_search");
+        assert_eq!(request.messages[0].content[0]["input"]["query"], "rust async");
+        assert_eq!(request.messages[1].content[0]["name"], "web_fetch");
+        assert_eq!(request.messages[1].content[0]["input"]["url"], "https://example.com/doc");
+    }
+
+    #[test]
+    fn messages_to_responses_exposes_hosted_search_and_fetch_as_web_calls() {
+        let response = messages_json_to_responses(
+            &json!({
+                "model":"claude-fable-5-1",
+                "content":[
+                    {"type":"server_tool_use","id":"srvtoolu_search","name":"web_search","input":{"query":"rust async"}},
+                    {"type":"web_search_tool_result","tool_use_id":"srvtoolu_search","content":[]},
+                    {"type":"server_tool_use","id":"srvtoolu_fetch","name":"web_fetch","input":{"url":"https://example.com/doc"}},
+                    {"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_fetch","content":{
+                        "type":"web_fetch_result","url":"https://example.com/doc","content":{
+                            "type":"document","source":{"type":"text","media_type":"text/plain","data":"body"}
+                        }
+                    }},
+                    {"type":"text","text":"done"}
+                ],
+                "stop_reason":"end_turn",
+                "usage":{"input_tokens":4,"output_tokens":2}
+            }),
+            "resp_web",
+            "claude-fable-5-1",
+        );
+        let calls = response["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "web_search_call")
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["status"], "completed");
+        assert_eq!(calls[0]["action"]["type"], "search");
+        assert_eq!(calls[0]["action"]["query"], "rust async");
+        assert_eq!(calls[1]["action"]["type"], "open_page");
+        assert_eq!(calls[1]["action"]["url"], "https://example.com/doc");
+    }
+
+    #[test]
+    fn streamed_messages_expose_standard_web_search_call_lifecycle() {
+        let mut translator = AnthropicToResponses::new(
+            "resp_stream_web".to_string(),
+            "claude-fable-5-1".to_string(),
+        );
+        let anthropic = anthropic_message_to_sse(
+            &json!({
+                "model":"claude-fable-5-1",
+                "content":[
+                    {"type":"server_tool_use","id":"srvtoolu_fetch","name":"web_fetch","input":{"url":"https://example.com/doc"}},
+                    {"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_fetch","content":{
+                        "type":"web_fetch_result","url":"https://example.com/doc","content":{
+                            "type":"document","source":{"type":"text","media_type":"text/plain","data":"body"}
+                        }
+                    }},
+                    {"type":"text","text":"done"}
+                ],
+                "stop_reason":"end_turn",
+                "usage":{"input_tokens":4,"output_tokens":2}
+            }),
+            "claude-fable-5-1",
+        );
+        let mut bytes = translator.push(&anthropic);
+        bytes.extend(translator.finish());
+        let rendered = String::from_utf8(bytes).unwrap();
+        assert!(rendered.contains("\"type\":\"response.web_search_call.in_progress\""));
+        assert!(rendered.contains("\"type\":\"response.web_search_call.searching\""));
+        assert!(rendered.contains("\"type\":\"response.web_search_call.completed\""));
+        assert!(rendered.contains("\"type\":\"open_page\""));
+        assert!(rendered.contains("https://example.com/doc"));
     }
 
     #[test]

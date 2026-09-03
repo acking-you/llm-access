@@ -915,6 +915,8 @@ pub struct CreatePlanArgs {
 pub struct WebSearchToolCall {
     #[prost(message, optional, tag = "1")]
     pub args: Option<WebSearchArgs>,
+    #[prost(message, optional, tag = "2")]
+    pub result: Option<WebSearchResult>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -926,9 +928,49 @@ pub struct WebSearchArgs {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct WebSearchResult {
+    #[prost(message, optional, tag = "1")]
+    pub success: Option<WebSearchSuccess>,
+    #[prost(message, optional, tag = "2")]
+    pub error: Option<WebSearchError>,
+    #[prost(message, optional, tag = "3")]
+    pub rejected: Option<WebSearchRejected>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct WebSearchSuccess {
+    #[prost(message, repeated, tag = "1")]
+    pub references: Vec<WebSearchReference>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct WebSearchReference {
+    #[prost(string, tag = "1")]
+    pub title: String,
+    #[prost(string, tag = "2")]
+    pub url: String,
+    #[prost(string, tag = "3")]
+    pub chunk: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct WebSearchError {
+    #[prost(string, tag = "1")]
+    pub error: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct WebSearchRejected {
+    #[prost(string, tag = "1")]
+    pub reason: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct FetchToolCall {
     #[prost(message, optional, tag = "1")]
     pub args: Option<FetchArgs>,
+    #[prost(message, optional, tag = "2")]
+    pub result: Option<WebFetchResult>,
 }
 
 /// ToolCall tag 37. Args match `WebFetchArgs` (url=1, tool_call_id=2).
@@ -936,6 +978,8 @@ pub struct FetchToolCall {
 pub struct WebFetchToolCall {
     #[prost(message, optional, tag = "1")]
     pub args: Option<FetchArgs>,
+    #[prost(message, optional, tag = "2")]
+    pub result: Option<WebFetchResult>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -944,6 +988,40 @@ pub struct FetchArgs {
     pub url: String,
     #[prost(string, tag = "2")]
     pub tool_call_id: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct WebFetchResult {
+    #[prost(message, optional, tag = "1")]
+    pub success: Option<WebFetchSuccess>,
+    #[prost(message, optional, tag = "2")]
+    pub error: Option<WebFetchError>,
+    #[prost(message, optional, tag = "3")]
+    pub rejected: Option<WebFetchRejected>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct WebFetchSuccess {
+    #[prost(string, tag = "1")]
+    pub url: String,
+    #[prost(string, tag = "2")]
+    pub markdown: String,
+    // output_location (tag 3) is an IDE-local artifact location and is not
+    // needed on the gateway response path.
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct WebFetchError {
+    #[prost(string, tag = "1")]
+    pub url: String,
+    #[prost(string, tag = "2")]
+    pub error: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct WebFetchRejected {
+    #[prost(string, tag = "1")]
+    pub reason: String,
 }
 
 /// `agent.v1.TaskToolCall` — Cursor native Task / subagent (ToolCall tag 19).
@@ -2079,6 +2157,14 @@ mod tests {
                     url: "https://example.com".into(),
                     tool_call_id: "wf-1".into(),
                 }),
+                result: Some(WebFetchResult {
+                    success: Some(WebFetchSuccess {
+                        url: "https://example.com".into(),
+                        markdown: "# Example".into(),
+                    }),
+                    error: None,
+                    rejected: None,
+                }),
             }),
             ..Default::default()
         };
@@ -2090,9 +2176,11 @@ mod tests {
             "web_fetch_tool_call tag 37 missing in {buf:?}"
         );
         let decoded = ToolCall::decode(&buf[..]).unwrap();
-        let args = decoded.web_fetch_tool_call.unwrap().args.unwrap();
+        let web_fetch = decoded.web_fetch_tool_call.unwrap();
+        let args = web_fetch.args.unwrap();
         assert_eq!(args.url, "https://example.com");
         assert_eq!(args.tool_call_id, "wf-1");
+        assert_eq!(web_fetch.result.unwrap().success.unwrap().markdown, "# Example");
         assert!(decoded.fetch_tool_call.is_none());
     }
 

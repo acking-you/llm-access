@@ -168,6 +168,7 @@ fn frame_cursor_stream_with_allowed_mode(
                 event,
                 CursorStreamEvent::NativeTool { .. }
                     | CursorStreamEvent::HostedSearch { .. }
+                    | CursorStreamEvent::HostedFetch { .. }
                     | CursorStreamEvent::Usage { .. }
             )
         {
@@ -231,6 +232,11 @@ fn frame_cursor_stream_with_allowed_mode(
                 tool_use_id,
                 query,
             } => framer.emit_hosted_web_search(tool_use_id, query),
+            CursorStreamEvent::HostedFetch {
+                tool_use_id,
+                url,
+                result_content,
+            } => framer.emit_hosted_web_fetch(tool_use_id, url, result_content),
         }
     }
 
@@ -356,6 +362,7 @@ struct CursorSseState {
     usage_cache_read_tokens: u64,
     usage_cache_write_tokens: u64,
     hosted_web_search_requests: u64,
+    hosted_web_fetch_requests: u64,
     /// Last `message_delta` usage progress snapshot (Claude Code Out meter).
     last_progress_input: u64,
     last_progress_output: u64,
@@ -393,6 +400,7 @@ impl Default for CursorSseState {
             usage_cache_read_tokens: 0,
             usage_cache_write_tokens: 0,
             hosted_web_search_requests: 0,
+            hosted_web_fetch_requests: 0,
             last_progress_input: 0,
             last_progress_output: 0,
             last_progress_cache_read: 0,
@@ -1010,6 +1018,75 @@ impl<'a> CursorSseFramer<'a> {
             self.state.hosted_web_search_requests.saturating_add(1);
     }
 
+    /// Emit a complete Cursor-hosted WebFetch lifecycle. Cursor consumes the
+    /// page itself; the completed protobuf result carries the fetched document
+    /// that is surfaced here for downstream clients and agent UIs.
+    pub fn emit_hosted_web_fetch(
+        &mut self,
+        tool_use_id: &str,
+        url: &str,
+        result_content: &serde_json::Value,
+    ) {
+        if self.state.finalized {
+            return;
+        }
+        self.close_open_blocks();
+        self.ensure_start();
+        let tool_index = self.next_content_block_index();
+        let result_index = self.next_content_block_index();
+        write_sse_event(
+            self.output,
+            EVENT_CONTENT_BLOCK_START,
+            &serde_json::json!({
+                "type": "content_block_start",
+                "index": tool_index,
+                "content_block": {
+                    "type": "server_tool_use",
+                    "id": tool_use_id,
+                    "name": "web_fetch",
+                    "input": {}
+                }
+            }),
+        );
+        write_sse_event(
+            self.output,
+            EVENT_CONTENT_BLOCK_DELTA,
+            &serde_json::json!({
+                "type": "content_block_delta",
+                "index": tool_index,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": serde_json::json!({"url": url}).to_string()
+                }
+            }),
+        );
+        write_sse_event(
+            self.output,
+            EVENT_CONTENT_BLOCK_STOP,
+            &serde_json::json!({"type": "content_block_stop", "index": tool_index}),
+        );
+        write_sse_event(
+            self.output,
+            EVENT_CONTENT_BLOCK_START,
+            &serde_json::json!({
+                "type": "content_block_start",
+                "index": result_index,
+                "content_block": {
+                    "type": "web_fetch_tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": result_content
+                }
+            }),
+        );
+        write_sse_event(
+            self.output,
+            EVENT_CONTENT_BLOCK_STOP,
+            &serde_json::json!({"type": "content_block_stop", "index": result_index}),
+        );
+        self.state.hosted_web_fetch_requests =
+            self.state.hosted_web_fetch_requests.saturating_add(1);
+    }
+
     /// Emit a single-tool pause. This preserves the historical wire sequence
     /// while [`Self::emit_tool_use_block`] also permits batched tool calls.
     pub fn emit_tool_pause(&mut self, tool_use_id: &str, tool_name: &str, partial_json: &str) {
@@ -1058,7 +1135,8 @@ impl<'a> CursorSseFramer<'a> {
                 "cache_creation_input_tokens": cache_write,
                 "cache_read_input_tokens": cache_read,
                 "server_tool_use": {
-                    "web_search_requests": self.state.hosted_web_search_requests
+                    "web_search_requests": self.state.hosted_web_search_requests,
+                    "web_fetch_requests": self.state.hosted_web_fetch_requests
                 }
             }
         });
@@ -1186,6 +1264,11 @@ impl CursorSseEncoder {
                 tool_use_id,
                 query,
             } => framer.emit_hosted_web_search(tool_use_id, query),
+            CursorStreamEvent::HostedFetch {
+                tool_use_id,
+                url,
+                result_content,
+            } => framer.emit_hosted_web_fetch(tool_use_id, url, result_content),
             CursorStreamEvent::End => framer.emit_final_message("end_turn"),
             CursorStreamEvent::Session {
                 ..
@@ -2050,6 +2133,49 @@ mod tests {
             .expect("message_delta");
         assert_eq!(final_delta.1["delta"]["stop_reason"], "end_turn");
         assert_eq!(final_delta.1["usage"]["server_tool_use"]["web_search_requests"], 1);
+    }
+
+    #[test]
+    fn incremental_encoder_exposes_hosted_web_fetch_and_document() {
+        let mut encoder = CursorSseEncoder::new("msg_fetch", "claude-fable-5-1");
+        encoder.push_event(&CursorStreamEvent::HostedFetch {
+            tool_use_id: "srvtoolu_wf-1".into(),
+            url: "https://example.com/doc".into(),
+            result_content: serde_json::json!({
+                "type": "web_fetch_result",
+                "url": "https://example.com/doc",
+                "content": {
+                    "type": "document",
+                    "source": {
+                        "type": "text",
+                        "media_type": "text/plain",
+                        "data": "# Fetched\nbody"
+                    }
+                }
+            }),
+        });
+        encoder.push_event(&CursorStreamEvent::TextDelta {
+            text: "Fetch-backed answer".into(),
+        });
+        encoder.push_event(&CursorStreamEvent::End);
+        let rendered = String::from_utf8(encoder.take_bytes()).unwrap();
+        let events = parse_sse_events(&rendered);
+        assert!(events.iter().any(|(_, data)| {
+            data["content_block"]["type"] == "server_tool_use"
+                && data["content_block"]["name"] == "web_fetch"
+        }));
+        assert!(events.iter().any(|(_, data)| {
+            data["content_block"]["type"] == "web_fetch_tool_result"
+                && data["content_block"]["content"]["content"]["source"]["data"]
+                    == "# Fetched\nbody"
+        }));
+        let final_delta = events
+            .iter()
+            .rev()
+            .find(|(_, data)| data["type"] == "message_delta")
+            .expect("message_delta");
+        assert_eq!(final_delta.1["delta"]["stop_reason"], "end_turn");
+        assert_eq!(final_delta.1["usage"]["server_tool_use"]["web_fetch_requests"], 1);
     }
 
     #[test]

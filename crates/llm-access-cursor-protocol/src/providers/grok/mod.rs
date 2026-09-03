@@ -30,7 +30,7 @@ use crate::{
         error::json_error,
         schema::{CountTokensResponse, MessagesRequest},
     },
-    monitor::MonitorHandle,
+    monitor::{MonitorHandle, OpenAiResponsesUsageTracker},
     provider::{CursorAccountPoolError, CursorAccountSelection, Provider, RequestContext},
     registry::GROK_MODELS,
 };
@@ -446,24 +446,40 @@ fn passthrough_stream(
             builder = builder.header(*name, value);
         }
     }
-    let stream = upstream.bytes_stream().map(move |item| match item {
-        Ok(chunk) => {
-            if let Some(monitor) = monitor.as_ref() {
-                monitor.stream_progress(&req_id, chunk.len() as u64, 1, None, None);
-            }
-            Ok::<Bytes, Infallible>(chunk)
+    let stream = upstream.bytes_stream().scan(
+        (monitor, req_id, OpenAiResponsesUsageTracker::default()),
+        move |(monitor, req_id, usage_tracker), item| {
+            let output = match item {
+                Ok(chunk) => {
+                    let (input_tokens, cache_read_tokens, output_tokens) =
+                        usage_tracker.push(&chunk);
+                    if let Some(monitor) = monitor.as_ref() {
+                        monitor.stream_progress_with_cache(
+                            req_id.as_str(),
+                            chunk.len() as u64,
+                            1,
+                            input_tokens,
+                            cache_read_tokens,
+                            None,
+                            output_tokens,
+                        );
+                    }
+                    Ok::<Bytes, Infallible>(chunk)
+                },
+                Err(_) => {
+                    if let Some(monitor) = monitor.as_ref() {
+                        monitor.request_failed(
+                            req_id.as_str(),
+                            Some(StatusCode::BAD_GATEWAY.as_u16()),
+                            "Grok upstream response stream failed",
+                        );
+                    }
+                    Ok(grok_passthrough_failed_sse(&model))
+                },
+            };
+            std::future::ready(Some(output))
         },
-        Err(_) => {
-            if let Some(monitor) = monitor.as_ref() {
-                monitor.request_failed(
-                    &req_id,
-                    Some(StatusCode::BAD_GATEWAY.as_u16()),
-                    "Grok upstream response stream failed",
-                );
-            }
-            Ok(grok_passthrough_failed_sse(&model))
-        },
-    });
+    );
     builder.body(Body::from_stream(stream)).unwrap_or_else(|_| {
         (
             [

@@ -189,6 +189,7 @@ pub(crate) struct AdminUsageEventView {
     pub(crate) routing_diagnostics_json: Option<String>,
     pub(crate) endpoint: String,
     pub(crate) model: Option<String>,
+    pub(crate) mapped_model: Option<String>,
     pub(crate) status_code: i32,
     pub(crate) input_uncached_tokens: u64,
     pub(crate) input_cached_tokens: u64,
@@ -818,6 +819,7 @@ impl From<&UsageEvent> for AdminUsageEventView {
             routing_diagnostics_json: value.routing_diagnostics_json.clone(),
             endpoint: value.endpoint.clone(),
             model: value.model.clone(),
+            mapped_model: value.mapped_model.clone(),
             status_code: value.status_code.clamp(0, i64::from(i32::MAX)) as i32,
             input_uncached_tokens: non_negative_i64_to_u64(value.input_uncached_tokens)
                 .unwrap_or(0),

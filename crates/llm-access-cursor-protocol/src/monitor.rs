@@ -15,6 +15,7 @@ use std::{
 };
 
 use llm_access_core::usage::UsageRetryDetails;
+use llm_access_support::sse::SseDecoder;
 use tokio::sync::mpsc;
 
 use crate::provider::ManagedRequestMetadata;
@@ -172,6 +173,79 @@ pub struct CompletedRequest {
     pub retry: UsageRetryDetails,
     /// Terminal error when present.
     pub error: Option<String>,
+}
+
+const MAX_RESPONSES_USAGE_JSON_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponsesUsageWireFormat {
+    Json,
+    Sse,
+}
+
+/// Incrementally extracts usage from either one-shot OpenAI Responses JSON or
+/// a Responses SSE stream without buffering provider output in the data path.
+#[derive(Default)]
+pub struct OpenAiResponsesUsageTracker {
+    format: Option<ResponsesUsageWireFormat>,
+    json_buffer: Vec<u8>,
+    sse_decoder: SseDecoder,
+    disabled: bool,
+}
+
+impl OpenAiResponsesUsageTracker {
+    /// Consume one upstream body chunk and return the newest complete usage
+    /// sample, expressed as uncached input, cached input, and output tokens.
+    pub fn push(&mut self, bytes: &[u8]) -> (Option<u64>, Option<u64>, Option<u64>) {
+        if self.disabled || bytes.is_empty() {
+            return (None, None, None);
+        }
+        let format = *self.format.get_or_insert_with(|| {
+            match bytes
+                .iter()
+                .copied()
+                .find(|byte| !byte.is_ascii_whitespace())
+            {
+                Some(b'{') | Some(b'[') => ResponsesUsageWireFormat::Json,
+                _ => ResponsesUsageWireFormat::Sse,
+            }
+        });
+        match format {
+            ResponsesUsageWireFormat::Json => self.push_json(bytes),
+            ResponsesUsageWireFormat::Sse => self.push_sse(bytes),
+        }
+    }
+
+    fn push_json(&mut self, bytes: &[u8]) -> (Option<u64>, Option<u64>, Option<u64>) {
+        if self.json_buffer.len().saturating_add(bytes.len()) > MAX_RESPONSES_USAGE_JSON_BYTES {
+            self.disabled = true;
+            self.json_buffer.clear();
+            return (None, None, None);
+        }
+        self.json_buffer.extend_from_slice(bytes);
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&self.json_buffer) else {
+            return (None, None, None);
+        };
+        usage_breakdown_from_openai_responses_json(&value)
+    }
+
+    fn push_sse(&mut self, bytes: &[u8]) -> (Option<u64>, Option<u64>, Option<u64>) {
+        let Ok(events) = self.sse_decoder.push(bytes) else {
+            self.disabled = true;
+            return (None, None, None);
+        };
+        let mut latest = (None, None, None);
+        for event in events {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.data) else {
+                continue;
+            };
+            let usage = usage_breakdown_from_openai_responses_json(&value);
+            latest.0 = usage.0.or(latest.0);
+            latest.1 = usage.1.or(latest.1);
+            latest.2 = usage.2.or(latest.2);
+        }
+        latest
+    }
 }
 
 #[derive(Debug)]
@@ -697,6 +771,30 @@ pub fn usage_breakdown_from_anthropic_json(
     )
 }
 
+/// Parse an OpenAI Responses usage object or a terminal Responses event.
+/// OpenAI's `input_tokens` includes cached input, while the shared usage
+/// contract stores cached and uncached input separately.
+pub fn usage_breakdown_from_openai_responses_json(
+    value: &serde_json::Value,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let usage = value
+        .pointer("/response/usage")
+        .or_else(|| value.get("usage"))
+        .unwrap_or(value);
+    let input_total = usage
+        .get("input_tokens")
+        .and_then(serde_json::Value::as_u64);
+    let cached_input = usage
+        .pointer("/input_tokens_details/cached_tokens")
+        .or_else(|| usage.get("cache_read_input_tokens"))
+        .and_then(serde_json::Value::as_u64);
+    let uncached_input = input_total.map(|total| total.saturating_sub(cached_input.unwrap_or(0)));
+    let output = usage
+        .get("output_tokens")
+        .and_then(serde_json::Value::as_u64);
+    (uncached_input, cached_input, output)
+}
+
 /// Parse the legacy input/output view of final Anthropic SSE usage fields.
 pub fn usage_from_anthropic_sse(bytes: &[u8]) -> (Option<u64>, Option<u64>) {
     let (input_tokens, _, _, output_tokens) = usage_breakdown_from_anthropic_sse(bytes);
@@ -725,6 +823,29 @@ mod tests {
         let sse = b"data: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":8,\"cache_creation_input_tokens\":4,\"output_tokens\":48}}\n\n";
         assert_eq!(usage_from_anthropic_sse(sse), (Some(12), Some(48)));
         assert_eq!(usage_breakdown_from_anthropic_sse(sse), (Some(12), Some(8), Some(4), Some(48)));
+    }
+
+    #[test]
+    fn parses_fragmented_responses_json_usage() {
+        let mut tracker = OpenAiResponsesUsageTracker::default();
+        assert_eq!(
+            tracker.push(br#"{"status":"completed","usage":{"input_tokens":21,"input_tokens_details":{"cached_tokens":8},"#),
+            (None, None, None)
+        );
+        assert_eq!(tracker.push(br#""output_tokens":5}}"#), (Some(13), Some(8), Some(5)));
+    }
+
+    #[test]
+    fn parses_responses_sse_usage_across_chunk_boundaries() {
+        let mut tracker = OpenAiResponsesUsageTracker::default();
+        assert_eq!(
+            tracker.push(b"event: response.completed\ndata: {\"type\":\"response.com"),
+            (None, None, None)
+        );
+        assert_eq!(
+            tracker.push(b"pleted\",\"response\":{\"usage\":{\"input_tokens\":34,\"input_tokens_details\":{\"cached_tokens\":21},\"output_tokens\":8}}}\n\n"),
+            (Some(13), Some(21), Some(8))
+        );
     }
 
     #[test]

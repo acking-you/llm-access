@@ -1934,6 +1934,7 @@ mod tests {
                         search_term: "rust async".into(),
                         tool_call_id: "s1".into(),
                     }),
+                    result: None,
                 }),
                 ..Default::default()
             }),
@@ -2400,6 +2401,7 @@ mod tests {
                         url: "https://example.com/docs".into(),
                         tool_call_id: "wf37".into(),
                     }),
+                    result: None,
                 }),
                 ..Default::default()
             }),

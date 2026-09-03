@@ -857,6 +857,13 @@ pub fn start_cursor_tool_bridge(
             } => {
                 framer.emit_hosted_web_search(tool_use_id, query);
             },
+            CursorStreamEvent::HostedFetch {
+                tool_use_id,
+                url,
+                result_content,
+            } => {
+                framer.emit_hosted_web_fetch(tool_use_id, url, result_content);
+            },
             CursorStreamEvent::TextDelta {
                 text,
             } => {
@@ -1204,6 +1211,13 @@ pub fn resume_cursor_tool_bridge(
                     query,
                 } => {
                     framer.emit_hosted_web_search(tool_use_id, query);
+                },
+                CursorStreamEvent::HostedFetch {
+                    tool_use_id,
+                    url,
+                    result_content,
+                } => {
+                    framer.emit_hosted_web_fetch(tool_use_id, url, result_content);
                 },
                 CursorStreamEvent::NativeTool {
                     tool_use_id,

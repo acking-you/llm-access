@@ -9961,6 +9961,9 @@ async fn process_interaction_update(
         // PiEdit result envelope.  Without this guard Claude receives a
         // duplicate ClientOnly Edit and Cursor keeps waiting on exec 503s.
         let hosted_search = super::response::hosted_web_search_from_started(&started);
+        let hosted_fetch = started.tool_call.as_ref().is_some_and(|tool| {
+            tool.web_fetch_tool_call.is_some() || tool.fetch_tool_call.is_some()
+        });
         if let Some(search) = hosted_search.as_ref() {
             if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
                 return false;
@@ -9987,7 +9990,7 @@ async fn process_interaction_update(
         // matched and leaves a phantom waiter that stalls the turn forever.
         // The fallback tracker records its own age and is removed when the
         // authoritative exec (or a completed field-63 result) arrives.
-        let skip_logical_start = pi_edit_exec_backed || hosted_search.is_some();
+        let skip_logical_start = pi_edit_exec_backed || hosted_search.is_some() || hosted_fetch;
         if pi_edit_exec_backed && let Some(mapped) = map_tool_call_started(&started) {
             let _ = logical_tools_waiting.remember_pi_edit_fallback(&started, &mapped);
         }
@@ -10140,6 +10143,15 @@ async fn process_interaction_update(
         *last_progress = Instant::now();
     }
     if let Some(completed) = update.tool_call_completed {
+        if let Some(fetch) = super::response::hosted_web_fetch_from_completed(&completed) {
+            if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
+                return false;
+            }
+            if !emit_cursor_or_defer(sink, deferred, replay, fetch).await {
+                return false;
+            }
+            *useful = true;
+        }
         logical_tools_waiting
             .complete_pi_edit_fallback(&completed.call_id, &completed.model_call_id);
         logical_tools_waiting.completed(&completed.call_id, &completed.model_call_id);
@@ -21131,6 +21143,7 @@ mod tests {
                                 search_term: term.into(),
                                 tool_call_id: "ws-1".into(),
                             }),
+                            result: None,
                         }),
                         ..Default::default()
                     }),
@@ -21168,6 +21181,53 @@ mod tests {
                             args: Some(FetchArgs {
                                 url: url.into(),
                                 tool_call_id: "wf-37".into(),
+                            }),
+                            result: None,
+                        }),
+                        ..Default::default()
+                    }),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode(&mut full)
+        .unwrap();
+        let framed = encode_connect_frame(full, 0);
+        let mut decoder = super::super::connect::ConnectFrameDecoder::new();
+        decoder.push(&framed).unwrap().into_iter().next().unwrap()
+    }
+
+    fn web_fetch_completed_frame(url: &str, markdown: &str) -> super::super::connect::ConnectFrame {
+        use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, FetchArgs, InteractionUpdate, ToolCall, ToolCallCompleted,
+                WebFetchResult, WebFetchSuccess, WebFetchToolCall,
+            },
+        };
+
+        let mut full = Vec::new();
+        AgentServerMessage {
+            interaction_update: Some(InteractionUpdate {
+                tool_call_completed: Some(ToolCallCompleted {
+                    call_id: "wf-37".into(),
+                    model_call_id: "model-wf".into(),
+                    tool_call: Some(ToolCall {
+                        web_fetch_tool_call: Some(WebFetchToolCall {
+                            args: Some(FetchArgs {
+                                url: url.into(),
+                                tool_call_id: "wf-37".into(),
+                            }),
+                            result: Some(WebFetchResult {
+                                success: Some(WebFetchSuccess {
+                                    url: url.into(),
+                                    markdown: markdown.into(),
+                                }),
+                                error: None,
+                                rejected: None,
                             }),
                         }),
                         ..Default::default()
@@ -21292,6 +21352,30 @@ mod tests {
         .await;
         assert!(cont, "WebFetch must remain on Cursor's hosted path");
         assert!(event.is_none(), "must not expose downstream WebFetch: {event:?}");
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn web_fetch_completed_is_visible_downstream_with_cursor_result() {
+        let (cont, event, pending) = drive_native_task_frame(
+            web_fetch_completed_frame("https://example.com/doc", "# Fetched\nbody"),
+            None,
+            None,
+        )
+        .await;
+        assert!(cont);
+        match event.expect("hosted web fetch event") {
+            Ok(LiveRunEvent::Cursor(CursorStreamEvent::HostedFetch {
+                tool_use_id,
+                url,
+                result_content,
+            })) => {
+                assert_eq!(tool_use_id, "srvtoolu_wf-37");
+                assert_eq!(url, "https://example.com/doc");
+                assert_eq!(result_content["content"]["source"]["data"], "# Fetched\nbody");
+            },
+            other => panic!("expected hosted WebFetch visibility event, got {other:?}"),
+        }
         assert!(pending.is_empty());
     }
 

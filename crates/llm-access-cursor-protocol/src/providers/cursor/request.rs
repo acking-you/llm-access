@@ -1918,7 +1918,7 @@ fn render_block(block: &serde_json::Value) -> Option<String> {
                 "<server_tool_use id=\"{id}\" name=\"{name}\">\n{input}\n</server_tool_use>"
             ))
         },
-        "web_search_tool_result" => {
+        "web_search_tool_result" | "web_fetch_tool_result" => {
             let tool_use_id = block
                 .get("tool_use_id")
                 .and_then(|t| t.as_str())
@@ -1928,8 +1928,7 @@ fn render_block(block: &serde_json::Value) -> Option<String> {
                 .and_then(|c| serde_json::to_string(c).ok())
                 .unwrap_or_else(|| "{}".to_string());
             Some(format!(
-                "<web_search_tool_result \
-                 tool_use_id=\"{tool_use_id}\">\n{content}\n</web_search_tool_result>"
+                "<{block_type} tool_use_id=\"{tool_use_id}\">\n{content}\n</{block_type}>"
             ))
         },
         _ => {
@@ -4297,5 +4296,25 @@ mod tests {
         .unwrap();
         let rendered = render_cursor_prompt(&req);
         assert!(rendered.contains("<web_search_tool_result tool_use_id=\"ws1\">"));
+    }
+
+    #[test]
+    fn renders_web_fetch_tool_result() {
+        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "cursor:gpt-5.5",
+            "messages": [{"role": "assistant", "content": [
+                {"type": "web_fetch_tool_result", "tool_use_id": "wf1", "content": {
+                    "type": "web_fetch_result",
+                    "url": "https://example.com",
+                    "content": {"type": "document", "source": {
+                        "type": "text", "media_type": "text/plain", "data": "body"
+                    }}
+                }}
+            ]}]
+        }))
+        .unwrap();
+        let rendered = render_cursor_prompt(&req);
+        assert!(rendered.contains("<web_fetch_tool_result tool_use_id=\"wf1\">"));
+        assert!(rendered.contains("https://example.com"));
     }
 }

@@ -3,23 +3,23 @@
 use std::time::Duration;
 
 use axum::{
+    Json,
     body::Body,
     extract::{OriginalUri, Path, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    Json,
 };
 use llm_access_core::store::{
     CodexPublicAccountStatus, CodexRateLimitStatus, ProviderCodexRoute, PublicAccessKey,
     PublicAccountContribution, PublicSponsor, PublicUsageLookupKey,
 };
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
+    HttpState,
     usage_query::{
         AdminUsageEventView, AdminUsageEventsResponse, AdminUsageTotalsView, UsageChartResponse,
     },
-    HttpState,
 };
 
 const MAX_PUBLIC_ACCOUNT_CONTRIBUTIONS: usize = 24;
@@ -370,7 +370,7 @@ pub(crate) async fn get_llm_gateway_model_catalog(
         Ok(config) => config.codex_client_version,
         Err(_) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, "runtime config store error")
-                .into_response()
+                .into_response();
         },
     };
     let route = match select_public_codex_catalog_route(&state).await {
@@ -378,11 +378,11 @@ pub(crate) async fn get_llm_gateway_model_catalog(
         Ok(None) => {
             return crate::provider::default_codex_public_model_catalog_response(
                 &codex_client_version,
-            )
+            );
         },
         Err(_) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, "public model catalog store error")
-                .into_response()
+                .into_response();
         },
     };
     crate::provider::codex_public_model_catalog_response(
@@ -743,7 +743,7 @@ pub(crate) async fn get_kiro_gateway_access(
     let auth_cache_ttl_seconds = match state.public_access_store.auth_cache_ttl_seconds().await {
         Ok(value) => value,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "public access store error").into_response()
+            return (StatusCode::INTERNAL_SERVER_ERROR, "public access store error").into_response();
         },
     };
     let gateway_path = "/api/kiro-gateway".to_string();
@@ -934,6 +934,7 @@ mod tests {
             routing_diagnostics_json: None,
             endpoint: "/v1/messages".to_string(),
             model: Some("claude-sonnet-4-6".to_string()),
+            mapped_model: Some("claude-sonnet-4-6".to_string()),
             status_code: 499,
             input_uncached_tokens: 10,
             input_cached_tokens: 0,
@@ -962,10 +963,7 @@ mod tests {
         assert_eq!(public.stream_completed_cleanly, Some(false));
         assert_eq!(public.downstream_disconnect, Some(true));
         assert_eq!(public.first_kiro_frame_ms, Some(6));
-        assert_eq!(
-            public.downstream_disconnect_reason.as_deref(),
-            Some("client_disconnect")
-        );
+        assert_eq!(public.downstream_disconnect_reason.as_deref(), Some("client_disconnect"));
     }
 
     #[test]
