@@ -54,6 +54,7 @@ use axum::{
     http::{header, Request, StatusCode},
     response::{IntoResponse, Response},
 };
+use llm_access_codex::{GPT53_CODEX_MODEL_ID, GPT53_CODEX_SPARK_MODEL_ID};
 use llm_access_core::{
     provider::ProviderType,
     store::{
@@ -73,7 +74,7 @@ use super::{
     kiro_error::{kiro_json_error, AWS_BEDROCK_ALL_ACCOUNTS_COOLING_DOWN_MESSAGE},
     limiter::wait_for_limit,
     util::now_millis,
-    CodexAccountCooldowns, DefaultProviderDispatcher, LimitPermit, LimitRejection,
+    ActiveCooldown, CodexAccountCooldowns, DefaultProviderDispatcher, LimitPermit, LimitRejection,
     ProviderDispatchDeps, ProviderDispatcher, RequestLimiter,
 };
 use crate::kiro_latency::KiroLatencyRanker;
@@ -116,7 +117,31 @@ pub(super) struct CodexRouteSelectionDiagnostics {
 pub(super) struct CodexRouteSelectionContext<'a> {
     pub endpoint: &'a str,
     pub limit_ids_by_account: &'a HashMap<String, String>,
-    pub models_by_account: &'a HashMap<String, String>,
+    pub requested_model: Option<&'a str>,
+}
+
+pub(super) fn effective_codex_model_for_route<'a>(
+    route: &ProviderCodexRoute,
+    requested_model: Option<&'a str>,
+) -> Option<&'a str> {
+    match requested_model {
+        Some(GPT53_CODEX_MODEL_ID) if route.map_gpt53_codex_to_spark => {
+            Some(GPT53_CODEX_SPARK_MODEL_ID)
+        },
+        model => model,
+    }
+}
+
+pub(super) fn codex_model_overload_for_route<'a>(
+    cooldowns: &CodexAccountCooldowns,
+    route: &ProviderCodexRoute,
+    requested_model: Option<&'a str>,
+) -> Option<(&'a str, ActiveCooldown)> {
+    effective_codex_model_for_route(route, requested_model).and_then(|model| {
+        cooldowns
+            .cooldown_for_model_overload(&route.account_name, model)
+            .map(|cooldown| (model, cooldown))
+    })
 }
 
 fn codex_selection_failure(
@@ -174,14 +199,12 @@ pub async fn select_codex_route_with_account_permit(
                         .cooldown_for_limit(&preferred_route.account_name, limit_id)
                 })
                 .is_some();
-            let has_model_overload_cooldown = context
-                .models_by_account
-                .get(&preferred_route.account_name)
-                .and_then(|model| {
-                    codex_account_cooldowns
-                        .cooldown_for_model_overload(&preferred_route.account_name, model)
-                })
-                .is_some();
+            let has_model_overload_cooldown = codex_model_overload_for_route(
+                codex_account_cooldowns.as_ref(),
+                preferred_route,
+                context.requested_model,
+            )
+            .is_some();
             if !has_terminal_auth_error
                 && !has_cooldown
                 && !has_limit_cooldown
@@ -282,15 +305,11 @@ pub async fn select_codex_route_with_account_permit(
                 );
                 continue;
             }
-            if let Some((model, cooldown)) = context
-                .models_by_account
-                .get(&route.account_name)
-                .and_then(|model| {
-                    codex_account_cooldowns
-                        .cooldown_for_model_overload(&route.account_name, model)
-                        .map(|cooldown| (model, cooldown))
-                })
-            {
+            if let Some((model, cooldown)) = codex_model_overload_for_route(
+                codex_account_cooldowns.as_ref(),
+                route,
+                context.requested_model,
+            ) {
                 saw_model_overload_cooldown = true;
                 diagnostics.reasons.insert("model_overload_cooldown");
                 diagnostics.model_overload_cooldown_count =
@@ -377,6 +396,44 @@ pub async fn select_codex_route_with_account_permit(
                 .into_response(),
             &diagnostics,
         ));
+    }
+}
+
+/// Reacquire the exact route selected for a one-shot same-account retry.
+///
+/// This deliberately waits through account concurrency and minimum-start
+/// limits instead of falling through to another account. The retry decision
+/// was made before any cooldown was recorded, so routing cooldowns are not
+/// consulted again until this exact retry has completed.
+pub async fn select_codex_same_account_retry_with_permit(
+    limiter: &Arc<RequestLimiter>,
+    routes: &[ProviderCodexRoute],
+    account_name: &str,
+    rpm_identity: &str,
+) -> Result<(ProviderCodexRoute, LimitPermit, CodexRouteSelectionDiagnostics), Response> {
+    let Some(route) = routes
+        .iter()
+        .find(|route| route.account_name == account_name && route.rpm_identity == rpm_identity)
+    else {
+        return Err(
+            (StatusCode::BAD_GATEWAY, "codex retry route is no longer configured").into_response()
+        );
+    };
+    let mut diagnostics = CodexRouteSelectionDiagnostics::default();
+    loop {
+        match limiter.try_acquire(
+            format!("account:{}:{}", ProviderType::Codex.as_storage_str(), route.account_name),
+            route.account_request_max_concurrency,
+            route.account_request_min_start_interval_ms,
+        ) {
+            Ok(permit) => return Ok((route.clone(), permit, diagnostics)),
+            Err(rejection) => {
+                diagnostics.reasons.insert("account_concurrency");
+                diagnostics.account_concurrency_count =
+                    diagnostics.account_concurrency_count.saturating_add(1);
+                wait_for_limit(Some(&rejection)).await;
+            },
+        }
     }
 }
 

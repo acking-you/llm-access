@@ -5628,6 +5628,29 @@ async fn fake_codex_responses_lifecycle_close_then_success(
         .expect("success upstream response")
 }
 
+async fn fake_codex_responses_structural_event_then_stall() -> Response {
+    let body = async_stream::stream! {
+        yield Ok::<_, std::io::Error>(Bytes::from(format!(
+            "event: response.created\ndata: {}\n\n",
+            json!({
+                "type": "response.created",
+                "response": {
+                    "id": "resp_stalled",
+                    "status": "in_progress",
+                    "model": "gpt-5.5",
+                    "output": []
+                }
+            })
+        )));
+        std::future::pending::<()>().await;
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from_stream(body))
+        .expect("stalled structural upstream response")
+}
+
 async fn fake_codex_responses_long_lifecycle_then_overload_sse(
     State(captured): State<Arc<CapturedCodexUpstream>>,
     headers: HeaderMap,
@@ -9437,9 +9460,12 @@ async fn codex_dispatch_fails_over_chat_stream_error_before_first_client_chunk()
     });
     std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream_base);
 
+    let mut route_a =
+        codex_route_with_default_environment("codex-a", "upstream-token-a", "stream-route-a");
+    route_a.account_request_min_start_interval_ms = Some(750);
     let route_store = Arc::new(StaticMultiCodexRouteStore {
         codex_routes: vec![
-            codex_route_with_default_environment("codex-a", "upstream-token-a", "stream-route-a"),
+            route_a,
             codex_route_with_default_environment("codex-b", "upstream-token-b", "stream-route-b"),
         ],
         kiro_route: static_kiro_route(),
@@ -9556,6 +9582,65 @@ async fn codex_dispatch_fails_over_when_structural_sse_prelude_closes() {
         .codex_account_cooldowns
         .cooldown_for_account("codex-a")
         .is_none());
+}
+
+#[tokio::test]
+async fn codex_dispatch_commits_structural_sse_after_bounded_preflight_grace() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("codex upstream env lock");
+    let app = Router::new()
+        .route("/v1/responses", post(fake_codex_responses_structural_event_then_stall));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake upstream");
+    let upstream_base = format!("http://{}", listener.local_addr().expect("local addr"));
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve fake upstream");
+    });
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream_base);
+
+    let state = super::ProviderState::new(
+        Arc::new(TestStore),
+        Arc::new(StaticRouteStore {
+            codex_route: codex_route_for_account("codex-a", "upstream-token-a"),
+            kiro_route: static_kiro_route(),
+        }),
+    );
+    let response = tokio::time::timeout(
+        Duration::from_millis(1_500),
+        super::provider_entry(
+            state,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(header::AUTHORIZATION, "Bearer codex-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("session_id", "bounded-preflight-session")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-5.5",
+                        "input": [{
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "hello"}]
+                        }],
+                        "stream": true
+                    })
+                    .to_string(),
+                ))
+                .expect("request"),
+        ),
+    )
+    .await
+    .expect("preflight must commit before a stalled next event")
+    .status();
+
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+
+    assert_eq!(response, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -12753,7 +12838,7 @@ async fn codex_route_selection_skips_terminal_auth_error_routes() {
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &HashMap::new(),
-            models_by_account: &HashMap::new(),
+            requested_model: None,
         },
     )
     .await
@@ -12779,7 +12864,7 @@ async fn codex_route_selection_reports_account_cooldown_reason() {
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &HashMap::new(),
-            models_by_account: &HashMap::new(),
+            requested_model: None,
         },
     )
     .await
@@ -12816,7 +12901,7 @@ async fn codex_route_selection_reports_account_concurrency_wait() {
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &HashMap::new(),
-            models_by_account: &HashMap::new(),
+            requested_model: None,
         },
     )
     .await
@@ -12842,7 +12927,7 @@ async fn codex_route_selection_prefers_affinity_account_when_usable() {
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &HashMap::new(),
-            models_by_account: &HashMap::new(),
+            requested_model: None,
         },
     )
     .await
@@ -12871,7 +12956,7 @@ async fn codex_route_selection_spreads_new_sessions_to_least_bound_account() {
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &HashMap::new(),
-            models_by_account: &HashMap::new(),
+            requested_model: None,
         },
     )
     .await
@@ -12978,7 +13063,7 @@ async fn codex_route_selection_returns_bad_gateway_when_all_routes_have_terminal
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &HashMap::new(),
-            models_by_account: &HashMap::new(),
+            requested_model: None,
         },
     )
     .await
@@ -13036,11 +13121,6 @@ async fn codex_route_selection_returns_retryable_503_when_model_routes_are_overl
         codex_route_for_account("codex-a", "upstream-token-a"),
         codex_route_for_account("codex-b", "upstream-token-b"),
     ];
-    let models = HashMap::from([
-        ("codex-a".to_string(), "gpt-5.5".to_string()),
-        ("codex-b".to_string(), "gpt-5.5".to_string()),
-    ]);
-
     let response = match select_codex_route_with_account_permit(
         &limiter,
         &cooldowns,
@@ -13051,7 +13131,7 @@ async fn codex_route_selection_returns_retryable_503_when_model_routes_are_overl
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &HashMap::new(),
-            models_by_account: &models,
+            requested_model: Some("gpt-5.5"),
         },
     )
     .await
@@ -13073,6 +13153,42 @@ async fn codex_route_selection_returns_retryable_503_when_model_routes_are_overl
         .expect("response body");
     let body: serde_json::Value = serde_json::from_slice(&body).expect("OpenAI JSON error");
     assert_eq!(body["error"]["code"], "server_is_overloaded");
+}
+
+#[tokio::test]
+async fn codex_route_selection_resolves_overload_model_per_route() {
+    let limiter = Arc::new(RequestLimiter::default());
+    let cooldowns = Arc::new(CodexAccountCooldowns::default());
+    cooldowns.mark_model_overload_cooldown(
+        "codex-a",
+        llm_access_codex::GPT53_CODEX_SPARK_MODEL_ID,
+        Duration::from_secs(60),
+    );
+    let mut spark_route = codex_route_for_account("codex-a", "upstream-token-a");
+    spark_route.rpm_identity = "codex-a-spark".to_string();
+    spark_route.map_gpt53_codex_to_spark = true;
+    let mut direct_route = codex_route_for_account("codex-a", "upstream-token-a");
+    direct_route.rpm_identity = "codex-a-direct".to_string();
+    direct_route.map_gpt53_codex_to_spark = false;
+
+    let (selected, _permit, diagnostics) = select_codex_route_with_account_permit(
+        &limiter,
+        &cooldowns,
+        &[spark_route, direct_route],
+        &HashSet::new(),
+        None,
+        None,
+        CodexRouteSelectionContext {
+            endpoint: "/v1/responses",
+            limit_ids_by_account: &HashMap::new(),
+            requested_model: Some(llm_access_codex::GPT53_CODEX_MODEL_ID),
+        },
+    )
+    .await
+    .expect("direct route should remain healthy when only the Spark model is cooling");
+
+    assert!(!selected.map_gpt53_codex_to_spark);
+    assert!(diagnostics.reasons.contains("model_overload_cooldown"));
 }
 
 #[tokio::test]
@@ -13099,7 +13215,7 @@ async fn codex_route_selection_affinity_cannot_bypass_model_limit_cooldown() {
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &limits,
-            models_by_account: &HashMap::new(),
+            requested_model: None,
         },
     )
     .await
@@ -13134,7 +13250,7 @@ async fn codex_route_selection_returns_structured_shortest_model_cooldown() {
         CodexRouteSelectionContext {
             endpoint: "/v1/responses",
             limit_ids_by_account: &limits,
-            models_by_account: &HashMap::new(),
+            requested_model: None,
         },
     )
     .await

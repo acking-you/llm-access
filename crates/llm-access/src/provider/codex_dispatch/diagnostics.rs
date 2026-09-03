@@ -421,21 +421,6 @@ pub(super) fn resolved_codex_limit_ids_by_account(
         .collect()
 }
 
-pub(super) fn resolved_codex_models_by_account(
-    routes: &[ProviderCodexRoute],
-    prepared: &llm_access_codex::types::PreparedGatewayRequest,
-) -> HashMap<String, String> {
-    routes
-        .iter()
-        .filter_map(|route| {
-            apply_gpt53_codex_spark_mapping(prepared, route.map_gpt53_codex_to_spark)
-                .ok()?
-                .model
-                .map(|model| (route.account_name.clone(), model))
-        })
-        .collect()
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum CodexLocalRejectionKind<'a> {
     KeyConcurrency { message: &'a str },

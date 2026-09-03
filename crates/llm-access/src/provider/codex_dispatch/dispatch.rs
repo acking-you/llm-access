@@ -53,7 +53,8 @@ use super::{
         limiter::{codex_key_limit_message, codex_key_limit_response, try_acquire_key_permit},
         route_selection::{
             hydrate_codex_route_for_dispatch, select_codex_route_with_account_permit,
-            CodexRouteSelectionContext, CodexRouteSelectionDiagnostics,
+            select_codex_same_account_retry_with_permit, CodexRouteSelectionContext,
+            CodexRouteSelectionDiagnostics,
         },
         usage_meta::{
             capture_client_request_body_json, capture_codex_account_installation_id,
@@ -322,7 +323,6 @@ pub async fn dispatch_codex_proxy(
     usage_meta.last_message_content = prepared.last_message_content.clone();
     let mut limit_ids_by_account =
         resolved_codex_limit_ids_by_account(codex_account_cooldowns.as_ref(), &routes, &prepared);
-    let mut models_by_account = resolved_codex_models_by_account(&routes, &prepared);
     if let Some(limit_id) = single_resolved_limit_id(&routes, &limit_ids_by_account) {
         routes = match route_store
             .resolve_codex_route_report_for_limit(&key, Some(&limit_id))
@@ -347,7 +347,6 @@ pub async fn dispatch_codex_proxy(
             &routes,
             &prepared,
         );
-        models_by_account = resolved_codex_models_by_account(&routes, &prepared);
     }
     let codex_affinity_id = if let Some(context) = structured_review_context.as_ref() {
         // Account affinity and strict rejection are reviewer-thread state.
@@ -608,79 +607,86 @@ pub async fn dispatch_codex_proxy(
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
     let mut same_account_overload_retries = HashSet::new();
-    let mut retry_preferred_account_name = None::<String>;
+    let mut required_retry_route = None::<(String, String)>;
     let mut attempt_count = 0_usize;
     let mut last_upstream_rate_limit = None::<CodexClassifiedUpstreamError>;
     let mut shortest_local_rpm_rejection = None::<RpmLimitRejection>;
     'account_loop: loop {
         let route_started = Instant::now();
-        let (route, account_permit, selection_diagnostics) =
-            match select_codex_route_with_account_permit(
+        let selection = if let Some((account_name, rpm_identity)) = required_retry_route.as_ref() {
+            select_codex_same_account_retry_with_permit(
+                &request_limiter,
+                &routes,
+                account_name,
+                rpm_identity,
+            )
+            .await
+        } else {
+            select_codex_route_with_account_permit(
                 &request_limiter,
                 &codex_account_cooldowns,
                 &routes,
                 &failed_accounts,
-                retry_preferred_account_name
-                    .as_deref()
-                    .or(preferred_account_name.as_deref()),
+                preferred_account_name.as_deref(),
                 session_counts.as_ref(),
                 CodexRouteSelectionContext {
                     endpoint: &gateway_path,
                     limit_ids_by_account: &limit_ids_by_account,
-                    models_by_account: &models_by_account,
+                    requested_model: prepared.model.as_deref(),
                 },
             )
             .await
-            {
-                Ok(value) => value,
-                Err(response) => {
-                    let diagnostics = response
-                        .extensions()
-                        .get::<CodexRouteSelectionDiagnostics>()
-                        .cloned()
-                        .unwrap_or_default();
-                    capture_codex_selection_diagnostics(&mut usage_meta, &diagnostics);
-                    if let Some(error) = last_upstream_rate_limit.as_ref() {
-                        capture_error_message(&mut usage_meta, &error.message);
-                        usage_meta.capture_error_class(error.class.as_str());
-                        capture_error_body(
-                            &mut usage_meta,
-                            &codex_surface_error_body(&gateway_path, error.status, &error.message),
-                        );
-                        let response = codex_saved_upstream_failure_response(&gateway_path, error);
-                        record_codex_terminal_failure_usage(
-                            control_store.as_ref(),
-                            &key,
-                            &prepared,
-                            &gateway_path,
-                            &body,
-                            response.status(),
-                            &mut usage_meta,
-                        )
-                        .await;
-                        return response;
-                    }
-                    if !diagnostics.reasons.is_empty() {
-                        record_codex_local_rejection_usage(
-                            control_store.as_ref(),
-                            &key,
-                            &prepared,
-                            &gateway_path,
-                            &body,
-                            &mut usage_meta,
-                            if diagnostics.model_overload_cooldown_count > 0 {
-                                CodexLocalRejectionKind::AllRoutesOverloaded
-                            } else {
-                                CodexLocalRejectionKind::AllRoutesCoolingDown
-                            },
-                        )
-                        .await;
-                    }
+        };
+        let (route, account_permit, selection_diagnostics) = match selection {
+            Ok(value) => value,
+            Err(response) => {
+                let diagnostics = response
+                    .extensions()
+                    .get::<CodexRouteSelectionDiagnostics>()
+                    .cloned()
+                    .unwrap_or_default();
+                capture_codex_selection_diagnostics(&mut usage_meta, &diagnostics);
+                if let Some(error) = last_upstream_rate_limit.as_ref() {
+                    capture_error_message(&mut usage_meta, &error.message);
+                    usage_meta.capture_error_class(error.class.as_str());
+                    capture_error_body(
+                        &mut usage_meta,
+                        &codex_surface_error_body(&gateway_path, error.status, &error.message),
+                    );
+                    let response = codex_saved_upstream_failure_response(&gateway_path, error);
+                    record_codex_terminal_failure_usage(
+                        control_store.as_ref(),
+                        &key,
+                        &prepared,
+                        &gateway_path,
+                        &body,
+                        response.status(),
+                        &mut usage_meta,
+                    )
+                    .await;
                     return response;
-                },
-            };
+                }
+                if !diagnostics.reasons.is_empty() {
+                    record_codex_local_rejection_usage(
+                        control_store.as_ref(),
+                        &key,
+                        &prepared,
+                        &gateway_path,
+                        &body,
+                        &mut usage_meta,
+                        if diagnostics.model_overload_cooldown_count > 0 {
+                            CodexLocalRejectionKind::AllRoutesOverloaded
+                        } else {
+                            CodexLocalRejectionKind::AllRoutesCoolingDown
+                        },
+                    )
+                    .await;
+                }
+                return response;
+            },
+        };
         capture_codex_selection_diagnostics(&mut usage_meta, &selection_diagnostics);
-        retry_preferred_account_name = None;
+        required_retry_route = None;
         usage_meta.add_routing_wait(clamp_duration_ms(route_started.elapsed()));
         attempt_count = attempt_count.saturating_add(1);
         let selected_rpm_identity = route.rpm_identity.clone();
@@ -1074,8 +1080,8 @@ pub async fn dispatch_codex_proxy(
                     rpm_identity,
                     delay,
                 } => {
+                    required_retry_route = Some((account_name, rpm_identity.clone()));
                     same_account_overload_retries.insert(rpm_identity);
-                    retry_preferred_account_name = Some(account_name);
                     attempt_count = attempt_count.saturating_sub(1);
                     usage_meta = *retry_usage_meta;
                     key_permit = Some(retry_key_permit);
@@ -1204,8 +1210,8 @@ pub async fn dispatch_codex_proxy(
                             rpm_identity,
                             delay,
                         } => {
+                            required_retry_route = Some((account_name, rpm_identity.clone()));
                             same_account_overload_retries.insert(rpm_identity);
-                            retry_preferred_account_name = Some(account_name);
                             attempt_count = attempt_count.saturating_sub(1);
                             usage_meta = *retry_usage_meta;
                             key_permit = Some(retry_key_permit);
