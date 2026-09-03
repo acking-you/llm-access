@@ -425,6 +425,7 @@ pub(super) fn resolved_codex_limit_ids_by_account(
 pub(super) enum CodexLocalRejectionKind<'a> {
     KeyConcurrency { message: &'a str },
     AllRoutesCoolingDown,
+    AllRoutesOverloaded,
 }
 
 impl<'a> CodexLocalRejectionKind<'a> {
@@ -437,6 +438,11 @@ impl<'a> CodexLocalRejectionKind<'a> {
                 "All compatible Codex routes are cooling down",
                 "codex_all_routes_cooling_down",
                 "codex_all_routes_cooling_down",
+            ),
+            Self::AllRoutesOverloaded => (
+                "All compatible Codex routes are temporarily overloaded",
+                "server_overloaded",
+                "server_is_overloaded",
             ),
         }
     }
@@ -467,6 +473,7 @@ pub(super) async fn record_codex_local_rejection_usage(
         CodexLocalRejectionKind::AllRoutesCoolingDown => {
             codex_all_routes_cooling_down_body(endpoint)
         },
+        CodexLocalRejectionKind::AllRoutesOverloaded => codex_all_routes_overloaded_body(endpoint),
     };
     capture_error_body(meta, &error_body);
     record_codex_preflight_failure(CodexPreflightFailureRecord {
@@ -477,7 +484,10 @@ pub(super) async fn record_codex_local_rejection_usage(
             .client_visible_model
             .clone()
             .or_else(|| prepared.model.clone()),
-        status: StatusCode::TOO_MANY_REQUESTS,
+        status: match kind {
+            CodexLocalRejectionKind::AllRoutesOverloaded => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::TOO_MANY_REQUESTS,
+        },
         meta,
     })
     .await;
@@ -539,6 +549,7 @@ pub(super) fn capture_codex_selection_diagnostics(
         let count = match *reason {
             "account_cooldown" => diagnostics.account_cooldown_count,
             "model_limit_cooldown" => diagnostics.model_limit_cooldown_count,
+            "model_overload_cooldown" => diagnostics.model_overload_cooldown_count,
             "account_concurrency" => diagnostics.account_concurrency_count,
             _ => 1,
         };
@@ -546,6 +557,7 @@ pub(super) fn capture_codex_selection_diagnostics(
     }
     if diagnostics.account_cooldown_count > 0
         || diagnostics.model_limit_cooldown_count > 0
+        || diagnostics.model_overload_cooldown_count > 0
         || diagnostics.account_concurrency_count > 0
     {
         let mut selection = meta
@@ -558,6 +570,7 @@ pub(super) fn capture_codex_selection_diagnostics(
         for (field, value) in [
             ("account_cooldown_count", diagnostics.account_cooldown_count),
             ("model_limit_cooldown_count", diagnostics.model_limit_cooldown_count),
+            ("model_overload_cooldown_count", diagnostics.model_overload_cooldown_count),
             ("account_concurrency_count", diagnostics.account_concurrency_count),
         ] {
             let previous = selection
@@ -658,6 +671,7 @@ pub(super) fn single_resolved_limit_id(
 pub(super) enum CodexCooldownScope {
     Account,
     ModelLimit,
+    ModelOverload,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -671,6 +685,7 @@ impl CodexCooldownScope {
         match self {
             Self::Account => "account",
             Self::ModelLimit => "model_limit",
+            Self::ModelOverload => "model_overload",
         }
     }
 }
@@ -717,6 +732,20 @@ pub(super) fn mark_codex_disposition_cooldown(
     error: &CodexClassifiedUpstreamError,
     fallback: Duration,
 ) -> CodexCooldownDecision {
+    if error.class == CodexUpstreamErrorClass::ServerOverloaded {
+        if let Some(upstream_model) = upstream_model {
+            cooldowns.mark_model_overload_cooldown(account_name, upstream_model, fallback);
+            return CodexCooldownDecision {
+                scope: CodexCooldownScope::ModelOverload,
+                cooldown: fallback,
+            };
+        }
+        cooldowns.mark_account_cooldown(account_name, fallback);
+        return CodexCooldownDecision {
+            scope: CodexCooldownScope::Account,
+            cooldown: fallback,
+        };
+    }
     if error.class == CodexUpstreamErrorClass::QuotaExceeded || error.limit_id.is_some() {
         let cooldown = codex_quota_cooldown(error, fallback);
         if let (Some(upstream_model), Some(limit_id)) = (upstream_model, error.limit_id.as_deref())

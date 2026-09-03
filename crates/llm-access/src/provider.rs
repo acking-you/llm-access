@@ -369,6 +369,7 @@ struct LimitRejection {
 struct CodexAccountCooldowns {
     blocked_until: Mutex<HashMap<String, Instant>>,
     limit_blocked_until: Mutex<HashMap<(String, String), Instant>>,
+    overload_blocked_until: Mutex<HashMap<(String, String), Instant>>,
     limits_by_account_model: Mutex<HashMap<(String, String), String>>,
 }
 
@@ -406,6 +407,7 @@ struct CodexUpstreamResponseContext {
     codex_session_rejection: Arc<CodexSessionRejection>,
     moderation_gate: Arc<crate::moderation::ModerationGate>,
     codex_account_cooldowns: Arc<CodexAccountCooldowns>,
+    codex_session_affinity: Arc<CodexSessionAffinity>,
     affinity_config: CodexAffinityRuntimeConfig,
     upstream_error_cooldown: Duration,
     codex_affinity_id: Option<CodexAffinityId>,
@@ -428,6 +430,7 @@ struct CodexCompletedResponseContext {
     codex_session_rejection: Arc<CodexSessionRejection>,
     moderation_gate: Arc<crate::moderation::ModerationGate>,
     codex_account_cooldowns: Arc<CodexAccountCooldowns>,
+    codex_session_affinity: Arc<CodexSessionAffinity>,
     affinity_config: CodexAffinityRuntimeConfig,
     upstream_error_cooldown: Duration,
     codex_affinity_id: Option<CodexAffinityId>,
@@ -443,6 +446,7 @@ struct CodexStreamContext {
     codex_session_rejection: Arc<CodexSessionRejection>,
     moderation_gate: Arc<crate::moderation::ModerationGate>,
     codex_account_cooldowns: Arc<CodexAccountCooldowns>,
+    codex_session_affinity: Arc<CodexSessionAffinity>,
     affinity_config: CodexAffinityRuntimeConfig,
     upstream_error_cooldown: Duration,
     codex_affinity_id: Option<CodexAffinityId>,

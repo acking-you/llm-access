@@ -65,8 +65,9 @@ use super::{
     },
     limiter::{codex_key_limit_message, codex_key_limit_response, try_acquire_key_permit},
     route_selection::{
-        hydrate_codex_route_for_dispatch, select_codex_route_with_account_permit,
-        CodexRouteSelectionContext,
+        codex_model_overload_for_route, hydrate_codex_route_for_dispatch,
+        select_codex_route_with_account_permit, CodexRouteSelectionContext,
+        CodexRouteSelectionDiagnostics,
     },
     structured_review::review_failure_status,
     usage_meta::{capture_codex_account_installation_id, merge_routing_diagnostics_json},
@@ -229,6 +230,7 @@ pub async fn codex_websocket_entry(
         CodexRouteSelectionContext {
             endpoint: &upstream_path,
             limit_ids_by_account: &limit_ids_by_account,
+            requested_model: None,
         },
     )
     .await
@@ -780,10 +782,17 @@ async fn relay_websocket(
                         websocket_affinity_id.as_ref().and_then(|affinity_id| {
                             codex_session_affinity.lookup(affinity_id, &affinity_config)
                         });
+                    let current_route_overloaded = codex_model_overload_for_route(
+                        codex_account_cooldowns.as_ref(),
+                        &route,
+                        prepared.model.as_deref(),
+                    )
+                    .is_some();
                     let mut route_changed = false;
                     if preferred_account
                         .as_deref()
                         .is_some_and(|account_name| account_name != route.account_name)
+                        || current_route_overloaded
                     {
                         drop(_account_permit);
                         let failed_accounts = HashSet::new();
@@ -799,21 +808,40 @@ async fn relay_websocket(
                                 CodexRouteSelectionContext {
                                     endpoint: "/v1/responses",
                                     limit_ids_by_account: &limit_ids_by_account,
+                                    requested_model: prepared.model.as_deref(),
                                 },
                             )
                             .await
                             {
                                 Ok(selection) => selection,
-                                Err(_) => {
+                                Err(response) => {
+                                    let all_model_routes_overloaded = response
+                                        .extensions()
+                                        .get::<CodexRouteSelectionDiagnostics>()
+                                        .is_some_and(|diagnostics| {
+                                            diagnostics.model_overload_cooldown_count > 0
+                                        });
+                                    let (message, error_code) = if all_model_routes_overloaded {
+                                        (
+                                            "all compatible Codex websocket routes are \
+                                             temporarily overloaded",
+                                            "server_is_overloaded",
+                                        )
+                                    } else {
+                                        ("codex websocket account selection failed", "bad_gateway")
+                                    };
                                     let _ = downstream
-                                        .send(local_error_message(
-                                            "codex websocket account selection failed",
-                                            "bad_gateway",
-                                        ))
+                                        .send(local_error_message(message, error_code))
                                         .await;
                                     return;
                                 },
                             };
+                        let selected_route_changed = selected_route.account_name
+                            != route.account_name
+                            || selected_route.rpm_identity != route.rpm_identity
+                            || selected_route.map_gpt53_codex_to_spark
+                                != route.map_gpt53_codex_to_spark
+                            || selected_route.proxy != route.proxy;
                         route = match hydrate_codex_route_for_dispatch(
                             selected_route,
                             route_store.as_ref(),
@@ -855,7 +883,7 @@ async fn relay_websocket(
                             },
                         };
                         _account_permit = selected_permit;
-                        route_changed = true;
+                        route_changed = selected_route_changed;
                     }
                     if let Err(error) = force_account_installation_id(
                         &mut prepared,
