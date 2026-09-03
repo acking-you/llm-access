@@ -5,7 +5,7 @@ import react from "@vitejs/plugin-react";
 
 const llmAccessTarget = process.env.LLM_ACCESS_TARGET || "http://127.0.0.1:19182";
 const llmAccessAdminTarget =
-  process.env.LLM_ACCESS_ADMIN_TARGET || "http://127.0.0.1:39180";
+  process.env.LLM_ACCESS_ADMIN_TARGET || llmAccessTarget;
 const aiReviewTarget = process.env.AI_REVIEW_TARGET || "http://127.0.0.1:19190";
 const MIN_GZIP_BYTES = 1_024;
 
