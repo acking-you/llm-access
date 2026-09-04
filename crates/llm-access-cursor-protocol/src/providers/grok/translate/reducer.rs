@@ -421,13 +421,15 @@ impl Reducer {
                     _ => Ok(vec![]),
                 }
             },
-            "response.completed" => {
+            "response.completed" | "response.incomplete" => {
                 if !self.calls.is_empty() {
                     anyhow::bail!("function call is incomplete");
                 }
                 let mut out = self.close_open_hosted_search_inputs(None)?;
                 out.extend(self.close_active()?);
-                out.extend(self.close_pending_hosted_searches()?);
+                if !self.saw_tool {
+                    out.extend(self.close_pending_hosted_searches()?);
+                }
                 let response = value.get("response").unwrap_or(&value);
                 let usage = response.get("usage").unwrap_or(&Value::Null);
                 let input_total = usage
@@ -445,7 +447,21 @@ impl Reducer {
                 // OpenAI Responses reports cached tokens as part of input_tokens,
                 // while Anthropic exposes uncached and cached input separately.
                 let input = input_total.saturating_sub(cache_read);
-                let stop = if self.saw_tool { "tool_use" } else { "end_turn" };
+                let stop = if typ == "response.incomplete" {
+                    match response
+                        .pointer("/incomplete_details/reason")
+                        .and_then(Value::as_str)
+                    {
+                        Some("max_output_tokens" | "max_tokens") => "max_tokens",
+                        _ => anyhow::bail!(
+                            "Grok response is incomplete without a supported completion reason"
+                        ),
+                    }
+                } else if self.saw_tool {
+                    "tool_use"
+                } else {
+                    "end_turn"
+                };
                 self.completed = true;
                 out.push(ReducerEvent::Finish {
                     stop_reason: stop.into(),
@@ -707,7 +723,7 @@ fn web_search_query(item: &serde_json::Map<String, Value>) -> String {
 }
 
 fn hosted_search_result(item: &serde_json::Map<String, Value>) -> Value {
-    if item.get("status").and_then(Value::as_str) == Some("failed") {
+    if matches!(item.get("status").and_then(Value::as_str), Some("failed" | "incomplete")) {
         return hosted_search_unavailable_result();
     }
     let sources = item
@@ -719,7 +735,10 @@ fn hosted_search_result(item: &serde_json::Map<String, Value>) -> Value {
         .into_iter()
         .flatten()
         .filter_map(|source| {
-            let url = source.get("url").and_then(Value::as_str)?;
+            let url = source
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|url| !url.trim().is_empty())?;
             let title = source
                 .get("title")
                 .and_then(Value::as_str)
@@ -761,6 +780,62 @@ pub fn reduce_upstream_bytes(bytes: &[u8]) -> anyhow::Result<Vec<ReducerEvent>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_function_pause_does_not_invent_a_failed_hosted_search() {
+        let mut reducer = Reducer::default();
+        for event in [
+            serde_json::json!({"type":"response.output_item.added","item":{"type":"web_search_call","id":"ws_pending"}}),
+            serde_json::json!({"type":"response.web_search_call.in_progress","item_id":"ws_pending"}),
+            serde_json::json!({"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"Read"}}),
+            serde_json::json!({"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":"{}"}),
+            serde_json::json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1"}}),
+        ] {
+            reducer.push(event).unwrap();
+        }
+        let events = reducer
+            .push(serde_json::json!({"type":"response.completed","response":{"usage":{}}}))
+            .unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ReducerEvent::HostedSearchResult { .. }))
+        );
+        assert!(
+            matches!(events.last(), Some(ReducerEvent::Finish {stop_reason,..}) if stop_reason == "tool_use")
+        );
+    }
+
+    #[test]
+    fn incomplete_response_limit_maps_to_messages_max_tokens() {
+        let mut reducer = Reducer::default();
+        reducer
+            .push(serde_json::json!({"type":"response.output_text.delta","delta":"partial"}))
+            .unwrap();
+        let events = reducer.push(serde_json::json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":2,"output_tokens":3}}})).unwrap();
+        assert!(
+            matches!(events.last(), Some(ReducerEvent::Finish {stop_reason,..}) if stop_reason == "max_tokens")
+        );
+        assert!(reducer.finished());
+    }
+
+    #[test]
+    fn incomplete_search_is_not_reported_as_success_and_blank_links_are_omitted() {
+        let incomplete = serde_json::json!({"status":"incomplete","action":{"sources":[]}});
+        assert_eq!(
+            hosted_search_result(incomplete.as_object().unwrap())["type"],
+            "web_search_tool_result_error"
+        );
+        let complete = serde_json::json!({"status":"completed","action":{"sources":[{"url":""},{"url":"https://doc.rust-lang.org/"}]}});
+        assert_eq!(
+            hosted_search_result(complete.as_object().unwrap())
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn grok_reducer_handles_text_tool_and_completion() {
         let input = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"call_id\":\"call_1\",\"delta\":\"{}\"}\n\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n";

@@ -171,8 +171,8 @@ pub fn responses_to_messages(body: &Value) -> anyhow::Result<MessagesRequest> {
         extra.insert("system".into(), instructions.clone());
     }
     if let Some(tools) = body.get("tools") {
-        // The Grok adapter owns a separate tool conversion contract. Keep
-        // its existing definitions intact when aligning Cursor's ownership.
+        // Cursor exposes page opening as a separate hosted capability.
+        // Grok's Responses web_search already owns its browsing operations.
         let cursor_web_tools = !model.as_deref().is_some_and(|model| {
             crate::registry::GROK_MODELS
                 .contains(&crate::registry::normalize_incoming_model(model).as_str())
@@ -245,11 +245,6 @@ fn convert_tools(tools: &Value, cursor_web_tools: bool) -> anyhow::Result<Value>
             .and_then(Value::as_str)
             .unwrap_or("function");
         match kind {
-            "web_search" | "web_search_preview" | "web_fetch" if !cursor_web_tools => {
-                let (name, field) = if kind == "web_fetch" { ("WebFetch", "url") } else { ("WebSearch", "query") };
-                out.push(json!({"name":name,"description":if field == "url" { "Fetch and read a web page" } else { "Search the web" },
-                    "input_schema":{"type":"object","properties":{(field):{"type":"string"}},"required":[field]}}));
-            },
             "web_search" | "web_search_preview" => out.push(json!({
                 "type": "web_search_20250305",
                 "name": "web_search"

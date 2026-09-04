@@ -113,6 +113,50 @@ Protocol references: [Anthropic server tools](https://platform.claude.com/docs/e
 [Anthropic web search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool),
 [Responses web search](https://developers.openai.com/api/docs/guides/tools-web-search).
 
+### Grok OAuth web search
+
+The independent Grok account route uses `cli-chat-proxy.grok.com/v1/responses`,
+not Cursor's AgentService. Its Messages adapter follows the same ownership
+boundary: custom `WebSearch`/`web_search`/`XSearch` definitions remain client
+functions; versioned `web_search_*` definitions enable Grok's native search.
+No user-text phrase enables a tool, forces a search, replaces the caller's
+tool list, or injects search-specific system instructions.
+
+Messages `allowed_domains` becomes `filters.allowed_domains`, and
+`blocked_domains` becomes `filters.excluded_domains`. The Grok limit is five
+domains; mutually exclusive lists and unrepresentable options such as
+`user_location` are rejected explicitly rather than silently ignored.
+`max_uses` maps to the built-in `max_tool_calls` cap (web search is the only
+Messages hosted tool supported by this adapter). Client function schemas and
+tool choices retain their original ownership.
+
+The OAuth endpoint was verified to reject `{type:"web_search"}` as a forced
+tool choice with HTTP 422, despite supporting the native search tool itself.
+Both API entrypoints express that explicit selection as the single declared
+web-search tool plus `tool_choice:"required"`. Ordinary Responses requests
+and their native events remain passthrough; filters, history, citations,
+usage, and unrelated vendor fields are not round-tripped through Messages.
+An empty tool catalog omits the no-op `auto`/`none` choice, which the OAuth
+endpoint otherwise rejects even on a search-free continuation.
+String-valued upstream validation errors are also retained in diagnostics.
+
+Messages follow-up requests preserve hosted call/result metadata and text
+citations as context, without inventing client function results or erasing
+the source URLs. A client-tool pause does not fabricate a failed pending
+search. Failed/incomplete searches are not rendered as successful results,
+and an upstream output-token limit becomes Messages `max_tokens`.
+
+Source evidence: local `grok-build` revision `72a61251`, especially
+`crates/codegen/xai-grok-tools/src/implementations/web_search/client.rs` and
+`crates/codegen/xai-grok-sampling-types/src/tool_overrides.rs`, plus the
+[xAI web-search documentation](https://docs.x.ai/developers/tools/web-search).
+The live OAuth canary verified domain-filtered search, source/citation
+replay, and Claude Code `2.1.261` performing one client `WebSearch` followed
+by its nested hosted search and final answer with no `Write` or API error.
+Both Messages (streaming search followed by a non-streaming answer) and
+native Responses (including forced search) passed a two-turn history replay
+with no additional search on the follow-up.
+
 The process exposes `/v1/messages`, `/v1/messages/count_tokens`,
 `/v1/responses`, `/v1/models`, and the local-only
 `/admin/cursor-gateway/*` management surface. Production Caddy publishes only

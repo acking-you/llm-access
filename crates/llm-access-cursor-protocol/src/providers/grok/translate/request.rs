@@ -20,6 +20,8 @@ pub struct GrokResponsesRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tool_calls: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<GrokReasoning>,
 }
 
@@ -98,6 +100,8 @@ pub struct GrokTool {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub filters: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_x_handles: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excluded_x_handles: Option<Vec<String>>,
@@ -114,6 +118,7 @@ impl GrokTool {
             name: None,
             description: None,
             parameters: None,
+            filters: None,
             allowed_x_handles: None,
             excluded_x_handles: None,
             from_date: None,
@@ -127,6 +132,7 @@ impl GrokTool {
             name: Some(name.into()),
             description,
             parameters: Some(parameters),
+            filters: None,
             allowed_x_handles: None,
             excluded_x_handles: None,
             from_date: None,
@@ -149,40 +155,42 @@ pub fn translate_request(
     model: String,
 ) -> anyhow::Result<GrokResponsesRequest> {
     reject_unknown_top_level(req)?;
-    let mut instructions = parse_system(req.extra.get("system"))?;
+    let instructions = parse_system(req.extra.get("system"))?;
     let mut tools = parse_tools(req.extra.get("tools"))?;
-    let hosted_web_search = tools
-        .as_ref()
-        .is_some_and(|tools| tools.iter().any(|tool| tool.kind == "web_search"));
-    let dedicated_x_search = tools
-        .as_ref()
-        .is_some_and(|tools| tools.iter().any(|tool| tool.kind == "x_search"));
-    let x_search_intent = requests_x_search(req);
-    let force_x_search = dedicated_x_search || x_search_intent;
-    let force_web_search = !force_x_search && hosted_web_search && requests_web_search(req);
-    if force_x_search {
-        tools = Some(vec![GrokTool::hosted("x_search")]);
-    } else if force_web_search {
-        tools = Some(vec![GrokTool::hosted("web_search")]);
+    let mut tool_choice = parse_tool_choice(req.extra.get("tool_choice"), tools.as_ref())?;
+    if tools.as_ref().is_none_or(Vec::is_empty)
+        && matches!(tool_choice, Some(GrokToolChoice::Auto(_) | GrokToolChoice::None(_)))
+    {
+        // Grok rejects even a no-op choice when there is no tool catalog.
+        tool_choice = None;
     }
-    if hosted_web_search {
-        append_guidance(
-            &mut instructions,
-            "For general web searches, use the hosted web_search tool. Do not use shell commands, \
-             HTTP clients, or local tools to search the web.",
-        );
+    if req
+        .extra
+        .get("tool_choice")
+        .is_some_and(|choice| choice["type"] == "tool" && choice["name"] == "web_search")
+        && let Some(tools) = tools.as_mut()
+        && tools.iter().any(|tool| tool.kind == "web_search")
+    {
+        // The OAuth CLI endpoint accepts `required`, but rejects a hosted
+        // {type:web_search} tool_choice (422). An explicitly forced server
+        // tool is represented by its sole definition plus `required`.
+        tools.retain(|tool| tool.kind == "web_search");
     }
-    append_guidance(
-        &mut instructions,
-        "For requests to search X or Twitter, use the hosted x_search tool. XSearch accepts a \
-         query and supports allowed_x_handles, excluded_x_handles, from_date, and to_date \
-         filters. Do not use Bash, curl, HTTP clients, or general web_search for X searches.",
-    );
-    let tool_choice = if force_x_search || force_web_search {
-        Some(GrokToolChoice::Required("required".into()))
-    } else {
-        parse_tool_choice(req.extra.get("tool_choice"), tools.as_ref())?
-    };
+    // Web search is the sole supported Messages server tool here. Its
+    // per-turn cap therefore maps to Responses' built-in-tool cap without
+    // restricting client function calls or guessing intent from user text.
+    let max_tool_calls = req
+        .extra
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|tool| is_hosted_web_search(tool))
+        .and_then(|tool| tool.get("max_uses").and_then(Value::as_u64))
+        .map(|limit| {
+            u32::try_from(limit).map_err(|_| anyhow::anyhow!("web_search max_uses exceeds u32"))
+        })
+        .transpose()?;
     let mut call_ids = HashSet::new();
     let mut input = Vec::new();
     for message in &req.messages {
@@ -206,6 +214,7 @@ pub fn translate_request(
         store: false,
         stream: true,
         max_output_tokens: req.max_tokens,
+        max_tool_calls,
         reasoning,
     })
 }
@@ -216,6 +225,38 @@ pub fn translate_request(
 /// as request headers.
 pub fn grok_compaction_headers(req: &MessagesRequest) -> Vec<(String, String)> {
     grok_compaction_headers_from_value(req.extra.get("context_management"))
+}
+
+/// The OAuth CLI Responses endpoint rejects OpenAI's forced hosted-tool
+/// choice. Express that same selection using its supported `required` form,
+/// preserving the selected tool's filters and every unrelated body field.
+/// Ordinary Responses requests continue through the native passthrough path.
+pub fn normalize_responses_tool_choice(body: &mut Value) -> anyhow::Result<bool> {
+    if body
+        .get("tools")
+        .is_none_or(|tools| tools.is_null() || tools.as_array().is_some_and(Vec::is_empty))
+        && matches!(body.get("tool_choice").and_then(Value::as_str), Some("auto" | "none"))
+    {
+        body.as_object_mut().unwrap().remove("tool_choice");
+        return Ok(true);
+    }
+    if body.pointer("/tool_choice/type").and_then(Value::as_str) != Some("web_search") {
+        return Ok(false);
+    }
+    let selected = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|tool| tool.get("type").and_then(Value::as_str) == Some("web_search"))
+        .cloned()
+        .collect::<Vec<_>>();
+    if selected.len() != 1 {
+        anyhow::bail!("forced web_search requires exactly one declared built-in web_search tool");
+    }
+    body["tools"] = Value::Array(selected);
+    body["tool_choice"] = Value::String("required".into());
+    Ok(true)
 }
 
 /// Extract compaction headers from a raw request value. This is shared by the
@@ -261,61 +302,6 @@ pub fn grok_compaction_headers_from_value(value: Option<&Value>) -> Vec<(String,
         ("x-compaction-at".into(), thresholds[0].to_string()),
         ("x-compactions-remaining".into(), thresholds.len().to_string()),
     ]
-}
-
-fn append_guidance(instructions: &mut Option<String>, guidance: &str) {
-    *instructions = Some(match instructions.take() {
-        Some(existing) if !existing.is_empty() => format!("{existing}\n\n{guidance}"),
-        _ => guidance.into(),
-    });
-}
-
-fn latest_user_text(req: &MessagesRequest) -> Option<String> {
-    let message = req
-        .messages
-        .iter()
-        .rev()
-        .find(|message| message.role == "user")?;
-    match &message.content {
-        Value::String(text) => Some(text.to_ascii_lowercase()),
-        Value::Array(blocks) => Some(
-            blocks
-                .iter()
-                .filter_map(|block| block.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_ascii_lowercase(),
-        ),
-        _ => None,
-    }
-}
-
-fn requests_x_search(req: &MessagesRequest) -> bool {
-    let Some(text) = latest_user_text(req) else {
-        return false;
-    };
-    [
-        "search x for",
-        "search on x",
-        "search twitter",
-        "search tweets",
-        "x search",
-        "posts on x",
-        "posts from x",
-        "tweets about",
-        "twitter posts",
-    ]
-    .iter()
-    .any(|phrase| text.contains(phrase))
-}
-
-fn requests_web_search(req: &MessagesRequest) -> bool {
-    let Some(text) = latest_user_text(req) else {
-        return false;
-    };
-    ["search online", "search the web", "web search", "look up online", "look up on the web"]
-        .iter()
-        .any(|phrase| text.contains(phrase))
 }
 
 fn reject_unknown_top_level(req: &MessagesRequest) -> anyhow::Result<()> {
@@ -380,6 +366,69 @@ fn parse_tools(value: Option<&Value>) -> anyhow::Result<Option<Vec<GrokTool>>> {
         let obj = tool
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("tool must be an object"))?;
+        if is_hosted_web_search(tool) {
+            if tool.get("name").and_then(Value::as_str) != Some("web_search") {
+                anyhow::bail!("versioned web search tool must be named web_search");
+            }
+            if !names.insert("web_search".to_string()) {
+                anyhow::bail!("duplicate tool name");
+            }
+            for key in obj.keys() {
+                if ![
+                    "type",
+                    "name",
+                    "max_uses",
+                    "allowed_domains",
+                    "blocked_domains",
+                    "cache_control",
+                ]
+                .contains(&key.as_str())
+                {
+                    anyhow::bail!("unsupported Grok web_search field: {key}");
+                }
+            }
+            if !valid_cache_control(obj.get("cache_control")) {
+                anyhow::bail!("unsupported tool cache_control");
+            }
+            if obj.get("max_uses").is_some_and(|value| {
+                value
+                    .as_u64()
+                    .is_none_or(|limit| limit == 0 || limit > u32::MAX as u64)
+            }) {
+                anyhow::bail!("web_search max_uses must be a positive u32");
+            }
+            let mut filters = serde_json::Map::new();
+            for (source, target) in
+                [("allowed_domains", "allowed_domains"), ("blocked_domains", "excluded_domains")]
+            {
+                if let Some(value) = obj.get(source) {
+                    let domains = value
+                        .as_array()
+                        .ok_or_else(|| anyhow::anyhow!("web_search {source} must be an array"))?;
+                    if domains.len() > 5
+                        || domains.iter().any(|domain| {
+                            domain
+                                .as_str()
+                                .is_none_or(|domain| domain.trim().is_empty())
+                        })
+                    {
+                        anyhow::bail!(
+                            "Grok web_search {source} supports at most five non-empty domains"
+                        );
+                    }
+                    if !domains.is_empty() {
+                        filters.insert(target.into(), value.clone());
+                    }
+                }
+            }
+            if filters.len() > 1 {
+                anyhow::bail!("Grok web_search cannot combine allowed_domains and blocked_domains");
+            }
+            let mut hosted = GrokTool::hosted("web_search");
+            hosted.filters = (!filters.is_empty()).then_some(Value::Object(filters));
+            out.push(hosted);
+            continue;
+        }
         for key in obj.keys() {
             if !["name", "description", "input_schema", "cache_control", "eager_input_streaming"]
                 .contains(&key.as_str())
@@ -404,14 +453,6 @@ fn parse_tools(value: Option<&Value>) -> anyhow::Result<Option<Vec<GrokTool>>> {
         if !names.insert(name.to_string()) {
             anyhow::bail!("duplicate tool name");
         }
-        if matches!(name, "WebSearch" | "web_search") {
-            out.push(GrokTool::hosted("web_search"));
-            continue;
-        }
-        if matches!(name, "XSearch" | "x_search") {
-            out.push(GrokTool::hosted("x_search"));
-            continue;
-        }
         let parameters = obj
             .get("input_schema")
             .filter(|value| value.is_object())
@@ -426,6 +467,12 @@ fn parse_tools(value: Option<&Value>) -> anyhow::Result<Option<Vec<GrokTool>>> {
         ));
     }
     Ok(Some(out))
+}
+
+fn is_hosted_web_search(tool: &Value) -> bool {
+    tool.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.starts_with("web_search_"))
 }
 
 fn parse_tool_choice(
@@ -449,10 +496,17 @@ fn parse_tool_choice(
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow::anyhow!("tool_choice name is invalid"))?;
-            if !tools
-                .is_some_and(|items| items.iter().any(|tool| tool.name.as_deref() == Some(name)))
-            {
+            let selected = tools.and_then(|items| {
+                items.iter().find(|tool| {
+                    tool.name.as_deref() == Some(name)
+                        || (tool.kind == "web_search" && name == "web_search")
+                })
+            });
+            let Some(selected) = selected else {
                 anyhow::bail!("tool_choice references an unknown tool");
+            };
+            if selected.kind == "web_search" {
+                return Ok(Some(GrokToolChoice::Required("required".into())));
             }
             Ok(Some(GrokToolChoice::Function {
                 r#type: "function".into(),
@@ -492,10 +546,9 @@ fn parse_message(
                 content.push(GrokContentPart::input_image(image_url));
             },
             (_, "text") => {
-                if object
-                    .keys()
-                    .any(|key| !["type", "text", "cache_control"].contains(&key.as_str()))
-                    || !valid_cache_control(object.get("cache_control"))
+                if object.keys().any(|key| {
+                    !["type", "text", "cache_control", "citations"].contains(&key.as_str())
+                }) || !valid_cache_control(object.get("cache_control"))
                 {
                     anyhow::bail!("unsupported text block field");
                 }
@@ -512,15 +565,53 @@ fn parse_message(
                         text: text.into(),
                     }
                 });
+                if let Some(citations) = object.get("citations") {
+                    if !citations.is_array() {
+                        anyhow::bail!("text citations must be an array");
+                    }
+                    if citations
+                        .as_array()
+                        .is_some_and(|citations| !citations.is_empty())
+                    {
+                        let text = format!("Citations: {citations}");
+                        content.push(if message.role == "assistant" {
+                            GrokContentPart::OutputText {
+                                text,
+                            }
+                        } else {
+                            GrokContentPart::InputText {
+                                text,
+                            }
+                        });
+                    }
+                }
             },
             ("assistant", "server_tool_use") => {
                 let name = object.get("name").and_then(Value::as_str);
                 if !matches!(name, Some("web_search" | "x_search")) {
                     anyhow::bail!("unsupported server tool use");
                 }
+                // These are server-owned records, not client functions. The
+                // Messages history has no original Grok response checkpoint;
+                // retain its actual metadata as context without inventing a
+                // function call/result or discarding search evidence.
+                content.push(GrokContentPart::OutputText {
+                    text: format!("Hosted search call: {}", Value::Object(object.clone())),
+                });
             },
             ("assistant", "web_search_tool_result" | "x_search_tool_result")
-            | ("user", "web_search_tool_result" | "x_search_tool_result") => {},
+            | ("user", "web_search_tool_result" | "x_search_tool_result") => {
+                let text = format!("Hosted search result: {}", Value::Object(object.clone()));
+                content.push(if message.role == "assistant" {
+                    GrokContentPart::OutputText {
+                        text,
+                    }
+                } else {
+                    GrokContentPart::InputText {
+                        text,
+                    }
+                });
+            },
             ("assistant", "compaction") => {
                 if object
                     .keys()
@@ -710,6 +801,52 @@ fn flush_message(role: &str, content: &mut Vec<GrokContentPart>, out: &mut Vec<G
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forced_responses_web_search_preserves_native_payload_and_filters() {
+        let mut request = serde_json::json!({
+            "model":"grok-4.6","input":[{"type":"web_search_call","id":"ws_old","action":{"type":"search","query":"old"},"status":"completed"}],
+            "tools":[{"type":"web_search","filters":{"allowed_domains":["rust-lang.org"]}},{"type":"function","name":"WebSearch","parameters":{"type":"object"}}],
+            "tool_choice":{"type":"web_search"},"include":["web_search_call.action.sources"],"max_tool_calls":2,"vendor_field":{"opaque":true}
+        });
+        let original = request.clone();
+        assert!(normalize_responses_tool_choice(&mut request).unwrap());
+        assert_eq!(request["tools"], serde_json::json!([original["tools"][0]]));
+        assert_eq!(request["tool_choice"], "required");
+        for (field, value) in original.as_object().unwrap() {
+            if field != "tools" && field != "tool_choice" {
+                assert_eq!(&request[field], value);
+            }
+        }
+        assert!(!normalize_responses_tool_choice(&mut request).unwrap());
+        let mut custom = original;
+        custom["tool_choice"] = serde_json::json!({"type":"function","name":"WebSearch"});
+        let unchanged = custom.clone();
+        assert!(!normalize_responses_tool_choice(&mut custom).unwrap());
+        assert_eq!(custom, unchanged);
+        let mut undeclared = serde_json::json!({"tool_choice":{"type":"web_search"},"tools":[]});
+        assert!(normalize_responses_tool_choice(&mut undeclared).is_err());
+    }
+
+    #[test]
+    fn empty_tool_catalog_omits_noop_choice_in_both_api_paths() {
+        for choice in ["auto", "none"] {
+            let mut body = serde_json::json!({"input":"continue","tools":[],"tool_choice":choice});
+            assert!(normalize_responses_tool_choice(&mut body).unwrap());
+            assert!(body.get("tool_choice").is_none());
+            assert_eq!(body["input"], "continue");
+            let request: MessagesRequest = serde_json::from_value(serde_json::json!({
+                "messages":[{"role":"user","content":"continue"}],"tools":[],"tool_choice":{"type":choice}
+            })).unwrap();
+            assert!(
+                translate_request(&request, "grok-4.6".into())
+                    .unwrap()
+                    .tool_choice
+                    .is_none()
+            );
+        }
+    }
+
     #[test]
     fn grok_translation_replays_hosted_search_history() {
         let request: MessagesRequest = serde_json::from_value(serde_json::json!({
@@ -728,9 +865,15 @@ mod tests {
         let translated = translate_request(&request, "grok-4.5".into()).unwrap();
         let value = serde_json::to_value(translated).unwrap();
         assert!(value["input"].as_array().unwrap().iter().any(|item| {
-            item["role"] == "assistant" && item["content"][0]["text"] == "Found it"
+            item["role"] == "assistant"
+                && item["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|part| part["text"] == "Found it")
         }));
-        assert!(!value.to_string().contains("srvtoolu_1"));
+        assert!(value.to_string().contains("srvtoolu_1"));
+        assert!(value.to_string().contains("Hosted search result"));
     }
 
     #[test]
@@ -753,7 +896,7 @@ mod tests {
         assert_eq!(value["tool_choice"]["type"], "function");
     }
     #[test]
-    fn grok_translation_maps_claude_web_search_to_hosted_web_search() {
+    fn grok_translation_preserves_custom_web_search_ownership() {
         for name in ["WebSearch", "web_search"] {
             let request: MessagesRequest = serde_json::from_value(serde_json::json!({
                 "model":"grok-4.5",
@@ -768,19 +911,19 @@ mod tests {
             let translated =
                 serde_json::to_value(translate_request(&request, "grok-4.5".into()).unwrap())
                     .unwrap();
-            assert_eq!(translated["tools"], serde_json::json!([{"type":"web_search"}]), "{name}");
-            assert!(
-                translated["instructions"]
-                    .as_str()
-                    .unwrap()
-                    .contains("use the hosted web_search tool")
+            assert_eq!(translated["tools"][0]["type"], "function", "{name}");
+            assert_eq!(translated["tools"][0]["name"], name);
+            assert_eq!(
+                translated["tools"][0]["parameters"],
+                request.extra["tools"][0]["input_schema"]
             );
-            assert_eq!(translated["tool_choice"], "required");
+            assert!(translated.get("instructions").is_none());
+            assert!(translated.get("tool_choice").is_none());
         }
     }
 
     #[test]
-    fn grok_translation_maps_x_intent_to_required_hosted_x_search() {
+    fn grok_translation_never_replaces_tools_based_on_user_text() {
         let request: MessagesRequest = serde_json::from_value(serde_json::json!({
             "model":"grok-4.5",
             "messages":[{"role":"user","content":"Search X for recent posts mentioning llm-access-cursor"}],
@@ -792,9 +935,9 @@ mod tests {
         .unwrap();
         let translated =
             serde_json::to_value(translate_request(&request, "grok-4.5".into()).unwrap()).unwrap();
-        assert_eq!(translated["tools"], serde_json::json!([{"type":"x_search"}]));
-        assert_eq!(translated["tool_choice"], "required");
-        assert!(!translated.to_string().contains("\"name\":\"Bash\""));
+        assert_eq!(translated["tools"][0]["name"], "Bash");
+        assert_eq!(translated["tools"][1]["name"], "WebSearch");
+        assert!(translated.get("tool_choice").is_none());
     }
 
     #[test]
@@ -821,8 +964,89 @@ mod tests {
         .unwrap();
         let translated =
             serde_json::to_value(translate_request(&request, "grok-4.5".into()).unwrap()).unwrap();
-        assert_eq!(translated["tools"], serde_json::json!([{"type":"x_search"}]));
-        assert_eq!(translated["tool_choice"], "required");
+        assert_eq!(translated["tools"][0]["type"], "function");
+        assert_eq!(translated["tools"][0]["name"], "XSearch");
+        assert_eq!(translated["tools"][0]["parameters"], request.extra["tools"][0]["input_schema"]);
+        assert!(translated.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn grok_hosted_search_preserves_limits_filters_and_tool_choice() {
+        for (choice, expected) in [
+            (serde_json::json!({"type":"auto"}), serde_json::json!("auto")),
+            (serde_json::json!({"type":"none"}), serde_json::json!("none")),
+            (serde_json::json!({"type":"tool","name":"web_search"}), serde_json::json!("required")),
+            (
+                serde_json::json!({"type":"tool","name":"WebSearch"}),
+                serde_json::json!({"type":"function","name":"WebSearch"}),
+            ),
+        ] {
+            let request: MessagesRequest = serde_json::from_value(serde_json::json!({
+                "system":"Only the user's instructions",
+                "messages":[{"role":"user","content":"Search X and search the web"}],
+                "tool_choice":choice,
+                "tools":[
+                    {"type":"web_search_20250305","name":"web_search","max_uses":8,"blocked_domains":["example.com"]},
+                    {"name":"WebSearch","input_schema":{"type":"object","required":["query"]}}
+                ]
+            })).unwrap();
+            let translated =
+                serde_json::to_value(translate_request(&request, "grok-4.6".into()).unwrap())
+                    .unwrap();
+            assert_eq!(translated["instructions"], "Only the user's instructions");
+            assert_eq!(
+                translated["tools"][0],
+                serde_json::json!({"type":"web_search","filters":{"excluded_domains":["example.com"]}})
+            );
+            if choice["type"] == "tool" && choice["name"] == "web_search" {
+                assert_eq!(translated["tools"].as_array().unwrap().len(), 1);
+            } else {
+                assert_eq!(translated["tools"][1]["name"], "WebSearch");
+            }
+            assert_eq!(translated["max_tool_calls"], 8);
+            assert_eq!(translated["tool_choice"], expected);
+        }
+    }
+
+    #[test]
+    fn grok_rejects_unrepresentable_hosted_search_constraints() {
+        for extra in [
+            serde_json::json!({"allowed_domains":["a"],"blocked_domains":["b"]}),
+            serde_json::json!({"allowed_domains":["1","2","3","4","5","6"]}),
+            serde_json::json!({"blocked_domains":[""]}),
+            serde_json::json!({"max_uses":-1}),
+            serde_json::json!({"max_uses":"8"}),
+            serde_json::json!({"user_location":{"city":"Singapore"}}),
+        ] {
+            let mut tool = serde_json::json!({"type":"web_search_20250305","name":"web_search"});
+            tool.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let request: MessagesRequest = serde_json::from_value(serde_json::json!({
+                "messages":[{"role":"user","content":"search"}],"tools":[tool]
+            }))
+            .unwrap();
+            assert!(translate_request(&request, "grok-4.6".into()).is_err(), "{extra}");
+        }
+    }
+
+    #[test]
+    fn grok_search_history_keeps_sources_and_text_citations() {
+        let request: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "messages":[{"role":"assistant","content":[
+                {"type":"server_tool_use","id":"srvtoolu_search","name":"web_search","input":{"query":"Rust docs"}},
+                {"type":"web_search_tool_result","tool_use_id":"srvtoolu_search","content":[{"type":"web_search_result","url":"https://doc.rust-lang.org/","title":"Rust docs"}]},
+                {"type":"text","text":"Found it","citations":[{"type":"web_search_result_location","url":"https://doc.rust-lang.org/","title":"Rust docs","cited_text":"Documentation"}]}
+            ]},{"role":"user","content":"Repeat the URL without searching"}]
+        })).unwrap();
+        let translated =
+            serde_json::to_value(translate_request(&request, "grok-4.6".into()).unwrap()).unwrap();
+        let rendered = translated.to_string();
+        assert!(rendered.contains("Rust docs"));
+        assert!(rendered.contains("https://doc.rust-lang.org/"));
+        assert!(rendered.contains("Documentation"));
+        assert!(!rendered.contains("function_call"));
+        assert!(translated.get("tools").is_none());
     }
 
     #[test]

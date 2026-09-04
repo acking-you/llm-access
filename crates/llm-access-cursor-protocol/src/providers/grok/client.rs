@@ -197,6 +197,7 @@ pub fn extract_upstream_error_message(body: &[u8], fallback: &str) -> String {
                 .pointer("/error/message")
                 .or_else(|| value.pointer("/response/error/message"))
                 .or_else(|| value.get("message"))
+                .or_else(|| value.get("error").filter(|error| error.is_string()))
                 .and_then(serde_json::Value::as_str)
         })
         .unwrap_or(fallback);
@@ -308,6 +309,17 @@ mod tests {
     use std::sync::Arc;
 
     use super::{GrokClient, responses_url};
+
+    #[test]
+    fn oauth_validation_string_error_is_not_hidden() {
+        assert_eq!(
+            super::extract_upstream_error_message(
+                br#"{"error":"tool_choice did not match ModelToolChoice"}"#,
+                "fallback"
+            ),
+            "tool_choice did not match ModelToolChoice"
+        );
+    }
 
     #[test]
     fn responses_url_appends_responses_to_base_path() {

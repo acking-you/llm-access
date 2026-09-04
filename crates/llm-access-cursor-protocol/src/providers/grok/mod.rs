@@ -4,6 +4,7 @@ pub mod count_tokens;
 pub mod translate;
 
 use std::{
+    borrow::Cow,
     convert::Infallible,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -209,7 +210,8 @@ impl GrokProvider {
             monitor.model_resolved(&ctx.req_id, &model);
         }
         let mut extra_headers = grok_passthrough_request_headers(inbound_headers);
-        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+        let mut upstream_body = Cow::Borrowed(body);
+        if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) {
             for (name, value) in translate::request::grok_compaction_headers_from_value(
                 value.get("context_management"),
             ) {
@@ -220,8 +222,22 @@ impl GrokProvider {
                     extra_headers.push((name, value));
                 }
             }
+            match translate::request::normalize_responses_tool_choice(&mut value) {
+                Ok(true) => upstream_body = Cow::Owned(value.to_string().into_bytes()),
+                Ok(false) => {},
+                Err(error) => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        error.to_string(),
+                    );
+                },
+            }
         }
-        let upstream = match self.post_managed(body, &extra_headers, &ctx).await {
+        let upstream = match self
+            .post_managed(&upstream_body, &extra_headers, &ctx)
+            .await
+        {
             Ok(response) => response,
             Err(error) => return map_error(error),
         };
