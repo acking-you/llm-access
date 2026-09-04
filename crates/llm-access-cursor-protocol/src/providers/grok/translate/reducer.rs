@@ -68,12 +68,18 @@ pub enum ReducerEvent {
     ToolStart(usize, String, String),
     ToolDelta(usize, String),
     ToolStop(usize),
-    HostedSearch {
+    HostedSearchStart {
         index: usize,
-        result_index: usize,
         id: String,
-        name: String,
+    },
+    HostedSearchInput {
+        index: usize,
         query: String,
+    },
+    HostedSearchResult {
+        index: usize,
+        id: String,
+        content: Value,
     },
     Citation(usize, Value),
     Finish {
@@ -86,6 +92,20 @@ pub enum ReducerEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostedSearchKind {
+    Web,
+    X,
+}
+
+#[derive(Debug)]
+struct HostedSearchState {
+    kind: HostedSearchKind,
+    index: Option<usize>,
+    input: String,
+    input_closed: bool,
+}
+
 #[derive(Default)]
 pub struct Reducer {
     next_index: usize,
@@ -94,7 +114,7 @@ pub struct Reducer {
     item_calls: HashMap<String, String>,
     tool_args: HashMap<String, String>,
     completed_arguments: HashMap<String, bool>,
-    hosted_calls: HashMap<String, (String, String)>,
+    hosted_calls: HashMap<String, HostedSearchState>,
     web_search_requests: u64,
     x_search_requests: u64,
     saw_tool: bool,
@@ -143,20 +163,43 @@ impl Reducer {
                     .get("delta")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("custom tool delta is invalid"))?;
-                let (_, input) = self
-                    .hosted_calls
-                    .get_mut(id)
-                    .ok_or_else(|| anyhow::anyhow!("custom tool delta is out of order"))?;
-                if input.len().saturating_add(delta.len()) > MAX_TOOL_ARGUMENT_BYTES {
+                let Some(state) = self.hosted_calls.get_mut(id) else {
+                    return Ok(vec![]);
+                };
+                if state.kind != HostedSearchKind::X {
+                    anyhow::bail!("custom tool delta targets a non-X hosted call");
+                }
+                if state.input.len().saturating_add(delta.len()) > MAX_TOOL_ARGUMENT_BYTES {
                     anyhow::bail!("custom tool input exceeds the size limit");
                 }
-                input.push_str(delta);
+                state.input.push_str(delta);
                 Ok(vec![])
             },
-            "response.custom_tool_call_input.done"
-            | "response.web_search_call.in_progress"
+            "response.custom_tool_call_input.done" => {
+                let id = value
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("custom tool completion lacks item id"))?;
+                if !self.hosted_calls.contains_key(id) {
+                    return Ok(vec![]);
+                }
+                self.reconcile_hosted_input(id, value.get("input").and_then(Value::as_str))?;
+                let query = self.hosted_query(id)?;
+                let mut out = self.start_hosted_search(id, HostedSearchKind::X)?;
+                out.extend(self.close_hosted_search_input(id, &query)?);
+                Ok(out)
+            },
+            "response.web_search_call.in_progress"
             | "response.web_search_call.searching"
-            | "response.web_search_call.completed" => Ok(vec![]),
+            | "response.web_search_call.completed" => {
+                let id = value
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("web search lifecycle event lacks item id"))?;
+                self.start_hosted_search(id, HostedSearchKind::Web)
+            },
             "response.output_text.annotation.added" => {
                 let Some((kind, index)) = self.active.as_ref() else {
                     return Ok(vec![]);
@@ -185,7 +228,8 @@ impl Reducer {
                     .and_then(Value::as_object)
                     .ok_or_else(|| anyhow::anyhow!("output item is invalid"))?;
                 if item.get("type").and_then(Value::as_str) == Some("compaction") {
-                    let mut out = self.close_active()?;
+                    let mut out = self.close_open_hosted_search_inputs(None)?;
+                    out.extend(self.close_active()?);
                     let index = self.next_index;
                     self.next_index += 1;
                     self.active = Some(("compaction".into(), index));
@@ -207,9 +251,19 @@ impl Reducer {
                         .and_then(Value::as_str)
                         .filter(|name| !name.is_empty())
                         .unwrap_or("x_search");
-                    let name = if name.starts_with("x_") { "x_search" } else { name };
-                    self.hosted_calls
-                        .insert(id.into(), (name.into(), String::new()));
+                    if !name.starts_with("x_") {
+                        return Ok(vec![]);
+                    }
+                    self.register_hosted_search(id, HostedSearchKind::X)?;
+                    self.reconcile_hosted_input(id, item.get("input").and_then(Value::as_str))?;
+                    Ok(vec![])
+                } else if item.get("type").and_then(Value::as_str) == Some("web_search_call") {
+                    let id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("web search call id is invalid"))?;
+                    self.register_hosted_search(id, HostedSearchKind::Web)?;
                     Ok(vec![])
                 } else if item.get("type").and_then(Value::as_str) == Some("function_call") {
                     let id = item
@@ -228,7 +282,8 @@ impl Reducer {
                     if self.calls.len() >= MAX_INCOMPLETE_TOOL_CALLS {
                         anyhow::bail!("too many incomplete function calls");
                     }
-                    let mut out = self.close_active()?;
+                    let mut out = self.close_open_hosted_search_inputs(None)?;
+                    out.extend(self.close_active()?);
                     let index = self.next_index;
                     self.next_index += 1;
                     self.calls.insert(id.into(), (index, name.into()));
@@ -326,24 +381,9 @@ impl Reducer {
                             .and_then(Value::as_str)
                             .filter(|id| !id.is_empty())
                             .ok_or_else(|| anyhow::anyhow!("completed web search lacks id"))?;
-                        let query = item
-                            .get("action")
-                            .and_then(|action| action.get("query"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let mut out = self.close_active()?;
-                        let index = self.next_index;
-                        let result_index = index + 1;
-                        self.next_index += 2;
-                        self.web_search_requests += 1;
-                        out.push(ReducerEvent::HostedSearch {
-                            index,
-                            result_index,
-                            id: format!("srvtoolu_{id}"),
-                            name: "web_search".into(),
-                            query: query.into(),
-                        });
-                        Ok(out)
+                        let query = web_search_query(item);
+                        let result = hosted_search_result(item);
+                        self.complete_hosted_search(id, HostedSearchKind::Web, &query, result)
                     },
                     Some("custom_tool_call") => {
                         let id = item
@@ -351,40 +391,18 @@ impl Reducer {
                             .and_then(Value::as_str)
                             .filter(|id| !id.is_empty())
                             .ok_or_else(|| anyhow::anyhow!("completed custom tool lacks id"))?;
-                        let (name, input) = self.hosted_calls.remove(id).unwrap_or_else(|| {
-                            (
-                                item.get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("x_search")
-                                    .into(),
-                                String::new(),
-                            )
-                        });
-                        if name != "x_search" {
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("x_search");
+                        if !name.starts_with("x_") && !self.hosted_calls.contains_key(id) {
                             return Ok(vec![]);
                         }
-                        let query = serde_json::from_str::<Value>(&input)
-                            .ok()
-                            .and_then(|input| {
-                                input
-                                    .get("query")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string)
-                            })
-                            .unwrap_or_default();
-                        let mut out = self.close_active()?;
-                        let index = self.next_index;
-                        let result_index = index + 1;
-                        self.next_index += 2;
-                        self.x_search_requests += 1;
-                        out.push(ReducerEvent::HostedSearch {
-                            index,
-                            result_index,
-                            id: format!("srvtoolu_{id}"),
-                            name,
-                            query,
-                        });
-                        Ok(out)
+                        self.register_hosted_search(id, HostedSearchKind::X)?;
+                        self.reconcile_hosted_input(id, item.get("input").and_then(Value::as_str))?;
+                        let query = self.hosted_query(id)?;
+                        let result = hosted_search_result(item);
+                        self.complete_hosted_search(id, HostedSearchKind::X, &query, result)
                     },
                     Some("function_call") => {
                         let id = item.get("call_id").and_then(Value::as_str).ok_or_else(|| {
@@ -407,7 +425,9 @@ impl Reducer {
                 if !self.calls.is_empty() {
                     anyhow::bail!("function call is incomplete");
                 }
-                let mut out = self.close_active()?;
+                let mut out = self.close_open_hosted_search_inputs(None)?;
+                out.extend(self.close_active()?);
+                out.extend(self.close_pending_hosted_searches()?);
                 let response = value.get("response").unwrap_or(&value);
                 let usage = response.get("usage").unwrap_or(&Value::Null);
                 let input_total = usage
@@ -441,6 +461,186 @@ impl Reducer {
             _ => Ok(vec![]),
         }
     }
+
+    fn register_hosted_search(&mut self, id: &str, kind: HostedSearchKind) -> anyhow::Result<()> {
+        if let Some(existing) = self.hosted_calls.get(id) {
+            if existing.kind != kind {
+                anyhow::bail!("hosted search id changed kind");
+            }
+            return Ok(());
+        }
+        if self.hosted_calls.len() >= MAX_INCOMPLETE_TOOL_CALLS {
+            anyhow::bail!("too many incomplete hosted searches");
+        }
+        self.hosted_calls.insert(id.to_string(), HostedSearchState {
+            kind,
+            index: None,
+            input: String::new(),
+            input_closed: false,
+        });
+        Ok(())
+    }
+
+    fn reconcile_hosted_input(&mut self, id: &str, complete: Option<&str>) -> anyhow::Result<()> {
+        let Some(complete) = complete.filter(|input| !input.is_empty()) else {
+            return Ok(());
+        };
+        let state = self
+            .hosted_calls
+            .get_mut(id)
+            .ok_or_else(|| anyhow::anyhow!("hosted search input is out of order"))?;
+        if complete.len() > MAX_TOOL_ARGUMENT_BYTES {
+            anyhow::bail!("custom tool input exceeds the size limit");
+        }
+        if state.input.is_empty() {
+            state.input.push_str(complete);
+        } else if state.input != complete {
+            anyhow::bail!("custom tool input completion disagrees with deltas");
+        }
+        Ok(())
+    }
+
+    fn hosted_query(&self, id: &str) -> anyhow::Result<String> {
+        let state = self
+            .hosted_calls
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("hosted search is unknown"))?;
+        Ok(serde_json::from_str::<Value>(&state.input)
+            .ok()
+            .and_then(|input| {
+                input
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default())
+    }
+
+    fn start_hosted_search(
+        &mut self,
+        id: &str,
+        kind: HostedSearchKind,
+    ) -> anyhow::Result<Vec<ReducerEvent>> {
+        self.register_hosted_search(id, kind)?;
+        if self
+            .hosted_calls
+            .get(id)
+            .is_some_and(|state| state.index.is_some())
+        {
+            return Ok(vec![]);
+        }
+        let mut out = self.close_open_hosted_search_inputs(Some(id))?;
+        out.extend(self.close_active()?);
+        let index = self.next_index;
+        self.next_index += 1;
+        self.hosted_calls.get_mut(id).unwrap().index = Some(index);
+        match kind {
+            HostedSearchKind::Web => {
+                self.web_search_requests = self.web_search_requests.saturating_add(1)
+            },
+            HostedSearchKind::X => {
+                self.x_search_requests = self.x_search_requests.saturating_add(1)
+            },
+        }
+        out.push(ReducerEvent::HostedSearchStart {
+            index,
+            id: hosted_tool_use_id(id),
+        });
+        Ok(out)
+    }
+
+    fn close_hosted_search_input(
+        &mut self,
+        id: &str,
+        query: &str,
+    ) -> anyhow::Result<Vec<ReducerEvent>> {
+        let state = self
+            .hosted_calls
+            .get_mut(id)
+            .ok_or_else(|| anyhow::anyhow!("hosted search is unknown"))?;
+        if state.input_closed {
+            return Ok(vec![]);
+        }
+        let index = state
+            .index
+            .ok_or_else(|| anyhow::anyhow!("hosted search input precedes its start"))?;
+        state.input_closed = true;
+        Ok(vec![ReducerEvent::HostedSearchInput {
+            index,
+            query: query.to_string(),
+        }])
+    }
+
+    fn complete_hosted_search(
+        &mut self,
+        id: &str,
+        kind: HostedSearchKind,
+        query: &str,
+        content: Value,
+    ) -> anyhow::Result<Vec<ReducerEvent>> {
+        let mut out = self.start_hosted_search(id, kind)?;
+        out.extend(self.close_hosted_search_input(id, query)?);
+        let result_index = self.next_index;
+        self.next_index += 1;
+        self.hosted_calls.remove(id);
+        out.push(ReducerEvent::HostedSearchResult {
+            index: result_index,
+            id: hosted_tool_use_id(id),
+            content,
+        });
+        Ok(out)
+    }
+
+    fn close_pending_hosted_searches(&mut self) -> anyhow::Result<Vec<ReducerEvent>> {
+        let mut ids = self.hosted_calls.keys().cloned().collect::<Vec<_>>();
+        ids.sort_by(|left, right| {
+            let left_index = self
+                .hosted_calls
+                .get(left)
+                .and_then(|state| state.index)
+                .unwrap_or(usize::MAX);
+            let right_index = self
+                .hosted_calls
+                .get(right)
+                .and_then(|state| state.index)
+                .unwrap_or(usize::MAX);
+            left_index.cmp(&right_index).then_with(|| left.cmp(right))
+        });
+        let mut out = Vec::new();
+        for id in ids {
+            let kind = self.hosted_calls.get(&id).unwrap().kind;
+            let query = self.hosted_query(&id)?;
+            out.extend(self.complete_hosted_search(
+                &id,
+                kind,
+                &query,
+                hosted_search_unavailable_result(),
+            )?);
+        }
+        Ok(out)
+    }
+
+    fn close_open_hosted_search_inputs(
+        &mut self,
+        except_id: Option<&str>,
+    ) -> anyhow::Result<Vec<ReducerEvent>> {
+        let mut ids = self
+            .hosted_calls
+            .iter()
+            .filter(|(id, state)| {
+                Some(id.as_str()) != except_id && state.index.is_some() && !state.input_closed
+            })
+            .map(|(id, state)| (state.index.unwrap(), id.clone()))
+            .collect::<Vec<_>>();
+        ids.sort_by_key(|(index, _)| *index);
+        let mut out = Vec::new();
+        for (_, id) in ids {
+            let query = self.hosted_query(&id)?;
+            out.extend(self.close_hosted_search_input(&id, &query)?);
+        }
+        Ok(out)
+    }
+
     fn delta(&mut self, kind: &str, delta: &str) -> anyhow::Result<Vec<ReducerEvent>> {
         let mut out = Vec::new();
         if self
@@ -448,6 +648,7 @@ impl Reducer {
             .as_ref()
             .is_none_or(|(active, _)| active != kind)
         {
+            out.extend(self.close_open_hosted_search_inputs(None)?);
             out.extend(self.close_active()?);
             let index = self.next_index;
             self.next_index += 1;
@@ -490,6 +691,55 @@ impl Reducer {
     pub fn finished(&self) -> bool {
         self.completed
     }
+}
+
+fn hosted_tool_use_id(raw_id: &str) -> String {
+    if raw_id.starts_with("srvtoolu_") { raw_id.to_string() } else { format!("srvtoolu_{raw_id}") }
+}
+
+fn web_search_query(item: &serde_json::Map<String, Value>) -> String {
+    item.get("action")
+        .and_then(|action| action.get("query"))
+        .or_else(|| item.get("query"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn hosted_search_result(item: &serde_json::Map<String, Value>) -> Value {
+    if item.get("status").and_then(Value::as_str) == Some("failed") {
+        return hosted_search_unavailable_result();
+    }
+    let sources = item
+        .get("action")
+        .and_then(|action| action.get("sources"))
+        .or_else(|| item.get("sources"))
+        .or_else(|| item.get("results"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|source| {
+            let url = source.get("url").and_then(Value::as_str)?;
+            let title = source
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|title| !title.is_empty())
+                .unwrap_or(url);
+            Some(serde_json::json!({
+                "type": "web_search_result",
+                "url": url,
+                "title": title
+            }))
+        })
+        .collect();
+    Value::Array(sources)
+}
+
+fn hosted_search_unavailable_result() -> Value {
+    serde_json::json!({
+        "type": "web_search_tool_result_error",
+        "error_code": "unavailable"
+    })
 }
 
 pub fn reduce_upstream_bytes(bytes: &[u8]) -> anyhow::Result<Vec<ReducerEvent>> {
@@ -550,8 +800,15 @@ mod tests {
         let events = reduce_upstream_bytes(input).unwrap();
         assert!(events.iter().any(|event| matches!(
             event,
-            ReducerEvent::HostedSearch { name, query, .. }
-                if name == "x_search" && query == "test"
+            ReducerEvent::HostedSearchStart { id, .. } if id == "srvtoolu_search_1"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ReducerEvent::HostedSearchInput { query, .. } if query == "test"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ReducerEvent::HostedSearchResult { id, .. } if id == "srvtoolu_search_1"
         )));
         assert!(matches!(
             events.last(),

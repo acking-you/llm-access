@@ -92,17 +92,31 @@ pub fn accumulate_response(
                     block.as_object_mut().unwrap().remove("_args");
                 }
             },
-            ReducerEvent::HostedSearch {
+            ReducerEvent::HostedSearchStart {
                 index,
-                result_index,
                 id,
-                name,
-                query,
             } => {
                 block_positions.insert(index, blocks.len());
-                blocks.push(serde_json::json!({"type":"server_tool_use","id":id,"name":name,"input":{"query":query}}));
-                block_positions.insert(result_index, blocks.len());
-                blocks.push(serde_json::json!({"type":format!("{name}_tool_result"),"tool_use_id":id,"content":[]}));
+                blocks.push(serde_json::json!({"type":"server_tool_use","id":id,"name":"web_search","input":{}}));
+            },
+            ReducerEvent::HostedSearchInput {
+                index,
+                query,
+            } => {
+                if let Some(block) = block_positions
+                    .get(&index)
+                    .and_then(|position| blocks.get_mut(*position))
+                {
+                    block["input"] = serde_json::json!({"query":query});
+                }
+            },
+            ReducerEvent::HostedSearchResult {
+                index,
+                id,
+                content,
+            } => {
+                block_positions.insert(index, blocks.len());
+                blocks.push(serde_json::json!({"type":"web_search_tool_result","tool_use_id":id,"content":content}));
             },
             ReducerEvent::Citation(index, annotation) => {
                 if let Some(block) = block_positions
@@ -157,5 +171,27 @@ mod tests {
 
         assert_eq!(response["content"][0]["input"]["value"], 1);
         assert_eq!(response["content"][1]["input"]["value"], 2);
+    }
+
+    #[test]
+    fn accumulate_response_preserves_grok_hosted_search_lifecycle() {
+        let input = b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_1\"}}\n\ndata: {\"type\":\"response.web_search_call.in_progress\",\"item_id\":\"ws_1\"}\n\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"rust async\",\"sources\":[{\"type\":\"url\",\"url\":\"https://tokio.rs\",\"title\":\"Tokio\"}]}}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n";
+        let response = accumulate_response(input, "message", "grok-4.6").unwrap();
+
+        assert_eq!(response["content"][0]["type"], "server_tool_use");
+        assert_eq!(response["content"][0]["name"], "web_search");
+        assert_eq!(response["content"][0]["input"]["query"], "rust async");
+        assert_eq!(response["content"][1]["type"], "web_search_tool_result");
+        assert_eq!(response["content"][1]["content"][0]["url"], "https://tokio.rs");
+        assert_eq!(response["usage"]["server_tool_use"]["web_search_requests"], 1);
+
+        let responses =
+            crate::openai::messages_json_to_responses(&response, "resp_grok_search", "grok-4.6");
+        assert_eq!(responses["status"], "completed");
+        assert_eq!(responses["output"][0]["type"], "web_search_call");
+        assert_eq!(responses["output"][0]["status"], "completed");
+        assert_eq!(responses["output"][0]["action"]["type"], "search");
+        assert_eq!(responses["output"][0]["action"]["query"], "rust async");
+        assert_eq!(responses["output"][0]["action"]["sources"][0]["url"], "https://tokio.rs");
     }
 }

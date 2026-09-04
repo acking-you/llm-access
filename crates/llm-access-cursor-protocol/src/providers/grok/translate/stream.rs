@@ -71,7 +71,7 @@ impl StreamTranslator {
                         | ReducerEvent::TextStart(_)
                         | ReducerEvent::CompactionStart(_)
                         | ReducerEvent::ToolStart(_, _, _)
-                        | ReducerEvent::HostedSearch { .. }
+                        | ReducerEvent::HostedSearchStart { .. }
                         | ReducerEvent::Finish { .. }
                 )
             {
@@ -186,19 +186,20 @@ fn render(out: &mut Vec<u8>, event: ReducerEvent) {
             "content_block_delta",
             serde_json::json!({"type":"content_block_delta","index":i,"delta":{"type":"input_json_delta","partial_json":t}}),
         ),
-        ReducerEvent::HostedSearch {
+        ReducerEvent::HostedSearchStart {
             index,
-            result_index,
             id,
-            name,
-            query,
         } => {
-            let result_type = format!("{name}_tool_result");
             emit(
                 out,
                 "content_block_start",
-                serde_json::json!({"type":"content_block_start","index":index,"content_block":{"type":"server_tool_use","id":id,"name":name,"input":{}}}),
+                serde_json::json!({"type":"content_block_start","index":index,"content_block":{"type":"server_tool_use","id":id,"name":"web_search","input":{}}}),
             );
+        },
+        ReducerEvent::HostedSearchInput {
+            index,
+            query,
+        } => {
             emit(
                 out,
                 "content_block_delta",
@@ -209,15 +210,21 @@ fn render(out: &mut Vec<u8>, event: ReducerEvent) {
                 "content_block_stop",
                 serde_json::json!({"type":"content_block_stop","index":index}),
             );
+        },
+        ReducerEvent::HostedSearchResult {
+            index,
+            id,
+            content,
+        } => {
             emit(
                 out,
                 "content_block_start",
-                serde_json::json!({"type":"content_block_start","index":result_index,"content_block":{"type":result_type,"tool_use_id":id,"content":[]}}),
+                serde_json::json!({"type":"content_block_start","index":index,"content_block":{"type":"web_search_tool_result","tool_use_id":id,"content":content}}),
             );
             emit(
                 out,
                 "content_block_stop",
-                serde_json::json!({"type":"content_block_stop","index":result_index}),
+                serde_json::json!({"type":"content_block_stop","index":index}),
             );
         },
         ReducerEvent::Citation(i, annotation) => {
@@ -294,13 +301,14 @@ mod tests {
 
     #[test]
     fn stream_translates_hosted_web_search_and_citations() {
-        let input = b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_1\"}}\n\ndata: {\"type\":\"response.web_search_call.in_progress\",\"item_id\":\"ws_1\"}\n\ndata: {\"type\":\"response.web_search_call.searching\",\"item_id\":\"ws_1\"}\n\ndata: {\"type\":\"response.web_search_call.completed\",\"item_id\":\"ws_1\"}\n\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"action\":{\"query\":\"rust news\"}}}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Result\"}\n\ndata: {\"type\":\"response.output_text.annotation.added\",\"annotation\":{\"type\":\"url_citation\",\"url\":\"https://example.com\",\"title\":\"Example\"}}\n\ndata: {\"type\":\"response.output_text.done\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n";
+        let input = b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_1\"}}\n\ndata: {\"type\":\"response.web_search_call.in_progress\",\"item_id\":\"ws_1\"}\n\ndata: {\"type\":\"response.web_search_call.searching\",\"item_id\":\"ws_1\"}\n\ndata: {\"type\":\"response.web_search_call.completed\",\"item_id\":\"ws_1\"}\n\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"rust news\",\"sources\":[{\"type\":\"url\",\"url\":\"https://rust-lang.org\",\"title\":\"Rust\"}]}}}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Result\"}\n\ndata: {\"type\":\"response.output_text.annotation.added\",\"annotation\":{\"type\":\"url_citation\",\"url\":\"https://example.com\",\"title\":\"Example\"}}\n\ndata: {\"type\":\"response.output_text.done\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n";
         let output =
             String::from_utf8(translate_stream_bytes(input, "msg_1", "grok-4.5").unwrap()).unwrap();
         assert!(output.contains("server_tool_use"));
         assert!(output.contains("web_search_tool_result"));
         assert!(output.contains("citations_delta"));
         assert!(output.contains("https://example.com"));
+        assert!(output.contains("https://rust-lang.org"));
         assert!(output.contains("\"web_search_requests\":1"));
     }
 
@@ -309,12 +317,163 @@ mod tests {
         let input = b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"custom_tool_call\",\"name\":\"x_search\",\"id\":\"xs_1\"}}\n\ndata: {\"type\":\"response.custom_tool_call_input.delta\",\"item_id\":\"xs_1\",\"delta\":\"{\\\"query\\\":\\\"llm-access-cursor\\\"}\"}\n\ndata: {\"type\":\"response.custom_tool_call_input.done\",\"item_id\":\"xs_1\"}\n\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"custom_tool_call\",\"name\":\"x_search\",\"id\":\"xs_1\"}}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Recent post\"}\n\ndata: {\"type\":\"response.output_text.annotation.added\",\"annotation\":{\"type\":\"url_citation\",\"url\":\"https://x.com/example/status/1\",\"title\":\"Example post\"}}\n\ndata: {\"type\":\"response.output_text.done\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":4,\"output_tokens\":3}}}\n\n";
         let output =
             String::from_utf8(translate_stream_bytes(input, "msg_1", "grok-4.5").unwrap()).unwrap();
-        assert!(output.contains("\"name\":\"x_search\""));
-        assert!(output.contains("x_search_tool_result"));
+        assert!(output.contains("\"name\":\"web_search\""));
+        assert!(output.contains("web_search_tool_result"));
+        assert!(!output.contains("x_search_tool_result"));
         assert!(output.contains("https://x.com/example/status/1"));
         assert!(output.contains("\"web_search_requests\":1"));
         assert!(output.contains("\"x_search_requests\":1"));
         assert!(!output.contains("\"name\":\"Bash\""));
+    }
+
+    #[test]
+    fn live_translator_exposes_web_search_before_grok_finishes_it() {
+        let mut translator = LiveStreamTranslator::new("msg_1".into(), "grok-4.6".into());
+        let added = translator
+            .push(b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_live\"}}\n\n")
+            .unwrap();
+        assert!(added.is_empty());
+
+        let started = translator
+            .push(b"data: {\"type\":\"response.web_search_call.in_progress\",\"item_id\":\"ws_live\"}\n\n")
+            .unwrap();
+        let started = String::from_utf8(started).unwrap();
+        assert!(started.contains("server_tool_use"));
+        assert!(started.contains("srvtoolu_ws_live"));
+        assert!(!started.contains("web_search_tool_result"));
+
+        let duplicate = translator
+            .push(b"data: {\"type\":\"response.web_search_call.searching\",\"item_id\":\"ws_live\"}\n\n")
+            .unwrap();
+        assert!(duplicate.is_empty());
+
+        let completed = translator
+            .push(b"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_live\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"rust async\",\"sources\":[{\"type\":\"url\",\"url\":\"https://tokio.rs\"}]}}}\n\n")
+            .unwrap();
+        let completed = String::from_utf8(completed).unwrap();
+        assert!(completed.contains("rust async"));
+        assert!(completed.contains("web_search_tool_result"));
+        assert!(completed.contains("https://tokio.rs"));
+
+        translator
+            .push(b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n")
+            .unwrap();
+        translator.finish().unwrap();
+    }
+
+    #[test]
+    fn live_translator_exposes_x_search_before_its_result() {
+        let mut translator = LiveStreamTranslator::new("msg_1".into(), "grok-4.6".into());
+        let prefix = translator
+            .push(b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"custom_tool_call\",\"name\":\"x_keyword_search\",\"id\":\"xs_live\"}}\n\ndata: {\"type\":\"response.custom_tool_call_input.delta\",\"item_id\":\"xs_live\",\"delta\":\"{\\\"query\\\":\\\"rust on x\\\"}\"}\n\n")
+            .unwrap();
+        assert!(prefix.is_empty());
+
+        let started = translator
+            .push(b"data: {\"type\":\"response.custom_tool_call_input.done\",\"item_id\":\"xs_live\",\"input\":\"{\\\"query\\\":\\\"rust on x\\\"}\"}\n\n")
+            .unwrap();
+        let started = String::from_utf8(started).unwrap();
+        assert!(started.contains("server_tool_use"));
+        assert!(started.contains("\"name\":\"web_search\""));
+        assert!(started.contains("rust on x"));
+        assert!(!started.contains("web_search_tool_result"));
+
+        let completed = translator
+            .push(b"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"custom_tool_call\",\"name\":\"x_keyword_search\",\"id\":\"xs_live\",\"input\":\"{\\\"query\\\":\\\"rust on x\\\"}\"}}\n\n")
+            .unwrap();
+        assert!(
+            String::from_utf8(completed)
+                .unwrap()
+                .contains("web_search_tool_result")
+        );
+
+        translator
+            .push(b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n")
+            .unwrap();
+        translator.finish().unwrap();
+    }
+
+    #[test]
+    fn grok_web_search_has_a_live_responses_lifecycle() {
+        let mut messages = LiveStreamTranslator::new("msg_1".into(), "grok-4.6".into());
+        let mut responses =
+            crate::openai::AnthropicToResponses::new("resp_1".into(), "grok-4.6".into());
+
+        let added = messages
+            .push(b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_responses\"}}\n\n")
+            .unwrap();
+        assert!(responses.push(&added).is_empty());
+
+        let started = messages
+            .push(b"data: {\"type\":\"response.web_search_call.in_progress\",\"item_id\":\"ws_responses\"}\n\n")
+            .unwrap();
+        let started = String::from_utf8(responses.push(&started)).unwrap();
+        assert!(started.contains("response.web_search_call.in_progress"));
+        assert!(started.contains("response.web_search_call.searching"));
+        assert!(!started.contains("response.web_search_call.completed"));
+
+        let completed = messages
+            .push(b"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_responses\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"rust async\",\"sources\":[{\"type\":\"url\",\"url\":\"https://tokio.rs\"}]}}}\n\n")
+            .unwrap();
+        let completed = String::from_utf8(responses.push(&completed)).unwrap();
+        assert!(completed.contains("response.web_search_call.completed"));
+        assert!(completed.contains("rust async"));
+        assert!(completed.contains("https://tokio.rs"));
+
+        let finished = messages
+            .push(b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n")
+            .unwrap();
+        let mut terminal = responses.push(&finished);
+        terminal.extend(responses.finish());
+        assert!(
+            String::from_utf8(terminal)
+                .unwrap()
+                .contains("response.completed")
+        );
+        messages.finish().unwrap();
+    }
+
+    #[test]
+    fn grok_x_search_completes_a_standard_responses_lifecycle() {
+        let mut messages = LiveStreamTranslator::new("msg_1".into(), "grok-4.6".into());
+        let mut responses =
+            crate::openai::AnthropicToResponses::new("resp_1".into(), "grok-4.6".into());
+        let prefix = messages
+            .push(b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"custom_tool_call\",\"name\":\"x_semantic_search\",\"id\":\"xs_responses\"}}\n\ndata: {\"type\":\"response.custom_tool_call_input.delta\",\"item_id\":\"xs_responses\",\"delta\":\"{\\\"query\\\":\\\"agent news\\\"}\"}\n\n")
+            .unwrap();
+        assert!(responses.push(&prefix).is_empty());
+
+        let started = messages
+            .push(b"data: {\"type\":\"response.custom_tool_call_input.done\",\"item_id\":\"xs_responses\",\"input\":\"{\\\"query\\\":\\\"agent news\\\"}\"}\n\n")
+            .unwrap();
+        let started = String::from_utf8(responses.push(&started)).unwrap();
+        assert!(started.contains("response.web_search_call.in_progress"));
+        assert!(!started.contains("response.web_search_call.completed"));
+
+        let completed = messages
+            .push(b"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"custom_tool_call\",\"name\":\"x_semantic_search\",\"id\":\"xs_responses\",\"input\":\"{\\\"query\\\":\\\"agent news\\\"}\"}}\n\n")
+            .unwrap();
+        let completed = String::from_utf8(responses.push(&completed)).unwrap();
+        assert!(completed.contains("response.web_search_call.completed"));
+        assert!(completed.contains("agent news"));
+
+        let finished = messages
+            .push(b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n")
+            .unwrap();
+        let _ = responses.push(&finished);
+        let _ = responses.finish();
+        messages.finish().unwrap();
+    }
+
+    #[test]
+    fn incomplete_grok_search_closes_with_an_explicit_error_result() {
+        let input = b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_incomplete\"}}\n\ndata: {\"type\":\"response.web_search_call.in_progress\",\"item_id\":\"ws_incomplete\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n";
+        let output =
+            String::from_utf8(translate_stream_bytes(input, "msg_1", "grok-4.6").unwrap()).unwrap();
+        assert!(output.contains("srvtoolu_ws_incomplete"));
+        assert!(output.contains("web_search_tool_result_error"));
+        assert!(output.contains("unavailable"));
+        assert!(output.contains("\"web_search_requests\":1"));
     }
 
     #[test]
