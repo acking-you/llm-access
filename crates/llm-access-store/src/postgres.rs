@@ -977,6 +977,7 @@ impl ControlStore for PostgresControlRepository {
 
 #[cfg(test)]
 mod tests {
+    mod astra_pricing_tests;
     use std::{collections::HashSet, sync::OnceLock};
 
     use anyhow::Context;
@@ -2054,6 +2055,8 @@ mod tests {
             }],
             last_used_at_ms_counts: Vec::new(),
             account_model_deltas: vec![AccountModelUsageRollupDelta {
+                pricing_tier: "standard".to_string(),
+                cache_write_input_tokens: 0,
                 provider_type: "codex".to_string(),
                 account_name: "codex-usage".to_string(),
                 model: "gpt-5.6-sol".to_string(),

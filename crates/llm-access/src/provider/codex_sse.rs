@@ -433,6 +433,7 @@ fn codex_usage_routing_diagnostics(
 ) -> Option<String> {
     if usage.cache_write_input_tokens == 0
         && usage.codex_rollout_budget_units.is_none()
+        && usage.service_tier.is_none()
         && pre_subtraction_tokens == 0
     {
         return existing.map(ToString::to_string);
@@ -449,6 +450,9 @@ fn codex_usage_routing_diagnostics(
         "cache_write_input_tokens".to_string(),
         Value::from(usage.cache_write_input_tokens),
     );
+    if let Some(tier) = &usage.service_tier {
+        codex_usage.insert("service_tier".to_string(), Value::String(tier.clone()));
+    }
     if let Some(units) = usage.codex_rollout_budget_units.as_ref() {
         codex_usage.insert("codex_rollout_budget_units".to_string(), Value::Number(units.clone()));
     }

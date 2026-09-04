@@ -896,6 +896,8 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
     });
   }
   const codexUsage = asObject(diagnostics.codex_usage);
+  const cacheWrites = numberValue(codexUsage.cache_write_input_tokens);
+  if (cacheWrites > 0) badges.push({ label: `缓存写入 ${compactNumber(cacheWrites)}`, tone: "info", title: "上游报告的 cache_write_tokens，包含在真实输入中" });
   const preSubtraction = asObject(diagnostics.codex_usage_pre_subtraction);
   const configured = numberValue(
     codexUsage.pre_subtraction_configured_tokens,
@@ -1474,6 +1476,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           <div><span>真实 Input</span><strong>{compactNumber(usageAdjustment.rawInput)}</strong></div>
           <div><span>下游报告 Input</span><strong>{compactNumber(usageAdjustment.reportedInput)}</strong></div>
           <div><span>Input cached</span><strong>{compactNumber(detail.input_cached_tokens)}</strong></div>
+          <div><span>Input cache write</span><strong>{compactNumber(pathValue(diagnostics, "codex_usage.cache_write_input_tokens"))}</strong></div>
           <div><span>Output</span><strong>{compactNumber(detail.output_tokens)}</strong></div>
           <div><span>Billable</span><strong>{compactNumber(detail.billable_tokens)}</strong></div>
           <div><span>Usage 预减</span><strong>{usageAdjustment.applied > 0 ? `−${compactNumber(usageAdjustment.applied)}` : "—"}</strong></div>

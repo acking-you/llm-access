@@ -17,7 +17,8 @@ use crate::{
 const GATEWAY_MODELS_OWNER: &str = "static-flow";
 const DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT: u64 = 95;
 // Pinned from openai/codex main at
-// c7c824dce4da186e5142af5d9a1587ae553efe46.
+// 8e4b7d31dede18adba90479cab2bbf75c258ad40.
+// Excludes unpublished daybreak models; Astra is listed for gateway discovery.
 const BUNDLED_CODEX_MODELS_JSON: &str = include_str!("../codex_models.json");
 static DEFAULT_PUBLIC_MODEL_CATALOG: LazyLock<Result<Value, String>> = LazyLock::new(|| {
     let catalog = serde_json::from_str(BUNDLED_CODEX_MODELS_JSON).map_err(|err| err.to_string())?;
@@ -49,6 +50,8 @@ pub struct CodexModelTransportProfile {
     pub supported_reasoning_levels: Vec<Value>,
     /// Model-default reasoning effort.
     pub default_reasoning_effort: Option<String>,
+    /// Effort used on the wire for the local multi-agent `ultra` setting.
+    pub multi_agent_reasoning_effort: Option<String>,
     /// Model-specific base instructions used by compatibility adapters.
     pub base_instructions: String,
     /// Whether `reasoning.summary` is accepted by the model.
@@ -134,6 +137,10 @@ fn parse_bundled_transport_profiles() -> Result<HashMap<String, CodexModelTransp
                 .and_then(Value::as_str)
                 .map(ToString::to_string),
             base_instructions: model_base_instructions(model),
+            multi_agent_reasoning_effort: model
+                .get("multi_agent_reasoning_effort")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
             supports_reasoning_summary_parameter: model
                 .get("supports_reasoning_summary_parameter")
                 .and_then(Value::as_bool)
@@ -349,6 +356,13 @@ fn apply_trusted_profile_to_catalog_item(item: &mut Value, profile: &CodexModelT
     if let Some(default) = profile.default_reasoning_effort.as_deref() {
         object.insert("default_reasoning_level".to_string(), Value::String(default.to_string()));
     }
+    object.insert(
+        "multi_agent_reasoning_effort".to_string(),
+        profile
+            .multi_agent_reasoning_effort
+            .as_ref()
+            .map_or(Value::Null, |effort| Value::String(effort.clone())),
+    );
     object.insert(
         "supports_reasoning_summary_parameter".to_string(),
         Value::Bool(profile.supports_reasoning_summary_parameter),
@@ -681,6 +695,7 @@ mod tests {
         assert!(slugs.contains(&"gpt-5.6-sol"));
         assert!(slugs.contains(&"gpt-5.6-terra"));
         assert!(slugs.contains(&"gpt-5.6-luna"));
+        assert!(slugs.contains(&"gpt-6-astra"));
         assert!(!slugs.contains(&"gpt-5.3-codex"));
         assert!(!slugs.contains(&"gpt-5.5-mini"));
 
@@ -688,7 +703,8 @@ mod tests {
             .as_array()
             .expect("models should be an array")
         {
-            let enables_usage_instructions = model["slug"] != "codex-auto-review";
+            let enables_usage_instructions =
+                !matches!(model["slug"].as_str(), Some("codex-auto-review" | "gpt-6-astra"));
             assert_eq!(model["include_plugin_usage_instructions"], enables_usage_instructions);
             assert_eq!(model["include_apps_usage_instructions"], enables_usage_instructions);
         }

@@ -1682,10 +1682,10 @@ html.console-sidebar-collapsed {
   align-items: end;
   display: grid;
   gap: 12px;
-  grid-template-columns: 110px minmax(180px, 1fr) repeat(3, minmax(130px, 0.65fr)) auto;
+  grid-template-columns: 110px minmax(180px, 1fr) repeat(4, minmax(110px, 0.65fr));
 }
 
-.console-pricing-actions { display: flex; gap: 7px; }
+.console-pricing-actions { display: flex; gap: 7px; grid-column: 1 / -1; justify-content: flex-end; }
 .console-pricing-table { min-width: 800px; }
 
 .console-section-head {

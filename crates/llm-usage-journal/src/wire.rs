@@ -1043,6 +1043,8 @@ impl JournalAccountModelRollupDeltaV1 {
             provider_type: self.provider_type,
             account_name: self.account_name,
             model: self.model,
+            pricing_tier: "standard".to_string(),
+            cache_write_input_tokens: 0,
             input_uncached_tokens: self.input_uncached_tokens,
             input_cached_tokens: self.input_cached_tokens,
             output_tokens: self.output_tokens,
@@ -1549,6 +1551,8 @@ mod tests {
                 },
             ],
             account_model_deltas: vec![AccountModelUsageRollupDelta {
+                pricing_tier: "standard".to_string(),
+                cache_write_input_tokens: 0,
                 provider_type: "codex".to_string(),
                 account_name: "codex-account".to_string(),
                 model: "gpt-5.6-sol".to_string(),

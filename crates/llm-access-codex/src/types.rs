@@ -62,6 +62,9 @@ pub struct UsageBreakdown {
     pub output_tokens: u64,
     /// Provider-reported units consumed from the Codex rollout budget.
     pub codex_rollout_budget_units: Option<Number>,
+    /// Actual service tier reported alongside upstream usage (not requested
+    /// tier).
+    pub service_tier: Option<String>,
     /// Whether upstream usage was missing and had to be marked unknown.
     pub usage_missing: bool,
 }

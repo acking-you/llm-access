@@ -8,6 +8,7 @@ pub(crate) struct UpsertModelTokenPriceRequest {
     pub(crate) model: String,
     pub(crate) input_price_per_million_usd: f64,
     pub(crate) cached_input_price_per_million_usd: f64,
+    pub(crate) cache_write_input_price_per_million_usd: f64,
     pub(crate) output_price_per_million_usd: f64,
 }
 
@@ -415,6 +416,10 @@ pub(crate) fn normalize_upsert_model_token_price(
         output_price_per_million_usd: normalize_model_price_rate(
             request.output_price_per_million_usd,
             "output_price_per_million_usd",
+        )?,
+        cache_write_input_price_per_million_usd: normalize_model_price_rate(
+            request.cache_write_input_price_per_million_usd,
+            "cache_write_input_price_per_million_usd",
         )?,
         updated_at_ms: now_ms(),
     })

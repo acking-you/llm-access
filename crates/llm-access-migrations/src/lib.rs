@@ -409,6 +409,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "moderation_fallback",
         sql: include_str!("../migrations/postgres/0077_moderation_fallback.sql"),
     },
+    SqlMigration {
+        version: 78,
+        name: "codex_astra_cache_write_pricing",
+        sql: include_str!("../migrations/postgres/0078_codex_astra_cache_write_pricing.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -484,6 +489,29 @@ pub async fn run_postgres_migrations(pool: &sqlx_postgres::PgPool) -> Result<()>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn astra_migration_seeds_four_prices_without_overwriting_existing_prices() {
+        let migration = super::postgres_migrations()
+            .iter()
+            .find(|migration| migration.version == 78)
+            .expect("Astra migration registered");
+        assert!(migration
+            .sql
+            .contains("('codex', 'gpt-6-astra', 10.000000, 1.000000, 12.500000, 50.000000, TRUE,"));
+        assert!(migration
+            .sql
+            .contains("ON CONFLICT (provider_type, model) DO NOTHING"));
+        assert!(migration
+            .sql
+            .contains("WHERE codex_client_version = '0.152.0'"));
+        assert!(migration
+            .sql
+            .contains("cache_write_input_price_per_million_usd = input_price_per_million_usd"));
+        assert!(migration
+            .sql
+            .contains("ADD COLUMN pricing_usage JSONB NOT NULL DEFAULT '{}'"));
+    }
+
     #[test]
     fn duckdb_migrations_drop_legacy_explicit_art_indexes() {
         let migrations = super::duckdb_migrations();
@@ -644,7 +672,9 @@ mod tests {
         });
         for model in catalog_gpt_models {
             assert!(
-                migration.sql.contains(&format!("('codex', '{model}',")),
+                super::postgres_migrations()
+                    .iter()
+                    .any(|migration| migration.sql.contains(&format!("('codex', '{model}',"))),
                 "missing default price for Codex catalog model {model}"
             );
         }

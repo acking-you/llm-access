@@ -3,12 +3,13 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use super::*;
 
 #[test]
-fn normalize_model_token_price_preserves_three_rates() {
+fn normalize_model_token_price_preserves_four_rates() {
     let price = normalize_upsert_model_token_price(UpsertModelTokenPriceRequest {
         provider_type: " codex ".to_string(),
         model: " gpt-5.6-sol ".to_string(),
         input_price_per_million_usd: 5.0,
         cached_input_price_per_million_usd: 0.5,
+        cache_write_input_price_per_million_usd: 6.25,
         output_price_per_million_usd: 30.0,
     })
     .expect("valid model price");
@@ -17,6 +18,7 @@ fn normalize_model_token_price_preserves_three_rates() {
     assert_eq!(price.model, "gpt-5.6-sol");
     assert_eq!(price.input_price_per_million_usd, 5.0);
     assert_eq!(price.cached_input_price_per_million_usd, 0.5);
+    assert_eq!(price.cache_write_input_price_per_million_usd, 6.25);
     assert_eq!(price.output_price_per_million_usd, 30.0);
 }
 
@@ -27,6 +29,7 @@ fn normalize_model_token_price_rejects_non_finite_rates() {
         model: "claude-sonnet-5".to_string(),
         input_price_per_million_usd: f64::NAN,
         cached_input_price_per_million_usd: 0.2,
+        cache_write_input_price_per_million_usd: 2.5,
         output_price_per_million_usd: 10.0,
     })
     .expect_err("NaN price should be rejected");
@@ -41,6 +44,7 @@ fn normalize_model_token_price_rejects_whitespace_in_model_id() {
         model: "claude sonnet".to_string(),
         input_price_per_million_usd: 2.0,
         cached_input_price_per_million_usd: 0.2,
+        cache_write_input_price_per_million_usd: 2.5,
         output_price_per_million_usd: 10.0,
     })
     .expect_err("whitespace in model id should be rejected");

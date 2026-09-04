@@ -9,6 +9,9 @@ pub mod request;
 pub mod response;
 pub mod types;
 
+#[cfg(test)]
+mod astra_tests;
+
 /// Client-facing Codex model id exposed by StaticFlow.
 pub const GPT53_CODEX_MODEL_ID: &str = "gpt-5.3-codex";
 /// Upstream model id currently used to satisfy `gpt-5.3-codex` requests.

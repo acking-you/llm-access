@@ -62,10 +62,22 @@ fn subtract_usage_field(object: &mut Map<String, Value>, amount: u64) -> u64 {
     }
     for details_key in ["input_tokens_details", "prompt_tokens_details"] {
         if let Some(details) = object.get_mut(details_key).and_then(Value::as_object_mut) {
+            let remaining_input = input - subtracted;
+            let cached = details
+                .get("cached_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(remaining_input);
             if let Some(cached) = details.get("cached_tokens").and_then(Value::as_u64) {
                 details.insert(
                     "cached_tokens".to_string(),
                     Value::from(cached.min(input - subtracted)),
+                );
+            }
+            if let Some(written) = details.get("cache_write_tokens").and_then(Value::as_u64) {
+                details.insert(
+                    "cache_write_tokens".to_string(),
+                    Value::from(written.min(remaining_input - cached)),
                 );
             }
         }
@@ -1487,7 +1499,11 @@ pub fn extract_usage_from_bytes(bytes: &[u8]) -> Option<UsageBreakdown> {
 fn extract_usage_from_value(value: &Value) -> Option<UsageBreakdown> {
     match value {
         Value::Object(map) => {
-            if let Some(usage) = map.get("usage").and_then(usage_breakdown_from_usage_value) {
+            if let Some(mut usage) = map.get("usage").and_then(usage_breakdown_from_usage_value) {
+                usage.service_tier = map
+                    .get("service_tier")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
                 return Some(usage);
             }
             map.values().find_map(extract_usage_from_value)
@@ -1556,6 +1572,7 @@ fn usage_breakdown_from_usage_value(value: &Value) -> Option<UsageBreakdown> {
         cache_write_input_tokens,
         output_tokens,
         codex_rollout_budget_units,
+        service_tier: None,
         usage_missing: false,
     })
 }

@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use llm_access_core::{
     provider::ProviderType,
     store::{
-        AdminAccountModelUsage, AdminAccountUsageStore, AdminAccountUsageSummary,
-        AdminModelTokenPrice, AdminUsageCost, UpsertAdminModelTokenPrice,
+        AccountPricingTokens, AdminAccountModelUsage, AdminAccountUsageStore,
+        AdminAccountUsageSummary, AdminModelTokenPrice, AdminUsageCost, UpsertAdminModelTokenPrice,
     },
 };
 use sqlx_core::{query::query, row::Row};
@@ -51,6 +51,7 @@ impl PostgresControlRepository {
         let rows = query(
             "SELECT
                 r.model,
+                r.pricing_usage::text AS pricing_usage,
                 r.input_uncached_tokens,
                 r.input_cached_tokens,
                 r.output_tokens,
@@ -59,6 +60,7 @@ impl PostgresControlRepository {
                 r.last_used_at_ms,
                 p.input_price_per_million_usd::text AS input_price,
                 p.cached_input_price_per_million_usd::text AS cached_input_price,
+                p.cache_write_input_price_per_million_usd::text AS cache_write_input_price,
                 p.output_price_per_million_usd::text AS output_price,
                 p.is_default,
                 p.updated_at_ms AS price_updated_at_ms
@@ -75,6 +77,7 @@ impl PostgresControlRepository {
         .context("list postgres account model usage")?;
 
         let mut models = Vec::with_capacity(rows.len());
+        let mut cache_write_input_tokens = 0_i64;
         let mut input_uncached_tokens = 0_i64;
         let mut input_cached_tokens = 0_i64;
         let mut output_tokens = 0_i64;
@@ -105,13 +108,37 @@ impl PostgresControlRepository {
                 .try_get("last_used_at_ms")
                 .context("decode account usage last used")?;
             let price = decode_optional_model_price(&row, provider_type, &model)?;
+            let pricing_usage: String = row
+                .try_get("pricing_usage")
+                .context("decode account pricing buckets")?;
+            let buckets: std::collections::BTreeMap<String, AccountPricingTokens> =
+                serde_json::from_str(&pricing_usage).context("parse account pricing buckets")?;
+            let mut covered = AccountPricingTokens::default();
+            for tokens in buckets.values() {
+                covered.add_assign(tokens);
+            }
             let cost = price.as_ref().map(|price| {
-                AdminUsageCost::from_tokens(
-                    model_input_uncached_tokens,
-                    model_input_cached_tokens,
-                    model_output_tokens,
+                // Historical or older-writer usage has no request buckets and
+                // retains its original standard-rate valuation.
+                let mut cost = AdminUsageCost::from_tokens(
+                    model_input_uncached_tokens.saturating_sub(covered.input_uncached_tokens),
+                    model_input_cached_tokens.saturating_sub(covered.input_cached_tokens),
+                    0,
+                    model_output_tokens.saturating_sub(covered.output_tokens),
+                    "standard",
                     price,
-                )
+                );
+                for (tier, tokens) in &buckets {
+                    cost.add_assign(&AdminUsageCost::from_tokens(
+                        tokens.input_uncached_tokens,
+                        tokens.input_cached_tokens,
+                        tokens.cache_write_input_tokens,
+                        tokens.output_tokens,
+                        tier,
+                        price,
+                    ));
+                }
+                cost
             });
             let has_tokens = model_input_uncached_tokens > 0
                 || model_input_cached_tokens > 0
@@ -124,6 +151,8 @@ impl PostgresControlRepository {
             input_uncached_tokens =
                 input_uncached_tokens.saturating_add(model_input_uncached_tokens);
             input_cached_tokens = input_cached_tokens.saturating_add(model_input_cached_tokens);
+            cache_write_input_tokens =
+                cache_write_input_tokens.saturating_add(covered.cache_write_input_tokens);
             output_tokens = output_tokens.saturating_add(model_output_tokens);
             billable_tokens = billable_tokens.saturating_add(model_billable_tokens);
             usage_missing_events = usage_missing_events.saturating_add(model_usage_missing_events);
@@ -134,6 +163,7 @@ impl PostgresControlRepository {
             };
             models.push(AdminAccountModelUsage {
                 model,
+                cache_write_input_tokens: covered.cache_write_input_tokens,
                 input_uncached_tokens: model_input_uncached_tokens,
                 input_cached_tokens: model_input_cached_tokens,
                 output_tokens: model_output_tokens,
@@ -148,6 +178,7 @@ impl PostgresControlRepository {
         Ok(Some(AdminAccountUsageSummary {
             provider_type,
             account_name: account_name.to_string(),
+            cache_write_input_tokens,
             input_uncached_tokens,
             input_cached_tokens,
             output_tokens,
@@ -190,6 +221,9 @@ fn decode_optional_model_price(
     let output_price: String = row
         .try_get("output_price")
         .context("decode model output price")?;
+    let cache_write_input_price: String = row
+        .try_get("cache_write_input_price")
+        .context("decode model cache write input price")?;
     Ok(Some(AdminModelTokenPrice {
         provider_type,
         model: model.to_string(),
@@ -199,6 +233,10 @@ fn decode_optional_model_price(
             "model cached input price",
         )?,
         output_price_per_million_usd: parse_price(&output_price, "model output price")?,
+        cache_write_input_price_per_million_usd: parse_price(
+            &cache_write_input_price,
+            "model cache write input price",
+        )?,
         is_default: row
             .try_get("is_default")
             .context("decode model price default flag")?,
@@ -238,6 +276,7 @@ impl AdminAccountUsageStore for PostgresControlRepository {
                 model,
                 input_price_per_million_usd::text AS input_price,
                 cached_input_price_per_million_usd::text AS cached_input_price,
+                cache_write_input_price_per_million_usd::text AS cache_write_input_price,
                 output_price_per_million_usd::text AS output_price,
                 is_default,
                 updated_at_ms AS price_updated_at_ms
@@ -261,16 +300,19 @@ impl AdminAccountUsageStore for PostgresControlRepository {
                 model,
                 input_price_per_million_usd,
                 cached_input_price_per_million_usd,
+                cache_write_input_price_per_million_usd,
                 output_price_per_million_usd,
                 is_default,
                 updated_at_ms
              ) VALUES (
                 $1, $2, $3::double precision::numeric, $4::double precision::numeric,
-                $5::double precision::numeric, FALSE, $6
+                $7::double precision::numeric, $5::double precision::numeric, FALSE, $6
              )
              ON CONFLICT (provider_type, model) DO UPDATE SET
                 input_price_per_million_usd = EXCLUDED.input_price_per_million_usd,
                 cached_input_price_per_million_usd = EXCLUDED.cached_input_price_per_million_usd,
+                cache_write_input_price_per_million_usd = \
+             EXCLUDED.cache_write_input_price_per_million_usd,
                 output_price_per_million_usd = EXCLUDED.output_price_per_million_usd,
                 is_default = FALSE,
                 updated_at_ms = EXCLUDED.updated_at_ms
@@ -279,6 +321,7 @@ impl AdminAccountUsageStore for PostgresControlRepository {
                 model,
                 input_price_per_million_usd::text AS input_price,
                 cached_input_price_per_million_usd::text AS cached_input_price,
+                cache_write_input_price_per_million_usd::text AS cache_write_input_price,
                 output_price_per_million_usd::text AS output_price,
                 is_default,
                 updated_at_ms AS price_updated_at_ms",
@@ -289,6 +332,7 @@ impl AdminAccountUsageStore for PostgresControlRepository {
         .bind(price.cached_input_price_per_million_usd)
         .bind(price.output_price_per_million_usd)
         .bind(price.updated_at_ms)
+        .bind(price.cache_write_input_price_per_million_usd)
         .fetch_one(&self.client.pool)
         .await
         .context("upsert postgres model token price")?;

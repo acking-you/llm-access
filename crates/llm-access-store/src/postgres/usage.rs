@@ -10,8 +10,9 @@ use llm_access_core::{
     },
     usage::UsageEvent,
 };
-use llm_usage_journal::wire::{
-    encode_rollup_batch_before_account_model_v1, encode_rollup_batch_v1,
+use llm_usage_journal::{
+    wire::{encode_rollup_batch_before_account_model_v1, encode_rollup_batch_v1},
+    wire_rollup_v2::encode_rollup_batch_v2,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -303,7 +304,9 @@ impl PostgresControlRepository {
         deltas: &[AccountModelUsageRollupDelta],
     ) -> anyhow::Result<usize> {
         let mut affected_rows = 0usize;
+        let mut expected_rows = 0usize;
         for chunk in deltas.chunks(USAGE_ROLLUP_BATCH_ROW_LIMIT.max(1)) {
+            expected_rows += account_model_row_count(chunk);
             let mut builder = account_model_usage_upsert_builder(chunk, now_ms());
             let changed = builder
                 .build()
@@ -315,7 +318,7 @@ impl PostgresControlRepository {
             affected_rows =
                 affected_rows.saturating_add(usize::try_from(changed).unwrap_or(usize::MAX));
         }
-        Ok(deltas.len().saturating_sub(affected_rows))
+        Ok(expected_rows.saturating_sub(affected_rows))
     }
 
     async fn upsert_usage_rollup_deltas(
@@ -440,7 +443,7 @@ impl PostgresControlRepository {
         let mut report = UsageRollupApplyReport::default();
         let mut deltas_by_key = std::collections::BTreeMap::<String, KeyUsageRollupDelta>::new();
         let mut deltas_by_account_model = std::collections::BTreeMap::<
-            (String, String, String),
+            (String, String, String, String),
             AccountModelUsageRollupDelta,
         >::new();
         let mut applied_batch_ids = Vec::new();
@@ -484,9 +487,13 @@ impl PostgresControlRepository {
                     .context("decode usage rollup applied batch digest")?;
                 if existing_digest != digest {
                     let previous_wire_digest = previous_wire_usage_rollup_batch_digest(batch)?;
+                    let v1_digest = sha256_hex(&encode_rollup_batch_v1(batch)?);
                     let legacy_json_digest = legacy_json_usage_rollup_batch_digest(batch)?;
-                    if existing_digest == previous_wire_digest
-                        || existing_digest == legacy_json_digest
+                    if batch.account_model_deltas.iter().all(|delta| {
+                        delta.cache_write_input_tokens == 0 && delta.pricing_tier == "standard"
+                    }) && (existing_digest == v1_digest
+                        || existing_digest == previous_wire_digest
+                        || existing_digest == legacy_json_digest)
                     {
                         let upgraded = query(
                             "UPDATE llm_key_usage_rollup_applied_batches
@@ -528,8 +535,7 @@ impl PostgresControlRepository {
                     .or_insert_with(|| delta.clone());
             }
             for delta in &batch.account_model_deltas {
-                let key =
-                    (delta.provider_type.clone(), delta.account_name.clone(), delta.model.clone());
+                let key = delta.aggregation_key();
                 deltas_by_account_model
                     .entry(key)
                     .and_modify(|current| current.add_assign(delta))
@@ -648,7 +654,9 @@ impl PostgresControlRepository {
 
         let account_model_deltas = deltas_by_account_model.into_values().collect::<Vec<_>>();
         let mut affected_account_model_rows = 0usize;
+        let mut expected_account_model_rows = 0usize;
         for chunk in account_model_deltas.chunks(USAGE_ROLLUP_BATCH_ROW_LIMIT.max(1)) {
+            expected_account_model_rows += account_model_row_count(chunk);
             let mut builder = account_model_usage_upsert_builder(chunk, applied_at_ms);
             let changed = builder
                 .build()
@@ -660,9 +668,8 @@ impl PostgresControlRepository {
             affected_account_model_rows = affected_account_model_rows
                 .saturating_add(usize::try_from(changed).unwrap_or(usize::MAX));
         }
-        let missing_account_model_delta_count = account_model_deltas
-            .len()
-            .saturating_sub(affected_account_model_rows);
+        let missing_account_model_delta_count =
+            expected_account_model_rows.saturating_sub(affected_account_model_rows);
         if missing_account_model_delta_count > 0 {
             tracing::warn!(
                 missing_account_model_delta_count,
@@ -700,13 +707,15 @@ impl PostgresControlRepository {
 fn aggregate_account_model_usage_rollup_deltas(
     events: &[UsageEvent],
 ) -> Vec<AccountModelUsageRollupDelta> {
-    let mut deltas =
-        std::collections::BTreeMap::<(String, String, String), AccountModelUsageRollupDelta>::new();
+    let mut deltas = std::collections::BTreeMap::<
+        (String, String, String, String),
+        AccountModelUsageRollupDelta,
+    >::new();
     for event in events {
         let Some(delta) = AccountModelUsageRollupDelta::from_usage_event(event) else {
             continue;
         };
-        let key = (delta.provider_type.clone(), delta.account_name.clone(), delta.model.clone());
+        let key = delta.aggregation_key();
         deltas
             .entry(key)
             .and_modify(|current| current.add_assign(&delta))
@@ -715,15 +724,49 @@ fn aggregate_account_model_usage_rollup_deltas(
     deltas.into_values().collect()
 }
 
+fn account_model_row_count(deltas: &[AccountModelUsageRollupDelta]) -> usize {
+    deltas
+        .iter()
+        .map(|delta| (&delta.provider_type, &delta.account_name, &delta.model))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
 fn account_model_usage_upsert_builder(
     deltas: &[AccountModelUsageRollupDelta],
     updated_at_ms: i64,
 ) -> QueryBuilder<Postgres> {
+    // SQL must see one row per legacy PK even when a batch spans pricing tiers.
+    let mut rows = std::collections::BTreeMap::new();
+    for delta in deltas {
+        let key = (delta.provider_type.clone(), delta.account_name.clone(), delta.model.clone());
+        let (total, buckets) = rows.entry(key).or_insert_with(|| {
+            let mut total = delta.clone();
+            total.input_uncached_tokens = 0;
+            total.input_cached_tokens = 0;
+            total.cache_write_input_tokens = 0;
+            total.output_tokens = 0;
+            total.billable_tokens = 0;
+            total.usage_missing_events = 0;
+            (total, std::collections::BTreeMap::<String, core_store::AccountPricingTokens>::new())
+        });
+        total.add_assign(delta);
+        buckets
+            .entry(delta.pricing_tier.clone())
+            .or_default()
+            .add_assign(&core_store::AccountPricingTokens {
+                input_uncached_tokens: delta.input_uncached_tokens,
+                input_cached_tokens: delta.input_cached_tokens,
+                cache_write_input_tokens: delta.cache_write_input_tokens,
+                output_tokens: delta.output_tokens,
+            });
+    }
     let mut builder = QueryBuilder::<Postgres>::new(
         "INSERT INTO llm_account_model_usage_rollups (
             provider_type,
             account_name,
             model,
+            pricing_usage,
             input_uncached_tokens,
             input_cached_tokens,
             output_tokens,
@@ -735,6 +778,7 @@ fn account_model_usage_upsert_builder(
             v.provider_type,
             v.account_name,
             v.model,
+            v.pricing_usage::jsonb,
             v.input_uncached_tokens,
             v.input_cached_tokens,
             v.output_tokens,
@@ -744,10 +788,11 @@ fn account_model_usage_upsert_builder(
             v.updated_at_ms
          FROM (",
     );
-    builder.push_values(deltas.iter(), |mut row, delta| {
-        row.push_bind(&delta.provider_type)
-            .push_bind(&delta.account_name)
-            .push_bind(&delta.model)
+    builder.push_values(rows.values(), |mut row, (delta, buckets)| {
+        row.push_bind(delta.provider_type.clone())
+            .push_bind(delta.account_name.clone())
+            .push_bind(delta.model.clone())
+            .push_bind(serde_json::to_string(buckets).expect("integer token buckets serialize"))
             .push_bind(delta.input_uncached_tokens)
             .push_bind(delta.input_cached_tokens)
             .push_bind(delta.output_tokens)
@@ -761,6 +806,7 @@ fn account_model_usage_upsert_builder(
             provider_type,
             account_name,
             model,
+            pricing_usage,
             input_uncached_tokens,
             input_cached_tokens,
             output_tokens,
@@ -782,6 +828,9 @@ fn account_model_usage_upsert_builder(
                 SELECT 1 FROM llm_cursor_accounts a WHERE a.account_id = v.account_name
             ))
          ON CONFLICT (provider_type, account_name, model) DO UPDATE SET
+            pricing_usage = \
+         llm_merge_account_pricing_usage(llm_account_model_usage_rollups.pricing_usage, \
+         EXCLUDED.pricing_usage),
             input_uncached_tokens =
                 llm_account_model_usage_rollups.input_uncached_tokens
                 + EXCLUDED.input_uncached_tokens,
@@ -814,7 +863,7 @@ fn account_model_usage_upsert_builder(
 }
 
 fn usage_rollup_batch_digest(batch: &UsageRollupBatch) -> anyhow::Result<String> {
-    let bytes = encode_rollup_batch_v1(batch).context("encode usage rollup batch v1 digest")?;
+    let bytes = encode_rollup_batch_v2(batch).context("encode usage rollup batch v2 digest")?;
     Ok(sha256_hex(&bytes))
 }
 
@@ -897,6 +946,8 @@ mod tests {
     #[test]
     fn cursor_account_rollup_matches_the_account_id_column() {
         let delta = AccountModelUsageRollupDelta {
+            pricing_tier: "standard".to_string(),
+            cache_write_input_tokens: 0,
             provider_type: "cursor".to_string(),
             account_name: "cursor-a".to_string(),
             model: "claude-fable-5-1-thinking-max".to_string(),

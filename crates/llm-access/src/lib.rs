@@ -1633,7 +1633,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         assert_eq!(value["auth_cache_ttl_seconds"], 60);
         assert_eq!(value["max_request_body_bytes"], 8 * 1024 * 1024);
-        assert_eq!(value["codex_client_version"], "0.152.0");
+        assert_eq!(value["codex_client_version"], "0.153.0");
         assert_eq!(value["kiro_prefix_cache_mode"], "prefix_tree");
         assert_eq!(value["kiro_context_usage_min_request_tokens"], 15_000);
     }

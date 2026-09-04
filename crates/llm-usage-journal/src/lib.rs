@@ -11,6 +11,7 @@ pub mod rollup;
 pub mod state;
 pub mod status;
 pub mod wire;
+pub mod wire_rollup_v2;
 pub mod writer;
 pub mod writer_state;
 

@@ -39,6 +39,12 @@ pub struct AccountModelUsageRollupDelta {
     pub account_name: String,
     /// Effective mapped model, falling back to the client-visible model.
     pub model: String,
+    /// Pricing bucket determined per request, before aggregation.
+    #[serde(default = "standard_pricing_tier")]
+    pub pricing_tier: String,
+    /// Cache writes, a subset of the non-read input counter below.
+    #[serde(default)]
+    pub cache_write_input_tokens: i64,
     /// Uncached input tokens to add.
     pub input_uncached_tokens: i64,
     /// Cached input tokens to add.
@@ -76,6 +82,8 @@ impl AccountModelUsageRollupDelta {
             provider_type: event.provider_type.as_storage_str().to_string(),
             account_name: account_name.to_string(),
             model: model.to_string(),
+            pricing_tier: account_usage_pricing_tier(event, model),
+            cache_write_input_tokens: codex_cache_write_input_tokens(event),
             input_uncached_tokens: event.input_uncached_tokens.max(0),
             input_cached_tokens: event.input_cached_tokens.max(0),
             output_tokens: event.output_tokens.max(0),
@@ -87,6 +95,9 @@ impl AccountModelUsageRollupDelta {
 
     /// Add another delta for the same provider/account/model tuple.
     pub fn add_assign(&mut self, other: &Self) {
+        self.cache_write_input_tokens = self
+            .cache_write_input_tokens
+            .saturating_add(other.cache_write_input_tokens);
         self.input_uncached_tokens = self
             .input_uncached_tokens
             .saturating_add(other.input_uncached_tokens);
@@ -103,6 +114,68 @@ impl AccountModelUsageRollupDelta {
             (None, next) => next,
             (current, None) => current,
         };
+    }
+}
+
+fn standard_pricing_tier() -> String {
+    "standard".to_string()
+}
+
+fn codex_usage_diagnostics(event: &UsageEvent) -> Option<serde_json::Value> {
+    (event.provider_type == crate::provider::ProviderType::Codex)
+        .then_some(event.routing_diagnostics_json.as_deref())
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|value| value.get("codex_usage").cloned())
+}
+
+fn codex_cache_write_input_tokens(event: &UsageEvent) -> i64 {
+    codex_usage_diagnostics(event)
+        .and_then(|value| {
+            value
+                .get("cache_write_input_tokens")
+                .and_then(serde_json::Value::as_u64)
+        })
+        .unwrap_or(0)
+        .min(event.input_uncached_tokens.max(0) as u64) as i64
+}
+
+fn account_usage_pricing_tier(event: &UsageEvent, model: &str) -> String {
+    // Exact published model policy, not a prefix guess or a Key quota multiplier.
+    // https://developers.openai.com/api/docs/models/gpt-6-astra
+    if event.provider_type != crate::provider::ProviderType::Codex || model != "gpt-6-astra" {
+        return standard_pricing_tier();
+    }
+    let diagnostics = codex_usage_diagnostics(event);
+    let tier = match diagnostics
+        .as_ref()
+        .and_then(|value| value.get("service_tier"))
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("priority" | "fast") => "priority",
+        Some("flex") => "flex",
+        _ => "standard",
+    };
+    if event
+        .input_uncached_tokens
+        .saturating_add(event.input_cached_tokens)
+        > 272_000
+    {
+        format!("long_context_{tier}")
+    } else {
+        tier.to_string()
+    }
+}
+
+impl AccountModelUsageRollupDelta {
+    /// Identity including the request-level pricing bucket.
+    pub fn aggregation_key(&self) -> (String, String, String, String) {
+        (
+            self.provider_type.clone(),
+            self.account_name.clone(),
+            self.model.clone(),
+            self.pricing_tier.clone(),
+        )
     }
 }
 
@@ -225,7 +298,7 @@ impl UsageRollupBatch {
         let mut deltas = BTreeMap::<String, KeyUsageRollupDelta>::new();
         let mut last_used_counts = BTreeMap::<(String, i64), u64>::new();
         let mut account_model_deltas =
-            BTreeMap::<(String, String, String), AccountModelUsageRollupDelta>::new();
+            BTreeMap::<(String, String, String, String), AccountModelUsageRollupDelta>::new();
         for event in events {
             let delta = KeyUsageRollupDelta::from_usage_event(event)?;
             if let Some(last_used_at_ms) = delta.last_used_at_ms {
@@ -238,8 +311,7 @@ impl UsageRollupBatch {
                 .and_modify(|current| current.add_assign(&delta))
                 .or_insert(delta);
             if let Some(delta) = AccountModelUsageRollupDelta::from_usage_event(event) {
-                let key =
-                    (delta.provider_type.clone(), delta.account_name.clone(), delta.model.clone());
+                let key = delta.aggregation_key();
                 account_model_deltas
                     .entry(key)
                     .and_modify(|current| current.add_assign(&delta))
@@ -890,5 +962,64 @@ mod tests {
             timing: UsageTiming::default(),
             stream: UsageStreamDetails::default(),
         }
+    }
+
+    #[test]
+    fn astra_pricing_buckets_use_raw_context_and_actual_tier_without_changing_quota() {
+        let mut event = test_usage_event("astra", 1, None, false);
+        event.provider_type = ProviderType::Codex;
+        event.mapped_model = Some("gpt-6-astra".to_string());
+        event.input_uncached_tokens = 172_000;
+        event.input_cached_tokens = 100_000;
+        event.routing_diagnostics_json = Some(serde_json::json!({"codex_usage": {"cache_write_input_tokens": 20_000, "service_tier": "priority"}}).to_string());
+        let standard_context = super::AccountModelUsageRollupDelta::from_usage_event(&event)
+            .expect("valid account pricing fixture");
+        assert_eq!(standard_context.pricing_tier, "priority");
+        assert_eq!(standard_context.cache_write_input_tokens, 20_000);
+        event.input_uncached_tokens += 1;
+        let long_context = super::AccountModelUsageRollupDelta::from_usage_event(&event)
+            .expect("valid account pricing fixture");
+        assert_eq!(long_context.pricing_tier, "long_context_priority");
+        event.routing_diagnostics_json =
+            Some(serde_json::json!({"codex_usage": {"service_tier": "flex"}}).to_string());
+        assert_eq!(
+            super::AccountModelUsageRollupDelta::from_usage_event(&event)
+                .expect("valid account pricing fixture")
+                .pricing_tier,
+            "long_context_flex"
+        );
+        event.mapped_model = Some("gpt-5.6-sol".to_string());
+        assert_eq!(
+            super::AccountModelUsageRollupDelta::from_usage_event(&event)
+                .expect("valid account pricing fixture")
+                .pricing_tier,
+            "standard"
+        );
+        assert_eq!(event.billable_tokens, 12);
+    }
+
+    #[test]
+    fn rollup_keeps_astra_tiers_separate_but_key_quota_combined() {
+        let mut event = test_usage_event("astra", 1, None, false);
+        event.provider_type = ProviderType::Codex;
+        event.mapped_model = Some("gpt-6-astra".to_string());
+        let mut priority = event.clone();
+        priority.routing_diagnostics_json = Some(serde_json::json!({"codex_usage": {"service_tier": "priority", "cache_write_input_tokens": 4}}).to_string());
+        let batch = UsageRollupBatch::from_usage_events("astra-batch".into(), None, 1, &[
+            event,
+            priority.clone(),
+            priority,
+        ])
+        .expect("valid account pricing fixture");
+        assert_eq!(batch.deltas.len(), 1);
+        assert_eq!(batch.deltas[0].billable_tokens, 36);
+        assert_eq!(batch.account_model_deltas.len(), 2);
+        let priority = batch
+            .account_model_deltas
+            .iter()
+            .find(|delta| delta.pricing_tier == "priority")
+            .expect("valid account pricing fixture");
+        assert_eq!(priority.cache_write_input_tokens, 8);
+        assert_eq!(priority.input_uncached_tokens, 20);
     }
 }

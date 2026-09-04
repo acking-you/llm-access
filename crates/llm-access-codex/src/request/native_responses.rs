@@ -182,7 +182,27 @@ fn normalize_reasoning_for_profile(
             || profile.supported_reasoning_efforts.contains(&normalized)
         {
             if normalized == "ultra" {
-                "max"
+                profile
+                    .multi_agent_reasoning_effort
+                    .as_deref()
+                    .filter(|effort| {
+                        *effort != "ultra" && profile.supported_reasoning_efforts.contains(*effort)
+                    })
+                    .or_else(|| {
+                        profile
+                            .supported_reasoning_efforts
+                            .contains("max")
+                            .then_some("max")
+                    })
+                    .or_else(|| {
+                        profile
+                            .supported_reasoning_levels
+                            .iter()
+                            .rev()
+                            .filter_map(|level| level.get("effort").and_then(Value::as_str))
+                            .find(|effort| *effort != "ultra")
+                    })
+                    .unwrap_or("medium")
             } else {
                 normalized.as_str()
             }

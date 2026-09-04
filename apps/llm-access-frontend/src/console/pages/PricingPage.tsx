@@ -18,6 +18,7 @@ interface PriceDraft {
   model: string;
   input: string;
   cachedInput: string;
+  cacheWriteInput: string;
   output: string;
 }
 
@@ -26,6 +27,7 @@ const EMPTY_DRAFT: PriceDraft = {
   model: "",
   input: "",
   cachedInput: "",
+  cacheWriteInput: "",
   output: "",
 };
 
@@ -71,6 +73,7 @@ export function PricingPage() {
       model: text(row.model, ""),
       input: priceText(row.input_price_per_million_usd),
       cachedInput: priceText(row.cached_input_price_per_million_usd),
+      cacheWriteInput: priceText(row.cache_write_input_price_per_million_usd),
       output: priceText(row.output_price_per_million_usd),
     });
     setSuccess(null);
@@ -92,6 +95,7 @@ export function PricingPage() {
         model,
         input_price_per_million_usd: parseRate(draft.input, "非缓存输入价格"),
         cached_input_price_per_million_usd: parseRate(draft.cachedInput, "缓存输入价格"),
+        cache_write_input_price_per_million_usd: parseRate(draft.cacheWriteInput, "缓存写入价格"),
         output_price_per_million_usd: parseRate(draft.output, "输出价格"),
       });
       setSuccess(`${draft.provider} / ${model} 的价格已保存。`);
@@ -139,13 +143,15 @@ export function PricingPage() {
 
       {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
       {success ? <InlineNotice tone="success">{success}</InlineNotice> : null}
+      <InlineNotice tone="info">以上为标准价。Codex gpt-6-astra 按上游返回的服务档位计价：Priority ×2，Flex ×0.5；单次输入超过 272,000 Token 时，该请求全部输入（含缓存）×2、输出 ×1.5。费率叠加，不改变 Key 配额规则；历史未记录缓存写入的数据不追溯拆分。</InlineNotice>
 
       <Panel title={editingKey ? `编辑 ${draft.model}` : "新增模型价格"}>
         <form className="console-pricing-form" onSubmit={(event) => void save(event)}>
           <label className="console-form-field"><span>Provider</span><select disabled={editingKey !== null} value={draft.provider} onChange={(event) => setDraft({ ...draft, provider: event.target.value as "codex" | "kiro" | "cursor" })}><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option></select></label>
           <label className="console-form-field"><span>模型 ID</span><input required disabled={editingKey !== null} value={draft.model} placeholder="gpt-5.6-sol" onChange={(event) => setDraft({ ...draft, model: event.target.value })} /></label>
           <label className="console-form-field"><span>非缓存输入 $/1M</span><input type="number" min="0" max="1000000" step="0.000001" required value={draft.input} onChange={(event) => setDraft({ ...draft, input: event.target.value })} /></label>
-          <label className="console-form-field"><span>缓存输入 $/1M</span><input type="number" min="0" max="1000000" step="0.000001" required value={draft.cachedInput} onChange={(event) => setDraft({ ...draft, cachedInput: event.target.value })} /></label>
+          <label className="console-form-field"><span>缓存读取 $/1M</span><input type="number" min="0" max="1000000" step="0.000001" required value={draft.cachedInput} onChange={(event) => setDraft({ ...draft, cachedInput: event.target.value })} /></label>
+          <label className="console-form-field"><span>缓存写入 $/1M</span><input type="number" min="0" max="1000000" step="0.000001" required value={draft.cacheWriteInput} onChange={(event) => setDraft({ ...draft, cacheWriteInput: event.target.value })} /></label>
           <label className="console-form-field"><span>输出 $/1M</span><input type="number" min="0" max="1000000" step="0.000001" required value={draft.output} onChange={(event) => setDraft({ ...draft, output: event.target.value })} /></label>
           <div className="console-pricing-actions">
             {editingKey ? <button type="button" className="ghost" onClick={() => { setEditingKey(null); setDraft(EMPTY_DRAFT); }}><Plus size={15} />新建</button> : null}
@@ -157,7 +163,7 @@ export function PricingPage() {
       <Panel flush>
         <div className="console-table-wrap">
           <table className="console-table console-pricing-table">
-            <thead><tr><th>Provider</th><th>模型</th><th>输入 $/1M</th><th>缓存输入 $/1M</th><th>输出 $/1M</th><th>来源</th><th className="console-action-col">操作</th></tr></thead>
+            <thead><tr><th>Provider</th><th>模型</th><th>输入 $/1M</th><th>缓存读取 $/1M</th><th>缓存写入 $/1M</th><th>输出 $/1M</th><th>来源</th><th className="console-action-col">操作</th></tr></thead>
             <tbody>
               {rows.map((row) => (
                 <tr key={`${text(row.provider_type)}:${text(row.model)}`}>
@@ -165,12 +171,13 @@ export function PricingPage() {
                   <td className="strong mono">{text(row.model)}</td>
                   <td className="tabular">${priceText(row.input_price_per_million_usd)}</td>
                   <td className="tabular">${priceText(row.cached_input_price_per_million_usd)}</td>
+                  <td className="tabular">${priceText(row.cache_write_input_price_per_million_usd)}</td>
                   <td className="tabular">${priceText(row.output_price_per_million_usd)}</td>
                   <td>{row.is_default === true ? <Pill tone="neutral">default</Pill> : <Pill tone="success">custom</Pill>}</td>
                   <td className="console-row-actions"><button type="button" className="icon-btn ghost" title="编辑" onClick={() => edit(row)}><Pencil size={15} /></button><button type="button" className="icon-btn danger" title="删除" disabled={saving} onClick={() => setDeleteRow(row)}><Trash2 size={15} /></button></td>
                 </tr>
               ))}
-              {!loading && rows.length === 0 ? <tr><td colSpan={7}>尚未配置模型价格。</td></tr> : null}
+              {!loading && rows.length === 0 ? <tr><td colSpan={8}>尚未配置模型价格。</td></tr> : null}
             </tbody>
           </table>
         </div>
