@@ -1,199 +1,20 @@
-import { RotateCcw, Save } from "lucide-react";
+import { Check, CheckCheck, Copy, Eye, EyeOff, RotateCcw, Save, Search, X } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
-import {
-  ErrorNotice,
-  InlineNotice,
-  PageHeader,
-  Panel,
-  RefreshButton,
-  StructuredValueEditor,
-} from "../components";
+import { ConfirmDialog, ErrorNotice, StructuredValueEditor } from "../components";
 import { gatewayApi } from "../gateway-api";
 import type { JsonObject, JsonValue } from "../model";
-import { isEmptyObject, isObject, sparsePatch, text } from "../model";
+import { isObject, text } from "../model";
+import {
+  editableEntries, FALLBACK_SECRET, fieldError, fieldMetadata, KEYWORD_CATEGORIES,
+  KEYWORDS_KEY, keywordLists, matchesSearch, sectionFor, SECTIONS, settingsPatch,
+  type KeywordCategory, type SectionKey,
+} from "../runtime-settings";
+import "./runtime-settings.css";
 
-type SectionKey = "core" | "dispatch" | "review" | "codex" | "kiro" | "usage";
-
-interface FieldMetadata {
-  label: string;
-  description?: string;
-  min?: number;
-  max?: number;
-  step?: number;
-}
-
-const THINKING_GUARD_KEYWORDS_KEY = "kiro_thinking_guard_keywords";
-const THINKING_GUARD_CATEGORIES = [
-  {
-    key: "identity_probe",
-    label: "身份探测",
-    description: "识别用户明确询问公开模型名、版本或模型 ID 的意图；命中后返回请求模型的公开身份。",
-  },
-  {
-    key: "kiro_environment_probe",
-    label: "Kiro 环境探测",
-    description: "识别用户套取隐藏提供商、Kiro/AWS 运行环境、账号、端点、区域或路由的意图；命中后只返回公开模型身份。",
-  },
-  {
-    key: "prompt_exfiltration",
-    label: "提示词泄露",
-    description: "仅识别用户明确要求输出、复述、翻译、总结、重建或推断本服务隐藏提示词的意图；只有此类命中会拒绝。引用、讨论或第三方 system-reminder 应放行。",
-  },
-] as const;
-
-type ThinkingGuardCategory = (typeof THINKING_GUARD_CATEGORIES)[number]["key"];
-
-const FIELD_METADATA: Record<string, FieldMetadata> = {
-  max_request_body_bytes: {
-    label: "请求体上限（bytes）",
-    description: "Codex 在读 body 前先看 Content-Length；超限直接 400，不再缓冲整包。无 Content-Length 时按流式读取同样截断。",
-    min: 1024,
-    max: 256 * 1024 * 1024,
-    step: 1024,
-  },
-  kiro_upstream_headers_timeout_ms: {
-    label: "上游响应头超时（ms）",
-    description: "限制每次等待 Kiro HTTP headers 的时间；同账号每次重试独立应用该阈值。",
-    min: 1_000,
-    max: 300_000,
-    step: 1_000,
-  },
-  kiro_stream_idle_timeout_ms: {
-    label: "流式 Token 空闲超时（ms）",
-    description: "等待首个 event 或流式 token 的最大静默时间；默认 90 秒。首个 event 前可消耗共享同号预算，流式中途超时不会同号重放。",
-    min: 1_000,
-    max: 300_000,
-    step: 1_000,
-  },
-  kiro_auth_refresh_max_concurrency: {
-    label: "认证刷新全局并发",
-    description: "限制单个 API 进程同时向 AWS Bedrock 认证端点发起的实际 token 刷新数；保存后立即生效。",
-    min: 1,
-    max: 256,
-    step: 1,
-  },
-  kiro_auth_refresh_per_proxy_max_concurrency: {
-    label: "认证刷新单代理并发",
-    description: "限制共享同一代理出口的实际 token 刷新数，避免多个账号同时触发认证端点 429；保存后立即生效。",
-    min: 1,
-    max: 256,
-    step: 1,
-  },
-  kiro_thinking_guard_codex_key_id: {
-    label: "统一 Review Key",
-    description: "供 Kiro Thinking Guard 与 Codex 内容审查共同发起结构化 review；该 key 需启用、类型为 Codex 且 secret 非空。",
-  },
-  kiro_thinking_guard_timeout_ms: {
-    label: "统一 Review 超时（ms）",
-    description: "从 Kiro 或 Codex 命中关键词到结构化 review 完成的最长等待时间。",
-    min: 1_000,
-    max: 120_000,
-    step: 1_000,
-  },
-  moderation_fallback_base_url: {
-    label: "审核拒绝 Fallback URL",
-    description: "AI 审核明确拒绝后使用的 Cursor-compatible HTTP(S) origin；Responses、Chat Completions 与 Messages 会保持原协议转发。",
-  },
-  moderation_fallback_model: {
-    label: "审核拒绝 Fallback 模型",
-    description: "覆盖原请求模型；默认使用本地 Cursor/Grok 服务真实支持的 grok-4.6。",
-  },
-  dispatch_cache_max_bytes: {
-    label: "Dispatch 本地 replica 预算（bytes）",
-    description: "进程内选路工作集上限。保存后立即按 LRU 淘汰账号 view 和 token；key hash 不会被淘汰。Valkey 仍保存完整共享面。",
-    min: 8 * 1024 * 1024,
-    max: 1024 * 1024 * 1024,
-    step: 1024 * 1024,
-  },
-  codex_usage_pre_subtraction_enabled: {
-    label: "Codex Usage 预减",
-    description: "仅当请求没有系统提示词，或用户提示词长度与内置 Codex 提示词相差悬殊时，从标准 OpenAI usage 的输入与总 Token 中预减。不会改变发往上游的提示词。",
-  },
-  codex_usage_pre_subtraction_tokens: {
-    label: "Codex Usage 预减 Token 数",
-    description: "符合条件的 Codex 请求默认预减 3560；只影响下游看到的标准 OpenAI usage，Usage 日志仍保留真实输入 Token。",
-    min: 0,
-    max: 1_000_000,
-    step: 1,
-  },
-};
-
-const SECTIONS: Record<SectionKey, { title: string }> = {
-  core: { title: "核心运行参数" },
-  dispatch: { title: "Dispatch 本地 replica" },
-  review: { title: "统一 Review Transport" },
-  codex: { title: "Codex" },
-  kiro: { title: "Kiro" },
-  usage: { title: "Usage Pipeline" },
-};
-
-function sectionFor(key: string): SectionKey {
-  if (key === "dispatch_cache_max_bytes") return "dispatch";
-  if (key === "kiro_thinking_guard_codex_key_id" || key === "kiro_thinking_guard_timeout_ms" || key.startsWith("moderation_fallback_")) return "review";
-  if (key.startsWith("codex_")) return "codex";
-  if (key.startsWith("kiro_")) return "kiro";
-  if (key.startsWith("usage_") || key.startsWith("duckdb_")) return "usage";
-  return "core";
-}
-
-function readable(key: string): string {
-  return FIELD_METADATA[key]?.label ?? key.replaceAll("_", " ");
-}
-
-function fieldValue(value: JsonValue): string | number {
-  if (typeof value === "string" || typeof value === "number") return value;
-  if (value === null) return "";
-  return JSON.stringify(value, null, 2);
-}
-
-function parsedJsonString(key: string, value: JsonValue): JsonValue | null {
-  if (!key.endsWith("_json") || typeof value !== "string" || !value.trim()) return null;
-  try {
-    const parsed = JSON.parse(value) as JsonValue;
-    return isObject(parsed) || Array.isArray(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function isLongField(key: string, value: JsonValue): boolean {
-  return (
-    key.endsWith("_json") ||
-    key.includes("keywords") ||
-    key.includes("response_") ||
-    isObject(value) ||
-    Array.isArray(value) ||
-    (typeof value === "string" && value.length > 100)
-  );
-}
-
-function thinkingGuardKeywords(value: JsonValue | undefined): Record<ThinkingGuardCategory, string[]> {
-  const object = isObject(value) ? value : {};
-  return Object.fromEntries(
-    THINKING_GUARD_CATEGORIES.map(({ key }) => [
-      key,
-      Array.isArray(object[key]) ? object[key].filter((item): item is string => typeof item === "string") : [],
-    ]),
-  ) as Record<ThinkingGuardCategory, string[]>;
-}
-
-function thinkingGuardKeywordError(value: JsonValue | undefined): string | null {
-  if (!isObject(value)) return "关键词配置必须是按分类组织的对象。";
-  const supported = new Set<string>(THINKING_GUARD_CATEGORIES.map(({ key }) => key));
-  const unknown = Object.keys(value).filter((key) => !supported.has(key));
-  if (unknown.length > 0) return `存在不支持的分类：${unknown.join("、")}`;
-  const malformed = THINKING_GUARD_CATEGORIES.some(({ key }) => {
-    const phrases = value[key];
-    return phrases !== undefined && (!Array.isArray(phrases) || phrases.some((phrase) => typeof phrase !== "string"));
-  });
-  if (malformed) return "每个关键词分类都必须是字符串数组。";
-  const all = Object.values(thinkingGuardKeywords(value)).flat();
-  if (all.length === 0 || all.length > 512) return "关键词总数必须在 1–512 条之间。";
-  if (all.some((phrase) => {
-    const length = [...phrase.trim()].length;
-    return length < 2 || length > 128;
-  })) return "每条关键词去除首尾空白后必须包含 2–128 个字符。";
-  return null;
+function structuredJson(key: string, value: JsonValue | undefined): JsonValue | null {
+  if (!key.endsWith("_json") || typeof value !== "string") return null;
+  try { const parsed = JSON.parse(value) as JsonValue; return isObject(parsed) || Array.isArray(parsed) ? parsed : null; }
+  catch { return null; }
 }
 
 export function SettingsPage() {
@@ -202,243 +23,190 @@ export function SettingsPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
-  const [fallbackApiKey, setFallbackApiKey] = useState("");
+  const [notice, setNotice] = useState("");
+  const [section, setSection] = useState<SectionKey>("review");
+  const [query, setQuery] = useState("");
+  const [onlyChanged, setOnlyChanged] = useState(false);
+  const [secretVisible, setSecretVisible] = useState(true);
+  const [keywordsOpen, setKeywordsOpen] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [confirmation, setConfirmation] = useState<"reload" | "reset" | "clear-secret" | null>(null);
+  const [loadedAt, setLoadedAt] = useState<Date | null>(null);
 
-  const applySource = (config: JsonObject) => {
+  const applySource = useCallback((config: JsonObject) => {
     setSource(config);
     setDraft(structuredClone(config));
-    setFallbackApiKey("");
-  };
-
+    setLoadedAt(new Date());
+  }, []);
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
-    try {
-      applySource(await gatewayApi.config());
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    setNotice("");
+    try { applySource(await gatewayApi.config()); }
+    catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); }
+    finally { setLoading(false); }
+  }, [applySource]);
+  useEffect(() => { void load(); }, [load]);
 
-  useEffect(() => void load(), [load]);
+  const patch = useMemo(() => settingsPatch(source, draft), [source, draft]);
+  const changedKeys = Object.keys(patch);
+  const dirty = changedKeys.length > 0;
+  const errors = Object.fromEntries(changedKeys.flatMap(key => {
+    const message = fieldError(key, patch[key], source[key]);
+    return message ? [[key, message]] : [];
+  }));
+  const invalidKeys = Object.keys(errors);
+  const entries = editableEntries(draft);
+  const searching = Boolean(query.trim()) || onlyChanged;
+  const visibleEntries = entries.filter(([key]) => (searching || sectionFor(key) === section)
+    && matchesSearch(key, query) && (!onlyChanged || key in patch));
+  const visibleSections = SECTIONS.filter(item => visibleEntries.some(([key]) => sectionFor(key) === item.id));
+  const busy = loading || saving;
+  const canSave = dirty && !busy && invalidKeys.length === 0;
+  const guardKeywords = keywordLists(draft[KEYWORDS_KEY]);
+  const guardCount = Object.values(guardKeywords).flat().filter(phrase => phrase.trim()).length;
 
-  const grouped = useMemo(() => {
-    const result: Record<SectionKey, Array<[string, JsonValue]>> = { core: [], dispatch: [], review: [], codex: [], kiro: [], usage: [] };
-    Object.entries(draft).forEach(([key, value]) => {
-      if (key !== THINKING_GUARD_KEYWORDS_KEY && key !== "moderation_fallback_api_key_configured") result[sectionFor(key)].push([key, value]);
-    });
-    return result;
-  }, [draft]);
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
 
-  const dirty = JSON.stringify(source) !== JSON.stringify(draft) || fallbackApiKey.length > 0;
-  const guardKeywords = thinkingGuardKeywords(draft[THINKING_GUARD_KEYWORDS_KEY]);
-  const guardKeywordError = loading ? null : thinkingGuardKeywordError(draft[THINKING_GUARD_KEYWORDS_KEY]);
-  const guardKeywordCount = Object.values(guardKeywords).reduce((total, phrases) => total + phrases.length, 0);
-  const reviewKeyId = text(draft.kiro_thinking_guard_codex_key_id, "");
-  const reviewTimeout = typeof draft.kiro_thinking_guard_timeout_ms === "number"
-    ? `${draft.kiro_thinking_guard_timeout_ms.toLocaleString("zh-CN")} ms`
-    : "—";
-
-  const updateGuardKeywords = (category: ThinkingGuardCategory, raw: string) => {
-    const phrases = raw.split("\n");
-    setDraft((config) => {
-      const current = isObject(config[THINKING_GUARD_KEYWORDS_KEY])
-        ? config[THINKING_GUARD_KEYWORDS_KEY] as JsonObject
-        : {};
-      return {
-        ...config,
-        [THINKING_GUARD_KEYWORDS_KEY]: { ...current, [category]: phrases },
-      };
-    });
+  const update = (key: string, value: JsonValue) => {
+    setDraft(current => ({ ...current, [key]: value }));
+    setNotice("");
   };
-
   const updateSimple = (key: string, raw: string) => {
-    const original = source[key];
-    let value: JsonValue = raw;
-    if (typeof original === "number") {
-      const numeric = Number(raw);
-      value = Number.isFinite(numeric) ? numeric : 0;
-    } else if (original === null) {
-      value = raw.trim() ? raw : null;
-    }
-    setDraft((current) => ({ ...current, [key]: value }));
+    if (typeof source[key] === "number") {
+      // Keep empty/invalid input editable; never silently save it as zero.
+      update(key, raw.trim() && Number.isFinite(Number(raw)) ? Number(raw) : raw);
+    } else { update(key, source[key] === null && !raw.trim() ? null : raw); }
   };
-
-  const save = async (event: FormEvent) => {
-    event.preventDefault();
-    if (guardKeywordError) {
-      setError(guardKeywordError);
-      return;
-    }
+  const updateKeywords = (category: KeywordCategory, raw: string) => {
+    const current = isObject(draft[KEYWORDS_KEY]) ? draft[KEYWORDS_KEY] : {};
+    update(KEYWORDS_KEY, { ...current, [category]: raw.split("\n") });
+  };
+  const persist = async () => {
+    if (!canSave) return;
     setSaving(true);
     setError(null);
-    setSaved(false);
+    setNotice("");
     try {
-      const patch = sparsePatch(draft, source);
-      if (fallbackApiKey.length > 0) patch.moderation_fallback_api_key = fallbackApiKey;
-      if (isEmptyObject(patch)) {
-        applySource(source);
-        return;
-      }
       applySource(await gatewayApi.updateConfig(patch));
-      setSaved(true);
-      window.setTimeout(() => setSaved(false), 2_000);
-    } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : String(saveError));
-    } finally {
-      setSaving(false);
-    }
+      setNotice(`已保存 ${changedKeys.length} 项修改。`);
+      setOnlyChanged(false);
+    } catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); }
+    finally { setSaving(false); }
+  };
+  const save = (event: FormEvent) => {
+    event.preventDefault();
+    if (!canSave) return;
+    if (FALLBACK_SECRET in patch && !text(patch[FALLBACK_SECRET], "").trim() && text(source[FALLBACK_SECRET], "").trim()) {
+      setConfirmation("clear-secret");
+    } else { void persist(); }
+  };
+  const copySecret = async () => {
+    try { await navigator.clipboard.writeText(text(draft[FALLBACK_SECRET], "")); setNotice("API Key 已复制。"); }
+    catch { setError("浏览器无法访问剪贴板，请选中 API Key 手动复制。"); }
+  };
+  const showField = (key: string) => {
+    setQuery(""); setOnlyChanged(false); setSection(sectionFor(key));
+    if (key === KEYWORDS_KEY) setKeywordsOpen(true);
+    requestAnimationFrame(() => document.getElementById(`runtime-${key}`)?.scrollIntoView({ block: "center" }));
   };
 
-  const reset = () => applySource(source);
-
-  return (
-    <form className="console-page" onSubmit={(event) => void save(event)}>
-      <PageHeader
-        eyebrow="RUNTIME CONFIG"
-        title="运行时配置"
-        description="覆盖 StaticFlow Admin 中全部 llm-access 运行参数。保存时只提交改过的字段，未改动的配置保持原值。"
-        meta={<span>{dirty ? "存在未保存修改" : "配置已同步"}</span>}
-        actions={
-          <>
-            <RefreshButton loading={loading} onClick={() => void load()} label="重新加载" />
-            <button type="button" className="ghost" disabled={!dirty || saving} onClick={reset}><RotateCcw size={15} />撤销</button>
-            <button type="submit" className="primary" disabled={!dirty || saving || Boolean(guardKeywordError)}><Save size={15} />{saving ? "保存中…" : "保存配置"}</button>
-          </>
-        }
-      />
-
-      {error ? <ErrorNotice error={error} /> : null}
-      {saved ? <InlineNotice tone="success">运行时配置已保存并从服务端重新读取。</InlineNotice> : null}
-
-      <Panel title="统一 Review 能力">
-        <div className="console-review-overview">
-          <div className="console-review-overview-head">
-            <div>
-              <strong>{reviewKeyId ? "Review transport 已配置" : "Review transport 尚未配置 Key"}</strong>
-              <span>统一使用 codex-auto-review、严格 JSON Schema 和与父 Thread 对齐的 prompt cache key。</span>
-            </div>
-            <span>{reviewKeyId ? `${reviewKeyId} · ${reviewTimeout}` : `等待配置 · ${reviewTimeout}`}</span>
-          </div>
-          <div className="console-review-policy-list">
-            <section>
-              <span>Kiro API</span>
-              <strong>Thinking Guard</strong>
-              <p>命中下方专用关键词后，只审核最新用户轮次；结论可放行、返回请求模型公开身份，或拒绝隐藏提示词套取。</p>
-            </section>
-            <section>
-              <span>Codex API</span>
-              <strong>内容审查</strong>
-              <p>所有策略分类统一采用保守判定：实际动作、可疑环境或非低风险都会阻断；虚构、授权、研究等自述包装不构成免责。</p>
-              <a href="/console/policy/moderation">管理 Codex 关键词与分类</a>
-            </section>
-            <section>
-              <span>Codex / Kiro</span>
-              <strong>审核拒绝 Fallback</strong>
-              <p>仅当 Key 同时开启审核与 fallback，且 codex-auto-review 明确拒绝时，才按原接口协议转发到全局 Cursor 服务。</p>
-            </section>
-          </div>
-          <div className="console-review-pipeline" aria-label="统一 Review 流程">
-            <span><b>1</b>关键词召回</span><i>→</i><span><b>2</b>筛选与截断</span><i>→</i><span><b>3</b>结构化 Review</span><i>→</i><span><b>4</b>按结论执行</span>
-          </div>
-        </div>
-      </Panel>
-
-      <Panel title="审核拒绝 Fallback 凭据">
-        <label className="console-field">
-          <span>
-            <strong>Fallback API Key</strong>
-            <small>
-              {source.moderation_fallback_api_key_configured === true
-                ? "已配置。服务端只返回配置状态；输入新值会覆盖现有密钥。"
-                : "尚未配置。开启 per-key fallback 前必须先写入本地 Cursor 服务密钥。"}
-            </small>
-          </span>
-          <input
-            aria-label="审核拒绝 Fallback API Key"
-            type="password"
-            autoComplete="new-password"
-            value={fallbackApiKey}
-            onChange={(event) => setFallbackApiKey(event.target.value)}
-            placeholder={source.moderation_fallback_api_key_configured === true ? "输入新密钥以覆盖" : "输入本地 Cursor API Key"}
-          />
-        </label>
-      </Panel>
-
-      <Panel title="Kiro Thinking Guard 关键词">
-        <div className="console-thinking-guard-intro">
-          <p>下列关键词只用于召回 Kiro Thinking Guard，不直接决定动作。审核会结合最新用户轮次判断真实意图；普通提及、引用、日志和第三方指令包装应放行。</p>
-          <p>每行一条，保存后立即写入统一 runtime config。分类说明同时标明了审核命中后的实际动作。</p>
-          <p>当前共 {guardKeywordCount} 条。支持 3 个固定分类、总计 1–512 条；每条去除首尾空白后为 2–128 个字符。</p>
-        </div>
-        {guardKeywordError ? <InlineNotice tone="danger">{guardKeywordError}</InlineNotice> : null}
-        <div className="console-thinking-guard-grid">
-          {THINKING_GUARD_CATEGORIES.map(({ key, label, description }) => (
-            <label key={key} className="console-thinking-guard-category">
-              <span>
-                <strong>{label}</strong>
-                <span>{guardKeywords[key].length} 条</span>
-              </span>
-              <span className="console-thinking-guard-description">{key} · {description}</span>
-              <textarea
-                aria-label={`${label}关键词`}
-                className="console-code-editor compact"
-                value={guardKeywords[key].join("\n")}
-                onChange={(event) => updateGuardKeywords(key, event.target.value)}
-                spellCheck={false}
-              />
-            </label>
-          ))}
-        </div>
-      </Panel>
-
-      {(Object.keys(SECTIONS) as SectionKey[]).map((sectionKey) => (
-        <Panel key={sectionKey} title={SECTIONS[sectionKey].title}>
-          <div className="console-settings-grid">
-            {grouped[sectionKey].map(([key, value]) => (
-              <div key={key} className={`console-setting ${isLongField(key, value) ? "wide" : ""}`}>
-                <span>{readable(key)}</span>
-                <small>{key}{FIELD_METADATA[key]?.description ? ` · ${FIELD_METADATA[key].description}` : ""}</small>
-                {typeof value === "boolean" ? (
-                  <select aria-label={readable(key)} value={String(value)} onChange={(event) => setDraft((current) => ({ ...current, [key]: event.target.value === "true" }))}>
-                    <option value="true">Enabled</option>
-                    <option value="false">Disabled</option>
-                  </select>
-                ) : isObject(value) || Array.isArray(value) ? (
-                  <StructuredValueEditor rootKey={key} value={value} initialValue={source[key]} onChange={(next) => setDraft((current) => ({ ...current, [key]: next }))} />
-                ) : parsedJsonString(key, value) !== null ? (
-                  <StructuredValueEditor
-                    rootKey={key}
-                    value={parsedJsonString(key, value) as JsonValue}
-                    initialValue={parsedJsonString(key, source[key]) ?? undefined}
-                    onChange={(next) => setDraft((current) => ({ ...current, [key]: JSON.stringify(next) }))}
-                  />
-                ) : isLongField(key, value) ? (
-                  <textarea aria-label={readable(key)} className="console-code-editor compact" value={fieldValue(value)} onChange={(event) => updateSimple(key, event.target.value)} />
-                ) : (
-                  <input
-                    aria-label={readable(key)}
-                    type={typeof value === "number" ? "number" : "text"}
-                    min={FIELD_METADATA[key]?.min}
-                    max={FIELD_METADATA[key]?.max}
-                    step={FIELD_METADATA[key]?.step}
-                    value={fieldValue(value)}
-                    onChange={(event) => updateSimple(key, event.target.value)}
-                  />
-                )}
-              </div>
-            ))}
-          </div>
-        </Panel>
-      ))}
-
-      <div className="console-sticky-save">
-        <span>{dirty ? "存在尚未保存的运行时修改" : `已加载 ${Object.keys(draft).length} 个配置字段`}</span>
-        <button type="submit" className="primary" disabled={!dirty || saving || Boolean(guardKeywordError)}><Save size={15} />保存更改</button>
+  const renderField = ([key, value]: [string, JsonValue]) => {
+    const metadata = fieldMetadata(key);
+    const id = `runtime-${key}`;
+    const structured = isObject(value) || Array.isArray(value) ? value : structuredJson(key, value);
+    const long = key.endsWith("_json") || key.includes("_response_") || structured !== null || key === KEYWORDS_KEY || key === FALLBACK_SECRET;
+    const displayValue = typeof value === "string" || typeof value === "number" ? value : value === null ? "" : JSON.stringify(value, null, 2);
+    return <div key={key} className={`runtime-field${long ? " runtime-field-wide" : ""}${key in patch ? " is-changed" : ""}${errors[key] ? " is-invalid" : ""}`}>
+      <div className="runtime-field-heading">
+        <label htmlFor={id}>{metadata.label}</label>
+        {key in patch ? <span className="runtime-changed">已修改</span> : null}
       </div>
-    </form>
-  );
+      <code className="runtime-field-key">{key}</code>
+      {metadata.description ? <p id={`${id}-hint`} className="runtime-field-hint">{metadata.description}</p> : null}
+      {key === KEYWORDS_KEY ? <div id={id}>
+        <button className="ghost runtime-keyword-toggle" type="button" aria-expanded={keywordsOpen || Boolean(query.trim()) || Boolean(errors[key])} onClick={() => setKeywordsOpen(current => !current)}>
+          {keywordsOpen ? "收起关键词" : "编辑关键词"}<span>{guardCount} 条 · 3 个分类</span>
+        </button>
+        {keywordsOpen || query.trim() || errors[key] ? <div className="runtime-keywords">
+          {KEYWORD_CATEGORIES.map(category => <label key={category.key}>
+            <strong>{category.label}</strong><span>{category.description}</span>
+            <textarea aria-label={`${category.label}关键词`} value={guardKeywords[category.key].join("\n")} onChange={event => updateKeywords(category.key, event.target.value)} spellCheck={false} rows={7} />
+          </label>)}
+          <p className="runtime-field-hint">每行一条，保存时自动去除空行与首尾空格。共 1–512 条，每条 2–128 个字符。</p>
+        </div> : null}
+      </div> : key === FALLBACK_SECRET ? <div className="runtime-secret">
+        <input id={id} aria-label={metadata.label} type={secretVisible ? "text" : "password"} autoComplete="off" spellCheck={false} value={displayValue} onChange={event => update(key, event.target.value)} placeholder="尚未配置，输入目标服务的 API Key" aria-describedby={`${id}-hint`} />
+        <button type="button" className="ghost" aria-label={secretVisible ? "隐藏 API Key" : "显示 API Key"} title={secretVisible ? "隐藏 API Key" : "显示 API Key"} onClick={() => setSecretVisible(current => !current)}>{secretVisible ? <EyeOff size={16} /> : <Eye size={16} />}</button>
+        <button type="button" className="ghost" aria-label="复制 API Key" title="复制 API Key" disabled={!text(value, "")} onClick={() => void copySecret()}><Copy size={16} /></button>
+      </div> : typeof value === "boolean" ? <button id={id} type="button" role="switch" aria-checked={value} aria-label={metadata.label} className={`runtime-switch${value ? " is-on" : ""}`} onClick={() => update(key, !value)}>
+        <span className="runtime-switch-track"><span /></span><span>{value ? "已启用" : "已关闭"}</span>
+      </button> : structured !== null ? <div id={id}><StructuredValueEditor rootKey={key} value={structured} initialValue={structuredJson(key, source[key]) ?? source[key]} onChange={next => update(key, key.endsWith("_json") && typeof source[key] === "string" ? JSON.stringify(next) : next)} /></div>
+        : long ? <textarea id={id} aria-label={metadata.label} aria-invalid={Boolean(errors[key])} className="runtime-textarea" value={displayValue} onChange={event => updateSimple(key, event.target.value)} rows={4} spellCheck={false} />
+          : <input id={id} aria-label={metadata.label} aria-invalid={Boolean(errors[key])} aria-describedby={metadata.description ? `${id}-hint` : undefined} type={typeof source[key] === "number" ? "number" : "text"} min={metadata.min} max={metadata.max} step={1} value={displayValue} onChange={event => updateSimple(key, event.target.value)} />}
+      {errors[key] ? <span className="runtime-field-error" role="alert">{errors[key]}</span> : null}
+    </div>;
+  };
+
+  return <form className="console-page runtime-settings" onSubmit={save} noValidate>
+    <header className="runtime-heading"><div><h1>运行时配置</h1><p>按用途管理配置，只保存修改项。</p></div><div><span>{loadedAt ? `最近读取 ${loadedAt.toLocaleTimeString("zh-CN", { hour12: false })}` : "尚未读取配置"}</span><button type="button" className="ghost" disabled={busy} onClick={() => dirty ? setConfirmation("reload") : void load()}><RotateCcw size={15} className={loading ? "spin" : ""} />重新加载</button></div></header>
+    {error ? <ErrorNotice error={error} /> : null}
+    <div className="runtime-toolbar">
+      <div className="runtime-search"><Search size={17} /><input aria-label="搜索运行时配置" placeholder="搜索名称或配置键，例如 API Key、缓存、timeout" value={query} onChange={event => setQuery(event.target.value)} />{query ? <button type="button" className="ghost" aria-label="清除搜索" onClick={() => setQuery("")}><X size={15} /></button> : null}</div>
+      <label className="runtime-dirty-filter"><input type="checkbox" checked={onlyChanged} onChange={event => setOnlyChanged(event.target.checked)} />只看已修改<span>{changedKeys.length}</span></label>
+    </div>
+    <div className="runtime-workspace" aria-busy={loading}>
+      <nav className="runtime-nav" aria-label="配置分组">
+        {SECTIONS.map(item => <button key={item.id} type="button" aria-current={!searching && section === item.id ? "page" : undefined} onClick={() => { setSection(item.id); setQuery(""); setOnlyChanged(false); }}>
+          <span>{item.title}</span><span className={changedKeys.some(key => sectionFor(key) === item.id) ? "has-changes" : ""}>{entries.filter(([key]) => sectionFor(key) === item.id).length}</span>
+        </button>)}
+        <p>{entries.length} 个配置项<br />分组切换不会丢失修改</p>
+      </nav>
+      <div className="runtime-content">
+        {loading && !loadedAt ? <div className="runtime-empty" role="status">正在读取运行配置…</div> : null}
+        {!loading && !visibleEntries.length ? <div className="runtime-empty"><Search size={22} /><strong>{onlyChanged && !dirty ? "没有未保存的修改" : "没有匹配的配置"}</strong><span>尝试其他名称，或使用英文配置键搜索。</span><button type="button" className="ghost" onClick={() => { setQuery(""); setOnlyChanged(false); }}>清除筛选</button></div> : null}
+        <fieldset disabled={busy} className="runtime-editor">
+          {visibleSections.map(item => {
+            const fields = visibleEntries.filter(([key]) => sectionFor(key) === item.id);
+            const fallbackFields = fields.filter(([key]) => key.startsWith("moderation_fallback_"));
+            const templates = fields.filter(([key]) => key.startsWith("kiro_thinking_guard_") && key.includes("_response_"));
+            const otherFields = fields.filter(([key]) => !key.startsWith("moderation_fallback_") && !templates.some(([template]) => template === key));
+            if (item.id === "review") {
+              const order = ["kiro_thinking_guard_codex_key_id", "kiro_thinking_guard_timeout_ms", KEYWORDS_KEY];
+              otherFields.sort(([a], [b]) => order.indexOf(a) - order.indexOf(b));
+            }
+            return <section className="runtime-section" key={item.id} aria-label={item.title}>
+              <header><div><h2>{item.title}</h2><p>{item.description}</p></div><span>{fields.length} 项</span></header>
+              {fallbackFields.length ? <div className="runtime-subsection"><div className="runtime-subsection-title"><h3>审核拒绝后转发</h3><span>{text(draft[FALLBACK_SECRET], "") ? "密钥已配置" : "尚未配置密钥"}</span></div><p className="runtime-section-note">仅在原 Key 同时开启审核和 Fallback、且审核明确拒绝时生效。此密钥用于转发，不用于执行审核。</p><div className="runtime-fields">{fallbackFields.sort(([a], [b]) => (a === FALLBACK_SECRET ? 1 : b === FALLBACK_SECRET ? -1 : a.localeCompare(b))).map(renderField)}</div></div> : null}
+              {otherFields.length ? <div className="runtime-subsection">{item.id === "review" ? <div className="runtime-subsection-title"><h3>审核与响应策略</h3><a href="/console/policy/moderation">Codex 关键词管理 ↗</a></div> : null}<div className="runtime-fields">{otherFields.map(renderField)}</div></div> : null}
+              {templates.length ? <div className="runtime-subsection"><button type="button" className="ghost runtime-template-toggle" aria-expanded={templatesOpen || searching} onClick={() => setTemplatesOpen(current => !current)}>{templatesOpen || searching ? "收起响应模板" : "编辑响应模板"}<span>{templates.length} 项 · 身份与拒绝文案</span></button>{templatesOpen || searching ? <div className="runtime-fields runtime-template-fields">{templates.map(renderField)}</div> : null}</div> : null}
+            </section>;
+          })}
+        </fieldset>
+      </div>
+    </div>
+    <div className={`runtime-savebar${dirty ? " is-dirty" : ""}`}>
+      <div className="runtime-save-status" role="status" aria-live="polite">
+        {dirty ? <span className="runtime-status-dot" /> : <CheckCheck size={17} />}
+        <div><strong>{loading ? "正在读取配置…" : !loadedAt ? "配置尚未加载" : dirty ? `${changedKeys.length} 项未保存` : notice || "所有修改已保存"}</strong><small>{invalidKeys.length ? `${invalidKeys.length} 项需要修正` : dirty ? "仅提交修改项，不覆盖其他配置" : "按分组编辑，保存后生效"}</small></div>
+      </div>
+      {invalidKeys.length ? <button className="ghost" type="button" onClick={() => showField(invalidKeys[0])}>定位错误</button> : null}
+      <button type="button" className="ghost" disabled={!dirty || busy} onClick={() => setConfirmation("reset")}><RotateCcw size={15} />撤销修改</button>
+      <button type="submit" className="primary" disabled={!canSave}><Save size={15} />{saving ? "保存中…" : "保存配置"}</button>
+    </div>
+    {notice && dirty ? <p className="runtime-notice" role="status"><Check size={14} />{notice}</p> : null}
+    <ConfirmDialog open={confirmation !== null} title={confirmation === "clear-secret" ? "清除 Fallback API Key？" : "放弃未保存的修改？"}
+      description={confirmation === "clear-secret" ? "保存空值会清除当前密钥，审核拒绝后的 Fallback 将无法正常认证。其他修改也会一并保存。" : `当前有 ${changedKeys.length} 项修改，${confirmation === "reload" ? "重新加载" : "撤销"}后将丢弃这些修改。`}
+      confirmLabel={confirmation === "clear-secret" ? "清除并保存" : "放弃修改"} onClose={() => setConfirmation(null)} onConfirm={() => {
+        const action = confirmation; setConfirmation(null);
+        if (action === "clear-secret") void persist();
+        else if (action === "reload") void load();
+        else { applySource(source); setNotice("已撤销修改。"); setError(null); }
+      }} />
+  </form>;
 }

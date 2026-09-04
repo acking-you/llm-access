@@ -11,6 +11,7 @@ this app unless the parent was built with `STATICFLOW_ENABLE_LEGACY_LLM_ADMIN=1`
 | Create / list Codex keys | `/console/codex/keys` | `src/console/pages/InventoryPage.tsx` (`codex-keys`) |
 | Edit an existing key | same pages, key workspace | `src/console/key-editor.tsx` |
 | Create-key form widgets | dialog on those pages | `TypedActionDialog` / `TypedValueFields` in `src/console/components.tsx` |
+| Runtime configuration and fallback credentials | `/console/system/runtime` | `src/console/pages/SettingsPage.tsx` |
 
 Numeric create/patch fields such as `quota_billable_limit` must stay JSON
 numbers. The typed dialog keeps number inputs for those fields and coerces
@@ -69,6 +70,23 @@ are rendered without their username and password components.
 
 ```bash
 pnpm typecheck
+pnpm test:runtime # Node.js 24; pure configuration-editing regression tests
 pnpm build
 python3 ../../scripts/ci_affected.py self-test
 ```
+
+## Runtime configuration
+
+The runtime workspace groups fields by purpose and supports cross-group search,
+changed-fields filtering, sparse updates, and confirmation before discarding
+edits. Fallback URL, model, and API key are edited together; the current API key
+is visible by default, with hide and copy controls. Clearing an existing key
+requires confirmation and sends an explicit empty string; unrelated updates do
+not resend the secret.
+
+Both GET and POST `/admin/llm-gateway/config` return the current
+`moderation_fallback_api_key` after the existing administrator access check,
+with `Cache-Control: no-store`. Shared runtime-config serialization remains
+redacted. This credential is held in page state, not browser storage. Release
+the matching API and console together; the console intentionally relies on the
+admin response for the current value.

@@ -2,6 +2,28 @@
 
 use super::*;
 
+/// Secrets are exposed only by the access-checked admin configuration
+/// endpoints, not by the shared runtime config's general-purpose serialization.
+#[derive(serde::Serialize)]
+struct RuntimeConfigResponse {
+    #[serde(flatten)]
+    config: AdminRuntimeConfig,
+    moderation_fallback_api_key: String,
+}
+
+fn runtime_config_response(config: AdminRuntimeConfig) -> Response {
+    let moderation_fallback_api_key = config.moderation_fallback_api_key.clone();
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(RuntimeConfigResponse {
+            config,
+            moderation_fallback_api_key,
+        }),
+    )
+        .into_response()
+}
+
+
 pub(crate) async fn get_llm_gateway_config(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -15,7 +37,7 @@ pub(crate) async fn get_llm_gateway_config(
                 config.kiro_auth_refresh_max_concurrency,
                 config.kiro_auth_refresh_per_proxy_max_concurrency,
             );
-            Json(config).into_response()
+            runtime_config_response(config)
         },
         Err(_) => internal_error("Failed to load llm gateway config").into_response(),
     }
@@ -47,7 +69,7 @@ pub(crate) async fn post_llm_gateway_config(
                 config.kiro_auth_refresh_max_concurrency,
                 config.kiro_auth_refresh_per_proxy_max_concurrency,
             );
-            Json(config).into_response()
+            runtime_config_response(config)
         },
         Err(_) => internal_error("Failed to update llm gateway config").into_response(),
     }
@@ -729,5 +751,65 @@ pub(crate) fn normalize_usage_query_base_url(value: &str) -> Result<String, Admi
         Ok(trimmed.to_string())
     } else {
         Err(bad_request("usage_query_base_url is invalid"))
+    }
+}
+
+#[cfg(test)]
+mod runtime_response_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn admin_runtime_response_returns_current_secret_and_disables_caching() {
+        for secret in ["runtime-test-secret", ""] {
+            let config = AdminRuntimeConfig {
+                moderation_fallback_api_key: secret.to_string(),
+                moderation_fallback_api_key_configured: !secret.is_empty(),
+                ..Default::default()
+            };
+            // Ordinary serialization remains redacted outside this admin response.
+            let ordinary = serde_json::to_value(&config).expect("serialize shared config");
+            assert!(ordinary.get("moderation_fallback_api_key").is_none());
+            let response = runtime_config_response(config);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("read admin response");
+            let value: serde_json::Value =
+                serde_json::from_slice(&body).expect("decode admin response");
+            assert_eq!(value["moderation_fallback_api_key"], secret);
+            assert_eq!(value["moderation_fallback_api_key_configured"], !secret.is_empty());
+            assert!(value.get("codex_client_version").is_some());
+            assert!(value.get("config").is_none());
+        }
+    }
+
+    #[test]
+    fn runtime_secret_is_preserved_by_sparse_updates_and_can_be_explicitly_cleared() {
+        let current = AdminRuntimeConfig {
+            moderation_fallback_api_key: "runtime-test-secret".to_string(),
+            moderation_fallback_api_key_configured: true,
+            ..Default::default()
+        };
+        let updated = apply_runtime_config_update(current, UpdateAdminRuntimeConfig {
+            codex_client_version: Some("0.153.0".to_string()),
+            ..Default::default()
+        })
+        .expect("update client version without changing the secret");
+        assert_eq!(updated.moderation_fallback_api_key, "runtime-test-secret");
+        let cleared = apply_runtime_config_update(updated, UpdateAdminRuntimeConfig {
+            moderation_fallback_api_key: Some(String::new()),
+            ..Default::default()
+        })
+        .expect("explicitly clear the secret");
+        assert!(cleared.moderation_fallback_api_key.is_empty());
+        assert!(!cleared.moderation_fallback_api_key_configured);
+    }
+
+    #[test]
+    fn runtime_admin_access_still_rejects_public_requests_without_admin_token() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "ackingliu.top".parse().expect("valid host"));
+        headers.insert("x-forwarded-for", "8.8.8.8".parse().expect("valid public IP"));
+        assert!(ensure_admin_access(&headers).is_err());
     }
 }

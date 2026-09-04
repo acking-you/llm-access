@@ -1,0 +1,103 @@
+.runtime-settings { padding-bottom: 20px; }
+.runtime-heading { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding-block: 8px; }
+.runtime-heading h1 { font-size: 23px; font-weight: 650; letter-spacing: -0.04em; margin: 0 0 6px; }
+.runtime-heading p, .runtime-heading > div:last-child > span { font-size: 12px; color: var(--muted-foreground); margin: 0; }
+.runtime-heading > div:last-child { display: flex; align-items: center; gap: 16px; }
+.runtime-toolbar { align-items: center; display: flex; gap: 20px; border-block: 1px solid var(--border); padding: 15px 0; margin: 22px 0 0; }
+.runtime-search { align-items: center; display: flex; gap: 10px; flex: 1; min-width: 0; color: var(--muted-foreground); }
+.runtime-search input { background: transparent; border: 0; box-shadow: none; min-width: 0; padding: 7px 0; width: 100%; }
+.runtime-dirty-filter { align-items: center; display: flex; flex-shrink: 0; gap: 8px; font-size: 12px; cursor: pointer; }
+.runtime-dirty-filter input { width: 14px; height: 14px; accent-color: var(--primary); }
+.runtime-dirty-filter > span { color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.runtime-workspace { display: grid; grid-template-columns: 176px minmax(0, 1fr); gap: 32px; min-height: 420px; }
+.runtime-nav { align-self: start; position: sticky; top: 18px; padding: 24px 0; display: grid; gap: 5px; }
+.runtime-nav button { background: transparent; border: 0; border-radius: 5px; justify-content: space-between; text-align: left; font-size: 12px; padding: 10px 12px; color: var(--muted-foreground); transition: background 140ms ease, color 140ms ease; }
+.runtime-nav button[aria-current="page"] { color: var(--foreground); background: var(--accent-soft); font-weight: 650; }
+.runtime-nav button > span:last-child { font-size: 11px; font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
+.runtime-nav button > .has-changes::before { content: ""; display: inline-block; border-radius: 50%; width: 5px; height: 5px; background: var(--primary); margin-right: 5px; vertical-align: middle; }
+.runtime-nav p { color: var(--muted-foreground); font-size: 11px; line-height: 1.8; margin: 14px 12px; }
+.runtime-content { min-width: 0; padding: 24px 0 30px 30px; border-left: 1px solid var(--border); }
+.runtime-editor { border: 0; margin: 0; padding: 0; min-width: 0; }
+.runtime-editor:disabled { opacity: 0.6; }
+.runtime-section { animation: runtime-section-in 160ms ease; }
+.runtime-section + .runtime-section { margin-top: 36px; border-top: 1px solid var(--border); padding-top: 28px; }
+.runtime-section > header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 24px; }
+.runtime-section h2 { font-size: 18px; letter-spacing: -0.025em; font-weight: 650; margin: 0 0 5px; }
+.runtime-section > header p, .runtime-section > header > span { color: var(--muted-foreground); font-size: 12px; line-height: 1.6; margin: 0; }
+.runtime-section > header > span { white-space: nowrap; }
+.runtime-subsection + .runtime-subsection { border-top: 1px solid var(--border); margin-top: 28px; padding-top: 24px; }
+.runtime-subsection-title { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.runtime-subsection-title h3 { font-size: 13px; font-weight: 650; margin: 0; }
+.runtime-subsection-title span, .runtime-subsection-title a { color: var(--muted-foreground); font-size: 11px; }
+.runtime-section-note { color: var(--muted-foreground); font-size: 12px; line-height: 1.65; max-width: 72ch; margin: 0 0 18px; }
+.runtime-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 24px; row-gap: 24px; }
+.runtime-field { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.runtime-field-wide { grid-column: 1 / -1; }
+.runtime-field-heading { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.runtime-field-heading label { font-size: 12px; font-weight: 600; cursor: pointer; }
+.runtime-changed { color: var(--primary); font-size: 10px; }
+.runtime-field-key { color: var(--muted-foreground); font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; background: none; padding: 0; }
+.runtime-field-hint { color: var(--muted-foreground); font-size: 11px; line-height: 1.6; margin: 0; }
+.runtime-field > input { margin-top: auto; width: 100%; min-width: 0; }
+.runtime-field input, .runtime-field textarea { transition: border-color 140ms ease, box-shadow 140ms ease; }
+.runtime-field.is-changed > input, .runtime-field.is-changed .runtime-secret > input { border-color: color-mix(in oklch, var(--primary) 45%, var(--border)); }
+.runtime-field.is-invalid > input, .runtime-field.is-invalid > textarea { border-color: var(--destructive); }
+.runtime-field-error { color: var(--destructive); font-size: 11px; }
+.runtime-secret { display: flex; align-items: center; gap: 6px; }
+.runtime-secret > input { flex: 1; min-width: 0; font-family: var(--font-mono, monospace); font-size: 12px; }
+.runtime-secret > button { width: 34px; flex: 0 0 34px; padding-inline: 0; }
+.runtime-switch { align-self: start; border: 0; background: transparent; justify-content: flex-start; font-size: 12px; padding: 6px 0; gap: 9px; }
+.runtime-switch-track { display: flex; width: 30px; height: 18px; background: var(--muted-foreground); border-radius: 12px; padding: 2px; transition: background 140ms ease; }
+.runtime-switch-track > span { width: 14px; height: 14px; background: var(--background); border-radius: 50%; transition: transform 140ms ease; }
+.runtime-switch.is-on .runtime-switch-track { background: var(--primary); }
+.runtime-switch.is-on .runtime-switch-track > span { transform: translateX(12px); }
+.runtime-textarea { width: 100%; min-height: 92px; resize: vertical; font-size: 12px; line-height: 1.65; }
+.runtime-keyword-toggle { margin-top: 3px; gap: 16px; font-size: 12px; }
+.runtime-keyword-toggle > span { font-size: 11px; color: var(--muted-foreground); }
+.runtime-template-toggle { font-size: 12px; gap: 14px; }
+.runtime-template-toggle > span { font-size: 11px; color: var(--muted-foreground); }
+.runtime-template-fields { margin-top: 18px; }
+.runtime-keywords { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 18px; }
+.runtime-keywords label { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.runtime-keywords strong { font-size: 12px; }
+.runtime-keywords label > span { color: var(--muted-foreground); font-size: 11px; line-height: 1.6; }
+.runtime-keywords textarea { margin-top: auto; resize: vertical; min-width: 0; width: 100%; font-size: 12px; line-height: 1.65; }
+.runtime-keywords > p { grid-column: 1 / -1; }
+.runtime-empty { min-height: 280px; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 12px; color: var(--muted-foreground); font-size: 12px; text-align: center; }
+.runtime-empty strong { color: var(--foreground); font-size: 14px; }
+.runtime-savebar { display: flex; align-items: center; gap: 10px; position: sticky; bottom: 0; z-index: 15; border-top: 1px solid var(--border); background: var(--background); padding: 15px 0; transition: border-color 160ms ease; }
+.runtime-savebar.is-dirty { border-top-color: color-mix(in oklch, var(--primary) 50%, var(--border)); }
+.runtime-save-status { margin-right: auto; display: flex; align-items: center; gap: 10px; min-width: 0; }
+.runtime-save-status > svg { flex: 0 0 auto; color: var(--muted-foreground); }
+.runtime-save-status strong { display: block; font-size: 12px; font-weight: 550; }
+.runtime-save-status small { display: block; margin-top: 3px; font-size: 11px; color: var(--muted-foreground); }
+.runtime-status-dot { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: var(--primary); }
+.runtime-notice { display: flex; align-items: center; gap: 6px; color: var(--muted-foreground); font-size: 12px; }
+@keyframes runtime-section-in { from { opacity: 0.5; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
+@media (max-width: 1100px) {
+  .runtime-workspace { grid-template-columns: 146px minmax(0, 1fr); gap: 18px; }
+  .runtime-content { padding-left: 20px; }
+  .runtime-fields { grid-template-columns: minmax(0, 1fr); }
+  .runtime-keywords { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 700px) {
+  .runtime-heading { align-items: start; gap: 12px; }
+  .runtime-heading > div:last-child { align-items: end; flex-direction: column; gap: 7px; }
+  .runtime-heading h1 { font-size: 21px; }
+  .runtime-heading > div:last-child > span { font-size: 10px; white-space: nowrap; }
+  .runtime-toolbar { align-items: stretch; flex-direction: column; gap: 10px; margin-top: 14px; }
+  .runtime-search input { font-size: 12px; }
+  .runtime-workspace { display: block; }
+  .runtime-nav { display: flex; overflow-x: auto; position: static; padding: 12px 0; gap: 4px; scrollbar-width: thin; }
+  .runtime-nav button { flex: 0 0 auto; gap: 10px; padding: 8px 10px; }
+  .runtime-nav p { display: none; }
+  .runtime-content { border-left: 0; border-top: 1px solid var(--border); padding: 20px 0; }
+  .runtime-savebar { flex-wrap: wrap; padding: 12px 0; gap: 8px; }
+  .runtime-save-status { flex-basis: 100%; }
+  .runtime-savebar > button:first-of-type { margin-left: auto; }
+  .runtime-fields { row-gap: 22px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .runtime-section { animation: none; }
+  .runtime-settings *, .runtime-settings *::before { transition: none !important; }
+}

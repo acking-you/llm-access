@@ -1,0 +1,171 @@
+import type { JsonObject, JsonValue } from "./model";
+
+export const KEYWORDS_KEY = "kiro_thinking_guard_keywords";
+export const FALLBACK_SECRET = "moderation_fallback_api_key";
+export const SECTIONS = [
+  { id: "review", title: "审核与 Fallback", description: "审核凭据、拒绝后的转发目标与响应策略" },
+  { id: "codex", title: "Codex", description: "客户端版本、账号选路与用量展示" },
+  { id: "kiro", title: "Kiro", description: "认证刷新、上游超时与上下文处理" },
+  { id: "cache", title: "缓存与快照", description: "Kiro 缓存预算、会话锚点与快照持久化" },
+  { id: "usage", title: "用量与存储", description: "日志写入、归档与分析查询" },
+  { id: "core", title: "基础与调度", description: "请求限制、认证缓存与本地选路预算" },
+] as const;
+export type SectionKey = (typeof SECTIONS)[number]["id"];
+
+export const KEYWORD_CATEGORIES = [
+  { key: "identity_probe", label: "身份探测", description: "询问公开模型名、版本或 ID 时，返回请求模型的公开身份。" },
+  { key: "kiro_environment_probe", label: "Kiro 环境探测", description: "套取隐藏提供商、运行环境或路由时，只返回公开模型身份。" },
+  { key: "prompt_exfiltration", label: "提示词泄露", description: "仅拒绝套取本服务隐藏提示词；普通引用、讨论或第三方指令应放行。" },
+] as const;
+export type KeywordCategory = (typeof KEYWORD_CATEGORIES)[number]["key"];
+
+interface FieldMetadata { label: string; description?: string; min?: number; max?: number }
+const LABELS: Record<string, string> = {
+  auth_cache_ttl_seconds: "认证缓存有效期（秒）",
+  max_request_body_bytes: "请求体上限（bytes）",
+  account_failure_retry_limit: "账号故障重试上限",
+  dispatch_cache_max_bytes: "本地选路缓存预算（bytes）",
+  codex_client_version: "Codex 客户端版本",
+  codex_upstream_error_cooldown_seconds: "上游错误冷却时间（秒）",
+  codex_status_refresh_min_interval_seconds: "状态刷新最短间隔（秒）",
+  codex_status_refresh_max_interval_seconds: "状态刷新最长间隔（秒）",
+  codex_status_account_jitter_max_seconds: "账号刷新最大随机延迟（秒）",
+  codex_weight_free: "Free 账号选路权重",
+  codex_weight_plus: "Plus 账号选路权重",
+  codex_weight_pro5x: "Pro 5x 账号选路权重",
+  codex_weight_pro20x: "Pro 20x 账号选路权重",
+  codex_usage_pre_subtraction_enabled: "启用 Usage 预减",
+  codex_usage_pre_subtraction_tokens: "Usage 预减 Token 数",
+  codex_session_affinity_enabled: "启用会话账号绑定",
+  codex_session_affinity_max_entries: "会话绑定容量（条）",
+  codex_session_affinity_ttl_seconds: "会话绑定有效期（秒）",
+  codex_fallback_affinity_enabled: "启用请求前缀账号绑定",
+  codex_fallback_affinity_ttl_seconds: "请求前缀绑定有效期（秒）",
+  codex_fallback_affinity_prefix_bytes: "请求前缀采样长度（bytes）",
+  codex_fallback_affinity_min_body_bytes: "请求前缀绑定最小请求体（bytes）",
+  kiro_status_refresh_min_interval_seconds: "状态刷新最短间隔（秒）",
+  kiro_status_refresh_max_interval_seconds: "状态刷新最长间隔（秒）",
+  kiro_status_account_jitter_max_seconds: "账号刷新最大随机延迟（秒）",
+  kiro_auth_refresh_max_concurrency: "认证刷新全局并发",
+  kiro_auth_refresh_per_proxy_max_concurrency: "认证刷新单代理并发",
+  kiro_upstream_headers_timeout_ms: "上游响应头超时（ms）",
+  kiro_stream_idle_timeout_ms: "流式 Token 空闲超时（ms）",
+  kiro_context_usage_min_request_tokens: "上下文用量最小请求 Token 数",
+  kiro_compact_trigger_tokens: "上下文压缩触发 Token 数",
+  kiro_cache_kmodels_json: "缓存估算模型系数",
+  kiro_billable_model_multipliers_json: "模型计费倍率",
+  kiro_cache_policy_json: "缓存策略",
+  kiro_prefix_cache_mode: "前缀缓存模式",
+  kiro_prefix_cache_max_tokens: "前缀缓存 Token 预算",
+  kiro_prefix_cache_entry_ttl_seconds: "前缀缓存有效期（秒）",
+  kiro_conversation_anchor_max_entries: "会话锚点容量（条）",
+  kiro_conversation_anchor_ttl_seconds: "会话锚点有效期（秒）",
+  kiro_cache_snapshot_enabled: "启用缓存快照",
+  kiro_cache_snapshot_interval_seconds: "快照写入间隔（秒）",
+  kiro_cache_snapshot_ttl_seconds: "快照有效期（秒）",
+  kiro_cache_snapshot_max_tokens: "快照 Token 上限",
+  kiro_cache_snapshot_max_anchor_entries: "快照锚点上限（条）",
+  kiro_thinking_guard_codex_key_id: "审核使用的 Codex Key ID",
+  kiro_thinking_guard_timeout_ms: "审核超时（ms）",
+  kiro_thinking_guard_keywords: "Thinking Guard 关键词",
+  kiro_thinking_guard_identity_response_zh: "身份响应模板 · 中文",
+  kiro_thinking_guard_identity_response_en: "身份响应模板 · English",
+  kiro_thinking_guard_refusal_response_zh: "拒绝响应模板 · 中文",
+  kiro_thinking_guard_refusal_response_en: "拒绝响应模板 · English",
+  moderation_fallback_base_url: "Fallback 服务地址",
+  moderation_fallback_model: "Fallback 模型",
+  moderation_fallback_api_key: "Fallback API Key",
+  usage_event_flush_batch_size: "用量写入批量（条）",
+  usage_event_flush_interval_seconds: "用量写入间隔（秒）",
+  usage_event_flush_max_buffer_bytes: "用量缓冲上限（bytes）",
+  duckdb_usage_memory_limit_mib: "DuckDB 内存上限（MiB）",
+  duckdb_usage_checkpoint_threshold_mib: "DuckDB 检查点阈值（MiB）",
+  usage_analytics_retention_days: "分析数据保留时间（天）",
+  usage_journal_enabled: "启用用量日志",
+  usage_journal_max_file_bytes: "日志单文件上限（bytes）",
+  usage_journal_max_file_age_ms: "日志单文件最长写入时间（ms）",
+  usage_journal_max_files: "日志文件数量上限",
+  usage_journal_block_target_uncompressed_bytes: "日志块未压缩目标大小（bytes）",
+  usage_journal_block_max_events: "日志块事件上限（条）",
+  usage_journal_fsync_interval_ms: "日志磁盘同步间隔（ms）",
+  usage_journal_zstd_level: "日志 Zstd 压缩级别",
+  usage_journal_consumer_lease_ms: "日志消费者租约（ms）",
+  usage_journal_delete_bad_files: "删除损坏的日志文件",
+  usage_query_bind_addr: "用量查询监听地址",
+  usage_query_base_url: "用量查询服务地址",
+};
+const DETAILS: Record<string, Omit<FieldMetadata, "label">> = {
+  max_request_body_bytes: { description: "超限请求直接返回 400；无 Content-Length 时也限制流式读取大小。", min: 1024, max: 256 * 1024 * 1024 },
+  dispatch_cache_max_bytes: { description: "单进程选路工作集的内存预算；保存后按 LRU 淘汰账号视图与 token。", min: 8 * 1024 * 1024, max: 1024 * 1024 * 1024 },
+  kiro_upstream_headers_timeout_ms: { description: "每次等待上游 HTTP 响应头的时限；同账号重试分别计时。", min: 1000, max: 300000 },
+  kiro_stream_idle_timeout_ms: { description: "等待首个事件或后续 token 的最长静默时间；中途超时不会重放请求。", min: 1000, max: 300000 },
+  kiro_auth_refresh_max_concurrency: { description: "单个 API 进程的实际认证刷新并发上限。", min: 1, max: 256 },
+  kiro_auth_refresh_per_proxy_max_concurrency: { description: "同一代理出口的认证刷新并发上限，减少上游 429。", min: 1, max: 256 },
+  kiro_thinking_guard_codex_key_id: { description: "用于执行审核的 Codex Key ID，与转发使用的 Fallback API Key 不同。" },
+  kiro_thinking_guard_timeout_ms: { description: "从关键词命中到结构化审核完成的最长时间。", min: 1000, max: 120000 },
+  moderation_fallback_base_url: { description: "从 API 服务端访问的 Cursor-compatible origin，仅填写协议、主机与端口。" },
+  moderation_fallback_model: { description: "审核明确拒绝后使用的目标模型；需要被 Fallback 服务支持。" },
+  moderation_fallback_api_key: { description: "目标 Cursor API 服务的密钥，默认显示当前值；留空保存会清除。" },
+  codex_usage_pre_subtraction_enabled: { description: "只调整符合条件请求的客户端 usage 展示，不改变上游提示词和内部真实用量。" },
+  codex_usage_pre_subtraction_tokens: { description: "默认 3560；Usage 日志与账号成本仍使用上游原始 token。", min: 0, max: 1000000 },
+  codex_fallback_affinity_enabled: { description: "没有会话 ID 时，通过请求体前缀保持账号绑定。" },
+  kiro_compact_trigger_tokens: { description: "按本地输入 token 数触发压缩；0 表示关闭。" },
+  kiro_cache_snapshot_max_tokens: { description: "0 表示跟随当前前缀缓存预算。" },
+  kiro_cache_snapshot_max_anchor_entries: { description: "0 表示跟随当前会话锚点预算。" },
+  usage_journal_max_file_age_ms: { description: "达到时限后封存当前文件，供用量 worker 读取；影响查询可见延迟。" },
+  usage_journal_delete_bad_files: { description: "允许移除无法读取的日志文件。启用前确认已保留需要恢复的数据。" },
+};
+export function fieldMetadata(key: string): FieldMetadata {
+  return { label: LABELS[key] ?? key.replaceAll("_", " "), ...DETAILS[key] };
+}
+export function sectionFor(key: string): SectionKey {
+  if (key.startsWith("kiro_thinking_guard_") || key.startsWith("moderation_fallback_")) return "review";
+  if (key.startsWith("codex_")) return "codex";
+  if (["kiro_cache_", "kiro_prefix_cache_", "kiro_conversation_anchor_"].some(prefix => key.startsWith(prefix))) return "cache";
+  if (key.startsWith("kiro_")) return "kiro";
+  if (key.startsWith("usage_") || key.startsWith("duckdb_")) return "usage";
+  return "core";
+}
+export function editableEntries(config: JsonObject): Array<[string, JsonValue]> {
+  return Object.entries(config).filter(([key]) => key !== "moderation_fallback_api_key_configured");
+}
+export function matchesSearch(key: string, query: string): boolean {
+  const metadata = fieldMetadata(key);
+  const section = SECTIONS.find(item => item.id === sectionFor(key))!;
+  const haystack = `${key} ${metadata.label} ${metadata.description ?? ""} ${section.title} ${key === KEYWORDS_KEY ? KEYWORD_CATEGORIES.map(item => item.label).join(" ") : ""}`.toLowerCase();
+  return query.trim().toLowerCase().split(/\s+/).every(word => haystack.includes(word));
+}
+export function keywordLists(value: JsonValue | undefined): Record<KeywordCategory, string[]> {
+  const object = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  return Object.fromEntries(KEYWORD_CATEGORIES.map(({ key }) => [key, Array.isArray(object[key]) ? object[key].filter((item): item is string => typeof item === "string") : []])) as Record<KeywordCategory, string[]>;
+}
+export function settingsPatch(source: JsonObject, draft: JsonObject): JsonObject {
+  return Object.fromEntries(editableEntries(draft).flatMap(([key, value]) => {
+    // Normalize editable keyword lines without dropping unsupported categories.
+    if (key === KEYWORDS_KEY && value && typeof value === "object" && !Array.isArray(value)) {
+      value = Object.fromEntries(Object.entries(value).map(([category, phrases]) => [category, Array.isArray(phrases) ? phrases.map(phrase => typeof phrase === "string" ? phrase.trim() : phrase).filter(phrase => phrase !== "") : phrases]));
+    }
+    return JSON.stringify(source[key]) === JSON.stringify(value) ? [] : [[key, value]];
+  }));
+}
+export function fieldError(key: string, value: JsonValue, original: JsonValue | undefined): string | null {
+  if (typeof original === "number") {
+    if (typeof value !== "number" || !Number.isSafeInteger(value)) return "请输入有效的整数。";
+    const { min, max } = fieldMetadata(key);
+    if (min !== undefined && value < min) return `不能小于 ${min.toLocaleString()}。`;
+    if (max !== undefined && value > max) return `不能大于 ${max.toLocaleString()}。`;
+  }
+  if (key.endsWith("_json") && typeof value === "string") {
+    try { const parsed = JSON.parse(value); if (!parsed || typeof parsed !== "object") return "请输入 JSON 对象或数组。"; }
+    catch { return "JSON 格式无效，请检查引号和括号。"; }
+  }
+  if (key === KEYWORDS_KEY) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return "关键词配置必须是分类对象。";
+    if (Object.keys(value).some(key => !KEYWORD_CATEGORIES.some(category => category.key === key))) return "存在不支持的关键词分类。";
+    if (Object.values(value).some(phrases => !Array.isArray(phrases) || phrases.some(phrase => typeof phrase !== "string"))) return "每个分类必须是字符串数组。";
+    const phrases = Object.values(keywordLists(value)).flat();
+    if (phrases.length < 1 || phrases.length > 512) return "关键词总数必须在 1–512 条之间。";
+    if (phrases.some(phrase => [...phrase].length < 2 || [...phrase].length > 128)) return "每条关键词必须包含 2–128 个字符。";
+  }
+  return null;
+}

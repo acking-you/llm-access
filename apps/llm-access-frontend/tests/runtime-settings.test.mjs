@@ -1,0 +1,54 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { editableEntries, FALLBACK_SECRET, fieldError, fieldMetadata, KEYWORDS_KEY, matchesSearch, sectionFor, SECTIONS, settingsPatch } from "../src/console/runtime-settings.ts";
+
+test("all editable fields have one group, including unknown future fields", () => {
+  const config = { [FALLBACK_SECRET]: "fixture-key", moderation_fallback_api_key_configured: true, future_setting: 3 };
+  assert.deepEqual(editableEntries(config).map(([key]) => key), [FALLBACK_SECRET, "future_setting"]);
+  for (const key of [FALLBACK_SECRET, "kiro_thinking_guard_refusal_response_en", "codex_client_version", "kiro_stream_idle_timeout_ms", "kiro_cache_snapshot_enabled", "usage_query_base_url", "future_setting"]) {
+    assert.equal(SECTIONS.filter(section => section.id === sectionFor(key)).length, 1);
+  }
+  assert.equal(sectionFor("kiro_thinking_guard_refusal_response_en"), "review");
+  assert.equal(sectionFor("kiro_cache_snapshot_enabled"), "cache");
+});
+
+test("search supports Chinese, field keys, and multiple case-insensitive words", () => {
+  assert.equal(matchesSearch(FALLBACK_SECRET, "API key"), true);
+  assert.equal(matchesSearch("kiro_stream_idle_timeout_ms", "kiro timeout"), true);
+  assert.equal(matchesSearch(KEYWORDS_KEY, "提示词泄露"), true);
+  assert.equal(matchesSearch("codex_client_version", "流式"), false);
+  assert.equal(fieldMetadata(FALLBACK_SECRET).label, "Fallback API Key");
+});
+
+test("unrelated sparse edits do not resubmit secrets or read-only status flags", () => {
+  const source = { [FALLBACK_SECRET]: "fixture-key", moderation_fallback_api_key_configured: true, codex_client_version: "0.153.0" };
+  assert.deepEqual(settingsPatch(source, source), {});
+  assert.deepEqual(settingsPatch(source, { ...source, codex_client_version: "0.154.0" }), { codex_client_version: "0.154.0" });
+  assert.deepEqual(settingsPatch(source, { ...source, [FALLBACK_SECRET]: "" }), { [FALLBACK_SECRET]: "" });
+  assert.deepEqual(settingsPatch(source, { ...source, [FALLBACK_SECRET]: "new-fixture-key" }), { [FALLBACK_SECRET]: "new-fixture-key" });
+});
+
+test("keyword normalization removes blank lines without hiding unsupported data", () => {
+  const source = { [KEYWORDS_KEY]: { identity_probe: ["模型身份"], kiro_environment_probe: [], prompt_exfiltration: [] } };
+  const draft = { [KEYWORDS_KEY]: { ...source[KEYWORDS_KEY], identity_probe: [" 模型身份 ", "", "   ", "模型名称"] } };
+  const value = settingsPatch(source, draft)[KEYWORDS_KEY];
+  assert.deepEqual(value.identity_probe, ["模型身份", "模型名称"]);
+  assert.equal(fieldError(KEYWORDS_KEY, value, source[KEYWORDS_KEY]), null);
+  assert.ok(fieldError(KEYWORDS_KEY, { ...value, unknown: ["保留数据"] }, source[KEYWORDS_KEY]));
+  assert.ok(fieldError(KEYWORDS_KEY, { identity_probe: [42] }, source[KEYWORDS_KEY]));
+  assert.ok(fieldError(KEYWORDS_KEY, { identity_probe: ["a"] }, source[KEYWORDS_KEY]));
+  assert.ok(fieldError(KEYWORDS_KEY, { identity_probe: [] }, source[KEYWORDS_KEY]));
+});
+
+test("invalid numbers remain errors instead of silently becoming zero", () => {
+  const key = "kiro_stream_idle_timeout_ms";
+  for (const value of ["", "abc", Number.NaN, Infinity, 1.5, 999, 300001]) assert.ok(fieldError(key, value, 90000));
+  assert.equal(fieldError(key, 1000, 90000), null);
+  assert.equal(fieldError(key, 300000, 90000), null);
+  assert.equal(fieldError("codex_usage_pre_subtraction_tokens", 0, 3560), null);
+});
+
+test("malformed JSON is rejected and structured JSON is accepted", () => {
+  assert.ok(fieldError("kiro_cache_policy_json", "{bad", "{}"));
+  assert.equal(fieldError("kiro_cache_policy_json", '{"mode":"formula"}', "{}"), null);
+});
