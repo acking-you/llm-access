@@ -29,6 +29,12 @@ use llm_access_codex::request::{
 use llm_access_core::{
     provider::{ProtocolFamily, ProviderType},
     store::AuthenticatedKey,
+    usage::{
+        ModerationFallbackTrace, MODERATION_FALLBACK_CURSOR_USAGE_HEADER,
+        MODERATION_FALLBACK_HOP_HEADER, MODERATION_FALLBACK_INVOCATION_HEADER,
+        MODERATION_FALLBACK_REVIEW_HEADER, MODERATION_FALLBACK_SOURCE_KEY_HEADER,
+        MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER, MODERATION_FALLBACK_SOURCE_USAGE_HEADER,
+    },
 };
 use llm_access_cursor_protocol::{
     provider::{
@@ -40,6 +46,7 @@ use llm_access_cursor_protocol::{
 use llm_access_support::provider_auth::{
     presented_secret, ProviderAccessRequirement, ProviderAuthError,
 };
+use sha2::{Digest, Sha256};
 
 use crate::{account_pool::SharedCursorAccountPool, error::CursorGatewayError, AppState};
 
@@ -73,6 +80,9 @@ async fn shared_policy_gate(
     let Some(secret) = presented_secret(request.headers(), true) else {
         return auth_error(ProviderAuthError::MissingSecret).into_response();
     };
+    let trusted_fallback = state
+        .moderation_fallback_key_digest
+        .is_some_and(|expected| expected == secret_digest(secret));
     let key = match state
         .dispatch
         .authenticate(secret, cursor_access_requirement())
@@ -93,6 +103,7 @@ async fn shared_policy_gate(
     let pool = match SharedCursorAccountPool::load(
         key.clone(),
         Arc::clone(&state.dispatch),
+        Arc::clone(&state.credential_refresher),
         Arc::clone(&state.request_limiter),
         Arc::clone(&state.rpm_limiter),
     ) {
@@ -123,7 +134,14 @@ async fn shared_policy_gate(
     let key_admit_ms = elapsed_ms(key_admit_started_at);
     phase_ms.insert("key_limit_admit".to_string(), key_admit_ms);
     let key_lease: Arc<dyn CursorRequestLease> = Arc::new(key_permit);
+    let moderation_fallback = trusted_fallback
+        .then(|| moderation_fallback_trace(request.headers()))
+        .flatten();
     let request_metadata = ManagedRequestMetadata {
+        usage_event_id: moderation_fallback
+            .as_ref()
+            .map(|trace| trace.cursor_usage_event_id.clone()),
+        moderation_fallback: moderation_fallback.clone(),
         request_url: resolve_request_url_from_headers(request.headers(), request.uri()),
         client_ip: extract_client_ip_from_headers(request.headers()),
         request_headers_json: serialize_headers_json(request.headers()),
@@ -138,7 +156,8 @@ async fn shared_policy_gate(
             ..llm_access_core::usage::UsageTiming::default()
         },
         phase_ms,
-        full_request_logging_enabled: key.codex_full_request_logging_enabled,
+        full_request_logging_enabled: key.codex_full_request_logging_enabled
+            || moderation_fallback.is_some(),
         ..ManagedRequestMetadata::default()
     };
     let context = ManagedCursorContext::new(
@@ -160,6 +179,51 @@ async fn shared_policy_gate(
     };
     request.extensions_mut().insert(context.clone());
     attach_context(next.run(request).await, context)
+}
+
+fn secret_digest(secret: &str) -> [u8; 32] {
+    Sha256::digest(secret.as_bytes()).into()
+}
+
+fn moderation_fallback_trace(headers: &HeaderMap) -> Option<ModerationFallbackTrace> {
+    if header_text(headers, MODERATION_FALLBACK_HOP_HEADER)? != "1" {
+        return None;
+    }
+    let invocation_id = bounded_trace_header(headers, MODERATION_FALLBACK_INVOCATION_HEADER)?;
+    let source_usage_event_id =
+        bounded_trace_header(headers, MODERATION_FALLBACK_SOURCE_USAGE_HEADER)?;
+    let cursor_usage_event_id =
+        bounded_trace_header(headers, MODERATION_FALLBACK_CURSOR_USAGE_HEADER)?;
+    let review_id = bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER)?;
+    let source_key_id = bounded_trace_header(headers, MODERATION_FALLBACK_SOURCE_KEY_HEADER)?;
+    let source_provider =
+        bounded_trace_header(headers, MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER)?;
+    if !matches!(source_provider.as_str(), "codex" | "kiro") {
+        return None;
+    }
+    Some(ModerationFallbackTrace {
+        invocation_id,
+        source_usage_event_id,
+        cursor_usage_event_id,
+        review_id,
+        source_key_id,
+        source_provider,
+    })
+}
+
+fn bounded_trace_header(headers: &HeaderMap, name: &'static str) -> Option<String> {
+    let value = header_text(headers, name)?;
+    (value.len() <= 256 && value.chars().all(|character| character.is_ascii_graphic()))
+        .then(|| value.to_string())
+}
+
+fn header_text<'a>(headers: &'a HeaderMap, name: &'static str) -> Option<&'a str> {
+    headers
+        .get(name)?
+        .to_str()
+        .ok()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
 }
 
 async fn refresh_after_admin_mutation(
@@ -422,10 +486,19 @@ impl HttpBody for ContextBody {
 
 #[cfg(test)]
 mod tests {
-    use llm_access_core::store::AuthenticatedKey;
+    use axum::http::{HeaderMap, HeaderValue};
+    use llm_access_core::{
+        store::AuthenticatedKey,
+        usage::{
+            MODERATION_FALLBACK_CURSOR_USAGE_HEADER, MODERATION_FALLBACK_HOP_HEADER,
+            MODERATION_FALLBACK_INVOCATION_HEADER, MODERATION_FALLBACK_REVIEW_HEADER,
+            MODERATION_FALLBACK_SOURCE_KEY_HEADER, MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER,
+            MODERATION_FALLBACK_SOURCE_USAGE_HEADER,
+        },
+    };
     use llm_access_support::provider_auth::validate_provider_key;
 
-    use super::{cursor_access_requirement, last_user_message_content};
+    use super::{cursor_access_requirement, last_user_message_content, moderation_fallback_trace};
 
     #[test]
     fn rejects_non_cursor_keys() {
@@ -460,5 +533,26 @@ mod tests {
             "input": [{"role": "user", "content": [{"type": "input_text", "text": "search"}]}]
         });
         assert_eq!(last_user_message_content(&responses).as_deref(), Some("search"));
+    }
+
+    #[test]
+    fn fallback_trace_requires_every_internal_header() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            (MODERATION_FALLBACK_HOP_HEADER, "1"),
+            (MODERATION_FALLBACK_INVOCATION_HEADER, "invocation-1"),
+            (MODERATION_FALLBACK_SOURCE_USAGE_HEADER, "llm-usage-source"),
+            (MODERATION_FALLBACK_CURSOR_USAGE_HEADER, "llm-usage-cursor"),
+            (MODERATION_FALLBACK_REVIEW_HEADER, "review-1"),
+            (MODERATION_FALLBACK_SOURCE_KEY_HEADER, "source-key"),
+            (MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER, "codex"),
+        ] {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+
+        let trace = moderation_fallback_trace(&headers).expect("complete trace");
+        assert_eq!(trace.cursor_usage_event_id, "llm-usage-cursor");
+        headers.remove(MODERATION_FALLBACK_REVIEW_HEADER);
+        assert!(moderation_fallback_trace(&headers).is_none());
     }
 }

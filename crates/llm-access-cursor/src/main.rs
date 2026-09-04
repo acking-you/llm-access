@@ -17,13 +17,13 @@ use llm_access_core::{
     },
 };
 use llm_access_cursor::{
-    AppState,
     config::{Cli, Command, ServeConfig},
     dispatch_snapshot::{CursorDispatchCache, CursorDispatchSource, MIN_REFRESH_INTERVAL},
-    journal_bridge,
+    journal_bridge, AppState,
 };
 use llm_access_cursor_protocol::monitor::MonitorHandle;
 use llm_access_store::postgres::PostgresControlRepository;
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -61,6 +61,10 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         .get_admin_runtime_config()
         .await
         .context("load shared runtime configuration")?;
+    let moderation_fallback_key_digest =
+        (!runtime_config.moderation_fallback_api_key.trim().is_empty()).then(|| {
+            Sha256::digest(runtime_config.moderation_fallback_api_key.trim().as_bytes()).into()
+        });
 
     let moderation_store: Arc<dyn AdminModerationStore> = repository.clone();
     let moderation = ModerationGate::new(moderation_store);
@@ -109,11 +113,6 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     let refresh_interval =
         Duration::from_secs(config.refresh_interval_seconds).max(MIN_REFRESH_INTERVAL);
     let account_store = repository.clone() as Arc<dyn AdminCursorAccountStore>;
-    tokio::spawn(run_account_snapshot_refresh_loop(
-        Arc::clone(&account_store),
-        Arc::clone(&dispatch),
-        refresh_interval,
-    ));
 
     let admin = llm_access::CursorAdminState::new(
         repository.clone() as Arc<dyn AdminConfigStore>,
@@ -122,12 +121,21 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         repository.clone() as Arc<dyn AdminAccountUsageStore>,
         repository.clone() as Arc<dyn AdminCursorAccountStore>,
     );
+    let credential_refresher = admin.credential_refresher();
+    tokio::spawn(run_account_snapshot_refresh_loop(
+        Arc::clone(&account_store),
+        Arc::clone(&credential_refresher),
+        Arc::clone(&dispatch),
+        refresh_interval,
+    ));
     let state = AppState {
         admin,
         dispatch,
+        credential_refresher,
         request_limiter: Arc::new(RequestLimiter::default()),
         rpm_limiter: Arc::new(RpmLimiter::default()),
         moderation,
+        moderation_fallback_key_digest,
         monitor,
     };
     let listener = TcpListener::bind(config.bind)
@@ -146,21 +154,24 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
 
 async fn run_account_snapshot_refresh_loop(
     accounts: Arc<dyn AdminCursorAccountStore>,
+    credential_refresher: Arc<llm_access::cursor_credential_refresh::CursorCredentialRefresher>,
     dispatch: Arc<CursorDispatchCache>,
     interval: Duration,
 ) {
     loop {
         tokio::time::sleep(interval).await;
-        let report =
-            match llm_access::cursor_snapshot_refresh::refresh_active_accounts(accounts.as_ref())
-                .await
-            {
-                Ok(report) => report,
-                Err(error) => {
-                    tracing::warn!(%error, "failed to list accounts for Cursor snapshot refresh");
-                    continue;
-                },
-            };
+        let report = match llm_access::cursor_snapshot_refresh::refresh_active_accounts(
+            accounts.as_ref(),
+            credential_refresher.as_ref(),
+        )
+        .await
+        {
+            Ok(report) => report,
+            Err(error) => {
+                tracing::warn!(%error, "failed to list accounts for Cursor snapshot refresh");
+                continue;
+            },
+        };
         match dispatch.refresh_now().await {
             Ok(stats) => tracing::info!(
                 attempted_accounts = report.attempted,

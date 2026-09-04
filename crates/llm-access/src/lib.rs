@@ -11,6 +11,8 @@ mod codex_reset_credit;
 mod codex_status;
 /// Command-line and environment configuration.
 pub mod config;
+/// Account-scoped Cursor and Grok OAuth refresh coordination.
+pub mod cursor_credential_refresh;
 /// Low-frequency Cursor and Grok account metadata snapshots.
 pub mod cursor_snapshot_refresh;
 mod email;
@@ -130,6 +132,7 @@ pub struct CursorAdminState {
     admin_account_group_store: Arc<dyn AdminAccountGroupStore>,
     admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
     admin_cursor_account_store: Arc<dyn AdminCursorAccountStore>,
+    cursor_credential_refresher: Arc<cursor_credential_refresh::CursorCredentialRefresher>,
 }
 
 impl CursorAdminState {
@@ -141,13 +144,24 @@ impl CursorAdminState {
         admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
         admin_cursor_account_store: Arc<dyn AdminCursorAccountStore>,
     ) -> Self {
+        let cursor_credential_refresher = cursor_credential_refresh::CursorCredentialRefresher::new(
+            Arc::clone(&admin_cursor_account_store),
+        );
         Self {
             admin_config_store,
             admin_key_store,
             admin_account_group_store,
             admin_account_usage_store,
             admin_cursor_account_store,
+            cursor_credential_refresher,
         }
+    }
+
+    /// Share the account-scoped refresh coordinator with the Cursor data plane.
+    pub fn credential_refresher(
+        &self,
+    ) -> Arc<cursor_credential_refresh::CursorCredentialRefresher> {
+        Arc::clone(&self.cursor_credential_refresher)
     }
 }
 

@@ -392,6 +392,7 @@ async fn create_account(
     {
         Ok(account) => match crate::cursor_snapshot_refresh::refresh_account(
             state.admin_cursor_account_store.as_ref(),
+            state.cursor_credential_refresher.as_ref(),
             &account.name,
         )
         .await
@@ -452,6 +453,7 @@ async fn patch_account(
         Ok(Some(account)) if refresh_upstream => {
             match crate::cursor_snapshot_refresh::refresh_account(
                 state.admin_cursor_account_store.as_ref(),
+                state.cursor_credential_refresher.as_ref(),
                 &name,
             )
             .await
@@ -541,6 +543,7 @@ async fn refresh_account_upstream(
     }
     match crate::cursor_snapshot_refresh::refresh_account(
         state.admin_cursor_account_store.as_ref(),
+        state.cursor_credential_refresher.as_ref(),
         &name,
     )
     .await

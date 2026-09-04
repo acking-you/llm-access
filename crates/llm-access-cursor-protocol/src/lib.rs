@@ -4,6 +4,7 @@ pub mod account_snapshot;
 pub mod anthropic;
 pub mod config;
 pub mod logging;
+pub mod managed_auth;
 pub mod monitor;
 pub mod openai;
 pub mod paths;

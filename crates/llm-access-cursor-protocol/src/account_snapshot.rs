@@ -5,7 +5,7 @@
 //! last-good result so account list rendering never performs an upstream N+1
 //! request and transient failures do not erase useful state.
 
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 use anyhow::{Context, anyhow};
 use llm_access_core::store::{
@@ -16,6 +16,29 @@ use llm_access_core::store::{
 use serde_json::{Value, json};
 
 const CURSOR_CONNECT_USER_AGENT: &str = "connect-es/1.6.1";
+
+#[derive(Debug)]
+struct SnapshotUpstreamStatus {
+    provider: &'static str,
+    status: u16,
+}
+
+impl fmt::Display for SnapshotUpstreamStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} upstream returned HTTP {}", self.provider, self.status)
+    }
+}
+
+impl std::error::Error for SnapshotUpstreamStatus {}
+
+/// Whether a metadata snapshot failed because its bearer was rejected.
+pub fn is_snapshot_authentication_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<SnapshotUpstreamStatus>()
+            .is_some_and(|status| status.status == 401)
+    })
+}
 
 /// Snapshot together with identity fields promoted onto the account row for
 /// search and compact inventory rendering.
@@ -268,7 +291,11 @@ async fn post_connect_json(
         .context("send Cursor Connect request")?;
     let status = response.status();
     if !status.is_success() {
-        return Err(anyhow!("Cursor upstream returned HTTP {}", status.as_u16()));
+        return Err(SnapshotUpstreamStatus {
+            provider: "Cursor",
+            status: status.as_u16(),
+        }
+        .into());
     }
     response
         .json::<Value>()
@@ -300,7 +327,11 @@ async fn get_grok(
     let response = request.send().await.context("send Grok account request")?;
     let status = response.status();
     if !status.is_success() {
-        return Err(anyhow!("Grok upstream returned HTTP {}", status.as_u16()));
+        return Err(SnapshotUpstreamStatus {
+            provider: "Grok",
+            status: status.as_u16(),
+        }
+        .into());
     }
     response
         .json::<Value>()
@@ -474,6 +505,22 @@ fn value_f64(value: &Value, field: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_authentication_error_is_structured_through_context() {
+        let error = anyhow::Error::new(SnapshotUpstreamStatus {
+            provider: "Grok",
+            status: 401,
+        })
+        .context("fetch Grok identity");
+        assert!(is_snapshot_authentication_error(&error));
+
+        let forbidden = anyhow::Error::new(SnapshotUpstreamStatus {
+            provider: "Grok",
+            status: 403,
+        });
+        assert!(!is_snapshot_authentication_error(&forbidden));
+    }
 
     #[test]
     fn cursor_snapshot_parses_exact_provider_billed_costs() {

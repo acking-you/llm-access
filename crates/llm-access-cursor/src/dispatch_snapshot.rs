@@ -197,6 +197,13 @@ impl CursorDispatchCache {
             .rcu(|current| snapshot_with_usage_delta(current, key_id, billable_tokens));
     }
 
+    /// Publish one rotated account credential into every local route
+    /// atomically.
+    pub fn replace_account_auth_json(&self, account_name: &str, auth_json: &str) {
+        self.snapshot
+            .rcu(|current| snapshot_with_account_auth_json(current, account_name, auth_json));
+    }
+
     /// Return a credential-free diagnostic summary.
     pub fn stats(&self) -> CursorDispatchSnapshotStats {
         let snapshot = self.snapshot.load();
@@ -237,6 +244,46 @@ fn snapshot_with_usage_delta(
             *entry = Arc::clone(&next_entry);
         }
     }
+    Arc::new(replacement)
+}
+
+fn snapshot_with_account_auth_json(
+    current: &Arc<DispatchSnapshot>,
+    account_name: &str,
+    auth_json: &str,
+) -> Arc<DispatchSnapshot> {
+    let mut replacement = (**current).clone();
+    let mut by_key_id = HashMap::with_capacity(current.by_key_id.len());
+    for (key_id, entry) in &current.by_key_id {
+        if !entry
+            .routes
+            .iter()
+            .any(|route| route.account_name == account_name)
+        {
+            by_key_id.insert(key_id.clone(), Arc::clone(entry));
+            continue;
+        }
+        let mut next_entry = (**entry).clone();
+        let mut routes = next_entry.routes.to_vec();
+        for route in routes
+            .iter_mut()
+            .filter(|route| route.account_name == account_name)
+        {
+            route.auth_json = auth_json.to_string();
+        }
+        next_entry.routes = routes.into();
+        by_key_id.insert(key_id.clone(), Arc::new(next_entry));
+    }
+    replacement.by_hash = current
+        .by_hash
+        .iter()
+        .filter_map(|(key_hash, entry)| {
+            by_key_id
+                .get(&entry.key.key_id)
+                .map(|replacement| (key_hash.clone(), Arc::clone(replacement)))
+        })
+        .collect();
+    replacement.by_key_id = by_key_id;
     Arc::new(replacement)
 }
 
@@ -364,5 +411,38 @@ mod tests {
             authenticate_snapshot(&updated, "secret", requirement()),
             Err(ProviderAuthError::QuotaExhausted { .. })
         ));
+    }
+
+    #[test]
+    fn rotated_account_auth_updates_every_key_route() {
+        let mut original = snapshot("secret", "active", 20);
+        let entry = original.by_key_id.get_mut("key-1").expect("entry");
+        let mut replacement = (**entry).clone();
+        replacement.routes = vec![ProviderCursorRoute {
+            account_name: "grok-a".into(),
+            upstream_provider: CursorUpstream::Grok,
+            account_group_id_at_event: None,
+            route_strategy_at_event: llm_access_core::provider::RouteStrategy::Auto,
+            auth_json: r#"{"access":"old"}"#.into(),
+            moderation_enabled: false,
+            request_max_concurrency: None,
+            request_min_start_interval_ms: None,
+            account_request_max_concurrency: None,
+            account_request_min_start_interval_ms: None,
+            account_request_rpm_limit: 30,
+            proxy: None,
+        }]
+        .into();
+        let replacement = Arc::new(replacement);
+        original
+            .by_key_id
+            .insert("key-1".into(), Arc::clone(&replacement));
+        original.by_hash.insert(sha256_hex(b"secret"), replacement);
+
+        let updated =
+            snapshot_with_account_auth_json(&Arc::new(original), "grok-a", r#"{"access":"new"}"#);
+
+        assert_eq!(updated.by_key_id["key-1"].routes[0].auth_json, r#"{"access":"new"}"#);
+        assert!(Arc::ptr_eq(&updated.by_key_id["key-1"], &updated.by_hash[&sha256_hex(b"secret")]));
     }
 }

@@ -118,6 +118,9 @@ struct ActiveRequest {
     pub response_body: Option<Vec<u8>>,
     /// Whether response capture exceeded its bounded in-memory limit.
     pub response_body_truncated: bool,
+    /// Exact provider-specific usage object captured before protocol
+    /// adaptation.
+    pub provider_usage_details: Option<serde_json::Value>,
     /// Incomplete downstream line retained for SSE event-name parsing.
     pub response_event_line_buffer: Vec<u8>,
     /// Whether the current SSE line exceeded the event-name parser bound.
@@ -190,6 +193,9 @@ pub struct CompletedRequest {
     pub response_body: Option<String>,
     /// Whether full response capture was disabled after exceeding the limit.
     pub response_body_truncated: bool,
+    /// Exact provider-specific usage object captured before protocol
+    /// adaptation.
+    pub provider_usage_details: Option<serde_json::Value>,
     /// Last named downstream SSE event or one-shot response type.
     pub final_event_type: Option<String>,
 }
@@ -211,6 +217,9 @@ pub struct OpenAiResponsesUsageTracker {
     format: Option<ResponsesUsageWireFormat>,
     json_buffer: Vec<u8>,
     sse_decoder: SseDecoder,
+    usage_samples: Vec<serde_json::Value>,
+    usage_samples_bytes: usize,
+    usage_samples_truncated: bool,
     disabled: bool,
 }
 
@@ -247,6 +256,7 @@ impl OpenAiResponsesUsageTracker {
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(&self.json_buffer) else {
             return (None, None, None);
         };
+        self.record_usage_sample(value.get("type").and_then(serde_json::Value::as_str), &value);
         usage_breakdown_from_openai_responses_json(&value)
     }
 
@@ -260,12 +270,55 @@ impl OpenAiResponsesUsageTracker {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.data) else {
                 continue;
             };
+            self.record_usage_sample(
+                event
+                    .event
+                    .as_deref()
+                    .or_else(|| value.get("type").and_then(serde_json::Value::as_str)),
+                &value,
+            );
             let usage = usage_breakdown_from_openai_responses_json(&value);
             latest.0 = usage.0.or(latest.0);
             latest.1 = usage.1.or(latest.1);
             latest.2 = usage.2.or(latest.2);
         }
         latest
+    }
+
+    fn record_usage_sample(&mut self, event_type: Option<&str>, value: &serde_json::Value) {
+        let Some(usage) = usage_value(value) else {
+            return;
+        };
+        let sample = serde_json::json!({
+            "event_type": event_type,
+            "usage": usage,
+        });
+        if self.usage_samples.last() == Some(&sample) {
+            return;
+        }
+        let usage_bytes = serde_json::to_vec(usage).map_or(usize::MAX, |bytes| bytes.len());
+        if self.usage_samples.len() == 64
+            || self.usage_samples_bytes.saturating_add(usage_bytes) > MAX_RESPONSES_USAGE_JSON_BYTES
+        {
+            self.usage_samples_truncated = true;
+            return;
+        }
+        self.usage_samples_bytes = self.usage_samples_bytes.saturating_add(usage_bytes);
+        self.usage_samples.push(sample);
+    }
+
+    /// Return every complete provider usage object seen so far.
+    pub fn provider_usage_details(&self) -> Option<serde_json::Value> {
+        (!self.usage_samples.is_empty()).then(|| {
+            serde_json::json!({
+                "wire_format": match self.format {
+                    Some(ResponsesUsageWireFormat::Json) => "json",
+                    Some(ResponsesUsageWireFormat::Sse) | None => "sse",
+                },
+                "samples": self.usage_samples,
+                "truncated": self.usage_samples_truncated,
+            })
+        })
     }
 }
 
@@ -333,6 +386,7 @@ impl MonitorHandle {
                 error: None,
                 response_body: None,
                 response_body_truncated: false,
+                provider_usage_details: None,
                 response_event_line_buffer: Vec::new(),
                 response_event_line_overflow: false,
                 final_event_type: None,
@@ -523,6 +577,18 @@ impl MonitorHandle {
                 }
             }
             record_response_event_lines(request, bytes);
+        });
+    }
+
+    /// Preserve the latest complete provider usage body before any public
+    /// protocol translation drops provider-specific cost or tool fields.
+    pub fn provider_usage_details_updated(
+        &self,
+        request_id: impl AsRef<str>,
+        details: serde_json::Value,
+    ) {
+        self.update_active(request_id.as_ref(), |request| {
+            request.provider_usage_details = Some(details);
         });
     }
 
@@ -810,6 +876,7 @@ impl MonitorHandle {
                 error: error.or(active.error),
                 response_body,
                 response_body_truncated: active.response_body_truncated,
+                provider_usage_details: active.provider_usage_details,
                 final_event_type,
             };
             let _ = store.completion_tx.send(completed);
@@ -967,6 +1034,84 @@ pub fn usage_breakdown_from_openai_responses_json(
     (uncached_input, cached_input, output)
 }
 
+/// Preserve every provider usage object from a JSON response or SSE stream.
+///
+/// Normalized token columns remain convenient for rollups, while this bounded
+/// object retains provider-specific fields such as reasoning, hosted tools,
+/// source counts, and cost ticks for exact request-level reconciliation.
+pub fn provider_usage_details(bytes: &[u8]) -> Option<serde_json::Value> {
+    if bytes.len() <= MAX_RESPONSES_USAGE_JSON_BYTES
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes)
+    {
+        let usage = usage_value(&value)?.clone();
+        return Some(serde_json::json!({
+            "wire_format": "json",
+            "samples": [{
+                "event_type": value.get("type").and_then(serde_json::Value::as_str),
+                "usage": usage,
+            }],
+            "truncated": false,
+        }));
+    }
+
+    const MAX_USAGE_SAMPLES: usize = 64;
+    let mut decoder = SseDecoder::new(MAX_RESPONSES_USAGE_JSON_BYTES);
+    let mut events = decoder.push(bytes).ok()?;
+    if let Ok(Some(event)) = decoder.finish_event() {
+        events.push(event);
+    }
+    let mut samples = Vec::new();
+    let mut sample_bytes = 0_usize;
+    let mut truncated = false;
+    for event in events {
+        if event.data.trim() == "[DONE]" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.data) else {
+            continue;
+        };
+        let Some(usage) = usage_value(&value) else {
+            continue;
+        };
+        let sample = serde_json::json!({
+            "event_type": event.event.as_deref().or_else(|| {
+                value.get("type").and_then(serde_json::Value::as_str)
+            }),
+            "usage": usage,
+        });
+        if samples.last() == Some(&sample) {
+            continue;
+        }
+        let usage_bytes = serde_json::to_vec(usage).map_or(usize::MAX, |bytes| bytes.len());
+        if samples.len() == MAX_USAGE_SAMPLES
+            || sample_bytes.saturating_add(usage_bytes) > MAX_RESPONSES_USAGE_JSON_BYTES
+        {
+            truncated = true;
+            continue;
+        }
+        sample_bytes = sample_bytes.saturating_add(usage_bytes);
+        samples.push(sample);
+    }
+    (!samples.is_empty()).then(|| {
+        serde_json::json!({
+            "wire_format": "sse",
+            "samples": samples,
+            "truncated": truncated,
+        })
+    })
+}
+
+fn usage_value(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    value
+        .pointer("/response/usage")
+        .or_else(|| value.pointer("/message/usage"))
+        .or_else(|| value.get("usage"))
+        .or_else(|| {
+            (value.get("input_tokens").is_some() || value.get("output_tokens").is_some())
+                .then_some(value)
+        })
+}
+
 /// Parse the legacy input/output view of final Anthropic SSE usage fields.
 pub fn usage_from_anthropic_sse(bytes: &[u8]) -> (Option<u64>, Option<u64>) {
     let (input_tokens, _, _, output_tokens) = usage_breakdown_from_anthropic_sse(bytes);
@@ -988,6 +1133,28 @@ mod tests {
         assert_eq!(completed.request_id, "req");
         assert_eq!(completed.input_tokens, Some(12));
         assert!(completions.try_recv().is_err());
+    }
+
+    #[test]
+    fn provider_usage_details_preserve_extended_responses_fields() {
+        let details = provider_usage_details(
+            concat!(
+                "event: response.completed\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{",
+                "\"input_tokens\":12,\"output_tokens\":5,",
+                "\"output_tokens_details\":{\"reasoning_tokens\":4},",
+                "\"server_side_tool_usage_details\":{\"web_search_calls\":1},",
+                "\"cost_in_usd_ticks\":99,\"num_sources_used\":3}}}\n\n"
+            )
+            .as_bytes(),
+        )
+        .expect("provider usage details");
+
+        let usage = &details["samples"][0]["usage"];
+        assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], 4);
+        assert_eq!(usage["server_side_tool_usage_details"]["web_search_calls"], 1);
+        assert_eq!(usage["cost_in_usd_ticks"], 99);
+        assert_eq!(usage["num_sources_used"], 3);
     }
 
     #[test]
@@ -1015,9 +1182,17 @@ mod tests {
             (None, None, None)
         );
         assert_eq!(
-            tracker.push(b"pleted\",\"response\":{\"usage\":{\"input_tokens\":34,\"input_tokens_details\":{\"cached_tokens\":21},\"output_tokens\":8}}}\n\n"),
+            tracker.push(b"pleted\",\"response\":{\"usage\":{\"input_tokens\":34,\"input_tokens_details\":{\"cached_tokens\":21},\"output_tokens\":8,\"server_side_tool_usage_details\":{\"web_search_calls\":1},\"cost_in_usd_ticks\":55}}}\n\n"),
             (Some(13), Some(21), Some(8))
         );
+        let details = tracker
+            .provider_usage_details()
+            .expect("provider usage details");
+        assert_eq!(
+            details["samples"][0]["usage"]["server_side_tool_usage_details"]["web_search_calls"],
+            1
+        );
+        assert_eq!(details["samples"][0]["usage"]["cost_in_usd_ticks"], 55);
     }
 
     #[test]

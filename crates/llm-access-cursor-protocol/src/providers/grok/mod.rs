@@ -30,7 +30,7 @@ use crate::{
         error::json_error,
         schema::{CountTokensResponse, MessagesRequest},
     },
-    monitor::{MonitorHandle, OpenAiResponsesUsageTracker},
+    monitor::{MonitorHandle, OpenAiResponsesUsageTracker, provider_usage_details},
     provider::{CursorAccountPoolError, CursorAccountSelection, Provider, RequestContext},
     registry::GROK_MODELS,
 };
@@ -291,6 +291,11 @@ impl Provider for GrokProvider {
                     return map_error(error);
                 },
             };
+            if let Some(monitor) = ctx.monitor.as_ref()
+                && let Some(details) = provider_usage_details(&upstream_bytes)
+            {
+                monitor.provider_usage_details_updated(&ctx.req_id, details);
+            }
             match accumulate_response(
                 &upstream_bytes,
                 &format!("msg_{}", uuid::Uuid::new_v4().simple()),
@@ -467,6 +472,9 @@ fn passthrough_stream(
                     let (input_tokens, cache_read_tokens, output_tokens) =
                         usage_tracker.push(&chunk);
                     if let Some(monitor) = monitor.as_ref() {
+                        if let Some(details) = usage_tracker.provider_usage_details() {
+                            monitor.provider_usage_details_updated(req_id.as_str(), details);
+                        }
                         monitor.stream_progress_with_cache(
                             req_id.as_str(),
                             chunk.len() as u64,
@@ -532,6 +540,7 @@ where
         decoder: SseDecoder::default(),
         reducer: translate::reducer::Reducer::default(),
         translator: StreamTranslator::new(message_id, model),
+        provider_usage: OpenAiResponsesUsageTracker::default(),
         terminal: false,
         error_sent: false,
         monitor,
@@ -560,6 +569,7 @@ struct GrokStreamState<S> {
     decoder: SseDecoder,
     reducer: translate::reducer::Reducer,
     translator: StreamTranslator,
+    provider_usage: OpenAiResponsesUsageTracker,
     terminal: bool,
     error_sent: bool,
     monitor: Option<MonitorHandle>,
@@ -614,6 +624,12 @@ where
             self.chunks = self.chunks.saturating_add(1);
             if let Some(monitor) = self.monitor.as_ref() {
                 monitor.stream_progress(&self.req_id, chunk.len() as u64, 1, None, None);
+            }
+            self.provider_usage.push(&chunk);
+            if let Some(monitor) = self.monitor.as_ref()
+                && let Some(details) = self.provider_usage.provider_usage_details()
+            {
+                monitor.provider_usage_details_updated(&self.req_id, details);
             }
             let events = match self.decoder.push(&chunk) {
                 Ok(events) => events,
@@ -812,7 +828,7 @@ mod tests {
         monitor.provider_selected("req_1", "grok", "grok-4.5", None);
 
         let upstream = futures_util::stream::iter(vec![Ok(Bytes::from_static(
-            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.output_text.done\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":4},\"output_tokens\":3}}}\n\n",
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.output_text.done\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":4},\"output_tokens\":3,\"output_tokens_details\":{\"reasoning_tokens\":2},\"server_side_tool_usage_details\":{\"web_search_calls\":1},\"cost_in_usd_ticks\":42}}}\n\n",
         ))]);
         let response = stream_body(
             upstream,
@@ -829,6 +845,19 @@ mod tests {
         assert_eq!(request.output_tokens, Some(3));
         assert!(request.streamed_bytes > 0);
         assert!(request.stream_chunks > 0);
+        let provider_usage = request
+            .provider_usage_details
+            .expect("raw provider usage details");
+        assert_eq!(
+            provider_usage["samples"][0]["usage"]["output_tokens_details"]["reasoning_tokens"],
+            2
+        );
+        assert_eq!(
+            provider_usage["samples"][0]["usage"]["server_side_tool_usage_details"]
+                ["web_search_calls"],
+            1
+        );
+        assert_eq!(provider_usage["samples"][0]["usage"]["cost_in_usd_ticks"], 42);
     }
 
     #[tokio::test]

@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{config, provider::CursorCredential};
 
+const REFRESH_SKEW_MS: u64 = 60 * 1_000;
+
 /// Credential shape consumed by the Cursor request implementation.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CursorAuth {
@@ -58,6 +60,13 @@ impl CursorAuth {
             proxy: credential.proxy,
         }
     }
+}
+
+/// Whether a managed Cursor credential should be refreshed before dispatch.
+pub fn cursor_credential_needs_refresh(credential: &CursorCredential) -> bool {
+    credential
+        .expires_at_ms
+        .is_some_and(|expires| expires <= now_ms().saturating_add(REFRESH_SKEW_MS))
 }
 
 /// Refresh one shared-control-plane credential through Cursor's auth API.
@@ -174,6 +183,14 @@ fn token_expiry_ms(token: &str) -> Option<u64> {
         .get("exp")?
         .as_u64()
         .map(|seconds| seconds.saturating_mul(1_000))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
 }
 
 fn claim_string(claims: Option<&serde_json::Value>, name: &str) -> Option<String> {

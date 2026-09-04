@@ -197,8 +197,40 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
     timing.latency_ms.get_or_insert(latency_ms);
     timing.stream_finish_ms.get_or_insert(latency_ms);
 
+    let mut routing_diagnostics = serde_json::json!({
+        "protocol": "cursor-agent-run",
+        "session_id": request.session_id,
+        "client_type": request.client_type,
+        "effort": request.effort,
+        "transport": request.provider,
+        "stream_chunks": request.stream_chunks,
+        "status": request.status.label(),
+        "timing_phases_ms": request.request_metadata.phase_ms,
+        "cache_read_tokens": request.cache_read_tokens,
+        "cache_write_tokens": request.cache_write_tokens,
+        "response_body_truncated": request.response_body_truncated,
+    });
+    if let Some(trace) = request.request_metadata.moderation_fallback.as_ref() {
+        routing_diagnostics["special_request_type"] =
+            serde_json::Value::String("moderation_fallback_provider".into());
+        routing_diagnostics["moderation_fallback"] =
+            serde_json::to_value(trace).unwrap_or(serde_json::Value::Null);
+        routing_diagnostics["billing_scope"] = serde_json::Value::String("provider_cost".into());
+    }
+    if let Some(provider_usage) = request.provider_usage_details.clone().or_else(|| {
+        request.response_body.as_deref().and_then(|body| {
+            llm_access_cursor_protocol::monitor::provider_usage_details(body.as_bytes())
+        })
+    }) {
+        routing_diagnostics["provider_usage_body"] = provider_usage;
+    }
+
     Some(UsageEvent {
-        event_id: request.request_id.clone(),
+        event_id: request
+            .request_metadata
+            .usage_event_id
+            .clone()
+            .unwrap_or_else(|| request.request_id.clone()),
         created_at_ms: request
             .finished_at
             .duration_since(UNIX_EPOCH)
@@ -240,22 +272,7 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         client_request_body_json: request.request_metadata.client_request_body_json.clone(),
         upstream_request_body_json: request.request_metadata.upstream_request_body_json.clone(),
         full_request_json: request.request_metadata.full_request_json.clone(),
-        routing_diagnostics_json: Some(
-            serde_json::json!({
-                "protocol": "cursor-agent-run",
-                "session_id": request.session_id,
-                "client_type": request.client_type,
-                "effort": request.effort,
-                "transport": request.provider,
-                "stream_chunks": request.stream_chunks,
-                "status": request.status.label(),
-                "timing_phases_ms": request.request_metadata.phase_ms,
-                "cache_read_tokens": request.cache_read_tokens,
-                "cache_write_tokens": request.cache_write_tokens,
-                "response_body_truncated": request.response_body_truncated,
-            })
-            .to_string(),
-        ),
+        routing_diagnostics_json: Some(routing_diagnostics.to_string()),
         error_message: request.error.clone(),
         response_body: request.response_body.clone(),
         timing,
@@ -273,6 +290,7 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
 mod tests {
     use std::time::{Duration, SystemTime};
 
+    use llm_access_core::usage::ModerationFallbackTrace;
     use llm_access_cursor_protocol::{
         monitor::{CompletedRequest, EndpointKind, RequestStatus},
         provider::ManagedRequestMetadata,
@@ -328,6 +346,7 @@ mod tests {
             error: None,
             response_body: Some(r#"{"type":"message"}"#.into()),
             response_body_truncated: false,
+            provider_usage_details: None,
             final_event_type: Some("message_stop".into()),
         })
         .expect("shared key metadata");
@@ -366,6 +385,55 @@ mod tests {
         assert!(event_from_completed(&request).is_none());
     }
 
+    #[test]
+    fn fallback_completion_uses_predetermined_event_id_and_exact_provider_usage() {
+        let mut request = completed_request();
+        request.request_metadata.usage_event_id = Some("llm-usage-cursor".into());
+        request.request_metadata.moderation_fallback = Some(ModerationFallbackTrace {
+            invocation_id: "invocation-1".into(),
+            source_usage_event_id: "llm-usage-source".into(),
+            cursor_usage_event_id: "llm-usage-cursor".into(),
+            review_id: "review-1".into(),
+            source_key_id: "codex-key".into(),
+            source_provider: "codex".into(),
+        });
+        request.provider_usage_details = Some(serde_json::json!({
+            "wire_format": "sse",
+            "samples": [{
+                "event_type": "response.completed",
+                "usage": {
+                    "input_tokens": 12,
+                    "output_tokens": 3,
+                    "server_side_tool_usage_details": {"web_search_calls": 1},
+                    "cost_in_usd_ticks": 77
+                }
+            }],
+            "truncated": false
+        }));
+
+        let event = event_from_completed(&request).expect("fallback event");
+        assert_eq!(event.event_id, "llm-usage-cursor");
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("routing diagnostics"),
+        )
+        .expect("diagnostics json");
+        assert_eq!(diagnostics["special_request_type"], "moderation_fallback_provider");
+        assert_eq!(diagnostics["billing_scope"], "provider_cost");
+        assert_eq!(diagnostics["moderation_fallback"]["source_usage_event_id"], "llm-usage-source");
+        assert_eq!(
+            diagnostics["provider_usage_body"]["samples"][0]["usage"]
+                ["server_side_tool_usage_details"]["web_search_calls"],
+            1
+        );
+        assert_eq!(
+            diagnostics["provider_usage_body"]["samples"][0]["usage"]["cost_in_usd_ticks"],
+            77
+        );
+    }
+
     fn completed_request() -> CompletedRequest {
         let now = SystemTime::now();
         CompletedRequest {
@@ -398,6 +466,7 @@ mod tests {
             error: None,
             response_body: None,
             response_body_truncated: false,
+            provider_usage_details: None,
             final_event_type: None,
         }
     }

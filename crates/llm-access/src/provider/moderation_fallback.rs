@@ -22,8 +22,14 @@ use llm_access_codex::{
 use llm_access_core::{
     provider::{ProtocolFamily, ProviderType},
     store::{AdminRuntimeConfig, AuthenticatedKey, ControlStore},
-    usage::UsageEvent,
+    usage::{
+        ModerationFallbackTrace, UsageEvent, MODERATION_FALLBACK_CURSOR_USAGE_HEADER,
+        MODERATION_FALLBACK_HOP_HEADER, MODERATION_FALLBACK_INVOCATION_HEADER,
+        MODERATION_FALLBACK_REVIEW_HEADER, MODERATION_FALLBACK_SOURCE_KEY_HEADER,
+        MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER, MODERATION_FALLBACK_SOURCE_USAGE_HEADER,
+    },
 };
+use llm_access_support::sse::SseDecoder;
 use serde_json::{json, Value};
 
 use super::{
@@ -39,9 +45,9 @@ use super::{
     LimitPermit, ProviderUsageMetadata,
 };
 
-pub(super) const MODERATION_FALLBACK_HOP_HEADER: &str = "x-llm-access-moderation-fallback";
 const FALLBACK_ACCOUNT_LABEL: &str = "moderation-fallback/cursor";
 const MAX_FALLBACK_RESPONSE_BYTES: usize = super::MAX_PROVIDER_PROXY_BODY_BYTES;
+const MAX_FALLBACK_USAGE_DETAIL_BYTES: usize = 8 * 1024 * 1024;
 const FALLBACK_HEADERS_TIMEOUT: Duration = Duration::from_secs(30);
 
 static FALLBACK_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
@@ -112,7 +118,19 @@ pub(super) fn is_moderation_fallback_hop(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value.trim() == "1")
 }
 
+fn new_moderation_fallback_trace(input: &ModerationFallbackInput) -> ModerationFallbackTrace {
+    ModerationFallbackTrace {
+        invocation_id: uuid::Uuid::new_v4().to_string(),
+        source_usage_event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
+        cursor_usage_event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
+        review_id: input.review_id.clone(),
+        source_key_id: input.key.key_id.clone(),
+        source_provider: input.provider_type.as_storage_str().to_string(),
+    }
+}
+
 pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackInput) -> Response {
+    let trace = new_moderation_fallback_trace(&input);
     let protocol_family = resolved_protocol_family(input.provider_type, &input.endpoint);
     let api_key = input.config.api_key.trim();
     if api_key.is_empty() {
@@ -122,6 +140,7 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
             StatusCode::SERVICE_UNAVAILABLE,
             "moderation fallback API key is not configured",
             "moderation_fallback_not_configured",
+            &trace,
         )
         .await;
     }
@@ -136,6 +155,7 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
                 StatusCode::BAD_REQUEST,
                 message,
                 "moderation_fallback_invalid_request",
+                &trace,
             )
             .await;
         },
@@ -153,6 +173,7 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
                 StatusCode::INTERNAL_SERVER_ERROR,
                 message,
                 "moderation_fallback_invalid_config",
+                &trace,
             )
             .await;
         },
@@ -166,6 +187,7 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
         input.review_diagnostics.as_deref(),
         &upstream_url,
         &target_model,
+        &trace,
     );
 
     let mut request = FALLBACK_CLIENT
@@ -174,6 +196,12 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
         .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
         .header("x-api-key", api_key)
         .header(MODERATION_FALLBACK_HOP_HEADER, "1")
+        .header(MODERATION_FALLBACK_INVOCATION_HEADER, &trace.invocation_id)
+        .header(MODERATION_FALLBACK_SOURCE_USAGE_HEADER, &trace.source_usage_event_id)
+        .header(MODERATION_FALLBACK_CURSOR_USAGE_HEADER, &trace.cursor_usage_event_id)
+        .header(MODERATION_FALLBACK_REVIEW_HEADER, &trace.review_id)
+        .header(MODERATION_FALLBACK_SOURCE_KEY_HEADER, &trace.source_key_id)
+        .header(MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER, &trace.source_provider)
         .header(header::CONTENT_TYPE, "application/json")
         .body(upstream_body.clone());
     if protocol_family == ProtocolFamily::Anthropic
@@ -197,6 +225,7 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
                 StatusCode::BAD_GATEWAY,
                 &message,
                 "moderation_fallback_transport",
+                &trace,
             )
             .await;
         },
@@ -211,6 +240,7 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
                 StatusCode::GATEWAY_TIMEOUT,
                 &message,
                 "moderation_fallback_headers_timeout",
+                &trace,
             )
             .await;
         },
@@ -220,15 +250,14 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
     let status = response.status();
     let response_headers = response.headers().clone();
     if is_event_stream(&response_headers) {
-        return streaming_response(
-            response,
-            response_headers,
+        return streaming_response(response, response_headers, ModerationFallbackStreamingInput {
             status,
             protocol_family,
             input,
             upstream_body,
             target_model,
-        );
+            trace,
+        });
     }
 
     let response_body = match read_limited_body(response).await {
@@ -240,6 +269,7 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
                 StatusCode::BAD_GATEWAY,
                 &message,
                 "moderation_fallback_body",
+                &trace,
             )
             .await;
         },
@@ -255,6 +285,15 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
                     .capture_error_class("moderation_fallback_response_adaptation");
                 input.usage_meta.mark_post_headers_body();
                 input.usage_meta.mark_stream_finish();
+                capture_response_body(
+                    &mut input.usage_meta,
+                    &String::from_utf8_lossy(&response_body),
+                );
+                merge_fallback_usage_diagnostics(
+                    &mut input.usage_meta,
+                    llm_access_cursor_protocol::monitor::provider_usage_details(&response_body),
+                    false,
+                );
                 record_fallback_usage(
                     &input,
                     protocol_family,
@@ -262,6 +301,7 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
                     usage,
                     &upstream_body,
                     &target_model,
+                    &trace,
                 )
                 .await;
                 return fallback_error_response(
@@ -278,14 +318,27 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
     input.usage_meta.mark_post_headers_body();
     input.usage_meta.mark_stream_finish();
     capture_response_body(&mut input.usage_meta, &String::from_utf8_lossy(&downstream_body));
+    merge_fallback_usage_diagnostics(
+        &mut input.usage_meta,
+        llm_access_cursor_protocol::monitor::provider_usage_details(&response_body),
+        false,
+    );
     if !status.is_success() {
         capture_error_bytes(&mut input.usage_meta, &response_body);
         input
             .usage_meta
             .capture_error_class("moderation_fallback_upstream");
     }
-    record_fallback_usage(&input, protocol_family, status, usage, &upstream_body, &target_model)
-        .await;
+    record_fallback_usage(
+        &input,
+        protocol_family,
+        status,
+        usage,
+        &upstream_body,
+        &target_model,
+        &trace,
+    )
+    .await;
     build_downstream_response(status, &response_headers, Body::from(downstream_body))
 }
 
@@ -307,38 +360,49 @@ fn adapt_completed_response(
     }
 }
 
+struct ModerationFallbackStreamingInput {
+    status: StatusCode,
+    protocol_family: ProtocolFamily,
+    input: ModerationFallbackInput,
+    upstream_body: Bytes,
+    target_model: String,
+    trace: ModerationFallbackTrace,
+}
+
 fn streaming_response(
     response: reqwest::Response,
     response_headers: HeaderMap,
-    status: StatusCode,
-    protocol_family: ProtocolFamily,
-    mut input: ModerationFallbackInput,
-    upstream_body: Bytes,
-    target_model: String,
+    mut streaming: ModerationFallbackStreamingInput,
 ) -> Response {
     match std::mem::replace(
-        &mut input.response_adapter,
+        &mut streaming.input.response_adapter,
         ModerationFallbackResponseAdapter::Passthrough,
     ) {
         ModerationFallbackResponseAdapter::Passthrough => passthrough_streaming_response(
             response,
             response_headers,
-            status,
-            protocol_family,
-            input,
-            upstream_body,
-            target_model,
+            streaming.protocol_family,
+            ModerationFallbackStreamGuard::new(
+                streaming.input,
+                streaming.status,
+                streaming.upstream_body,
+                streaming.target_model,
+                streaming.trace,
+            ),
         ),
         ModerationFallbackResponseAdapter::ResponsesToChat {
             tool_name_restore_map,
         } => chat_streaming_response(
             response,
             response_headers,
-            status,
-            input,
-            upstream_body,
-            target_model,
             tool_name_restore_map,
+            ModerationFallbackStreamGuard::new(
+                streaming.input,
+                streaming.status,
+                streaming.upstream_body,
+                streaming.target_model,
+                streaming.trace,
+            ),
         ),
     }
 }
@@ -346,72 +410,52 @@ fn streaming_response(
 fn passthrough_streaming_response(
     response: reqwest::Response,
     response_headers: HeaderMap,
-    status: StatusCode,
     protocol_family: ProtocolFamily,
-    input: ModerationFallbackInput,
-    upstream_body: Bytes,
-    target_model: String,
+    mut guard: ModerationFallbackStreamGuard,
 ) -> Response {
+    let status = guard.status;
     let mut upstream_stream = response.bytes_stream();
     let body = stream! {
-        let _permit = input.permit;
-        let mut usage_meta = input.usage_meta;
         let mut observer = FallbackSseObserver::new(protocol_family);
         while let Some(chunk) = upstream_stream.next().await {
             match chunk {
                 Ok(chunk) => {
                     observer.observe_chunk(&chunk);
-                    usage_meta.observe_stream_write(chunk.len(), observer.last_event_type());
+                    guard.observe_downstream_chunk(&chunk, observer.last_event_type());
+                    guard.update_observer(&observer);
                     yield Ok::<Bytes, io::Error>(chunk);
                 },
                 Err(error) => {
                     let message = format!("moderation fallback stream failed: {error}");
-                    capture_error_message(&mut usage_meta, &message);
-                    usage_meta.capture_error_class("moderation_fallback_stream");
-                    usage_meta.mark_stream_internal_incomplete();
-                    let record_input = ModerationFallbackUsageRecord {
-                        key: &input.key,
-                        provider_type: input.provider_type,
-                        endpoint: &input.endpoint,
-                        original_model: input.original_model.as_deref(),
-                        target_model: &target_model,
-                        status: StatusCode::BAD_GATEWAY,
-                        usage: NormalizedFallbackUsage::missing(),
-                        meta: &usage_meta,
-                        upstream_body: &upstream_body,
-                    };
-                    persist_fallback_usage(input.control_store.as_ref(), record_input).await;
+                    observer.finish();
+                    guard.update_observer(&observer);
+                    guard.mark_internal_failure(
+                        &message,
+                        "moderation_fallback_stream",
+                    );
+                    guard.finish(StatusCode::BAD_GATEWAY).await;
                     yield Err(io::Error::other(message));
                     return;
                 },
             }
         }
         observer.finish();
-        usage_meta.mark_post_headers_body();
+        guard.update_observer(&observer);
+        guard.usage_meta.mark_post_headers_body();
         if observer.completed_cleanly() {
-            usage_meta.mark_stream_completed_cleanly();
+            guard.mark_completed_cleanly();
         } else {
-            capture_error_message(&mut usage_meta, "moderation fallback stream closed before a terminal event");
-            usage_meta.capture_error_class("moderation_fallback_stream");
-            usage_meta.mark_stream_internal_incomplete();
+            guard.mark_internal_failure(
+                "moderation fallback stream closed before a terminal event",
+                "moderation_fallback_stream",
+            );
         }
         let effective_status = if observer.completed_cleanly() {
             status
         } else {
             StatusCode::BAD_GATEWAY
         };
-        let record_input = ModerationFallbackUsageRecord {
-            key: &input.key,
-            provider_type: input.provider_type,
-            endpoint: &input.endpoint,
-            original_model: input.original_model.as_deref(),
-            target_model: &target_model,
-            status: effective_status,
-            usage: observer.usage(),
-            meta: &usage_meta,
-            upstream_body: &upstream_body,
-        };
-        persist_fallback_usage(input.control_store.as_ref(), record_input).await;
+        guard.finish(effective_status).await;
     };
     build_downstream_response(status, &response_headers, Body::from_stream(body))
 }
@@ -419,16 +463,12 @@ fn passthrough_streaming_response(
 fn chat_streaming_response(
     response: reqwest::Response,
     mut response_headers: HeaderMap,
-    status: StatusCode,
-    input: ModerationFallbackInput,
-    upstream_body: Bytes,
-    target_model: String,
     tool_name_restore_map: BTreeMap<String, String>,
+    mut guard: ModerationFallbackStreamGuard,
 ) -> Response {
+    let status = guard.status;
     let mut upstream_events = response.bytes_stream().eventsource();
     let body = stream! {
-        let _permit = input.permit;
-        let mut usage_meta = input.usage_meta;
         let mut observer = FallbackSseObserver::new(ProtocolFamily::OpenAi);
         let mut chat_metadata = ChatStreamMetadata::default();
         while let Some(event) = upstream_events.next().await {
@@ -443,67 +483,204 @@ fn chat_streaming_response(
                         None,
                     ) {
                         let chunk = encode_json_sse_chunk(&chunk);
-                        usage_meta.observe_stream_write(chunk.len(), observer.last_event_type());
+                        guard.observe_downstream_chunk(&chunk, observer.last_event_type());
+                        guard.update_observer(&observer);
                         yield Ok::<Bytes, io::Error>(chunk);
                     }
                 },
                 Err(error) => {
                     let message = format!("moderation fallback stream adaptation failed: {error}");
-                    capture_error_message(&mut usage_meta, &message);
-                    usage_meta.capture_error_class("moderation_fallback_response_adaptation");
-                    usage_meta.mark_stream_internal_incomplete();
-                    let record_input = ModerationFallbackUsageRecord {
-                        key: &input.key,
-                        provider_type: input.provider_type,
-                        endpoint: &input.endpoint,
-                        original_model: input.original_model.as_deref(),
-                        target_model: &target_model,
-                        status: StatusCode::BAD_GATEWAY,
-                        usage: observer.usage(),
-                        meta: &usage_meta,
-                        upstream_body: &upstream_body,
-                    };
-                    persist_fallback_usage(input.control_store.as_ref(), record_input).await;
+                    observer.finish();
+                    guard.update_observer(&observer);
+                    guard.mark_internal_failure(
+                        &message,
+                        "moderation_fallback_response_adaptation",
+                    );
+                    guard.finish(StatusCode::BAD_GATEWAY).await;
                     yield Err(io::Error::other(message));
                     return;
                 },
             }
         }
-        usage_meta.mark_post_headers_body();
+        observer.finish();
+        guard.update_observer(&observer);
+        guard.usage_meta.mark_post_headers_body();
         if observer.completed_cleanly() {
             let done = Bytes::from_static(b"data: [DONE]\n\n");
-            usage_meta.observe_stream_write(done.len(), Some("done"));
+            guard.observe_downstream_chunk(&done, Some("done"));
+            guard.mark_completed_cleanly();
             yield Ok::<Bytes, io::Error>(done);
-            usage_meta.mark_stream_completed_cleanly();
         } else {
-            capture_error_message(
-                &mut usage_meta,
+            guard.mark_internal_failure(
                 "moderation fallback stream closed before a terminal event",
+                "moderation_fallback_stream",
             );
-            usage_meta.capture_error_class("moderation_fallback_stream");
-            usage_meta.mark_stream_internal_incomplete();
         }
         let effective_status = if observer.completed_cleanly() {
             status
         } else {
             StatusCode::BAD_GATEWAY
         };
-        let record_input = ModerationFallbackUsageRecord {
-            key: &input.key,
-            provider_type: input.provider_type,
-            endpoint: &input.endpoint,
-            original_model: input.original_model.as_deref(),
-            target_model: &target_model,
-            status: effective_status,
-            usage: observer.usage(),
-            meta: &usage_meta,
-            upstream_body: &upstream_body,
-        };
-        persist_fallback_usage(input.control_store.as_ref(), record_input).await;
+        guard.finish(effective_status).await;
     };
     response_headers
         .insert(header::CONTENT_TYPE, header::HeaderValue::from_static("text/event-stream"));
     build_downstream_response(status, &response_headers, Body::from_stream(body))
+}
+
+#[derive(Clone, Default)]
+struct FallbackResponseCapture {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl FallbackResponseCapture {
+    fn push(&mut self, chunk: &[u8]) {
+        let remaining = MAX_FALLBACK_RESPONSE_BYTES.saturating_sub(self.bytes.len());
+        if chunk.len() > remaining {
+            self.truncated = true;
+        }
+        self.bytes
+            .extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
+}
+
+struct ModerationFallbackStreamGuard {
+    control_store: Arc<dyn ControlStore>,
+    key: AuthenticatedKey,
+    provider_type: ProviderType,
+    endpoint: String,
+    original_model: Option<String>,
+    target_model: String,
+    status: StatusCode,
+    usage: NormalizedFallbackUsage,
+    usage_details: Option<Value>,
+    usage_meta: ProviderUsageMetadata,
+    upstream_body: Bytes,
+    response_capture: FallbackResponseCapture,
+    trace: ModerationFallbackTrace,
+    internal_failure: bool,
+    terminal_observed: bool,
+    record_committed: bool,
+    _permit: LimitPermit,
+}
+
+impl ModerationFallbackStreamGuard {
+    fn new(
+        input: ModerationFallbackInput,
+        status: StatusCode,
+        upstream_body: Bytes,
+        target_model: String,
+        trace: ModerationFallbackTrace,
+    ) -> Self {
+        Self {
+            control_store: input.control_store,
+            key: input.key,
+            provider_type: input.provider_type,
+            endpoint: input.endpoint,
+            original_model: input.original_model,
+            target_model,
+            status,
+            usage: NormalizedFallbackUsage::missing(),
+            usage_details: None,
+            usage_meta: input.usage_meta,
+            upstream_body,
+            response_capture: FallbackResponseCapture::default(),
+            trace,
+            internal_failure: false,
+            terminal_observed: false,
+            record_committed: false,
+            _permit: input.permit,
+        }
+    }
+
+    fn observe_downstream_chunk(&mut self, chunk: &Bytes, event_type: Option<&str>) {
+        self.response_capture.push(chunk);
+        self.usage_meta
+            .observe_stream_write(chunk.len(), event_type);
+    }
+
+    fn update_observer(&mut self, observer: &FallbackSseObserver) {
+        self.usage = observer.usage();
+        self.usage_details = observer.provider_usage_details();
+    }
+
+    fn mark_internal_failure(&mut self, message: &str, error_class: &str) {
+        capture_error_message(&mut self.usage_meta, message);
+        self.usage_meta.capture_error_class(error_class);
+        self.usage_meta.mark_stream_internal_incomplete();
+        self.internal_failure = true;
+    }
+
+    fn mark_completed_cleanly(&mut self) {
+        self.usage_meta.mark_stream_completed_cleanly();
+        self.terminal_observed = true;
+    }
+
+    fn finalize_diagnostics(&mut self) {
+        if !self.response_capture.bytes.is_empty() {
+            capture_response_body(
+                &mut self.usage_meta,
+                &String::from_utf8_lossy(&self.response_capture.bytes),
+            );
+        }
+        merge_fallback_usage_diagnostics(
+            &mut self.usage_meta,
+            self.usage_details.clone(),
+            self.response_capture.truncated,
+        );
+    }
+
+    fn usage_event(&self) -> UsageEvent {
+        build_fallback_usage_event(ModerationFallbackUsageRecord {
+            key: &self.key,
+            provider_type: self.provider_type,
+            endpoint: &self.endpoint,
+            original_model: self.original_model.as_deref(),
+            target_model: &self.target_model,
+            status: self.status,
+            usage: self.usage,
+            meta: &self.usage_meta,
+            upstream_body: &self.upstream_body,
+            trace: &self.trace,
+        })
+    }
+
+    async fn finish(mut self, status: StatusCode) {
+        self.status = status;
+        self.finalize_diagnostics();
+        let event = self.usage_event();
+        persist_fallback_usage_event(
+            self.control_store.as_ref(),
+            event,
+            &self.key.key_id,
+            &self.endpoint,
+        )
+        .await;
+        self.record_committed = true;
+    }
+}
+
+impl Drop for ModerationFallbackStreamGuard {
+    fn drop(&mut self) {
+        if self.record_committed {
+            return;
+        }
+        if self.internal_failure {
+            self.usage_meta.mark_stream_internal_incomplete();
+        } else if !self.terminal_observed {
+            self.usage_meta.mark_downstream_disconnect();
+        }
+        self.finalize_diagnostics();
+        let event = self.usage_event();
+        let control_store = self.control_store.clone();
+        let key_id = self.key.key_id.clone();
+        let endpoint = self.endpoint.clone();
+        tokio::spawn(async move {
+            persist_fallback_usage_event(control_store.as_ref(), event, &key_id, &endpoint).await;
+        });
+        self.record_committed = true;
+    }
 }
 
 async fn fallback_preflight_failure(
@@ -512,6 +689,7 @@ async fn fallback_preflight_failure(
     status: StatusCode,
     message: &str,
     error_class: &str,
+    trace: &ModerationFallbackTrace,
 ) -> Response {
     capture_client_request_body_json(&mut input.usage_meta, &input.client_body);
     capture_error_message(&mut input.usage_meta, message);
@@ -523,6 +701,7 @@ async fn fallback_preflight_failure(
         input.review_diagnostics.as_deref(),
         &input.config.base_url,
         input.config.model.trim(),
+        trace,
     );
     record_fallback_usage(
         input,
@@ -531,6 +710,7 @@ async fn fallback_preflight_failure(
         NormalizedFallbackUsage::missing(),
         &Bytes::new(),
         input.config.model.trim(),
+        trace,
     )
     .await;
     fallback_error_response(protocol_family, &input.endpoint, status, message)
@@ -542,6 +722,7 @@ fn merge_fallback_diagnostics(
     review_diagnostics: Option<&str>,
     upstream_url: &str,
     target_model: &str,
+    trace: &ModerationFallbackTrace,
 ) {
     if let Some(diagnostics) = review_diagnostics {
         merge_routing_diagnostics_json(meta, diagnostics);
@@ -549,15 +730,41 @@ fn merge_fallback_diagnostics(
     merge_routing_diagnostics_json(
         meta,
         &json!({
+            "special_request_type": "moderation_fallback",
+            "billing_scope": "source_key_fallback",
             "moderation_fallback": {
                 "attempted": true,
                 "review_id": review_id,
                 "target_origin": redact_url_to_origin(upstream_url),
                 "target_model": target_model,
+                "trace": trace,
             }
         })
         .to_string(),
     );
+}
+
+fn merge_fallback_usage_diagnostics(
+    meta: &mut ProviderUsageMetadata,
+    provider_usage_body: Option<Value>,
+    response_body_truncated: bool,
+) {
+    let mut diagnostics = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    let mut fallback = diagnostics
+        .remove("moderation_fallback")
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(provider_usage_body) = provider_usage_body {
+        fallback.insert("provider_usage_body".to_string(), provider_usage_body);
+    }
+    fallback.insert("response_body_truncated".to_string(), Value::Bool(response_body_truncated));
+    diagnostics.insert("moderation_fallback".to_string(), Value::Object(fallback));
+    meta.routing_diagnostics_json = Some(Value::Object(diagnostics).to_string());
 }
 
 fn resolved_protocol_family(provider_type: ProviderType, endpoint: &str) -> ProtocolFamily {
@@ -641,6 +848,12 @@ fn should_forward_request_header(name: &HeaderName) -> bool {
             | "upgrade"
             | "x-api-key"
             | MODERATION_FALLBACK_HOP_HEADER
+            | MODERATION_FALLBACK_INVOCATION_HEADER
+            | MODERATION_FALLBACK_SOURCE_USAGE_HEADER
+            | MODERATION_FALLBACK_CURSOR_USAGE_HEADER
+            | MODERATION_FALLBACK_REVIEW_HEADER
+            | MODERATION_FALLBACK_SOURCE_KEY_HEADER
+            | MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER
     )
 }
 
@@ -775,6 +988,7 @@ struct ModerationFallbackUsageRecord<'a> {
     usage: NormalizedFallbackUsage,
     meta: &'a ProviderUsageMetadata,
     upstream_body: &'a Bytes,
+    trace: &'a ModerationFallbackTrace,
 }
 
 async fn record_fallback_usage(
@@ -784,6 +998,7 @@ async fn record_fallback_usage(
     usage: NormalizedFallbackUsage,
     upstream_body: &Bytes,
     target_model: &str,
+    trace: &ModerationFallbackTrace,
 ) {
     debug_assert_eq!(
         protocol_family,
@@ -799,6 +1014,7 @@ async fn record_fallback_usage(
         usage,
         meta: &input.usage_meta,
         upstream_body,
+        trace,
     })
     .await;
 }
@@ -807,8 +1023,15 @@ async fn persist_fallback_usage(
     control_store: &dyn ControlStore,
     record: ModerationFallbackUsageRecord<'_>,
 ) {
-    let event = UsageEvent {
-        event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
+    let key = record.key.clone();
+    let endpoint = record.endpoint.to_string();
+    let event = build_fallback_usage_event(record);
+    persist_fallback_usage_event(control_store, event, &key.key_id, &endpoint).await;
+}
+
+fn build_fallback_usage_event(record: ModerationFallbackUsageRecord<'_>) -> UsageEvent {
+    UsageEvent {
+        event_id: record.trace.source_usage_event_id.clone(),
         created_at_ms: now_millis(),
         provider_type: record.provider_type,
         protocol_family: resolved_protocol_family(record.provider_type, record.endpoint),
@@ -850,11 +1073,19 @@ async fn persist_fallback_usage(
         response_body: record.meta.response_body.clone(),
         timing: record.meta.to_timing(),
         stream: record.meta.to_stream_details(),
-    };
+    }
+}
+
+async fn persist_fallback_usage_event(
+    control_store: &dyn ControlStore,
+    event: UsageEvent,
+    key_id: &str,
+    endpoint: &str,
+) {
     if let Err(error) = control_store.apply_usage_rollup_owned(event).await {
         tracing::warn!(
-            key_id = %record.key.key_id,
-            endpoint = record.endpoint,
+            key_id,
+            endpoint,
             error = %error,
             "failed to record moderation fallback usage"
         );
@@ -863,12 +1094,14 @@ async fn persist_fallback_usage(
 
 struct FallbackSseObserver {
     protocol_family: ProtocolFamily,
-    pending: String,
-    event_type: Option<String>,
-    data: Vec<String>,
+    decoder: SseDecoder,
+    decoder_disabled: bool,
     last_event_type: Option<String>,
     openai_usage: Option<UsageBreakdown>,
     anthropic_usage: AnthropicUsageSummary,
+    provider_usage_samples: Vec<Value>,
+    provider_usage_sample_bytes: usize,
+    provider_usage_truncated: bool,
     terminal: bool,
 }
 
@@ -876,63 +1109,60 @@ impl FallbackSseObserver {
     fn new(protocol_family: ProtocolFamily) -> Self {
         Self {
             protocol_family,
-            pending: String::new(),
-            event_type: None,
-            data: Vec::new(),
+            decoder: SseDecoder::new(MAX_FALLBACK_RESPONSE_BYTES),
+            decoder_disabled: false,
             last_event_type: None,
             openai_usage: None,
             anthropic_usage: AnthropicUsageSummary::missing(),
+            provider_usage_samples: Vec::new(),
+            provider_usage_sample_bytes: 0,
+            provider_usage_truncated: false,
             terminal: false,
         }
     }
 
     fn observe_chunk(&mut self, chunk: &Bytes) {
-        self.pending.push_str(&String::from_utf8_lossy(chunk));
-        while let Some(end) = self.pending.find('\n') {
-            let mut line = self.pending[..end].to_string();
-            self.pending.drain(..=end);
-            if line.ends_with('\r') {
-                line.pop();
-            }
-            self.observe_line(&line);
+        if self.decoder_disabled {
+            return;
+        }
+        match self.decoder.push(chunk) {
+            Ok(events) => {
+                for event in events {
+                    self.observe_parsed_event(event.event.as_deref(), &event.data);
+                }
+            },
+            Err(_) => {
+                self.decoder_disabled = true;
+                self.provider_usage_truncated = true;
+            },
         }
     }
 
     fn observe_event(&mut self, event_type: &str, data: &str) {
-        let event_type = event_type.trim();
-        self.event_type =
-            (!event_type.is_empty() && event_type != "message").then(|| event_type.to_string());
-        self.data.push(data.to_string());
-        self.finish_event();
-    }
-
-    fn observe_line(&mut self, line: &str) {
-        if line.is_empty() {
-            self.finish_event();
-        } else if let Some(event_type) = line.strip_prefix("event:") {
-            self.event_type = Some(event_type.trim().to_string());
-        } else if let Some(data) = line.strip_prefix("data:") {
-            self.data
-                .push(data.strip_prefix(' ').unwrap_or(data).to_string());
-        }
+        self.observe_parsed_event(Some(event_type), data);
     }
 
     fn finish(&mut self) {
-        if !self.pending.is_empty() {
-            let line = std::mem::take(&mut self.pending);
-            self.observe_line(line.trim_end_matches('\r'));
-        }
-        self.finish_event();
-    }
-
-    fn finish_event(&mut self) {
-        if self.event_type.is_none() && self.data.is_empty() {
+        if self.decoder_disabled {
             return;
         }
-        let event_type = self.event_type.take();
-        let data = std::mem::take(&mut self.data).join("\n");
+        match self.decoder.finish_event() {
+            Ok(Some(event)) => self.observe_parsed_event(event.event.as_deref(), &event.data),
+            Ok(None) => {},
+            Err(_) => {
+                self.decoder_disabled = true;
+                self.provider_usage_truncated = true;
+            },
+        }
+    }
+
+    fn observe_parsed_event(&mut self, event_type: Option<&str>, data: &str) {
+        let event_type = event_type
+            .map(str::trim)
+            .filter(|event_type| !event_type.is_empty() && *event_type != "message")
+            .map(ToString::to_string);
         self.last_event_type = event_type.clone().or_else(|| {
-            serde_json::from_str::<Value>(&data).ok().and_then(|value| {
+            serde_json::from_str::<Value>(data).ok().and_then(|value| {
                 value
                     .get("type")
                     .and_then(Value::as_str)
@@ -943,7 +1173,7 @@ impl FallbackSseObserver {
             self.terminal = true;
             return;
         }
-        let Ok(value) = serde_json::from_str::<Value>(&data) else {
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
             return;
         };
         let value_type = value.get("type").and_then(Value::as_str);
@@ -951,6 +1181,25 @@ impl FallbackSseObserver {
             event_type.as_deref().or(value_type),
             Some("response.completed" | "response.incomplete" | "message_stop")
         );
+        if let Some(usage) = fallback_provider_usage_value(&value) {
+            let sample = json!({
+                "event_type": event_type.as_deref().or(value_type),
+                "usage": usage,
+            });
+            if self.provider_usage_samples.last() != Some(&sample) {
+                let usage_bytes = serde_json::to_vec(usage).map_or(usize::MAX, |bytes| bytes.len());
+                if self.provider_usage_samples.len() == 64
+                    || self.provider_usage_sample_bytes.saturating_add(usage_bytes)
+                        > MAX_FALLBACK_USAGE_DETAIL_BYTES
+                {
+                    self.provider_usage_truncated = true;
+                } else {
+                    self.provider_usage_sample_bytes =
+                        self.provider_usage_sample_bytes.saturating_add(usage_bytes);
+                    self.provider_usage_samples.push(sample);
+                }
+            }
+        }
         match self.protocol_family {
             ProtocolFamily::OpenAi => {
                 if let Some(usage) = extract_usage_from_bytes(data.as_bytes()) {
@@ -984,6 +1233,27 @@ impl FallbackSseObserver {
             },
         }
     }
+
+    fn provider_usage_details(&self) -> Option<Value> {
+        (!self.provider_usage_samples.is_empty()).then(|| {
+            json!({
+                "wire_format": "sse",
+                "samples": self.provider_usage_samples,
+                "truncated": self.provider_usage_truncated,
+            })
+        })
+    }
+}
+
+fn fallback_provider_usage_value(value: &Value) -> Option<&Value> {
+    value
+        .pointer("/response/usage")
+        .or_else(|| value.pointer("/message/usage"))
+        .or_else(|| value.get("usage"))
+        .or_else(|| {
+            (value.get("input_tokens").is_some() || value.get("output_tokens").is_some())
+                .then_some(value)
+        })
 }
 
 #[cfg(test)]
@@ -1055,7 +1325,7 @@ mod tests {
             r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}"#,
             "\n\n",
             "event: message_delta\n",
-            r#"data: {"type":"message_delta","usage":{"output_tokens":5}}"#,
+            r#"data: {"type":"message_delta","usage":{"output_tokens":5,"server_side_tool_usage_details":{"web_search_calls":1},"cost_in_usd_ticks":42}}"#,
             "\n\n",
             "event: message_stop\n",
             r#"data: {"type":"message_stop"}"#,
@@ -1084,7 +1354,7 @@ mod tests {
             r#"data: {"type":"response.output_text.delta","response_id":"resp_1","created_at":123,"model":"grok-4.6","delta":"hello"}"#,
             "\n\n",
             "event: response.completed\n",
-            r#"data: {"type":"response.completed","response":{"id":"resp_1","created_at":123,"model":"grok-4.6","output":[],"usage":{"input_tokens":11,"output_tokens":6}}}"#,
+            r#"data: {"type":"response.completed","response":{"id":"resp_1","created_at":123,"model":"grok-4.6","output":[],"usage":{"input_tokens":11,"output_tokens":6,"output_tokens_details":{"reasoning_tokens":4},"num_sources_used":3,"cost_in_usd_ticks":99}}}"#,
             "\n\n"
         );
         Response::builder()
@@ -1149,6 +1419,59 @@ mod tests {
         assert!(observer.completed_cleanly());
         assert_eq!(usage.input_uncached_tokens, 9);
         assert_eq!(usage.output_tokens, 4);
+    }
+
+    #[tokio::test]
+    async fn dropped_fallback_stream_still_records_source_key_usage() {
+        let store = Arc::new(RecordingStore::default());
+        let limiter = Arc::new(super::super::RequestLimiter::default());
+        let permit = limiter
+            .try_acquire("fallback-drop-test".to_string(), None, None)
+            .expect("permit");
+        let input = ModerationFallbackInput {
+            key: test_key(),
+            provider_type: ProviderType::Kiro,
+            endpoint: "/v1/messages".into(),
+            query: None,
+            original_model: Some("claude-sonnet-4-6".into()),
+            request_headers: HeaderMap::new(),
+            client_body: Bytes::from_static(br#"{"model":"claude-sonnet-4-6"}"#),
+            body: Bytes::from_static(br#"{"model":"grok-4.6"}"#),
+            response_adapter: ModerationFallbackResponseAdapter::Passthrough,
+            config: ModerationFallbackConfig {
+                base_url: "http://127.0.0.1:19090".into(),
+                api_key: "test".into(),
+                model: "grok-4.6".into(),
+            },
+            permit,
+            usage_meta: ProviderUsageMetadata::synthetic_request("POST", "/v1/messages"),
+            control_store: store.clone(),
+            review_id: "review-drop".into(),
+            review_diagnostics: None,
+        };
+        let trace = new_moderation_fallback_trace(&input);
+        let expected_event_id = trace.source_usage_event_id.clone();
+        let guard = ModerationFallbackStreamGuard::new(
+            input,
+            StatusCode::OK,
+            Bytes::from_static(br#"{"model":"grok-4.6"}"#),
+            "grok-4.6".into(),
+            trace,
+        );
+
+        drop(guard);
+        for _ in 0..10 {
+            if !store.events.lock().expect("events lock").is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        let events = store.events.lock().expect("events lock");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_id, expected_event_id);
+        assert_eq!(events[0].stream.stream_completed_cleanly, Some(false));
+        assert_eq!(events[0].stream.downstream_disconnect, Some(true));
     }
 
     #[test]
@@ -1247,6 +1570,22 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("1")
         );
+        let source_usage_event_id = sent_headers
+            .get(MODERATION_FALLBACK_SOURCE_USAGE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .expect("source usage id");
+        let cursor_usage_event_id = sent_headers
+            .get(MODERATION_FALLBACK_CURSOR_USAGE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .expect("cursor usage id");
+        assert_ne!(source_usage_event_id, cursor_usage_event_id);
+        assert!(sent_headers.contains_key(MODERATION_FALLBACK_INVOCATION_HEADER));
+        assert_eq!(
+            sent_headers
+                .get(MODERATION_FALLBACK_REVIEW_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some("review-1")
+        );
         assert!(!sent_headers.contains_key(header::ACCEPT_ENCODING));
         assert_eq!(
             sent_headers
@@ -1272,6 +1611,7 @@ mod tests {
         assert_eq!(event.protocol_family, ProtocolFamily::Anthropic);
         assert_eq!(event.model.as_deref(), Some("claude-sonnet-4-6"));
         assert_eq!(event.mapped_model.as_deref(), Some("grok-4.6"));
+        assert_eq!(event.event_id, source_usage_event_id);
         assert_eq!(event.input_uncached_tokens, 7);
         assert_eq!(event.output_tokens, 5);
         assert!(!event.usage_missing);
@@ -1287,6 +1627,34 @@ mod tests {
             .routing_diagnostics_json
             .as_deref()
             .is_some_and(|diagnostics| diagnostics.contains("moderation_fallback")));
+        let diagnostics: Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("fallback diagnostics"),
+        )
+        .expect("diagnostics json");
+        assert_eq!(diagnostics["special_request_type"], "moderation_fallback");
+        assert_eq!(
+            diagnostics["moderation_fallback"]["trace"]["cursor_usage_event_id"],
+            cursor_usage_event_id
+        );
+        assert_eq!(
+            diagnostics["moderation_fallback"]["provider_usage_body"]["samples"][1]["usage"]
+                ["server_side_tool_usage_details"]["web_search_calls"],
+            1
+        );
+        assert_eq!(
+            diagnostics["moderation_fallback"]["provider_usage_body"]["samples"][1]["usage"]
+                ["cost_in_usd_ticks"],
+            42
+        );
+        assert!(event
+            .response_body
+            .as_deref()
+            .is_some_and(|body| body.contains("message_stop")));
+        assert_eq!(event.stream.stream_completed_cleanly, Some(true));
+        assert_eq!(event.stream.downstream_disconnect, Some(false));
         let upstream_headers = event
             .upstream_request
             .headers_json
@@ -1378,5 +1746,21 @@ mod tests {
         assert_eq!(events[0].input_uncached_tokens, 11);
         assert_eq!(events[0].output_tokens, 6);
         assert!(!events[0].usage_missing);
+        assert!(events[0]
+            .response_body
+            .as_deref()
+            .is_some_and(|body| body.contains("chat.completion.chunk")));
+        let diagnostics: Value = serde_json::from_str(
+            events[0]
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("fallback diagnostics"),
+        )
+        .expect("diagnostics json");
+        let provider_usage =
+            &diagnostics["moderation_fallback"]["provider_usage_body"]["samples"][0]["usage"];
+        assert_eq!(provider_usage["output_tokens_details"]["reasoning_tokens"], 4);
+        assert_eq!(provider_usage["num_sources_used"], 3);
+        assert_eq!(provider_usage["cost_in_usd_ticks"], 99);
     }
 }

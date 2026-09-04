@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use axum::response::Response;
 use llm_access_core::{
     store::{CursorUpstream, ProviderProxyConfig},
-    usage::{UsageTiming, UsageUpstreamRequest},
+    usage::{ModerationFallbackTrace, UsageTiming, UsageUpstreamRequest},
 };
 
 use crate::{anthropic::schema::MessagesRequest, monitor::MonitorHandle};
@@ -91,6 +91,10 @@ impl<T> CursorRequestLease for T where T: Send + Sync {}
 /// through their terminal lifecycle event.
 #[derive(Debug, Clone, Default)]
 pub struct ManagedRequestMetadata {
+    /// Predetermined durable event id for an authenticated internal request.
+    pub usage_event_id: Option<String>,
+    /// Parent/child moderation fallback identity for trusted internal hops.
+    pub moderation_fallback: Option<ModerationFallbackTrace>,
     /// Operator-facing URL reconstructed from trusted reverse-proxy headers.
     pub request_url: String,
     /// Client IP resolved with the same helper as the main llm-access API.

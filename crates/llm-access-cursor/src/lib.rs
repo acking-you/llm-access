@@ -47,12 +47,17 @@ pub struct AppState {
     pub admin: llm_access::CursorAdminState,
     /// Local immutable key and account-route view used by every request.
     pub dispatch: Arc<dispatch_snapshot::CursorDispatchCache>,
+    /// Rare account-scoped OAuth refresh coordinator shared by every request.
+    pub credential_refresher: Arc<llm_access::cursor_credential_refresh::CursorCredentialRefresher>,
     /// Shared concurrency and request-pacing implementation.
     pub request_limiter: Arc<RequestLimiter>,
     /// Shared rolling RPM implementation.
     pub rpm_limiter: Arc<RpmLimiter>,
     /// Shared moderation gate and durable ban capture.
     pub moderation: Arc<ModerationGate>,
+    /// Digest of the global key allowed to attach trusted fallback correlation
+    /// metadata.
+    pub moderation_fallback_key_digest: Option<[u8; 32]>,
     /// Provider lifecycle events used to construct usage records.
     pub monitor: MonitorHandle,
 }

@@ -12,14 +12,17 @@ use llm_access_core::{
     store::{AuthenticatedKey, CursorUpstream, ProviderCursorRoute},
 };
 use llm_access_cursor_protocol::{
+    managed_auth::decode_route_credential,
     provider::{CursorAccountPool, CursorAccountPoolError, CursorCredential, CursorRequestLease},
-    providers::grok::auth::{CANONICAL_ISSUER, CLIENT_ID},
 };
 
 use crate::dispatch_snapshot::CursorDispatchCache;
 
 /// Request-local candidate pool backed by shared key/group/account records.
 pub struct SharedCursorAccountPool {
+    key_id: String,
+    dispatch: Arc<CursorDispatchCache>,
+    credential_refresher: Arc<llm_access::cursor_credential_refresh::CursorCredentialRefresher>,
     request_limiter: Arc<RequestLimiter>,
     rpm_limiter: Arc<RpmLimiter>,
     candidates: Vec<(ProviderCursorRoute, CursorCredential)>,
@@ -30,6 +33,7 @@ impl SharedCursorAccountPool {
     pub fn load(
         key: AuthenticatedKey,
         dispatch: Arc<CursorDispatchCache>,
+        credential_refresher: Arc<llm_access::cursor_credential_refresh::CursorCredentialRefresher>,
         request_limiter: Arc<RequestLimiter>,
         rpm_limiter: Arc<RpmLimiter>,
     ) -> anyhow::Result<Self> {
@@ -45,6 +49,9 @@ impl SharedCursorAccountPool {
             .collect::<anyhow::Result<Vec<_>>>()?;
 
         Ok(Self {
+            key_id: key.key_id,
+            dispatch,
+            credential_refresher,
             request_limiter,
             rpm_limiter,
             candidates,
@@ -105,67 +112,58 @@ impl CursorAccountPool for SharedCursorAccountPool {
 
     async fn refresh(
         &self,
-        _account_name: &str,
-        _rejected_access_token: &str,
+        account_name: &str,
+        rejected_access_token: &str,
     ) -> Result<Option<CursorCredential>, CursorAccountPoolError> {
-        // Managed Cursor/Grok requests are deliberately snapshot-only. Token
-        // replacement is an explicit control-plane import/update operation;
-        // an upstream 401 fails over to another snapshotted account without
-        // reading or writing Postgres from the data-plane request.
-        Ok(None)
+        if !self
+            .candidates
+            .iter()
+            .any(|(route, _)| route.account_name == account_name)
+        {
+            return Err(CursorAccountPoolError {
+                status: 503,
+                message: "Cursor account is no longer eligible for this key".into(),
+                retry_after_secs: None,
+            });
+        }
+        let refreshed = self
+            .credential_refresher
+            .refresh_rejected(account_name, rejected_access_token)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    key_id = %self.key_id,
+                    account_name,
+                    error = %error,
+                    "managed Cursor/Grok credential refresh failed"
+                );
+                CursorAccountPoolError {
+                    status: 503,
+                    message: "Managed account credential refresh is temporarily unavailable".into(),
+                    retry_after_secs: None,
+                }
+            })?;
+        let Some(refreshed) = refreshed else {
+            return Ok(None);
+        };
+        self.dispatch
+            .replace_account_auth_json(account_name, &refreshed.auth_json);
+        tracing::debug!(
+            key_id = %self.key_id,
+            account_name,
+            "published refreshed credential into Cursor dispatch snapshot"
+        );
+        Ok(Some(refreshed.credential))
     }
 }
 
 fn credential_from_route(route: &ProviderCursorRoute) -> anyhow::Result<CursorCredential> {
-    let value: serde_json::Value = serde_json::from_str(&route.auth_json)?;
-    let access_token =
-        json_string(&value, &["accessToken", "access_token", "access"]).ok_or_else(|| {
-            anyhow::anyhow!("Cursor gateway account `{}` has no access token", route.account_name)
-        })?;
-    let expires_at_ms = json_u64(&value, &["expires_at_ms", "expiresAtMs"]).or_else(|| {
-        llm_access_core::store::jwt_expiry_unix_ms(&access_token)
-            .and_then(|value| u64::try_from(value).ok())
-    });
-    let issuer = (route.upstream_provider == CursorUpstream::Grok)
-        .then(|| json_string(&value, &["issuer"]).unwrap_or_else(|| CANONICAL_ISSUER.to_string()));
-    let client_id = (route.upstream_provider == CursorUpstream::Grok).then(|| {
-        json_string(&value, &["client_id", "clientId"]).unwrap_or_else(|| CLIENT_ID.to_string())
-    });
-    if issuer
-        .as_deref()
-        .is_some_and(|value| value != CANONICAL_ISSUER)
-        || client_id.as_deref().is_some_and(|value| value != CLIENT_ID)
-    {
-        anyhow::bail!("Grok account `{}` has unsupported OAuth metadata", route.account_name);
-    }
-    Ok(CursorCredential {
-        upstream: route.upstream_provider,
-        account_name: route.account_name.clone(),
-        access_token,
-        // Refresh tokens may be retained by the control plane for manual
-        // account maintenance, but are never exposed to the request path.
-        refresh_token: None,
-        api_key: json_string(&value, &["apiKey", "api_key"]),
-        expires_at_ms,
-        issuer,
-        client_id,
-        proxy: route.proxy.clone(),
-    })
-}
-
-fn json_string(value: &serde_json::Value, fields: &[&str]) -> Option<String> {
-    fields
-        .iter()
-        .find_map(|field| value.get(*field).and_then(serde_json::Value::as_str))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
-fn json_u64(value: &serde_json::Value, fields: &[&str]) -> Option<u64> {
-    fields
-        .iter()
-        .find_map(|field| value.get(*field).and_then(serde_json::Value::as_u64))
+    decode_route_credential(
+        &route.account_name,
+        route.upstream_provider,
+        &route.auth_json,
+        route.proxy.clone(),
+    )
 }
 
 fn rpm_rejection(rejection: RpmLimitRejection) -> CursorAccountPoolError {
@@ -200,8 +198,9 @@ fn duration_secs_ceil(duration: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use llm_access_core::{provider::RouteStrategy, store::ProviderCursorRoute};
+    use llm_access_cursor_protocol::providers::grok::auth::{CANONICAL_ISSUER, CLIENT_ID};
 
-    use super::{CANONICAL_ISSUER, CLIENT_ID, credential_from_route};
+    use super::credential_from_route;
 
     #[test]
     fn route_credentials_accept_the_managed_camel_case_shape() {
@@ -222,7 +221,7 @@ mod tests {
         let credential = credential_from_route(&route).expect("credential");
         assert_eq!(credential.account_name, "cursor-a");
         assert_eq!(credential.access_token, "access-a");
-        assert!(credential.refresh_token.is_none());
+        assert_eq!(credential.refresh_token.as_deref(), Some("refresh-a"));
     }
 
     #[test]
@@ -243,6 +242,7 @@ mod tests {
         };
         let credential = credential_from_route(&route).expect("credential");
         assert_eq!(credential.upstream, llm_access_core::store::CursorUpstream::Grok);
+        assert_eq!(credential.refresh_token.as_deref(), Some("refresh-a"));
         assert_eq!(credential.expires_at_ms, Some(1234));
         assert_eq!(credential.issuer.as_deref(), Some(CANONICAL_ISSUER));
         assert_eq!(credential.client_id.as_deref(), Some(CLIENT_ID));

@@ -8,6 +8,43 @@ use url::Url;
 
 use crate::provider::{ProtocolFamily, ProviderType, RouteStrategy};
 
+/// Marks the authenticated internal hop from Codex/Kiro moderation fallback.
+pub const MODERATION_FALLBACK_HOP_HEADER: &str = "x-llm-access-moderation-fallback";
+/// Correlates the source-key and Cursor-provider usage events.
+pub const MODERATION_FALLBACK_INVOCATION_HEADER: &str =
+    "x-llm-access-moderation-fallback-invocation-id";
+/// Predetermined usage-event id for the source Codex/Kiro key.
+pub const MODERATION_FALLBACK_SOURCE_USAGE_HEADER: &str =
+    "x-llm-access-moderation-fallback-source-usage-id";
+/// Predetermined usage-event id for the Cursor provider request.
+pub const MODERATION_FALLBACK_CURSOR_USAGE_HEADER: &str =
+    "x-llm-access-moderation-fallback-cursor-usage-id";
+/// Structured-review id that authorized the fallback.
+pub const MODERATION_FALLBACK_REVIEW_HEADER: &str = "x-llm-access-moderation-fallback-review-id";
+/// Client-facing key whose reviewed request entered fallback.
+pub const MODERATION_FALLBACK_SOURCE_KEY_HEADER: &str =
+    "x-llm-access-moderation-fallback-source-key-id";
+/// Client-facing provider (`codex` or `kiro`) that entered fallback.
+pub const MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER: &str =
+    "x-llm-access-moderation-fallback-source-provider";
+
+/// Stable parent/child identity shared by both sides of one fallback request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModerationFallbackTrace {
+    /// Logical fallback invocation id.
+    pub invocation_id: String,
+    /// Usage event written against the source Codex/Kiro key.
+    pub source_usage_event_id: String,
+    /// Usage event written against the internal Cursor key.
+    pub cursor_usage_event_id: String,
+    /// Structured-review id that authorized the fallback.
+    pub review_id: String,
+    /// Source Codex/Kiro key id.
+    pub source_key_id: String,
+    /// Source provider name.
+    pub source_provider: String,
+}
+
 /// Timing fields captured by provider handlers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageTiming {
