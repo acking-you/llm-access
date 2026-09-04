@@ -8,17 +8,17 @@
 use std::sync::{Arc, RwLock};
 
 use axum::{
-    Json,
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
+    Json,
 };
 use llm_access_core::{
     provider::ProviderType,
     store::{
-        DEFAULT_USAGE_ANALYTICS_RETENTION_DAYS, KiroLatencyRankingQuery, ProxyTrafficQuery,
-        UsageAnalyticsStore, UsageChartPoint, UsageEventPage, UsageEventQuery, UsageEventSource,
-        UsageEventStatusKind, UsageMetricsQuery,
+        KiroLatencyRankingQuery, ProxyTrafficQuery, UsageAnalyticsStore, UsageChartPoint,
+        UsageEventPage, UsageEventQuery, UsageEventSource, UsageEventStatusKind, UsageMetricsQuery,
+        DEFAULT_USAGE_ANALYTICS_RETENTION_DAYS,
     },
     usage::{UsageEvent, UsageUpstreamRequest},
 };
@@ -269,19 +269,7 @@ pub(crate) async fn list_llm_usage_events(
     State(state): State<UsageQueryState>,
     Query(request): Query<ListUsageEventsRequest>,
 ) -> Response {
-    let provider_type = request
-        .provider_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    if let Some(value) = provider_type.as_deref() {
-        if ProviderType::from_storage_str(value).is_none() {
-            return (StatusCode::BAD_REQUEST, "provider_type must be `codex`, `kiro`, or `cursor`")
-                .into_response();
-        }
-    }
-    list_usage_events(state, request, provider_type.as_deref()).await
+    list_usage_events(state, request, None).await
 }
 
 /// List Kiro usage events.
@@ -574,6 +562,15 @@ fn normalize_usage_query(
     request: ListUsageEventsRequest,
     provider_type: Option<&str>,
 ) -> Result<UsageEventQuery, &'static str> {
+    // Provider-specific routes fix the scope; shared routes (including filter
+    // options) take it from the query string before querying storage.
+    let provider_type = provider_type
+        .or(request.provider_type.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if provider_type.is_some_and(|value| ProviderType::from_storage_str(value).is_none()) {
+        return Err("provider_type must be `codex`, `kiro`, or `cursor`");
+    }
     let (start_ms, end_ms) = normalize_usage_time_range(request.start_ms, request.end_ms);
     let source = match request
         .source
@@ -731,7 +728,11 @@ fn align_up_ms(value: i64, quantum_ms: i64) -> i64 {
 }
 
 fn normalize_required_usage_time_range(start_ms: i64, end_ms: i64) -> (i64, i64) {
-    if end_ms < start_ms { (end_ms, start_ms) } else { (start_ms, end_ms) }
+    if end_ms < start_ms {
+        (end_ms, start_ms)
+    } else {
+        (start_ms, end_ms)
+    }
 }
 
 fn normalize_kiro_latency_ranking_query(
@@ -927,9 +928,8 @@ mod tests {
     use llm_access_core::store::{UsageEventPage, UsageEventSource, UsageEventStatusKind};
 
     use super::{
-        ListUsageEventsRequest, ProxyTrafficRequest, UsageMetricsRequest,
         normalize_proxy_traffic_query, normalize_usage_metrics_query, normalize_usage_query,
-        response_from_page,
+        response_from_page, ListUsageEventsRequest, ProxyTrafficRequest, UsageMetricsRequest,
     };
 
     #[test]
@@ -1061,6 +1061,31 @@ mod tests {
         let query = normalize_usage_query(ListUsageEventsRequest::default(), Some("cursor"))
             .expect("cursor provider should normalize");
         assert_eq!(query.provider_type.as_deref(), Some("cursor"));
+    }
+
+    #[test]
+    fn shared_usage_queries_preserve_provider_filter_and_fixed_routes_keep_their_scope() {
+        for provider in ["codex", "kiro", "cursor"] {
+            let request = || ListUsageEventsRequest {
+                provider_type: Some(format!(" {provider} ")),
+                ..ListUsageEventsRequest::default()
+            };
+            let shared = normalize_usage_query(request(), None).expect("valid shared scope");
+            assert_eq!(shared.provider_type.as_deref(), Some(provider));
+            let fixed = normalize_usage_query(request(), Some("kiro")).expect("valid fixed scope");
+            assert_eq!(fixed.provider_type.as_deref(), Some("kiro"));
+        }
+        let invalid = normalize_usage_query(
+            ListUsageEventsRequest {
+                provider_type: Some("unknown".to_string()),
+                ..ListUsageEventsRequest::default()
+            },
+            None,
+        );
+        assert!(invalid.is_err());
+        let global = normalize_usage_query(ListUsageEventsRequest::default(), None)
+            .expect("unscoped requests remain valid");
+        assert_eq!(global.provider_type, None);
     }
 
     #[test]
