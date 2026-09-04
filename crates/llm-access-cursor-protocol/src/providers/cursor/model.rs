@@ -304,7 +304,8 @@ pub fn anthropic_list_model_id(catalog_or_alias: &str) -> String {
 }
 
 fn is_fable_family(model: &str) -> bool {
-    let m = model.trim();
+    let normalized = model.trim().to_ascii_lowercase();
+    let m = normalized.as_str();
     m == "fable"
         || m == "fable-5.1"
         || m == "fable-5-1"
@@ -319,7 +320,8 @@ fn is_fable_family(model: &str) -> bool {
 }
 
 fn is_fable_51_family(model: &str) -> bool {
-    let model = model.trim();
+    let normalized = model.trim().to_ascii_lowercase();
+    let model = normalized.as_str();
     model == LATEST_FABLE_BASE
         || model.starts_with("claude-fable-5-1-")
         || model == "claude-fable-5.1"
@@ -329,8 +331,9 @@ fn is_fable_51_family(model: &str) -> bool {
 }
 
 fn is_latest_fable_alias(model: &str) -> bool {
+    let normalized = model.trim().to_ascii_lowercase();
     matches!(
-        model.trim(),
+        normalized.as_str(),
         "fable"
             | "fable-5.1"
             | "fable-5-1"
@@ -752,6 +755,10 @@ mod tests {
             apply_effort_to_cursor_model("claude-fable-5-1[1m]", Some("xhigh")),
             "claude-fable-5-1-thinking-xhigh[1m]"
         );
+        assert_eq!(
+            apply_effort_to_cursor_model("Claude-fable5.1", Some("low")),
+            "claude-fable-5-1-thinking-low"
+        );
     }
 
     #[test]
@@ -821,6 +828,7 @@ mod tests {
         assert_eq!(anthropic_wire_model("fable"), "claude-fable-5-1[1m]");
         assert_eq!(anthropic_wire_model("claude-fable-5"), "claude-fable-5-1[1m]");
         assert_eq!(anthropic_wire_model("claude-fable5.1"), "claude-fable-5-1[1m]");
+        assert_eq!(anthropic_wire_model("Claude-fable5.1"), "claude-fable-5-1[1m]");
         assert_eq!(anthropic_wire_model("claude-fable-5-1-thinking-max"), "claude-fable-5-1[1m]");
         assert_eq!(anthropic_wire_model("claude-fable-5-thinking-max"), "claude-fable-5[1m]");
         assert_eq!(anthropic_wire_model("claude-fable-5[1m]"), "claude-fable-5-1[1m]");
