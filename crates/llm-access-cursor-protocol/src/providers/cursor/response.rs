@@ -31,11 +31,19 @@ pub enum CursorStreamEvent {
         name: String,
         input: serde_json::Value,
     },
-    /// Search executed inside Cursor. It is observable by Claude Code but
+    /// Start of a search executed inside Cursor. InteractionQuery is the
+    /// earliest authoritative signal and can precede (or replace) the UI
+    /// transcript's ToolCallStarted update.
+    HostedSearchStarted {
+        tool_use_id: String,
+        query: String,
+    },
+    /// Search completed inside Cursor. It is observable by Claude Code but
     /// must not pause for a downstream tool result.
     HostedSearch {
         tool_use_id: String,
         query: String,
+        result_content: serde_json::Value,
     },
     /// Start of a fetch executed inside Cursor. Emit this immediately so a
     /// failed or timed-out hosted fetch remains visible downstream.
@@ -418,7 +426,7 @@ pub struct AnthropicJsonAcc {
     compaction_thinking_fallback: String,
     compaction_seen_text: bool,
     tools: Vec<(String, String, serde_json::Value)>,
-    hosted_searches: Vec<(String, String)>,
+    hosted_searches: Vec<(String, String, Option<serde_json::Value>)>,
     hosted_fetches: Vec<(String, String, Option<serde_json::Value>)>,
     input_tokens: u64,
     output_tokens: u64,
@@ -484,12 +492,39 @@ impl AnthropicJsonAcc {
                 name,
                 input,
             } => self.push_native_tool(tool_use_id.clone(), name.clone(), input.clone()),
+            CursorStreamEvent::HostedSearchStarted {
+                tool_use_id,
+                query,
+            } => {
+                if !self
+                    .hosted_searches
+                    .iter()
+                    .any(|(id, _, _)| id == tool_use_id)
+                {
+                    self.hosted_searches
+                        .push((tool_use_id.clone(), query.clone(), None));
+                }
+            },
             CursorStreamEvent::HostedSearch {
                 tool_use_id,
                 query,
-            } => self
-                .hosted_searches
-                .push((tool_use_id.clone(), query.clone())),
+                result_content,
+            } => {
+                if let Some(search) = self
+                    .hosted_searches
+                    .iter_mut()
+                    .find(|(id, _, _)| id == tool_use_id)
+                {
+                    search.1 = query.clone();
+                    search.2 = Some(result_content.clone());
+                } else {
+                    self.hosted_searches.push((
+                        tool_use_id.clone(),
+                        query.clone(),
+                        Some(result_content.clone()),
+                    ));
+                }
+            },
             CursorStreamEvent::HostedFetch {
                 tool_use_id,
                 url,
@@ -500,6 +535,7 @@ impl AnthropicJsonAcc {
                     .iter_mut()
                     .find(|(id, _, _)| id == tool_use_id)
                 {
+                    fetch.1 = url.clone();
                     fetch.2 = Some(result_content.clone());
                 } else {
                     self.hosted_fetches.push((
@@ -572,18 +608,15 @@ impl AnthropicJsonAcc {
             std::mem::take(&mut self.text)
         };
         let mut content = Vec::new();
-        for (id, query) in &self.hosted_searches {
-            content.push(serde_json::json!({
-                "type": "server_tool_use",
-                "id": id,
-                "name": "web_search",
-                "input": {"query": query},
-            }));
-            content.push(serde_json::json!({
-                "type": "web_search_tool_result",
-                "tool_use_id": id,
-                "content": [],
-            }));
+        for (id, query, result_content) in &self.hosted_searches {
+            push_hosted_search_start(&mut content, id, query);
+            push_hosted_search_result(
+                &mut content,
+                id,
+                result_content
+                    .clone()
+                    .unwrap_or_else(hosted_web_search_unavailable_result),
+            );
         }
         for (id, url, result_content) in &self.hosted_fetches {
             push_hosted_fetch_start(&mut content, id, url);
@@ -700,7 +733,10 @@ fn decode_cursor_upstream_with_allowed_mode(
     let mut tool_content: Vec<serde_json::Value> = Vec::new();
     let mut hosted_search_count = 0_u64;
     let mut hosted_fetch_count = 0_u64;
+    let mut pending_hosted_searches = Vec::new();
+    let mut completed_hosted_searches = BTreeSet::new();
     let mut pending_hosted_fetches = Vec::new();
+    let mut completed_hosted_fetches = BTreeSet::new();
     let mut final_input_tokens: u64 = 0;
     let mut final_output_tokens: u64 = 0;
     let mut final_cache_read: u64 = 0;
@@ -762,40 +798,57 @@ fn decode_cursor_upstream_with_allowed_mode(
                     "input": input,
                 }));
             },
-            CursorStreamEvent::HostedSearch {
+            CursorStreamEvent::HostedSearchStarted {
                 tool_use_id,
                 query,
             } => {
-                tool_content.push(serde_json::json!({
-                    "type": "server_tool_use",
-                    "id": tool_use_id,
-                    "name": "web_search",
-                    "input": {"query": query},
-                }));
-                tool_content.push(serde_json::json!({
-                    "type": "web_search_tool_result",
-                    "tool_use_id": tool_use_id,
-                    "content": [],
-                }));
-                hosted_search_count = hosted_search_count.saturating_add(1);
+                if !pending_hosted_searches.iter().any(|id| id == tool_use_id)
+                    && !completed_hosted_searches.contains(tool_use_id)
+                {
+                    push_hosted_search_start(&mut tool_content, tool_use_id, query);
+                    pending_hosted_searches.push(tool_use_id.clone());
+                    hosted_search_count = hosted_search_count.saturating_add(1);
+                }
+            },
+            CursorStreamEvent::HostedSearch {
+                tool_use_id,
+                query,
+                result_content,
+            } => {
+                if completed_hosted_searches.contains(tool_use_id) {
+                    continue;
+                }
+                if !pending_hosted_searches.iter().any(|id| id == tool_use_id) {
+                    push_hosted_search_start(&mut tool_content, tool_use_id, query);
+                    hosted_search_count = hosted_search_count.saturating_add(1);
+                }
+                push_hosted_search_result(&mut tool_content, tool_use_id, result_content.clone());
+                pending_hosted_searches.retain(|id| id != tool_use_id);
+                completed_hosted_searches.insert(tool_use_id.clone());
             },
             CursorStreamEvent::HostedFetch {
                 tool_use_id,
                 url,
                 result_content,
             } => {
+                if completed_hosted_fetches.contains(tool_use_id) {
+                    continue;
+                }
                 if !pending_hosted_fetches.iter().any(|id| id == tool_use_id) {
                     push_hosted_fetch_start(&mut tool_content, tool_use_id, url);
                     hosted_fetch_count = hosted_fetch_count.saturating_add(1);
                 }
                 push_hosted_fetch_result(&mut tool_content, tool_use_id, result_content.clone());
                 pending_hosted_fetches.retain(|id| id != tool_use_id);
+                completed_hosted_fetches.insert(tool_use_id.clone());
             },
             CursorStreamEvent::HostedFetchStarted {
                 tool_use_id,
                 url,
             } => {
-                if !pending_hosted_fetches.iter().any(|id| id == tool_use_id) {
+                if !pending_hosted_fetches.iter().any(|id| id == tool_use_id)
+                    && !completed_hosted_fetches.contains(tool_use_id)
+                {
                     push_hosted_fetch_start(&mut tool_content, tool_use_id, url);
                     pending_hosted_fetches.push(tool_use_id.clone());
                     hosted_fetch_count = hosted_fetch_count.saturating_add(1);
@@ -804,6 +857,13 @@ fn decode_cursor_upstream_with_allowed_mode(
             CursorStreamEvent::End => break,
             _ => {},
         }
+    }
+    for tool_use_id in pending_hosted_searches {
+        push_hosted_search_result(
+            &mut tool_content,
+            &tool_use_id,
+            hosted_web_search_unavailable_result(),
+        );
     }
     for tool_use_id in pending_hosted_fetches {
         push_hosted_fetch_result(
@@ -872,6 +932,15 @@ fn events_from_message_with_allowed(
     eos_filters: &mut [CursorEosFilter],
     terminal_emitted: &mut bool,
 ) {
+    if let Some(query) = msg.interaction_query.as_ref() {
+        if let Some(search) = hosted_web_search_from_query(query) {
+            events.push(search);
+        }
+        if let Some(fetch) = hosted_web_fetch_from_query(query) {
+            events.push(fetch);
+        }
+    }
+
     if let Some(ref exec) = msg.exec_server_message {
         if let Some(ref sid) = exec.exec_id
             && !sid.is_empty()
@@ -976,6 +1045,11 @@ fn push_interaction_stream_events(
         events.push(fetch);
     }
     if let Some(completed) = update.tool_call_completed.as_ref()
+        && let Some(search) = hosted_web_search_from_completed(completed)
+    {
+        events.push(search);
+    }
+    if let Some(completed) = update.tool_call_completed.as_ref()
         && let Some(fetch) = hosted_web_fetch_from_completed(completed)
     {
         events.push(fetch);
@@ -1058,6 +1132,21 @@ fn push_interaction_stream_events(
     }
 }
 
+pub(crate) fn hosted_web_search_from_query(
+    query: &super::proto::InteractionQuery,
+) -> Option<CursorStreamEvent> {
+    let args = query.web_search_request_query.as_ref()?.args.as_ref()?;
+    let raw_id = if args.tool_call_id.trim().is_empty() {
+        format!("interaction-{}", query.id)
+    } else {
+        args.tool_call_id.trim().to_string()
+    };
+    Some(CursorStreamEvent::HostedSearchStarted {
+        tool_use_id: hosted_tool_use_id(&raw_id),
+        query: args.search_term.clone(),
+    })
+}
+
 pub(crate) fn hosted_web_search_from_started(
     started: &super::proto::ToolCallStarted,
 ) -> Option<CursorStreamEvent> {
@@ -1071,9 +1160,63 @@ pub(crate) fn hosted_web_search_from_started(
     let raw_id = (!args.tool_call_id.trim().is_empty())
         .then_some(args.tool_call_id.trim())
         .or_else(|| (!started.call_id.trim().is_empty()).then_some(started.call_id.trim()))?;
-    Some(CursorStreamEvent::HostedSearch {
-        tool_use_id: format!("srvtoolu_{raw_id}"),
+    Some(CursorStreamEvent::HostedSearchStarted {
+        tool_use_id: hosted_tool_use_id(raw_id),
         query: args.search_term.clone(),
+    })
+}
+
+pub(crate) fn hosted_web_search_from_completed(
+    completed: &super::proto::ToolCallCompleted,
+) -> Option<CursorStreamEvent> {
+    let search = completed
+        .tool_call
+        .as_ref()?
+        .web_search_tool_call
+        .as_ref()?;
+    let args = search.args.as_ref()?;
+    let result = search.result.as_ref()?;
+    let raw_id = (!args.tool_call_id.trim().is_empty())
+        .then_some(args.tool_call_id.trim())
+        .or_else(|| (!completed.call_id.trim().is_empty()).then_some(completed.call_id.trim()))?;
+    let result_content = if let Some(success) = result.success.as_ref() {
+        serde_json::Value::Array(
+            success
+                .references
+                .iter()
+                .map(|reference| {
+                    serde_json::json!({
+                        "type": "web_search_result",
+                        "title": reference.title,
+                        "url": reference.url,
+                        "encrypted_content": reference.chunk,
+                        "page_age": null
+                    })
+                })
+                .collect(),
+        )
+    } else {
+        hosted_web_search_unavailable_result()
+    };
+    Some(CursorStreamEvent::HostedSearch {
+        tool_use_id: hosted_tool_use_id(raw_id),
+        query: args.search_term.clone(),
+        result_content,
+    })
+}
+
+pub(crate) fn hosted_web_fetch_from_query(
+    query: &super::proto::InteractionQuery,
+) -> Option<CursorStreamEvent> {
+    let args = query.web_fetch_request_query.as_ref()?.args.as_ref()?;
+    let raw_id = if args.tool_call_id.trim().is_empty() {
+        format!("interaction-{}", query.id)
+    } else {
+        args.tool_call_id.trim().to_string()
+    };
+    Some(CursorStreamEvent::HostedFetchStarted {
+        tool_use_id: hosted_tool_use_id(&raw_id),
+        url: args.url.clone(),
     })
 }
 
@@ -1120,7 +1263,7 @@ pub(crate) fn hosted_web_fetch_from_completed(
         })
     };
     Some(CursorStreamEvent::HostedFetch {
-        tool_use_id: format!("srvtoolu_{raw_id}"),
+        tool_use_id: hosted_tool_use_id(raw_id),
         url: args.url.clone(),
         result_content,
     })
@@ -1144,8 +1287,19 @@ pub(crate) fn hosted_web_fetch_from_started(
         .then_some(args.tool_call_id.trim())
         .or_else(|| (!started.call_id.trim().is_empty()).then_some(started.call_id.trim()))?;
     Some(CursorStreamEvent::HostedFetchStarted {
-        tool_use_id: format!("srvtoolu_{raw_id}"),
+        tool_use_id: hosted_tool_use_id(raw_id),
         url: args.url.clone(),
+    })
+}
+
+fn hosted_tool_use_id(raw_id: &str) -> String {
+    if raw_id.starts_with("srvtoolu_") { raw_id.to_string() } else { format!("srvtoolu_{raw_id}") }
+}
+
+fn hosted_web_search_unavailable_result() -> serde_json::Value {
+    serde_json::json!({
+        "type": "web_search_tool_result_error",
+        "error_code": "unavailable"
     })
 }
 
@@ -1154,6 +1308,27 @@ fn hosted_web_fetch_unavailable_result() -> serde_json::Value {
         "type": "web_fetch_tool_result_error",
         "error_code": "unavailable"
     })
+}
+
+fn push_hosted_search_start(content: &mut Vec<serde_json::Value>, id: &str, query: &str) {
+    content.push(serde_json::json!({
+        "type": "server_tool_use",
+        "id": id,
+        "name": "web_search",
+        "input": {"query": query},
+    }));
+}
+
+fn push_hosted_search_result(
+    content: &mut Vec<serde_json::Value>,
+    id: &str,
+    result_content: serde_json::Value,
+) {
+    content.push(serde_json::json!({
+        "type": "web_search_tool_result",
+        "tool_use_id": id,
+        "content": result_content
+    }));
 }
 
 fn push_hosted_fetch_start(content: &mut Vec<serde_json::Value>, id: &str, url: &str) {
@@ -1283,6 +1458,30 @@ mod tests {
         assert!(matches!(events[1], CursorStreamEvent::TextDelta { .. }));
         assert!(matches!(events[2], CursorStreamEvent::Usage { .. }));
         assert!(matches!(events[3], CursorStreamEvent::End));
+    }
+
+    #[test]
+    fn decodes_hosted_web_search_from_interaction_query_before_ui_updates() {
+        let message = AgentServerMessage {
+            interaction_query: Some(InteractionQuery {
+                id: 7,
+                web_search_request_query: Some(WebSearchRequestQuery {
+                    args: Some(WebSearchArgs {
+                        search_term: "rust async".into(),
+                        tool_call_id: "ws-query-7".into(),
+                    }),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let body = encode_connect_frame(message.encode_to_vec(), 0);
+        let events = decode_upstream_response(&body).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [CursorStreamEvent::HostedSearchStarted { tool_use_id, query }]
+                if tool_use_id == "srvtoolu_ws-query-7" && query == "rust async"
+        ));
     }
 
     #[test]
@@ -1568,9 +1767,20 @@ mod tests {
     #[test]
     fn json_acc_exposes_cursor_hosted_web_search_without_client_pause() {
         let mut acc = AnthropicJsonAcc::new(9);
+        acc.push(&CursorStreamEvent::HostedSearchStarted {
+            tool_use_id: "srvtoolu_ws-1".into(),
+            query: "rust async".into(),
+        });
         acc.push(&CursorStreamEvent::HostedSearch {
             tool_use_id: "srvtoolu_ws-1".into(),
             query: "rust async".into(),
+            result_content: serde_json::json!([{
+                "type": "web_search_result",
+                "title": "Async Rust",
+                "url": "https://example.com/async-rust",
+                "encrypted_content": "Rust async details",
+                "page_age": null
+            }]),
         });
         acc.push(&CursorStreamEvent::TextDelta {
             text: "Search-backed answer".into(),
@@ -1580,6 +1790,7 @@ mod tests {
         assert_eq!(json["content"][0]["name"], "web_search");
         assert_eq!(json["content"][0]["input"]["query"], "rust async");
         assert_eq!(json["content"][1]["type"], "web_search_tool_result");
+        assert_eq!(json["content"][1]["content"][0]["url"], "https://example.com/async-rust");
         assert_eq!(json["content"][2]["type"], "text");
         assert_eq!(json["stop_reason"], "end_turn");
         assert_eq!(json["usage"]["server_tool_use"]["web_search_requests"], 1);

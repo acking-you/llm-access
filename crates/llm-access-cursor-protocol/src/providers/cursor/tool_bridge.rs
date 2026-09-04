@@ -851,11 +851,18 @@ pub fn start_cursor_tool_bridge(
                     Some(pending_from_native_tool(tool_use_id, &emit_name, &adapted));
                 paused = true;
             },
-            CursorStreamEvent::HostedSearch {
+            CursorStreamEvent::HostedSearchStarted {
                 tool_use_id,
                 query,
             } => {
-                framer.emit_hosted_web_search(tool_use_id, query);
+                framer.emit_hosted_web_search_start(tool_use_id, query);
+            },
+            CursorStreamEvent::HostedSearch {
+                tool_use_id,
+                query,
+                result_content,
+            } => {
+                framer.emit_hosted_web_search_result(tool_use_id, query, result_content);
             },
             CursorStreamEvent::HostedFetch {
                 tool_use_id,
@@ -1212,11 +1219,18 @@ pub fn resume_cursor_tool_bridge(
                 CursorStreamEvent::Session {
                     ..
                 } => {},
-                CursorStreamEvent::HostedSearch {
+                CursorStreamEvent::HostedSearchStarted {
                     tool_use_id,
                     query,
                 } => {
-                    framer.emit_hosted_web_search(tool_use_id, query);
+                    framer.emit_hosted_web_search_start(tool_use_id, query);
+                },
+                CursorStreamEvent::HostedSearch {
+                    tool_use_id,
+                    query,
+                    result_content,
+                } => {
+                    framer.emit_hosted_web_search_result(tool_use_id, query, result_content);
                 },
                 CursorStreamEvent::HostedFetch {
                     tool_use_id,
@@ -1736,9 +1750,14 @@ mod tests {
         let _lock = lock_bridge_registry_for_test();
         BridgeRegistry::clear();
         let events = vec![
+            CursorStreamEvent::HostedSearchStarted {
+                tool_use_id: "srvtoolu_ws-1".into(),
+                query: "rust async".into(),
+            },
             CursorStreamEvent::HostedSearch {
                 tool_use_id: "srvtoolu_ws-1".into(),
                 query: "rust async".into(),
+                result_content: serde_json::json!([]),
             },
             CursorStreamEvent::TextDelta {
                 text: "Search-backed answer".into(),

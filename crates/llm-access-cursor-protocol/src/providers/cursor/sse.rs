@@ -167,6 +167,7 @@ fn frame_cursor_stream_with_allowed_mode(
             && !matches!(
                 event,
                 CursorStreamEvent::NativeTool { .. }
+                    | CursorStreamEvent::HostedSearchStarted { .. }
                     | CursorStreamEvent::HostedSearch { .. }
                     | CursorStreamEvent::HostedFetchStarted { .. }
                     | CursorStreamEvent::HostedFetch { .. }
@@ -229,10 +230,15 @@ fn frame_cursor_stream_with_allowed_mode(
                 pending_tools.push((tool_use_id.clone(), name, input_json));
                 saw_tool = true;
             },
+            CursorStreamEvent::HostedSearchStarted {
+                tool_use_id,
+                query,
+            } => framer.emit_hosted_web_search_start(tool_use_id, query),
             CursorStreamEvent::HostedSearch {
                 tool_use_id,
                 query,
-            } => framer.emit_hosted_web_search(tool_use_id, query),
+                result_content,
+            } => framer.emit_hosted_web_search_result(tool_use_id, query, result_content),
             CursorStreamEvent::HostedFetch {
                 tool_use_id,
                 url,
@@ -370,7 +376,10 @@ struct CursorSseState {
     usage_cache_write_tokens: u64,
     hosted_web_search_requests: u64,
     hosted_web_fetch_requests: u64,
+    pending_hosted_web_searches: Vec<String>,
+    completed_hosted_web_searches: BTreeSet<String>,
     pending_hosted_web_fetches: Vec<String>,
+    completed_hosted_web_fetches: BTreeSet<String>,
     /// Last `message_delta` usage progress snapshot (Claude Code Out meter).
     last_progress_input: u64,
     last_progress_output: u64,
@@ -409,7 +418,10 @@ impl Default for CursorSseState {
             usage_cache_write_tokens: 0,
             hosted_web_search_requests: 0,
             hosted_web_fetch_requests: 0,
+            pending_hosted_web_searches: Vec::new(),
+            completed_hosted_web_searches: BTreeSet::new(),
             pending_hosted_web_fetches: Vec::new(),
+            completed_hosted_web_fetches: BTreeSet::new(),
             last_progress_input: 0,
             last_progress_output: 0,
             last_progress_cache_read: 0,
@@ -961,16 +973,28 @@ impl<'a> CursorSseFramer<'a> {
         write_sse_event(self.output, EVENT_CONTENT_BLOCK_STOP, &data);
     }
 
-    /// Emit one complete Cursor-hosted WebSearch lifecycle without asking the
-    /// downstream client to execute it or changing the final stop reason.
-    pub fn emit_hosted_web_search(&mut self, tool_use_id: &str, query: &str) {
+    /// Emit the start of a Cursor-hosted WebSearch as soon as its approval
+    /// query arrives. Cursor does not always repeat the call through the UI
+    /// transcript, so waiting for ToolCallStarted can hide the search.
+    pub fn emit_hosted_web_search_start(&mut self, tool_use_id: &str, query: &str) {
         if self.state.finalized {
+            return;
+        }
+        if self
+            .state
+            .pending_hosted_web_searches
+            .iter()
+            .any(|id| id == tool_use_id)
+            || self
+                .state
+                .completed_hosted_web_searches
+                .contains(tool_use_id)
+        {
             return;
         }
         self.close_open_blocks();
         self.ensure_start();
         let tool_index = self.next_content_block_index();
-        let result_index = self.next_content_block_index();
         write_sse_event(
             self.output,
             EVENT_CONTENT_BLOCK_START,
@@ -1002,6 +1026,41 @@ impl<'a> CursorSseFramer<'a> {
             EVENT_CONTENT_BLOCK_STOP,
             &serde_json::json!({"type": "content_block_stop", "index": tool_index}),
         );
+        self.state
+            .pending_hosted_web_searches
+            .push(tool_use_id.to_string());
+        self.state.hosted_web_search_requests =
+            self.state.hosted_web_search_requests.saturating_add(1);
+    }
+
+    /// Emit the result of a Cursor-hosted WebSearch. A completion without a
+    /// matching approval/start signal is still represented as a full
+    /// lifecycle, while duplicated transcript frames remain idempotent.
+    pub fn emit_hosted_web_search_result(
+        &mut self,
+        tool_use_id: &str,
+        query: &str,
+        result_content: &serde_json::Value,
+    ) {
+        if self.state.finalized
+            || self
+                .state
+                .completed_hosted_web_searches
+                .contains(tool_use_id)
+        {
+            return;
+        }
+        if !self
+            .state
+            .pending_hosted_web_searches
+            .iter()
+            .any(|id| id == tool_use_id)
+        {
+            self.emit_hosted_web_search_start(tool_use_id, query);
+        }
+        self.close_open_blocks();
+        self.ensure_start();
+        let result_index = self.next_content_block_index();
         write_sse_event(
             self.output,
             EVENT_CONTENT_BLOCK_START,
@@ -1011,7 +1070,7 @@ impl<'a> CursorSseFramer<'a> {
                 "content_block": {
                     "type": "web_search_tool_result",
                     "tool_use_id": tool_use_id,
-                    "content": []
+                    "content": result_content
                 }
             }),
         );
@@ -1020,8 +1079,25 @@ impl<'a> CursorSseFramer<'a> {
             EVENT_CONTENT_BLOCK_STOP,
             &serde_json::json!({"type": "content_block_stop", "index": result_index}),
         );
-        self.state.hosted_web_search_requests =
-            self.state.hosted_web_search_requests.saturating_add(1);
+        self.state
+            .pending_hosted_web_searches
+            .retain(|id| id != tool_use_id);
+        self.state
+            .completed_hosted_web_searches
+            .insert(tool_use_id.to_string());
+    }
+
+    fn close_pending_hosted_web_searches(&mut self) {
+        for tool_use_id in self.state.pending_hosted_web_searches.clone() {
+            self.emit_hosted_web_search_result(
+                &tool_use_id,
+                "",
+                &serde_json::json!({
+                    "type": "web_search_tool_result_error",
+                    "error_code": "unavailable"
+                }),
+            );
+        }
     }
 
     /// Emit the start of a Cursor-hosted WebFetch immediately. Waiting for a
@@ -1036,6 +1112,10 @@ impl<'a> CursorSseFramer<'a> {
             .pending_hosted_web_fetches
             .iter()
             .any(|id| id == tool_use_id)
+            || self
+                .state
+                .completed_hosted_web_fetches
+                .contains(tool_use_id)
         {
             return;
         }
@@ -1088,7 +1168,12 @@ impl<'a> CursorSseFramer<'a> {
         url: &str,
         result_content: &serde_json::Value,
     ) {
-        if self.state.finalized {
+        if self.state.finalized
+            || self
+                .state
+                .completed_hosted_web_fetches
+                .contains(tool_use_id)
+        {
             return;
         }
         if !self
@@ -1123,6 +1208,9 @@ impl<'a> CursorSseFramer<'a> {
         self.state
             .pending_hosted_web_fetches
             .retain(|id| id != tool_use_id);
+        self.state
+            .completed_hosted_web_fetches
+            .insert(tool_use_id.to_string());
     }
 
     fn close_pending_hosted_web_fetches(&mut self) {
@@ -1170,6 +1258,7 @@ impl<'a> CursorSseFramer<'a> {
             return;
         }
         self.ensure_start();
+        self.close_pending_hosted_web_searches();
         self.close_pending_hosted_web_fetches();
         self.close_open_blocks();
 
@@ -1312,10 +1401,15 @@ impl CursorSseEncoder {
                 let input_json = serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string());
                 framer.emit_tool_pause(tool_use_id, name, &input_json);
             },
+            CursorStreamEvent::HostedSearchStarted {
+                tool_use_id,
+                query,
+            } => framer.emit_hosted_web_search_start(tool_use_id, query),
             CursorStreamEvent::HostedSearch {
                 tool_use_id,
                 query,
-            } => framer.emit_hosted_web_search(tool_use_id, query),
+                result_content,
+            } => framer.emit_hosted_web_search_result(tool_use_id, query, result_content),
             CursorStreamEvent::HostedFetch {
                 tool_use_id,
                 url,
@@ -2165,9 +2259,26 @@ mod tests {
     #[test]
     fn incremental_encoder_exposes_hosted_web_search_without_tool_pause() {
         let mut encoder = CursorSseEncoder::new("msg_search", "claude-fable-5-1");
+        encoder.push_event(&CursorStreamEvent::HostedSearchStarted {
+            tool_use_id: "srvtoolu_ws-1".into(),
+            query: "rust async".into(),
+        });
+        // Cursor can repeat the approval query as ToolCallStarted. The
+        // downstream lifecycle must remain singular.
+        encoder.push_event(&CursorStreamEvent::HostedSearchStarted {
+            tool_use_id: "srvtoolu_ws-1".into(),
+            query: "rust async".into(),
+        });
         encoder.push_event(&CursorStreamEvent::HostedSearch {
             tool_use_id: "srvtoolu_ws-1".into(),
             query: "rust async".into(),
+            result_content: serde_json::json!([{
+                "type": "web_search_result",
+                "title": "Async Rust",
+                "url": "https://example.com/async-rust",
+                "encrypted_content": "Rust async details",
+                "page_age": null
+            }]),
         });
         encoder.push_event(&CursorStreamEvent::TextDelta {
             text: "Search-backed answer".into(),
@@ -2179,10 +2290,20 @@ mod tests {
             data["content_block"]["type"] == "server_tool_use"
                 && data["content_block"]["name"] == "web_search"
         }));
-        assert!(
+        assert_eq!(
             events
                 .iter()
-                .any(|(_, data)| { data["content_block"]["type"] == "web_search_tool_result" })
+                .filter(|(_, data)| data["content_block"]["type"] == "server_tool_use")
+                .count(),
+            1
+        );
+        let result = events
+            .iter()
+            .find(|(_, data)| data["content_block"]["type"] == "web_search_tool_result")
+            .expect("web_search_tool_result");
+        assert_eq!(
+            result.1["content_block"]["content"][0]["url"],
+            "https://example.com/async-rust"
         );
         let final_delta = events
             .iter()

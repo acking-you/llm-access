@@ -9414,6 +9414,8 @@ async fn process_live_frame_impl(
             // immediately because Cursor blocks on InteractionResponse.
             return expose_collected_tools(pending, pending_shared, sink, replay).await;
         }
+        let hosted_search = super::response::hosted_web_search_from_query(&query);
+        let hosted_fetch = super::response::hosted_web_fetch_from_query(&query);
         match encode_interaction_auto_response(&query) {
             Ok(Some(reply)) => {
                 if !send_frame_or_fail(
@@ -9434,6 +9436,23 @@ async fn process_live_frame_impl(
                 report_terminal_error(sink, terminal_error, error.to_string()).await;
                 return false;
             },
+        }
+        if hosted_search.is_some() || hosted_fetch.is_some() {
+            if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
+                return false;
+            }
+            if let Some(search) = hosted_search
+                && !emit_cursor_or_defer(sink, deferred, replay, search).await
+            {
+                return false;
+            }
+            if let Some(fetch) = hosted_fetch
+                && !emit_cursor_or_defer(sink, deferred, replay, fetch).await
+            {
+                return false;
+            }
+            *useful = true;
+            *last_progress = Instant::now();
         }
         return true;
     }
@@ -10152,6 +10171,15 @@ async fn process_interaction_update(
         *last_progress = Instant::now();
     }
     if let Some(completed) = update.tool_call_completed {
+        if let Some(search) = super::response::hosted_web_search_from_completed(&completed) {
+            if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
+                return false;
+            }
+            if !emit_cursor_or_defer(sink, deferred, replay, search).await {
+                return false;
+            }
+            *useful = true;
+        }
         if let Some(fetch) = super::response::hosted_web_fetch_from_completed(&completed) {
             if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
                 return false;
@@ -21168,6 +21196,55 @@ mod tests {
         decoder.push(&framed).unwrap().into_iter().next().unwrap()
     }
 
+    fn web_search_completed_frame(term: &str) -> super::super::connect::ConnectFrame {
+        use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{
+                AgentServerMessage, InteractionUpdate, ToolCall, ToolCallCompleted, WebSearchArgs,
+                WebSearchReference, WebSearchResult, WebSearchSuccess, WebSearchToolCall,
+            },
+        };
+
+        let mut full = Vec::new();
+        AgentServerMessage {
+            interaction_update: Some(InteractionUpdate {
+                tool_call_completed: Some(ToolCallCompleted {
+                    call_id: "ws-1".into(),
+                    model_call_id: "model-ws".into(),
+                    tool_call: Some(ToolCall {
+                        web_search_tool_call: Some(WebSearchToolCall {
+                            args: Some(WebSearchArgs {
+                                search_term: term.into(),
+                                tool_call_id: "ws-1".into(),
+                            }),
+                            result: Some(WebSearchResult {
+                                success: Some(WebSearchSuccess {
+                                    references: vec![WebSearchReference {
+                                        title: "Async Rust".into(),
+                                        url: "https://example.com/async-rust".into(),
+                                        chunk: "Rust async details".into(),
+                                    }],
+                                }),
+                                error: None,
+                                rejected: None,
+                            }),
+                        }),
+                        ..Default::default()
+                    }),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode(&mut full)
+        .unwrap();
+        let framed = encode_connect_frame(full, 0);
+        let mut decoder = super::super::connect::ConnectFrameDecoder::new();
+        decoder.push(&framed).unwrap().into_iter().next().unwrap()
+    }
+
     fn web_fetch_started_frame(url: &str) -> super::super::connect::ConnectFrame {
         use prost::Message;
 
@@ -21338,7 +21415,7 @@ mod tests {
                 .await;
         assert!(cont, "WebSearch must remain on Cursor's hosted path");
         match event.expect("hosted web search event") {
-            Ok(LiveRunEvent::Cursor(CursorStreamEvent::HostedSearch {
+            Ok(LiveRunEvent::Cursor(CursorStreamEvent::HostedSearchStarted {
                 tool_use_id,
                 query,
             })) => {
@@ -21346,6 +21423,26 @@ mod tests {
                 assert_eq!(query, "rust async");
             },
             other => panic!("expected hosted WebSearch visibility event, got {other:?}"),
+        }
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn web_search_completed_is_visible_downstream_with_cursor_references() {
+        let (cont, event, pending) =
+            drive_native_task_frame(web_search_completed_frame("rust async"), None, None).await;
+        assert!(cont);
+        match event.expect("hosted web search result") {
+            Ok(LiveRunEvent::Cursor(CursorStreamEvent::HostedSearch {
+                tool_use_id,
+                query,
+                result_content,
+            })) => {
+                assert_eq!(tool_use_id, "srvtoolu_ws-1");
+                assert_eq!(query, "rust async");
+                assert_eq!(result_content[0]["url"], "https://example.com/async-rust");
+            },
+            other => panic!("expected hosted WebSearch result, got {other:?}"),
         }
         assert!(pending.is_empty());
     }
@@ -21770,6 +21867,35 @@ mod tests {
         decoder.push(&framed).unwrap().into_iter().next().unwrap()
     }
 
+    fn web_fetch_query_frame(url: &str) -> super::super::connect::ConnectFrame {
+        use prost::Message;
+
+        use super::super::{
+            connect::encode_connect_frame,
+            proto::{AgentServerMessage, FetchArgs, InteractionQuery, WebFetchRequestQuery},
+        };
+
+        let mut full = Vec::new();
+        AgentServerMessage {
+            interaction_query: Some(InteractionQuery {
+                id: 12,
+                web_fetch_request_query: Some(WebFetchRequestQuery {
+                    args: Some(FetchArgs {
+                        url: url.into(),
+                        tool_call_id: "wf-q".into(),
+                    }),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode(&mut full)
+        .unwrap();
+        let framed = encode_connect_frame(full, 0);
+        let mut decoder = super::super::connect::ConnectFrameDecoder::new();
+        decoder.push(&framed).unwrap().into_iter().next().unwrap()
+    }
+
     async fn drive_live_frame_io(
         frame: super::super::connect::ConnectFrame,
         allowed: Option<&BTreeSet<String>>,
@@ -21817,14 +21943,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_search_query_always_uses_cursor_hosted_search() {
+    async fn web_search_query_is_visible_before_cursor_hosted_search_runs() {
         use prost::Message;
 
         let allowed = BTreeSet::from(["web_search".to_string()]);
         let (cont, event, reply) =
             drive_live_frame_io(web_search_query_frame("rust async"), Some(&allowed)).await;
         assert!(cont, "search must stay on Cursor's hosted path");
-        assert!(event.is_none(), "must not expose downstream web_search: {event:?}");
+        match event.expect("hosted search start") {
+            Ok(LiveRunEvent::Cursor(CursorStreamEvent::HostedSearchStarted {
+                tool_use_id,
+                query,
+            })) => {
+                assert_eq!(tool_use_id, "srvtoolu_ws-q");
+                assert_eq!(query, "rust async");
+            },
+            other => panic!("expected hosted WebSearch start, got {other:?}"),
+        }
         let reply = reply.expect("auto-approve frame");
         let decoded = super::super::client::decode_upstream_frames(&reply).unwrap();
         let message = AgentClientMessage::decode(decoded[0].payload.as_ref()).unwrap();
@@ -21835,7 +21970,38 @@ mod tests {
                 .and_then(|r| r.web_search_request_response.as_ref())
                 .and_then(|r| r.approved.as_ref())
                 .is_some(),
-            "advertised web_search must still auto-approve Cursor hosted search"
+            "Cursor hosted search must still be auto-approved"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_fetch_query_is_visible_before_cursor_hosted_fetch_runs() {
+        use prost::Message;
+
+        let (cont, event, reply) =
+            drive_live_frame_io(web_fetch_query_frame("https://example.com/doc"), None).await;
+        assert!(cont, "fetch must stay on Cursor's hosted path");
+        match event.expect("hosted fetch start") {
+            Ok(LiveRunEvent::Cursor(CursorStreamEvent::HostedFetchStarted {
+                tool_use_id,
+                url,
+            })) => {
+                assert_eq!(tool_use_id, "srvtoolu_wf-q");
+                assert_eq!(url, "https://example.com/doc");
+            },
+            other => panic!("expected hosted WebFetch start, got {other:?}"),
+        }
+        let reply = reply.expect("auto-approve frame");
+        let decoded = super::super::client::decode_upstream_frames(&reply).unwrap();
+        let message = AgentClientMessage::decode(decoded[0].payload.as_ref()).unwrap();
+        assert!(
+            message
+                .interaction_response
+                .as_ref()
+                .and_then(|r| r.web_fetch_request_response.as_ref())
+                .and_then(|r| r.approved.as_ref())
+                .is_some(),
+            "Cursor hosted fetch must still be auto-approved"
         );
     }
 
