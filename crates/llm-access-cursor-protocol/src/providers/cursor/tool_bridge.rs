@@ -12,7 +12,7 @@ use crate::{
     anthropic::schema::MessagesRequest,
     providers::cursor::{
         native_tools::adapt_tool_input_for_client,
-        request::is_model_visible_tool_definition,
+        request::{hosted_web_tool_kind, is_model_visible_tool_definition},
         response::CursorStreamEvent,
         sse::CursorSseFramer,
         tool_catalog::resolve_advertised_name,
@@ -30,6 +30,7 @@ pub fn advertised_tool_names(body: &MessagesRequest) -> Option<BTreeSet<String>>
     let names: BTreeSet<String> = tools
         .iter()
         .filter(|tool| is_model_visible_tool_definition(tool))
+        .filter(|tool| hosted_web_tool_kind(tool).is_none())
         .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
         .map(|n| n.to_string())
         .collect();

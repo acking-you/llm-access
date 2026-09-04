@@ -610,6 +610,9 @@ impl AnthropicJsonAcc {
         let mut content = Vec::new();
         for (id, query, result_content) in &self.hosted_searches {
             push_hosted_search_start(&mut content, id, query);
+            if result_content.is_none() && !self.tools.is_empty() {
+                continue;
+            }
             push_hosted_search_result(
                 &mut content,
                 id,
@@ -620,6 +623,9 @@ impl AnthropicJsonAcc {
         }
         for (id, url, result_content) in &self.hosted_fetches {
             push_hosted_fetch_start(&mut content, id, url);
+            if result_content.is_none() && !self.tools.is_empty() {
+                continue;
+            }
             push_hosted_fetch_result(
                 &mut content,
                 id,
@@ -1013,6 +1019,10 @@ pub(crate) fn hosted_web_search_from_completed(
             success
                 .references
                 .iter()
+                // Cursor can return an aggregate summary with no source URL.
+                // It remains in Cursor's context and final answer, but it is
+                // not a citeable search result. Never emit a blank client link.
+                .filter(|reference| !reference.url.trim().is_empty())
                 .map(|reference| {
                     serde_json::json!({
                         "type": "web_search_result",
@@ -1497,6 +1507,7 @@ mod tests {
                 read_args: None,
                 ls_args: None,
                 request_context_args: None,
+                mcp_args: None,
                 shell_stream_args: None,
                 pi_write_args: None,
                 pi_edit_args: None,
@@ -1630,6 +1641,67 @@ mod tests {
         assert_eq!(json["stop_reason"], "end_turn");
         assert_eq!(json["usage"]["input_tokens"].as_u64(), Some(12));
         assert_eq!(json["usage"]["output_tokens"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn json_client_pause_does_not_invent_hosted_failure() {
+        let mut acc = AnthropicJsonAcc::new(1);
+        acc.push(&CursorStreamEvent::HostedSearchStarted {
+            tool_use_id: "srvtoolu_search".into(),
+            query: "weather".into(),
+        });
+        acc.push_native_tool(
+            "read_1".into(),
+            "Read".into(),
+            serde_json::json!({"file_path":"/project/file"}),
+        );
+        let message = acc.into_message_json("msg_pause", "fable");
+        assert_eq!(message["stop_reason"], "tool_use");
+        assert!(!message.to_string().contains("unavailable"));
+        assert_eq!(message["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn hosted_search_does_not_publish_aggregate_summaries_as_blank_links() {
+        use super::super::proto::*;
+        let completed = ToolCallCompleted {
+            call_id: "search_1".into(),
+            tool_call: Some(ToolCall {
+                web_search_tool_call: Some(WebSearchToolCall {
+                    args: Some(WebSearchArgs {
+                        search_term: "weather".into(),
+                        tool_call_id: "search_1".into(),
+                    }),
+                    result: Some(WebSearchResult {
+                        success: Some(WebSearchSuccess {
+                            references: vec![
+                                WebSearchReference {
+                                    title: "Aggregate".into(),
+                                    url: String::new(),
+                                    chunk: "Summary".into(),
+                                },
+                                WebSearchReference {
+                                    title: "Source".into(),
+                                    url: "https://example.com/weather".into(),
+                                    chunk: "Weather".into(),
+                                },
+                            ],
+                        }),
+                        ..Default::default()
+                    }),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let Some(CursorStreamEvent::HostedSearch {
+            result_content, ..
+        }) = hosted_web_search_from_completed(&completed)
+        else {
+            panic!("missing search")
+        };
+        assert_eq!(result_content.as_array().unwrap().len(), 1);
+        assert_eq!(result_content[0]["url"], "https://example.com/weather");
     }
 
     #[test]
@@ -1802,6 +1874,7 @@ mod tests {
                 }),
                 ls_args: None,
                 request_context_args: None,
+                mcp_args: None,
                 shell_stream_args: None,
                 pi_write_args: None,
                 pi_edit_args: None,
@@ -1860,6 +1933,7 @@ mod tests {
                 read_args: None,
                 ls_args: None,
                 request_context_args: None,
+                mcp_args: None,
                 shell_stream_args: None,
                 pi_write_args: None,
                 pi_edit_args: Some(PiEditExecArgs {

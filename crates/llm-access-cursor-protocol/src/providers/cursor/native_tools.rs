@@ -215,28 +215,7 @@ fn map_tool_call(tc: &ToolCall, call_id: String) -> Option<MappedClaudeTool> {
     if let Some(ref mcp) = tc.mcp_tool_call {
         let fallback = crate::providers::cursor::proto::McpArgs::default();
         let args = mcp.args.as_ref().unwrap_or(&fallback);
-        let name = if !args.tool_name.is_empty() {
-            args.tool_name.clone()
-        } else if !args.name.is_empty() {
-            args.name.clone()
-        } else {
-            "mcp_tool".into()
-        };
-        let mut input = serde_json::Map::new();
-        for (k, v) in &args.args {
-            input.insert(k.clone(), decode_mcp_arg_value(v));
-        }
-        // Cursor's provider_identifier is a wire field, not tool input.
-        // Workflow schema is `{name, args}` with additionalProperties: false.
-        return Some(MappedClaudeTool {
-            tool_use_id: if args.tool_call_id.is_empty() {
-                call_id
-            } else {
-                args.tool_call_id.clone()
-            },
-            name,
-            input: serde_json::Value::Object(input),
-        });
+        return Some(map_mcp_tool_args(args, &call_id));
     }
     if let Some(ref todos) = tc.update_todos_tool_call {
         let args = todos.args.as_ref()?;
@@ -624,6 +603,34 @@ fn json_number_from_f64(n: f64) -> Option<serde_json::Value> {
         return Some(serde_json::Value::Number(serde_json::Number::from(n as i64)));
     }
     Some(serde_json::Value::Number(serde_json::Number::from_f64(n)?))
+}
+
+pub(crate) fn map_mcp_tool_args(
+    args: &super::proto::McpArgs,
+    fallback_id: &str,
+) -> MappedClaudeTool {
+    let name = if !args.tool_name.is_empty() {
+        &args.tool_name
+    } else if !args.name.is_empty() {
+        &args.name
+    } else {
+        "mcp_tool"
+    };
+    let input = args
+        .args
+        .iter()
+        .map(|(key, value)| (key.clone(), decode_mcp_arg_value(value)))
+        .collect::<serde_json::Map<_, _>>();
+    MappedClaudeTool {
+        tool_use_id: if args.tool_call_id.is_empty() {
+            fallback_id.to_string()
+        } else {
+            args.tool_call_id.clone()
+        },
+        name: name.to_string(),
+        // Routing/approval fields are not part of the client's input schema.
+        input: serde_json::Value::Object(input),
+    }
 }
 
 fn prost_value_to_json(value: &prost_types::Value) -> Option<serde_json::Value> {

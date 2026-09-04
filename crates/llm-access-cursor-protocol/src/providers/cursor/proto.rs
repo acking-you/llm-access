@@ -1381,6 +1381,10 @@ pub struct ExecServerMessage {
     /// context.
     #[prost(message, optional, tag = "10")]
     pub request_context_args: Option<RequestContextArgs>,
+    /// Cursor Desktop 3.19.7 execution boundary for an MCP call. The earlier
+    /// tool_call_started frame is only a transcript/progress notification.
+    #[prost(message, optional, tag = "11")]
+    pub mcp_args: Option<McpArgs>,
     #[prost(message, optional, tag = "14")]
     pub shell_stream_args: Option<ShellArgs>,
     /// Cursor 3.12+ Pi write exec (field 48).
@@ -1943,6 +1947,12 @@ pub struct RequestContext {
     pub env: Option<RequestContextEnv>,
     #[prost(message, repeated, tag = "11")]
     pub git_repos: Vec<GitRepoInfo>,
+    /// Cursor Desktop 3.19.7: optional capability switches, not permission
+    /// auto-approvals. `false` removes the hosted tool from the agent catalog.
+    #[prost(bool, optional, tag = "17")]
+    pub web_search_enabled: Option<bool>,
+    #[prost(bool, optional, tag = "24")]
+    pub web_fetch_enabled: Option<bool>,
     #[prost(message, repeated, tag = "29")]
     pub agent_skills: Vec<AgentSkill>,
 }
@@ -2021,6 +2031,7 @@ mod tests {
                 description: "demo skill".into(),
                 globs: vec!["**/*.rs".into()],
             }],
+            ..Default::default()
         };
         let mut buf = Vec::new();
         ctx.encode(&mut buf).unwrap();

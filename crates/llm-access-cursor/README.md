@@ -34,6 +34,85 @@ resolves each account's `inherit`, `none`, or `fixed` mode into a
 value. The Cursor process has no provider-specific proxy environment switch or
 second proxy configuration format.
 
+## Web tool ownership and execution
+
+The Messages/Responses definition determines who executes a web tool; its
+display name alone does not. Cursor's hosted tools and client tools must not
+share an execution path:
+
+| Incoming definition | Cursor catalog | Downstream result |
+| --- | --- | --- |
+| Custom `WebSearch` / `WebFetch` (including lowercase names) | MCP with the client's exact schema; corresponding native web capability disabled | `tool_use`, then the client's `tool_result` |
+| Messages `web_search_...` / `web_fetch_...` | Native hosted capability; excluded from client-tool allow-list and MCP | `server_tool_use` and paired server result |
+| Responses `web_search` / `web_search_preview` | Native search and page-fetch capabilities | `web_search_call` items and lifecycle events, not `function_call` |
+| Responses function named `WebSearch` | Client MCP tool | Ordinary `function_call` / `function_call_output` |
+
+In Claude Code, custom `WebSearch` issues a nested Messages request with
+`web_search_20250305`. That nested consumer handles server search progress;
+the main conversation renderer does not render arbitrary server-tool blocks
+as a `WebSearch` invocation. Preserve both layers instead of renaming a
+server-owned call into a client-owned one (which would execute it twice).
+
+Two Cursor wire details are essential:
+
+- `RequestContext.web_search_enabled` (tag 17) and `web_fetch_enabled` (tag
+  24) are optional booleans. Send explicit `false` for capabilities absent
+  from the request; omission retains Cursor's defaults. Approval queries also
+  enforce this policy for older/resumed checkpoints.
+- `ExecServerMessage.mcp_args` (tag 11) is the execution boundary.
+  `tool_call_started` is a progress notification, not evidence that an MCP
+  tool finished. Once Cursor requests execution, hand the exact call to the
+  client without waiting for END or returning an unsupported-exec error.
+  Match duplicate notifications by call identity, not tool name.
+
+`RequestContext.env.project_folder` is Cursor's private project cache, not
+the client's working directory. This gateway owns no such remote cache, so
+it leaves that field empty while retaining `workspace_paths` and
+`process_working_directory`. Setting it to the user's workspace caused
+hosted search to request `Write` of large internal `agent-tools/*.txt` files
+inside the project. Never acknowledge a file write that was not performed.
+
+An unfinished hosted call at a client-tool pause is not an `unavailable`
+result. Responses failures/incomplete calls retain those statuses; they must
+not be converted to completed searches. Replayed `web_search_call` items
+contain action/source metadata, not fetched page bodies: preserve that
+metadata without synthesizing empty successful documents. Aggregate Cursor
+references without URLs are not published as blank source links.
+Responses reasoning deltas also declare and finish their own output item,
+using the same allocated index in streaming events and the final output array.
+Reasoning content remains content, not a fabricated summary; the response
+enters `in_progress` before any output, including when a ping arrives first.
+
+### Source and runtime evidence (2026-09-05)
+
+- [Cursor Desktop 3.19.7 Debian download](https://api2.cursor.sh/updates/download/golden/linux-x64-deb/cursor/3.19), package version
+  `3.19.7-1788393004`, SHA-256
+  `76ba7e221f621edf7beff9e8e39b5a865272bc95855607e58946a9dcc27917e4`.
+  In `workbench.desktop.main.js`, search `agent.v1.RequestContext`,
+  `agent.v1.ExecServerMessage`, `agent.v1.McpArgs`, and
+  `requestContextExecutor.js`; the environment builder takes `projectFolder`
+  from `projectDir`, separately from `workspacePaths`.
+- [Claude Desktop 1.46388.2 Debian download](https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop/claude-desktop_1.46388.2_amd64.deb), SHA-256
+  `98bf54e85e4916068c4281459b0f0431d8ff68034773f3ee98311d7206566ab1`.
+  Extracted `app.asar` and `ion-dist/assets/v1` contain generic stream/SDK
+  handling. Acceptance of `server_tool_use` by those parsers is not evidence
+  that the Claude Code main renderer displays it. The packaged agent SDK is
+  `0.3.260`.
+- Claude Code `2.1.261`, matching the incident's user-agent: its embedded
+  WebSearch implementation constructs the nested versioned-server-tool
+  request. The main renderer reports `Unable to render server tool block`
+  for unsupported server tools. This exact binary was exercised against a
+  loopback canary with only WebSearch execution allowed.
+- The production incident contained a native search followed by a client
+  `Write` of approximately 27 KB, `stop_reason: tool_use`, and a second
+  request supplying the file-write result. The first request took 13.425 s,
+  with zero routing wait and 13.290 s after upstream headers. This establishes
+  the unwanted write/continuation, not a general upstream latency guarantee.
+
+Protocol references: [Anthropic server tools](https://platform.claude.com/docs/en/agents-and-tools/tool-use/server-tools),
+[Anthropic web search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool),
+[Responses web search](https://developers.openai.com/api/docs/guides/tools-web-search).
+
 The process exposes `/v1/messages`, `/v1/messages/count_tokens`,
 `/v1/responses`, `/v1/models`, and the local-only
 `/admin/cursor-gateway/*` management surface. Production Caddy publishes only

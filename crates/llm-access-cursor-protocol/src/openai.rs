@@ -171,7 +171,13 @@ pub fn responses_to_messages(body: &Value) -> anyhow::Result<MessagesRequest> {
         extra.insert("system".into(), instructions.clone());
     }
     if let Some(tools) = body.get("tools") {
-        extra.insert("tools".into(), convert_tools(tools)?);
+        // The Grok adapter owns a separate tool conversion contract. Keep
+        // its existing definitions intact when aligning Cursor's ownership.
+        let cursor_web_tools = !model.as_deref().is_some_and(|model| {
+            crate::registry::GROK_MODELS
+                .contains(&crate::registry::normalize_incoming_model(model).as_str())
+        });
+        extra.insert("tools".into(), convert_tools(tools, cursor_web_tools)?);
     }
     if let Some(effort) = body.pointer("/reasoning/effort") {
         if let Some(value) = effort.as_str() {
@@ -228,7 +234,7 @@ pub fn responses_to_messages(body: &Value) -> anyhow::Result<MessagesRequest> {
     })
 }
 
-fn convert_tools(tools: &Value) -> anyhow::Result<Value> {
+fn convert_tools(tools: &Value, cursor_web_tools: bool) -> anyhow::Result<Value> {
     let Some(items) = tools.as_array() else {
         anyhow::bail!("tools must be an array");
     };
@@ -239,15 +245,18 @@ fn convert_tools(tools: &Value) -> anyhow::Result<Value> {
             .and_then(Value::as_str)
             .unwrap_or("function");
         match kind {
+            "web_search" | "web_search_preview" | "web_fetch" if !cursor_web_tools => {
+                let (name, field) = if kind == "web_fetch" { ("WebFetch", "url") } else { ("WebSearch", "query") };
+                out.push(json!({"name":name,"description":if field == "url" { "Fetch and read a web page" } else { "Search the web" },
+                    "input_schema":{"type":"object","properties":{(field):{"type":"string"}},"required":[field]}}));
+            },
             "web_search" | "web_search_preview" => out.push(json!({
-                "name": "WebSearch",
-                "description": "Search the web",
-                "input_schema": {"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}
+                "type": "web_search_20250305",
+                "name": "web_search"
             })),
             "web_fetch" => out.push(json!({
-                "name": "WebFetch",
-                "description": "Fetch and read a web page",
-                "input_schema": {"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}
+                "type": "web_fetch_20250910",
+                "name": "web_fetch"
             })),
             "x_search" => out.push(json!({
                 "name": "XSearch",
@@ -272,6 +281,15 @@ fn convert_tools(tools: &Value) -> anyhow::Result<Value> {
             }
         }
     }
+    // Responses' web_search capability includes opening result pages. Keep
+    // both operations server-owned; never convert either into a client
+    // function simply because an agent also has a custom WebSearch tool.
+    if cursor_web_tools
+        && out.iter().any(|tool| tool["type"] == "web_search_20250305")
+        && !out.iter().any(|tool| tool["type"] == "web_fetch_20250910")
+    {
+        out.push(json!({"type":"web_fetch_20250910","name":"web_fetch"}));
+    }
     Ok(Value::Array(out))
 }
 
@@ -287,6 +305,14 @@ fn convert_tool_choice(value: &Value) -> Value {
                 "type": "tool",
                 "name": object.get("name").cloned().unwrap_or(json!(""))
             })
+        },
+        Value::Object(object)
+            if matches!(
+                object.get("type").and_then(Value::as_str),
+                Some("web_search" | "web_search_preview")
+            ) =>
+        {
+            json!({"type":"tool","name":"web_search"})
         },
         other => other.clone(),
     }
@@ -388,63 +414,18 @@ fn convert_input(input: Option<&Value>) -> anyhow::Result<(Vec<Message>, Vec<Str
                 });
             },
             "web_search_call" => {
-                let id = item
-                    .get("id")
+                item.get("id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("web_search_call lacks id"))?;
-                let tool_use_id = if id.starts_with("srvtoolu_") {
-                    id.to_string()
-                } else {
-                    format!("srvtoolu_{id}")
-                };
-                let action = item.get("action").cloned().unwrap_or_else(|| json!({}));
-                let action_type = action
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("search");
-                let (name, input, result_type, result_content) = if action_type == "open_page" {
-                    let url = action.get("url").cloned().unwrap_or_else(|| json!(""));
-                    (
-                        "web_fetch",
-                        json!({"url": url}),
-                        "web_fetch_tool_result",
-                        json!({
-                            "type": "web_fetch_result",
-                            "url": url,
-                            "content": {
-                                "type": "document",
-                                "source": {"type": "text", "media_type": "text/plain", "data": ""},
-                                "title": null,
-                                "citations": {"enabled": false}
-                            },
-                            "retrieved_at": null
-                        }),
-                    )
-                } else {
-                    (
-                        "web_search",
-                        json!({
-                            "query": action.get("query").cloned().unwrap_or_else(|| json!(""))
-                        }),
-                        "web_search_tool_result",
-                        json!([]),
-                    )
-                };
+                // Responses replay contains action/source metadata, not
+                // Anthropic's encrypted search content or fetched document.
+                // Preserve exactly that evidence instead of inventing a
+                // successful empty server-tool result (or dropping sources).
                 messages.push(Message {
                     role: "assistant".into(),
-                    content: json!([
-                        {
-                            "type": "server_tool_use",
-                            "id": tool_use_id,
-                            "name": name,
-                            "input": input
-                        },
-                        {
-                            "type": result_type,
-                            "tool_use_id": tool_use_id,
-                            "content": result_content
-                        }
-                    ]),
+                    content: json!([{"type":"text", "text": format!(
+                        "Previous hosted web tool activity (action metadata only; no page body):\n{item}"
+                    )}]),
                 });
             },
             // Responses may carry a compaction result as a standalone item.
@@ -604,6 +585,7 @@ pub struct AnthropicToResponses {
     text_item_id: Option<String>,
     text: String,
     reasoning_text: String,
+    reasoning_output_index: Option<usize>,
     compaction_text: String,
     compaction_item_id: Option<String>,
     compaction_output_index: Option<usize>,
@@ -623,6 +605,17 @@ struct HostedResponsesTool {
     arguments: String,
     output_index: usize,
     completed: bool,
+}
+
+impl HostedResponsesTool {
+    fn action(&self, sources: Vec<Value>) -> Value {
+        let arguments = serde_json::from_str::<Value>(&self.arguments).unwrap_or(Value::Null);
+        if self.name == "web_fetch" {
+            json!({"type":"open_page","url":arguments.get("url").and_then(Value::as_str)})
+        } else {
+            json!({"type":"search","query":arguments.get("query").and_then(Value::as_str),"sources":sources})
+        }
+    }
 }
 
 impl AnthropicToResponses {
@@ -737,25 +730,14 @@ impl AnthropicToResponses {
                 if let Some(usage) = value.pointer("/message/usage") {
                     self.ingest_usage(usage);
                 }
-                self.started = true;
-                self.emit(json!({
-                    "type": "response.created",
-                    "response": self.base_response("in_progress", json!([]))
-                }))
+                self.start_response()
             },
             "content_block_delta" => {
                 let delta = value.get("delta").cloned().unwrap_or(Value::Null);
                 match delta.get("type").and_then(Value::as_str) {
                     Some("thinking_delta") => {
                         if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
-                            self.reasoning_text.push_str(text);
-                            self.emit(json!({
-                                "type": "response.reasoning_text.delta",
-                                "item_id": format!("rs_{}", self.id),
-                                "output_index": 0,
-                                "content_index": 0,
-                                "delta": text
-                            }))
+                            self.reasoning_delta(text)
                         } else {
                             Vec::new()
                         }
@@ -940,25 +922,73 @@ impl AnthropicToResponses {
                 self.saw_keepalive = true;
                 // grok-build /v1/responses idle-watchdogs on a silent body.
                 // Anthropic `ping` must become Responses bytes, not drop.
-                let mut out = Vec::new();
                 if !self.started {
-                    self.started = true;
-                    out.extend(self.emit(json!({
-                        "type": "response.created",
-                        "response": self.base_response("in_progress", json!([]))
-                    })));
+                    return self.start_response();
                 }
-                out.extend(self.emit(json!({
+                self.emit(json!({
                     "type": "response.in_progress",
                     "response": self.base_response(
                         "in_progress",
                         json!(self.output_items.clone())
                     )
-                })));
-                out
+                }))
             },
             _ => Vec::new(),
         }
+    }
+
+    fn start_response(&mut self) -> Vec<u8> {
+        if self.started {
+            return Vec::new();
+        }
+        self.started = true;
+        let mut out = self.emit(json!({
+            "type": "response.created",
+            "response": self.base_response("in_progress", json!([]))
+        }));
+        out.extend(self.emit(json!({
+            "type": "response.in_progress",
+            "response": self.base_response("in_progress", json!([]))
+        })));
+        out
+    }
+
+    fn reasoning_delta(&mut self, text: &str) -> Vec<u8> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let output_index = if let Some(index) = self.reasoning_output_index {
+            index
+        } else {
+            let index = self.allocate_output_index();
+            self.reasoning_output_index = Some(index);
+            out.extend(self.emit(json!({
+                "type": "response.output_item.added",
+                "output_index": index,
+                "item": self.reasoning_item("in_progress")
+            })));
+            index
+        };
+        self.reasoning_text.push_str(text);
+        out.extend(self.emit(json!({
+            "type": "response.reasoning_text.delta",
+            "item_id": format!("rs_{}", self.id),
+            "output_index": output_index,
+            "content_index": 0,
+            "delta": text
+        })));
+        out
+    }
+
+    fn reasoning_item(&self, status: &str) -> Value {
+        json!({
+            "type": "reasoning",
+            "id": format!("rs_{}", self.id),
+            "status": status,
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": self.reasoning_text}]
+        })
     }
 
     fn text_delta(&mut self, text: Option<&str>) -> Vec<u8> {
@@ -1005,6 +1035,9 @@ impl AnthropicToResponses {
     }
 
     fn start_hosted_tool(&mut self, anthropic_index: usize, block: &Value) -> Vec<u8> {
+        if !matches!(block.get("name").and_then(Value::as_str), Some("web_search" | "web_fetch")) {
+            return Vec::new();
+        }
         let tool_use_id = block
             .get("id")
             .and_then(Value::as_str)
@@ -1025,7 +1058,8 @@ impl AnthropicToResponses {
         let item = json!({
             "type": "web_search_call",
             "id": item_id,
-            "status": "in_progress"
+            "status": "in_progress",
+            "action": {"type": if name == "web_fetch" { "open_page" } else { "search" }}
         });
         self.output_items.push(item.clone());
         self.hosted_tools.push(HostedResponsesTool {
@@ -1069,39 +1103,32 @@ impl AnthropicToResponses {
         };
         let (item_id, output_index, action) = {
             let tool = &self.hosted_tools[index];
-            let arguments = serde_json::from_str::<Value>(&tool.arguments).unwrap_or_else(|_| {
-                if tool.name == "web_fetch" { json!({"url": ""}) } else { json!({"query": ""}) }
-            });
-            let action = if tool.name == "web_fetch" {
-                json!({
-                    "type": "open_page",
-                    "url": arguments.get("url").and_then(Value::as_str)
+            let sources = block
+                .get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|result| {
+                    result
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .filter(|url| !url.trim().is_empty())
+                        .map(|url| json!({"type": "url", "url": url}))
                 })
-            } else {
-                let sources = block
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|result| {
-                        result
-                            .get("url")
-                            .and_then(Value::as_str)
-                            .map(|url| json!({"type": "url", "url": url}))
-                    })
-                    .collect::<Vec<_>>();
-                json!({
-                    "type": "search",
-                    "query": arguments.get("query").and_then(Value::as_str).unwrap_or(""),
-                    "sources": sources
-                })
-            };
-            (tool.item_id.clone(), tool.output_index, action)
+                .collect();
+            (tool.item_id.clone(), tool.output_index, tool.action(sources))
         };
+        let failed = block
+            .get("content")
+            .and_then(|content| content.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(|kind| {
+                matches!(kind, "web_search_tool_result_error" | "web_fetch_tool_result_error")
+            });
         let item = json!({
             "type": "web_search_call",
             "id": item_id,
-            "status": "completed",
+            "status": if failed { "failed" } else { "completed" },
             "action": action
         });
         if let Some(stored) = self
@@ -1112,11 +1139,15 @@ impl AnthropicToResponses {
             *stored = item.clone();
         }
         self.hosted_tools[index].completed = true;
-        let mut out = self.emit(json!({
-            "type": "response.web_search_call.completed",
-            "output_index": output_index,
-            "item_id": item_id
-        }));
+        let mut out = if failed {
+            Vec::new()
+        } else {
+            self.emit(json!({
+                "type": "response.web_search_call.completed",
+                "output_index": output_index,
+                "item_id": item_id
+            }))
+        };
         out.extend(self.emit(json!({
             "type": "response.output_item.done",
             "output_index": output_index,
@@ -1253,6 +1284,20 @@ impl AnthropicToResponses {
 
     fn close_open_items(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
+        if let Some(output_index) = self.reasoning_output_index {
+            out.extend(self.emit(json!({
+                "type": "response.reasoning_text.done",
+                "item_id": format!("rs_{}", self.id),
+                "output_index": output_index,
+                "content_index": 0,
+                "text": self.reasoning_text
+            })));
+            out.extend(self.emit(json!({
+                "type": "response.output_item.done",
+                "output_index": output_index,
+                "item": self.reasoning_item("completed")
+            })));
+        }
         if let Some(item_id) = self.text_item_id.clone() {
             let output_index = self.text_output_index.unwrap_or(0);
             out.extend(self.emit(json!({
@@ -1293,7 +1338,28 @@ impl AnthropicToResponses {
             })));
         }
         for (index, mut item) in self.output_items.clone().into_iter().enumerate() {
-            if item.get("status").and_then(Value::as_str) == Some("completed") {
+            if matches!(
+                item.get("status").and_then(Value::as_str),
+                Some("completed" | "failed" | "incomplete")
+            ) {
+                continue;
+            }
+            if item.get("type").and_then(Value::as_str) == Some("web_search_call") {
+                // A client-tool pause or interrupted stream is not a
+                // successful web search. Retain the real allocated index
+                // and terminal item status in both SSE and final output.
+                let hosted = self
+                    .hosted_tools
+                    .iter()
+                    .find(|tool| item["id"] == tool.item_id);
+                let output_index = hosted.map_or(index, |tool| tool.output_index);
+                item["status"] = json!("incomplete");
+                if let Some(hosted) = hosted {
+                    item["action"] = hosted.action(Vec::new());
+                }
+                self.output_items[index] = item.clone();
+                out.extend(self.emit(json!({"type":"response.output_item.done",
+                    "output_index":output_index,"item":item})));
                 continue;
             }
             if item.get("id").and_then(Value::as_str) == self.compaction_item_id.as_deref() {
@@ -1354,18 +1420,10 @@ impl AnthropicToResponses {
     }
 
     fn final_output(&self) -> Value {
-        let mut output = Vec::new();
-        if !self.reasoning_text.is_empty() {
-            output.push(json!({
-                "type": "reasoning",
-                "id": format!("rs_{}", self.id),
-                "summary": [{
-                    "type": "summary_text",
-                    "text": self.reasoning_text
-                }]
-            }));
-        }
         let mut indexed_output = Vec::new();
+        if let Some(output_index) = self.reasoning_output_index {
+            indexed_output.push((output_index, self.reasoning_item("completed")));
+        }
         if let Some(item_id) = &self.text_item_id {
             indexed_output.push((
                 self.text_output_index.unwrap_or(usize::MAX),
@@ -1384,7 +1442,9 @@ impl AnthropicToResponses {
             ));
         }
         for (fallback_index, mut item) in self.output_items.iter().cloned().enumerate() {
-            item["status"] = json!("completed");
+            if item.get("type").and_then(Value::as_str) != Some("web_search_call") {
+                item["status"] = json!("completed");
+            }
             let item_id = item.get("id").and_then(Value::as_str);
             let output_index = match item.get("type").and_then(Value::as_str) {
                 Some("function_call") => self
@@ -1406,8 +1466,7 @@ impl AnthropicToResponses {
             indexed_output.push((output_index, item));
         }
         indexed_output.sort_by_key(|(index, _)| *index);
-        output.extend(indexed_output.into_iter().map(|(_, item)| item));
-        Value::Array(output)
+        Value::Array(indexed_output.into_iter().map(|(_, item)| item).collect())
     }
 
     fn base_response(&self, status: &str, output: Value) -> Value {
@@ -1757,12 +1816,22 @@ mod tests {
             "tools": [{"type":"web_search"}, {"type":"web_fetch"}]
         });
         let request = responses_to_messages(&body).unwrap();
-        assert_eq!(request.extra["tools"][0]["name"], "WebSearch");
-        assert_eq!(request.extra["tools"][1]["name"], "WebFetch");
-        assert_eq!(request.messages[0].content[0]["name"], "web_search");
-        assert_eq!(request.messages[0].content[0]["input"]["query"], "rust async");
-        assert_eq!(request.messages[1].content[0]["name"], "web_fetch");
-        assert_eq!(request.messages[1].content[0]["input"]["url"], "https://example.com/doc");
+        assert_eq!(request.extra["tools"][0]["type"], "web_search_20250305");
+        assert_eq!(request.extra["tools"][1]["type"], "web_fetch_20250910");
+        for (message, item) in request
+            .messages
+            .iter()
+            .zip(body["input"].as_array().unwrap())
+        {
+            assert_eq!(message.content[0]["type"], "text");
+            assert!(
+                message.content[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&item.to_string())
+            );
+            assert_eq!(message.content.as_array().unwrap().len(), 1);
+        }
     }
 
     #[test]
@@ -1835,6 +1904,71 @@ mod tests {
         assert!(rendered.contains("\"type\":\"response.web_search_call.completed\""));
         assert!(rendered.contains("\"type\":\"open_page\""));
         assert!(rendered.contains("https://example.com/doc"));
+    }
+
+    #[test]
+    fn web_tool_failures_and_pauses_are_not_completed_searches() {
+        for (result, status) in [
+            (
+                Some(json!({"type":"web_search_tool_result_error","error_code":"unavailable"})),
+                "failed",
+            ),
+            (None, "incomplete"),
+        ] {
+            let mut content = vec![
+                json!({"type":"server_tool_use","id":"srvtoolu_search","name":"web_search","input":{"query":"weather"}}),
+            ];
+            if let Some(result) = result {
+                content.push(json!({"type":"web_search_tool_result","tool_use_id":"srvtoolu_search","content":result}));
+            }
+            let input = json!({"content":content,"stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1}});
+            let mut translator = AnthropicToResponses::new("resp_test".into(), "fable".into());
+            let bytes = translator.push(&anthropic_message_to_sse(&input, "fable"));
+            let rendered = String::from_utf8(bytes).unwrap();
+            assert!(!rendered.contains("response.web_search_call.completed"));
+            let response = messages_json_to_responses(&input, "resp_test", "fable");
+            assert_eq!(response["output"][0]["status"], status);
+            assert_eq!(response["output"][0]["action"]["type"], "search");
+            assert_eq!(response["output"][0]["action"]["query"], "weather");
+        }
+    }
+
+    #[test]
+    fn responses_custom_web_search_function_remains_client_owned() {
+        let request = responses_to_messages(&json!({"input":"search","tools":[
+            {"type":"function","name":"WebSearch","parameters":{"type":"object","required":["query"]}}
+        ]})).unwrap();
+        assert!(request.extra["tools"][0].get("type").is_none());
+        assert_eq!(request.extra["tools"][0]["name"], "WebSearch");
+        assert_eq!(
+            crate::providers::cursor::request::cursor_request_context(&request).web_search_enabled,
+            Some(false)
+        );
+        let hosted = responses_to_messages(&json!({"input":"search","tools":[{"type":"web_search"}], "tool_choice":{"type":"web_search"}})).unwrap();
+        let context = crate::providers::cursor::request::cursor_request_context(&hosted);
+        assert_eq!(context.web_search_enabled, Some(true));
+        assert_eq!(context.web_fetch_enabled, Some(true));
+        assert!(
+            crate::providers::cursor::tool_bridge::advertised_tool_names(&hosted)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(hosted.extra["tool_choice"], json!({"type":"tool","name":"web_search"}));
+    }
+
+    #[test]
+    fn cursor_web_alignment_preserves_grok_responses_tools() {
+        let request = responses_to_messages(
+            &json!({"model":"grok-4.6","input":"search","tools":[{"type":"web_search"}]}),
+        )
+        .unwrap();
+        let translated = crate::providers::grok::translate::request::translate_request(
+            &request,
+            "grok-4.6".into(),
+        )
+        .unwrap();
+        let json = serde_json::to_value(translated).unwrap();
+        assert_eq!(json["tools"], json!([{"type":"web_search"}]));
     }
 
     #[test]
@@ -1915,6 +2049,7 @@ mod tests {
             .collect();
         assert_eq!(types, vec![
             "response.created".to_string(),
+            "response.in_progress".to_string(),
             "response.output_item.added".to_string(),
             "response.content_part.added".to_string(),
             "response.output_text.delta".to_string(),
@@ -2127,6 +2262,79 @@ data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":
         );
         assert!(rest.contains("data: [DONE]"), "{rest}");
         assert!(!rest.contains("\"type\":\"response.failed\""), "{rest}");
+    }
+
+    #[test]
+    fn reasoning_and_web_search_keep_allocated_indexes_and_item_lifecycles() {
+        let message = json!({
+            "content": [
+                {"type":"text","text":"Checking."},
+                {"type":"thinking","thinking":"checking sources"},
+                {"type":"server_tool_use","id":"srvtoolu_search","name":"web_search","input":{"query":"Rust docs"}},
+                {"type":"web_search_tool_result","tool_use_id":"srvtoolu_search","content":[]}
+            ],
+            "stop_reason":"end_turn"
+        });
+        let mut translator =
+            AnthropicToResponses::new("resp_indexes".into(), "claude-fable-5-1".into());
+        let bytes = translator.push(&anthropic_message_to_sse(&message, "claude-fable-5-1"));
+        let events: Vec<Value> = parse_sse_events(&bytes)
+            .iter()
+            .filter_map(|event| serde_json::from_str(&event.data).ok())
+            .collect();
+        assert_eq!(events[0]["type"], "response.created");
+        assert_eq!(events[1]["type"], "response.in_progress");
+        let mut added = std::collections::HashMap::new();
+        let mut done = std::collections::HashSet::new();
+        for event in &events {
+            if event["type"] == "response.output_item.added" {
+                let id = event["item"]["id"].as_str().unwrap();
+                assert!(
+                    added
+                        .insert(id, event["output_index"].as_u64().unwrap())
+                        .is_none()
+                );
+            }
+            if let Some(id) = event.get("item_id").and_then(Value::as_str) {
+                assert_eq!(added.get(id).copied(), event["output_index"].as_u64());
+            }
+            if event["type"] == "response.output_item.done" {
+                let id = event["item"]["id"].as_str().unwrap();
+                assert_eq!(added.get(id).copied(), event["output_index"].as_u64());
+                assert!(done.insert(id));
+            }
+        }
+        let response = terminal_response(&bytes).unwrap();
+        let output = response["output"].as_array().unwrap();
+        assert_eq!(output.len(), 3);
+        for (index, item) in output.iter().enumerate() {
+            let id = item["id"].as_str().unwrap();
+            assert_eq!(added[id], index as u64);
+            assert!(done.contains(id));
+        }
+        assert_eq!(output[1]["type"], "reasoning");
+        assert_eq!(output[1]["content"][0]["type"], "reasoning_text");
+        assert_eq!(output[1]["content"][0]["text"], "checking sources");
+        assert_eq!(output[1]["summary"], json!([]));
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "response.reasoning_text.done")
+        );
+        assert_eq!(reasoning_text(&output[1]), "checking sources");
+    }
+
+    #[test]
+    fn ping_before_message_start_does_not_duplicate_response_creation() {
+        let mut translator =
+            AnthropicToResponses::new("resp_ping_first".into(), "claude-fable-5-1".into());
+        let mut bytes = translator.push(&encode_sse_event(Some("ping"), r#"{"type":"ping"}"#));
+        bytes.extend(translator.push(&encode_sse_event(Some("message_start"),
+            r#"{"type":"message_start","message":{"model":"claude-fable-5-1","usage":{"input_tokens":4}}}"#)));
+        let text = String::from_utf8(bytes).unwrap();
+        assert_eq!(text.matches("response.created").count(), 1);
+        assert_eq!(text.matches("response.in_progress").count(), 1);
+        assert_eq!(translator.input_tokens, 4);
     }
 
     #[test]

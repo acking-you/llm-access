@@ -98,8 +98,8 @@ const SYSTEM_CLOSE: &str = "===== END_CLAUDE_CODE_SYSTEM =====";
 /// grok-build wire names (`read_file`, `write`, `list_dir`,
 /// `run_terminal_command`, …) must **not** be listed here. If they
 /// are treated as native, `omit_tools` hides them and XML `<tool_use>` recovery
-/// leaves them as text. WebSearch/WebFetch are the deliberate exception: both
-/// downstream spellings resolve to Cursor's hosted tools and stay upstream.
+/// leaves them as text. Custom WebSearch/WebFetch tools are client-owned too;
+/// only versioned server-tool definitions enable Cursor's hosted web tools.
 const CURSOR_NATIVE_TOOL_NAMES: &[&str] = &[
     "Bash",
     "Shell",
@@ -123,11 +123,6 @@ const CURSOR_NATIVE_TOOL_NAMES: &[&str] = &[
     "Find",
     "Delete",
     "Ls",
-    "WebSearch",
-    "web_search",
-    "WebFetch",
-    "web_fetch",
-    "Fetch",
     "TodoWrite",
     "TodoRead",
     "AskUserQuestion",
@@ -145,6 +140,11 @@ const CURSOR_NATIVE_TOOL_NAMES: &[&str] = &[
 /// avoids accidentally exposing internal hooks while covering the built-ins in
 /// Claude Code 2.1.x and later.
 const CLAUDE_CLIENT_ONLY_TOOL_NAMES: &[&str] = &[
+    "WebSearch",
+    "web_search",
+    "WebFetch",
+    "web_fetch",
+    "Fetch",
     // Claude Code's current built-ins and the names still emitted by older
     // 2.x clients.  These tools have no Cursor ExecServerMessage result
     // envelope; they must be registered in the Cursor MCP catalog and
@@ -534,6 +534,21 @@ pub(crate) fn is_model_visible_tool_definition(tool: &serde_json::Value) -> bool
         || lower.contains("not for model output"))
 }
 
+/// Ownership comes from the API definition, never the display name. Claude
+/// Code's custom `WebSearch` executes a nested Messages request advertising
+/// `web_search_20250305`; exposing that server tool in the outer conversation
+/// bypasses the client's tool executor and cannot render its search UI.
+pub(crate) fn hosted_web_tool_kind(tool: &serde_json::Value) -> Option<&'static str> {
+    let kind = tool.get("type")?.as_str()?;
+    if kind.starts_with("web_search_") {
+        Some("web_search")
+    } else if kind.starts_with("web_fetch_") {
+        Some("web_fetch")
+    } else {
+        None
+    }
+}
+
 /// Cursor's MCP registry limits names to 64 characters. Its observed
 /// shortening rule is the first 57 characters followed by seven lowercase
 /// SHA-256 hex characters. Use the same wire spelling before registration so
@@ -816,7 +831,7 @@ pub fn claude_local_mcp_tools(req: &MessagesRequest) -> Option<super::proto::Mcp
         .iter()
         .filter_map(|tool| {
             let name = tool.get("name")?.as_str()?.to_string();
-            if !is_model_visible_tool_definition(tool) {
+            if !is_model_visible_tool_definition(tool) || hosted_web_tool_kind(tool).is_some() {
                 return None;
             }
             if !advertise_as_cursor_mcp(&name, grok_build_request) {
@@ -934,7 +949,26 @@ pub fn cursor_request_context(req: &MessagesRequest) -> super::proto::RequestCon
     let message_contents = req.messages.iter().map(|m| &m.content);
     let cwd = crate::project::cwd_from_request(system, message_contents);
     let branch_hint = branch_from_request(req);
-    request_context_from_cwd(cwd.as_deref(), branch_hint.as_deref())
+    let mut context = request_context_from_cwd(cwd.as_deref(), branch_hint.as_deref());
+    let hosted = |kind| {
+        req.extra
+            .get("tools")
+            .and_then(|tools| tools.as_array())
+            .is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| hosted_web_tool_kind(tool) == Some(kind))
+            })
+    };
+    let tools_disabled = req
+        .extra
+        .get("tool_choice")
+        .and_then(|choice| choice.get("type"))
+        .and_then(|kind| kind.as_str())
+        == Some("none");
+    context.web_search_enabled = Some(!tools_disabled && hosted("web_search"));
+    context.web_fetch_enabled = Some(!tools_disabled && hosted("web_fetch"));
+    context
 }
 
 /// Best-effort parse when only UserMessage text is available (no Anthropic
@@ -961,7 +995,11 @@ fn request_context_from_cwd(
         shell: String::new(),
         sandbox_enabled: false,
         time_zone: String::new(),
-        project_folder: cwd.to_string(),
+        // Cursor's projectFolder is its private .cursor/projects cache, NOT
+        // the user's workspace. We do not own a remote Cursor cache. Claiming
+        // cwd here makes hosted search spill results to cwd/agent-tools and
+        // incorrectly exposes the internal write as a client Write tool.
+        project_folder: String::new(),
         process_working_directory: cwd.to_string(),
     };
     let git_repos = branch_hint
@@ -1446,7 +1484,7 @@ fn render_tools_block(req: &MessagesRequest, mode: ToolDumpMode) -> Option<Strin
         .iter()
         .filter_map(|t| {
             let name = t.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            if !is_model_visible_tool_definition(t) {
+            if !is_model_visible_tool_definition(t) || hosted_web_tool_kind(t).is_some() {
                 return None;
             }
             let local = is_claude_local_tool_name(name);
@@ -3181,7 +3219,7 @@ mod tests {
     }
 
     #[test]
-    fn grok_build_tool_dump_keeps_hosted_search_on_cursor() {
+    fn grok_build_tool_dump_keeps_custom_search_in_mcp_catalog() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             std::env::remove_var("CCP_CURSOR_FORCE_TOOLS_IN_PROMPT");
@@ -3214,9 +3252,12 @@ mod tests {
         );
         assert!(
             !parts.user_text.contains("web_search"),
-            "web_search must use Cursor's hosted tool, not a client-local alias: {}",
+            "registered web_search schema must not be duplicated in the prompt: {}",
             parts.user_text
         );
+        let tools = claude_local_mcp_tools(&req).unwrap();
+        assert!(tools.tools.iter().any(|tool| tool.name == "web_search"));
+        assert_eq!(cursor_request_context(&req).web_search_enabled, Some(false));
         assert!(
             parts.user_text.contains("\"name\":\"grep\""),
             "grok grep must stay visible even though Cursor Grep differs only by case: {}",
@@ -3251,6 +3292,59 @@ mod tests {
             "grok-build dump must not use the Claude Code Workflow preface: {}",
             parts.user_text
         );
+    }
+
+    #[test]
+    fn web_tool_ownership_follows_definitions_not_names() {
+        use prost::Message;
+
+        use super::super::tool_bridge::advertised_tool_names;
+
+        for name in ["WebSearch", "web_search", "WebFetch", "web_fetch"] {
+            let request: MessagesRequest = serde_json::from_value(serde_json::json!({
+                "messages": [{"role":"user","content":"Search the web"}],
+                "tools": [{"name":name,"input_schema":{
+                    "type":"object","properties":{"query":{"type":"string"},
+                    "url":{"type":"string"},"prompt":{"type":"string"}},
+                    "required":["query","prompt"]
+                }}]
+            }))
+            .unwrap();
+            let context = cursor_request_context(&request);
+            assert_eq!(context.web_search_enabled, Some(false));
+            assert_eq!(context.web_fetch_enabled, Some(false));
+            assert_eq!(advertised_tool_names(&request).unwrap(), [name.to_string()].into());
+            let mcp = claude_local_mcp_tools(&request).unwrap();
+            assert_eq!(mcp.tools[0].name, name);
+            assert_eq!(
+                mcp.tools[0].input_schema,
+                Some(mcp_input_schema_value(&request.extra["tools"][0]))
+            );
+            assert!(is_client_only_tool_name(name));
+        }
+
+        let mut request: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role":"user","content":"Search the web"}],
+            "tools": [
+                {"type":"web_search_20250305","name":"web_search"},
+                {"type":"web_fetch_20250910","name":"web_fetch"}
+            ]
+        }))
+        .unwrap();
+        let context = cursor_request_context(&request);
+        assert_eq!(context.web_search_enabled, Some(true));
+        assert_eq!(context.web_fetch_enabled, Some(true));
+        assert!(advertised_tool_names(&request).unwrap().is_empty());
+        assert!(claude_local_mcp_tools(&request).is_none());
+        // Tags 17 and 24, verified against Cursor Desktop 3.19.7. False must
+        // remain present on the wire; omission leaves the hosted default on.
+        assert_eq!(context.encode_to_vec(), [0x88, 0x01, 1, 0xc0, 0x01, 1]);
+        request
+            .extra
+            .insert("tool_choice".into(), serde_json::json!({"type":"none"}));
+        assert_eq!(cursor_request_context(&request).encode_to_vec(), [
+            0x88, 0x01, 0, 0xc0, 0x01, 0
+        ]);
     }
 
     #[test]
@@ -3313,7 +3407,7 @@ mod tests {
         assert!(request_context_is_populated(&ctx));
         let env = ctx.env.as_ref().expect("env");
         assert_eq!(env.workspace_paths, vec![cwd.clone()]);
-        assert_eq!(env.project_folder, cwd);
+        assert!(env.project_folder.is_empty());
         assert_eq!(env.process_working_directory, cwd);
         assert_eq!(ctx.git_repos.len(), 1);
         assert_eq!(ctx.git_repos[0].path, cwd);

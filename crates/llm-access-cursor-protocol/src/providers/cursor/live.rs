@@ -9274,6 +9274,29 @@ async fn process_live_frame_impl(
     }
 
     if let Some(query) = message.interaction_query {
+        if let Some(context) = turn_ctx.as_ref().map(|ctx| ctx.request_context)
+            && let Some(response) = web_tool_policy_rejection(&query, context)
+        {
+            let reply = match encode_agent_message(&AgentClientMessage {
+                interaction_response: Some(response),
+                ..Default::default()
+            }) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    report_terminal_error(sink, terminal_error, error.to_string()).await;
+                    return false;
+                },
+            };
+            return send_frame_or_fail(
+                outbound,
+                sink,
+                terminal_error,
+                reply,
+                "web tool policy reply",
+                frame_session_id,
+            )
+            .await;
+        }
         if let Some(ask) = query.ask_question_interaction_query.as_ref()
             && let Some(emit_name) = advertised_ask_user_question(allowed_tool_names)
         {
@@ -9377,6 +9400,44 @@ async fn process_live_frame_impl(
                 },
             }
             return true;
+        }
+
+        if let Some(args) = exec.mcp_args.as_ref() {
+            let mapped =
+                super::native_tools::map_mcp_tool_args(args, &format!("mcp_exec_{}", exec.id));
+            if let Some(name) = client_only_anthropic_name(
+                &mapped.name,
+                &args.provider_identifier,
+                allowed_tool_names,
+            ) {
+                if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
+                    return false;
+                }
+                let mut client_exec = mcp_client_only_pending_exec(&mapped);
+                client_exec.claude_name = name.clone();
+                client_exec.claude_input = adapt_client_tool_input(&name, mapped.input);
+                // Update the UI-start placeholder with authoritative exec
+                // arguments. Match the call identity, not the tool name:
+                // parallel WebSearch calls must remain separate operations.
+                if let Some(queued) = pending
+                    .collecting
+                    .iter_mut()
+                    .find(|queued| queued.exec_id == client_exec.exec_id)
+                {
+                    queued.claude_input = client_exec.claude_input;
+                    queued.claude_name = client_exec.claude_name;
+                } else {
+                    pending.queue(client_exec, Duration::ZERO);
+                }
+                *last_progress = Instant::now();
+                *useful = true;
+                // Cursor is now waiting for execution, so waiting for END
+                // deadlocks; throwing "unsupported exec" contaminates the
+                // model history. Hand off to the client, which owns both its
+                // permission checks and execution. ClientOnly continuation
+                // replays the resulting tool_result on a fresh Cursor turn.
+                return expose_collected_tools(pending, pending_shared, sink, replay).await;
+            }
         }
 
         let Some(mut native) = PendingCursorExec::from_server(&exec) else {
@@ -9873,7 +9934,11 @@ async fn process_interaction_update(
         // duplicate ClientOnly Edit and Cursor keeps waiting on exec 503s.
         let hosted_search = super::response::hosted_web_search_from_started(&started);
         let hosted_fetch = super::response::hosted_web_fetch_from_started(&started);
-        if let Some(search) = hosted_search.as_ref() {
+        if let Some(search) = hosted_search.as_ref()
+            && turn_ctx
+                .as_ref()
+                .is_none_or(|ctx| ctx.request_context.web_search_enabled != Some(false))
+        {
             if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
                 return false;
             }
@@ -9883,7 +9948,11 @@ async fn process_interaction_update(
             *useful = true;
             *last_progress = Instant::now();
         }
-        if let Some(fetch) = hosted_fetch.as_ref() {
+        if let Some(fetch) = hosted_fetch.as_ref()
+            && turn_ctx
+                .as_ref()
+                .is_none_or(|ctx| ctx.request_context.web_fetch_enabled != Some(false))
+        {
             if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
                 return false;
             }
@@ -9916,6 +9985,8 @@ async fn process_interaction_update(
         }
         if let Some(mut mapped) = map_tool_call_started(&started)
             && !pi_edit_exec_backed
+            && hosted_search.is_none()
+            && hosted_fetch.is_none()
         {
             let streamed = logical_tools_waiting
                 .partial_args_for(&started.call_id, &started.model_call_id)
@@ -10063,7 +10134,11 @@ async fn process_interaction_update(
         *last_progress = Instant::now();
     }
     if let Some(completed) = update.tool_call_completed {
-        if let Some(search) = super::response::hosted_web_search_from_completed(&completed) {
+        if let Some(search) = super::response::hosted_web_search_from_completed(&completed)
+            && turn_ctx
+                .as_ref()
+                .is_none_or(|ctx| ctx.request_context.web_search_enabled != Some(false))
+        {
             if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
                 return false;
             }
@@ -10072,7 +10147,11 @@ async fn process_interaction_update(
             }
             *useful = true;
         }
-        if let Some(fetch) = super::response::hosted_web_fetch_from_completed(&completed) {
+        if let Some(fetch) = super::response::hosted_web_fetch_from_completed(&completed)
+            && turn_ctx
+                .as_ref()
+                .is_none_or(|ctx| ctx.request_context.web_fetch_enabled != Some(false))
+        {
             if !flush_turn_coalescer(sink, deferred, replay, turn_ctx.as_deref_mut()).await {
                 return false;
             }
@@ -11272,6 +11351,42 @@ fn encode_interaction_auto_response(
         client_heartbeat: None,
     })
     .map(Some)
+}
+
+/// RequestContext disables hosted capabilities in the upstream catalog. Also
+/// enforce that boundary on approval queries (including a resumed checkpoint
+/// whose old catalog still contained the hosted tool). Do not manufacture a
+/// client WebFetch input: its schema can require a prompt that Cursor's
+/// native FetchArgs does not carry. The exact client schema lives on MCP.
+fn web_tool_policy_rejection(
+    query: &InteractionQuery,
+    context: &RequestContext,
+) -> Option<InteractionResponse> {
+    let rejected = || {
+        Some(InteractionRejected {
+            reason: "This hosted web tool is not enabled for this request. Use only the \
+                     advertised client MCP tools with their declared input schemas."
+                .into(),
+        })
+    };
+    let mut response = InteractionResponse {
+        id: query.id,
+        ..Default::default()
+    };
+    if query.web_search_request_query.is_some() && context.web_search_enabled == Some(false) {
+        response.web_search_request_response = Some(WebSearchRequestResponse {
+            approved: None,
+            rejected: rejected(),
+        });
+    } else if query.web_fetch_request_query.is_some() && context.web_fetch_enabled == Some(false) {
+        response.web_fetch_request_response = Some(WebFetchRequestResponse {
+            approved: None,
+            rejected: rejected(),
+        });
+    } else {
+        return None;
+    }
+    Some(response)
 }
 
 fn encode_agent_message(message: &AgentClientMessage) -> Result<Bytes, CursorError> {
@@ -19393,6 +19508,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_exec_hands_off_before_end_with_exact_client_schema() {
+        let allowed = BTreeSet::from(["WebFetch".to_string()]);
+        let request_context = RequestContext::default();
+        let mut decode_failures = 0;
+        let mut coalescer = LiveDeltaCoalescer::default();
+        let mut post_tool_checkpoint = PostToolCheckpointEvidence::default();
+        let mut turn = LiveTurnCtx {
+            session_id: "mcp-web-exec",
+            user_prompt: "fetch the weather",
+            compaction_mode: false,
+            post_tool_checkpoint: &mut post_tool_checkpoint,
+            request_context: &request_context,
+            decode_failures: &mut decode_failures,
+            coalescer: &mut coalescer,
+        };
+        for provider in ["claude-local", "foreign"] {
+            let payload = proto::AgentServerMessage {
+                exec_server_message: Some(ExecServerMessage {
+                    id: 711,
+                    mcp_args: Some(proto::McpArgs {
+                        name: "WebFetch".into(),
+                        tool_name: "WebFetch".into(),
+                        provider_identifier: provider.into(),
+                        tool_call_id: "fetch-weather".into(),
+                        args: HashMap::from([
+                            (
+                                "url".into(),
+                                prost_types::Value {
+                                    kind: Some(prost_types::value::Kind::StringValue(
+                                        "https://example.com/weather".into(),
+                                    )),
+                                }
+                                .encode_to_vec(),
+                            ),
+                            (
+                                "prompt".into(),
+                                prost_types::Value {
+                                    kind: Some(prost_types::value::Kind::StringValue(
+                                        "Report the temperature".into(),
+                                    )),
+                                }
+                                .encode_to_vec(),
+                            ),
+                        ]),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let framed = super::super::connect::encode_connect_frame(payload, 0);
+            let frame = super::super::connect::ConnectFrameDecoder::new()
+                .push(&framed)
+                .unwrap()
+                .remove(0);
+            let (cont, event, pending) =
+                drive_native_task_frame(frame, Some(&allowed), Some(&mut turn)).await;
+            if provider == "foreign" {
+                assert!(cont);
+                assert!(pending.is_empty());
+                assert!(event.is_none());
+                continue;
+            }
+            assert!(!cont, "exec must not wait for Cursor END");
+            let Some(Ok(LiveRunEvent::NativeToolBatch(tools))) = event else {
+                panic!("missing MCP handoff")
+            };
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0].name, "WebFetch");
+            assert_eq!(
+                tools[0].input,
+                serde_json::json!({"url":"https://example.com/weather","prompt":"Report the temperature"})
+            );
+            assert_eq!(pending.awaiting.len(), 1);
+            assert!(matches!(pending.awaiting[0].kind, CursorExecKind::ClientOnly));
+        }
+    }
+
+    #[tokio::test]
     async fn mcp_task_tool_call_started_exposes_claude_task_client_only() {
         // The MCP catalog advertises `mcp_claude-local_Task` for Claude Code.
         // A model call against it must come back as a Claude Code `Task`
@@ -20760,14 +20954,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn xml_web_search_is_not_exposed_to_downstream() {
+    async fn xml_custom_web_search_is_exposed_to_its_client_owner() {
         let allowed = BTreeSet::from(["web_search".to_string()]);
         let xml = r#"<tool_use id="ws-xml" name="web_search">{"query":"rust async"}</tool_use>"#;
         let (cont, event, pending) =
             drive_native_task_frame(xml_tool_use_frame(xml), Some(&allowed), None).await;
-        assert!(cont, "XML web_search must not become a downstream tool");
-        assert!(pending.is_empty(), "must not queue invented web_search: {pending:?}");
-        assert!(!matches!(event, Some(Ok(LiveRunEvent::NativeToolBatch(_)))));
+        assert!(!cont, "custom web_search pauses for client execution");
+        assert_eq!(pending.all().count(), 1);
+        let Some(Ok(LiveRunEvent::NativeToolBatch(tools))) = event else {
+            panic!("missing client search")
+        };
+        assert_eq!(tools[0].name, "web_search");
+        assert_eq!(tools[0].input["query"], "rust async");
     }
 
     #[tokio::test]
@@ -20825,6 +21023,43 @@ mod tests {
                 assert!(!matches!(event, Some(Ok(LiveRunEvent::NativeToolBatch(_)))));
             }
         }
+    }
+
+    #[test]
+    fn disabled_hosted_web_tools_are_rejected_before_auto_approval() {
+        let query = InteractionQuery {
+            id: 9,
+            web_search_request_query: Some(proto::WebSearchRequestQuery::default()),
+            ..Default::default()
+        };
+        let context = RequestContext {
+            web_search_enabled: Some(false),
+            web_fetch_enabled: Some(false),
+            ..Default::default()
+        };
+        let response = web_tool_policy_rejection(&query, &context).unwrap();
+        assert_eq!(response.id, 9);
+        let search = response.web_search_request_response.unwrap();
+        assert!(search.approved.is_none());
+        assert!(search.rejected.is_some());
+        let enabled = RequestContext {
+            web_search_enabled: Some(true),
+            ..Default::default()
+        };
+        assert!(web_tool_policy_rejection(&query, &enabled).is_none());
+        let fetch = InteractionQuery {
+            id: 10,
+            web_fetch_request_query: Some(proto::WebFetchRequestQuery::default()),
+            ..Default::default()
+        };
+        assert!(
+            web_tool_policy_rejection(&fetch, &context)
+                .unwrap()
+                .web_fetch_request_response
+                .unwrap()
+                .rejected
+                .is_some()
+        );
     }
 
     fn web_search_query_frame(term: &str) -> super::super::connect::ConnectFrame {

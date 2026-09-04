@@ -1258,8 +1258,12 @@ impl<'a> CursorSseFramer<'a> {
             return;
         }
         self.ensure_start();
-        self.close_pending_hosted_web_searches();
-        self.close_pending_hosted_web_fetches();
+        // A client-tool pause is not a failed server tool. Messages permits
+        // the outstanding server call to complete on the continuation.
+        if !matches!(stop_reason, "tool_use" | "pause_turn") {
+            self.close_pending_hosted_web_searches();
+            self.close_pending_hosted_web_fetches();
+        }
         self.close_open_blocks();
 
         let (input, output, cache_read, cache_write) = self.usage_snapshot();
@@ -2039,6 +2043,7 @@ mod tests {
                 }),
                 ls_args: None,
                 request_context_args: None,
+                mcp_args: None,
                 shell_stream_args: None,
                 pi_write_args: None,
                 pi_edit_args: None,
@@ -2097,6 +2102,7 @@ mod tests {
                 read_args: None,
                 ls_args: None,
                 request_context_args: None,
+                mcp_args: None,
                 shell_stream_args: None,
                 pi_write_args: None,
                 pi_edit_args: Some(PiEditExecArgs {
@@ -2359,6 +2365,29 @@ mod tests {
             .expect("message_delta");
         assert_eq!(final_delta.1["delta"]["stop_reason"], "end_turn");
         assert_eq!(final_delta.1["usage"]["server_tool_use"]["web_fetch_requests"], 1);
+    }
+
+    #[test]
+    fn client_tool_pause_does_not_fail_pending_hosted_search() {
+        let mut encoder = CursorSseEncoder::new("msg_search_pause", "claude-fable-5-1");
+        encoder.push_event(&CursorStreamEvent::HostedSearchStarted {
+            tool_use_id: "srvtoolu_search".into(),
+            query: "Singapore weather now".into(),
+        });
+        encoder.emit_tool_batch([("tool_read", "Read", r#"{"file_path":"/project/file"}"#)]);
+        let rendered = String::from_utf8(encoder.take_bytes()).unwrap();
+        let events = parse_sse_events(&rendered);
+        assert!(
+            events
+                .iter()
+                .any(|(_, data)| data["delta"]["stop_reason"] == "tool_use")
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|(_, data)| data["content_block"]["type"] == "web_search_tool_result")
+        );
+        assert!(!rendered.contains("unavailable"));
     }
 
     #[test]
