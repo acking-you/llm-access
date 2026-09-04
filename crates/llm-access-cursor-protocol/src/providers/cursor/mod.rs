@@ -15,6 +15,7 @@ pub mod sse;
 #[cfg(test)]
 pub(crate) mod test_frames;
 pub mod tool_bridge;
+pub(crate) mod tool_catalog;
 pub mod tool_use_xml;
 
 use std::{
@@ -74,14 +75,12 @@ use crate::{
             request_has_client_only_tool_results,
         },
         response::{
-            AnthropicJsonAcc, CursorDecodeError, CursorStreamEvent,
-            decode_cursor_upstream_compaction, decode_cursor_upstream_with_allowed,
-            decode_upstream_response_with_allowed, estimate_rendered_prompt_tokens,
-            estimate_request_input_tokens,
+            AnthropicDecodeOptions, AnthropicJsonAcc, CursorDecodeError, CursorStreamEvent,
+            decode_cursor_upstream, decode_upstream_response_with_allowed,
+            estimate_rendered_prompt_tokens, estimate_request_input_tokens,
         },
         tool_bridge::{
-            BridgeRegistry, advertised_tool_names, can_bridge_cursor_native_tools,
-            find_tool_result, start_cursor_tool_bridge,
+            advertised_tool_names, can_bridge_cursor_native_tools, start_cursor_tool_bridge,
         },
     },
 };
@@ -4042,23 +4041,6 @@ fn live_run_identity_with_account<'a>(
     }
 }
 
-/// Tool-bridge state must use the same composite identity as live runs and
-/// conversation checkpoints. Claude Code nested agents reuse the parent
-/// `X-Claude-Code-Session-Id`, so the raw session id alone is not an isolation
-/// boundary.
-fn bridge_registry_key_for_account(
-    ctx: &RequestContext,
-    account_key: Option<&str>,
-) -> Option<String> {
-    let session_id = ctx.session_id.as_deref().filter(|id| !id.is_empty())?;
-    Some(live_run_key_for(live_run_identity_with_account(session_id, ctx, account_key)))
-}
-
-#[cfg(test)]
-fn bridge_registry_key(ctx: &RequestContext) -> Option<String> {
-    bridge_registry_key_for_account(ctx, None)
-}
-
 fn live_operation_fingerprint_payload(
     body: &MessagesRequest,
     client_request_id: Option<&str>,
@@ -5214,20 +5196,8 @@ impl Provider for CursorProvider {
             }
         }
 
-        // Claude Code agent mode: after tool_use pause, the next request carries
-        // tool_result in `messages` and expects a *new* model turn (full history),
-        // not an empty resume of leftover Cursor frames. Clear bridge pending and
-        // fall through to run_agent with the complete Anthropic conversation.
-        if !xai_compact
-            && let Some(bridge_key) = bridge_registry_key_for_account(&ctx, Some(&account_key))
-            && let Some(pending) = BridgeRegistry::pending_tool(&bridge_key)
-            && find_tool_result(&body, pending.tool_use_id()).is_some()
-        {
-            BridgeRegistry::remove(&bridge_key);
-        }
-
-        // The registry work above may wait for a previous generation to
-        // finish. Re-check before constructing any fresh live/buffered Run so
+        // Registry work above may wait for a previous generation to finish.
+        // Re-check before constructing any fresh live/buffered Run so
         // a policy 429 observed during that handoff is still surfaced as a
         // real HTTP 429. A resumed/attached stream is already accepted work
         // and deliberately bypasses this new-dispatch guard.
@@ -5271,7 +5241,6 @@ impl Provider for CursorProvider {
         let request_allowed_tools =
             if xai_compact { Some(BTreeSet::new()) } else { advertised_tool_names(&body) };
         let request_mcp_tools = if xai_compact { None } else { claude_local_mcp_tools(&body) };
-        let mut bridge_key = bridge_registry_key_for_account(&ctx, Some(&account_key));
         let mut continuation_key = session_id.filter(|s| !s.is_empty()).map(|sid| {
             live_run_key_for(live_run_identity_with_account(sid, &ctx, Some(&account_key)))
         });
@@ -5289,6 +5258,7 @@ impl Provider for CursorProvider {
             // original user text against a stale/zombie MCP checkpoint.
             delta_only: !xai_compact && continuation.has_checkpoint && !client_only_continuation,
         });
+        let estimated_input = estimate_rendered_prompt_tokens(&parts);
         // Normal checkpoint-backed starts send only images from the current
         // user turn. A tool-result-only request additionally retains historical
         // image bytes for the specific recovery that clears the conversation
@@ -5340,7 +5310,6 @@ impl Provider for CursorProvider {
         if let Some(events) = resumed_live_events.take() {
             let sid = session_id.expect("a resumed live run requires a session id");
             let identity = live_run_identity_with_account(sid, &ctx, Some(&account_key));
-            let estimated_input = estimate_rendered_prompt_tokens(&parts);
             let monitor = ctx
                 .monitor
                 .clone()
@@ -5420,7 +5389,6 @@ impl Provider for CursorProvider {
             log_live_start_claude_headers(&ctx, sid, model, &client_type, xai_compact);
             let allowed = request_allowed_tools.clone();
             let mcp_tools = request_mcp_tools.clone();
-            let estimated_input = estimate_rendered_prompt_tokens(&parts);
             let monitor = ctx
                 .monitor
                 .clone()
@@ -5727,7 +5695,6 @@ impl Provider for CursorProvider {
                             let replacement_proxy = replacement.proxy.clone();
                             token = replacement.access_token;
                             account_key = replacement.account_name;
-                            bridge_key = bridge_registry_key_for_account(&ctx, Some(&account_key));
                             continuation_key = session_id.map(|sid| {
                                 live_run_key_for(live_run_identity_with_account(
                                     sid,
@@ -5787,12 +5754,9 @@ impl Provider for CursorProvider {
                 // not the suffix-stripped request model — Claude Code / ccstatusline
                 // derive the 1M window from `[1m]` when the proxy host is not
                 // api.anthropic.com (gB/pL first-party path is off).
-                let (sse_bytes, _paused) = start_cursor_tool_bridge(
+                let sse_bytes = start_cursor_tool_bridge(
                     &message_id,
                     &wire_model,
-                    bridge_key.as_deref().unwrap_or_else(|| {
-                        session_id.expect("bridge eligibility requires a session id")
-                    }),
                     &events,
                     allowed,
                     Box::new(|| uuid::Uuid::new_v4().to_string().replace('-', "")),
@@ -5863,16 +5827,12 @@ impl Provider for CursorProvider {
             }
         } else {
             let allowed = request_allowed_tools.clone().unwrap_or_default();
-            let decoded = if xai_compact {
-                decode_cursor_upstream_compaction(&upstream, &message_id, &wire_model)
+            let options = if xai_compact {
+                AnthropicDecodeOptions::compaction(estimated_input)
             } else {
-                decode_cursor_upstream_with_allowed(
-                    &upstream,
-                    &message_id,
-                    &wire_model,
-                    Some(&allowed),
-                )
+                AnthropicDecodeOptions::messages(Some(&allowed), estimated_input)
             };
+            let decoded = decode_cursor_upstream(&upstream, &message_id, &wire_model, options);
             match decoded {
                 Ok(json) => {
                     let (input_tokens, cache_read_tokens, cache_write_tokens, output_tokens) = json
@@ -8778,7 +8738,7 @@ mod tests {
     }
 
     #[test]
-    fn bridge_registry_key_isolated_for_nested_agent() {
+    fn live_run_key_isolated_for_nested_agent() {
         let parent = RequestContext {
             req_id: "req-parent".into(),
             client_request_id: None,
@@ -8806,13 +8766,13 @@ mod tests {
             hold_http_until_live_open: false,
         };
 
-        let parent_key = bridge_registry_key(&parent).expect("parent session key");
-        let child_key = bridge_registry_key(&child).expect("nested session key");
+        let parent_key = live_run_key_for(live_run_identity("shared-session", &parent));
+        let child_key = live_run_key_for(live_run_identity("shared-session", &child));
         assert_eq!(parent_key, live_run_key_for(live_run_identity("shared-session", &parent)));
         assert_eq!(child_key, live_run_key_for(live_run_identity("shared-session", &child)));
         assert_ne!(
             parent_key, child_key,
-            "nested agents sharing Claude's session header need separate bridge state"
+            "nested agents sharing Claude's session header need separate live state"
         );
     }
 

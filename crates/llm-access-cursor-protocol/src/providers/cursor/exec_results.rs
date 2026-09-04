@@ -456,6 +456,43 @@ pub fn encode_tool_result_frames(
     Ok(frames)
 }
 
+/// Encode the request-context success envelope shared by buffered and live
+/// runs. Live callers append the matching control-close frame; buffered BiDi
+/// callers send this reply on their existing request stream.
+pub(crate) fn encode_request_context_result(
+    exec: &ExecServerMessage,
+    context: &RequestContext,
+) -> Result<Bytes, prost::EncodeError> {
+    encode_agent_message(AgentClientMessage {
+        run_request: None,
+        exec_client_message: Some(ExecClientMessage {
+            id: exec.id,
+            exec_id: exec.exec_id.clone(),
+            local_execution_time_ms: None,
+            shell_result: None,
+            write_result: None,
+            delete_result: None,
+            grep_result: None,
+            read_result: None,
+            ls_result: None,
+            request_context_result: Some(RequestContextResult {
+                success: Some(RequestContextSuccess {
+                    request_context: Some(context.clone()),
+                    served_from_disk_cache: Some(false),
+                }),
+                error: None,
+            }),
+            shell_stream: None,
+            pi_write_result: None,
+            pi_edit_result: None,
+        }),
+        kv_client_message: None,
+        exec_client_control_message: None,
+        interaction_response: None,
+        client_heartbeat: None,
+    })
+}
+
 pub fn encode_exec_heartbeat(id: u32) -> Result<Bytes, prost::EncodeError> {
     encode_agent_message(AgentClientMessage {
         run_request: None,

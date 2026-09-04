@@ -639,6 +639,21 @@ pub(crate) fn is_claude_local_mcp_spelling(name: &str) -> bool {
         || name.starts_with("claude-local:")
 }
 
+/// Whether a name identifies a non-Claude-local, provider-qualified MCP tool.
+pub(crate) fn is_foreign_qualified_mcp_name(name: &str) -> bool {
+    if is_claude_local_mcp_spelling(name) {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        return rest
+            .split_once("__")
+            .is_some_and(|(provider, tool)| !provider.is_empty() && !tool.is_empty());
+    }
+    name.split_once('/')
+        .or_else(|| name.split_once(':'))
+        .is_some_and(|(provider, tool)| !provider.is_empty() && !tool.is_empty())
+}
+
 /// Exact grok-build model-facing lifecycle names. Cursor native `Task` is
 /// remapped separately; Claude `Task` and internal aliases stay off MCP.
 pub(crate) fn is_grok_build_subagent_lifecycle_tool(name: &str) -> bool {

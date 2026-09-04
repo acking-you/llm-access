@@ -30,49 +30,47 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use super::{
     client::{
-        CursorError, CursorHttpClient, build_resume_run_request,
+        CursorError, CursorHttpClient, CursorIdentityHeaders, build_resume_run_request,
         build_run_request_with_continuation, continuation_binding_changed,
         encode_client_heartbeat_frame, retry_after_header,
     },
     connect::{
-        ConnectEndError, ConnectFrame, ConnectFrameDecoder, FLAG_END, FLAG_GZIP,
+        ConnectEndError, ConnectFrame, ConnectFrameDecoder, FLAG_END,
         anthropic_error_type_from_live_error, cursor_connect_error_is_missing_conversation_data,
-        cursor_connect_error_is_missing_image, decode_gzip_frame, encode_connect_frame,
-        parse_connect_error,
+        cursor_connect_error_is_missing_image, encode_connect_frame, parse_connect_error,
     },
     exec_results::{
         CursorExecKind, PendingCursorExec, encode_control_close, encode_control_throw,
-        encode_exec_heartbeat, encode_tool_result_frames,
+        encode_exec_heartbeat, encode_request_context_result, encode_tool_result_frames,
     },
     http1::{self, BidiAppendSession},
     native_tools::{
         MappedClaudeTool, accumulate_partial_args_text, adapt_client_tool_input,
-        adapt_native_task_to_spawn_subagent, adapt_tool_input_for_client,
-        advertised_name_fallbacks, map_ask_question_args, map_tool_call_started,
-        merge_partial_args_json, resolve_glob_client_name,
+        adapt_native_task_to_spawn_subagent, adapt_tool_input_for_client, map_ask_question_args,
+        map_tool_call_started, merge_partial_args_json, resolve_glob_client_name,
     },
     proto::{
         self, AgentClientMessage, AskQuestionArgs, AskQuestionInteractionQuery,
         AskQuestionInteractionResponse, AskQuestionRejected, AskQuestionResult, ClientHeartbeat,
-        CreatePlanRequestResponse, CreatePlanResult, CreatePlanSuccess, ExecClientMessage,
-        GetBlobResult, InteractionApproved, InteractionQuery, InteractionRejected,
-        InteractionResponse, InteractionUpdate, KvClientMessage, KvServerMessage,
-        MAX_TASK_DELTA_NEST, McpAuthRequestResponse, RequestContext, RequestContextResult,
-        RequestContextSuccess, SetBlobResult, SwitchModeRequestResponse, TurnEnded,
-        WebFetchRequestResponse, WebSearchRequestResponse,
+        CreatePlanRequestResponse, CreatePlanResult, CreatePlanSuccess, GetBlobResult,
+        InteractionApproved, InteractionQuery, InteractionRejected, InteractionResponse,
+        InteractionUpdate, KvClientMessage, KvServerMessage, MAX_TASK_DELTA_NEST,
+        McpAuthRequestResponse, RequestContext, SetBlobResult, SwitchModeRequestResponse,
+        TurnEnded, WebFetchRequestResponse, WebSearchRequestResponse,
     },
     request::{
         CLAUDE_LOCAL_MCP_PROVIDER, CursorSelectedImage, claude_tool_names_equivalent,
         cursor_mcp_wire_name, is_claude_local_mcp_spelling, is_claude_local_tool_name,
-        is_grok_build_subagent_lifecycle_tool, is_text_editor_tool_name,
-        is_xml_client_only_native_tool_name, normalize_grok_build_lifecycle_name,
-        preferred_text_editor_name, strip_mcp_provider_prefix,
+        is_foreign_qualified_mcp_name, is_grok_build_subagent_lifecycle_tool,
+        is_text_editor_tool_name, is_xml_client_only_native_tool_name,
+        normalize_grok_build_lifecycle_name, preferred_text_editor_name, strip_mcp_provider_prefix,
     },
     response::{
         CursorEosFilter, CursorStreamEvent, FilteredCursorText, normalize_cursor_text_delta,
     },
     sse::{CursorSseEncoder, EVENT_ERROR, EVENT_MESSAGE_DELTA, EVENT_PING, format_sse_event_bytes},
     tool_bridge::tool_result_is_error,
+    tool_catalog::resolve_advertised_name_strict as resolve_advertised_name,
     tool_use_xml::{CursorToolUseXmlParser, RecoveredCursorEvent},
 };
 use crate::logging::create_logger;
@@ -231,9 +229,6 @@ const LIVE_EVENT_CHANNEL_CAP: usize = 512;
 const COALESCE_WINDOW: Duration = Duration::from_millis(8);
 const COALESCE_MAX_CHARS: usize = 4096;
 const MAX_CONSECUTIVE_DECODE_FAILURES: u32 = 8;
-
-/// Claude Code 2.1.193 `AskUserQuestion` chip/tag max (`Qzi = 12`).
-const ASK_USER_QUESTION_HEADER_MAX: usize = 12;
 
 /// Nested Workflow POSTs share `X-Claude-Code-Session-Id` (`kt()` is not
 /// rotated). The nested difference is additive headers
@@ -3540,8 +3535,7 @@ impl CursorHttpClient {
             },
         };
 
-        let cursor_identity =
-            LiveIdentityHeaders::build_with_client_type(token, client_type_override);
+        let cursor_identity = CursorIdentityHeaders::build(token, client_type_override);
         let mut h2_probe_guard = None;
         let mut process_h2_epoch = process_h2_circuit_epoch();
         let (http, force_http1) = match live_open_circuit_route() {
@@ -3765,7 +3759,7 @@ impl CursorHttpClient {
         request_id: &str,
         original_request_id: &str,
         first_message: &AgentClientMessage,
-        identity: &LiveIdentityHeaders,
+        identity: &CursorIdentityHeaders,
         force_http1: bool,
         allow_h2_after_h1_preconnect: bool,
         h2_probe_id: Option<u64>,
@@ -3902,12 +3896,12 @@ impl CursorHttpClient {
         request_id: &str,
         original_request_id: &str,
         first_message: &AgentClientMessage,
-        identity: &LiveIdentityHeaders,
+        identity: &CursorIdentityHeaders,
     ) -> Result<(ClientOutbound, reqwest::Response), CursorError> {
         let run_url =
             format!("{}/agent.v1.AgentService/RunSSE", self.base_url.trim_end_matches('/'));
         let sse_body = http1::encode_run_sse_request(request_id)?;
-        let mut request = self
+        let request = self
             .client
             .post(&run_url)
             .bearer_auth(token)
@@ -3915,26 +3909,10 @@ impl CursorHttpClient {
             .header("connect-protocol-version", "1")
             .header("connect-accept-encoding", "gzip")
             .header("user-agent", "connect-es/1.6.1")
-            .header("x-cursor-client-type", &identity.client_type)
-            .header("x-cursor-client-version", &identity.client_version)
-            .header("x-ghost-mode", &identity.ghost_mode)
             .header("x-request-id", request_id)
             .header("x-cursor-streaming", "true")
             .header("x-original-request-id", original_request_id);
-        for (name, value) in &identity.headers {
-            if name.starts_with("x-cursor-client-device")
-                || name.starts_with("x-cursor-client-os")
-                || name.starts_with("x-cursor-client-arch")
-                || name == "x-cursor-checksum"
-            {
-                request = request.header(name.as_str(), value.as_str());
-            }
-        }
-        if identity.ide_profile {
-            request = request
-                .header("x-new-onboarding-completed", "true")
-                .header("x-amzn-trace-id", format!("Root={request_id}"));
-        }
+        let request = identity.apply_run(request, request_id);
         let response = request
             .body(sse_body)
             .send()
@@ -3954,7 +3932,7 @@ impl CursorHttpClient {
             token.to_string(),
             request_id.to_string(),
             original_request_id.to_string(),
-            identity.headers.clone(),
+            identity.to_vec(),
         );
         append
             .append_message(first_message)
@@ -3969,7 +3947,7 @@ impl CursorHttpClient {
         request_id: &str,
         original_request_id: &str,
         first_message: &AgentClientMessage,
-        identity: &LiveIdentityHeaders,
+        identity: &CursorIdentityHeaders,
     ) -> Result<(ClientOutbound, reqwest::Response), CursorError> {
         let first_frame = encode_agent_message(first_message)?;
         let (request_tx, request_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
@@ -4003,7 +3981,7 @@ impl CursorHttpClient {
         });
 
         let url = format!("{}/agent.v1.AgentService/Run", self.base_url.trim_end_matches('/'));
-        let mut request = self
+        let request = self
             .client
             .post(&url)
             .bearer_auth(token)
@@ -4015,39 +3993,9 @@ impl CursorHttpClient {
             // uncompressed (flag 0), matching the official Cursor CLI.
             .header("connect-content-encoding", "gzip")
             .header("user-agent", "connect-es/1.6.1")
-            .header("x-cursor-client-type", &identity.client_type)
-            .header("x-cursor-client-version", &identity.client_version)
-            .header("x-ghost-mode", &identity.ghost_mode)
             .header("x-request-id", request_id)
             .header("x-original-request-id", original_request_id);
-
-        if identity.ide_profile {
-            request = request
-                .header("x-cursor-client-device-type", "desktop")
-                .header("x-cursor-client-os", crate::config::cursor_client_os())
-                .header("x-cursor-client-arch", crate::config::cursor_client_arch())
-                .header("x-new-onboarding-completed", "true")
-                .header("x-amzn-trace-id", format!("Root={request_id}"));
-            if let Some(commit) = crate::config::cursor_client_commit() {
-                request = request.header("x-cursor-client-commit", commit);
-            }
-            if let Some(tz) = crate::config::cursor_timezone() {
-                request = request.header("x-cursor-timezone", tz);
-            }
-            if let Some(key) = crate::config::cursor_client_key() {
-                request = request.header("x-client-key", key);
-            }
-            if let Some(sid) = crate::config::cursor_session_id() {
-                request = request.header("x-session-id", sid);
-            }
-        }
-        if let Some(cs) = identity
-            .headers
-            .iter()
-            .find(|(n, _)| n == "x-cursor-checksum")
-        {
-            request = request.header("x-cursor-checksum", &cs.1);
-        }
+        let request = identity.apply_run(request, request_id);
 
         let send_result = request
             .body(reqwest::Body::wrap_stream(request_body))
@@ -4074,37 +4022,22 @@ impl CursorHttpClient {
     /// must never be the probe: if its response headers time out, acceptance is
     /// ambiguous and the conversation is poisoned with 409. GetUsableModels is
     /// unary/read-only; any HTTP response over H2 proves transport viability.
-    async fn probe_h2_transport(&self, token: &str, identity: &LiveIdentityHeaders) -> bool {
+    async fn probe_h2_transport(&self, token: &str, identity: &CursorIdentityHeaders) -> bool {
         let request_id = uuid::Uuid::new_v4().to_string();
         let url = format!(
             "{}/agent.v1.AgentService/GetUsableModels",
             self.base_url.trim_end_matches('/')
         );
-        let mut request = self
+        let request = self
             .client
             .post(url)
             .bearer_auth(token)
             .header("content-type", "application/json")
             .header("connect-protocol-version", "1")
             .header("user-agent", "connect-es/1.6.1")
-            .header("x-cursor-client-type", &identity.client_type)
-            .header("x-cursor-client-version", &identity.client_version)
-            .header("x-ghost-mode", &identity.ghost_mode)
             .header("x-request-id", &request_id)
-            .header("x-original-request-id", &request_id)
-            .body("{}");
-        for (name, value) in &identity.headers {
-            if name.starts_with("x-cursor-client-device")
-                || name.starts_with("x-cursor-client-os")
-                || name.starts_with("x-cursor-client-arch")
-                || name == "x-new-onboarding-completed"
-                || name == "x-cursor-timezone"
-                || name == "x-client-key"
-                || name == "x-session-id"
-            {
-                request = request.header(name, value);
-            }
-        }
+            .header("x-original-request-id", &request_id);
+        let request = identity.apply_run(request, &request_id).body("{}");
         matches!(
             tokio::time::timeout(Duration::from_secs(10), request.send()).await,
             Ok(Ok(response))
@@ -4115,69 +4048,6 @@ impl CursorHttpClient {
 
 fn h2_probe_response_is_viable(version: reqwest::Version, status: reqwest::StatusCode) -> bool {
     version == reqwest::Version::HTTP_2 && !matches!(status.as_u16(), 421 | 464)
-}
-
-struct LiveIdentityHeaders {
-    client_type: String,
-    client_version: String,
-    ghost_mode: String,
-    ide_profile: bool,
-    headers: Vec<(String, String)>,
-}
-
-impl LiveIdentityHeaders {
-    fn build_with_client_type(token: &str, client_type_override: Option<&str>) -> Self {
-        let client_version = crate::config::cursor_client_version();
-        let client_type = client_type_override
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(crate::config::cursor_client_type);
-        let ghost_mode = crate::config::cursor_ghost_mode().to_string();
-        let profile = crate::config::cursor_client_profile();
-        let ide_profile = profile.eq_ignore_ascii_case("ide");
-
-        let mut headers: Vec<(String, String)> = vec![
-            ("x-cursor-client-type".into(), client_type.clone()),
-            ("x-cursor-client-version".into(), client_version.clone()),
-            ("x-ghost-mode".into(), ghost_mode.clone()),
-        ];
-        if ide_profile {
-            headers.push(("x-cursor-client-device-type".into(), "desktop".into()));
-            headers.push(("x-cursor-client-os".into(), crate::config::cursor_client_os()));
-            headers.push(("x-cursor-client-arch".into(), crate::config::cursor_client_arch()));
-        }
-
-        let checksum_mode = std::env::var("CCP_CURSOR_CHECKSUM_MODE")
-            .unwrap_or_else(|_| if ide_profile { "token".into() } else { "none".into() });
-        let checksum =
-            if !matches!(checksum_mode.to_ascii_lowercase().as_str(), "none" | "off" | "0") {
-                if checksum_mode.eq_ignore_ascii_case("storage") {
-                    let ids = super::identity::load_cursor_machine_ids();
-                    ids.machine_id.as_ref().map(|machine_id| {
-                        super::identity::build_cursor_checksum(
-                            machine_id,
-                            ids.mac_machine_id.as_deref(),
-                        )
-                    })
-                } else {
-                    Some(super::identity::build_cursor_checksum_for_token(token))
-                }
-            } else {
-                None
-            };
-        if let Some(cs) = checksum {
-            headers.push(("x-cursor-checksum".into(), cs));
-        }
-
-        Self {
-            client_type,
-            client_version,
-            ghost_mode,
-            ide_profile,
-            headers,
-        }
-    }
 }
 
 /// Context needed to reopen AgentService/Run with `ResumeAction` after a stall.
@@ -4232,7 +4102,7 @@ struct LiveReconnectContext {
     /// copy — never re-read the auth store mid-run, or a `cursor auth login`
     /// hot swap would splice a different account into a live conversation.
     token: String,
-    identity: LiveIdentityHeaders,
+    identity: CursorIdentityHeaders,
     original_request_id: String,
     session_id: String,
     model_id: String,
@@ -4307,74 +4177,79 @@ fn fence_live_upstream(
     new_tx
 }
 
-fn live_reconnect_should_reset_budget(frames: &[ConnectFrame]) -> bool {
-    frames.iter().any(connect_frame_resets_reconnect_budget)
+/// A Connect frame and its one decoded protobuf value. The live driver needs
+/// the same message for reconnect-budget accounting, terminal fencing, and
+/// event processing; keeping it here avoids inflating every token delta two to
+/// four times through gzip + prost decoding.
+struct DecodedLiveFrame {
+    frame: ConnectFrame,
+    message: Option<Result<proto::AgentServerMessage, CursorError>>,
+    resets_reconnect_budget: bool,
+    top_level_turn_ended: bool,
+    top_level_eos: bool,
 }
 
-fn connect_frame_resets_reconnect_budget(frame: &ConnectFrame) -> bool {
-    if frame.payload.is_empty() {
-        return false;
-    }
-    let decoded = if frame.flags & FLAG_GZIP != 0 {
-        match decode_gzip_frame(&frame.payload) {
-            Ok(bytes) => proto::AgentServerMessage::decode(bytes.as_slice()),
-            Err(_) => return false,
-        }
-    } else {
-        proto::AgentServerMessage::decode(frame.payload.as_ref())
-    };
-    match decoded {
-        Ok(message) => server_message_resets_reconnect_budget(&message),
-        Err(_) => false,
-    }
-}
-
-fn connect_frame_has_top_level_turn_ended(frame: &ConnectFrame) -> bool {
-    if frame.flags & FLAG_END != 0 || frame.payload.is_empty() {
-        return false;
-    }
-    let decoded = if frame.flags & FLAG_GZIP != 0 {
-        match decode_gzip_frame(&frame.payload) {
-            Ok(bytes) => proto::AgentServerMessage::decode(bytes.as_slice()),
-            Err(_) => return false,
-        }
-    } else {
-        proto::AgentServerMessage::decode(frame.payload.as_ref())
-    };
-    decoded
-        .ok()
-        .and_then(|message| message.interaction_update)
-        .and_then(|update| update.turn_ended)
-        .is_some()
-}
-
-/// A few Cursor model routes serialize the tokenizer EOS as a trailing
-/// `text_delta` instead of emitting `turn_ended`. Treat that marker as a
-/// candidate terminal only for completion bookkeeping; unlike
-/// `connect_frame_has_top_level_turn_ended`, do not hold the frame waiting for
-/// a later Connect END because the marker may be the only terminal signal.
-fn connect_frame_has_top_level_eos(frame: &ConnectFrame) -> bool {
-    if frame.flags & FLAG_END != 0 || frame.payload.is_empty() {
-        return false;
-    }
-    let decoded = if frame.flags & FLAG_GZIP != 0 {
-        match decode_gzip_frame(&frame.payload) {
-            Ok(bytes) => proto::AgentServerMessage::decode(bytes.as_slice()),
-            Err(_) => return false,
-        }
-    } else {
-        proto::AgentServerMessage::decode(frame.payload.as_ref())
-    };
-    decoded
-        .ok()
-        .and_then(|message| message.interaction_update)
-        .is_some_and(|update| {
+impl DecodedLiveFrame {
+    fn new(frame: ConnectFrame) -> Self {
+        let message = (frame.flags & FLAG_END == 0).then(|| {
+            // Empty non-END payloads remain decode failures, matching the old
+            // processor behavior and its consecutive-failure circuit breaker.
+            super::client::decode_frame_payload(&frame)
+        });
+        let decoded = message.as_ref().and_then(|result| result.as_ref().ok());
+        let update = decoded.and_then(|message| message.interaction_update.as_ref());
+        let top_level_turn_ended = update.is_some_and(|update| update.turn_ended.is_some());
+        // A few Cursor model routes serialize the tokenizer EOS as a trailing
+        // text_delta instead of emitting turn_ended. It is terminal for
+        // completion bookkeeping, but must not be held for a later END.
+        let top_level_eos = update.is_some_and(|update| {
             update.turn_ended.is_none()
                 && update
                     .text_delta
                     .as_ref()
                     .is_some_and(|delta| normalize_cursor_text_delta(&delta.text).eos)
-        })
+        });
+        let resets_reconnect_budget = decoded.is_some_and(server_message_resets_reconnect_budget);
+        Self {
+            frame,
+            message,
+            resets_reconnect_budget,
+            top_level_turn_ended,
+            top_level_eos,
+        }
+    }
+
+    fn may_complete(&self) -> bool {
+        self.frame.flags & FLAG_END != 0 || self.top_level_turn_ended || self.top_level_eos
+    }
+}
+
+fn decode_live_frames(frames: Vec<ConnectFrame>) -> Vec<DecodedLiveFrame> {
+    frames.into_iter().map(DecodedLiveFrame::new).collect()
+}
+
+#[cfg(test)]
+fn live_reconnect_should_reset_budget(frames: &[ConnectFrame]) -> bool {
+    frames
+        .iter()
+        .cloned()
+        .map(DecodedLiveFrame::new)
+        .any(|frame| frame.resets_reconnect_budget)
+}
+
+#[cfg(test)]
+fn connect_frame_resets_reconnect_budget(frame: &ConnectFrame) -> bool {
+    DecodedLiveFrame::new(frame.clone()).resets_reconnect_budget
+}
+
+#[cfg(test)]
+fn connect_frame_has_top_level_turn_ended(frame: &ConnectFrame) -> bool {
+    DecodedLiveFrame::new(frame.clone()).top_level_turn_ended
+}
+
+#[cfg(test)]
+fn connect_frame_has_top_level_eos(frame: &ConnectFrame) -> bool {
+    DecodedLiveFrame::new(frame.clone()).top_level_eos
 }
 
 fn server_message_resets_reconnect_budget(message: &proto::AgentServerMessage) -> bool {
@@ -6968,8 +6843,7 @@ async fn try_live_reconnect(
             },
         };
         let request_id = uuid::Uuid::new_v4().to_string();
-        let run_request =
-            build_resume_run_request(&resolved, &request_id, &cont, reconnect.mcp_tools.clone());
+        let run_request = build_resume_run_request(&resolved, &cont, reconnect.mcp_tools.clone());
         let first_message = AgentClientMessage {
             run_request: Some(run_request),
             exec_client_message: None,
@@ -7553,16 +7427,14 @@ async fn drive_live_run(
     // A normal turn_ended is not authoritative until Connect END/EOF. Holding
     // it prevents a later, separately chunked END error from being masked by a
     // fabricated successful Anthropic end_turn.
-    let mut held_turn_end_frames = Vec::<ConnectFrame>::new();
+    let mut held_turn_end_frames = Vec::<DecodedLiveFrame>::new();
     let mut held_turn_end_since: Option<Instant> = None;
 
     macro_rules! process_driver_frames {
         ($frames:expr) => {{
             let mut keep_running = true;
             for frame in $frames {
-                let frame_may_complete = frame.flags & FLAG_END != 0
-                    || connect_frame_has_top_level_turn_ended(&frame)
-                    || connect_frame_has_top_level_eos(&frame);
+                let frame_may_complete = frame.may_complete();
                 let mut turn = LiveTurnCtx {
                     session_id: &session_id,
                     user_prompt: &user_prompt,
@@ -7667,7 +7539,7 @@ async fn drive_live_run(
                 match upstream.try_recv() {
                     Ok(Ok(Some(chunk))) => {
                         let frames = match decoder.push(&chunk) {
-                            Ok(frames) => frames,
+                            Ok(frames) => decode_live_frames(frames),
                             Err(error) => {
                                 report_terminal_error(
                                     &mut sink,
@@ -7679,8 +7551,8 @@ async fn drive_live_run(
                             },
                         };
                         if let Some(error) = frames.iter().find_map(|frame| {
-                            (frame.flags & FLAG_END != 0)
-                                .then(|| parse_connect_error(&frame.payload))
+                            (frame.frame.flags & FLAG_END != 0)
+                                .then(|| parse_connect_error(&frame.frame.payload))
                                 .flatten()
                         }) {
                             let message = annotate_kv_overflow_acceptance_with_progress(
@@ -8443,7 +8315,7 @@ async fn drive_live_run(
                             .as_ref()
                             .map(|checkpoint| (checkpoint.as_ptr() as usize, checkpoint.len()));
                         let frames = match decoder.push(&chunk) {
-                            Ok(frames) => frames,
+                            Ok(frames) => decode_live_frames(frames),
                             Err(error) => {
                                 let message = format!("Cursor frame decode: {error}");
                                 report_terminal_error(&mut sink, &terminal_error, message).await;
@@ -8455,8 +8327,8 @@ async fn drive_live_run(
                         // error. Pre-scan before any earlier frame can emit a
                         // successful End or tear down the driver.
                         if let Some(error) = frames.iter().find_map(|frame| {
-                            (frame.flags & FLAG_END != 0)
-                                .then(|| parse_connect_error(&frame.payload))
+                            (frame.frame.flags & FLAG_END != 0)
+                                .then(|| parse_connect_error(&frame.frame.payload))
                                 .flatten()
                         }) {
                             let message = annotate_kv_overflow_acceptance_with_progress(
@@ -8473,7 +8345,7 @@ async fn drive_live_run(
                             report_terminal_error(&mut sink, &terminal_error, message).await;
                             break 'driver;
                         }
-                        if live_reconnect_should_reset_budget(&frames) {
+                        if frames.iter().any(|frame| frame.resets_reconnect_budget) {
                             got_chunk_since_reconnect = true;
                             accepted_resume_unconfirmed = false;
                             tool_results_sent_unconfirmed = false;
@@ -8487,7 +8359,7 @@ async fn drive_live_run(
                             held_turn_end_frames.append(&mut frames);
                             if held_turn_end_frames
                                 .iter()
-                                .any(|frame| frame.flags & FLAG_END != 0)
+                                .any(|frame| frame.frame.flags & FLAG_END != 0)
                             {
                                 frames = std::mem::take(&mut held_turn_end_frames);
                                 held_turn_end_since = None;
@@ -8496,12 +8368,12 @@ async fn drive_live_run(
                             }
                         } else if let Some(index) = frames
                             .iter()
-                            .position(connect_frame_has_top_level_turn_ended)
+                            .position(|frame| frame.top_level_turn_ended)
                         {
                             held_turn_end_frames = frames.split_off(index);
                             if held_turn_end_frames
                                 .iter()
-                                .any(|frame| frame.flags & FLAG_END != 0)
+                                .any(|frame| frame.frame.flags & FLAG_END != 0)
                             {
                                 frames.extend(std::mem::take(&mut held_turn_end_frames));
                                 held_turn_end_since = None;
@@ -8615,10 +8487,12 @@ async fn drive_live_run(
                             }
                             // Defensive fallback if a malformed candidate did
                             // not actually terminate when decoded.
-                            if !process_driver_frames!(std::iter::once(ConnectFrame {
-                                flags: FLAG_END,
-                                payload: Bytes::new(),
-                            })) {
+                            if !process_driver_frames!(std::iter::once(DecodedLiveFrame::new(
+                                ConnectFrame {
+                                    flags: FLAG_END,
+                                    payload: Bytes::new(),
+                                },
+                            ))) {
                                 break 'driver;
                             }
                             break 'driver;
@@ -9015,12 +8889,12 @@ async fn drive_live_run(
     }
 }
 
-/// Compatibility wrapper used by focused unit tests and older internal
-/// callers. Production live runs use [`process_live_frame_with_total`] so the
+/// Compatibility wrapper used by focused unit tests. Production live runs use
+/// [`process_live_frame_with_total`] so the
 /// aggregate blob byte count is carried across frames instead of recomputed on
 /// every SetBlob message.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
 async fn process_live_frame(
     frame: ConnectFrame,
     outbound: &ClientOutbound,
@@ -9045,7 +8919,7 @@ async fn process_live_frame(
         .values()
         .fold(0usize, |total, value| total.saturating_add(value.len()));
     process_live_frame_impl(
-        frame,
+        DecodedLiveFrame::new(frame),
         outbound,
         sink,
         deferred,
@@ -9073,7 +8947,7 @@ async fn process_live_frame(
 /// O(1) per frame even when a conversation carries thousands of blobs.
 #[allow(clippy::too_many_arguments)]
 async fn process_live_frame_with_total(
-    frame: ConnectFrame,
+    frame: DecodedLiveFrame,
     outbound: &ClientOutbound,
     sink: &mut Option<mpsc::Sender<LiveEventResult>>,
     deferred: &mut VecDeque<LiveEventResult>,
@@ -9119,7 +8993,7 @@ async fn process_live_frame_with_total(
 
 #[allow(clippy::too_many_arguments)]
 async fn process_live_frame_impl(
-    frame: ConnectFrame,
+    decoded_frame: DecodedLiveFrame,
     outbound: &ClientOutbound,
     sink: &mut Option<mpsc::Sender<LiveEventResult>>,
     deferred: &mut VecDeque<LiveEventResult>,
@@ -9139,6 +9013,11 @@ async fn process_live_frame_impl(
     xml_parser: &mut CursorToolUseXmlParser,
     mut turn_ctx: Option<&mut LiveTurnCtx<'_>>,
 ) -> bool {
+    let DecodedLiveFrame {
+        frame,
+        message,
+        ..
+    } = decoded_frame;
     let frame_session_id = turn_ctx.as_ref().map(|ctx| ctx.session_id).unwrap_or("");
     if frame.flags & FLAG_END != 0 {
         // END errors are authoritative. Handle them before flushing buffered
@@ -9272,7 +9151,16 @@ async fn process_live_frame_impl(
         }
         return false;
     }
-    let message = match super::client::decode_frame_payload(&frame) {
+    let Some(message) = message else {
+        report_terminal_error(
+            sink,
+            terminal_error,
+            "Cursor live frame reached the processor without a decoded payload".into(),
+        )
+        .await;
+        return false;
+    };
+    let message = match message {
         Ok(message) => {
             if let Some(ctx) = turn_ctx.as_mut() {
                 *ctx.decode_failures = 0;
@@ -11408,25 +11296,6 @@ fn advertised_claude_alias_name(mapped_name: &str, allowed: &BTreeSet<String>) -
         .cloned()
 }
 
-fn is_foreign_qualified_mcp_name(name: &str) -> bool {
-    if is_claude_local_mcp_spelling(name) {
-        return false;
-    }
-    // `strip_mcp_provider_prefix` intentionally only unwraps the synthetic
-    // claude-local namespace. Recognize the generic qualified forms here so a
-    // foreign `mcp__provider__tool` entry cannot fall through to Claude alias
-    // matching. Bare tool names containing `__` remain unqualified unless the
-    // canonical MCP marker is present.
-    if let Some(rest) = name.strip_prefix("mcp__") {
-        return rest
-            .split_once("__")
-            .is_some_and(|(provider, tool)| !provider.is_empty() && !tool.is_empty());
-    }
-    name.split_once('/')
-        .or_else(|| name.split_once(':'))
-        .is_some_and(|(provider, tool)| !provider.is_empty() && !tool.is_empty())
-}
-
 fn qualified_mcp_provider(name: &str) -> Option<&str> {
     if let Some(rest) = name.strip_prefix("mcp__") {
         return rest
@@ -11573,84 +11442,7 @@ fn ask_user_question_pending_exec(
 }
 
 fn ask_user_question_input(args: Option<&AskQuestionArgs>) -> serde_json::Value {
-    args.map(map_ask_question_args)
-        .unwrap_or_else(|| ask_user_question_input_from_parts("", &[]))
-}
-
-/// Map Cursor `AskQuestionArgs` onto Claude Code 2.1.193 `AskUserQuestion`.
-///
-/// Cursor may omit options or send an invalid option count. Synthesize the
-/// required 2–4 options when missing, while preserving valid labels and
-/// multiple-selection semantics.
-fn ask_user_question_input_from_parts(
-    title: &str,
-    items: &[(String, Option<Vec<serde_json::Value>>, bool)],
-) -> serde_json::Value {
-    let header = truncate_ask_header(title);
-    let mut questions = Vec::new();
-    for (prompt, options, multi_select) in items.iter().take(4) {
-        let mut question = prompt.trim().to_string();
-        if question.is_empty() {
-            question = title.trim().to_string();
-        }
-        if question.is_empty() {
-            question = "Continue?".to_string();
-        }
-        if !question.ends_with('?') {
-            question.push('?');
-        }
-        let header =
-            if header.is_empty() { truncate_ask_header(&question) } else { header.clone() };
-        let options = match options {
-            Some(opts) if (2..=4).contains(&opts.len()) => opts.clone(),
-            _ => default_ask_options(),
-        };
-        questions.push(serde_json::json!({
-            "question": question,
-            "header": header,
-            "options": options,
-            "multiSelect": multi_select,
-        }));
-    }
-    if questions.is_empty() {
-        let mut question = title.trim().to_string();
-        if question.is_empty() {
-            question = "Continue?".to_string();
-        } else if !question.ends_with('?') {
-            question.push('?');
-        }
-        questions.push(serde_json::json!({
-            "question": question,
-            "header": if header.is_empty() {
-                truncate_ask_header(&question)
-            } else {
-                header
-            },
-            "options": default_ask_options(),
-            "multiSelect": false,
-        }));
-    }
-    serde_json::json!({ "questions": questions })
-}
-
-fn default_ask_options() -> Vec<serde_json::Value> {
-    vec![
-        serde_json::json!({
-            "label": "Continue",
-            "description": "Accept this option and continue",
-        }),
-        serde_json::json!({
-            "label": "Skip",
-            "description": "Skip this question",
-        }),
-    ]
-}
-
-fn truncate_ask_header(text: &str) -> String {
-    text.trim()
-        .chars()
-        .take(ASK_USER_QUESTION_HEADER_MAX)
-        .collect()
+    args.map_or_else(|| map_ask_question_args(&AskQuestionArgs::default()), map_ask_question_args)
 }
 
 fn advertised_claude_code_workflow(allowed: Option<&BTreeSet<String>>) -> bool {
@@ -11963,52 +11755,6 @@ fn apply_live_run_event(encoder: &mut CursorSseEncoder, event: LiveRunEvent) {
     }
 }
 
-fn resolve_advertised_name(
-    mapped_name: &str,
-    allowed: Option<&BTreeSet<String>>,
-) -> Option<String> {
-    let allowed = allowed.filter(|set| !set.is_empty())?;
-    // PiEdit's mapper historically uses the legacy `Edit` label, while
-    // Claude Code 2.1.193 advertises the schema-less
-    // `str_replace_based_edit_tool`.  Prefer that exact modern spelling when
-    // both entries are present; otherwise Claude Code prints "Edit unavailable
-    // — use StrReplace" and abandons the native edit.  Cursor full-file edits
-    // map to `Write`, so this preference cannot turn an overwrite into a
-    // replacement operation.
-    if (mapped_name.eq_ignore_ascii_case("Edit") || is_text_editor_tool_name(mapped_name))
-        && let Some(name) = preferred_text_editor_name(allowed)
-    {
-        return Some(name);
-    }
-    if allowed.contains(mapped_name) {
-        return Some(mapped_name.to_string());
-    }
-    // Never fall back to Edit: Claude Edit requires old_string/new_string,
-    // while Cursor Write/Edit overwrite maps to {file_path, content}.
-    let fallbacks = advertised_name_fallbacks(mapped_name);
-    if let Some(name) = fallbacks
-        .iter()
-        .find_map(|candidate| allowed.get(*candidate).cloned())
-    {
-        return Some(name);
-    }
-    // MCP tools are provider-qualified identities.  Match the exact/wire name;
-    // a leaf-only suffix fallback would let `mcp__one__search` resolve to
-    // `mcp__two__search` when providers expose the same tool name.
-    if mapped_name.starts_with("mcp__") || mapped_name.contains("__") {
-        if let Some(hit) = allowed
-            .iter()
-            .find(|candidate| cursor_mcp_wire_name(candidate) == mapped_name)
-        {
-            return Some(hit.clone());
-        }
-        if let Some(hit) = allowed.iter().find(|n| *n == mapped_name) {
-            return Some(hit.clone());
-        }
-    }
-    None
-}
-
 fn encode_request_context_reply(
     exec: &proto::ExecServerMessage,
     context: &RequestContext,
@@ -12022,35 +11768,8 @@ fn encode_request_context_reply(
     // `cursor_request_context` on the Anthropic body — do not dump the
     // full Claude system prompt. agent_skills stays empty here (no skill
     // corpus on this path).
-    let message = AgentClientMessage {
-        run_request: None,
-        exec_client_message: Some(ExecClientMessage {
-            id: exec.id,
-            exec_id: exec.exec_id.clone(),
-            local_execution_time_ms: None,
-            shell_result: None,
-            write_result: None,
-            delete_result: None,
-            grep_result: None,
-            read_result: None,
-            ls_result: None,
-            request_context_result: Some(RequestContextResult {
-                success: Some(RequestContextSuccess {
-                    request_context: Some(context.clone()),
-                    served_from_disk_cache: Some(false),
-                }),
-                error: None,
-            }),
-            shell_stream: None,
-            pi_write_result: None,
-            pi_edit_result: None,
-        }),
-        kv_client_message: None,
-        exec_client_control_message: None,
-        interaction_response: None,
-        client_heartbeat: None,
-    };
-    let result = encode_agent_message(&message)?;
+    let result = encode_request_context_result(exec, context)
+        .map_err(|error| CursorError::internal(format!("request_context encode: {error}")))?;
     let close = encode_control_close(exec.id)
         .map_err(|error| CursorError::internal(format!("Cursor stream close encode: {error}")))?;
     let mut frames = Vec::with_capacity(result.len() + close.len());
@@ -12731,13 +12450,7 @@ mod tests {
             http: CursorHttpClient::new(),
             recovery_open_gate: Arc::clone(&LIVE_RECOVERY_OPEN_GATE),
             token: "test-token".into(),
-            identity: LiveIdentityHeaders {
-                client_type: "cli".into(),
-                client_version: "cli-test".into(),
-                ghost_mode: "true".into(),
-                ide_profile: false,
-                headers: vec![],
-            },
+            identity: CursorIdentityHeaders::build("test-token", Some("cli")),
             original_request_id: "original-test-request".into(),
             session_id: "sess-test".into(),
             model_id: "composer-2.5".into(),
@@ -24141,7 +23854,10 @@ mod tests {
                     .get("header")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                assert!(header.chars().count() <= ASK_USER_QUESTION_HEADER_MAX);
+                assert!(
+                    header.chars().count()
+                        <= super::super::native_tools::ASK_USER_QUESTION_HEADER_MAX
+                );
                 let options = questions[0]
                     .get("options")
                     .and_then(|v| v.as_array())

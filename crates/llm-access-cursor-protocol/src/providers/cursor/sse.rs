@@ -10,7 +10,7 @@ use crate::providers::cursor::{
     response::{
         CursorStreamEvent, decode_upstream_response, decode_upstream_response_with_allowed,
     },
-    tool_bridge::resolve_advertised_name,
+    tool_catalog::resolve_advertised_name,
 };
 
 /// SSE event name constants.

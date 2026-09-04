@@ -8,7 +8,7 @@ use crate::{
         native_tools::adapt_tool_input_for_client,
         proto::AgentServerMessage,
         request::preferred_text_editor_name,
-        tool_bridge::resolve_advertised_name,
+        tool_catalog::resolve_advertised_name,
     },
 };
 
@@ -671,258 +671,87 @@ impl AnthropicJsonAcc {
     }
 }
 
-/// Build an accumulated Anthropic response JSON from upstream bytes for
-/// non-streaming mode.
+/// Request-specific controls for folding a buffered Cursor response into one
+/// Anthropic Messages JSON body.
+#[derive(Debug, Clone, Copy)]
+pub struct AnthropicDecodeOptions<'a> {
+    allowed_tool_names: Option<&'a BTreeSet<String>>,
+    estimated_input: u64,
+    compaction_mode: bool,
+}
+
+impl<'a> AnthropicDecodeOptions<'a> {
+    /// Decode an ordinary Messages response. `Some(empty)` deliberately
+    /// suppresses every native tool call; `None` leaves decoded names intact.
+    pub fn messages(
+        allowed_tool_names: Option<&'a BTreeSet<String>>,
+        estimated_input: u64,
+    ) -> Self {
+        Self {
+            allowed_tool_names,
+            estimated_input,
+            compaction_mode: false,
+        }
+    }
+
+    /// Decode a context-compaction response. Real text is authoritative and
+    /// reasoning is promoted only when Cursor emitted no text summary.
+    pub fn compaction(estimated_input: u64) -> Self {
+        Self {
+            allowed_tool_names: Some(&EMPTY_TOOL_NAMES),
+            estimated_input,
+            compaction_mode: true,
+        }
+    }
+}
+
+static EMPTY_TOOL_NAMES: std::sync::LazyLock<BTreeSet<String>> =
+    std::sync::LazyLock::new(BTreeSet::new);
+
+/// Build an accumulated Anthropic response JSON from buffered upstream bytes.
+///
+/// This uses the same accumulator as the live JSON path, so text, hosted-tool
+/// lifecycles, compaction fallback, and usage normalization have one source of
+/// truth. The input estimate is derived from the downstream request, never
+/// from Cursor's output text.
 pub fn decode_cursor_upstream(
     upstream: &CursorUpstreamResponse,
     message_id: &str,
     model: &str,
+    options: AnthropicDecodeOptions<'_>,
 ) -> Result<serde_json::Value, CursorDecodeError> {
-    decode_cursor_upstream_with_allowed(upstream, message_id, model, None)
-}
-
-/// Build a non-streaming Anthropic response while filtering native tool calls
-/// against the tools advertised by the downstream request.
-///
-/// `None` preserves the historical unfiltered behavior of
-/// [`decode_cursor_upstream`]. Callers handling an actual Claude request should
-/// pass `Some(&allowed)`; an empty set then suppresses every native tool call.
-pub fn decode_cursor_upstream_with_allowed(
-    upstream: &CursorUpstreamResponse,
-    message_id: &str,
-    model: &str,
-    allowed_tool_names: Option<&BTreeSet<String>>,
-) -> Result<serde_json::Value, CursorDecodeError> {
-    decode_cursor_upstream_with_allowed_mode(upstream, message_id, model, allowed_tool_names, false)
-}
-
-/// Build a non-streaming Anthropic response for a context-compaction turn.
-///
-/// The Responses compaction collector only consumes output text. This variant
-/// prefers real `text_delta` content and falls back to reasoning only when no
-/// text summary arrives, while leaving the normal response path unchanged.
-pub fn decode_cursor_upstream_compaction(
-    upstream: &CursorUpstreamResponse,
-    message_id: &str,
-    model: &str,
-) -> Result<serde_json::Value, CursorDecodeError> {
-    decode_cursor_upstream_with_allowed_mode(
-        upstream,
-        message_id,
-        model,
-        Some(&BTreeSet::new()),
-        true,
-    )
-}
-
-fn decode_cursor_upstream_with_allowed_mode(
-    upstream: &CursorUpstreamResponse,
-    message_id: &str,
-    model: &str,
-    allowed_tool_names: Option<&BTreeSet<String>>,
-    compaction_mode: bool,
-) -> Result<serde_json::Value, CursorDecodeError> {
-    let events = match allowed_tool_names {
+    let events = match options.allowed_tool_names {
         Some(allowed) => decode_upstream_response_with_allowed(&upstream.body, Some(allowed))?,
         None => decode_upstream_response(&upstream.body)?,
     };
 
-    let mut text_content = String::new();
-    let mut compaction_thinking_fallback = String::new();
-    let mut compaction_seen_text = false;
-    let mut tool_content: Vec<serde_json::Value> = Vec::new();
-    let mut hosted_search_count = 0_u64;
-    let mut hosted_fetch_count = 0_u64;
-    let mut pending_hosted_searches = Vec::new();
-    let mut completed_hosted_searches = BTreeSet::new();
-    let mut pending_hosted_fetches = Vec::new();
-    let mut completed_hosted_fetches = BTreeSet::new();
-    let mut final_input_tokens: u64 = 0;
-    let mut final_output_tokens: u64 = 0;
-    let mut final_cache_read: u64 = 0;
-    let mut final_cache_write: u64 = 0;
-
+    let mut acc = AnthropicJsonAcc::new_mode(options.estimated_input, options.compaction_mode);
     for event in &events {
-        match event {
-            CursorStreamEvent::TextDelta {
-                text,
-            } => {
-                if compaction_mode && !compaction_seen_text {
-                    compaction_seen_text = true;
-                    compaction_thinking_fallback.clear();
-                }
-                text_content.push_str(text);
-            },
-            CursorStreamEvent::ThinkingDelta {
-                text,
-            } if compaction_mode => {
-                if !compaction_seen_text {
-                    compaction_thinking_fallback.push_str(text);
-                }
-            },
-            CursorStreamEvent::Usage {
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-            } => {
-                final_input_tokens = *input_tokens;
-                final_output_tokens = *output_tokens;
-                final_cache_read = *cache_read_tokens;
-                final_cache_write = *cache_write_tokens;
-            },
-            CursorStreamEvent::OutputTokenDelta {
-                tokens,
-            } => {
-                final_output_tokens = final_output_tokens.saturating_add(*tokens);
-            },
-            CursorStreamEvent::NativeTool {
-                tool_use_id,
-                name,
-                input,
-            } => {
-                let (name, input) = match allowed_tool_names {
-                    Some(allowed) => {
-                        let Some(name) = resolve_advertised_name(name, Some(allowed)) else {
-                            continue;
-                        };
-                        let input = adapt_tool_input_for_client(&name, input.clone());
-                        (name, input)
-                    },
-                    None => (name.clone(), input.clone()),
-                };
-                tool_content.push(serde_json::json!({
-                    "type": "tool_use",
-                    "id": tool_use_id,
-                    "name": name,
-                    "input": input,
-                }));
-            },
-            CursorStreamEvent::HostedSearchStarted {
-                tool_use_id,
-                query,
-            } => {
-                if !pending_hosted_searches.iter().any(|id| id == tool_use_id)
-                    && !completed_hosted_searches.contains(tool_use_id)
-                {
-                    push_hosted_search_start(&mut tool_content, tool_use_id, query);
-                    pending_hosted_searches.push(tool_use_id.clone());
-                    hosted_search_count = hosted_search_count.saturating_add(1);
-                }
-            },
-            CursorStreamEvent::HostedSearch {
-                tool_use_id,
-                query,
-                result_content,
-            } => {
-                if completed_hosted_searches.contains(tool_use_id) {
-                    continue;
-                }
-                if !pending_hosted_searches.iter().any(|id| id == tool_use_id) {
-                    push_hosted_search_start(&mut tool_content, tool_use_id, query);
-                    hosted_search_count = hosted_search_count.saturating_add(1);
-                }
-                push_hosted_search_result(&mut tool_content, tool_use_id, result_content.clone());
-                pending_hosted_searches.retain(|id| id != tool_use_id);
-                completed_hosted_searches.insert(tool_use_id.clone());
-            },
-            CursorStreamEvent::HostedFetch {
-                tool_use_id,
-                url,
-                result_content,
-            } => {
-                if completed_hosted_fetches.contains(tool_use_id) {
-                    continue;
-                }
-                if !pending_hosted_fetches.iter().any(|id| id == tool_use_id) {
-                    push_hosted_fetch_start(&mut tool_content, tool_use_id, url);
-                    hosted_fetch_count = hosted_fetch_count.saturating_add(1);
-                }
-                push_hosted_fetch_result(&mut tool_content, tool_use_id, result_content.clone());
-                pending_hosted_fetches.retain(|id| id != tool_use_id);
-                completed_hosted_fetches.insert(tool_use_id.clone());
-            },
-            CursorStreamEvent::HostedFetchStarted {
-                tool_use_id,
-                url,
-            } => {
-                if !pending_hosted_fetches.iter().any(|id| id == tool_use_id)
-                    && !completed_hosted_fetches.contains(tool_use_id)
-                {
-                    push_hosted_fetch_start(&mut tool_content, tool_use_id, url);
-                    pending_hosted_fetches.push(tool_use_id.clone());
-                    hosted_fetch_count = hosted_fetch_count.saturating_add(1);
-                }
-            },
-            CursorStreamEvent::End => break,
-            _ => {},
+        if let CursorStreamEvent::NativeTool {
+            tool_use_id,
+            name,
+            input,
+        } = event
+            && let Some(allowed) = options.allowed_tool_names
+        {
+            let Some(name) = resolve_advertised_name(name, Some(allowed)) else {
+                continue;
+            };
+            acc.push_native_tool(
+                tool_use_id.clone(),
+                name.clone(),
+                adapt_tool_input_for_client(&name, input.clone()),
+            );
+        } else {
+            acc.push(event);
+        }
+
+        if matches!(event, CursorStreamEvent::End) {
+            break;
         }
     }
-    for tool_use_id in pending_hosted_searches {
-        push_hosted_search_result(
-            &mut tool_content,
-            &tool_use_id,
-            hosted_web_search_unavailable_result(),
-        );
-    }
-    for tool_use_id in pending_hosted_fetches {
-        push_hosted_fetch_result(
-            &mut tool_content,
-            &tool_use_id,
-            hosted_web_fetch_unavailable_result(),
-        );
-    }
 
-    if compaction_mode && text_content.is_empty() {
-        text_content = compaction_thinking_fallback;
-    }
-
-    let (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) =
-        crate::providers::cursor::sse::normalize_cursor_usage_for_anthropic(
-            final_input_tokens.max(estimate_input_tokens(&text_content)),
-            final_output_tokens,
-            final_cache_read,
-            final_cache_write,
-        );
-
-    let had_tools = !tool_content.is_empty();
-    let mut content = tool_content;
-    if !text_content.is_empty() || !had_tools {
-        content.push(serde_json::json!({"type": "text", "text": text_content}));
-    }
-    let stop_reason = if content
-        .iter()
-        .any(|block| block.get("type").and_then(|value| value.as_str()) == Some("tool_use"))
-    {
-        "tool_use"
-    } else {
-        "end_turn"
-    };
-
-    Ok(serde_json::json!({
-        "id": message_id,
-        "type": "message",
-        "role": "assistant",
-        "content": content,
-        "model": model,
-        "stop_reason": stop_reason,
-        "stop_sequence": null,
-        "usage": {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "cache_creation_input_tokens": cache_write_tokens,
-            "cache_read_input_tokens": cache_read_tokens,
-            "server_tool_use": {
-                "web_search_requests": hosted_search_count,
-                "web_fetch_requests": hosted_fetch_count
-            }
-        }
-    }))
-}
-
-fn estimate_input_tokens(_content: &str) -> u64 {
-    // Rough upper bound: 4 chars per token for input estimation
-    (_content.len() / 4) as u64
+    Ok(acc.into_message_json(message_id, model))
 }
 
 fn events_from_message_with_allowed(
@@ -1595,7 +1424,13 @@ mod tests {
             body,
             error_detail: None,
         };
-        let json = decode_cursor_upstream(&upstream, "msg_eos", "claude-fable-5").unwrap();
+        let json = decode_cursor_upstream(
+            &upstream,
+            "msg_eos",
+            "claude-fable-5",
+            AnthropicDecodeOptions::messages(None, 1),
+        )
+        .unwrap();
         assert_eq!(json["content"][0]["text"], "answer");
         assert_eq!(json["stop_reason"], "end_turn");
     }
@@ -1696,7 +1531,13 @@ mod tests {
             error_detail: None,
         };
 
-        let json = decode_cursor_upstream(&upstream, "msg_test", "cursor-test").unwrap();
+        let json = decode_cursor_upstream(
+            &upstream,
+            "msg_test",
+            "cursor-test",
+            AnthropicDecodeOptions::messages(None, 1),
+        )
+        .unwrap();
         assert_eq!(json["id"], "msg_test");
         assert_eq!(json["content"][0]["text"], "Hello world");
         assert_eq!(json["usage"]["input_tokens"].as_u64(), Some(15));
@@ -1704,6 +1545,25 @@ mod tests {
         assert_eq!(json["usage"]["cache_creation_input_tokens"].as_u64(), Some(0));
         assert_eq!(json["usage"]["cache_read_input_tokens"].as_u64(), Some(0));
         assert_eq!(json["stop_reason"], "end_turn");
+    }
+
+    #[test]
+    fn buffered_json_uses_request_input_estimate_when_upstream_omits_usage() {
+        let upstream = CursorUpstreamResponse {
+            status: 200,
+            body: test_frames::text_frame("short output"),
+            error_detail: None,
+        };
+        let json = decode_cursor_upstream(
+            &upstream,
+            "msg_estimated_usage",
+            "cursor-test",
+            AnthropicDecodeOptions::messages(None, 37),
+        )
+        .unwrap();
+
+        assert_eq!(json["usage"]["input_tokens"], 37);
+        assert_eq!(json["content"][0]["text"], "short output");
     }
 
     #[test]
@@ -1716,9 +1576,13 @@ mod tests {
             error_detail: None,
         };
 
-        let json =
-            decode_cursor_upstream_compaction(&upstream, "msg_compact_json", "claude-fable-5")
-                .expect("compaction response should decode");
+        let json = decode_cursor_upstream(
+            &upstream,
+            "msg_compact_json",
+            "claude-fable-5",
+            AnthropicDecodeOptions::compaction(1),
+        )
+        .expect("compaction response should decode");
         assert_eq!(json["content"][0]["type"], "text");
         assert_eq!(json["content"][0]["text"], "summary from reasoning");
         assert_eq!(json["stop_reason"], "end_turn");
@@ -1736,9 +1600,13 @@ mod tests {
             error_detail: None,
         };
 
-        let json =
-            decode_cursor_upstream_compaction(&upstream, "msg_compact_mixed", "claude-fable-5")
-                .expect("mixed compaction response should decode");
+        let json = decode_cursor_upstream(
+            &upstream,
+            "msg_compact_mixed",
+            "claude-fable-5",
+            AnthropicDecodeOptions::compaction(1),
+        )
+        .expect("mixed compaction response should decode");
         assert_eq!(json["content"][0]["text"], "actual summary");
     }
 
@@ -1902,7 +1770,13 @@ mod tests {
             body: Vec::new(),
             error_detail: None,
         };
-        let json = decode_cursor_upstream(&upstream, "msg_empty", "cursor-test").unwrap();
+        let json = decode_cursor_upstream(
+            &upstream,
+            "msg_empty",
+            "cursor-test",
+            AnthropicDecodeOptions::messages(None, 1),
+        )
+        .unwrap();
         assert_eq!(json["content"][0]["text"], "");
     }
 
@@ -1944,11 +1818,11 @@ mod tests {
         };
 
         let empty = BTreeSet::new();
-        let plain = decode_cursor_upstream_with_allowed(
+        let plain = decode_cursor_upstream(
             &upstream,
             "msg_no_tools",
             "cursor-test",
-            Some(&empty),
+            AnthropicDecodeOptions::messages(Some(&empty), 1),
         )
         .unwrap();
         assert_eq!(plain["stop_reason"], "end_turn");
@@ -1956,11 +1830,11 @@ mod tests {
         assert_eq!(plain["content"][0]["type"], "text");
 
         let allowed = BTreeSet::from(["Read".to_string()]);
-        let with_tool = decode_cursor_upstream_with_allowed(
+        let with_tool = decode_cursor_upstream(
             &upstream,
             "msg_read",
             "cursor-test",
-            Some(&allowed),
+            AnthropicDecodeOptions::messages(Some(&allowed), 1),
         )
         .unwrap();
         assert_eq!(with_tool["stop_reason"], "tool_use");
@@ -2012,11 +1886,11 @@ mod tests {
             body,
             error_detail: None,
         };
-        let json = decode_cursor_upstream_with_allowed(
+        let json = decode_cursor_upstream(
             &upstream,
             "msg_pi_buffered",
             "claude-fable-5",
-            Some(&allowed),
+            AnthropicDecodeOptions::messages(Some(&allowed), 1),
         )
         .unwrap();
         assert_eq!(json["stop_reason"], "tool_use");

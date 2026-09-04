@@ -6,10 +6,10 @@ use crate::providers::cursor::{
         AskQuestionArgs, ExecServerMessage, FetchArgs, PiEditExecArgs, PiWriteExecArgs, ShellArgs,
         ToolCall, ToolCallStarted,
     },
-    request::{is_claude_local_mcp_spelling, is_text_editor_tool_name},
+    request::{is_foreign_qualified_mcp_name, is_text_editor_tool_name},
 };
 
-const ASK_USER_QUESTION_HEADER_MAX: usize = 12;
+pub(crate) const ASK_USER_QUESTION_HEADER_MAX: usize = 12;
 
 /// A tool call ready for Anthropic `tool_use` emission.
 #[derive(Debug, Clone)]
@@ -753,14 +753,6 @@ fn powershell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// Read an integer supplied by protobuf/JSON adapters.  `google.protobuf.Value`
-/// numbers arrive as f64 and some clients serialize timeout values as strings;
-/// accepting whole-number representations keeps the Claude Bash contract
-/// stable while still rejecting fractions and negative values.
-pub(crate) fn json_u64(value: &serde_json::Value) -> Option<u64> {
-    coerce_whole_integer(value).and_then(|value| value.as_u64())
-}
-
 /// Advertised-name aliases for Cursor native tools, including grok-build
 /// wire names (`read_file`, `run_terminal_command`, `list_dir`,
 /// `spawn_subagent`).
@@ -1173,20 +1165,6 @@ fn has_nonempty_str(obj: &serde_json::Map<String, serde_json::Value>, key: &str)
     obj.get(key)
         .and_then(|value| value.as_str())
         .is_some_and(|value| !value.is_empty())
-}
-
-fn is_foreign_qualified_mcp_name(name: &str) -> bool {
-    if is_claude_local_mcp_spelling(name) {
-        return false;
-    }
-    if let Some(rest) = name.strip_prefix("mcp__") {
-        return rest
-            .split_once("__")
-            .is_some_and(|(provider, tool)| !provider.is_empty() && !tool.is_empty());
-    }
-    name.split_once('/')
-        .or_else(|| name.split_once(':'))
-        .is_some_and(|(provider, tool)| !provider.is_empty() && !tool.is_empty())
 }
 
 fn coerce_integer_fields(obj: &mut serde_json::Map<String, serde_json::Value>, keys: &[&str]) {

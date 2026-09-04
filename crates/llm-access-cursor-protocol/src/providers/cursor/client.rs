@@ -17,12 +17,10 @@ use crate::{
             cursor_connect_error_is_missing_conversation_data,
             cursor_connect_error_is_missing_image, encode_connect_frame, parse_connect_error,
         },
+        exec_results::encode_request_context_result,
         live::{ambiguous_http1_append_error, cursor_error_is_kv_blob_overflow},
         model::CursorModelResolution,
-        proto::{
-            self, AgentClientMessage, ClientHeartbeat, ExecClientMessage, RequestContext,
-            RequestContextResult, RequestContextSuccess, RunRequest,
-        },
+        proto::{self, AgentClientMessage, ClientHeartbeat, RequestContext, RunRequest},
         request::CursorSelectedImage,
         response::{CursorStreamEvent, decode_upstream_response, normalize_cursor_text_delta},
     },
@@ -53,6 +51,112 @@ pub(crate) struct CursorRunOptions<'a> {
     pub expected_conversation_id: Option<&'a str>,
     pub reset_user_text: Option<&'a str>,
     pub reset_images: Option<&'a [CursorSelectedImage]>,
+}
+
+/// Canonical request-stable Cursor identity shared by unary, buffered, H2,
+/// RunSSE, and BidiAppend transports. Request ids and tracing headers are
+/// deliberately applied separately because they change per HTTP request.
+#[derive(Debug, Clone)]
+pub(crate) struct CursorIdentityHeaders {
+    profile: String,
+    client_type: String,
+    client_version: String,
+    ide_profile: bool,
+    headers: Vec<(String, String)>,
+}
+
+impl CursorIdentityHeaders {
+    pub(crate) fn build(token: &str, client_type_override: Option<&str>) -> Self {
+        let client_type = client_type_override
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(config::cursor_client_type);
+        let profile = config::cursor_client_profile();
+        let client_version = config::cursor_client_version();
+        let ide_profile = profile.eq_ignore_ascii_case("ide");
+        let mut headers = vec![
+            ("x-cursor-client-type".into(), client_type.clone()),
+            ("x-cursor-client-version".into(), client_version.clone()),
+            ("x-ghost-mode".into(), config::cursor_ghost_mode().to_string()),
+        ];
+
+        if ide_profile {
+            headers.extend([
+                ("x-cursor-client-device-type".into(), "desktop".into()),
+                ("x-cursor-client-os".into(), config::cursor_client_os()),
+                ("x-cursor-client-arch".into(), config::cursor_client_arch()),
+                ("x-new-onboarding-completed".into(), "true".into()),
+            ]);
+            if let Some(commit) = config::cursor_client_commit() {
+                headers.push(("x-cursor-client-commit".into(), commit));
+            }
+            if let Some(timezone) = config::cursor_timezone() {
+                headers.push(("x-cursor-timezone".into(), timezone));
+            }
+            if let Some(key) = config::cursor_client_key() {
+                headers.push(("x-client-key".into(), key));
+            }
+            if let Some(session_id) = config::cursor_session_id() {
+                headers.push(("x-session-id".into(), session_id));
+            }
+        }
+
+        let checksum_mode = std::env::var("CCP_CURSOR_CHECKSUM_MODE")
+            .unwrap_or_else(|_| if ide_profile { "token".into() } else { "none".into() });
+        if !matches!(checksum_mode.to_ascii_lowercase().as_str(), "none" | "off" | "0") {
+            let checksum = if checksum_mode.eq_ignore_ascii_case("storage") {
+                let machine_ids = super::identity::load_cursor_machine_ids();
+                machine_ids.machine_id.as_ref().map(|machine_id| {
+                    super::identity::build_cursor_checksum(
+                        machine_id,
+                        machine_ids.mac_machine_id.as_deref(),
+                    )
+                })
+            } else {
+                Some(super::identity::build_cursor_checksum_for_token(token))
+            };
+            if let Some(checksum) = checksum {
+                headers.push(("x-cursor-checksum".into(), checksum));
+            }
+        }
+
+        Self {
+            profile,
+            client_type,
+            client_version,
+            ide_profile,
+            headers,
+        }
+    }
+
+    pub(crate) fn apply(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        for (name, value) in &self.headers {
+            request = request.header(name, value);
+        }
+        request
+    }
+
+    pub(crate) fn apply_run(
+        &self,
+        request: reqwest::RequestBuilder,
+        request_id: &str,
+    ) -> reqwest::RequestBuilder {
+        let request = self.apply(request);
+        if self.ide_profile {
+            request.header("x-amzn-trace-id", format!("Root={request_id}"))
+        } else {
+            request
+        }
+    }
+
+    pub(crate) fn to_vec(&self) -> Vec<(String, String)> {
+        self.headers.clone()
+    }
+
+    fn debug_identity(&self) -> (&str, &str, &str) {
+        (&self.profile, &self.client_type, &self.client_version)
+    }
 }
 
 /// Compare the continuation binding captured while rendering a request with
@@ -439,16 +543,7 @@ impl CursorHttpClient {
 
         let url = format!("{}/agent.v1.AgentService/Run", self.base_url.trim_end_matches('/'));
 
-        let client_version = config::cursor_client_version();
-        let client_type = options
-            .client_type
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(config::cursor_client_type);
-        let ghost_mode = if config::cursor_ghost_mode() { "true" } else { "false" };
-        let profile = config::cursor_client_profile();
-        let ide_profile = profile.eq_ignore_ascii_case("ide");
+        let identity = CursorIdentityHeaders::build(token, options.client_type);
 
         // HTTPS → BiDi duplex (heartbeats). Cleartext mock servers are unary and
         // deadlock if the request stream never ends — send a finite body there.
@@ -474,11 +569,7 @@ impl CursorHttpClient {
                 self.base_url.clone(),
                 token.to_string(),
                 request_id.clone(),
-                vec![
-                    ("x-cursor-client-type".into(), client_type.clone()),
-                    ("x-cursor-client-version".into(), client_version.clone()),
-                    ("x-ghost-mode".into(), ghost_mode.to_string()),
-                ],
+                identity.to_vec(),
             );
             // The append can be accepted by Cursor even when its HTTP response
             // is lost.  Preserve the same ambiguity marker used by the live
@@ -557,7 +648,7 @@ impl CursorHttpClient {
         // Official CLI Agent interceptor (index.js):
         //   authorization, x-ghost-mode, x-cursor-client-version, x-cursor-client-type,
         //   x-request-id, x-cursor-streaming, User-Agent connect-es/1.6.1
-        let mut req = self
+        let req = self
             .client
             .post(&url)
             .bearer_auth(token)
@@ -565,56 +656,10 @@ impl CursorHttpClient {
             .header("connect-protocol-version", "1")
             .header("connect-accept-encoding", "gzip")
             .header("user-agent", "connect-es/1.6.1")
-            .header("x-cursor-client-type", &client_type)
-            .header("x-cursor-client-version", &client_version)
-            .header("x-ghost-mode", ghost_mode)
             .header("x-request-id", &request_id)
             .header("x-cursor-streaming", "true")
             .header("x-original-request-id", &request_id);
-
-        if ide_profile {
-            req = req
-                .header("x-cursor-client-device-type", "desktop")
-                .header("x-cursor-client-os", config::cursor_client_os())
-                .header("x-cursor-client-arch", config::cursor_client_arch())
-                .header("x-new-onboarding-completed", "true")
-                .header("x-amzn-trace-id", format!("Root={request_id}"));
-
-            if let Some(commit) = config::cursor_client_commit() {
-                req = req.header("x-cursor-client-commit", commit);
-            }
-            if let Some(tz) = config::cursor_timezone() {
-                req = req.header("x-cursor-timezone", tz);
-            }
-            if let Some(key) = config::cursor_client_key() {
-                req = req.header("x-client-key", key);
-            }
-            if let Some(sid) = config::cursor_session_id() {
-                req = req.header("x-session-id", sid);
-            }
-        }
-
-        let checksum_mode = std::env::var("CCP_CURSOR_CHECKSUM_MODE")
-            .unwrap_or_else(|_| if ide_profile { "token".into() } else { "none".into() });
-        if !checksum_mode.eq_ignore_ascii_case("none")
-            && !checksum_mode.eq_ignore_ascii_case("off")
-            && !checksum_mode.eq_ignore_ascii_case("0")
-        {
-            let checksum = if checksum_mode.eq_ignore_ascii_case("storage") {
-                let machine_ids = super::identity::load_cursor_machine_ids();
-                machine_ids.machine_id.as_ref().map(|mid| {
-                    super::identity::build_cursor_checksum(
-                        mid,
-                        machine_ids.mac_machine_id.as_deref(),
-                    )
-                })
-            } else {
-                Some(super::identity::build_cursor_checksum_for_token(token))
-            };
-            if let Some(cs) = checksum {
-                req = req.header("x-cursor-checksum", cs);
-            }
-        }
+        let req = identity.apply_run(req, &request_id);
 
         let resp = match tokio::time::timeout(
             Duration::from_secs(self.timeout_secs),
@@ -973,6 +1018,7 @@ impl CursorHttpClient {
         // split across protobuf frames. Use its top-level End event as a
         // completion signal even when the transport omitted turn_ended/END.
         let decoded_terminal = body_has_terminal_end(&body_bytes);
+        let (profile, client_type, client_version) = identity.debug_identity();
         cursor_debug_log(
             &format!(
                 "profile={profile} type={client_type} ver={client_version} model={model_id} \
@@ -1299,61 +1345,10 @@ fn body_has_terminal_end(body: &[u8]) -> bool {
 /// Shared identity headers for AgentService unary + BiDi calls (CLI/IDE
 /// profile).
 fn apply_cursor_identity_headers(
-    mut req: reqwest::RequestBuilder,
+    req: reqwest::RequestBuilder,
     token: &str,
 ) -> reqwest::RequestBuilder {
-    let client_version = config::cursor_client_version();
-    let client_type = config::cursor_client_type();
-    let ghost_mode = if config::cursor_ghost_mode() { "true" } else { "false" };
-    let profile = config::cursor_client_profile();
-    let ide_profile = profile.eq_ignore_ascii_case("ide");
-
-    req = req
-        .header("x-cursor-client-type", &client_type)
-        .header("x-cursor-client-version", &client_version)
-        .header("x-ghost-mode", ghost_mode);
-
-    if ide_profile {
-        req = req
-            .header("x-cursor-client-device-type", "desktop")
-            .header("x-cursor-client-os", config::cursor_client_os())
-            .header("x-cursor-client-arch", config::cursor_client_arch())
-            .header("x-new-onboarding-completed", "true");
-
-        if let Some(commit) = config::cursor_client_commit() {
-            req = req.header("x-cursor-client-commit", commit);
-        }
-        if let Some(tz) = config::cursor_timezone() {
-            req = req.header("x-cursor-timezone", tz);
-        }
-        if let Some(key) = config::cursor_client_key() {
-            req = req.header("x-client-key", key);
-        }
-        if let Some(sid) = config::cursor_session_id() {
-            req = req.header("x-session-id", sid);
-        }
-    }
-
-    let checksum_mode = std::env::var("CCP_CURSOR_CHECKSUM_MODE")
-        .unwrap_or_else(|_| if ide_profile { "token".into() } else { "none".into() });
-    if !checksum_mode.eq_ignore_ascii_case("none")
-        && !checksum_mode.eq_ignore_ascii_case("off")
-        && !checksum_mode.eq_ignore_ascii_case("0")
-    {
-        let checksum = if checksum_mode.eq_ignore_ascii_case("storage") {
-            let machine_ids = super::identity::load_cursor_machine_ids();
-            machine_ids.machine_id.as_ref().map(|mid| {
-                super::identity::build_cursor_checksum(mid, machine_ids.mac_machine_id.as_deref())
-            })
-        } else {
-            Some(super::identity::build_cursor_checksum_for_token(token))
-        };
-        if let Some(cs) = checksum {
-            req = req.header("x-cursor-checksum", cs);
-        }
-    }
-
-    req
+    CursorIdentityHeaders::build(token, None).apply(req)
 }
 
 /// Parse a Connect-JSON `GetUsableModelsResponse` body into model ids.
@@ -1495,43 +1490,13 @@ fn build_request_context_reply(frame: &ConnectFrame) -> Result<Option<Bytes>, Cu
     if exec.request_context_args.is_none() {
         return Ok(None);
     }
-    let reply = AgentClientMessage {
-        run_request: None,
-        exec_client_message: Some(ExecClientMessage {
-            id: exec.id,
-            exec_id: exec.exec_id.clone(),
-            local_execution_time_ms: None,
-            shell_result: None,
-            write_result: None,
-            delete_result: None,
-            grep_result: None,
-            read_result: None,
-            ls_result: None,
-            request_context_result: Some(RequestContextResult {
-                success: Some(RequestContextSuccess {
-                    request_context: Some(RequestContext::default()),
-                    served_from_disk_cache: Some(false),
-                }),
-                error: None,
-            }),
-            shell_stream: None,
-            pi_write_result: None,
-            pi_edit_result: None,
-        }),
-        kv_client_message: None,
-        exec_client_control_message: None,
-        interaction_response: None,
-        client_heartbeat: None,
-    };
-    let mut payload = Vec::new();
-    reply
-        .encode(&mut payload)
-        .map_err(|e| CursorError::internal(format!("request_context encode: {e}")))?;
-    Ok(Some(encode_connect_frame(payload, 0)))
+    encode_request_context_result(&exec, &RequestContext::default())
+        .map(Some)
+        .map_err(|error| CursorError::internal(format!("request_context encode: {error}")))
 }
 
-#[allow(dead_code)] // Convenience wrapper for callers that need a fresh turn.
-pub(crate) fn build_run_request(
+#[cfg(test)]
+fn build_run_request(
     prompt: &str,
     resolved: &CursorModelResolution,
     images: &[CursorSelectedImage],
@@ -1579,84 +1544,31 @@ pub(crate) fn build_run_request_with_continuation(
         })
         .collect();
 
-    let pre_fetched_blobs: Vec<proto::PreFetchedBlob> = continuation
-        .pre_fetched_blobs
-        .iter()
-        .map(|(id, value)| proto::PreFetchedBlob {
-            id: id.clone(),
-            value: value.clone(),
-        })
-        .collect();
-
-    RunRequest {
-        // Empty bytes = fresh ConversationState {}; otherwise opaque Structure.
-        conversation_state: Some(continuation.conversation_state.clone()),
-        action: Some(proto::Action {
-            user_message_action: Some(proto::UserMessageAction {
-                user_message: Some(proto::UserMessage {
-                    text: prompt.to_string(),
-                    message_id: request_id.to_string(),
-                    selected_context: if selected_images.is_empty() {
-                        None
-                    } else {
-                        Some(proto::SelectedContext {
-                            selected_images,
-                        })
-                    },
-                    mode: resolved.mode.as_proto_enum(),
+    let action = proto::Action {
+        user_message_action: Some(proto::UserMessageAction {
+            user_message: Some(proto::UserMessage {
+                text: prompt.to_string(),
+                message_id: request_id.to_string(),
+                selected_context: (!selected_images.is_empty()).then_some(proto::SelectedContext {
+                    selected_images,
                 }),
+                mode: resolved.mode.as_proto_enum(),
             }),
-            resume_action: None,
         }),
-        model_details: Some(proto::ModelDetails {
-            model_id: Some(resolved.model_id.clone()),
-            display_model_id: Some(resolved.model_id.clone()),
-            display_name: Some(resolved.model_id.clone()),
-        }),
+        resume_action: None,
+    };
+    build_run_request_base(
+        resolved,
+        continuation,
         mcp_tools,
-        conversation_id: continuation.conversation_id.clone(),
-        // Official CLI: file contents from --system-prompt → customSystemPrompt (field 8).
-        // Claude Code Anthropic `system` maps here — not into UserMessage.text.
-        custom_system_prompt: custom_system_prompt
+        action,
+        // Official CLI: --system-prompt maps to customSystemPrompt (field 8),
+        // never into UserMessage.text.
+        custom_system_prompt
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|value| !value.is_empty())
             .map(str::to_string),
-        requested_model: Some(proto::CursorModel {
-            model_id: resolved.model_id.clone(),
-            max_mode: None,
-            parameters: super::model::requested_model_parameters(&resolved.model_id),
-        }),
-        // Server rejects exclude_workspace_context=true for many accounts/models:
-        // "Workspace context exclusion is not allowed for this user, team, or selected model".
-        // Only set when explicitly requested via CCP_CURSOR_EXCLUDE_WORKSPACE=1.
-        exclude_workspace_context: match std::env::var("CCP_CURSOR_EXCLUDE_WORKSPACE") {
-            Ok(raw)
-                if matches!(
-                    raw.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                ) =>
-            {
-                Some(true)
-            },
-            Ok(raw)
-                if matches!(
-                    raw.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "no" | "off"
-                ) =>
-            {
-                Some(false)
-            },
-            _ => None,
-        },
-        harness: std::env::var("CCP_CURSOR_HARNESS")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
-        selected_subagent_models: vec![],
-        conversation_group_id: None,
-        pre_fetched_blobs,
-        client_supports_inline_images: Some(true),
-    }
+    )
 }
 
 /// Mid-turn reconnect: Cursor CLI sends `ResumeAction` with the latest
@@ -1664,11 +1576,31 @@ pub(crate) fn build_run_request_with_continuation(
 /// text).
 pub(crate) fn build_resume_run_request(
     resolved: &CursorModelResolution,
-    _request_id: &str,
     continuation: &super::conversation::RunContinuation,
     mcp_tools: Option<proto::McpTools>,
 ) -> RunRequest {
-    let pre_fetched_blobs: Vec<proto::PreFetchedBlob> = continuation
+    build_run_request_base(
+        resolved,
+        continuation,
+        mcp_tools,
+        proto::Action {
+            user_message_action: None,
+            resume_action: Some(proto::ResumeAction {
+                request_context: Some(proto::RequestContext::default()),
+            }),
+        },
+        None,
+    )
+}
+
+fn build_run_request_base(
+    resolved: &CursorModelResolution,
+    continuation: &super::conversation::RunContinuation,
+    mcp_tools: Option<proto::McpTools>,
+    action: proto::Action,
+    custom_system_prompt: Option<String>,
+) -> RunRequest {
+    let pre_fetched_blobs = continuation
         .pre_fetched_blobs
         .iter()
         .map(|(id, value)| proto::PreFetchedBlob {
@@ -1676,15 +1608,10 @@ pub(crate) fn build_resume_run_request(
             value: value.clone(),
         })
         .collect();
-
     RunRequest {
+        // Empty bytes = fresh ConversationState {}; otherwise opaque Structure.
         conversation_state: Some(continuation.conversation_state.clone()),
-        action: Some(proto::Action {
-            user_message_action: None,
-            resume_action: Some(proto::ResumeAction {
-                request_context: Some(proto::RequestContext::default()),
-            }),
-        }),
+        action: Some(action),
         model_details: Some(proto::ModelDetails {
             model_id: Some(resolved.model_id.clone()),
             display_model_id: Some(resolved.model_id.clone()),
@@ -1692,40 +1619,34 @@ pub(crate) fn build_resume_run_request(
         }),
         mcp_tools,
         conversation_id: continuation.conversation_id.clone(),
-        custom_system_prompt: None,
+        custom_system_prompt,
         requested_model: Some(proto::CursorModel {
             model_id: resolved.model_id.clone(),
             max_mode: None,
             parameters: super::model::requested_model_parameters(&resolved.model_id),
         }),
-        exclude_workspace_context: match std::env::var("CCP_CURSOR_EXCLUDE_WORKSPACE") {
-            Ok(raw)
-                if matches!(
-                    raw.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                ) =>
-            {
-                Some(true)
-            },
-            Ok(raw)
-                if matches!(
-                    raw.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "no" | "off"
-                ) =>
-            {
-                Some(false)
-            },
-            _ => None,
-        },
+        // Server rejects true for many accounts/models, so leave it absent
+        // unless the operator explicitly configures a boolean value.
+        exclude_workspace_context: optional_env_bool("CCP_CURSOR_EXCLUDE_WORKSPACE"),
         harness: std::env::var("CCP_CURSOR_HARNESS")
             .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
         selected_subagent_models: vec![],
         conversation_group_id: None,
         pre_fetched_blobs,
         client_supports_inline_images: Some(true),
     }
+}
+
+fn optional_env_bool(name: &str) -> Option<bool> {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        })
 }
 
 // Error responses are expected to be small JSON/Connect diagnostics. Keep a
@@ -2353,7 +2274,7 @@ mod tests {
                 input_schema: None,
             }],
         });
-        let req = build_resume_run_request(&resolved, "req-1", &cont, mcp_tools.clone());
+        let req = build_resume_run_request(&resolved, &cont, mcp_tools.clone());
         assert!(
             req.action
                 .as_ref()
