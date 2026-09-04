@@ -1,11 +1,18 @@
 //! Anthropic-compatible HTTP errors.
 
 use axum::{
-    Json,
-    http::{HeaderValue, StatusCode, header},
+    http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
+    Json,
 };
 use serde::Serialize;
+
+pub(crate) fn duration_secs_ceil(duration: std::time::Duration) -> u64 {
+    duration
+        .as_secs()
+        .saturating_add(u64::from(duration.subsec_nanos() > 0))
+        .max(1)
+}
 
 /// Gateway error rendered in Anthropic's error envelope.
 #[derive(Debug)]

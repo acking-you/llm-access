@@ -390,26 +390,7 @@ async fn create_account(
         .create_admin_cursor_account(account)
         .await
     {
-        Ok(account) => match crate::cursor_snapshot_refresh::refresh_account(
-            state.admin_cursor_account_store.as_ref(),
-            state.cursor_credential_refresher.as_ref(),
-            &account.name,
-        )
-        .await
-        {
-            Ok(account) => Json(account).into_response(),
-            Err(error) => {
-                tracing::warn!(%error, account_name = %account.name, "initial Cursor account upstream refresh failed");
-                match state
-                    .admin_cursor_account_store
-                    .get_admin_cursor_account(&account.name)
-                    .await
-                {
-                    Ok(Some(account)) => Json(account).into_response(),
-                    _ => Json(account).into_response(),
-                }
-            },
-        },
+        Ok(account) => refresh_changed_account(&state, account).await,
         Err(error) => {
             tracing::warn!(%error, "failed to create Cursor account");
             internal_error("Failed to create Cursor account").into_response()
@@ -450,33 +431,39 @@ async fn patch_account(
         .patch_admin_cursor_account(&name, patch)
         .await
     {
-        Ok(Some(account)) if refresh_upstream => {
-            match crate::cursor_snapshot_refresh::refresh_account(
-                state.admin_cursor_account_store.as_ref(),
-                state.cursor_credential_refresher.as_ref(),
-                &name,
-            )
-            .await
-            {
-                Ok(account) => Json(account).into_response(),
-                Err(error) => {
-                    tracing::warn!(%error, account_name = %name, "Cursor account changed but upstream refresh failed");
-                    match state
-                        .admin_cursor_account_store
-                        .get_admin_cursor_account(&name)
-                        .await
-                    {
-                        Ok(Some(account)) => Json(account).into_response(),
-                        _ => Json(account).into_response(),
-                    }
-                },
-            }
-        },
+        Ok(Some(account)) if refresh_upstream => refresh_changed_account(&state, account).await,
         Ok(Some(account)) => Json(account).into_response(),
         Ok(None) => not_found("Cursor account not found").into_response(),
         Err(error) => {
             tracing::warn!(%error, account_name = %name, "failed to patch Cursor account");
             internal_error("Failed to update Cursor account").into_response()
+        },
+    }
+}
+
+/// A persisted account remains available even when its upstream snapshot fails.
+async fn refresh_changed_account(
+    state: &CursorAdminState,
+    account: core_store::AdminCursorAccount,
+) -> Response {
+    match crate::cursor_snapshot_refresh::refresh_account(
+        state.admin_cursor_account_store.as_ref(),
+        state.cursor_credential_refresher.as_ref(),
+        &account.name,
+    )
+    .await
+    {
+        Ok(account) => Json(account).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, account_name = %account.name, "Cursor account saved but upstream refresh failed");
+            match state
+                .admin_cursor_account_store
+                .get_admin_cursor_account(&account.name)
+                .await
+            {
+                Ok(Some(account)) => Json(account).into_response(),
+                _ => Json(account).into_response(),
+            }
         },
     }
 }

@@ -160,6 +160,22 @@ fn session_id_header_wins_over_derived_fallback() {
 }
 
 #[test]
+fn shared_session_aliases_follow_protocol_priority() {
+    let mut headers = http::HeaderMap::new();
+    headers.insert("anthropic-session-id", "anthropic".parse().unwrap());
+    assert_eq!(session_id_from_headers(&headers).as_deref(), Some("anthropic"));
+    headers.insert("x-session-id", "generic".parse().unwrap());
+    assert_eq!(session_id_from_headers(&headers).as_deref(), Some("generic"));
+    headers.insert("x-grok-session-id", "grok-session".parse().unwrap());
+    headers.insert("x-grok-conv-id", "grok-conversation".parse().unwrap());
+    assert_eq!(session_id_from_headers(&headers).as_deref(), Some("grok-conversation"));
+    headers.insert("x-claude-code-session-id", "  ".parse().unwrap());
+    assert_eq!(session_id_from_headers(&headers).as_deref(), Some("grok-conversation"));
+    headers.insert("x-claude-code-session-id", "claude".parse().unwrap());
+    assert_eq!(session_id_from_headers(&headers).as_deref(), Some("claude"));
+}
+
+#[test]
 fn managed_session_ids_are_stable_and_key_scoped() {
     let first = scope_managed_session_id("shared-session".into(), Some("key-a"));
     let retry = scope_managed_session_id("shared-session".into(), Some("key-a"));

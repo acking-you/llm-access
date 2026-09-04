@@ -1524,12 +1524,17 @@ function optionValues(value: unknown): string[] {
   return asArray(value).map((entry) => isObject(entry) ? text(entry.name ?? entry.value ?? entry.id, "") : text(entry, "")).filter(Boolean);
 }
 
+function initialUsageFilters(): UsageFilters {
+  const provider = window.location.pathname.split("/")[3];
+  return { ...DEFAULT_FILTERS, provider: provider === "codex" || provider === "kiro" || provider === "cursor" ? provider : "" };
+}
+
 export function UsagePage() {
   const [snapshot, setSnapshot] = useState<JsonObject>({});
   const [filterOptions, setFilterOptions] = useState<JsonObject>({});
   const [keys, setKeys] = useState<JsonObject[]>([]);
-  const [draft, setDraft] = useState<UsageFilters>({ ...DEFAULT_FILTERS });
-  const [applied, setApplied] = useState<UsageFilters>({ ...DEFAULT_FILTERS });
+  const [draft, setDraft] = useState<UsageFilters>(initialUsageFilters);
+  const [applied, setApplied] = useState<UsageFilters>(initialUsageFilters);
   const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -1569,13 +1574,11 @@ export function UsagePage() {
   useEffect(() => {
     let active = true;
     Promise.all([
-      gatewayApi.usageFilters().catch(() => ({})),
       gatewayApi.keys("codex", "?limit=200&offset=0").catch(() => ({})),
       gatewayApi.keys("kiro", "?limit=200&offset=0").catch(() => ({})),
       gatewayApi.keys("cursor", "?limit=200&offset=0").catch(() => ({})),
-    ]).then(([options, codexKeySnapshot, kiroKeySnapshot, cursorKeySnapshot]) => {
+    ]).then(([codexKeySnapshot, kiroKeySnapshot, cursorKeySnapshot]) => {
       if (!active) return;
-      setFilterOptions(options);
       const merged = [
         ...listAt(codexKeySnapshot, "keys"),
         ...listAt(kiroKeySnapshot, "keys"),
@@ -1585,6 +1588,16 @@ export function UsagePage() {
     });
     return () => { active = false; };
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    setFilterOptions({});
+    gatewayApi.usageFilters(draft.provider).then(
+      (options) => { if (active) setFilterOptions(options); },
+      () => { if (active) setFilterOptions({}); },
+    );
+    return () => { active = false; };
+  }, [draft.provider]);
 
   const openDetail = async (row: JsonObject) => {
     const requestId = detailRequest.current + 1;
@@ -1641,9 +1654,10 @@ export function UsagePage() {
     setApplied({ ...draft });
   };
   const resetFilters = () => {
-    setDraft({ ...DEFAULT_FILTERS });
+    const filters = initialUsageFilters();
+    setDraft(filters);
     setOffset(0);
-    setApplied({ ...DEFAULT_FILTERS });
+    setApplied(filters);
   };
 
   const datalists = useMemo(() => ({
@@ -1700,8 +1714,8 @@ export function UsagePage() {
         <form className="console-usage-filter" onSubmit={applyFilters}>
           <div className="console-usage-filter-primary">
             <DateTimeRangeFilter start={draft.start} end={draft.end} onChange={(range) => updateDraft(range)} />
-            <div className="console-usage-compact-field"><select aria-label="Provider" value={draft.provider} onChange={(event) => updateDraft({ provider: event.target.value as UsageFilters["provider"] })}><option value="">全部 Provider</option><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option></select></div>
-            <div className="console-usage-compact-field"><select aria-label="Key" value={draft.keyId} onChange={(event) => updateDraft({ keyId: event.target.value })}><option value="">全部 Key</option>{keys.map((key) => <option key={text(key.id)} value={text(key.id)}>{text(key.name)} · {text(key.id)}</option>)}</select></div>
+            <div className="console-usage-compact-field"><select aria-label="Provider" value={draft.provider} onChange={(event) => updateDraft({ provider: event.target.value as UsageFilters["provider"], keyId: "", model: "", account: "", endpoint: "" })}><option value="">全部 Provider</option><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option></select></div>
+            <div className="console-usage-compact-field"><select aria-label="Key" value={draft.keyId} onChange={(event) => updateDraft({ keyId: event.target.value })}><option value="">全部 Key</option>{keys.filter((key) => !draft.provider || key.provider_type === draft.provider).map((key) => <option key={text(key.id)} value={text(key.id)}>{text(key.name)} · {text(key.id)}</option>)}</select></div>
             <div className="console-usage-compact-field"><input aria-label="账号" list="usage-accounts" value={draft.account} onChange={(event) => updateDraft({ account: event.target.value })} placeholder="全部账号" /></div>
             <div className="console-usage-compact-field"><input aria-label="模型" list="usage-models" value={draft.model} onChange={(event) => updateDraft({ model: event.target.value })} placeholder="全部模型" /></div>
             <button type="button" className={`console-usage-filter-expand ${advancedFiltersOpen ? "open" : ""}`} aria-expanded={advancedFiltersOpen} onClick={() => setAdvancedFiltersOpen((current) => !current)}>

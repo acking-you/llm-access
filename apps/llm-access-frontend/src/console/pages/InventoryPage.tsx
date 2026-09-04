@@ -578,7 +578,10 @@ export function InventoryPage(props: { kind: InventoryKind }) {
       }
       if (props.kind === "codex-accounts" && unhealthyOnly) query.set("unhealthy_only", "true");
       if (props.kind === "kiro-status" && issue) query.set("issue", issue);
-      const resourceRequest = gatewayApi.request<JsonObject>(`${config.basePath}?${query.toString()}`);
+      const keyProvider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : null;
+      const resourceRequest = keyProvider
+        ? gatewayApi.keys(keyProvider, query.toString())
+        : gatewayApi.request<JsonObject>(`${config.basePath}?${query.toString()}`);
       if (props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys") {
         const provider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : "cursor";
         try {

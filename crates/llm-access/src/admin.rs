@@ -451,6 +451,7 @@ pub(crate) struct AdminListQuery {
 
 #[derive(Debug, Deserialize, Default)]
 pub(crate) struct AdminKeyListQuery {
+    provider_type: Option<ProviderType>,
     limit: Option<usize>,
     offset: Option<usize>,
     q: Option<String>,

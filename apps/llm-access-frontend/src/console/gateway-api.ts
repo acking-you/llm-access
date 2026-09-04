@@ -95,8 +95,11 @@ export const gatewayApi = {
   config: () => request<JsonObject>("/admin/llm-gateway/config"),
   updateConfig: (body: JsonObject) =>
     request<JsonObject>("/admin/llm-gateway/config", json("POST", body)),
-  keys: (provider: InventoryProvider, query = "") =>
-    request<JsonObject>(`/admin/${providerAdminRoot(provider)}-gateway/keys${query}`),
+  keys: (provider: InventoryProvider, query = "") => {
+    const params = new URLSearchParams(query);
+    params.set("provider_type", provider);
+    return request<JsonObject>(`/admin/${providerAdminRoot(provider)}-gateway/keys?${params}`);
+  },
   accounts: (provider: InventoryProvider, query = "") =>
     request<JsonObject>(`/admin/${providerAdminRoot(provider)}-gateway/accounts${query}`),
   accountUsage: (provider: InventoryProvider, accountName: string) =>
@@ -138,7 +141,8 @@ export const gatewayApi = {
   },
   usageDetail: (_provider: "codex" | "kiro" | "cursor" | "" | undefined, id: string) =>
     request<JsonObject>(`/admin/llm-gateway/usage/${encodeURIComponent(id)}`),
-  usageFilters: () => request<JsonObject>("/admin/llm-gateway/usage/filter-options"),
+  usageFilters: (provider: UsageQuery["provider"] = "") =>
+    request<JsonObject>(`/admin/llm-gateway/usage/filter-options${queryString({ provider_type: provider || undefined })}`),
   metrics: (providerType: string, source: string, window: string) =>
     request<JsonObject>(
       `/admin/llm-gateway/usage/metrics${queryString({

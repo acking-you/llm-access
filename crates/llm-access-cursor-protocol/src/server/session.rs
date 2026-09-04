@@ -11,15 +11,22 @@ use crate::{anthropic::schema::MessagesRequest, project};
 /// Claude Code sends `X-Claude-Code-Session-Id`. grok-build's Messages client
 /// sends `x-grok-session-id` / `x-grok-conv-id` instead. Without those, every
 /// grok chat hashed to the same fallback live slot and 409'd each other.
-const CLAUDE_SESSION_ID_HEADERS: &[&str] =
-    &["x-claude-code-session-id", "x-grok-conv-id", "x-grok-session-id"];
+const CLAUDE_SESSION_ID_HEADERS: &[&str] = &[
+    "x-claude-code-session-id",
+    "x-grok-conv-id",
+    "x-grok-session-id",
+    "x-session-id",
+    "anthropic-session-id",
+];
 
 pub(super) struct ResolvedSessionId {
     pub(super) session_id: String,
     pub(super) fallback: bool,
 }
 
-pub(super) fn session_id_from_headers(headers: &HeaderMap) -> Option<String> {
+/// Resolve client session headers with the same priority at both HTTP
+/// boundaries.
+pub fn session_id_from_headers(headers: &HeaderMap) -> Option<String> {
     CLAUDE_SESSION_ID_HEADERS
         .iter()
         .find_map(|name| header_text(headers, name))
@@ -45,7 +52,7 @@ pub(super) fn resolve_session_id(
 /// even when the `x-grok-*` headers are empty. Without a session, Cursor
 /// skips live BiDi (`no_session`), XML/tool steal never runs, and the model
 /// narrates the same "restore native tools / fan-out" turn until grok retries.
-pub(super) fn responses_session_id_from_body(body: &Value) -> Option<String> {
+pub fn responses_session_id_from_body(body: &Value) -> Option<String> {
     body.get("prompt_cache_key")
         .and_then(Value::as_str)
         .map(str::trim)

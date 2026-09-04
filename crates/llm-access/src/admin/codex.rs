@@ -17,7 +17,11 @@ pub(crate) async fn list_llm_gateway_keys(
     let filter = admin_key_page_query(&query);
     let page = match state
         .admin_key_store
-        .list_admin_keys_filtered_page(None, &filter, page_request)
+        .list_admin_keys_filtered_page(
+            query.provider_type.map(ProviderType::as_storage_str),
+            &filter,
+            page_request,
+        )
         .await
     {
         Ok(page) => page,

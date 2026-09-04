@@ -5,7 +5,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use axum::{
@@ -42,13 +42,18 @@ use llm_access_cursor_protocol::{
         ManagedRouteMetadata, PreparedJsonRequest,
     },
     registry::Registry,
+    server::{responses_session_id_from_body, session_id_from_headers},
 };
 use llm_access_support::provider_auth::{
     presented_secret, ProviderAccessRequirement, ProviderAuthError,
 };
 use sha2::{Digest, Sha256};
 
-use crate::{account_pool::SharedCursorAccountPool, error::CursorGatewayError, AppState};
+use crate::{
+    account_pool::SharedCursorAccountPool,
+    error::{duration_secs_ceil, CursorGatewayError},
+    AppState,
+};
 
 const REQUEST_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -255,7 +260,6 @@ async fn prepare_request(
         return Ok((request, context));
     }
     let headers = request.headers().clone();
-    let session_id = session_id_from_headers(&headers);
     let (parts, body) = request.into_parts();
     let body_read_started_at = Instant::now();
     let bytes = to_bytes(body, REQUEST_BODY_LIMIT)
@@ -273,6 +277,12 @@ async fn prepare_request(
     let json_parse_started_at = Instant::now();
     let value = serde_json::from_slice::<serde_json::Value>(&bytes)
         .map_err(|_| CursorGatewayError::invalid_request("invalid JSON request body"))?;
+    // Match the protocol's explicit identity before its key-scoped registry hash.
+    let session_id = session_id_from_headers(&headers).or_else(|| {
+        (path == "/v1/responses")
+            .then(|| responses_session_id_from_body(&value))
+            .flatten()
+    });
     let json_parse_ms = elapsed_ms(json_parse_started_at);
     context.request_metadata.timing.request_json_parse_ms = Some(json_parse_ms);
     context
@@ -368,26 +378,6 @@ fn auth_error(error: ProviderAuthError) -> CursorGatewayError {
     }
 }
 
-fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-}
-
-fn session_id_from_headers(headers: &HeaderMap) -> Option<String> {
-    [
-        "x-claude-code-session-id",
-        "x-session-id",
-        "anthropic-session-id",
-        "x-grok-session-id",
-        "x-grok-conv-id",
-    ]
-    .into_iter()
-    .find_map(|name| header_value(headers, name).map(str::to_string))
-}
-
 fn limit_error(scope: &str, rejection: LimitRejection) -> CursorGatewayError {
     let retry_after = rejection.wait.map(duration_secs_ceil).unwrap_or(1);
     CursorGatewayError::rate_limited(
@@ -397,13 +387,6 @@ fn limit_error(scope: &str, rejection: LimitRejection) -> CursorGatewayError {
         ),
         retry_after,
     )
-}
-
-fn duration_secs_ceil(duration: Duration) -> u64 {
-    duration
-        .as_secs()
-        .saturating_add(u64::from(duration.subsec_nanos() > 0))
-        .max(1)
 }
 
 fn elapsed_ms(started_at: Instant) -> i64 {

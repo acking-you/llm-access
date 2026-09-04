@@ -80,9 +80,9 @@ use http::{
 use models::{handler_models, resolve_model_route};
 use responses::handler_responses;
 use session::{
-    metadata_user_id, resolve_session_id, scope_managed_session_id, session_id_from_headers,
-    working_directory_from_body,
+    metadata_user_id, resolve_session_id, scope_managed_session_id, working_directory_from_body,
 };
+pub use session::{responses_session_id_from_body, session_id_from_headers};
 use telemetry::{
     FailedResponseLogContext, RequestMonitorGuard, finish_failed_request, finish_provider_response,
     provider_selected, start_request_monitor,

@@ -1,9 +1,6 @@
 //! Cursor-specific candidate ordering over shared llm-access account policy.
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 
 use async_trait::async_trait;
 use llm_access::provider::{LimitRejection, RequestLimiter};
@@ -16,7 +13,7 @@ use llm_access_cursor_protocol::{
     provider::{CursorAccountPool, CursorAccountPoolError, CursorCredential, CursorRequestLease},
 };
 
-use crate::dispatch_snapshot::CursorDispatchCache;
+use crate::{dispatch_snapshot::CursorDispatchCache, error::duration_secs_ceil};
 
 /// Request-local candidate pool backed by shared key/group/account records.
 pub struct SharedCursorAccountPool {
@@ -186,13 +183,6 @@ fn limit_rejection(rejection: LimitRejection) -> CursorAccountPoolError {
         ),
         retry_after_secs: rejection.wait.map(duration_secs_ceil),
     }
-}
-
-fn duration_secs_ceil(duration: Duration) -> u64 {
-    duration
-        .as_secs()
-        .saturating_add(u64::from(duration.subsec_nanos() > 0))
-        .max(1)
 }
 
 #[cfg(test)]

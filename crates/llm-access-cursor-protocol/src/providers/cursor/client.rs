@@ -1165,13 +1165,7 @@ fn cursor_debug_log(summary: &str, body: &[u8]) {
     create_logger("cursor").info("cursor_debug", Some(fields));
 }
 
-fn env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(default)
-}
+use super::settings::env_u64;
 
 /// Tokio detaches a task when its `JoinHandle` is dropped.  Buffered runs can
 /// be cancelled by a disconnected downstream before reaching one of the
