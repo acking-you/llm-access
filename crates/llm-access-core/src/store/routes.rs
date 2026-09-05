@@ -122,6 +122,9 @@ pub struct ProviderCodexRoute {
 pub struct ProviderCodexAuthUpdate {
     /// Account name.
     pub account_name: String,
+    /// Credential observed before the upstream call; prevents a late refresh
+    /// from undoing an operator's replacement or logout.
+    pub expected_auth_json: String,
     /// Refreshed auth payload JSON.
     pub auth_json: String,
     /// Upstream account id when known.

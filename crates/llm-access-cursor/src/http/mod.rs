@@ -59,7 +59,14 @@ const REQUEST_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Build the Cursor-owned data-plane and administration router.
 pub fn router(state: AppState) -> Router {
+    router_with_admin(state, Router::new())
+}
+
+/// Mount additional shared administration routes with synchronous dispatch
+/// refresh.
+pub fn router_with_admin(state: AppState, additional_admin: Router) -> Router {
     let admin = llm_access::cursor_admin_router(state.admin.clone())
+        .merge(additional_admin)
         .layer(from_fn_with_state(state.clone(), refresh_after_admin_mutation));
     let protocol = llm_access_cursor_protocol::server::app_with_monitor(
         Arc::new(Registry::new()),
@@ -238,7 +245,16 @@ async fn refresh_after_admin_mutation(
 ) -> Response {
     let should_refresh = request.method() != Method::GET && request.method() != Method::HEAD;
     let response = next.run(request).await;
-    if should_refresh && response.status().is_success() {
+    if let Some(changed) = response
+        .extensions()
+        .get::<llm_access::oauth::OAuthAccountChanged>()
+    {
+        if let Err(error) = state.dispatch.refresh_after_oauth_change(&changed.0).await {
+            tracing::error!(%error, account_name = %changed.0, "OAuth committed; account dispatch suspended until reload");
+            return (axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({"error": "OAuth change saved; account dispatch suspended because reload failed"}))).into_response();
+        }
+    } else if should_refresh && response.status().is_success() {
         if let Err(error) = state.dispatch.refresh_now().await {
             tracing::warn!(
                 %error,

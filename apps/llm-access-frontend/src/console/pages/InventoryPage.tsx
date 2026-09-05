@@ -1,7 +1,7 @@
 // Live Codex/Kiro inventory and create-key UI. StaticFlow Yew
 // `/admin/{llm,kiro}-gateway*` pages are handoff-only by default.
 import { Activity, ArrowLeft, ListChecks, Pencil, Plus, RefreshCw, RotateCcw, ScanSearch, Trash2, Upload } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type Column,
   ConfirmDialog,
@@ -539,7 +539,10 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const [snapshot, setSnapshot] = useState<JsonObject>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [search, setSearch] = useState("");
+  const linkedAccount = useRef(new URLSearchParams(window.location.search).get("account"));
+  const [search, setSearch] = useState(() =>
+    props.kind === "codex-accounts" || props.kind === "cursor-accounts" ? linkedAccount.current ?? "" : "",
+  );
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState<JsonObject | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
@@ -659,6 +662,14 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   }, [config.listKey, config.supportsServerSearch, search, snapshot]);
 
   const total = numberValue(snapshot.total, rows.length);
+  useEffect(() => {
+    if (!linkedAccount.current || (props.kind !== "codex-accounts" && props.kind !== "cursor-accounts")) return;
+    const account = rows.find((row) => text(row.name) === linkedAccount.current);
+    if (account) {
+      linkedAccount.current = null;
+      setSelected(account);
+    }
+  }, [props.kind, rows]);
   const summary = pathValue(snapshot, "summary") as JsonObject | undefined;
   const dialogFieldOptions = useMemo(() => ({
     upstream_provider: [

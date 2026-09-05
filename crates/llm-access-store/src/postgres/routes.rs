@@ -855,7 +855,26 @@ impl ProviderRouteStore for PostgresControlRepository {
         record.last_refresh_at_ms = Some(update.refreshed_at_ms);
         record.last_error = update.last_error.clone();
         record.updated_at_ms = update.refreshed_at_ms;
-        self.upsert_codex_account(&record).await?;
+        let changed = self
+            .client
+            .execute(
+                "UPDATE llm_codex_accounts SET auth_json = $2::jsonb, account_id = $3,
+                status = $4, last_refresh_at_ms = $5, last_error = $6, updated_at_ms = $5
+             WHERE account_name = $1 AND auth_json = $7::jsonb",
+                &[
+                    &record.account_name,
+                    &record.auth_json,
+                    &record.account_id,
+                    &record.status,
+                    &record.updated_at_ms,
+                    &record.last_error,
+                    &update.expected_auth_json,
+                ],
+            )
+            .await?;
+        if changed == 0 {
+            anyhow::bail!("Codex OAuth changed while refreshing credentials");
+        }
         if let Some(cache) = self.local_dispatch() {
             cache.apply_token_update(crate::local_dispatch_cache::TokenApply {
                 provider: core_store::PROVIDER_CODEX,
@@ -902,7 +921,14 @@ impl ProviderRouteStore for PostgresControlRepository {
         record.settings_json =
             serde_json::to_string(&settings).context("serialize postgres codex settings")?;
         record.updated_at_ms = updated_at_ms;
-        self.upsert_codex_account(&record).await?;
+        self.client
+            .execute(
+                "UPDATE llm_codex_accounts SET settings_json =
+            jsonb_set(settings_json, '{auth_refresh_enabled}', to_jsonb($2::boolean)),
+            updated_at_ms = $3 WHERE account_name = $1",
+                &[&account_name, &enabled, &updated_at_ms],
+            )
+            .await?;
         if let Some(cache) = self.local_dispatch() {
             cache.apply_codex_auth_refresh_enabled(&record.account_name, enabled, updated_at_ms);
         }

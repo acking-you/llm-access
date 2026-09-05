@@ -1926,13 +1926,28 @@ async fn fetch_route_usage_once(
     config: &AdminRuntimeConfig,
     context: &codex_refresh::CodexCallContext,
 ) -> anyhow::Result<FetchRouteUsageOutcome> {
+    fetch_oauth_usage_once(
+        context,
+        route.proxy.as_ref(),
+        &route.installation_id,
+        &config.codex_client_version,
+    )
+    .await
+}
+
+async fn fetch_oauth_usage_once(
+    context: &codex_refresh::CodexCallContext,
+    proxy: Option<&llm_access_core::store::ProviderProxyConfig>,
+    installation_id: &str,
+    version: &str,
+) -> anyhow::Result<FetchRouteUsageOutcome> {
     let source_url = compute_usage_url(&provider::codex_upstream_base_url());
-    let client_version = provider::resolve_codex_client_version(Some(&config.codex_client_version));
-    let mut request = codex_refresh::provider_client(route.proxy.as_ref())?
+    let client_version = provider::resolve_codex_client_version(Some(version));
+    let mut request = codex_refresh::provider_client(proxy)?
         .get(&source_url)
         .header(reqwest::header::USER_AGENT, codex_user_agent(&client_version))
         .header("version", &client_version)
-        .header("x-codex-installation-id", &route.installation_id)
+        .header("x-codex-installation-id", installation_id)
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", context.access_token))
         .header(reqwest::header::ACCEPT, "application/json")
         .timeout(Duration::from_secs(20));
@@ -1952,11 +1967,40 @@ async fn fetch_route_usage_once(
         });
     }
     if !status.is_success() {
-        anyhow::bail!("Codex usage status returned {status}: {body}");
+        return Err(anyhow::Error::new(OAuthUsageHttpStatus(status.as_u16()))
+            .context(format!("Codex usage status returned {status}: {body}")));
     }
     let payload =
         serde_json::from_str::<UsageStatusPayload>(&body).context("parse Codex usage status")?;
     Ok(FetchRouteUsageOutcome::Ready(map_rate_limit_status_payload(payload)))
+}
+
+#[derive(Debug)]
+pub(crate) struct OAuthUsageHttpStatus(pub u16);
+
+impl std::fmt::Display for OAuthUsageHttpStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Codex usage returned HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for OAuthUsageHttpStatus {}
+
+pub(crate) async fn inspect_oauth_usage(
+    auth_json: &str,
+    proxy: Option<&llm_access_core::store::ProviderProxyConfig>,
+    installation_id: &str,
+    version: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let context = codex_refresh::oauth_context(auth_json)?;
+    match fetch_oauth_usage_once(&context, proxy, installation_id, version).await? {
+        FetchRouteUsageOutcome::Ready(usage) => Ok(serde_json::json!({
+            "buckets": usage.buckets, "reset_credits_available": usage.reset_credits_available,
+        })),
+        FetchRouteUsageOutcome::Unauthorized {
+            ..
+        } => Err(OAuthUsageHttpStatus(401).into()),
+    }
 }
 
 #[derive(Clone)]

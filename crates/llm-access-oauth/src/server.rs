@@ -1,0 +1,657 @@
+//! Browser-facing boundary. Upstream admin tokens stay inside this process.
+
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+
+use anyhow::{Context, bail};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Request, State},
+    http::{HeaderValue, Method, StatusCode, header},
+    middleware::{Next, from_fn_with_state},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
+use base64::Engine;
+use llm_access_core::store::OAuthProvider;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+use url::Url;
+
+use crate::login::{self, LoginPrompt};
+
+/// Configured, authenticated connections to the two existing gateway planes.
+#[derive(Clone)]
+pub struct GatewayClient {
+    client: reqwest::Client,
+    codex: Url,
+    cursor: Url,
+    token: Option<String>,
+}
+
+impl GatewayClient {
+    /// Configure trusted origins; redirects and ambient proxies are disabled.
+    pub fn new(codex: &str, cursor: &str, token: Option<String>) -> anyhow::Result<Self> {
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(90))
+                .build()?,
+            codex: origin(codex)?,
+            cursor: origin(cursor)?,
+            token,
+        })
+    }
+
+    async fn request(
+        &self,
+        provider: OAuthProvider,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ApiError> {
+        let (base, prefix) = if provider == OAuthProvider::Codex {
+            (&self.codex, "/admin/llm-gateway/oauth")
+        } else {
+            (&self.cursor, "/admin/cursor-gateway/oauth")
+        };
+        let url = base
+            .join(&format!("{prefix}{path}"))
+            .map_err(|_| ApiError::internal("Invalid gateway URL"))?;
+        let mut request = self.client.request(method, url);
+        if let Some(token) = &self.token {
+            request = request.header("x-admin-token", token);
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request.send().await.map_err(|_| {
+            ApiError(StatusCode::BAD_GATEWAY, "无法连接 llm-access 管理接口".into())
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            // Gateway errors are intentionally not relayed verbatim: older
+            // deployments can include provider payloads in their error bodies.
+            let message = if status == StatusCode::NOT_FOUND {
+                "管理接口尚未安装 OAuth 功能，需要更新对应的 llm-access 服务"
+            } else if status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED {
+                "llm-access 管理接口认证失败"
+            } else if status == StatusCode::CONFLICT {
+                "OAuth 或账号绑定已变化，请刷新后重试"
+            } else {
+                "llm-access 操作失败，请检查服务状态后刷新"
+            };
+            return Err(ApiError(status, message.into()));
+        }
+        response
+            .json()
+            .await
+            .map_err(|_| ApiError::internal("Invalid gateway response"))
+    }
+}
+
+/// Public origin and account-console link configuration.
+pub struct ServerConfig {
+    origin: Url,
+    hosts: Vec<String>,
+    console_url: Url,
+}
+
+impl ServerConfig {
+    /// Validate listener and browser origins before opening any auth flow.
+    pub fn new(
+        bind: SocketAddr,
+        public_origin: Option<String>,
+        console_url: String,
+    ) -> anyhow::Result<Self> {
+        if !bind.ip().is_loopback() && public_origin.is_none() {
+            bail!("non-loopback listeners require --public-origin");
+        }
+        let configured_origin = public_origin.is_some();
+        let public_url = origin(&public_origin.unwrap_or_else(|| format!("http://{bind}")))?;
+        let mut hosts = vec![authority(&public_url)];
+        if !configured_origin && bind.ip().is_loopback() {
+            hosts.push(format!("localhost:{}", bind.port()));
+        }
+        Ok(Self {
+            origin: public_url,
+            hosts,
+            console_url: origin(&console_url)?,
+        })
+    }
+}
+
+fn authority(url: &Url) -> String {
+    url[url::Position::BeforeHost..url::Position::AfterPort].to_string()
+}
+
+fn origin(raw: &str) -> anyhow::Result<Url> {
+    let url = Url::parse(raw)?;
+    let local = match url.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    if (url.scheme() != "https" && !(url.scheme() == "http" && local))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        bail!("use an HTTPS origin or a loopback HTTP origin, without credentials, path or query");
+    }
+    Ok(url)
+}
+
+#[derive(Clone)]
+struct AppState {
+    config: Arc<ServerConfig>,
+    gateway: GatewayClient,
+    ui_secret: Arc<String>,
+    flows: Arc<Mutex<HashMap<String, FlowEntry>>>,
+    login_start: Arc<Mutex<()>>,
+}
+
+#[derive(Clone, Serialize)]
+struct FlowView {
+    id: String,
+    provider: OAuthProvider,
+    prompt: LoginPrompt,
+    phase: String,
+    error: Option<String>,
+    expires_at_ms: i64,
+}
+
+struct FlowEntry {
+    view: FlowView,
+    pending_auth: Option<Value>,
+    worker: Option<tokio::task::AbortHandle>,
+}
+
+/// Create the self-contained web application and its one-time browser entry
+/// URL.
+pub fn application(
+    config: ServerConfig,
+    gateway: GatewayClient,
+) -> anyhow::Result<(Router, String)> {
+    let secret =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    let mut launch = config.origin.clone();
+    launch.set_fragment(Some(&format!("key={secret}")));
+    let state = AppState {
+        config: Arc::new(config),
+        gateway,
+        ui_secret: Arc::new(secret),
+        flows: Arc::new(Mutex::new(HashMap::new())),
+        login_start: Arc::new(Mutex::new(())),
+    };
+    let cleanup = Arc::downgrade(&state.flows);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let Some(flows) = cleanup.upgrade() else {
+                return;
+            };
+            flows.lock().await.retain(|_, entry| {
+                if entry.view.expires_at_ms > now_ms() || entry.view.phase == "saving" {
+                    return true;
+                }
+                if let Some(worker) = &entry.worker {
+                    worker.abort();
+                }
+                false
+            });
+        }
+    });
+    let router = Router::new()
+        .route("/", get(|| async { Html(include_str!("../web/index.html")) }))
+        .route(
+            "/app.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/app.js"),
+                )
+            }),
+        )
+        .route(
+            "/style.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../web/style.css"),
+                )
+            }),
+        )
+        .route("/api/session", post(bootstrap))
+        .route("/api/sessions", get(inventory))
+        .route("/api/login", post(start_login))
+        .route("/api/login/{id}", get(login_status).delete(cancel_login))
+        .route("/api/login/{id}/save", post(retry_save))
+        .route("/api/sessions/{id}/{action}", post(mutate))
+        .layer(DefaultBodyLimit::max(128 * 1024))
+        .layer(from_fn_with_state(state.clone(), browser_boundary))
+        .with_state(state);
+    Ok((router, launch.into()))
+}
+
+struct ApiError(StatusCode, String);
+impl ApiError {
+    fn internal(message: &str) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, message.into())
+    }
+}
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+type ApiResult = Result<Json<Value>, ApiError>;
+
+async fn browser_boundary(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default();
+    if !state.config.hosts.iter().any(|allowed| allowed == host) {
+        return ApiError(StatusCode::FORBIDDEN, "Unexpected Host".into()).into_response();
+    }
+    let is_api = request.uri().path().starts_with("/api/");
+    if is_api {
+        if let Some(value) = headers.get(header::ORIGIN) {
+            let allowed = value
+                .to_str()
+                .ok()
+                .and_then(|value| Url::parse(value).ok())
+                .is_some_and(|url| {
+                    authority(&url) == host && url.scheme() == state.config.origin.scheme()
+                });
+            if !allowed {
+                return ApiError(StatusCode::FORBIDDEN, "Cross-origin request rejected".into())
+                    .into_response();
+            }
+        }
+        if request.method() != Method::GET
+            && headers
+                .get("x-oauth-ui")
+                .and_then(|value| value.to_str().ok())
+                != Some("1")
+        {
+            return ApiError(StatusCode::FORBIDDEN, "Missing UI request header".into())
+                .into_response();
+        }
+        if request.uri().path() != "/api/session" {
+            let cookie = headers
+                .get(header::COOKIE)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or_default()
+                .split(';')
+                .find_map(|cookie| cookie.trim().strip_prefix("oauth_session="));
+            if !cookie.is_some_and(|cookie| secret_matches(cookie, &state.ui_secret)) {
+                return ApiError(
+                    StatusCode::UNAUTHORIZED,
+                    "请使用程序启动时给出的完整地址打开管理界面".into(),
+                )
+                .into_response();
+            }
+        }
+    }
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+             frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        ),
+    );
+    response
+}
+
+fn secret_matches(presented: &str, expected: &str) -> bool {
+    let a = Sha256::digest(presented.as_bytes());
+    let b = Sha256::digest(expected.as_bytes());
+    a.iter()
+        .zip(b.iter())
+        .fold(0_u8, |difference, (a, b)| difference | (a ^ b))
+        == 0
+}
+
+#[derive(Deserialize)]
+struct Bootstrap {
+    key: String,
+}
+async fn bootstrap(State(state): State<AppState>, Json(body): Json<Bootstrap>) -> Response {
+    if !secret_matches(&body.key, &state.ui_secret) {
+        return ApiError(StatusCode::UNAUTHORIZED, "管理界面访问密钥无效".into()).into_response();
+    }
+    let secure = if state.config.origin.scheme() == "https" { "; Secure" } else { "" };
+    let cookie =
+        format!("oauth_session={}; Path=/; HttpOnly; SameSite=Strict{secure}", state.ui_secret);
+    ([(header::SET_COOKIE, cookie)], Json(json!({"ok": true}))).into_response()
+}
+
+async fn inventory(State(state): State<AppState>) -> ApiResult {
+    let (codex, cursor) = tokio::join!(
+        state
+            .gateway
+            .request(OAuthProvider::Codex, Method::GET, "/sessions", None),
+        state
+            .gateway
+            .request(OAuthProvider::Cursor, Method::GET, "/sessions", None)
+    );
+    let mut sessions = Vec::new();
+    let mut errors = Vec::new();
+    for (name, providers, result) in [
+        ("Codex", vec![OAuthProvider::Codex], codex),
+        ("Cursor / Grok", vec![OAuthProvider::Cursor, OAuthProvider::Grok], cursor),
+    ] {
+        match result {
+            Ok(response) => {
+                if let Some(values) = response["sessions"].as_array() {
+                    sessions.extend(values.iter().cloned());
+                } else {
+                    errors.push(json!({"provider": name, "providers": providers, "error": "管理接口响应格式不正确"}));
+                }
+            },
+            Err(error) => {
+                errors.push(json!({"provider": name, "providers": providers, "error": error.1}))
+            },
+        }
+    }
+    Ok(Json(
+        json!({"sessions": sessions, "errors": errors, "console_url": state.config.console_url.as_str()}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartLogin {
+    provider: OAuthProvider,
+}
+
+async fn start_login(State(state): State<AppState>, Json(body): Json<StartLogin>) -> ApiResult {
+    let _start_guard = state.login_start.lock().await;
+    // Confirm this provider's registry can accept the login before asking the
+    // operator to authorize a provider in their browser.
+    state
+        .gateway
+        .request(body.provider, Method::GET, "/sessions", None)
+        .await?;
+    {
+        let mut flows = state.flows.lock().await;
+        flows.retain(|_, entry| {
+            if entry.view.expires_at_ms > now_ms() || entry.view.phase == "saving" {
+                return true;
+            }
+            if let Some(worker) = &entry.worker {
+                worker.abort();
+            }
+            false
+        });
+        if flows.len() >= 16 {
+            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "请先完成或取消已有登录".into()));
+        }
+    }
+    let mut pending = login::start(body.provider).await.map_err(|_| {
+        ApiError(
+            StatusCode::BAD_GATEWAY,
+            "无法启动远程登录，请检查网络或提供商是否已启用设备授权。".into(),
+        )
+    })?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let view = FlowView {
+        id: id.clone(),
+        provider: body.provider,
+        prompt: pending.prompt.clone(),
+        phase: "pending".into(),
+        error: None,
+        expires_at_ms: now_ms() + pending.expires_in.as_millis().min(i64::MAX as u128) as i64,
+    };
+    state.flows.lock().await.insert(id.clone(), FlowEntry {
+        view: view.clone(),
+        pending_auth: None,
+        worker: None,
+    });
+    let task_state = state.clone();
+    let task_id = id.clone();
+    let worker = tokio::spawn(async move {
+        let result = tokio::time::timeout(pending.expires_in, pending.finish()).await;
+        match result {
+            Ok(Ok(auth)) => {
+                if let Some(entry) = task_state.flows.lock().await.get_mut(&task_id) {
+                    entry.pending_auth = Some(auth);
+                    entry.view.phase = "ready".into();
+                } else {
+                    return;
+                }
+                let _ = save_completed_login(&task_state, &task_id).await;
+            },
+            _ => {
+                if let Some(entry) = task_state.flows.lock().await.get_mut(&task_id) {
+                    entry.view.phase = "error".into();
+                    entry.view.error = Some("登录未完成、授权被拒绝或已超时。请重新登录。".into());
+                }
+            },
+        }
+    });
+    if let Some(entry) = state.flows.lock().await.get_mut(&id) {
+        entry.worker = Some(worker.abort_handle());
+    }
+    Ok(Json(json!(view)))
+}
+
+async fn save_completed_login(state: &AppState, id: &str) -> ApiResult {
+    let (provider, auth) = {
+        let mut flows = state.flows.lock().await;
+        let entry = flows
+            .get_mut(id)
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "登录已取消或过期".into()))?;
+        if matches!(entry.view.phase.as_str(), "saved" | "saving") {
+            return Ok(Json(json!(entry.view)));
+        }
+        let auth = entry
+            .pending_auth
+            .clone()
+            .ok_or_else(|| ApiError(StatusCode::CONFLICT, "登录尚未完成".into()))?;
+        entry.view.phase = "saving".into();
+        (entry.view.provider, auth)
+    };
+    let result = state
+        .gateway
+        .request(
+            provider,
+            Method::POST,
+            "/sessions",
+            Some(&json!({"id": id, "provider": provider, "auth_json": auth})),
+        )
+        .await;
+    let mut flows = state.flows.lock().await;
+    let entry = flows
+        .get_mut(id)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "登录已取消或过期".into()))?;
+    match result {
+        Ok(_) => {
+            entry.pending_auth = None;
+            entry.view.phase = "saved".into();
+            entry.view.error = None;
+        },
+        Err(_) => {
+            entry.view.phase = "save_failed".into();
+            entry.view.error = Some("登录完成，尚未保存到 llm-access。请在此窗口重试保存。".into());
+        },
+    }
+    Ok(Json(json!(entry.view)))
+}
+
+async fn retry_save(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    save_completed_login(&state, &id).await
+}
+
+async fn login_status(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let flows = state.flows.lock().await;
+    let entry = flows.get(&id).ok_or_else(|| {
+        ApiError(StatusCode::NOT_FOUND, "登录不存在或程序已重启，请重新登录".into())
+    })?;
+    Ok(Json(json!(entry.view)))
+}
+
+async fn cancel_login(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let mut flows = state.flows.lock().await;
+    if flows
+        .get(&id)
+        .is_some_and(|entry| entry.view.phase == "saving")
+    {
+        return Err(ApiError(StatusCode::CONFLICT, "正在保存登录，请等待保存结果".into()));
+    }
+    if let Some(entry) = flows.remove(&id) {
+        if let Some(worker) = entry.worker {
+            worker.abort();
+        }
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mutation {
+    provider: OAuthProvider,
+    new_oauth_id: Option<String>,
+}
+async fn mutate(
+    State(state): State<AppState>,
+    Path((id, action)): Path<(String, String)>,
+    Json(body): Json<Mutation>,
+) -> ApiResult {
+    uuid::Uuid::parse_str(&id)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "无效的 OAuth ID".into()))?;
+    if !matches!(action.as_str(), "logout" | "replace" | "refresh") {
+        return Err(ApiError(StatusCode::NOT_FOUND, "Unknown OAuth operation".into()));
+    }
+    let payload = if action == "replace" {
+        let replacement = body
+            .new_oauth_id
+            .context("replacement is missing")
+            .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "请选择新的 OAuth".into()))?;
+        uuid::Uuid::parse_str(&replacement)
+            .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "无效的 OAuth ID".into()))?;
+        json!({"new_oauth_id": replacement})
+    } else {
+        json!({})
+    };
+    state
+        .gateway
+        .request(body.provider, Method::POST, &format!("/sessions/{id}/{action}"), Some(&payload))
+        .await
+        .map(Json)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn browser_boundary_rejects_missing_session_cross_origin_and_dns_rebinding() {
+        let config = ServerConfig::new(
+            "127.0.0.1:19194".parse().expect("bind"),
+            None,
+            "http://127.0.0.1:19191".into(),
+        )
+        .expect("config");
+        let gateway = GatewayClient::new(
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+            Some("upstream-secret".into()),
+        )
+        .expect("gateway");
+        let (router, launch) = application(config, gateway).expect("app");
+        let key = Url::parse(&launch)
+            .expect("URL")
+            .fragment()
+            .expect("key")
+            .strip_prefix("key=")
+            .expect("prefix")
+            .to_string();
+        for (path, host, origin, expected) in [
+            ("/api/sessions", "127.0.0.1:19194", None, StatusCode::UNAUTHORIZED),
+            ("/", "evil.invalid", None, StatusCode::FORBIDDEN),
+            (
+                "/api/sessions",
+                "127.0.0.1:19194",
+                Some("https://evil.invalid"),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let mut request = Request::builder().uri(path).header("host", host);
+            if let Some(origin) = origin {
+                request = request.header("origin", origin);
+            }
+            let response = router
+                .clone()
+                .oneshot(request.body(Body::empty()).expect("request"))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), expected);
+        }
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/session")
+                    .header("host", "127.0.0.1:19194")
+                    .header("origin", "http://127.0.0.1:19194")
+                    .header("x-oauth-ui", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"key": key}).to_string()))
+                    .expect("request"),
+            )
+            .await
+            .expect("bootstrap");
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()
+            .expect("cookie");
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Strict"));
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions")
+                    .header("host", "127.0.0.1:19194")
+                    .header("cookie", cookie)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("inventory");
+        let body = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let value: Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(value["errors"].as_array().expect("errors").len(), 2);
+        assert_eq!(value["errors"][0]["providers"], json!(["codex"]));
+        assert_eq!(value["errors"][1]["providers"], json!(["cursor", "grok"]));
+        assert!(!String::from_utf8_lossy(&body).contains("upstream-secret"));
+    }
+}

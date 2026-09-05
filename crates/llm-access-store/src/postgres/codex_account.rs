@@ -17,6 +17,8 @@ use llm_access_core::{
 };
 
 use super::{
+    CodexAccountSettings, CodexAdminAccountListRow, CodexAdminAccountViewContext,
+    PostgresControlRepository,
     codex_routing::codex_cached_error_message,
     decode::{
         decode_codex_account_row, decode_codex_account_settings,
@@ -24,8 +26,6 @@ use super::{
     },
     json::non_negative_i64_to_u64,
     proxy_support::resolve_provider_proxy_config_from_context,
-    CodexAccountSettings, CodexAdminAccountListRow, CodexAdminAccountViewContext,
-    PostgresControlRepository,
 };
 use crate::records::CodexAccountRecord;
 
@@ -838,7 +838,8 @@ impl PostgresControlRepository {
                     account_id = EXCLUDED.account_id,
                     email = EXCLUDED.email,
                     status = EXCLUDED.status,
-                    auth_json = EXCLUDED.auth_json,
+                    auth_json = llm_capture_account_oauth('codex', llm_codex_accounts.account_name,
+                        llm_codex_accounts.auth_json, EXCLUDED.auth_json, EXCLUDED.updated_at_ms),
                     settings_json = EXCLUDED.settings_json,
                     last_refresh_at_ms = EXCLUDED.last_refresh_at_ms,
                     last_error = EXCLUDED.last_error,
@@ -1177,7 +1178,9 @@ impl AdminCodexAccountStore for PostgresControlRepository {
         record.last_refresh_at_ms = Some(refreshed_at_ms);
         record.last_error = None;
         record.updated_at_ms = refreshed_at_ms;
-        self.upsert_codex_account(&record).await?;
+        self.client.execute("UPDATE llm_codex_accounts SET last_refresh_at_ms = $2,
+            last_error = NULL, updated_at_ms = $2 WHERE account_name = $1 AND auth_json = $3::jsonb",
+            &[&name, &refreshed_at_ms, &record.auth_json]).await?;
         if let Some(cache) = self.local_dispatch() {
             cache.apply_codex_admin_refresh(&record.account_name, refreshed_at_ms, refreshed_at_ms);
         }

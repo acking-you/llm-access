@@ -103,7 +103,9 @@ impl PostgresControlRepository {
                     email = EXCLUDED.email,
                     user_id = EXCLUDED.user_id,
                     source = EXCLUDED.source,
-                    auth_json = EXCLUDED.auth_json,
+                    auth_json = llm_capture_account_oauth(EXCLUDED.upstream_provider,
+                        llm_cursor_accounts.account_id, llm_cursor_accounts.auth_json,
+                        EXCLUDED.auth_json, EXCLUDED.updated_at_ms),
                     status = EXCLUDED.status,
                     request_max_concurrency = EXCLUDED.request_max_concurrency,
                     request_min_start_interval_ms = EXCLUDED.request_min_start_interval_ms,
@@ -273,7 +275,9 @@ impl AdminCursorAccountStore for PostgresControlRepository {
                      email = CASE WHEN $4 THEN $5 ELSE email END,
                      user_id = CASE WHEN $6 THEN $7 ELSE user_id END,
                      status = CASE WHEN $8 THEN $9 ELSE status END,
-                     auth_json = CASE WHEN $10 THEN $11::jsonb ELSE auth_json END,
+                     auth_json = CASE WHEN $10 THEN CASE WHEN $31::jsonb IS NULL
+                         THEN llm_capture_account_oauth(upstream_provider, account_id, auth_json,
+                             $11::jsonb, $30) ELSE $11::jsonb END ELSE auth_json END,
                      request_max_concurrency = CASE WHEN $12 THEN $13 ELSE request_max_concurrency END,
                      request_min_start_interval_ms = CASE WHEN $14 THEN $15 ELSE request_min_start_interval_ms END,
                      request_rpm_limit = CASE WHEN $16 THEN $17 ELSE request_rpm_limit END,
@@ -288,6 +292,7 @@ impl AdminCursorAccountStore for PostgresControlRepository {
                          WHEN $28 THEN $29 ELSE upstream_snapshot_error END,
                      updated_at_ms = $30
                  WHERE account_id = $1
+                   AND ($31::jsonb IS NULL OR auth_json = $31::jsonb)
                  RETURNING account_id, upstream_provider, label, email, user_id, status, source,
                            auth_json::text, request_max_concurrency,
                            request_min_start_interval_ms, request_rpm_limit, proxy_mode,
@@ -325,6 +330,7 @@ impl AdminCursorAccountStore for PostgresControlRepository {
                     &set_upstream_snapshot_error,
                     &upstream_snapshot_error,
                     &patch.updated_at_ms,
+                    &patch.expected_auth_json,
                 ],
             )
             .await

@@ -651,6 +651,7 @@ fn normalize_account_patch(
         proxy_config_id = Some(None);
     }
     Ok(AdminCursorAccountPatch {
+        expected_auth_json: None,
         label: normalize_present_optional_string(request.label),
         email: normalize_present_optional_string(request.email),
         user_id: normalize_present_optional_string(request.user_id),
