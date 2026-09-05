@@ -249,6 +249,20 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
 
     let status = response.status();
     let response_headers = response.headers().clone();
+    if response_headers
+        .get("x-llm-access-context-incomplete")
+        .is_some_and(|value| value == "true")
+    {
+        merge_routing_diagnostics_json(
+            &mut input.usage_meta,
+            &json!({"responses_adaptation": {
+                "context_incomplete": true,
+                "reason": "provider_unreadable_encrypted_context_removed",
+                "details_usage_event_id": trace.cursor_usage_event_id,
+            }})
+            .to_string(),
+        );
+    }
     if is_event_stream(&response_headers) {
         return streaming_response(response, response_headers, ModerationFallbackStreamingInput {
             status,
@@ -1359,6 +1373,7 @@ mod tests {
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream")
+            .header("x-llm-access-context-incomplete", "true")
             .body(Body::from(sse))
             .expect("response")
     }
@@ -1626,6 +1641,7 @@ mod tests {
         })
         .await;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-llm-access-context-incomplete"], "true");
         let response_body = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("stream body");
@@ -1714,6 +1730,11 @@ mod tests {
         )
         .expect("diagnostics json");
         assert_eq!(diagnostics["special_request_type"], "moderation_fallback");
+        assert_eq!(diagnostics["responses_adaptation"]["context_incomplete"], true);
+        assert_eq!(
+            diagnostics["responses_adaptation"]["details_usage_event_id"],
+            cursor_usage_event_id
+        );
         assert_eq!(
             diagnostics["moderation_fallback"]["trace"]["cursor_usage_event_id"],
             cursor_usage_event_id

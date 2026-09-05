@@ -407,7 +407,7 @@ pub async fn dispatch_codex_proxy(
             codex_session_id,
             &body,
         ) {
-            if routes[0].moderation_enabled
+            if moderation_gate.review_confirmed(&review_id)
                 && key.moderation_fallback_enabled
                 && !moderation_fallback_hop
             {

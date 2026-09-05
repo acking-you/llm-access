@@ -202,7 +202,7 @@ pub(super) enum ModerationBlockSource {
 
 impl ModerationBlockSource {
     pub(super) fn allows_fallback(self) -> bool {
-        matches!(self, Self::ExistingBan | Self::Reviewed)
+        matches!(self, Self::Reviewed)
     }
 }
 
@@ -235,9 +235,13 @@ pub(super) async fn apply_codex_content_reviews(
                 review_id,
             } => {
                 return CodexContentGate::Block {
+                    source: if gate.review_confirmed(&review_id) {
+                        ModerationBlockSource::Reviewed
+                    } else {
+                        ModerationBlockSource::ExistingBan
+                    },
                     review_id,
                     diagnostics: None,
-                    source: ModerationBlockSource::ExistingBan,
                 };
             },
             ModerationScreening::Review(candidate) => candidates.push(candidate),
@@ -272,24 +276,42 @@ pub(super) async fn apply_codex_content_reviews(
                 CodexContentGate::Allow {
                     diagnostics: Some(diagnostics),
                 }
-            } else if let Some(review_id) = commit_reviewed_moderation_block(gate, *candidate) {
-                CodexContentGate::Block {
-                    review_id,
-                    diagnostics: Some(diagnostics),
-                    source: ModerationBlockSource::Reviewed,
-                }
             } else {
-                let mut diagnostics = diagnostics;
-                if let Some(review) = diagnostics
-                    .get_mut("codex_content_review")
-                    .and_then(Value::as_object_mut)
+                let review_id = candidate.review_id.clone();
+                let committed = match commit_reviewed_moderation_block(gate, *candidate, true).await
                 {
-                    review.insert("review_action".to_string(), Value::String("allow".to_string()));
-                    review.insert("review_policy_changed".to_string(), Value::Bool(true));
-                    review.insert("codex_upstream_allowed".to_string(), Value::Bool(true));
-                }
-                CodexContentGate::Allow {
-                    diagnostics: Some(diagnostics),
+                    Ok(committed) => committed,
+                    Err(error) => {
+                        return CodexContentGate::ReviewFailed {
+                            review_id,
+                            kind: "review_persistence_failed",
+                            message: error.to_string(),
+                            diagnostics,
+                        };
+                    },
+                };
+                if let Some(review_id) = committed {
+                    CodexContentGate::Block {
+                        review_id,
+                        diagnostics: Some(diagnostics),
+                        source: ModerationBlockSource::Reviewed,
+                    }
+                } else {
+                    let mut diagnostics = diagnostics;
+                    if let Some(review) = diagnostics
+                        .get_mut("codex_content_review")
+                        .and_then(Value::as_object_mut)
+                    {
+                        review.insert(
+                            "review_action".to_string(),
+                            Value::String("allow".to_string()),
+                        );
+                        review.insert("review_policy_changed".to_string(), Value::Bool(true));
+                        review.insert("codex_upstream_allowed".to_string(), Value::Bool(true));
+                    }
+                    CodexContentGate::Allow {
+                        diagnostics: Some(diagnostics),
+                    }
                 }
             }
         },
@@ -332,7 +354,19 @@ pub(super) async fn apply_codex_content_reviews(
             // but return the normal policy block instead of a transient 503.
             let review_id = candidate.review_id.clone();
             if allows_policy_fallback(failure.kind) {
-                if let Some(review_id) = commit_reviewed_moderation_block(gate, *candidate) {
+                let committed =
+                    match commit_reviewed_moderation_block(gate, *candidate, false).await {
+                        Ok(committed) => committed,
+                        Err(error) => {
+                            return CodexContentGate::ReviewFailed {
+                                review_id,
+                                kind: "review_persistence_failed",
+                                message: error.to_string(),
+                                diagnostics,
+                            };
+                        },
+                    };
+                if let Some(review_id) = committed {
                     if let Some(review) = diagnostics
                         .get_mut("codex_content_review")
                         .and_then(Value::as_object_mut)

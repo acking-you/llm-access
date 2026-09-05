@@ -7,9 +7,12 @@
 //!
 //! # Where the data lives (caching contract)
 //!
-//! The hot path reads only process memory and never queries Postgres. Postgres
-//! is the durable control plane: read on startup / periodic refresh / admin
-//! change, and written exactly once per *newly* banned hit.
+//! Scans and existing-session checks read process memory. Postgres supplies
+//! startup / periodic / admin snapshots. A semantic rejection is persisted
+//! synchronously before fallback is authorized; persistence failure is closed.
+//! Reviewer unavailability and legacy bans remain distinct from confirmed
+//! rejection, even after restart. The current key's fallback switch controls
+//! whether a confirmed session is redirected or blocked on each HTTP request.
 //!
 //! ```text
 //!   ┌──────────────────── in process memory (RwLock<ModerationGateState>) ────────────────┐
@@ -162,6 +165,7 @@ struct ModerationGateState {
     keyword_count: usize,
     allowlist_keyword_count: usize,
     banned: HashMap<String, String>,
+    confirmed_reviews: HashSet<String>,
     suppressed_hit_keys: HashMap<String, Arc<HashSet<String>>>,
     keyword_set_hash: String,
     loaded: bool,
@@ -187,6 +191,8 @@ pub(crate) struct ModerationGateStats {
 pub struct ModerationGate {
     store: Arc<dyn AdminModerationStore>,
     state: RwLock<ModerationGateState>,
+    /// Serialize durable reviewed decisions with snapshot replacement.
+    mutation_lock: tokio::sync::Mutex<()>,
     recording_enabled: bool,
     blocked_requests_total: AtomicU64,
     persist_failures_total: Arc<AtomicU64>,
@@ -201,6 +207,7 @@ impl ModerationGate {
         Arc::new(Self {
             store,
             state: RwLock::new(ModerationGateState::default()),
+            mutation_lock: tokio::sync::Mutex::new(()),
             recording_enabled: true,
             blocked_requests_total: AtomicU64::new(0),
             persist_failures_total: Arc::new(AtomicU64::new(0)),
@@ -214,6 +221,7 @@ impl ModerationGate {
         let gate = Arc::new(Self {
             store: Arc::new(EmptyAdminModerationStore),
             state: RwLock::new(ModerationGateState::default()),
+            mutation_lock: tokio::sync::Mutex::new(()),
             recording_enabled: false,
             blocked_requests_total: AtomicU64::new(0),
             persist_failures_total: Arc::new(AtomicU64::new(0)),
@@ -248,6 +256,7 @@ impl ModerationGate {
     }
 
     async fn reload_inner(&self) -> anyhow::Result<()> {
+        let _mutation = self.mutation_lock.lock().await;
         let snapshot = self.store.load_moderation_runtime_snapshot().await?;
         let keyword_set_hash =
             moderation_policy_set_hash(&snapshot.keywords, &snapshot.allowlist_keywords);
@@ -297,6 +306,12 @@ impl ModerationGate {
         state.matcher = matcher;
         state.keyword_count = keyword_count;
         state.allowlist_keyword_count = allowlist_keyword_count;
+        state.confirmed_reviews = snapshot
+            .banned_sessions
+            .iter()
+            .filter(|ban| ban.review_confirmed)
+            .map(|ban| ban.hit_key.clone())
+            .collect();
         state.banned = snapshot
             .banned_sessions
             .into_iter()
@@ -405,11 +420,63 @@ impl ModerationGate {
     }
 
     /// Commit a deferred semantic-review result only while the policy snapshot
-    /// that produced it is still current. The comparison and in-memory insert
-    /// share one write lock, so a concurrent reload cannot slip between them.
-    fn ban_session_if_policy_current(&self, record: NewModerationBannedSession) -> bool {
-        let expected_policy_hash = record.keyword_set_hash.clone();
-        self.ban_session_inner(record, Some(&expected_policy_hash))
+    /// that produced it is still current. A shared async mutation lock fences
+    /// persistence and publication against concurrent snapshot replacement.
+    async fn ban_session_if_policy_current(
+        &self,
+        record: NewModerationBannedSession,
+    ) -> anyhow::Result<bool> {
+        if !self.recording_enabled {
+            return Ok(false);
+        }
+        let _mutation = self.mutation_lock.lock().await;
+        {
+            let state = self.state.read().expect("moderation gate lock poisoned");
+            if record.keyword_set_hash != state.keyword_set_hash {
+                return Ok(false);
+            }
+        }
+        // Do not route a reviewed session to fallback before its durable state
+        // exists. Persistence errors remain fail-closed and may be retried.
+        let inserted = match self
+            .store
+            .record_moderation_banned_session(record.clone())
+            .await
+        {
+            Ok(inserted) => inserted,
+            Err(error) => {
+                self.persist_failures_total.fetch_add(1, Ordering::Relaxed);
+                return Err(error);
+            },
+        };
+        if !inserted {
+            // A concurrent admin unban must not be resurrected in memory after
+            // ON CONFLICT deliberately left its durable row unchanged.
+            let snapshot = self.store.load_moderation_runtime_snapshot().await?;
+            if !snapshot.banned_sessions.iter().any(|ban| {
+                ban.session_key == record.session_key
+                    && ban.hit_key == record.hit_key
+                    && (!record.review_confirmed || ban.review_confirmed)
+            }) {
+                anyhow::bail!("moderation ban changed before publication; retry the request");
+            }
+        }
+        let mut state = self.state.write().expect("moderation gate lock poisoned");
+        if record.review_confirmed {
+            state.confirmed_reviews.insert(record.hit_key.clone());
+            state.banned.insert(record.session_key, record.hit_key);
+        } else {
+            state.state_ban(&record.session_key, &record.hit_key);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn review_confirmed(&self, review_id: &str) -> bool {
+        self.state
+            .read()
+            .expect("moderation gate lock poisoned")
+            .confirmed_reviews
+            .contains(review_id)
     }
 
     fn ban_session_inner(
@@ -487,9 +554,14 @@ impl ModerationGate {
 
 impl ModerationGateState {
     fn state_ban(&mut self, session_key: &str, hit_key: &str) -> bool {
-        self.banned
-            .insert(session_key.to_string(), hit_key.to_string())
-            .is_none()
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.banned.entry(session_key.to_string())
+        {
+            entry.insert(hit_key.to_string());
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -674,6 +746,7 @@ fn screen_moderation_scoped(
             let match_start = hit.match_start.min(i64::MAX as usize) as i64;
             let match_end = hit.match_end.min(i64::MAX as usize) as i64;
             let record = NewModerationBannedSession {
+                review_confirmed: false,
                 hit_key,
                 session_key,
                 provider: request.provider.to_string(),
@@ -717,15 +790,17 @@ pub(crate) fn commit_moderation_block(
 
 /// Commit a model-reviewed Codex hit if no moderation reload invalidated the
 /// matcher snapshot while the model call was in flight.
-pub(crate) fn commit_reviewed_moderation_block(
+pub(crate) async fn commit_reviewed_moderation_block(
     gate: &ModerationGate,
-    candidate: ModerationReviewCandidate,
-) -> Option<String> {
-    if !gate.ban_session_if_policy_current(candidate.record) {
-        return None;
+    mut candidate: ModerationReviewCandidate,
+    review_confirmed: bool,
+) -> anyhow::Result<Option<String>> {
+    candidate.record.review_confirmed = review_confirmed;
+    if !gate.ban_session_if_policy_current(candidate.record).await? {
+        return Ok(None);
     }
     gate.note_blocked_request();
-    Some(candidate.review_id)
+    Ok(Some(candidate.review_id))
 }
 
 /// Apply the per-key route switch before entering the global moderation gate.
@@ -758,6 +833,19 @@ pub(crate) fn screen_key_moderation(
     request: ModerationRequest<'_>,
     extract_text: impl FnOnce() -> String,
 ) -> ModerationScreening {
+    if let ModerationDecision::Block {
+        review_id,
+    } = enforce_existing_moderation_ban(
+        gate,
+        request.provider,
+        &request.key.key_id,
+        request.session_id,
+        request.body,
+    ) {
+        return ModerationScreening::ExistingBlock {
+            review_id,
+        };
+    }
     if !moderation_enabled {
         return ModerationScreening::Allow;
     }
@@ -1003,6 +1091,7 @@ mod tests {
         snapshot: Mutex<ModerationRuntimeSnapshot>,
         records: Mutex<Vec<NewModerationBannedSession>>,
         fail_load: AtomicBool,
+        fail_write: AtomicBool,
     }
 
     impl MemoryModerationStore {
@@ -1011,6 +1100,7 @@ mod tests {
                 snapshot: Mutex::new(snapshot),
                 records: Mutex::new(Vec::new()),
                 fail_load: AtomicBool::new(false),
+                fail_write: AtomicBool::new(false),
             }
         }
 
@@ -1132,6 +1222,9 @@ mod tests {
             &self,
             record: NewModerationBannedSession,
         ) -> anyhow::Result<bool> {
+            if self.fail_write.load(Ordering::Relaxed) {
+                anyhow::bail!("simulated persistence failure");
+            }
             let mut records = self.records.lock().expect("records lock");
             if records
                 .iter()
@@ -1544,12 +1637,113 @@ mod tests {
             .clear();
         gate.reload().await.expect("reload removed keyword");
 
-        assert_eq!(commit_reviewed_moderation_block(&gate, *candidate), None);
+        assert_eq!(
+            commit_reviewed_moderation_block(&gate, *candidate, true)
+                .await
+                .expect("commit stale review"),
+            None
+        );
         assert!(store.records().is_empty());
         assert!(matches!(
             gate.precheck(Some("codex:key-1:stale-review")),
             ModerationPrecheck::Skip
         ));
+    }
+
+    #[tokio::test]
+    async fn confirmed_review_is_durable_and_key_scoped_before_fallback() {
+        for confirmed in [false, true] {
+            let store = Arc::new(MemoryModerationStore::with_snapshot(ModerationRuntimeSnapshot {
+                keywords: vec![moderation_keyword(1, "blocked phrase")],
+                ..Default::default()
+            }));
+            let gate = ModerationGate::new(store.clone());
+            gate.reload().await.expect("load moderation policy");
+            let key = sample_key();
+            let headers = HeaderMap::new();
+            let candidate = || {
+                let screening = screen_key_moderation(
+                    true,
+                    &gate,
+                    ModerationRequest {
+                        provider: MODERATION_PROVIDER_CODEX,
+                        key: &key,
+                        session_id: Some("sticky"),
+                        endpoint: "/v1/responses",
+                        model: "test",
+                        headers: &headers,
+                        body: b"blocked phrase",
+                        client_ip: "",
+                    },
+                    || "blocked phrase".into(),
+                );
+                let ModerationScreening::Review(candidate) = screening else {
+                    panic!("expected review");
+                };
+                *candidate
+            };
+            store.fail_write.store(true, Ordering::Relaxed);
+            assert!(commit_reviewed_moderation_block(&gate, candidate(), confirmed)
+                .await
+                .is_err());
+            assert!(gate.state.read().expect("gate state").banned.is_empty());
+            store.fail_write.store(false, Ordering::Relaxed);
+            let id = commit_reviewed_moderation_block(&gate, candidate(), confirmed)
+                .await
+                .expect("persist review")
+                .expect("review remains current");
+            assert_eq!(gate.review_confirmed(&id), confirmed);
+            let records = store.records();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].review_confirmed, confirmed);
+            store
+                .snapshot
+                .lock()
+                .expect("snapshot lock")
+                .banned_sessions
+                .push(ModerationBannedSessionRef {
+                    session_key: records[0].session_key.clone(),
+                    hit_key: id.clone(),
+                    review_confirmed: confirmed,
+                });
+            let restarted = ModerationGate::new(store.clone());
+            restarted.reload().await.expect("reload persisted review");
+            assert_eq!(restarted.review_confirmed(&id), confirmed);
+            let screening = screen_key_moderation(
+                false,
+                &restarted,
+                ModerationRequest {
+                    provider: MODERATION_PROVIDER_CODEX,
+                    key: &key,
+                    session_id: Some("sticky"),
+                    endpoint: "/v1/responses",
+                    model: "test",
+                    headers: &headers,
+                    body: b"ordinary text",
+                    client_ip: "",
+                },
+                || panic!("existing ban must not scan"),
+            );
+            assert!(matches!(screening, ModerationScreening::ExistingBlock { .. }));
+            assert!(matches!(
+                enforce_existing_moderation_ban(
+                    &restarted,
+                    MODERATION_PROVIDER_CODEX,
+                    "another-key",
+                    Some("sticky"),
+                    b"ordinary"
+                ),
+                ModerationDecision::Allow
+            ));
+            store
+                .snapshot
+                .lock()
+                .expect("snapshot lock")
+                .banned_sessions
+                .clear();
+            restarted.reload().await.expect("reload unban");
+            assert!(!restarted.review_confirmed(&id));
+        }
     }
 
     #[tokio::test]
@@ -1683,6 +1877,7 @@ mod tests {
             keywords: vec![moderation_keyword(1, "build a bomb")],
             allowlist_keywords: Vec::new(),
             banned_sessions: vec![ModerationBannedSessionRef {
+                review_confirmed: false,
                 session_key: moderation_session_key(MODERATION_PROVIDER_KIRO, "key-1", "sess-1"),
                 hit_key: "review-existing".to_string(),
             }],

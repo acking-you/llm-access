@@ -142,10 +142,10 @@ impl AdminModerationStore for PostgresControlRepository {
         let banned_rows = self
             .client
             .query(
-                "SELECT DISTINCT ON (session_key) session_key, hit_key
+                "SELECT DISTINCT ON (session_key) session_key, hit_key, review_confirmed
                  FROM llm_moderation_banned_sessions
                  WHERE status = 'banned'
-                 ORDER BY session_key, banned_at_ms ASC, id ASC",
+                 ORDER BY session_key, review_confirmed DESC, banned_at_ms ASC, id ASC",
                 &[],
             )
             .await
@@ -155,6 +155,7 @@ impl AdminModerationStore for PostgresControlRepository {
             .map(|row| ModerationBannedSessionRef {
                 session_key: row.get(0),
                 hit_key: row.get(1),
+                review_confirmed: row.get(2),
             })
             .collect();
         let suppressed_rows = self
@@ -647,11 +648,15 @@ impl AdminModerationStore for PostgresControlRepository {
                     matched_categories,
                     status,
                     banned_at_ms,
-                    updated_at_ms
+                    updated_at_ms,
+                    review_confirmed
                  )
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                         $13, $14, $15, $16, $17, $18::jsonb, 'banned', $19, $19)
-                 ON CONFLICT (hit_key) DO NOTHING",
+                         $13, $14, $15, $16, $17, $18::jsonb, 'banned', $19, $19, $20)
+                 ON CONFLICT (hit_key) DO UPDATE SET review_confirmed = TRUE
+                 WHERE llm_moderation_banned_sessions.status = 'banned'
+                   AND EXCLUDED.review_confirmed
+                   AND NOT llm_moderation_banned_sessions.review_confirmed",
                 &[
                     &record.hit_key,
                     &record.session_key,
@@ -672,6 +677,7 @@ impl AdminModerationStore for PostgresControlRepository {
                     &record.request_body_json,
                     &category_codes_to_json(&record.matched_categories),
                     &record.banned_at_ms,
+                    &record.review_confirmed,
                 ],
             )
             .await

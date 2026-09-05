@@ -121,6 +121,8 @@ struct ActiveRequest {
     /// Exact provider-specific usage object captured before protocol
     /// adaptation.
     pub provider_usage_details: Option<serde_json::Value>,
+    /// Explicit request adaptation diagnostics, without client content.
+    pub responses_adaptation: Option<serde_json::Value>,
     /// Incomplete downstream line retained for SSE event-name parsing.
     pub response_event_line_buffer: Vec<u8>,
     /// Whether the current SSE line exceeded the event-name parser bound.
@@ -196,6 +198,8 @@ pub struct CompletedRequest {
     /// Exact provider-specific usage object captured before protocol
     /// adaptation.
     pub provider_usage_details: Option<serde_json::Value>,
+    /// Explicit request adaptation diagnostics, without client content.
+    pub responses_adaptation: Option<serde_json::Value>,
     /// Last named downstream SSE event or one-shot response type.
     pub final_event_type: Option<String>,
 }
@@ -387,6 +391,7 @@ impl MonitorHandle {
                 response_body: None,
                 response_body_truncated: false,
                 provider_usage_details: None,
+                responses_adaptation: None,
                 response_event_line_buffer: Vec::new(),
                 response_event_line_overflow: false,
                 final_event_type: None,
@@ -589,6 +594,33 @@ impl MonitorHandle {
     ) {
         self.update_active(request_id.as_ref(), |request| {
             request.provider_usage_details = Some(details);
+        });
+    }
+
+    /// Record shared Responses transport adaptation decisions.
+    pub fn responses_adaptation_updated(
+        &self,
+        request_id: impl AsRef<str>,
+        details: serde_json::Value,
+    ) {
+        self.update_active(request_id.as_ref(), |request| {
+            request.responses_adaptation = Some(details);
+        });
+    }
+
+    /// Record model-specific effort adaptation without losing tool diagnostics.
+    pub fn reasoning_effort_adapted(
+        &self,
+        request_id: impl AsRef<str>,
+        requested: serde_json::Value,
+        effective: serde_json::Value,
+    ) {
+        self.update_active(request_id.as_ref(), |request| {
+            let diagnostics = request
+                .responses_adaptation
+                .get_or_insert_with(|| serde_json::json!({}));
+            diagnostics["reasoning_effort"] =
+                serde_json::json!({"requested":requested,"effective":effective});
         });
     }
 
@@ -877,6 +909,7 @@ impl MonitorHandle {
                 response_body,
                 response_body_truncated: active.response_body_truncated,
                 provider_usage_details: active.provider_usage_details,
+                responses_adaptation: active.responses_adaptation,
                 final_event_type,
             };
             let _ = store.completion_tx.send(completed);

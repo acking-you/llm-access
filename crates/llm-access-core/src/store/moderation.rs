@@ -382,6 +382,10 @@ pub struct ModerationBannedSessionDetail {
 /// Insert payload for one new banned session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NewModerationBannedSession {
+    /// A semantic reviewer, not keyword recall or reviewer failure, confirmed
+    /// this ban.
+    #[serde(default)]
+    pub review_confirmed: bool,
     /// Stable key for this exact hit inside this session.
     pub hit_key: String,
     /// Runtime ban key: `provider:key_id:session_id`.
@@ -477,6 +481,9 @@ pub struct AdminModerationBannedSessionPageQuery {
 /// Active ban reference loaded into the runtime gate.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModerationBannedSessionRef {
+    /// Whether semantic review confirmed the ban and permits per-key fallback.
+    #[serde(default)]
+    pub review_confirmed: bool,
     /// Runtime ban key, kept internal because it contains the authenticated key
     /// id.
     pub session_key: String,

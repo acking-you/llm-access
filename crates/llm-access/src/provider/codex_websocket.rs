@@ -151,6 +151,20 @@ pub async fn codex_websocket_entry(
             return (error.status, error.message).into_response();
         }
     }
+    if key.moderation_fallback_enabled {
+        // Grok fallback is an HTTP Responses transport, not a continuation of
+        // an OpenAI-owned WebSocket. Codex treats HTTP 426 at handshake as an
+        // immediate, sticky switch to HTTP, resending full client history.
+        // Negotiate before accepting a socket so any later reviewed turn can
+        // use the same durable per-key/session fallback path without a retry
+        // loop or silently losing previous_response_id context.
+        return (
+            StatusCode::UPGRADE_REQUIRED,
+            "This key requires HTTP Responses for moderation fallback; retry with POST \
+             /v1/responses.",
+        )
+            .into_response();
+    }
 
     let route_store = state.route_store.clone();
     let routes = match route_store.resolve_codex_route_report(&key).await {

@@ -1,5 +1,6 @@
 use serde_json::{Map, Value, json};
 
+pub mod compatibility;
 pub mod request;
 
 use crate::anthropic::{

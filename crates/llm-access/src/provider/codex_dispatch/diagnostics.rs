@@ -208,6 +208,7 @@ pub(in crate::provider) fn maybe_record_codex_upstream_policy_ban(
 
     gate.note_blocked_request();
     gate.ban_session(NewModerationBannedSession {
+        review_confirmed: false,
         hit_key: hit_key.clone(),
         session_key,
         provider: MODERATION_PROVIDER_CODEX.to_string(),

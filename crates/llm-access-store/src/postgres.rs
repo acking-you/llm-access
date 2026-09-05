@@ -2901,6 +2901,7 @@ mod tests {
 
         // Banned hits: JSONB body + headers persisted, hit_key unique.
         let record = NewModerationBannedSession {
+            review_confirmed: true,
             hit_key: "hit-1".to_string(),
             session_key: "kiro:key-1:sess-1".to_string(),
             provider: "kiro".to_string(),
@@ -2924,12 +2925,27 @@ mod tests {
                     .to_string(),
             banned_at_ms: now,
         };
+        let mut unconfirmed = record.clone();
+        unconfirmed.review_confirmed = false;
+        assert!(
+            repo.record_moderation_banned_session(unconfirmed)
+                .await
+                .expect("record unavailable reviewer")
+        );
+        assert!(
+            !repo
+                .load_moderation_runtime_snapshot()
+                .await
+                .expect("unconfirmed snapshot")
+                .banned_sessions[0]
+                .review_confirmed
+        );
         assert!(
             repo.record_moderation_banned_session(record.clone())
                 .await
-                .expect("record banned session")
+                .expect("confirm existing ban")
         );
-        // Duplicate hit_key: ON CONFLICT DO NOTHING -> not inserted again.
+        // A duplicate confirmed hit does not insert or update another row.
         assert!(
             !repo
                 .record_moderation_banned_session(record.clone())
@@ -2966,6 +2982,17 @@ mod tests {
             .expect("list banned sessions");
         assert_eq!(banned.total, 2);
         assert_eq!(banned.sessions.len(), 2);
+        let snapshot = repo
+            .load_moderation_runtime_snapshot()
+            .await
+            .expect("reload confirmed bans");
+        assert_eq!(snapshot.banned_sessions.len(), 2);
+        assert!(
+            snapshot
+                .banned_sessions
+                .iter()
+                .all(|ban| ban.review_confirmed)
+        );
 
         let hit_search = repo
             .list_moderation_banned_sessions(

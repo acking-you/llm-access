@@ -198,11 +198,7 @@ pub fn translate_request(
     }
     let reasoning =
         crate::providers::translate_shared::read_effort(req)?.map(|effort| GrokReasoning {
-            effort: if matches!(effort, "fast" | "minimal") {
-                "low".to_string()
-            } else {
-                effort.to_string()
-            },
+            effort: normalized_reasoning_effort(&model, effort).to_string(),
             summary: Some("concise".into()),
         });
     Ok(GrokResponsesRequest {
@@ -225,6 +221,142 @@ pub fn translate_request(
 /// as request headers.
 pub fn grok_compaction_headers(req: &MessagesRequest) -> Vec<(String, String)> {
     grok_compaction_headers_from_value(req.extra.get("context_management"))
+}
+
+/// Apply the selected Grok model's effort range to both API transports.
+/// https://docs.x.ai/developers/model-capabilities/text/reasoning
+pub fn normalized_reasoning_effort<'a>(model: &str, effort: &'a str) -> &'a str {
+    match effort {
+        "none" | "fast" | "minimal" => "low",
+        "max" | "ultra" if model == "grok-4.6" => "xhigh",
+        "max" | "ultra" => "high",
+        "xhigh" if model == "grok-4.5" => "high",
+        _ => effort,
+    }
+}
+
+/// Normalize only effort, retaining summary and other reasoning controls.
+pub fn normalize_responses_reasoning(body: &mut Value, model: &str) -> bool {
+    let Some(effort) = body.pointer("/reasoning/effort").and_then(Value::as_str) else {
+        return false;
+    };
+    let normalized = normalized_reasoning_effort(model, effort);
+    if normalized == effort {
+        return false;
+    }
+    body["reasoning"]["effort"] = Value::String(normalized.to_string());
+    true
+}
+
+/// xAI's root-object check cannot resolve unions of local schema references.
+/// Put the union constraints in an allOf conjunct, keeping the object root,
+/// definitions, and every constraint intact. No properties are flattened or
+/// discarded, and the tool's argument wire format remains unchanged.
+fn normalize_function_schema(schema: &mut Value) -> anyhow::Result<bool> {
+    if schema["type"] != "object"
+        || (schema.get("anyOf").is_none() && schema.get("oneOf").is_none())
+    {
+        return Ok(false);
+    }
+    fn references_union(value: &Value) -> bool {
+        match value {
+            Value::Object(object) => {
+                object
+                    .get("$ref")
+                    .and_then(Value::as_str)
+                    .is_some_and(|reference| {
+                        reference.starts_with("#/anyOf")
+                            || reference.starts_with("#/oneOf")
+                            || (reference.starts_with('#') && reference.contains('%'))
+                    })
+                    || object.values().any(references_union)
+            },
+            Value::Array(values) => values.iter().any(references_union),
+            _ => false,
+        }
+    }
+    if references_union(schema) {
+        anyhow::bail!("Grok cannot represent a root union referenced by JSON pointer; use $defs");
+    }
+    let object = schema.as_object_mut().expect("object schema");
+    if object.get("allOf").is_some_and(|value| !value.is_array()) {
+        anyhow::bail!("tool schema allOf must be an array");
+    }
+    for keyword in ["anyOf", "oneOf"] {
+        if let Some(branches) = object.remove(keyword) {
+            let conjunction = object
+                .entry("allOf")
+                .or_insert_with(|| serde_json::json!([]));
+            conjunction
+                .as_array_mut()
+                .expect("allOf array")
+                .push(serde_json::json!({keyword:branches}));
+        }
+    }
+    Ok(true)
+}
+
+pub fn normalize_responses_function_schemas(body: &mut Value) -> anyhow::Result<bool> {
+    let mut changed = false;
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools {
+            if tool["type"] == "function"
+                && let Some(parameters) = tool.get_mut("parameters")
+            {
+                changed |= normalize_function_schema(parameters)?;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// Map OpenAI's live text/image search options onto native xAI capabilities.
+/// A cached-only restriction is never silently widened to live network access.
+pub fn normalize_responses_web_search(body: &mut Value) -> anyhow::Result<bool> {
+    let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for tool in tools {
+        if !matches!(tool["type"].as_str(), Some("web_search" | "web_search_preview")) {
+            continue;
+        }
+        if tool["type"] == "web_search_preview" {
+            tool["type"] = Value::String("web_search".into());
+            changed = true;
+        }
+        let object = tool.as_object_mut().expect("hosted tool");
+        if let Some(access) = object.remove("external_web_access") {
+            if access != true && !access.is_null() {
+                anyhow::bail!(
+                    "Grok web_search does not support cached-only external_web_access=false"
+                );
+            }
+            changed = true;
+        }
+        if let Some(types) = object.remove("search_content_types") {
+            let types = types
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("search_content_types must be an array"))?;
+            if !types.iter().any(|value| value == "text")
+                || types
+                    .iter()
+                    .any(|value| value != "text" && value != "image")
+            {
+                anyhow::bail!("Grok supports text search with optional image results");
+            }
+            let images = types.iter().any(|value| value == "image");
+            if object
+                .get("enable_image_search")
+                .is_some_and(|enabled| enabled != images)
+            {
+                anyhow::bail!("conflicting web_search image options");
+            }
+            object.insert("enable_image_search".into(), Value::Bool(images));
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 /// The OAuth CLI Responses endpoint rejects OpenAI's forced hosted-tool
@@ -453,11 +585,12 @@ fn parse_tools(value: Option<&Value>) -> anyhow::Result<Option<Vec<GrokTool>>> {
         if !names.insert(name.to_string()) {
             anyhow::bail!("duplicate tool name");
         }
-        let parameters = obj
+        let mut parameters = obj
             .get("input_schema")
             .filter(|value| value.is_object())
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("tool input_schema must be an object"))?;
+        normalize_function_schema(&mut parameters)?;
         out.push(GrokTool::function(
             name,
             obj.get("description")
@@ -800,6 +933,66 @@ fn flush_message(role: &str, content: &mut Vec<GrokContentPart>, out: &mut Vec<G
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn root_schema_unions_retain_constraints_and_local_definitions() {
+        let mut schema = serde_json::json!({
+            "type":"object", "properties":{},
+            "$defs":{"read":{"type":"object","properties":{"mode":{"const":"read"}},"required":["mode"],"additionalProperties":false}},
+            "oneOf":[{"$ref":"#/$defs/read"},{"type":"object","required":["id"]}],
+            "allOf":[{"maxProperties":3}]
+        });
+        let original = schema.clone();
+        assert!(super::normalize_function_schema(&mut schema).unwrap());
+        assert_eq!(schema["$defs"], original["$defs"]);
+        assert_eq!(schema["allOf"][0], original["allOf"][0]);
+        assert_eq!(schema["allOf"][1]["oneOf"], original["oneOf"]);
+        assert_eq!(schema["type"], "object");
+        assert!(schema.get("oneOf").is_none());
+        assert!(!super::normalize_function_schema(&mut schema).unwrap());
+        let mut referenced = original;
+        referenced["$defs"]["cycle"] = serde_json::json!({"$ref":"#/oneOf/0"});
+        assert!(super::normalize_function_schema(&mut referenced).is_err());
+    }
+
+    #[test]
+    fn messages_and_responses_share_the_same_function_schema_normalization() {
+        let schema = serde_json::json!({"type":"object","anyOf":[{"required":["id"]},{"required":["name"]}]});
+        let mut responses =
+            serde_json::json!({"tools":[{"type":"function","name":"lookup","parameters":schema}]});
+        assert!(super::normalize_responses_function_schemas(&mut responses).unwrap());
+        let request: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model":"grok-4.6","max_tokens":64,"messages":[{"role":"user","content":"test"}],
+            "tools":[{"name":"lookup","input_schema":schema}]
+        }))
+        .unwrap();
+        let translated =
+            serde_json::to_value(translate_request(&request, "grok-4.6".into()).unwrap()).unwrap();
+        assert_eq!(responses["tools"][0]["parameters"], translated["tools"][0]["parameters"]);
+    }
+
+    #[test]
+    fn codex_live_image_search_maps_without_weakening_cached_only_constraints() {
+        let mut request = serde_json::json!({"tools":[{"type":"web_search","external_web_access":true,"search_content_types":["text","image"],"filters":{"allowed_domains":["example.com"]}}]});
+        assert!(super::normalize_responses_web_search(&mut request).unwrap());
+        assert_eq!(
+            request["tools"][0],
+            serde_json::json!({"type":"web_search","enable_image_search":true,"filters":{"allowed_domains":["example.com"]}})
+        );
+        assert!(!super::normalize_responses_web_search(&mut request).unwrap());
+        request["tools"][0]["external_web_access"] = serde_json::json!(false);
+        assert!(super::normalize_responses_web_search(&mut request).is_err());
+    }
+    #[test]
+    fn reasoning_effort_is_clamped_to_the_selected_grok_model() {
+        use super::{normalize_responses_reasoning, normalized_reasoning_effort};
+        let mut body = serde_json::json!({"reasoning":{"effort":"max","summary":"auto"}});
+        assert!(normalize_responses_reasoning(&mut body, "grok-4.6"));
+        assert_eq!(body, serde_json::json!({"reasoning":{"effort":"xhigh","summary":"auto"}}));
+        assert!(!normalize_responses_reasoning(&mut body, "grok-4.6"));
+        assert_eq!(normalized_reasoning_effort("grok-4.5", "max"), "high");
+        assert_eq!(normalized_reasoning_effort("grok-4.6", "minimal"), "low");
+        assert_eq!(normalized_reasoning_effort("grok-4.6", "low"), "low");
+    }
     use super::*;
 
     #[test]

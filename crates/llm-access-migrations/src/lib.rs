@@ -414,6 +414,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_astra_cache_write_pricing",
         sql: include_str!("../migrations/postgres/0078_codex_astra_cache_write_pricing.sql"),
     },
+    SqlMigration {
+        version: 79,
+        name: "moderation_review_confirmation",
+        sql: include_str!("../migrations/postgres/0079_moderation_review_confirmation.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

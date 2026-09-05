@@ -53,7 +53,6 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         Ok(prepared) => prepared,
         Err(response) => return *response,
     };
-    let body_bytes = prepared_json.bytes;
     let value = prepared_json.value;
     let converted = crate::openai::responses_to_messages(&value);
     let resolved_session = resolve_responses_session_id(&headers, &value, converted.as_ref().ok());
@@ -111,6 +110,30 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         ])),
     );
     provider_selected(state.monitor.as_ref(), &req_id, provider.name(), &normalized_model, None);
+    let mut normalized = value.clone();
+    // Only the authenticated internal moderation hop opts into lossy context
+    // conversion. A caller-supplied header alone must never enable it.
+    let opaque_policy = if managed_cursor
+        .as_ref()
+        .is_some_and(|context| context.request_metadata.moderation_fallback.is_some())
+    {
+        crate::openai::compatibility::OpaqueContextPolicy::PlaintextOnly
+    } else {
+        crate::openai::compatibility::OpaqueContextPolicy::Reject
+    };
+    let compatibility = match crate::openai::compatibility::ResponsesCompatibility::prepare(
+        &mut normalized,
+        opaque_policy,
+    ) {
+        Ok(adapter) => adapter,
+        Err(error) => {
+            request_guard.failed(StatusCode::BAD_REQUEST, error.to_string());
+            return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
+        },
+    };
+    if let Some(monitor) = &state.monitor {
+        monitor.responses_adaptation_updated(&req_id, compatibility.diagnostics());
+    }
     let context = request_context(&headers, RequestContextParts {
         req_id: &req_id,
         session_id,
@@ -123,10 +146,15 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
     });
     let response = if provider.name() == "grok" {
         shared_grok_provider()
-            .handle_responses_raw(&body_bytes, normalized_model.clone(), context, &headers)
+            .handle_responses_raw(
+                &serde_json::to_vec(&normalized).expect("JSON value"),
+                normalized_model.clone(),
+                context,
+                &headers,
+            )
             .await
     } else {
-        let mut messages = match converted {
+        let mut messages = match crate::openai::responses_to_messages(&normalized) {
             Ok(messages) => messages,
             Err(error) => {
                 let response =
@@ -138,7 +166,7 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         messages.model = Some(normalized_model.clone());
         let function_names = crate::openai::request::prepare_cursor_functions(
             &mut messages,
-            value.get("tool_choice"),
+            normalized.get("tool_choice"),
         );
         wrap_anthropic_as_responses_with_functions(
             provider.handle_messages(messages, context).await,
@@ -147,6 +175,9 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         )
         .await
     };
+    let response = compatibility
+        .restore_response(response, state.monitor.clone(), req_id.clone())
+        .await;
     finish_provider_response(
         &log,
         FailedResponseLogContext {

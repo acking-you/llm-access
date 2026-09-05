@@ -10421,11 +10421,13 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
     assert_eq!(review_requests[0].session_id.as_deref(), Some("benign-cyber-session"));
     assert_eq!(review_requests[1].session_id.as_deref(), Some("dynamic-cyber-session"));
     assert_ne!(review_requests[0].session_id, review_requests[1].session_id);
-    assert!(review_requests.iter().all(|request| request
-        .x_client_request_id
-        .as_deref()
-        .and_then(|thread_id| uuid::Uuid::parse_str(thread_id).ok())
-        .is_some_and(|thread_id| thread_id.get_version_num() == 7)));
+    assert!(review_requests.iter().all(|request| {
+        request
+            .x_client_request_id
+            .as_deref()
+            .and_then(|thread_id| uuid::Uuid::parse_str(thread_id).ok())
+            .is_some_and(|thread_id| thread_id.get_version_num() == 7)
+    }));
     assert!(review_requests.iter().all(|request| {
         request.body["client_metadata"]["session_id"]
             == request.session_id.as_deref().unwrap_or_default()
@@ -10490,6 +10492,54 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
 }
 
 #[tokio::test]
+async fn fallback_enabled_key_negotiates_http_before_websocket_route_selection() {
+    let store = Arc::new(RecordingControlStore::default());
+    store
+        .moderation_fallback_enabled
+        .store(true, Ordering::SeqCst);
+    let state = super::ProviderState::new(store.clone(), Arc::new(EmptyProviderRouteStore));
+    let app = Router::new()
+        .route(
+            "/v1/responses",
+            get(
+                |State(state): State<super::ProviderState>,
+                 ws: axum::extract::ws::WebSocketUpgrade,
+                 headers: HeaderMap,
+                 uri: axum::http::Uri| async move {
+                    super::codex_websocket_entry(state, ws, headers, uri).await
+                },
+            ),
+        )
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind websocket test");
+    let addr = listener.local_addr().expect("test address");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("test server");
+    });
+    for (enabled, status) in
+        [(true, StatusCode::UPGRADE_REQUIRED), (false, StatusCode::SERVICE_UNAVAILABLE)]
+    {
+        store
+            .moderation_fallback_enabled
+            .store(enabled, Ordering::SeqCst);
+        let response = reqwest::Client::new()
+            .get(format!("http://{addr}/v1/responses"))
+            .header(header::AUTHORIZATION, "Bearer codex-secret")
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .expect("websocket handshake");
+        assert_eq!(response.status(), status);
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn codex_chat_reviewed_block_uses_cursor_responses_fallback_and_restores_chat_shape() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
@@ -10544,16 +10594,17 @@ async fn codex_chat_reviewed_block_uses_cursor_responses_fallback_and_restores_c
             },
         }),
     );
-    state.set_moderation_gate(gate);
+    state.set_moderation_gate(gate.clone());
     state.set_admin_key_store(Arc::new(StaticReviewAdminKeyStore {
         key: test_review_admin_key().await,
     }));
 
     let response = super::provider_entry(
-        state,
+        state.clone(),
         Request::builder()
             .method("POST")
             .uri("/v1/chat/completions")
+            .header("session-id", "sticky-reviewed-session")
             .header(header::AUTHORIZATION, "Bearer codex-secret")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
@@ -10584,11 +10635,54 @@ async fn codex_chat_reviewed_block_uses_cursor_responses_fallback_and_restores_c
     let body: serde_json::Value = serde_json::from_slice(&body).expect("chat response JSON");
     assert_eq!(body["object"], "chat.completion");
     assert_eq!(body["choices"][0]["message"]["content"], "cursor fallback ok");
+    // Reload from persisted evidence, disable new scans, and change the
+    // per-key fallback switch between turns. The session must stay sticky.
+    {
+        let records = store.moderation_records.lock().expect("moderation records");
+        assert_eq!(records.len(), 1);
+        assert!(records[0].review_confirmed);
+        store
+            .moderation_snapshot
+            .lock()
+            .expect("snapshot lock")
+            .banned_sessions = records
+            .iter()
+            .map(|record| llm_access_core::store::ModerationBannedSessionRef {
+                session_key: record.session_key.clone(),
+                hit_key: record.hit_key.clone(),
+                review_confirmed: record.review_confirmed,
+            })
+            .collect();
+    }
+    gate.reload().await.expect("reload confirmed ban");
+    let mut no_scan_route = codex_route_for_account("codex-a", "unused-upstream-token");
+    no_scan_route.moderation_enabled = false;
+    state.route_store = Arc::new(StaticRouteStore {
+        codex_route: no_scan_route,
+        kiro_route: static_kiro_route(),
+    });
+    for (enabled, expected) in
+        [(true, StatusCode::OK), (false, StatusCode::FORBIDDEN), (true, StatusCode::OK)]
+    {
+        store
+            .moderation_fallback_enabled
+            .store(enabled, Ordering::SeqCst);
+        let response = super::provider_entry(state.clone(), Request::builder()
+            .method("POST").uri("/v1/chat/completions")
+            .header(header::AUTHORIZATION, "Bearer codex-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("session-id", "sticky-reviewed-session")
+            .body(Body::from(json!({"model":"gpt-5.5", "messages":[{"role":"user","content":"ordinary follow-up"}],"stream":false}).to_string())).expect("follow-up request")).await;
+        assert_eq!(response.status(), expected);
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("consume follow-up");
+    }
     let fallback_requests = fallback_captured
         .requests
         .lock()
         .expect("fallback requests");
-    assert_eq!(fallback_requests.len(), 1);
+    assert_eq!(fallback_requests.len(), 3);
     assert_eq!(fallback_requests[0].path, "/v1/responses");
     assert_eq!(
         fallback_requests[0].authorization.as_deref(),

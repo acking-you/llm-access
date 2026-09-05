@@ -209,6 +209,7 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         "cache_read_tokens": request.cache_read_tokens,
         "cache_write_tokens": request.cache_write_tokens,
         "response_body_truncated": request.response_body_truncated,
+        "responses_adaptation": request.responses_adaptation,
     });
     if let Some(trace) = request.request_metadata.moderation_fallback.as_ref() {
         routing_diagnostics["special_request_type"] =
@@ -347,6 +348,7 @@ mod tests {
             response_body: Some(r#"{"type":"message"}"#.into()),
             response_body_truncated: false,
             provider_usage_details: None,
+            responses_adaptation: None,
             final_event_type: Some("message_stop".into()),
         })
         .expect("shared key metadata");
@@ -467,6 +469,7 @@ mod tests {
             response_body: None,
             response_body_truncated: false,
             provider_usage_details: None,
+            responses_adaptation: None,
             final_event_type: None,
         }
     }

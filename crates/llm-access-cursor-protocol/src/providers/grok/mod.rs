@@ -224,7 +224,20 @@ impl GrokProvider {
             }
             let normalized = (|| -> anyhow::Result<bool> {
                 let mut changed = crate::openai::request::normalize_request(&mut value)?;
+                changed |= translate::request::normalize_responses_web_search(&mut value)?;
                 changed |= translate::request::normalize_responses_tool_choice(&mut value)?;
+                changed |= translate::request::normalize_responses_function_schemas(&mut value)?;
+                let requested_effort = value.pointer("/reasoning/effort").cloned();
+                if translate::request::normalize_responses_reasoning(&mut value, &model) {
+                    changed = true;
+                    if let Some(monitor) = &ctx.monitor {
+                        monitor.reasoning_effort_adapted(
+                            &ctx.req_id,
+                            requested_effort.unwrap_or_default(),
+                            value["reasoning"]["effort"].clone(),
+                        );
+                    }
+                }
                 if value.get("model").and_then(serde_json::Value::as_str) != Some(&model) {
                     value["model"] = serde_json::json!(&model);
                     changed = true;
@@ -293,6 +306,21 @@ impl Provider for GrokProvider {
         };
         if let Some(monitor) = &ctx.monitor {
             monitor.model_resolved(&ctx.req_id, &resolved);
+            if let Some(reasoning) = &translated.reasoning {
+                let requested = body
+                    .extra
+                    .get("output_config")
+                    .and_then(|config| config.get("effort"))
+                    .cloned()
+                    .unwrap_or_default();
+                if requested != reasoning.effort {
+                    monitor.reasoning_effort_adapted(
+                        &ctx.req_id,
+                        requested,
+                        serde_json::json!(reasoning.effort),
+                    );
+                }
+            }
         }
         let compaction_headers = translate::request::grok_compaction_headers(&body);
         let translated = match serde_json::to_vec(&translated) {

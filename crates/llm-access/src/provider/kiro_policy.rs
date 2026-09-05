@@ -93,6 +93,7 @@ pub(super) fn record_kiro_upstream_refusal(
 
     gate.note_blocked_request();
     gate.ban_session(NewModerationBannedSession {
+        review_confirmed: false,
         hit_key: hit_key.clone(),
         session_key,
         provider: MODERATION_PROVIDER_KIRO.to_string(),
