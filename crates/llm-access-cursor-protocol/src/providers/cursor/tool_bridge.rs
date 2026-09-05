@@ -129,6 +129,16 @@ pub fn start_cursor_tool_bridge(
 ) -> Vec<u8> {
     let mut sse = Vec::new();
     let mut framer = CursorSseFramer::new(&mut sse, message_id, model);
+    // The buffered response is already complete; retain its terminal usage
+    // before the first tool pause finalizes the downstream message.
+    let usage = super::usage::CursorUsage::from_events(events, 0);
+    framer.record_usage(
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_tokens,
+        usage.cache_write_tokens,
+        usage.reasoning_tokens,
+    );
     let mut xml_parser =
         CursorToolUseXmlParser::new_with_id_factory(allowed_tool_names.clone(), id_factory);
     let mut paused = false;
@@ -190,19 +200,10 @@ pub fn start_cursor_tool_bridge(
             } => {
                 framer.emit_hosted_web_fetch_result(tool_use_id, url, result_content);
             },
+            // The final first-turn snapshot was captured before rendering.
             CursorStreamEvent::Usage {
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-            } => {
-                framer.record_usage(
-                    *input_tokens,
-                    *output_tokens,
-                    *cache_read_tokens,
-                    *cache_write_tokens,
-                );
-            },
+                ..
+            } => {},
             CursorStreamEvent::OutputTokenDelta {
                 tokens,
             } => {
@@ -332,6 +333,71 @@ mod tests {
         assert!(body.contains("xml-tool-1"));
         assert!(body.contains("Read"));
         assert!(!body.contains(" after"));
+    }
+
+    #[test]
+    fn buffered_tool_usage_uses_final_first_turn_snapshot_on_every_surface() {
+        use super::super::{
+            response::{AnthropicDecodeOptions, cursor_events_to_message_json},
+            sse::frame_cursor_events,
+        };
+        let usage_event = |input, output, read, write| CursorStreamEvent::Usage {
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            cache_read_tokens: Some(read),
+            cache_write_tokens: Some(write),
+            reasoning_tokens: Some(0),
+        };
+        let allowed = BTreeSet::from(["Read".to_string()]);
+        let expected = serde_json::json!({"input_tokens":5,"output_tokens":7,"cache_read_input_tokens":80,"cache_creation_input_tokens":15});
+        let tool = CursorStreamEvent::NativeTool {
+            tool_use_id: "tool-fixture".into(),
+            name: "Read".into(),
+            input: serde_json::json!({"file_path":"fixture"}),
+        };
+        let events = vec![
+            usage_event(1000, 1, 0, 0),
+            tool,
+            usage_event(100, 7, 80, 15),
+            CursorStreamEvent::End,
+            usage_event(9999, 9999, 0, 0),
+            CursorStreamEvent::TextDelta {
+                text: "must-not-leak".into(),
+            },
+        ];
+        for bytes in [
+            start_cursor_tool_bridge(
+                "msg",
+                "model",
+                &events,
+                Some(allowed.clone()),
+                Box::new(|| "id".into()),
+            ),
+            frame_cursor_events(&events, "msg", "model", Some(&allowed), false),
+        ] {
+            let body = String::from_utf8(bytes).unwrap();
+            let terminal = body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+                .find(|event| {
+                    event["type"] == "message_delta" && event["delta"]["stop_reason"] == "tool_use"
+                })
+                .unwrap();
+            for (field, value) in expected.as_object().unwrap() {
+                assert_eq!(&terminal["usage"][field], value, "{field}");
+            }
+            assert!(!body.contains("must-not-leak"));
+        }
+        let json = cursor_events_to_message_json(
+            &events,
+            "msg",
+            "model",
+            AnthropicDecodeOptions::messages(Some(&allowed), 999_999),
+        );
+        for (field, value) in expected.as_object().unwrap() {
+            assert_eq!(&json["usage"][field], value, "{field}");
+        }
     }
 
     #[test]

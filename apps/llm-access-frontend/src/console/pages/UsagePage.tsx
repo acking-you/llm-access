@@ -14,6 +14,7 @@ import {
 } from "../components";
 import { gatewayApi } from "../gateway-api";
 import { moderationFallback } from "../usage-fallback";
+import { cursorUsageTokens } from "../usage-tokens";
 import { UsageFallbackDetail } from "../UsageFallbackDetail";
 import type { JsonObject, JsonValue, Tone } from "../model";
 import {
@@ -1429,6 +1430,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
   const stream = streamPresentation(detail);
   const diagnostics = parseJsonObject(detail.routing_diagnostics_json);
   const usageAdjustment = codexUsagePreSubtraction(detail);
+  const cursorTokens = cursorUsageTokens(detail);
   const timeouts = kiroTimeoutPresentation(detail);
   const headerTimeouts = timeouts.filter((timeout) => timeout.reason === "upstream_headers_timeout");
   const latestHeaderTimeout = headerTimeouts[headerTimeouts.length - 1];
@@ -1484,12 +1486,13 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
 
       <DetailSection title="Token、Credit 与特殊状态">
         <div className="console-token-grid">
-          <div><span>真实 Input</span><strong>{compactNumber(usageAdjustment.rawInput)}</strong></div>
-          <div><span>下游报告 Input</span><strong>{compactNumber(usageAdjustment.reportedInput)}</strong></div>
-          <div><span>Input cached</span><strong>{compactNumber(detail.input_cached_tokens)}</strong></div>
-          <div><span>Input cache write</span><strong>{compactNumber(pathValue(diagnostics, "codex_usage.cache_write_input_tokens"))}</strong></div>
-          <div><span>Output</span><strong>{compactNumber(detail.output_tokens)}</strong></div>
-          <div><span>Billable</span><strong>{compactNumber(detail.billable_tokens)}</strong></div>
+          <div><span>真实 Input</span><strong>{cursorTokens ? cursorTokens.input === null ? "未报告" : compactNumber(cursorTokens.input) : compactNumber(usageAdjustment.rawInput)}</strong></div>
+          {!cursorTokens ? <div><span>下游报告 Input</span><strong>{compactNumber(usageAdjustment.reportedInput)}</strong></div> : null}
+          <div><span>{cursorTokens ? "Cache read" : "Input cached"}</span><strong>{cursorTokens ? cursorTokens.read === null ? "未报告" : compactNumber(cursorTokens.read) : compactNumber(detail.input_cached_tokens)}</strong></div>
+          <div><span>Cache write</span><strong>{cursorTokens ? cursorTokens.write === null ? "未报告" : compactNumber(cursorTokens.write) : compactNumber(pathValue(diagnostics, "codex_usage.cache_write_input_tokens"))}</strong></div>
+          <div><span>Output</span><strong>{cursorTokens ? cursorTokens.output === null ? "未报告" : compactNumber(cursorTokens.output) : compactNumber(detail.output_tokens)}</strong></div>
+          <div><span>Billable</span><strong>{cursorTokens && !cursorTokens.complete ? "计数不完整" : compactNumber(detail.billable_tokens)}</strong></div>
+          {cursorTokens ? <><div><span>计数来源</span><strong>{cursorTokens.source}</strong></div><div><span>估算 Input / Output（不计入真实用量）</span><strong>{cursorTokens.estimatedInput === null ? "—" : compactNumber(cursorTokens.estimatedInput)} / {cursorTokens.estimatedOutput === null ? "—" : compactNumber(cursorTokens.estimatedOutput)}</strong></div></> : null}
           <div><span>Usage 预减</span><strong>{usageAdjustment.applied > 0 ? `−${compactNumber(usageAdjustment.applied)}` : "—"}</strong></div>
           <div><span>Credit</span><strong>{typeof detail.credit_usage === "number" ? detail.credit_usage.toFixed(4) : "—"}</strong></div>
           <div><span>Output 速度</span><strong>{tps > 0 ? `${tps.toFixed(1)} t/s` : "—"}</strong></div>
@@ -1783,7 +1786,7 @@ export function UsagePage() {
           </div>
           <div className="console-table-wrap console-usage-table-wrap">
             <table className="console-table console-usage-table">
-              <thead><tr><th>时间 / ID</th><th>Key / 账号</th><th>模型</th><th>状态与特殊标记</th><th>Dispatch 缓存</th><th>请求形态 / 结束</th><th>延迟</th><th>Input / Cached / Output</th><th>Billable / Credits</th></tr></thead>
+              <thead><tr><th>时间 / ID</th><th>Key / 账号</th><th>模型</th><th>状态与特殊标记</th><th>Dispatch 缓存</th><th>请求形态 / 结束</th><th>延迟</th><th>Input / Cache / Output</th><th>Billable / Credits</th></tr></thead>
               <tbody>
                 {events.map((row, index) => {
                   const badges = rowBadges(row);
@@ -1794,6 +1797,7 @@ export function UsagePage() {
                   const tps = numberValue(row.latency_ms) > 0 && numberValue(row.output_tokens) > 0 ? numberValue(row.output_tokens) / (numberValue(row.latency_ms) / 1_000) : 0;
                   const stream = streamPresentation(row);
                   const cacheTrace = dispatchTrace(row);
+                  const cursorTokens = cursorUsageTokens(row);
                   return (
                     <tr key={text(row.id, String(index))} className={`clickable ${selectedRow ? "selected" : ""}`} tabIndex={0} onClick={() => void openDetail(row)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void openDetail(row); } }}>
                       <td data-label="时间 / ID"><strong className="usage-time">{formatTime(row.created_at)}</strong><span className="mono usage-id" title={text(row.id)}>{text(row.id)}</span></td>
@@ -1803,8 +1807,8 @@ export function UsagePage() {
                       <td data-label="Dispatch 缓存">{cacheTrace ? <div className="usage-cache-path"><Pill tone={cacheTrace.tone}>{cacheTrace.terminalLabel}</Pill><strong title={cacheTrace.path}>{cacheTrace.path}</strong><span>{formatMicroseconds(cacheTrace.totalUs)}</span></div> : <span>无链路记录</span>}</td>
                       <td data-label="请求形态 / 结束"><div className="usage-stream-state"><Pill tone={stream.shapeTone}>{stream.shape}</Pill><Pill tone={stream.outcomeTone}>{stream.outcome}</Pill></div><span title={stream.evidence}>{stream.evidence}</span></td>
                       <td data-label="延迟"><div className="usage-latencies"><LatencyValue value={row.latency_ms} kind="total" label="整体" /><LatencyValue value={row.first_sse_write_ms} kind="first" label="首字" /><LatencyValue value={row.stream_finish_ms} kind="total" label="完成" /></div>{tps > 0 ? <span>{tps.toFixed(1)} t/s</span> : null}</td>
-                      <td data-label="Input / Cached / Output"><div className="usage-token-triplet"><span><i>I</i>{compactNumber(row.input_uncached_tokens)}</span><span><i>C</i>{compactNumber(row.input_cached_tokens)}</span><span><i>O</i>{compactNumber(row.output_tokens)}</span></div></td>
-                      <td data-label="Billable / Credits"><strong className="tabular">{compactNumber(row.billable_tokens)} billable</strong><span className={boolValue(row.credit_usage_missing) ? "usage-missing" : undefined}>{typeof row.credit_usage === "number" ? `${row.credit_usage.toFixed(4)} credits` : "credit —"}{boolValue(row.credit_usage_missing) ? " · missing" : ""}</span></td>
+                      <td data-label="Input / Cached / Output">{cursorTokens ? <><div className="usage-token-triplet"><span title="未缓存输入"><i>I</i>{cursorTokens.uncached === null ? "—" : compactNumber(cursorTokens.uncached)}</span><span title="缓存读取；— 表示未报告"><i>R</i>{cursorTokens.read === null ? "—" : compactNumber(cursorTokens.read)}</span><span title="缓存写入；— 表示未报告"><i>W</i>{cursorTokens.write === null ? "—" : compactNumber(cursorTokens.write)}</span><span title="输出"><i>O</i>{cursorTokens.output === null ? "—" : compactNumber(cursorTokens.output)}</span></div><span>{cursorTokens.source}</span></> : <div className="usage-token-triplet"><span><i>I</i>{compactNumber(row.input_uncached_tokens)}</span><span><i>C</i>{compactNumber(row.input_cached_tokens)}</span><span><i>O</i>{compactNumber(row.output_tokens)}</span></div>}</td>
+                      <td data-label="Billable / Credits"><strong className="tabular">{cursorTokens && !cursorTokens.complete ? "计数不完整" : `${compactNumber(row.billable_tokens)} billable`}</strong><span className={boolValue(row.credit_usage_missing) ? "usage-missing" : undefined}>{typeof row.credit_usage === "number" ? `${row.credit_usage.toFixed(4)} credits` : "credit —"}{boolValue(row.credit_usage_missing) ? " · missing" : ""}</span></td>
                     </tr>
                   );
                 })}

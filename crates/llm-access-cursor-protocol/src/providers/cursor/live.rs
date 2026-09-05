@@ -9843,6 +9843,23 @@ async fn process_interaction_update(
     turn_ctx: &mut Option<&mut LiveTurnCtx<'_>>,
     task_nest_depth: u8,
 ) -> bool {
+    // Capture a real terminal snapshot before any XML/MCP/tool handoff can
+    // close this downstream segment. Nested Task usage belongs to the child.
+    if task_nest_depth == 0
+        && let Some(turn) = update.turn_ended.as_ref()
+        && !emit_cursor_or_defer(sink, deferred, replay, CursorStreamEvent::Usage {
+            input_tokens: turn.input_tokens,
+            output_tokens: turn
+                .output_tokens
+                .map(|output| output.saturating_add(turn.reasoning_tokens.unwrap_or(0))),
+            cache_read_tokens: turn.cache_read_tokens,
+            cache_write_tokens: turn.cache_write_tokens,
+            reasoning_tokens: turn.reasoning_tokens,
+        })
+        .await
+    {
+        return false;
+    }
     // Some Cursor model routes expose the tokenizer EOS as a literal text
     // marker and omit `turn_ended`. Filter it through a per-depth state
     // machine: protobuf boundaries may split the marker (`◁` + `eos▷`).
@@ -10227,7 +10244,7 @@ async fn process_interaction_update(
             return false;
         }
     }
-    if let Some(turn) = update.turn_ended {
+    if update.turn_ended.is_some() {
         if task_nest_depth > 0 {
             // Subagent finished; the parent Task call is still in flight.
             *last_progress = Instant::now();
@@ -10311,22 +10328,6 @@ async fn process_interaction_update(
             kv_blobs,
             "turn_ended",
         )
-        .await
-        {
-            return false;
-        }
-        if !emit_cursor_or_defer(sink, deferred, replay, CursorStreamEvent::Usage {
-            input_tokens: turn.input_tokens.unwrap_or(0),
-            // Fable thinking often lands in reasoning_tokens while
-            // output_tokens stays 0 — Claude Code's Out meter needs both.
-            output_tokens: turn
-                .output_tokens
-                .unwrap_or(0)
-                .saturating_add(turn.reasoning_tokens.unwrap_or(0))
-                .max(if *saw_text { 1 } else { 0 }),
-            cache_read_tokens: turn.cache_read_tokens.unwrap_or(0),
-            cache_write_tokens: turn.cache_write_tokens.unwrap_or(0),
-        })
         .await
         {
             return false;
@@ -11429,13 +11430,8 @@ const MONITOR_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
 fn current_live_usage(
     encoder: &CursorSseEncoder,
 ) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
-    let (input, output, cache_read, cache_write) = encoder.current_usage_breakdown();
-    (
-        Some(input).filter(|value| *value > 0),
-        Some(cache_read).filter(|value| *value > 0),
-        Some(cache_write).filter(|value| *value > 0),
-        Some(output).filter(|value| *value > 0),
-    )
+    let usage = encoder.usage_observation();
+    (usage.uncached_input(), usage.cache_read_tokens, usage.cache_write_tokens, usage.output_tokens)
 }
 
 fn update_live_usage(
@@ -11443,8 +11439,7 @@ fn update_live_usage(
     encoder: &CursorSseEncoder,
 ) {
     if let Some((handle, req_id)) = monitor {
-        let (input, cache_read, cache_write, output) = current_live_usage(encoder);
-        handle.usage_updated_with_cache(req_id, input, cache_read, cache_write, output);
+        handle.cursor_usage_updated(req_id, encoder.usage_observation());
     }
 }
 
@@ -11468,6 +11463,9 @@ fn publish_live_usage(
     };
     if !force && last_publish.elapsed() < MONITOR_PROGRESS_MIN_INTERVAL {
         return;
+    }
+    if force {
+        handle.cursor_usage_updated(req_id, encoder.usage_observation());
     }
     let (input, cache_read, cache_write, output) = current_live_usage(encoder);
     let published = if force {
@@ -11606,6 +11604,7 @@ pub fn live_sse_response(
     };
     encoder.seed_estimated_input_tokens(estimated_input_tokens);
     update_live_usage(&monitor, &encoder);
+    let usage_handle = encoder.usage_handle();
 
     // Claude Code's event watchdog is 10s in current releases. Keep the
     // effective SSE heartbeat comfortably below that; Cursor BiDi heartbeats
@@ -11669,7 +11668,11 @@ pub fn live_sse_response(
                                 // streaming UX expects near-realtime cadence,
                                 // and opportunistic try_recv merges made tokens
                                 // arrive in bursts after channel backlog.
+                                let has_usage = matches!(&event, LiveRunEvent::Cursor(CursorStreamEvent::Usage { .. }));
                                 apply_live_run_event(&mut state.encoder, event);
+                                if has_usage {
+                                    update_live_usage(&state.monitor, &state.encoder);
+                                }
                                 let bytes = state.encoder.take_bytes();
                                 if bytes.is_empty() {
                                     // OutputTokenDelta / usage-only events keep
@@ -11712,6 +11715,7 @@ pub fn live_sse_response(
                             }
                             Some(Err(error)) => {
                                 state.done = true;
+                                update_live_usage(&state.monitor, &state.encoder);
                                 let error_type = anthropic_error_type_from_live_error(&error);
                                 let status =
                                     crate::retry::classify_proxy_error_status(502, &error);
@@ -11735,6 +11739,7 @@ pub fn live_sse_response(
                             }
                             None => {
                                 state.done = true;
+                                update_live_usage(&state.monitor, &state.encoder);
                                 if let Some(error_bytes) = live_sse_on_driver_drop(&state.encoder) {
                                     let req_id = state
                                         .monitor
@@ -11792,6 +11797,7 @@ pub fn live_sse_response(
     );
 
     let mut response = Body::from_stream(stream).into_response();
+    response.extensions_mut().insert(usage_handle);
     *response.status_mut() = StatusCode::OK;
     response
         .headers_mut()
@@ -22414,8 +22420,8 @@ mod tests {
                 turn_ended: Some(TurnEnded {
                     input_tokens: Some(10),
                     output_tokens: Some(2),
-                    cache_read_tokens: None,
-                    cache_write_tokens: None,
+                    cache_read_tokens: Some(6),
+                    cache_write_tokens: Some(2),
                     reasoning_tokens: None,
                 }),
             }),
@@ -22477,6 +22483,19 @@ mod tests {
         );
         assert!(sink.is_none(), "Anthropic segment closes after tool_use");
 
+        assert!(
+            matches!(
+                event_rx.recv().await,
+                Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::Usage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(2),
+                    cache_read_tokens: Some(6),
+                    cache_write_tokens: Some(2),
+                    reasoning_tokens: None
+                })))
+            ),
+            "terminal cache usage must precede tool finalization"
+        );
         let event = event_rx.recv().await.expect("NativeToolBatch");
         match event {
             Ok(LiveRunEvent::NativeToolBatch(tools)) => {
@@ -23714,7 +23733,7 @@ mod tests {
         encoder.push_event(&CursorStreamEvent::OutputTokenDelta {
             tokens: 7,
         });
-        encoder.record_usage(1_200, 7, 80, 20);
+        encoder.record_usage(Some(1_200), Some(7), Some(80), Some(20), Some(0));
         let (input, output) = encoder.current_usage();
         assert_eq!(input, 1_100);
         assert_eq!(output, 7);
@@ -24540,6 +24559,16 @@ mod tests {
         )
         .await;
         assert!(!continued);
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(Ok(LiveRunEvent::Cursor(CursorStreamEvent::Usage {
+                input_tokens: None,
+                output_tokens: Some(1),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                reasoning_tokens: None
+            })))
+        ));
         let event = event_rx.recv().await.expect("tool batch").unwrap();
         let LiveRunEvent::NativeToolBatch(tools) = event else {
             panic!("expected native tool batch")

@@ -27,6 +27,32 @@ Cursor's Messages-to-Responses converter reports inclusive `input_tokens`
 `total_tokens` is input plus output, without counting cache tokens twice.
 Streaming and non-streaming responses use the same conversion.
 
+Usage is captured from Cursor's real `TurnEnded` **before** a same-update
+client-tool handoff can finalize the response. Buffered and live paths share
+the same optional-counter model; an explicit zero replaces any estimate, and
+an absent counter never becomes a cache miss. A native MCP handoff must still
+return immediately: waiting for the final upstream turn while Cursor is
+waiting for a client tool result would deadlock.
+
+[Responses usage](https://developers.openai.com/api/reference/resources/responses/methods/create)
+is `null` when its required counters/breakdowns are unavailable or inconsistent.
+When available, the full numeric input/output details include cache reads,
+cache writes, and reasoning tokens. Partial real observations remain in the
+gateway's routing diagnostics. No private accounting fields are added to the
+public Responses or Messages bodies.
+
+[Messages usage](https://platform.claude.com/docs/en/api/messages/create)
+requires numeric input/output fields but allows nullable cache counters. Its
+wire-only estimates remain available when counters are missing; they never
+override a real total or enter provider-reported accounting. Unknown cache
+breakdowns stay `null`. The console separates read/write counters, labels
+missing/partial observations, and shows estimates independently. Journal and
+rollup schemas remain unchanged; `usage_missing` marks incomplete input/output
+accounting. Known inclusive input totals still contribute to billable tokens
+even when their cache partition is missing; when totals are absent, only known
+buckets contribute. Estimates are never billed. Historical
+records are not retroactively rewritten or inferred to have hit the cache.
+
 The model catalog advertises Cursor's hosted web search via
 `supports_backend_search: true`. Responses clients must request
 `{"type":"web_search"}` in `tools` to enable it; a custom function with that

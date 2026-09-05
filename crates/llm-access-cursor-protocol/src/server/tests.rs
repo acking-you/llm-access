@@ -23,6 +23,100 @@ use crate::{
 };
 
 #[tokio::test]
+async fn cursor_tool_handoff_preserves_usage_provenance_in_responses_sse_and_json() {
+    use axum::{Json, response::IntoResponse};
+
+    use crate::providers::cursor::{
+        live::{LiveNativeTool, LiveRunEvent, live_sse_response},
+        response::{AnthropicJsonAcc, CursorStreamEvent},
+        usage::{CursorUsage, CursorUsageHandle},
+    };
+
+    for counters in [None, Some((0, 0, 0, 0)), Some((100, 7, 80, 15)), Some((10, 2, 10, 0))] {
+        let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+        monitor.request_started("usage-tool", Some("session".into()), EndpointKind::Responses);
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let mut acc = AnthropicJsonAcc::new(999_999);
+        let mut usage = CursorUsage {
+            estimated_input_tokens: 999_999,
+            ..Default::default()
+        };
+        if let Some((input, output, read, write)) = counters {
+            let event = CursorStreamEvent::Usage {
+                input_tokens: Some(input),
+                output_tokens: Some(output),
+                cache_read_tokens: Some(read),
+                cache_write_tokens: Some(write),
+                reasoning_tokens: Some(0),
+            };
+            acc.push(&event);
+            usage.record(Some(input), Some(output), Some(read), Some(write), Some(0));
+            tx.send(Ok(LiveRunEvent::Cursor(event))).await.unwrap();
+        }
+        let input = json!({"cmd":"fixture-only; never executed"});
+        acc.push_native_tool("call_fixture".into(), "exec_command".into(), input.clone());
+        tx.send(Ok(LiveRunEvent::NativeToolBatch(vec![LiveNativeTool {
+            tool_use_id: "call_fixture".into(),
+            name: "exec_command".into(),
+            input,
+        }])))
+        .await
+        .unwrap();
+        drop(tx);
+        let response = live_sse_response(
+            rx,
+            "msg_fixture".into(),
+            "claude-fixture".into(),
+            999_999,
+            Some((monitor.clone(), "usage-tool".into())),
+            false,
+        );
+        let response = wrap_anthropic_as_responses(response, "claude-fixture").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = monitor_response_body(
+            response,
+            RequestMonitorGuard::new(Some(monitor), "usage-tool".into()),
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let terminal = String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+            .find(|event| event["type"] == "response.completed")
+            .unwrap()["response"]
+            .clone();
+        assert_eq!(terminal["status"], "completed");
+        assert_eq!(terminal["usage"], usage.responses_usage());
+        assert_eq!(terminal["output"][0]["type"], "function_call");
+        assert_eq!(terminal["output"][0]["name"], "exec_command");
+        let completion = completions.try_recv().unwrap();
+        assert_eq!(completion.input_tokens, usage.uncached_input());
+        assert_eq!(completion.cache_read_tokens, usage.cache_read_tokens);
+        assert_eq!(completion.cache_write_tokens, usage.cache_write_tokens);
+        assert_eq!(completion.cursor_usage.as_ref().unwrap().complete(), counters.is_some());
+
+        let message = acc.into_message_json("msg_fixture", "claude-fixture");
+        if counters.is_none() {
+            assert!(message["usage"]["cache_read_input_tokens"].is_null());
+            assert!(message["usage"]["input_tokens"].is_u64());
+        }
+        let handle = CursorUsageHandle::default();
+        handle.set(usage.clone());
+        let mut response = Json(message).into_response();
+        response.extensions_mut().insert(handle);
+        let response = wrap_anthropic_as_responses(response, "claude-fixture").await;
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["usage"], terminal["usage"]);
+        assert_eq!(json["output"][0]["name"], "exec_command");
+    }
+}
+
+#[tokio::test]
 async fn dropped_response_body_is_abandoned_not_failed() {
     let (monitor, mut completions) = MonitorHandle::with_completion_channel();
     let request_id = "client-cancelled";

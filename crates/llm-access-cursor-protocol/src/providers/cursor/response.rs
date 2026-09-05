@@ -59,10 +59,11 @@ pub enum CursorStreamEvent {
         result_content: serde_json::Value,
     },
     Usage {
-        input_tokens: u64,
-        output_tokens: u64,
-        cache_read_tokens: u64,
-        cache_write_tokens: u64,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cache_read_tokens: Option<u64>,
+        cache_write_tokens: Option<u64>,
+        reasoning_tokens: Option<u64>,
     },
     /// Incremental output/thinking tokens from Cursor `token_delta`.
     /// Must not wipe input/cache counters the way a full `Usage` snapshot
@@ -428,11 +429,7 @@ pub struct AnthropicJsonAcc {
     tools: Vec<(String, String, serde_json::Value)>,
     hosted_searches: Vec<(String, String, Option<serde_json::Value>)>,
     hosted_fetches: Vec<(String, String, Option<serde_json::Value>)>,
-    input_tokens: u64,
-    output_tokens: u64,
-    cache_read: u64,
-    cache_write: u64,
-    estimated_input: u64,
+    usage: super::usage::CursorUsage,
 }
 
 impl AnthropicJsonAcc {
@@ -452,11 +449,10 @@ impl AnthropicJsonAcc {
             tools: Vec::new(),
             hosted_searches: Vec::new(),
             hosted_fetches: Vec::new(),
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read: 0,
-            cache_write: 0,
-            estimated_input,
+            usage: super::usage::CursorUsage {
+                estimated_input_tokens: estimated_input,
+                ..Default::default()
+            },
         }
     }
 
@@ -476,16 +472,21 @@ impl AnthropicJsonAcc {
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
+                reasoning_tokens,
             } => {
-                self.input_tokens = *input_tokens;
-                self.output_tokens = *output_tokens;
-                self.cache_read = *cache_read_tokens;
-                self.cache_write = *cache_write_tokens;
+                self.usage.record(
+                    *input_tokens,
+                    *output_tokens,
+                    *cache_read_tokens,
+                    *cache_write_tokens,
+                    *reasoning_tokens,
+                );
             },
             CursorStreamEvent::OutputTokenDelta {
                 tokens,
             } => {
-                self.output_tokens = self.output_tokens.saturating_add(*tokens);
+                self.usage.estimated_output_tokens =
+                    self.usage.estimated_output_tokens.saturating_add(*tokens);
             },
             CursorStreamEvent::NativeTool {
                 tool_use_id,
@@ -592,13 +593,12 @@ impl AnthropicJsonAcc {
         (input, output)
     }
 
-    fn normalized_usage(&self) -> (u64, u64, u64, u64) {
-        crate::providers::cursor::sse::normalize_cursor_usage_for_anthropic(
-            self.input_tokens.max(self.estimated_input.max(1)),
-            self.output_tokens,
-            self.cache_read,
-            self.cache_write,
-        )
+    fn normalized_usage(&self) -> (u64, u64, Option<u64>, Option<u64>) {
+        self.usage.messages_counts()
+    }
+
+    pub fn usage_observation(&self) -> super::usage::CursorUsage {
+        self.usage.clone()
     }
 
     pub fn into_message_json(mut self, message_id: &str, model: &str) -> serde_json::Value {
@@ -731,8 +731,17 @@ pub fn decode_cursor_upstream(
         None => decode_upstream_response(&upstream.body)?,
     };
 
+    Ok(cursor_events_to_message_json(&events, message_id, model, options))
+}
+
+pub(crate) fn cursor_events_to_message_json(
+    events: &[CursorStreamEvent],
+    message_id: &str,
+    model: &str,
+    options: AnthropicDecodeOptions<'_>,
+) -> serde_json::Value {
     let mut acc = AnthropicJsonAcc::new_mode(options.estimated_input, options.compaction_mode);
-    for event in &events {
+    for event in events {
         if let CursorStreamEvent::NativeTool {
             tool_use_id,
             name,
@@ -757,7 +766,7 @@ pub fn decode_cursor_upstream(
         }
     }
 
-    Ok(acc.into_message_json(message_id, model))
+    acc.into_message_json(message_id, model)
 }
 
 fn events_from_message_with_allowed(
@@ -950,13 +959,13 @@ fn push_interaction_stream_events(
     // Turn ended (usage + end) — fields are optional on wire
     if let Some(ref te) = update.turn_ended {
         events.push(CursorStreamEvent::Usage {
-            input_tokens: te.input_tokens.unwrap_or(0),
+            input_tokens: te.input_tokens,
             output_tokens: te
                 .output_tokens
-                .unwrap_or(0)
-                .saturating_add(te.reasoning_tokens.unwrap_or(0)),
-            cache_read_tokens: te.cache_read_tokens.unwrap_or(0),
-            cache_write_tokens: te.cache_write_tokens.unwrap_or(0),
+                .map(|output| output.saturating_add(te.reasoning_tokens.unwrap_or(0))),
+            cache_read_tokens: te.cache_read_tokens,
+            cache_write_tokens: te.cache_write_tokens,
+            reasoning_tokens: te.reasoning_tokens,
         });
         push_end_once(events, terminal_emitted);
     } else if eos_seen && nest_depth == 0 {
@@ -1628,10 +1637,11 @@ mod tests {
             text: "Hello".into(),
         });
         acc.push(&CursorStreamEvent::Usage {
-            input_tokens: 12,
-            output_tokens: 2,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
+            input_tokens: Some(12),
+            output_tokens: Some(2),
+            cache_read_tokens: Some(0),
+            cache_write_tokens: Some(0),
+            reasoning_tokens: Some(0),
         });
         acc.push(&CursorStreamEvent::End);
         let json = acc.into_message_json("msg_json", "claude-fable-5");

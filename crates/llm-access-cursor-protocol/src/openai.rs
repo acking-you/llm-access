@@ -586,6 +586,7 @@ fn data_uri_image(url: &str) -> anyhow::Result<Option<Value>> {
 
 #[derive(Default)]
 pub struct AnthropicToResponses {
+    cursor_usage: Option<crate::providers::cursor::usage::CursorUsageHandle>,
     buffer: Vec<u8>,
     id: String,
     model: String,
@@ -642,6 +643,13 @@ impl HostedResponsesTool {
 }
 
 impl AnthropicToResponses {
+    pub fn with_cursor_usage(
+        mut self,
+        usage: Option<crate::providers::cursor::usage::CursorUsageHandle>,
+    ) -> Self {
+        self.cursor_usage = usage;
+        self
+    }
     /// Preserve the client's function identity across Cursor's MCP transport.
     pub fn with_function_names(mut self, names: request::FunctionNames) -> Self {
         self.function_names = names;
@@ -1517,6 +1525,9 @@ impl AnthropicToResponses {
     }
 
     fn usage_object(&self) -> Value {
+        if let Some(usage) = self.cursor_usage.as_ref() {
+            return usage.snapshot().responses_usage();
+        }
         // Messages input excludes cache reads and writes; Responses input is
         // their inclusive total. Keep the same accounting for SSE and JSON.
         let input_tokens = self
@@ -1592,8 +1603,19 @@ pub fn messages_json_to_responses_with_functions(
     model: &str,
     names: request::FunctionNames,
 ) -> Value {
-    let mut translator =
-        AnthropicToResponses::new(id.to_string(), model.to_string()).with_function_names(names);
+    messages_json_to_responses_with_usage(value, id, model, names, None)
+}
+
+pub(crate) fn messages_json_to_responses_with_usage(
+    value: &Value,
+    id: &str,
+    model: &str,
+    names: request::FunctionNames,
+    usage: Option<crate::providers::cursor::usage::CursorUsageHandle>,
+) -> Value {
+    let mut translator = AnthropicToResponses::new(id.to_string(), model.to_string())
+        .with_function_names(names)
+        .with_cursor_usage(usage);
     let sse = anthropic_message_to_sse(value, model);
     let mut bytes = translator.push(&sse);
     bytes.extend(translator.finish());

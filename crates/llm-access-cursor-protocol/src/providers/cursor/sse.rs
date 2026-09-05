@@ -11,6 +11,7 @@ use crate::providers::cursor::{
         CursorStreamEvent, decode_upstream_response, decode_upstream_response_with_allowed,
     },
     tool_catalog::resolve_advertised_name,
+    usage::{CursorUsage, CursorUsageHandle},
 };
 
 /// SSE event name constants.
@@ -141,6 +142,16 @@ fn frame_cursor_stream_with_allowed_mode(
         },
     };
 
+    frame_cursor_events(&events, message_id, model, allowed_tool_names, compaction_mode)
+}
+
+pub(crate) fn frame_cursor_events(
+    events: &[CursorStreamEvent],
+    message_id: &str,
+    model: &str,
+    allowed_tool_names: Option<&BTreeSet<String>>,
+    compaction_mode: bool,
+) -> Vec<u8> {
     let mut sse = Vec::new();
     let mut framer = if compaction_mode {
         CursorSseFramer::new_compaction(&mut sse, message_id, model)
@@ -158,7 +169,7 @@ fn frame_cursor_stream_with_allowed_mode(
     let mut pending_tools: Vec<(String, String, String)> = Vec::new();
     let mut saw_tool = false;
 
-    for event in &events {
+    for event in events {
         // Once a native tool has appeared, visible text after it belongs to a
         // later Cursor segment and must not be appended after Anthropic's
         // tool-use stop.  Continue scanning only to collect sibling native
@@ -172,6 +183,7 @@ fn frame_cursor_stream_with_allowed_mode(
                     | CursorStreamEvent::HostedFetchStarted { .. }
                     | CursorStreamEvent::HostedFetch { .. }
                     | CursorStreamEvent::Usage { .. }
+                    | CursorStreamEvent::End
             )
         {
             continue;
@@ -190,12 +202,14 @@ fn frame_cursor_stream_with_allowed_mode(
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
+                reasoning_tokens,
             } => {
                 framer.record_usage(
                     *input_tokens,
                     *output_tokens,
                     *cache_read_tokens,
                     *cache_write_tokens,
+                    *reasoning_tokens,
                 );
             },
             CursorStreamEvent::OutputTokenDelta {
@@ -203,9 +217,7 @@ fn frame_cursor_stream_with_allowed_mode(
             } => {
                 framer.add_output_tokens(*tokens);
             },
-            CursorStreamEvent::End => {
-                framer.emit_final_message("end_turn");
-            },
+            CursorStreamEvent::End => break,
             CursorStreamEvent::Session {
                 ..
             } => {
@@ -337,15 +349,7 @@ pub(crate) fn normalize_cursor_usage_for_anthropic(
     cache_write_tokens: u64,
 ) -> (u64, u64, u64, u64) {
     let cache_parts = cache_read_tokens.saturating_add(cache_write_tokens);
-    if input_tokens > 0 && cache_parts > 0 && input_tokens >= cache_parts {
-        // input already includes the cache breakdown → uncached remainder only.
-        (input_tokens - cache_parts, output_tokens, cache_read_tokens, cache_write_tokens)
-    } else if input_tokens > 0 && cache_read_tokens == input_tokens && cache_write_tokens == 0 {
-        // Duplicate totals (input == cache_read) → keep a single copy.
-        (input_tokens, output_tokens, 0, 0)
-    } else {
-        (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
-    }
+    (input_tokens.saturating_sub(cache_parts), output_tokens, cache_read_tokens, cache_write_tokens)
 }
 
 /// SSE framer that tracks state to produce well-formed Anthropic SSE events.
@@ -367,13 +371,9 @@ struct CursorSseState {
     next_index: i32,
     thinking_index: i32,
     text_index: i32,
-    usage_input_tokens: u64,
-    usage_output_tokens: u64,
-    /// Char/4 floor from thinking+text deltas; finalized as max with
-    /// usage_output_tokens.
-    usage_output_estimate: u64,
-    usage_cache_read_tokens: u64,
-    usage_cache_write_tokens: u64,
+    usage: CursorUsage,
+    usage_handle: CursorUsageHandle,
+    output_token_deltas: u64,
     hosted_web_search_requests: u64,
     hosted_web_fetch_requests: u64,
     pending_hosted_web_searches: Vec<String>,
@@ -383,8 +383,8 @@ struct CursorSseState {
     /// Last `message_delta` usage progress snapshot (Claude Code Out meter).
     last_progress_input: u64,
     last_progress_output: u64,
-    last_progress_cache_read: u64,
-    last_progress_cache_write: u64,
+    last_progress_cache_read: Option<u64>,
+    last_progress_cache_write: Option<u64>,
     last_progress_at: Option<Instant>,
     /// Mid-stream usage `message_delta` is withheld until the first text delta
     /// so Claude Code's thinking OTPS meter can keep counting `thinking_delta`.
@@ -411,11 +411,9 @@ impl Default for CursorSseState {
             next_index: 0,
             thinking_index: -1,
             text_index: -1,
-            usage_input_tokens: 0,
-            usage_output_tokens: 0,
-            usage_output_estimate: 0,
-            usage_cache_read_tokens: 0,
-            usage_cache_write_tokens: 0,
+            usage: CursorUsage::default(),
+            usage_handle: CursorUsageHandle::default(),
+            output_token_deltas: 0,
             hosted_web_search_requests: 0,
             hosted_web_fetch_requests: 0,
             pending_hosted_web_searches: Vec::new(),
@@ -424,8 +422,8 @@ impl Default for CursorSseState {
             completed_hosted_web_fetches: BTreeSet::new(),
             last_progress_input: 0,
             last_progress_output: 0,
-            last_progress_cache_read: 0,
-            last_progress_cache_write: 0,
+            last_progress_cache_read: None,
+            last_progress_cache_write: None,
             last_progress_at: None,
             seen_text_delta: false,
             leading_thinking_artifact: LeadingThinkingArtifactState::Disabled,
@@ -476,9 +474,7 @@ impl<'a> CursorSseFramer<'a> {
         }
         self.state.started = true;
 
-        let input = self.state.usage_input_tokens.max(1);
-        let cache_write = self.state.usage_cache_write_tokens;
-        let cache_read = self.state.usage_cache_read_tokens;
+        let (input, _, cache_read, cache_write) = self.usage_snapshot();
         let data = serde_json::json!({
             "type": "message_start",
             "message": {
@@ -778,21 +774,27 @@ impl<'a> CursorSseFramer<'a> {
             return;
         }
         let approx = (text.len() / 4) as u64;
-        self.state.usage_output_estimate = self.state.usage_output_estimate.saturating_add(approx);
+        self.state.usage.estimated_output_tokens = self
+            .state
+            .usage
+            .estimated_output_tokens
+            .saturating_add(approx);
     }
 
     fn resolved_output_tokens(&self) -> u64 {
-        self.state
-            .usage_output_tokens
-            .max(self.state.usage_output_estimate)
+        self.state.usage.output_tokens.unwrap_or(
+            self.state
+                .output_token_deltas
+                .max(self.state.usage.estimated_output_tokens),
+        )
     }
 
-    fn usage_snapshot(&self) -> (u64, u64, u64, u64) {
+    fn usage_snapshot(&self) -> (u64, u64, Option<u64>, Option<u64>) {
         (
-            self.state.usage_input_tokens.max(1),
+            self.state.usage.messages_counts().0,
             self.resolved_output_tokens(),
-            self.state.usage_cache_read_tokens,
-            self.state.usage_cache_write_tokens,
+            self.state.usage.cache_read_tokens,
+            self.state.usage.cache_write_tokens,
         )
     }
 
@@ -864,36 +866,22 @@ impl<'a> CursorSseFramer<'a> {
 
     pub fn record_usage(
         &mut self,
-        input_tokens: u64,
-        output_tokens: u64,
-        cache_read_tokens: u64,
-        cache_write_tokens: u64,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cache_read_tokens: Option<u64>,
+        cache_write_tokens: Option<u64>,
+        reasoning_tokens: Option<u64>,
     ) {
         if self.state.finalized {
             return;
         }
-        // Legacy path: some callers historically mapped token_delta → Usage with
-        // input/cache zeroed. Treat that as an output-only bump so we never wipe
-        // a prior input/cache snapshot (status bar In:1 Out:N).
-        if input_tokens == 0
-            && cache_read_tokens == 0
-            && cache_write_tokens == 0
-            && output_tokens > 0
-        {
-            self.add_output_tokens(output_tokens);
-            return;
-        }
-        let (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) =
-            normalize_cursor_usage_for_anthropic(
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-            );
-        self.state.usage_input_tokens = input_tokens;
-        self.state.usage_output_tokens = output_tokens;
-        self.state.usage_cache_read_tokens = cache_read_tokens;
-        self.state.usage_cache_write_tokens = cache_write_tokens;
+        self.state.usage.record(
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            reasoning_tokens,
+        );
         // Authoritative Cursor snapshot → push into Anthropic SSE immediately
         // once message_start has been sent (statusline In/Cached/Out).
         self.maybe_emit_usage_progress(true);
@@ -905,7 +893,7 @@ impl<'a> CursorSseFramer<'a> {
         if self.state.finalized || tokens == 0 {
             return;
         }
-        self.state.usage_output_tokens = self.state.usage_output_tokens.saturating_add(tokens);
+        self.state.output_token_deltas = self.state.output_token_deltas.saturating_add(tokens);
         self.maybe_emit_usage_progress(false);
     }
 
@@ -916,12 +904,7 @@ impl<'a> CursorSseFramer<'a> {
         if self.state.finalized || tokens == 0 {
             return;
         }
-        if self.state.usage_input_tokens == 0
-            && self.state.usage_cache_read_tokens == 0
-            && self.state.usage_cache_write_tokens == 0
-        {
-            self.state.usage_input_tokens = tokens;
-        }
+        self.state.usage.estimated_input_tokens = tokens;
     }
 
     pub fn next_content_block_index(&mut self) -> i32 {
@@ -1388,11 +1371,13 @@ impl CursorSseEncoder {
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
+                reasoning_tokens,
             } => framer.record_usage(
                 *input_tokens,
                 *output_tokens,
                 *cache_read_tokens,
                 *cache_write_tokens,
+                *reasoning_tokens,
             ),
             CursorStreamEvent::OutputTokenDelta {
                 tokens,
@@ -1447,13 +1432,20 @@ impl CursorSseEncoder {
 
     pub fn record_usage(
         &mut self,
-        input_tokens: u64,
-        output_tokens: u64,
-        cache_read_tokens: u64,
-        cache_write_tokens: u64,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cache_read_tokens: Option<u64>,
+        cache_write_tokens: Option<u64>,
+        reasoning_tokens: Option<u64>,
     ) {
         self.with_framer(|framer| {
-            framer.record_usage(input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+            framer.record_usage(
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                reasoning_tokens,
+            )
         });
     }
 
@@ -1473,14 +1465,20 @@ impl CursorSseEncoder {
 
     /// Snapshot of uncached input, output, cache-read, and cache-write tokens.
     pub fn current_usage_breakdown(&self) -> (u64, u64, u64, u64) {
-        (
-            self.state.usage_input_tokens,
-            self.state
-                .usage_output_tokens
-                .max(self.state.usage_output_estimate),
-            self.state.usage_cache_read_tokens,
-            self.state.usage_cache_write_tokens,
-        )
+        let (input, output, read, write) = self.usage_observation().messages_counts();
+        (input, output, read.unwrap_or(0), write.unwrap_or(0))
+    }
+
+    pub fn usage_observation(&self) -> CursorUsage {
+        let mut usage = self.state.usage.clone();
+        usage.estimated_output_tokens = usage
+            .estimated_output_tokens
+            .max(self.state.output_token_deltas);
+        usage
+    }
+
+    pub fn usage_handle(&self) -> CursorUsageHandle {
+        self.state.usage_handle.clone()
     }
 
     pub fn emit_tool_pause(&mut self, tool_use_id: &str, tool_name: &str, partial_json: &str) {
@@ -1512,6 +1510,7 @@ impl CursorSseEncoder {
     /// Drain the bytes generated since the previous call while retaining all
     /// lifecycle state for the next upstream event.
     pub fn take_bytes(&mut self) -> Vec<u8> {
+        self.state.usage_handle.set(self.usage_observation());
         std::mem::take(&mut self.output)
     }
 
@@ -1551,8 +1550,7 @@ mod tests {
         framer.seed_estimated_input_tokens(12_000);
         framer.add_output_tokens(2);
         framer.add_output_tokens(3);
-        // Legacy wipe shape must also preserve seeded input.
-        framer.record_usage(0, 7, 0, 0);
+        framer.add_output_tokens(7);
         framer.emit_final_message("end_turn");
 
         let events = parse_sse_events(&String::from_utf8_lossy(&sse));
@@ -1571,10 +1569,11 @@ mod tests {
         encoder.seed_estimated_input_tokens(99);
         encoder.add_output_tokens(5);
         encoder.push_event(&CursorStreamEvent::Usage {
-            input_tokens: 53_037,
-            output_tokens: 573,
-            cache_read_tokens: 25_980,
-            cache_write_tokens: 27_053,
+            input_tokens: Some(53_037),
+            output_tokens: Some(573),
+            cache_read_tokens: Some(25_980),
+            cache_write_tokens: Some(27_053),
+            reasoning_tokens: Some(0),
         });
         encoder.push_event(&CursorStreamEvent::End);
         let events = parse_sse_events(&String::from_utf8_lossy(&encoder.take_bytes()));
@@ -2157,10 +2156,11 @@ mod tests {
         // Usage may arrive before the first content event and must be retained,
         // including the two cache counters.
         encoder.push_event(&CursorStreamEvent::Usage {
-            input_tokens: 31,
-            output_tokens: 9,
-            cache_read_tokens: 7,
-            cache_write_tokens: 5,
+            input_tokens: Some(31),
+            output_tokens: Some(9),
+            cache_read_tokens: Some(7),
+            cache_write_tokens: Some(5),
+            reasoning_tokens: Some(0),
         });
         assert!(encoder.take_bytes().is_empty());
 
@@ -2485,10 +2485,11 @@ mod tests {
                 text: "late text".to_string(),
             },
             CursorStreamEvent::Usage {
-                input_tokens: 100,
-                output_tokens: 100,
-                cache_read_tokens: 100,
-                cache_write_tokens: 100,
+                input_tokens: Some(100),
+                output_tokens: Some(100),
+                cache_read_tokens: Some(100),
+                cache_write_tokens: Some(100),
+                reasoning_tokens: Some(0),
             },
             CursorStreamEvent::NativeTool {
                 tool_use_id: "late_tool".to_string(),
@@ -2504,7 +2505,7 @@ mod tests {
         encoder.finalize();
         encoder.emit_thinking_delta("late direct thinking");
         encoder.emit_text_delta("late direct text");
-        encoder.record_usage(1, 2, 3, 4);
+        encoder.record_usage(Some(1), Some(2), Some(3), Some(4), Some(0));
         encoder.emit_tool_pause("late_direct", "Read", "{}");
         assert!(encoder.take_bytes().is_empty());
     }
@@ -2536,7 +2537,7 @@ mod tests {
         // message_delta with usage.output_tokens as thinking-meter `{type:"end"}`.
         encoder.emit_thinking_delta("abcdefghijklmnop");
         encoder.add_output_tokens(32);
-        encoder.record_usage(12_000, 40, 0, 0);
+        encoder.record_usage(Some(12_000), Some(40), Some(0), Some(0), Some(0));
         std::thread::sleep(USAGE_PROGRESS_MIN_INTERVAL + Duration::from_millis(20));
         encoder.emit_thinking_delta("more thinking text here!!");
 

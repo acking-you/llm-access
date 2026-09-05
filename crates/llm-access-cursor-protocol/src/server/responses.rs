@@ -204,6 +204,10 @@ pub(crate) async fn wrap_anthropic_as_responses_with_functions(
     if !response.status().is_success() {
         return rewrite_classified_error_response(response).await;
     }
+    let cursor_usage = response
+        .extensions()
+        .get::<crate::providers::cursor::usage::CursorUsageHandle>()
+        .cloned();
     let content_type = response
         .headers()
         .get(http::header::CONTENT_TYPE)
@@ -234,11 +238,12 @@ pub(crate) async fn wrap_anthropic_as_responses_with_functions(
         let id = format!("resp_{}", Uuid::new_v4().simple());
         return (
             StatusCode::OK,
-            Json(crate::openai::messages_json_to_responses_with_functions(
+            Json(crate::openai::messages_json_to_responses_with_usage(
                 &value,
                 &id,
                 model,
                 function_names,
+                cursor_usage,
             )),
         )
             .into_response();
@@ -246,8 +251,9 @@ pub(crate) async fn wrap_anthropic_as_responses_with_functions(
     let id = format!("resp_{}", Uuid::new_v4().simple());
     let model = model.to_string();
     let (parts, mut body) = response.into_parts();
-    let mut translator =
-        crate::openai::AnthropicToResponses::new(id, model).with_function_names(function_names);
+    let mut translator = crate::openai::AnthropicToResponses::new(id, model)
+        .with_function_names(function_names)
+        .with_cursor_usage(cursor_usage);
     let mut prelude = Vec::new();
     // Hold HTTP headers so pre-output Cursor policy errors can become JSON 4xx.
     // grok-build treats streamed response.failed as HTTP 500 "our side".

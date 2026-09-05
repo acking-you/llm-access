@@ -22,6 +22,7 @@ pub(crate) mod test_frames;
 pub mod tool_bridge;
 pub(crate) mod tool_catalog;
 pub mod tool_use_xml;
+pub mod usage;
 
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
@@ -49,7 +50,6 @@ use crate::{
         schema::{CountTokensResponse, MessagesRequest},
     },
     logging::create_logger,
-    monitor::{usage_breakdown_from_anthropic_json, usage_breakdown_from_anthropic_sse},
     provider::{CursorCredential, ManagedCursorContext, Provider, RequestContext},
     providers::cursor::{
         auth::{CursorAuth, cursor_account_digest, expired_auth_message},
@@ -81,7 +81,7 @@ use crate::{
         },
         response::{
             AnthropicDecodeOptions, AnthropicJsonAcc, CursorDecodeError, CursorStreamEvent,
-            decode_cursor_upstream, decode_upstream_response_with_allowed,
+            cursor_events_to_message_json, decode_upstream_response_with_allowed,
             estimate_rendered_prompt_tokens,
         },
         tool_bridge::{
@@ -858,9 +858,9 @@ fn tap_session_usage(
             if let Ok(LiveRunEvent::Cursor(CursorStreamEvent::Usage {
                 input_tokens, ..
             })) = &item
-                && *input_tokens > 0
+                && let Some(input_tokens) = input_tokens.filter(|tokens| *tokens > 0)
             {
-                record_session_input_tokens(&session_id, *input_tokens);
+                record_session_input_tokens(&session_id, input_tokens);
             }
             if tx.send(item).await.is_err() {
                 break;
@@ -3746,7 +3746,7 @@ async fn collect_live_events_to_json(
     model: &str,
     estimated_input: u64,
     compaction_mode: bool,
-) -> Result<serde_json::Value, String> {
+) -> Result<(serde_json::Value, usage::CursorUsage), String> {
     let mut acc = AnthropicJsonAcc::new_mode(estimated_input, compaction_mode);
     let mut saw_end = false;
     let mut tool_handoff = false;
@@ -3776,7 +3776,8 @@ async fn collect_live_events_to_json(
     if !saw_end && !tool_handoff {
         return Err("Cursor stream ended without turn_ended".into());
     }
-    Ok(acc.into_message_json(message_id, model))
+    let usage = acc.usage_observation();
+    Ok((acc.into_message_json(message_id, model), usage))
 }
 
 async fn live_json_recording_usage(
@@ -3797,22 +3798,16 @@ async fn live_json_recording_usage(
     )
     .await
     {
-        Ok(json) => {
-            let (input_tokens, cache_read_tokens, cache_write_tokens, output_tokens) = json
-                .get("usage")
-                .map(usage_breakdown_from_anthropic_json)
-                .unwrap_or_default();
-            remember_input_tokens(Some(session_id), input_tokens);
+        Ok((json, usage)) => {
+            remember_input_tokens(Some(session_id), usage.input_tokens);
             if let Some((handle, req_id)) = monitor.as_ref() {
-                handle.usage_updated_with_cache(
-                    req_id,
-                    input_tokens,
-                    cache_read_tokens,
-                    cache_write_tokens,
-                    output_tokens,
-                );
+                handle.cursor_usage_updated(req_id, usage.clone());
             }
-            (StatusCode::OK, Json(json)).into_response()
+            let usage_handle = usage::CursorUsageHandle::default();
+            usage_handle.set(usage);
+            let mut response = (StatusCode::OK, Json(json)).into_response();
+            response.extensions_mut().insert(usage_handle);
+            response
         },
         Err(error) => json_error_from_cursor_message(error),
     }
@@ -5086,125 +5081,66 @@ impl Provider for CursorProvider {
             }
         };
 
-        if want_stream {
-            if bridge_eligible {
-                // The buffered bridge must apply the same downstream tool
-                // allow-list while decoding that the live/SSE paths use.
-                // Without this, a multi-replacement PiEdit is first mapped to
-                // the legacy `MultiEdit` shape; the bridge then cannot resolve
-                // it to Claude Code 2.1+'s single-operation text editor and
-                // silently drops the edit.
-                let allowed = advertised_tool_names(&body);
-                let events =
-                    match decode_upstream_response_with_allowed(&upstream.body, allowed.as_ref()) {
-                        Ok(e) => e,
-                        Err(e) => return map_cursor_decode_error_to_response(&e),
-                    };
-
-                // Anthropic surface must echo the wire id (`claude-fable-5[1m]`),
-                // not the suffix-stripped request model — Claude Code / ccstatusline
-                // derive the 1M window from `[1m]` when the proxy host is not
-                // api.anthropic.com (gB/pL first-party path is off).
-                let sse_bytes = start_cursor_tool_bridge(
+        // Decode once for every buffered surface. Accounting observes the same
+        // first-turn events as the Messages serializer, before any tool pause.
+        let allowed = request_allowed_tools.unwrap_or_default();
+        let events = match decode_upstream_response_with_allowed(&upstream.body, Some(&allowed)) {
+            Ok(events) => events,
+            Err(error) => return map_cursor_decode_error_to_response(&error),
+        };
+        let usage = usage::CursorUsage::from_events(&events, estimated_input);
+        remember_input_tokens(session_id, usage.input_tokens);
+        if let Some(monitor) = ctx.monitor.as_ref() {
+            monitor.cursor_usage_updated(&ctx.req_id, usage.clone());
+        }
+        let usage_handle = usage::CursorUsageHandle::default();
+        usage_handle.set(usage.clone());
+        let mut response = if want_stream {
+            let bytes = if bridge_eligible {
+                start_cursor_tool_bridge(
                     &message_id,
                     &wire_model,
                     &events,
-                    allowed,
-                    Box::new(|| uuid::Uuid::new_v4().to_string().replace('-', "")),
-                );
-                if let Some(monitor) = ctx.monitor.as_ref() {
-                    let (input_tokens, cache_read_tokens, cache_write_tokens, output_tokens) =
-                        usage_breakdown_from_anthropic_sse(&sse_bytes);
-                    remember_input_tokens(session_id, input_tokens);
-                    monitor.stream_progress_with_cache(
-                        &ctx.req_id,
-                        sse_bytes.len() as u64,
-                        count_sse_events(&sse_bytes),
-                        input_tokens,
-                        cache_read_tokens,
-                        cache_write_tokens,
-                        output_tokens,
-                    );
-                } else {
-                    let (input_tokens, _, _, _) = usage_breakdown_from_anthropic_sse(&sse_bytes);
-                    remember_input_tokens(session_id, input_tokens);
-                }
-
-                let headers = [
-                    (http::header::CONTENT_TYPE, "text/event-stream"),
-                    (http::header::CACHE_CONTROL, "no-cache"),
-                    (http::header::CONNECTION, "keep-alive"),
-                ];
-                (headers, sse_bytes).into_response()
+                    Some(allowed),
+                    Box::new(|| uuid::Uuid::new_v4().simple().to_string()),
+                )
             } else {
-                // Legacy/non-bridge responses must honor Claude Code's
-                // advertised tool set too. Native Cursor exec events are
-                // ignored when the request advertises no tools, preventing
-                // synthetic tool_use blocks from leaking into plain chats.
-                let allowed = request_allowed_tools.clone().unwrap_or_default();
-                let sse_bytes = if xai_compact {
-                    sse::frame_cursor_stream_compaction(&upstream, &message_id, &wire_model)
-                } else {
-                    sse::frame_cursor_stream_with_allowed(
-                        &upstream,
-                        &message_id,
-                        &wire_model,
-                        Some(&allowed),
-                    )
-                };
-                if let Some(monitor) = ctx.monitor.as_ref() {
-                    let (input_tokens, cache_read_tokens, cache_write_tokens, output_tokens) =
-                        usage_breakdown_from_anthropic_sse(&sse_bytes);
-                    remember_input_tokens(session_id, input_tokens);
-                    monitor.stream_progress_with_cache(
-                        &ctx.req_id,
-                        sse_bytes.len() as u64,
-                        count_sse_events(&sse_bytes),
-                        input_tokens,
-                        cache_read_tokens,
-                        cache_write_tokens,
-                        output_tokens,
-                    );
-                } else {
-                    let (input_tokens, _, _, _) = usage_breakdown_from_anthropic_sse(&sse_bytes);
-                    remember_input_tokens(session_id, input_tokens);
-                }
-                let headers = [
-                    (http::header::CONTENT_TYPE, "text/event-stream"),
-                    (http::header::CACHE_CONTROL, "no-cache"),
-                    (http::header::CONNECTION, "keep-alive"),
-                ];
-                (headers, sse_bytes).into_response()
+                sse::frame_cursor_events(
+                    &events,
+                    &message_id,
+                    &wire_model,
+                    Some(&allowed),
+                    xai_compact,
+                )
+            };
+            if let Some(monitor) = ctx.monitor.as_ref() {
+                monitor.stream_progress_with_cache(
+                    &ctx.req_id,
+                    bytes.len() as u64,
+                    count_sse_events(&bytes),
+                    usage.uncached_input(),
+                    usage.cache_read_tokens,
+                    usage.cache_write_tokens,
+                    usage.output_tokens,
+                );
             }
+            let headers = [
+                (http::header::CONTENT_TYPE, "text/event-stream"),
+                (http::header::CACHE_CONTROL, "no-cache"),
+                (http::header::CONNECTION, "keep-alive"),
+            ];
+            (headers, bytes).into_response()
         } else {
-            let allowed = request_allowed_tools.clone().unwrap_or_default();
             let options = if xai_compact {
                 AnthropicDecodeOptions::compaction(estimated_input)
             } else {
                 AnthropicDecodeOptions::messages(Some(&allowed), estimated_input)
             };
-            let decoded = decode_cursor_upstream(&upstream, &message_id, &wire_model, options);
-            match decoded {
-                Ok(json) => {
-                    let (input_tokens, cache_read_tokens, cache_write_tokens, output_tokens) = json
-                        .get("usage")
-                        .map(usage_breakdown_from_anthropic_json)
-                        .unwrap_or_default();
-                    remember_input_tokens(session_id, input_tokens);
-                    if let Some(monitor) = ctx.monitor.as_ref() {
-                        monitor.usage_updated_with_cache(
-                            &ctx.req_id,
-                            input_tokens,
-                            cache_read_tokens,
-                            cache_write_tokens,
-                            output_tokens,
-                        );
-                    }
-                    (StatusCode::OK, Json(json)).into_response()
-                },
-                Err(e) => map_cursor_decode_error_to_response(&e),
-            }
-        }
+            Json(cursor_events_to_message_json(&events, &message_id, &wire_model, options))
+                .into_response()
+        };
+        response.extensions_mut().insert(usage_handle);
+        response
     }
 
     async fn handle_count_tokens(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
@@ -8208,7 +8144,7 @@ mod tests {
             .await
             .unwrap();
         drop(tx);
-        let json = collect_live_events_to_json(rx, "msg_live", "claude-fable-5", 3, false)
+        let (json, _) = collect_live_events_to_json(rx, "msg_live", "claude-fable-5", 3, false)
             .await
             .unwrap();
         assert_eq!(json["content"][0]["text"], "hi");

@@ -105,6 +105,7 @@ struct ActiveRequest {
     pub stream_chunks: u64,
     /// Latest input token count.
     pub input_tokens: Option<u64>,
+    pub cursor_usage: Option<crate::providers::cursor::usage::CursorUsage>,
     /// Latest cache-read input token count.
     pub cache_read_tokens: Option<u64>,
     /// Latest cache-write input token count.
@@ -183,6 +184,7 @@ pub struct CompletedRequest {
     pub stream_chunks: u64,
     /// Final input token count.
     pub input_tokens: Option<u64>,
+    pub cursor_usage: Option<crate::providers::cursor::usage::CursorUsage>,
     /// Final cache-read input token count.
     pub cache_read_tokens: Option<u64>,
     /// Final cache-write input token count.
@@ -390,6 +392,7 @@ impl MonitorHandle {
                 streamed_bytes: 0,
                 stream_chunks: 0,
                 input_tokens: None,
+                cursor_usage: None,
                 cache_read_tokens: None,
                 cache_write_tokens: None,
                 output_tokens: None,
@@ -801,6 +804,20 @@ impl MonitorHandle {
         );
     }
 
+    pub fn cursor_usage_updated(
+        &self,
+        request_id: &str,
+        usage: crate::providers::cursor::usage::CursorUsage,
+    ) {
+        self.update_active(request_id, |request| {
+            request.input_tokens = usage.uncached_input();
+            request.output_tokens = usage.output_tokens;
+            request.cache_read_tokens = usage.cache_read_tokens;
+            request.cache_write_tokens = usage.cache_write_tokens;
+            request.cursor_usage = Some(usage);
+        });
+    }
+
     /// Finish a request normally.
     pub fn request_completed(
         &self,
@@ -898,6 +915,7 @@ impl MonitorHandle {
             request.mapped_model = None;
             request.client_type = None;
             request.input_tokens = None;
+            request.cursor_usage = None;
             request.output_tokens = None;
             request.cache_read_tokens = None;
             request.cache_write_tokens = None;
@@ -981,6 +999,7 @@ impl MonitorHandle {
                 streamed_bytes: active.streamed_bytes,
                 stream_chunks: active.stream_chunks,
                 input_tokens: input_tokens.or(active.input_tokens),
+                cursor_usage: active.cursor_usage,
                 cache_read_tokens: active.cache_read_tokens,
                 cache_write_tokens: active.cache_write_tokens,
                 output_tokens: output_tokens.or(active.output_tokens),
@@ -1363,6 +1382,27 @@ mod tests {
                 "missing phase {phase}"
             );
         }
+    }
+
+    #[test]
+    fn cursor_usage_provenance_is_cleared_on_grok_transport_failover() {
+        let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+        monitor.request_started("req", None, EndpointKind::Responses);
+        monitor.provider_selected("req", "cursor", "grok-4.6", None);
+        monitor.cursor_usage_updated("req", crate::providers::cursor::usage::CursorUsage {
+            estimated_input_tokens: 99_999,
+            ..Default::default()
+        });
+        monitor.transport_failover("req", "grok", 429, "quota");
+        monitor.usage_updated_with_cache("req", Some(10), Some(20), None, Some(7));
+        monitor.request_completed("req", 200, None, None);
+        let completed = completions.try_recv().unwrap();
+        assert!(completed.cursor_usage.is_none());
+        assert_eq!(completed.provider.as_deref(), Some("grok"));
+        assert_eq!(
+            (completed.input_tokens, completed.cache_read_tokens, completed.output_tokens),
+            (Some(10), Some(20), Some(7))
+        );
     }
 
     #[test]

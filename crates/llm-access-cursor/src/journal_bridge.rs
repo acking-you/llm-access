@@ -154,15 +154,46 @@ async fn drain_rollup_backlog(
 fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
     let key_id = request.key_id.clone()?;
     let key_name = request.key_name.clone()?;
-    let input = request.input_tokens.unwrap_or(0).min(i64::MAX as u64) as i64;
-    let cache_read = request.cache_read_tokens.unwrap_or(0).min(i64::MAX as u64) as i64;
-    let cache_write = request.cache_write_tokens.unwrap_or(0).min(i64::MAX as u64) as i64;
+    let (input_tokens, cache_read_tokens, cache_write_tokens, output_tokens) =
+        request.cursor_usage.as_ref().map_or(
+            (
+                request.input_tokens,
+                request.cache_read_tokens,
+                request.cache_write_tokens,
+                request.output_tokens,
+            ),
+            |usage| {
+                (
+                    usage.uncached_input(),
+                    usage.cache_read_tokens,
+                    usage.cache_write_tokens,
+                    usage.output_tokens,
+                )
+            },
+        );
+    let input = input_tokens.unwrap_or(0).min(i64::MAX as u64) as i64;
+    let cache_read = cache_read_tokens.unwrap_or(0).min(i64::MAX as u64) as i64;
+    let cache_write = cache_write_tokens.unwrap_or(0).min(i64::MAX as u64) as i64;
     let cached_input = cache_read.saturating_add(cache_write);
-    let output = request.output_tokens.unwrap_or(0).min(i64::MAX as u64) as i64;
-    let usage_missing = request.input_tokens.is_none()
-        && request.cache_read_tokens.is_none()
-        && request.cache_write_tokens.is_none()
-        && request.output_tokens.is_none();
+    let output = output_tokens.unwrap_or(0).min(i64::MAX as u64) as i64;
+    // A known inclusive total is billable even if its cache partition is
+    // missing. Never replace that real total with an estimate or count cache
+    // twice; when the total is absent, only reported buckets can contribute.
+    let billable_input = request
+        .cursor_usage
+        .as_ref()
+        .and_then(|usage| usage.input_tokens)
+        .map(|input| input.min(i64::MAX as u64) as i64)
+        .unwrap_or_else(|| input.saturating_add(cached_input));
+    let usage_missing = request.cursor_usage.as_ref().map_or_else(
+        || {
+            request.input_tokens.is_none()
+                && request.cache_read_tokens.is_none()
+                && request.cache_write_tokens.is_none()
+                && request.output_tokens.is_none()
+        },
+        |usage| !usage.complete(),
+    );
     let status_code = i64::from(request.http_status.unwrap_or(match request.status {
         RequestStatus::Failed => 502,
         RequestStatus::Abandoned => 499,
@@ -207,8 +238,9 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         "stream_chunks": request.stream_chunks,
         "status": request.status.label(),
         "timing_phases_ms": request.request_metadata.phase_ms,
-        "cache_read_tokens": request.cache_read_tokens,
-        "cache_write_tokens": request.cache_write_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "cache_write_tokens": cache_write_tokens,
+        "cursor_usage": request.cursor_usage,
         "response_body_truncated": request.response_body_truncated,
         "responses_adaptation": request.responses_adaptation,
     });
@@ -263,7 +295,7 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         input_uncached_tokens: input,
         input_cached_tokens: cached_input,
         output_tokens: output,
-        billable_tokens: input.saturating_add(cached_input).saturating_add(output),
+        billable_tokens: billable_input.saturating_add(output),
         usage_missing,
         credit_usage_missing: true,
         client_ip,
@@ -299,6 +331,83 @@ mod tests {
     };
 
     use super::{event_from_completed, rollup_batch_for_event};
+
+    #[test]
+    fn cursor_estimates_are_not_billed_or_marked_reported() {
+        let mut request = completed_request();
+        // Even a stale presentation counter must not override provenance.
+        request.input_tokens = Some(37_153);
+        request.output_tokens = Some(478);
+        request.cursor_usage =
+            Some(llm_access_cursor_protocol::providers::cursor::usage::CursorUsage {
+                estimated_input_tokens: 37_153,
+                estimated_output_tokens: 478,
+                ..Default::default()
+            });
+        let event = event_from_completed(&request).expect("shared usage event");
+        assert!(event.usage_missing);
+        assert_eq!(event.billable_tokens, 0);
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("routing diagnostics"),
+        )
+        .expect("valid diagnostics JSON");
+        assert_eq!(diagnostics["cursor_usage"]["estimated_input_tokens"], 37_153);
+        assert!(diagnostics["cache_read_tokens"].is_null());
+        request
+            .cursor_usage
+            .as_mut()
+            .expect("Cursor usage observation")
+            .record(Some(0), Some(0), Some(0), Some(0), Some(0));
+        assert!(
+            !event_from_completed(&request)
+                .expect("zero usage event")
+                .usage_missing,
+            "reported zero is a complete observation"
+        );
+        assert_eq!(
+            event_from_completed(&request)
+                .expect("zero usage event")
+                .billable_tokens,
+            0
+        );
+    }
+
+    #[test]
+    fn partial_cursor_usage_preserves_known_total_without_fabricating_cache() {
+        let mut request = completed_request();
+        request.cursor_usage =
+            Some(llm_access_cursor_protocol::providers::cursor::usage::CursorUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(7),
+                estimated_input_tokens: 999_999,
+                ..Default::default()
+            });
+        let event = event_from_completed(&request).expect("partial usage event");
+        assert!(event.usage_missing);
+        assert_eq!(event.billable_tokens, 107);
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("routing diagnostics"),
+        )
+        .expect("valid diagnostics JSON");
+        assert!(diagnostics["cache_read_tokens"].is_null());
+        request
+            .cursor_usage
+            .as_mut()
+            .expect("Cursor usage observation")
+            .record(None, None, Some(80), Some(15), Some(0));
+        let event = event_from_completed(&request).expect("complete usage event");
+        assert!(!event.usage_missing);
+        assert_eq!(
+            (event.input_uncached_tokens, event.input_cached_tokens, event.billable_tokens),
+            (5, 95, 107)
+        );
+    }
 
     #[test]
     fn completion_keeps_shared_route_identity() {
@@ -341,6 +450,7 @@ mod tests {
             streamed_bytes: 512,
             stream_chunks: 4,
             input_tokens: Some(12),
+            cursor_usage: None,
             cache_read_tokens: Some(6),
             cache_write_tokens: Some(2),
             output_tokens: Some(8),
@@ -463,6 +573,7 @@ mod tests {
             streamed_bytes: 0,
             stream_chunks: 0,
             input_tokens: None,
+            cursor_usage: None,
             cache_read_tokens: None,
             cache_write_tokens: None,
             output_tokens: None,
