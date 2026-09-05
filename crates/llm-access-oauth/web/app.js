@@ -1,7 +1,21 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
-const state = { sessions: [], errors: [], consoleUrl: "", login: null, poll: null, loading: false };
+const state = { sessions: [], errors: [], consoleUrl: "", login: null, poll: null, loading: false, lastSync: null, syncFailed: false };
 const names = { codex: "Codex", cursor: "Cursor", grok: "Grok" };
+const availabilityNames = { available: "可用", unavailable: "不可用", disabled: "已停用", unknown: "待确认" };
+const availabilityReasons = {
+  account_active: "llm-access 账号当前可用", account_disabled: "llm-access 已停用此账号", account_unavailable: "llm-access 标记账号不可用",
+  credentials_rejected: "llm-access 确认凭据失效", credentials_missing: "缺少登录凭据", credentials_expired: "凭据已过期且未启用刷新",
+  account_refresh_error: "llm-access 记录了刷新异常", account_check_error: "llm-access 最近检测失败", account_state_unknown: "llm-access 尚未提供已知状态",
+  account_missing: "未读取到绑定账号", refresh_pending: "凭据已过期，等待刷新结果", signed_out: "OAuth 已登出",
+  oauth_check_succeeded: "最近一次 OAuth 检测成功", oauth_check_error: "最近一次 OAuth 检测失败", not_checked: "尚无可用性检测结果",
+  sync_failed: "状态同步失败，当前可用性待确认", state_missing: "管理接口尚未提供可用性状态",
+};
+function availability(session) {
+  if (state.syncFailed) return { state: "unknown", reason: "sync_failed" };
+  const value = session.metadata.availability;
+  return value && Object.hasOwn(availabilityNames, value.state) ? value : { state: "unknown", reason: "state_missing" };
+}
 function node(tag, attrs = {}, ...children) {
   const result = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
@@ -56,20 +70,25 @@ function accountLink(session, previous = false) {
 }
 function render() {
   const all = state.sessions;
-  $("stats").replaceChildren(...[["已加载", all.length], ["已绑定", all.filter((s) => s.binding).length], ["未绑定", all.filter((s) => !s.binding && s.status === "active").length], ["已登出", all.filter((s) => s.status === "signed_out").length]].map(([label, count]) => node("div", { className: "stat" }, node("strong", {}, count), node("span", {}, label))));
+  $("stats").replaceChildren(...[["已加载", all.length], ["可用", all.filter((s) => availability(s).state === "available").length], ["当前不可用", all.filter((s) => ["unavailable", "disabled"].includes(availability(s).state)).length], ["未绑定", all.filter((s) => !s.binding && s.status === "active").length], ["已登出", all.filter((s) => s.status === "signed_out").length]].map(([label, count]) => node("div", { className: "stat" }, node("strong", {}, count), node("span", {}, label))));
+  $("sync-state").textContent = state.syncFailed ? `状态同步失败 · 上次同步 ${date(state.lastSync)}` : state.lastSync ? `已同步 llm-access：${date(state.lastSync)} · 每 15 秒自动更新` : "正在读取 llm-access 状态…";
   const search = $("search").value.trim().toLowerCase(), filter = $("binding").value;
   const rows = all.filter((s) => (!$("provider").value || s.provider === $("provider").value)
+    && (!$("availability").value || availability(s).state === $("availability").value)
     && (!filter || (filter === "bound" ? !!s.binding : filter === "signed_out" ? s.status === "signed_out" : !s.binding && s.status === "active"))
     && [s.id, s.metadata.email, s.metadata.subject, s.binding?.account_name, s.last_account_name].filter(Boolean).join(" ").toLowerCase().includes(search));
   $("sessions").replaceChildren(...rows.map((session) => {
-    const m = session.metadata, off = session.status === "signed_out", missing = !m.has_access_token;
+    const m = session.metadata, off = session.status === "signed_out", missing = !m.has_access_token, usable = availability(session);
     const expired = m.expires_at_ms != null && m.expires_at_ms <= Date.now();
-    const label = off ? "已登出" : missing ? "凭据缺失" : expired ? "待刷新凭据" : "已登录";
+    const label = off ? "已登出" : missing ? "凭据缺失" : expired ? "访问凭据已过期" : "已登录";
     const binding = session.binding ? node("div", {}, accountLink(session), node("div", { className: "muted" }, `账号状态：${m.account_status || "未知"}`))
       : node("div", {}, node("span", { className: "status off" }, "未绑定账号"), session.last_account_name ? accountLink(session, true) : node("div", { className: "muted" }, "可替换同提供商账号的 OAuth"));
-    const status = node("div", {}, node("span", { className: `status ${off ? "off" : expired || missing ? "warn" : ""}` }, label),
+    const status = node("div", {}, node("span", { className: `status ${usable.state === "unavailable" ? "bad" : usable.state === "disabled" ? "off" : usable.state === "unknown" ? "warn" : ""}`, "data-availability": usable.state }, availabilityNames[usable.state]),
+      node("div", { className: "muted" }, availabilityReasons[usable.reason] || "查看账号详情了解当前状态"),
+      usable.updated_at_ms ? node("div", { className: "muted" }, `状态更新 ${date(usable.updated_at_ms)}`) : null,
+      node("div", { className: "muted" }, `登录状态：${label}`),
       node("div", { className: "muted" }, off ? (session.binding ? "账号记录保留" : "登录记录保留") : `到期 ${m.expires_at_ms ? date(m.expires_at_ms) : "未提供"}`),
-      node("div", { className: "muted" }, off ? ({ revoked: "上游已确认撤销", local_only: "管理凭据已清除", failed: "上游撤销失败", pending: "上游撤销待确认" }[session.revocation] || "") : (m.has_refresh_token ? "支持凭据刷新" : "无 refresh token")));
+      node("div", { className: "muted" }, off ? ({ revoked: "上游已确认撤销", local_only: "管理凭据已清除", failed: "上游撤销失败", pending: "上游撤销待确认" }[session.revocation] || "") : (m.has_refresh_token ? "含刷新凭据" : "无刷新凭据")));
     const actions = node("div", { className: "actions" });
     if (session.binding || (!off && !missing)) actions.append(node("button", { onclick: () => replaceDialog(session) }, "替换 OAuth"));
     if (!off) actions.append(node("button", { className: "link-button", onclick: () => logoutDialog(session) }, "登出"));
@@ -83,10 +102,12 @@ async function load() {
   if (state.loading) return;
   state.loading = true; $("reload").disabled = true; render();
   try {
+    const recovering = state.syncFailed || state.errors.length > 0;
     const response = await api("/api/sessions");
-    state.sessions = response.sessions; state.errors = response.errors; state.consoleUrl = response.console_url;
+    state.sessions = response.sessions; state.errors = response.errors; state.consoleUrl = response.console_url; state.lastSync = Date.now(); state.syncFailed = false;
     if (state.errors.length) notice(state.errors.map((e) => `${e.provider}：${e.error}`).join("；"), "error");
-  } catch (error) { notice(error.message, "error"); }
+    else if (recovering) notice("");
+  } catch (error) { state.syncFailed = true; notice(error.message, "error"); }
   finally { state.loading = false; $("reload").disabled = false; render(); }
 }
 async function observe(session, button) {
@@ -175,7 +196,10 @@ async function pollLogin(id) { try { await updateLogin(await api(`/api/login/${i
 $("dialog").addEventListener("cancel", (event) => { if (state.login) event.preventDefault(); });
 $("new-login").addEventListener("click", newLoginDialog);
 $("reload").addEventListener("click", () => { notice(""); load(); });
-for (const name of ["search", "provider", "binding"]) $(name).addEventListener(name === "search" ? "input" : "change", render);
+for (const name of ["search", "provider", "binding", "availability"]) $(name).addEventListener(name === "search" ? "input" : "change", render);
+function syncWhenVisible() { if (!document.hidden && !$("dialog").open) void load(); }
+setInterval(syncWhenVisible, 15_000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) syncWhenVisible(); });
 $("search").value = new URLSearchParams(location.search).get("account") || "";
 (async () => {
   try {

@@ -17,6 +17,7 @@ use llm_access_store::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod availability;
 /// Provider login metadata and public client registrations.
 pub mod provider;
 
@@ -204,11 +205,11 @@ async fn list(State(state): State<AdminState>, headers: HeaderMap) -> ApiResult 
                 }
             }
         }
-        if let Some(account) = session
+        let account = session
             .binding
             .as_ref()
-            .and_then(|binding| accounts.get(&binding.account_name))
-        {
+            .and_then(|binding| accounts.get(&binding.account_name));
+        if let Some(account) = account {
             session.metadata["account_status"] = account["status"].clone();
             let stamp = account["last_usage_success_at"]
                 .as_i64()
@@ -232,6 +233,7 @@ async fn list(State(state): State<AdminState>, headers: HeaderMap) -> ApiResult 
                 }
             }
         }
+        session.metadata["availability"] = availability::view(&session, account, now_ms());
         sessions.push(session);
     }
     Ok(Json(json!({"sessions": sessions, "generated_at_ms": now_ms()})))

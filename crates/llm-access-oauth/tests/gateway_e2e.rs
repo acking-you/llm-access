@@ -8,7 +8,9 @@ use axum::{
     http::{Method, Request},
 };
 use llm_access::oauth::{OAuthAdminPlane, router};
-use llm_access_core::store::{AdminCursorAccountStore, CursorUpstream, NewAdminCursorAccount};
+use llm_access_core::store::{
+    AdminCursorAccountPatch, AdminCursorAccountStore, CursorUpstream, NewAdminCursorAccount,
+};
 use llm_access_oauth::server::{GatewayClient, ServerConfig, application};
 use llm_access_store::postgres::PostgresControlRepository;
 use serde_json::{Value, json};
@@ -140,6 +142,52 @@ async fn standalone_manager_lists_replaces_and_logs_out_via_the_real_gateway_api
             .iter()
             .any(|s| s["id"] == new_id && s["binding"].is_null())
     );
+    assert_eq!(
+        sessions
+            .iter()
+            .find(|s| s["id"] == old)
+            .expect("bound OAuth")["metadata"]["availability"]["state"],
+        "available"
+    );
+    assert_eq!(
+        sessions
+            .iter()
+            .find(|s| s["id"] == new_id)
+            .expect("unbound OAuth")["metadata"]["availability"]["state"],
+        "unknown"
+    );
+    // Existing llm-access account updates become visible through GET alone;
+    // the manager neither changes the OAuth login nor runs a provider probe.
+    for (status, error, snapshot_error, expected) in [
+        ("unavailable", None, None, "unavailable"),
+        ("disabled", None, None, "disabled"),
+        ("active", Some("runtime secret-refresh"), None, "unknown"),
+        ("active", None, Some("snapshot secret-refresh"), "unknown"),
+        ("active", None, None, "available"),
+    ] {
+        repo.patch_admin_cursor_account(&name, AdminCursorAccountPatch {
+            status: Some(status.into()),
+            last_error: Some(error.map(str::to_owned)),
+            upstream_snapshot_error: Some(snapshot_error.map(str::to_owned)),
+            updated_at_ms: 40,
+            ..Default::default()
+        })
+        .await
+        .expect("llm-access updates account state")
+        .expect("account exists");
+        let (status, inventory, _) =
+            call(&app, Method::GET, "/api/sessions", Some(&cookie), json!({})).await;
+        assert_eq!(status, 200);
+        let observed = inventory["sessions"]
+            .as_array()
+            .expect("inventory")
+            .iter()
+            .find(|s| s["id"] == old)
+            .expect("same OAuth ID");
+        assert_eq!(observed["metadata"]["availability"]["state"], expected);
+        assert_eq!(observed["metadata"]["availability"]["updated_at_ms"], 40);
+        assert_eq!(observed["status"], "active", "login and availability are separate");
+    }
     let (status, _, _) = call(
         &app,
         Method::POST,
