@@ -171,6 +171,27 @@ impl CursorDispatchCache {
         Ok(self.stats())
     }
 
+    /// Publish a committed OAuth change. If its reload fails, erase that
+    /// account's cached credential so subsequent requests cannot use the old
+    /// login. The serialized normal refresh restores the account on recovery.
+    pub async fn refresh_after_oauth_change(
+        &self,
+        account_name: &str,
+    ) -> anyhow::Result<CursorDispatchSnapshotStats> {
+        let _refresh_guard = self.refresh_lock.lock().await;
+        match self.source.load().await {
+            Ok(replacement) => {
+                self.snapshot.store(Arc::new(replacement));
+                self.generation.fetch_add(1, Ordering::Relaxed);
+                Ok(self.stats())
+            },
+            Err(error) => {
+                self.replace_account_auth_json(account_name, "{}");
+                Err(error)
+            },
+        }
+    }
+
     /// Authenticate against the local key snapshot.
     pub fn authenticate(
         &self,

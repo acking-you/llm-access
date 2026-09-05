@@ -1,0 +1,274 @@
+//! Full HTTP boundary against a disposable Postgres control plane.
+
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Method, Request},
+};
+use llm_access::oauth::{OAuthAdminPlane, router};
+use llm_access_core::store::{
+    AdminCursorAccountPatch, AdminCursorAccountStore, CursorUpstream, NewAdminCursorAccount,
+};
+use llm_access_oauth::server::{GatewayClient, ServerConfig, application};
+use llm_access_store::postgres::PostgresControlRepository;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+async fn call(
+    app: &Router,
+    method: Method,
+    path: &str,
+    cookie: Option<&str>,
+    body: Value,
+) -> (u16, Value, Option<String>) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "127.0.0.1:19194")
+        .header("origin", "http://127.0.0.1:19194")
+        .header("x-oauth-ui", "1")
+        .header("content-type", "application/json");
+    if let Some(cookie) = cookie {
+        request = request.header("cookie", cookie);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).expect("request"))
+        .await
+        .expect("response");
+    let status = response.status().as_u16();
+    let cookie = response
+        .headers()
+        .get("set-cookie")
+        .map(|v| v.to_str().expect("cookie").to_owned());
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    assert!(
+        !String::from_utf8_lossy(&bytes).contains("secret-refresh"),
+        "credential reached the browser"
+    );
+    (status, serde_json::from_slice(&bytes).expect("JSON"), cookie)
+}
+
+#[tokio::test]
+async fn standalone_manager_lists_replaces_and_logs_out_via_the_real_gateway_api() {
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        eprintln!("skipping gateway E2E: TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let repo = Arc::new(
+        PostgresControlRepository::connect(&url, None)
+            .await
+            .expect("isolated control database"),
+    );
+    let name = format!("oauth-http-test-{}", uuid::Uuid::new_v4());
+    repo.create_admin_cursor_account(NewAdminCursorAccount {
+        name: name.clone(),
+        upstream_provider: CursorUpstream::Grok,
+        label: Some("preserved label".into()),
+        email: Some("old@example.test".into()),
+        user_id: Some("old-user".into()),
+        source: "oauth-test".into(),
+        auth_json: json!({"access_token":"old-access", "refresh_token":"old-secret-refresh"})
+            .to_string(),
+        request_max_concurrency: Some(3),
+        request_min_start_interval_ms: Some(100),
+        request_rpm_limit: 17,
+        proxy_mode: "none".into(),
+        proxy_config_id: None,
+        created_at_ms: 1,
+    })
+    .await
+    .expect("seed account");
+    let old = repo
+        .oauth_account_binding(&name, false)
+        .await
+        .expect("lookup")
+        .expect("registered")
+        .id;
+    let gateway = router(repo.clone(), OAuthAdminPlane::Codex)
+        .merge(router(repo.clone(), OAuthAdminPlane::Cursor));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("gateway listener");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    let task = tokio::spawn(async move {
+        axum::serve(listener, gateway)
+            .await
+            .expect("gateway server");
+    });
+    let (app, launch) = application(
+        ServerConfig::new(
+            "127.0.0.1:19194".parse().expect("bind"),
+            None,
+            "http://127.0.0.1:19191".into(),
+        )
+        .expect("config"),
+        GatewayClient::new(&base, &base, None).expect("client"),
+    )
+    .expect("application");
+    let key = url::Url::parse(&launch)
+        .expect("launch URL")
+        .fragment()
+        .expect("fragment")
+        .strip_prefix("key=")
+        .expect("prefix")
+        .to_owned();
+    let (status, _, cookie) =
+        call(&app, Method::POST, "/api/session", None, json!({"key":key})).await;
+    assert_eq!(status, 200);
+    let cookie = cookie.expect("authenticated UI cookie");
+    // A completed provider exchange is written only by the server-side client.
+    let new_id = uuid::Uuid::new_v4().to_string();
+    let response = reqwest::Client::builder().no_proxy().build().expect("client")
+        .post(format!("{base}/admin/cursor-gateway/oauth/sessions"))
+        .json(&json!({"id":new_id, "provider":"grok", "auth_json":{"access_token":"new-access", "refresh_token":"new-secret-refresh"}}))
+        .send().await.expect("completed login");
+    assert_eq!(response.status().as_u16(), 200);
+    let (_, inventory, _) =
+        call(&app, Method::GET, "/api/sessions", Some(&cookie), json!({})).await;
+    assert_eq!(inventory["errors"], json!([]));
+    let sessions = inventory["sessions"].as_array().expect("sessions");
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s["id"] == old && s["binding"]["account_name"] == name)
+    );
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s["id"] == new_id && s["binding"].is_null())
+    );
+    assert_eq!(
+        sessions
+            .iter()
+            .find(|s| s["id"] == old)
+            .expect("bound OAuth")["metadata"]["availability"]["state"],
+        "available"
+    );
+    assert_eq!(
+        sessions
+            .iter()
+            .find(|s| s["id"] == new_id)
+            .expect("unbound OAuth")["metadata"]["availability"]["state"],
+        "unknown"
+    );
+    // Existing llm-access account updates become visible through GET alone;
+    // the manager neither changes the OAuth login nor runs a provider probe.
+    for (status, error, snapshot_error, expected) in [
+        ("unavailable", None, None, "unavailable"),
+        ("disabled", None, None, "disabled"),
+        ("active", Some("runtime secret-refresh"), None, "unknown"),
+        ("active", None, Some("snapshot secret-refresh"), "unknown"),
+        ("active", None, None, "available"),
+    ] {
+        repo.patch_admin_cursor_account(&name, AdminCursorAccountPatch {
+            status: Some(status.into()),
+            last_error: Some(error.map(str::to_owned)),
+            upstream_snapshot_error: Some(snapshot_error.map(str::to_owned)),
+            updated_at_ms: 40,
+            ..Default::default()
+        })
+        .await
+        .expect("llm-access updates account state")
+        .expect("account exists");
+        let (status, inventory, _) =
+            call(&app, Method::GET, "/api/sessions", Some(&cookie), json!({})).await;
+        assert_eq!(status, 200);
+        let observed = inventory["sessions"]
+            .as_array()
+            .expect("inventory")
+            .iter()
+            .find(|s| s["id"] == old)
+            .expect("same OAuth ID");
+        assert_eq!(observed["metadata"]["availability"]["state"], expected);
+        assert_eq!(observed["metadata"]["availability"]["updated_at_ms"], 40);
+        assert_eq!(observed["status"], "active", "login and availability are separate");
+    }
+    let (status, _, _) = call(
+        &app,
+        Method::POST,
+        &format!("/api/sessions/{old}/replace"),
+        Some(&cookie),
+        json!({"provider":"grok", "new_oauth_id":new_id}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let account = repo
+        .get_admin_cursor_account(&name)
+        .await
+        .expect("account")
+        .expect("present");
+    assert_eq!(account.label.as_deref(), Some("preserved label"));
+    assert_eq!(account.request_rpm_limit, 17);
+    assert_eq!(account.request_max_concurrency, Some(3));
+    assert!(
+        repo.oauth_credential(&old)
+            .await
+            .expect("old login")
+            .session
+            .binding
+            .is_none()
+    );
+    let (status, outcome, _) = call(
+        &app,
+        Method::POST,
+        &format!("/api/sessions/{new_id}/logout"),
+        Some(&cookie),
+        json!({"provider":"grok"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(outcome["revocation"], "local_only");
+    let account = repo
+        .get_admin_cursor_account(&name)
+        .await
+        .expect("account")
+        .expect("preserved");
+    assert_eq!(account.status, "disabled");
+    let current = repo
+        .oauth_credential(&new_id)
+        .await
+        .expect("signed-out login");
+    assert_eq!(current.auth_json, "{}");
+    assert_eq!(
+        current
+            .session
+            .binding
+            .expect("binding retained")
+            .account_name,
+        name
+    );
+    let (status, _, _) = call(
+        &app,
+        Method::POST,
+        &format!("/api/sessions/{new_id}/replace"),
+        Some(&cookie),
+        json!({"provider":"grok", "new_oauth_id":old}),
+    )
+    .await;
+    assert_eq!(status, 200, "a displaced unbound login can be switched back");
+    assert_eq!(
+        repo.get_admin_cursor_account(&name)
+            .await
+            .expect("account")
+            .expect("reactivated")
+            .status,
+        "active"
+    );
+    call(
+        &app,
+        Method::POST,
+        &format!("/api/sessions/{old}/logout"),
+        Some(&cookie),
+        json!({"provider":"grok"}),
+    )
+    .await;
+    repo.delete_admin_cursor_account(&name)
+        .await
+        .expect("delete test account");
+    task.abort();
+}

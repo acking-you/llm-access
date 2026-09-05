@@ -1,4 +1,4 @@
-import { Activity, Bot, RefreshCw, RotateCcw, Save, ScanSearch, ShieldCheck } from "lucide-react";
+import { Activity, Bot, ExternalLink, RefreshCw, RotateCcw, Save, ScanSearch, ShieldCheck } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { gatewayApi, providerAdminRoot, type InventoryProvider } from "./gateway-api";
 import type { JsonObject, JsonValue } from "./model";
@@ -470,6 +470,21 @@ export function AccountEditor(props: AccountEditorProps) {
   const [usage, setUsage] = useState<JsonObject>({});
   const [usageLoading, setUsageLoading] = useState(true);
   const [usageError, setUsageError] = useState<string | null>(null);
+  const [oauth, setOAuth] = useState<JsonObject | null>(null);
+  const [oauthLoading, setOAuthLoading] = useState(true);
+  const [oauthError, setOAuthError] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    setOAuth(null);
+    setOAuthError(null);
+    setOAuthLoading(true);
+    if (props.provider === "kiro") return;
+    void gatewayApi.request<JsonObject>(`/admin/${providerAdminRoot(props.provider)}-gateway/oauth/bindings/${encodeURIComponent(accountName)}`)
+      .then((response) => { if (!cancelled) setOAuth(isObject(response.session) ? response.session : null); })
+      .catch(() => { if (!cancelled) setOAuthError("OAuth 管理接口暂不可用"); })
+      .finally(() => { if (!cancelled) setOAuthLoading(false); });
+    return () => { cancelled = true; };
+  }, [props.provider, accountName, props.account]);
 
   useEffect(() => {
     setCurrent(props.account);
@@ -575,6 +590,21 @@ export function AccountEditor(props: AccountEditorProps) {
   return (
     <div className="console-account-editor">
       <AccountIdentity provider={props.provider} account={current} />
+      {props.provider !== "kiro" ? (
+        <section className="console-account-section">
+          <div className="console-section-head">
+            <h3>OAuth 登录</h3>
+            <a className="ghost" href={`${(import.meta.env.VITE_LLM_OAUTH_URL || "http://127.0.0.1:19194").replace(/\/$/, "")}/?account=${encodeURIComponent(accountName)}`} target="_blank" rel="noreferrer"><ExternalLink size={14} />打开 OAuth 管理</a>
+          </div>
+          {oauthError ? <InlineNotice tone="warning">{oauthError}</InlineNotice> : oauth ? (
+            <KeyValueGrid items={[
+              { label: "OAuth ID", value: text(oauth.id) },
+              { label: "绑定状态", value: text(oauth.status) === "signed_out" ? "已绑定 · 已登出" : "已绑定" },
+              { label: "提供商", value: text(oauth.provider) },
+            ]} />
+          ) : <p className="muted">{oauthLoading ? "正在读取 OAuth 绑定关系…" : "此账号尚无 OAuth 登记。"}</p>}
+        </section>
+      ) : null}
       {props.provider === "cursor" ? <CursorUpstreamSection account={current} /> : null}
       <AccountUsageSection provider={props.provider} usage={usage} loading={usageLoading} error={usageError} onRefresh={() => void loadUsage()} />
 

@@ -1,0 +1,30 @@
+[package]
+name = "llm-access-oauth"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+base64 = "0.22"
+clap = { workspace = true, features = ["env"] }
+llm-access-core = { path = "../llm-access-core" }
+llm-access-cursor-protocol = { path = "../llm-access-cursor-protocol" }
+rand = "0.9"
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = "2.5"
+uuid = { version = "1.24", features = ["v4"] }
+
+[dev-dependencies]
+llm-access = { path = "../llm-access" }
+llm-access-store = { path = "../llm-access-store" }
+tower = { version = "0.5", features = ["util"] }

@@ -59,6 +59,7 @@ mod keys;
 mod kiro_account;
 mod kiro_model;
 mod moderation;
+mod oauth;
 mod proxy;
 mod proxy_support;
 mod public;
@@ -1024,7 +1025,7 @@ mod tests {
         );
     }
 
-    async fn test_db_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    pub(super) async fn test_db_guard() -> tokio::sync::MutexGuard<'static, ()> {
         TEST_DB_LOCK
             .get_or_init(|| tokio::sync::Mutex::new(()))
             .lock()
@@ -1042,7 +1043,7 @@ mod tests {
         initialized.insert(test_db_initialization_key(database_url))
     }
 
-    async fn ensure_test_db_schema(database_url: &str) -> anyhow::Result<()> {
+    pub(super) async fn ensure_test_db_schema(database_url: &str) -> anyhow::Result<()> {
         let initialized =
             TEST_DB_INITIALIZED.get_or_init(|| tokio::sync::Mutex::new(HashSet::new()));
         let mut initialized = initialized.lock().await;

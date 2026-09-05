@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const REFRESH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
-const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+use llm_access_core::store::CODEX_OAUTH_CLIENT_ID as CODEX_CLIENT_ID;
 
 #[derive(Debug, Clone)]
 pub(crate) struct CodexCallContext {
@@ -114,6 +114,7 @@ pub(crate) async fn ensure_context_for_route(
     store
         .save_codex_auth_update(ProviderCodexAuthUpdate {
             account_name: latest_route.account_name.clone(),
+            expected_auth_json: latest_route.auth_json.clone(),
             auth_json,
             account_id: next_parts.account_id.clone(),
             status: KEY_STATUS_ACTIVE.to_string(),
@@ -133,6 +134,7 @@ pub(crate) async fn refresh_auth_json_for_route(
     let next_parts = parse_auth_parts(&auth_json)?;
     Ok(ProviderCodexAuthUpdate {
         account_name: route.account_name.clone(),
+        expected_auth_json: route.auth_json.clone(),
         auth_json,
         account_id: next_parts.account_id,
         status: KEY_STATUS_ACTIVE.to_string(),
@@ -289,6 +291,7 @@ async fn persist_codex_route_error(
     if let Err(update_err) = store
         .save_codex_auth_update(ProviderCodexAuthUpdate {
             account_name: route.account_name.clone(),
+            expected_auth_json: route.auth_json.clone(),
             auth_json: route.auth_json.clone(),
             account_id,
             status: status.to_string(),
@@ -387,13 +390,20 @@ async fn refresh_auth(
     route: &ProviderCodexRoute,
     current: &CodexAuthParts,
 ) -> anyhow::Result<RefreshResponse> {
+    refresh_auth_for_proxy(route.proxy.as_ref(), current).await
+}
+
+async fn refresh_auth_for_proxy(
+    proxy: Option<&ProviderProxyConfig>,
+    current: &CodexAuthParts,
+) -> anyhow::Result<RefreshResponse> {
     let refresh_token = current
         .refresh_token
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| anyhow!("no codex refresh_token available"))?;
-    let response = provider_client(route.proxy.as_ref())?
+    let response = provider_client(proxy)?
         .post(REFRESH_TOKEN_URL)
         .header("Content-Type", "application/json")
         .json(&RefreshRequest {
@@ -413,6 +423,19 @@ async fn refresh_auth(
         .json()
         .await
         .context("parse codex refresh response")
+}
+
+pub(crate) fn oauth_context(auth_json: &str) -> anyhow::Result<CodexCallContext> {
+    Ok(parse_auth_parts(auth_json)?.into_context())
+}
+
+pub(crate) async fn refresh_oauth_json(
+    auth_json: &str,
+    proxy: Option<&ProviderProxyConfig>,
+) -> anyhow::Result<String> {
+    let current = parse_auth_parts_allow_missing_access(auth_json)?;
+    let refreshed = refresh_auth_for_proxy(proxy, &current).await?;
+    refreshed_auth_json(auth_json, &current, &refreshed)
 }
 
 fn refreshed_auth_json(

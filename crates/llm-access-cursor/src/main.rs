@@ -146,7 +146,8 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         protocol = "cursor-agent-run",
         "llm-access Cursor/Grok data plane listening"
     );
-    axum::serve(listener, llm_access_cursor::router(state))
+    let oauth = llm_access::oauth::router(repository, llm_access::oauth::OAuthAdminPlane::Cursor);
+    axum::serve(listener, llm_access_cursor::http::router_with_admin(state, oauth))
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("serve llm-access-cursor")

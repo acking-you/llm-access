@@ -419,6 +419,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "moderation_review_confirmation",
         sql: include_str!("../migrations/postgres/0079_moderation_review_confirmation.sql"),
     },
+    SqlMigration {
+        version: 80,
+        name: "oauth_sessions",
+        sql: include_str!("../migrations/postgres/0080_oauth_sessions.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

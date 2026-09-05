@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OAuth 管理 · llm-access</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body>
+  <main>
+    <header><div><div class="eyebrow">LLM ACCESS</div><h1>OAuth 管理</h1><p>登录身份、当前可用性、剩余额度与账号绑定，一处查看。</p></div><button id="new-login" class="primary">＋ 登录新的 OAuth</button></header>
+    <div id="notice" role="status" aria-live="polite"></div>
+    <section id="stats" aria-label="OAuth 概览"></section>
+    <p id="sync-state" class="sync-state"></p>
+    <section class="inventory" aria-label="OAuth 列表">
+      <div class="toolbar"><input id="search" type="search" placeholder="搜索邮箱、账号或 OAuth ID" aria-label="搜索 OAuth"><select id="provider" aria-label="筛选提供商"><option value="">全部提供商</option><option value="codex">Codex</option><option value="cursor">Cursor</option><option value="grok">Grok</option></select><select id="binding" aria-label="筛选绑定状态"><option value="">全部绑定状态</option><option value="bound">已绑定</option><option value="unbound">未绑定</option><option value="signed_out">已登出</option></select><select id="availability" aria-label="筛选可用性"><option value="">全部可用状态</option><option value="available">可用</option><option value="unavailable">不可用</option><option value="disabled">已停用</option><option value="unknown">待确认</option></select><button id="reload" class="secondary">刷新视图</button></div>
+      <div class="table-wrap"><table><thead><tr><th>登录身份</th><th>额度 / 订阅</th><th>llm-access 账号</th><th>可用性 / 登录状态</th><th><span class="sr-only">操作</span></th></tr></thead><tbody id="sessions"></tbody></table></div>
+      <div id="empty" class="empty" hidden></div>
+    </section>
+    <footer>可用性依据 llm-access 最近记录，额度检测时间单独显示。OAuth ID 标识一份登录；账号名称标识 llm-access 中的路由账号。Kiro 不在本程序的管理范围内。</footer>
+  </main>
+  <dialog id="dialog"><div id="dialog-content"></div></dialog>
+</body>
+</html>

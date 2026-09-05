@@ -69,6 +69,7 @@ const USAGE_EVENT_LOG_SAMPLE_LIMIT: usize = 8;
 /// Runtime dependencies shared by provider routes.
 #[derive(Clone)]
 pub struct LlmAccessRuntime {
+    pub(crate) oauth_repository: Option<Arc<PostgresControlRepository>>,
     control_store: Arc<dyn ControlStore>,
     codex_reset_credit_store: Arc<dyn CodexResetCreditStore>,
     cluster_state: Option<Arc<crate::cluster::ClusterRuntimeState>>,
@@ -326,6 +327,7 @@ impl LlmAccessRuntime {
     /// Create runtime dependencies from explicit storage adapters.
     fn with_stores(stores: LlmAccessStores) -> Self {
         Self {
+            oauth_repository: None,
             control_store: stores.control_store,
             codex_reset_credit_store: stores.codex_reset_credit_store,
             cluster_state: stores.cluster_state,
@@ -386,9 +388,15 @@ impl LlmAccessRuntime {
             Arc::new(PostgresDispatchSource::from_repo(&repository)),
             DispatchCacheConfig::default(),
         );
-        let runtime =
-            Self::from_open_repository(config, cluster_state, geoip, email_notifier, repository)
-                .await?;
+        let mut runtime = Self::from_open_repository(
+            config,
+            cluster_state,
+            geoip,
+            email_notifier,
+            repository.clone(),
+        )
+        .await?;
+        runtime.oauth_repository = Some(repository);
         if let Ok(cfg) = runtime
             .admin_config_store()
             .get_admin_runtime_config()

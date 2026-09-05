@@ -27,27 +27,26 @@ pub async fn refresh_account(
     credential_refresher: &CursorCredentialRefresher,
     name: &str,
 ) -> anyhow::Result<AdminCursorAccount> {
-    let refreshed = match async {
-        let credential = credential_refresher.credential_for_snapshot(name).await?;
-        fetch_snapshot_with_auth_retry(credential_refresher, credential).await
-    }
-    .await
-    {
-        Ok(refreshed) => refreshed,
-        Err(error) => {
-            store
-                .patch_admin_cursor_account(name, AdminCursorAccountPatch {
-                    upstream_snapshot_error: Some(Some(summarize_error(&error.to_string()))),
-                    updated_at_ms: now_ms(),
-                    ..AdminCursorAccountPatch::default()
-                })
-                .await?;
-            return Err(error);
-        },
-    };
+    let mut credential = credential_refresher.credential_for_snapshot(name).await?;
+    let refreshed =
+        match fetch_snapshot_with_auth_retry(credential_refresher, &mut credential).await {
+            Ok(refreshed) => refreshed,
+            Err(error) => {
+                store
+                    .patch_admin_cursor_account(name, AdminCursorAccountPatch {
+                        expected_auth_json: Some(credential.auth_json.clone()),
+                        upstream_snapshot_error: Some(Some(summarize_error(&error.to_string()))),
+                        updated_at_ms: now_ms(),
+                        ..AdminCursorAccountPatch::default()
+                    })
+                    .await?;
+                return Err(error);
+            },
+        };
     let updated_at_ms = now_ms();
     store
         .patch_admin_cursor_account(name, AdminCursorAccountPatch {
+            expected_auth_json: Some(credential.auth_json),
             email: Some(refreshed.email),
             user_id: Some(refreshed.user_id),
             upstream_snapshot: Some(Some(refreshed.snapshot)),
@@ -62,9 +61,9 @@ pub async fn refresh_account(
 
 async fn fetch_snapshot_with_auth_retry(
     credential_refresher: &CursorCredentialRefresher,
-    credential: llm_access_core::store::AdminCursorAccountCredential,
+    credential: &mut llm_access_core::store::AdminCursorAccountCredential,
 ) -> anyhow::Result<llm_access_cursor_protocol::account_snapshot::RefreshedAdminCursorSnapshot> {
-    match llm_access_cursor_protocol::account_snapshot::fetch_admin_cursor_snapshot(&credential)
+    match llm_access_cursor_protocol::account_snapshot::fetch_admin_cursor_snapshot(credential)
         .await
     {
         Ok(snapshot) => Ok(snapshot),
@@ -74,7 +73,7 @@ async fn fetch_snapshot_with_auth_retry(
             ) =>
         {
             let rejected =
-                llm_access_cursor_protocol::managed_auth::decode_admin_credential(&credential)?;
+                llm_access_cursor_protocol::managed_auth::decode_admin_credential(credential)?;
             let refreshed = credential_refresher
                 .refresh_rejected(&credential.name, &rejected.access_token)
                 .await?
@@ -85,16 +84,10 @@ async fn fetch_snapshot_with_auth_retry(
                         credential.name
                     )
                 })?;
-            let refreshed_credential = llm_access_core::store::AdminCursorAccountCredential {
-                name: credential.name,
-                upstream_provider: refreshed.credential.upstream,
-                auth_json: refreshed.auth_json,
-                proxy: refreshed.credential.proxy,
-            };
-            llm_access_cursor_protocol::account_snapshot::fetch_admin_cursor_snapshot(
-                &refreshed_credential,
-            )
-            .await
+            credential.auth_json = refreshed.auth_json;
+            credential.proxy = refreshed.credential.proxy;
+            llm_access_cursor_protocol::account_snapshot::fetch_admin_cursor_snapshot(credential)
+                .await
         },
         Err(error) => Err(error),
     }
