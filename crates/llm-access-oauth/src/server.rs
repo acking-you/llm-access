@@ -351,16 +351,21 @@ async fn inventory(State(state): State<AppState>) -> ApiResult {
     );
     let mut sessions = Vec::new();
     let mut errors = Vec::new();
-    for (name, result) in [("Codex", codex), ("Cursor / Grok", cursor)] {
+    for (name, providers, result) in [
+        ("Codex", vec![OAuthProvider::Codex], codex),
+        ("Cursor / Grok", vec![OAuthProvider::Cursor, OAuthProvider::Grok], cursor),
+    ] {
         match result {
             Ok(response) => {
                 if let Some(values) = response["sessions"].as_array() {
                     sessions.extend(values.iter().cloned());
                 } else {
-                    errors.push(json!({"provider": name, "error": "管理接口响应格式不正确"}));
+                    errors.push(json!({"provider": name, "providers": providers, "error": "管理接口响应格式不正确"}));
                 }
             },
-            Err(error) => errors.push(json!({"provider": name, "error": error.1})),
+            Err(error) => {
+                errors.push(json!({"provider": name, "providers": providers, "error": error.1}))
+            },
         }
     }
     Ok(Json(
@@ -645,6 +650,8 @@ mod tests {
             .expect("body");
         let value: Value = serde_json::from_slice(&body).expect("JSON");
         assert_eq!(value["errors"].as_array().expect("errors").len(), 2);
+        assert_eq!(value["errors"][0]["providers"], json!(["codex"]));
+        assert_eq!(value["errors"][1]["providers"], json!(["cursor", "grok"]));
         assert!(!String::from_utf8_lossy(&body).contains("upstream-secret"));
     }
 }

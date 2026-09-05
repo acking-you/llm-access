@@ -414,14 +414,14 @@ async fn refresh(
     };
     let auth = match provider::refreshed_auth(&credential).await {
         Ok(auth) => auth,
-        Err(_) => {
+        Err(error) => {
             let _ = state
                 .repository
                 .save_oauth_observation(
                     &credential,
                     &credential.auth_json,
                     &credential.session.metadata,
-                    Some("OAuth token refresh failed"),
+                    Some(provider::check_error_code(credential.session.provider, &error)),
                     now_ms(),
                 )
                 .await;
@@ -437,9 +437,9 @@ async fn refresh(
         provider::inspect(&credential, &auth, &installation_id, &config.codex_client_version).await;
     let (metadata, error) = match result {
         Ok(metadata) => (metadata, None),
-        Err(_) => (
+        Err(error) => (
             credential.session.metadata.clone(),
-            Some("Provider identity or allowance check failed"),
+            Some(provider::check_error_code(credential.session.provider, &error)),
         ),
     };
     state

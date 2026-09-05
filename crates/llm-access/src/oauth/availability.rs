@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 
 pub(super) fn view(session: &OAuthSession, account: Option<&Value>, now: i64) -> Value {
     let (state, reason) = classify(session, account, now);
-    let updated_at_ms = if session.status == "signed_out" {
+    let current_error = current_check_error(session, account);
+    let updated_at_ms = if session.status == "signed_out" || current_error.is_some() {
         Some(session.updated_at_ms)
     } else if let Some(account) = account {
         ["updated_at_ms", "last_refresh", "last_usage_checked_at", "upstream_snapshot_at_ms"]
@@ -17,7 +18,7 @@ pub(super) fn view(session: &OAuthSession, account: Option<&Value>, now: i64) ->
     };
     json!({
         "state": state, "reason": reason, "updated_at_ms": updated_at_ms,
-        "source": if session.binding.is_some() { "llm_access_account" } else { "llm_access_oauth" },
+        "source": if session.binding.is_some() && current_error.is_none() { "llm_access_account" } else { "llm_access_oauth" },
     })
 }
 
@@ -46,6 +47,9 @@ fn classify(
             Some("active") => {},
             _ => return ("unknown", "account_state_unknown"),
         }
+        if let Some(error) = current_check_error(session, Some(account)) {
+            return check_error_state(error);
+        }
         // A transport/snapshot failure is not proof of a revoked credential.
         // Keep the distinction, and do not relay raw upstream errors containing
         // possible credential material to the browser.
@@ -63,6 +67,8 @@ fn classify(
         }
     } else if session.binding.is_some() {
         return ("unknown", "account_missing");
+    } else if let Some(error) = session.last_error.as_deref() {
+        return check_error_state(error);
     }
     if session.metadata["expires_at_ms"]
         .as_i64()
@@ -80,12 +86,34 @@ fn classify(
         // Account state is the gateway's current eligibility decision. A quota
         // value alone does not redefine it: model buckets and overage differ.
         ("available", "account_active")
-    } else if session.last_error.is_some() {
-        ("unknown", "oauth_check_error")
     } else if session.checked_at_ms.is_some() {
         ("available", "oauth_check_succeeded")
     } else {
         ("unknown", "not_checked")
+    }
+}
+
+fn current_check_error<'a>(session: &'a OAuthSession, account: Option<&Value>) -> Option<&'a str> {
+    // Policy edits are not health observations. Only a subsequent gateway
+    // refresh/check can supersede a provider failure from this OAuth check.
+    let account_checked_at = account.and_then(|account| {
+        ["last_refresh", "last_usage_checked_at", "upstream_snapshot_at_ms"]
+            .into_iter()
+            .filter_map(|field| account[field].as_i64())
+            .max()
+    });
+    session
+        .last_error
+        .as_deref()
+        .filter(|_| account_checked_at.is_none_or(|stamp| session.updated_at_ms >= stamp))
+}
+
+fn check_error_state(error: &str) -> (&'static str, &'static str) {
+    match error {
+        "authentication_rejected" => ("unavailable", "credentials_rejected"),
+        "quota_limited" => ("unknown", "oauth_quota_limited"),
+        "transport_error" => ("unknown", "oauth_transport_error"),
+        _ => ("unknown", "oauth_check_error"),
     }
 }
 
@@ -178,5 +206,33 @@ mod tests {
         assert_eq!(view(&session, None, 1001)["state"], "unavailable");
         session.status = "signed_out".into();
         assert_eq!(view(&session, None, 30)["reason"], "signed_out");
+    }
+
+    #[test]
+    fn latest_oauth_failure_applies_to_bound_health_until_a_new_gateway_check() {
+        for provider in [OAuthProvider::Codex, OAuthProvider::Cursor, OAuthProvider::Grok] {
+            let mut session = session();
+            session.provider = provider;
+            session.updated_at_ms = 50;
+            let account =
+                json!({"status":"active", "last_usage_checked_at":40, "updated_at_ms":60});
+            for (error, expected) in [
+                ("authentication_rejected", "unavailable"),
+                ("quota_limited", "unknown"),
+                ("transport_error", "unknown"),
+                ("provider_check_failed", "unknown"),
+            ] {
+                session.last_error = Some(error.into());
+                let result = view(&session, Some(&account), 70);
+                assert_eq!(result["state"], expected);
+                assert_eq!(result["updated_at_ms"], 50);
+                assert_eq!(result["source"], "llm_access_oauth");
+            }
+            session.last_error = Some("authentication_rejected".into());
+            let recovered = json!({"status":"active", "upstream_snapshot_at_ms":80});
+            assert_eq!(view(&session, Some(&recovered), 90)["state"], "available");
+            session.binding = None;
+            assert_eq!(view(&session, None, 2000)["state"], "unavailable");
+        }
     }
 }

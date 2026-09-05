@@ -731,10 +731,11 @@ pub fn router_with_simulator(
         .route("/api/kiro-gateway/{*path}", any(provider_entry_handler))
         .route("/api/codex-gateway/{*path}", any(provider_entry_handler))
         .route("/api/llm-access/{*path}", any(provider_entry_handler))
+        .with_state(state)
+        .merge(oauth_router)
         .layer(middleware::from_fn(request_context::request_context_middleware))
-        .layer(cors_layer())
-        .with_state(state);
-    (app.merge(oauth_router), kiro_cache_simulator)
+        .layer(cors_layer());
+    (app, kiro_cache_simulator)
 }
 
 /// Build the HTTP router, discarding the cache simulator handle. Retained for
@@ -1150,6 +1151,62 @@ mod tests {
                 .headers()
                 .contains_key(header::ACCESS_CONTROL_ALLOW_HEADERS)
         );
+    }
+
+    #[tokio::test]
+    async fn router_answers_oauth_cors_preflight_and_attaches_shared_response_headers() {
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping OAuth router integration: TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let repository = Arc::new(
+            llm_access_store::postgres::PostgresControlRepository::connect(&url, None)
+                .await
+                .expect("isolated database"),
+        );
+        let mut runtime = crate::runtime::LlmAccessRuntime::new(Arc::new(EmptyStore));
+        runtime.oauth_repository = Some(repository);
+        let app = super::router(runtime);
+        for path in
+            ["/admin/llm-gateway/oauth/sessions", "/admin/llm-gateway/oauth/bindings/test-account"]
+        {
+            for method in ["OPTIONS", "GET"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(path)
+                            .header(header::ORIGIN, "https://acking-you.github.io")
+                            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                            .header(
+                                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                                "x-admin-token,content-type",
+                            )
+                            .header("x-request-id", "oauth-cors-test")
+                            .body(Body::empty())
+                            .expect("request"),
+                    )
+                    .await
+                    .expect("response");
+                assert!(
+                    response
+                        .headers()
+                        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                );
+                if method == "OPTIONS" {
+                    assert_eq!(response.status(), StatusCode::OK);
+                    assert!(
+                        response
+                            .headers()
+                            .contains_key(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                    );
+                } else {
+                    assert_eq!(response.headers()["x-request-id"], "oauth-cors-test");
+                    assert!(response.headers().contains_key("x-trace-id"));
+                }
+            }
+        }
     }
 
     #[tokio::test]

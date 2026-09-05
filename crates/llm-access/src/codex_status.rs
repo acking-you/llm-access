@@ -1967,12 +1967,24 @@ async fn fetch_oauth_usage_once(
         });
     }
     if !status.is_success() {
-        anyhow::bail!("Codex usage status returned {status}: {body}");
+        return Err(anyhow::Error::new(OAuthUsageHttpStatus(status.as_u16()))
+            .context(format!("Codex usage status returned {status}: {body}")));
     }
     let payload =
         serde_json::from_str::<UsageStatusPayload>(&body).context("parse Codex usage status")?;
     Ok(FetchRouteUsageOutcome::Ready(map_rate_limit_status_payload(payload)))
 }
+
+#[derive(Debug)]
+pub(crate) struct OAuthUsageHttpStatus(pub u16);
+
+impl std::fmt::Display for OAuthUsageHttpStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Codex usage returned HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for OAuthUsageHttpStatus {}
 
 pub(crate) async fn inspect_oauth_usage(
     auth_json: &str,
@@ -1987,7 +1999,7 @@ pub(crate) async fn inspect_oauth_usage(
         })),
         FetchRouteUsageOutcome::Unauthorized {
             ..
-        } => anyhow::bail!("Codex rejected OAuth credentials (HTTP 401)"),
+        } => Err(OAuthUsageHttpStatus(401).into()),
     }
 }
 

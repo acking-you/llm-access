@@ -1,12 +1,15 @@
 //! Atomic OAuth/account transitions; account policy and routing keys stay put.
 
 use anyhow::{Context, bail};
-use llm_access_core::store::{AdminCodexAccountStore, AdminCursorAccountStore};
+use llm_access_core::store::AdminCursorAccountStore;
 use serde_json::{Value, json};
 use sqlx_core::{query::query, row::Row, transaction::Transaction};
 use sqlx_postgres::{PgRow, Postgres};
 
-use super::PostgresControlRepository;
+use super::{
+    PostgresControlRepository, decode::decode_codex_account_settings,
+    proxy_support::resolve_provider_proxy_config_from_context,
+};
 use crate::{
     local_dispatch_cache::TokenApply,
     oauth::{OAuthBinding, OAuthCredential, OAuthProvider, OAuthSession},
@@ -123,10 +126,23 @@ impl PostgresControlRepository {
         let session = decode(&row)?;
         let proxy = if let Some(binding) = &session.binding {
             match binding.provider {
-                OAuthProvider::Codex => self
-                    .resolve_admin_codex_account_route(&binding.account_name)
-                    .await?
-                    .and_then(|route| route.proxy),
+                OAuthProvider::Codex => {
+                    let record = self
+                        .get_codex_account_row(&binding.account_name)
+                        .await?
+                        .context("bound Codex account is missing")?;
+                    let settings = decode_codex_account_settings(&record.settings_json)?;
+                    let context = self
+                        .load_provider_proxy_resolution_context(
+                            llm_access_core::store::PROVIDER_CODEX,
+                        )
+                        .await?;
+                    resolve_provider_proxy_config_from_context(
+                        &settings.proxy_mode,
+                        settings.proxy_config_id.as_deref(),
+                        &context,
+                    )?
+                },
                 OAuthProvider::Cursor | OAuthProvider::Grok => self
                     .get_admin_cursor_account_credential(&binding.account_name)
                     .await?

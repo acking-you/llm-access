@@ -188,6 +188,51 @@ async fn standalone_manager_lists_replaces_and_logs_out_via_the_real_gateway_api
         assert_eq!(observed["metadata"]["availability"]["updated_at_ms"], 40);
         assert_eq!(observed["status"], "active", "login and availability are separate");
     }
+    // A direct provider check must affect the bound login, even if its routing
+    // account still says active. Later native snapshots supersede the failure.
+    let credential = repo.oauth_credential(&old).await.expect("bound credential");
+    for (error, expected) in [
+        ("authentication_rejected", "unavailable"),
+        ("quota_limited", "unknown"),
+        ("transport_error", "unknown"),
+    ] {
+        repo.save_oauth_observation(
+            &credential,
+            &credential.auth_json,
+            &credential.session.metadata,
+            Some(error),
+            50,
+        )
+        .await
+        .expect("provider observation");
+        let (_, inventory, _) =
+            call(&app, Method::GET, "/api/sessions", Some(&cookie), json!({})).await;
+        let observed = inventory["sessions"]
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .find(|session| session["id"] == old)
+            .expect("bound OAuth");
+        assert_eq!(observed["metadata"]["availability"]["state"], expected);
+        assert_eq!(observed["last_error"], error);
+    }
+    repo.patch_admin_cursor_account(&name, AdminCursorAccountPatch {
+        upstream_snapshot_at_ms: Some(Some(60)),
+        updated_at_ms: 60,
+        ..Default::default()
+    })
+    .await
+    .expect("native snapshot");
+    let (_, inventory, _) =
+        call(&app, Method::GET, "/api/sessions", Some(&cookie), json!({})).await;
+    let observed = inventory["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .find(|session| session["id"] == old)
+        .expect("bound OAuth");
+    assert_eq!(observed["metadata"]["availability"]["state"], "available");
+
     let (status, _, _) = call(
         &app,
         Method::POST,

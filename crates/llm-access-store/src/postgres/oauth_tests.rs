@@ -1,5 +1,6 @@
 use llm_access_core::store::{
-    AdminCursorAccountPatch, ProviderCodexAuthUpdate, ProviderRouteStore,
+    AdminCodexAccountStore, AdminCursorAccountPatch, AdminProxyStore, NewAdminProxyConfig,
+    ProviderCodexAuthUpdate, ProviderRouteStore,
 };
 
 use super::*;
@@ -105,6 +106,54 @@ async fn clean(
             .await
             .expect("delete test OAuth");
     }
+}
+
+#[tokio::test]
+async fn codex_oauth_keeps_fixed_proxy_when_account_is_disabled_or_unavailable() {
+    let _guard = super::super::tests::test_db_guard().await;
+    let Some(repo) = repository().await else {
+        return;
+    };
+    let (name, id, _) = seed(&repo, OAuthProvider::Codex).await;
+    let proxy_id = uuid::Uuid::new_v4().to_string();
+    repo.create_admin_proxy_config(NewAdminProxyConfig {
+        id: proxy_id.clone(),
+        name: format!("oauth-proxy-{proxy_id}"),
+        proxy_url: "http://127.0.0.1:25481".into(),
+        proxy_username: None,
+        proxy_password: None,
+        created_at_ms: 1,
+    })
+    .await
+    .expect("proxy");
+    for status in ["active", "disabled", "unavailable"] {
+        query(
+            "UPDATE llm_codex_accounts SET status = $2, settings_json = settings_json || \
+             $3::jsonb WHERE account_name = $1",
+        )
+        .bind(&name)
+        .bind(status)
+        .bind(json!({"proxy_mode":"fixed", "proxy_config_id":proxy_id}))
+        .execute(&repo.client.pool)
+        .await
+        .expect("account proxy and status");
+        let credential = repo.oauth_credential(&id).await.expect("credential");
+        assert_eq!(credential.proxy.expect("fixed proxy").proxy_url, "http://127.0.0.1:25481");
+        if status != "active" {
+            assert!(
+                repo.resolve_admin_codex_account_route(&name)
+                    .await
+                    .expect("route")
+                    .is_none()
+            );
+        }
+    }
+    let logged_out = repo.logout_oauth_session(&id, 20).await.expect("logout");
+    assert_eq!(logged_out.proxy.expect("revocation proxy").proxy_url, "http://127.0.0.1:25481");
+    clean(&repo, OAuthProvider::Codex, &name, &[id]).await;
+    repo.delete_admin_proxy_config(&proxy_id)
+        .await
+        .expect("delete test proxy");
 }
 
 #[tokio::test]
