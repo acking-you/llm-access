@@ -9,7 +9,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use llm_access_core::store::{AdminCodexAccountStore, AdminConfigStore, AdminCursorAccountStore};
+use llm_access_core::store::{
+    AdminCodexAccountStore, AdminConfigStore, AdminCursorAccountStore, PublicStatusStore,
+};
 use llm_access_store::{
     oauth::{OAuthCredential, OAuthProvider},
     postgres::PostgresControlRepository,
@@ -152,13 +154,22 @@ async fn list(State(state): State<AdminState>, headers: HeaderMap) -> ApiResult 
     let mut accounts = HashMap::new();
     match state.plane {
         OAuthAdminPlane::Codex => {
-            for account in state
+            let inventory = state
                 .repository
                 .list_admin_codex_accounts()
                 .await
                 .map_err(|_| {
                     ApiError(StatusCode::BAD_GATEWAY, "Cannot load Codex account inventory")
-                })?
+                })?;
+            let status = state
+                .repository
+                .codex_rate_limit_status()
+                .await
+                .map_err(|_| {
+                    ApiError(StatusCode::BAD_GATEWAY, "Cannot load Codex account status")
+                })?;
+            for account in
+                crate::admin::apply_cached_codex_status_to_admin_accounts(inventory, Some(status))
             {
                 accounts.insert(
                     account.name.clone(),
@@ -214,8 +225,15 @@ async fn list(State(state): State<AdminState>, headers: HeaderMap) -> ApiResult 
             let stamp = account["last_usage_success_at"]
                 .as_i64()
                 .or(account["upstream_snapshot_at_ms"].as_i64());
+            let bound_at = session.metadata["bound_at_ms"]
+                .as_i64()
+                .unwrap_or(session.created_at_ms);
             if stamp.is_some_and(|stamp| {
-                stamp >= session.updated_at_ms && stamp > session.checked_at_ms.unwrap_or(0)
+                // Observations and token refreshes update this OAuth without
+                // changing its identity. Retain its last successful allowance
+                // after a later failure. A new binding rejects any displaced
+                // login's snapshot even if a reader still has it cached.
+                stamp >= bound_at && stamp > session.checked_at_ms.unwrap_or(0)
             }) {
                 session.metadata["quota"] = if session.provider == OAuthProvider::Codex {
                     json!({"primary_remaining_percent": account["primary_remaining_percent"],

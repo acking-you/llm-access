@@ -9,7 +9,9 @@ use axum::{
 };
 use llm_access::oauth::{OAuthAdminPlane, router};
 use llm_access_core::store::{
-    AdminCursorAccountPatch, AdminCursorAccountStore, CursorUpstream, NewAdminCursorAccount,
+    AdminCodexAccountStore, AdminCursorAccountPatch, AdminCursorAccountStore,
+    CodexDefaultEnvironment, CodexRateLimitStatus, CursorUpstream, NewAdminCodexAccount,
+    NewAdminCursorAccount, OAuthProvider, PublicStatusStore,
 };
 use llm_access_oauth::server::{GatewayClient, ServerConfig, application};
 use llm_access_store::postgres::PostgresControlRepository;
@@ -121,6 +123,7 @@ async fn standalone_manager_lists_replaces_and_logs_out_via_the_real_gateway_api
         call(&app, Method::POST, "/api/session", None, json!({"key":key})).await;
     assert_eq!(status, 200);
     let cookie = cookie.expect("authenticated UI cookie");
+    assert_cached_codex_quota(&repo, &app, &cookie).await;
     // A completed provider exchange is written only by the server-side client.
     let new_id = uuid::Uuid::new_v4().to_string();
     let response = reqwest::Client::builder().no_proxy().build().expect("client")
@@ -316,4 +319,174 @@ async fn standalone_manager_lists_replaces_and_logs_out_via_the_real_gateway_api
         .await
         .expect("delete test account");
     task.abort();
+}
+
+async fn assert_cached_codex_quota(repo: &PostgresControlRepository, app: &Router, cookie: &str) {
+    let name = format!("oauth-cached-quota-{}", uuid::Uuid::new_v4());
+    let previous = repo
+        .codex_rate_limit_status()
+        .await
+        .expect("previous cache");
+    repo.create_admin_codex_account(NewAdminCodexAccount {
+        name: name.clone(),
+        installation_id: uuid::Uuid::new_v4().to_string(),
+        account_id: Some("cached-quota-account".into()),
+        auth_json: json!({"access_token":"cached-access", "refresh_token":"cached-secret-refresh"})
+            .to_string(),
+        map_gpt53_codex_to_spark: false,
+        auto_refresh_enabled: true,
+        route_weight_tier: None,
+        default_environment: CodexDefaultEnvironment::virtual_workspace("oauth-test", "UTC")
+            .expect("environment"),
+        created_at_ms: 1,
+    })
+    .await
+    .expect("create cached-quota account");
+    let old = repo
+        .oauth_account_binding(&name, true)
+        .await
+        .expect("binding")
+        .expect("registered")
+        .id;
+    let snapshot: CodexRateLimitStatus = serde_json::from_value(json!({
+        "status":"ready", "refresh_interval_seconds":300, "last_checked_at":10,
+        "last_success_at":10, "source_url":"https://chatgpt.com/backend-api/wham/usage",
+        "error_message":null, "buckets":[], "accounts":[{
+            "name":name, "status":"active", "plan_type":"Plus",
+            "primary_remaining_percent":75.0, "secondary_remaining_percent":25.0,
+            "rate_limit_reset_credits_available":3, "last_usage_checked_at":10,
+            "last_usage_success_at":10, "usage_error_message":null
+        }]
+    }))
+    .expect("native cached quota");
+    repo.save_codex_rate_limit_status(snapshot.clone())
+        .await
+        .expect("save native quota");
+
+    for rejected in [false, true] {
+        if rejected {
+            let observed = repo
+                .oauth_credential(&old)
+                .await
+                .expect("current credential");
+            repo.save_oauth_observation(
+                &observed,
+                &observed.auth_json,
+                &json!({}),
+                Some("authentication_rejected"),
+                20,
+            )
+            .await
+            .expect("record later provider failure");
+        }
+        let (status, inventory, _) =
+            call(app, Method::GET, "/api/sessions", Some(cookie), json!({})).await;
+        assert_eq!(status, 200);
+        let session = inventory["sessions"]
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .find(|session| session["id"] == old)
+            .expect("cached-quota OAuth");
+        assert_eq!(session["metadata"]["quota"]["primary_remaining_percent"], 75.0);
+        assert_eq!(session["metadata"]["quota"]["secondary_remaining_percent"], 25.0);
+        assert_eq!(session["metadata"]["quota"]["reset_credits_available"], 3);
+        assert_eq!(session["checked_at_ms"], 10);
+        assert_eq!(
+            session["metadata"]["availability"]["state"],
+            if rejected { "unavailable" } else { "available" }
+        );
+        assert_eq!(
+            repo.oauth_credential(&old)
+                .await
+                .expect("read-only observation")
+                .session
+                .checked_at_ms,
+            None
+        );
+    }
+
+    let replacement = uuid::Uuid::new_v4().to_string();
+    repo.create_oauth_session(
+        &replacement,
+        OAuthProvider::Codex,
+        &json!({"access_token":"replacement-access", "refresh_token":"replacement-secret-refresh"})
+            .to_string(),
+        &json!({}),
+        5,
+    )
+    .await
+    .expect("unbound replacement");
+    let (status, _, _) = call(
+        app,
+        Method::POST,
+        &format!("/api/sessions/{old}/replace"),
+        Some(cookie),
+        json!({"provider":"codex", "new_oauth_id":replacement}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (_, inventory, _) = call(app, Method::GET, "/api/sessions", Some(cookie), json!({})).await;
+    let session = inventory["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .find(|session| session["id"] == replacement)
+        .expect("replacement OAuth");
+    assert!(
+        session["metadata"]["quota"].is_null(),
+        "replacement must not inherit displaced OAuth quota"
+    );
+    // A reader can still hold the prior account-name cache while a replacement
+    // invalidation propagates. Its allowance predates this binding even though
+    // this OAuth was created before the displaced login's last usage check.
+    repo.save_codex_rate_limit_status(snapshot)
+        .await
+        .expect("simulate stale cached account snapshot");
+    let (_, inventory, _) = call(app, Method::GET, "/api/sessions", Some(cookie), json!({})).await;
+    let session = inventory["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .find(|session| session["id"] == replacement)
+        .expect("replacement before its first check");
+    assert!(
+        session["metadata"]["quota"].is_null(),
+        "a new binding rejects displaced quota before any OAuth check"
+    );
+    let observed = repo
+        .oauth_credential(&replacement)
+        .await
+        .expect("replacement");
+    let bound_at = observed.session.metadata["bound_at_ms"]
+        .as_i64()
+        .expect("binding time");
+    repo.save_oauth_observation(&observed, &observed.auth_json, &json!({}), None, bound_at + 1)
+        .await
+        .expect("successful metadata updates preserve binding time");
+    assert_eq!(
+        repo.oauth_credential(&replacement)
+            .await
+            .expect("observed")
+            .session
+            .metadata["bound_at_ms"],
+        bound_at
+    );
+    let (_, inventory, _) = call(app, Method::GET, "/api/sessions", Some(cookie), json!({})).await;
+    let session = inventory["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .find(|session| session["id"] == replacement)
+        .expect("replacement OAuth");
+    assert!(
+        session["metadata"]["quota"].is_null(),
+        "stale native quota belongs to the previous binding"
+    );
+    repo.delete_admin_codex_account(&name)
+        .await
+        .expect("delete quota fixture");
+    repo.save_codex_rate_limit_status(previous)
+        .await
+        .expect("restore native cache");
 }
