@@ -295,12 +295,19 @@ def self_test() -> None:
             "llm-access-ai-review",
             "llm-access-codex-image",
             "llm-access-cursor",
+            "llm-access-oauth",
             "llm-access-store",
         }
     )
     codex = classify(["crates/llm-access-codex/src/request/mod.rs"])
     assert codex.test_crates == frozenset(
-        {"llm-access", "llm-access-codex", "llm-access-codex-image", "llm-access-cursor"}
+        {
+            "llm-access",
+            "llm-access-codex",
+            "llm-access-codex-image",
+            "llm-access-cursor",
+            "llm-access-oauth",
+        }
     )
     print("affected-crate selector self-test passed")
 
