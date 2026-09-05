@@ -76,7 +76,7 @@ jobs:
         if: needs.changes.outputs.mode != 'none'
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler unzip
+          sudo apt-get install -y protobuf-compiler unzip postgresql-client
 
       - name: Cache Rust build artifacts
         if: needs.changes.outputs.mode != 'none'
@@ -143,6 +143,23 @@ jobs:
           echo "::add-mask::$DB_URL"
           printf 'TEST_POSTGRES_URL=%s\n' "$DB_URL" >> "$GITHUB_ENV"
 
+      # A schema-only branch copies current DDL but no migration ledger rows.
+      # Replay the full migration chain on an empty schema in this disposable
+      # branch, rather than replaying old seed INSERTs against newer constraints.
+      - name: Initialize empty schema in temporary Neon branch
+        if: needs.changes.outputs.mode != 'none' && steps.create-neon-branch.outputs.branch_id != ''
+        env:
+          TEST_BRANCH_ID: ${{ steps.create-neon-branch.outputs.branch_id }}
+        run: |
+          test -n "$TEST_BRANCH_ID"
+          test -n "$TEST_POSTGRES_URL"
+          psql "$TEST_POSTGRES_URL" --no-psqlrc --set=ON_ERROR_STOP=1 <<'SQL'
+          BEGIN;
+          DROP SCHEMA public CASCADE;
+          CREATE SCHEMA public;
+          COMMIT;
+          SQL
+
       - name: Run tests for changed crates and dependents
         if: needs.changes.outputs.mode != 'none'
         env:
@@ -199,3 +216,7 @@ jobs:
         if: needs.changes.outputs.ui_changed == 'true'
         working-directory: apps/llm-access-frontend
         run: pnpm build
+
+      - name: Test OAuth inventory synchronization
+        if: needs.changes.outputs.ui_changed == 'true'
+        run: node --test crates/llm-access-oauth/tests/inventory.test.mjs

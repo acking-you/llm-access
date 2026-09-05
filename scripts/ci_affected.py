@@ -180,6 +180,11 @@ def classify(paths: list[str]) -> Plan:
 
     directory_to_name, dependencies = workspace_graph()
     ui_changed = any(path == UI_PREFIX or path.startswith(f"{UI_PREFIX}/") for path in paths)
+    ui_changed = ui_changed or any(
+        path.startswith("crates/llm-access-oauth/web/")
+        or path == "crates/llm-access-oauth/tests/inventory.test.mjs"
+        for path in paths
+    )
     ui_changed = ui_changed or ".github/workflows/ci.yml" in paths
     if any(is_cross_cutting(path) for path in paths):
         return Plan("all", frozenset(), frozenset(), ui_changed)
@@ -284,6 +289,9 @@ def self_test() -> None:
     assert classify(["AGENTS.md"]).mode == "none"
     ui = classify([f"{UI_PREFIX}/src/App.tsx"])
     assert ui.mode == "none" and ui.ui_changed
+    oauth_ui = classify(["crates/llm-access-oauth/web/app.js"])
+    assert oauth_ui.mode == "subset" and oauth_ui.ui_changed
+    assert oauth_ui.test_crates == frozenset({"llm-access-oauth"})
     workflow = classify([".github/workflows/ci.yml"])
     assert workflow.mode == "all" and workflow.ui_changed
     store = classify(["crates/llm-access-store/src/request_cache.rs"])
