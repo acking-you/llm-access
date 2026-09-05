@@ -13,6 +13,39 @@ use serde_json::{Value, json};
 /// Public client registration used by Cursor Desktop 3.18.25.
 pub const CURSOR_DESKTOP_CLIENT_ID: &str = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB";
 
+/// Stable observation categories; never persist a provider body or request URL.
+pub(super) fn check_error_code(provider: OAuthProvider, error: &anyhow::Error) -> &'static str {
+    let status = account_snapshot::snapshot_http_status(error).or_else(|| {
+        error.chain().find_map(|cause| {
+            cause
+                .downcast_ref::<crate::codex_status::OAuthUsageHttpStatus>()
+                .map(|status| status.0)
+                .or_else(|| {
+                    cause
+                        .downcast_ref::<reqwest::Error>()
+                        .and_then(|error| error.status())
+                        .map(|status| status.as_u16())
+                })
+        })
+    });
+    if status == Some(401)
+        || (provider == OAuthProvider::Codex
+            && llm_access_core::store::is_terminal_codex_auth_error(&error.to_string()))
+    {
+        "authentication_rejected"
+    } else if matches!(status, Some(402 | 429)) {
+        "quota_limited"
+    } else if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|error| error.is_connect() || error.is_timeout())
+    }) {
+        "transport_error"
+    } else {
+        "provider_check_failed"
+    }
+}
+
 /// Extract display metadata. JWT claims here are labels, never authorization.
 pub fn credential_metadata(provider: OAuthProvider, raw: &str) -> anyhow::Result<Value> {
     let root: Value = serde_json::from_str(raw)?;
@@ -206,6 +239,39 @@ pub(super) async fn revoke(credential: &OAuthCredential) -> anyhow::Result<&'sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_status_categories_survive_context_without_exposing_provider_content() {
+        for (status, expected) in [
+            (401, "authentication_rejected"),
+            (429, "quota_limited"),
+            (402, "quota_limited"),
+            (403, "provider_check_failed"),
+            (503, "provider_check_failed"),
+        ] {
+            let error = anyhow::Error::new(crate::codex_status::OAuthUsageHttpStatus(status))
+                .context("provider body contains secret-refresh");
+            assert_eq!(check_error_code(OAuthProvider::Codex, &error), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_failure_is_an_unknown_transport_observation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        drop(listener);
+        let error = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client")
+            .get(format!("http://{address}/secret-access"))
+            .send()
+            .await
+            .expect_err("closed port");
+        assert_eq!(check_error_code(OAuthProvider::Grok, &error.into()), "transport_error");
+    }
 
     #[test]
     fn metadata_never_contains_credentials_and_distinguishes_missing_expiry() {

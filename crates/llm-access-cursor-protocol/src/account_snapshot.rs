@@ -33,10 +33,16 @@ impl std::error::Error for SnapshotUpstreamStatus {}
 
 /// Whether a metadata snapshot failed because its bearer was rejected.
 pub fn is_snapshot_authentication_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
+    snapshot_http_status(error) == Some(401)
+}
+
+/// HTTP status retained through snapshot error context, without its response
+/// body.
+pub fn snapshot_http_status(error: &anyhow::Error) -> Option<u16> {
+    error.chain().find_map(|cause| {
         cause
             .downcast_ref::<SnapshotUpstreamStatus>()
-            .is_some_and(|status| status.status == 401)
+            .map(|status| status.status)
     })
 }
 
@@ -514,12 +520,20 @@ mod tests {
         })
         .context("fetch Grok identity");
         assert!(is_snapshot_authentication_error(&error));
+        assert_eq!(snapshot_http_status(&error), Some(401));
 
         let forbidden = anyhow::Error::new(SnapshotUpstreamStatus {
             provider: "Grok",
             status: 403,
         });
         assert!(!is_snapshot_authentication_error(&forbidden));
+        assert_eq!(snapshot_http_status(&forbidden), Some(403));
+        let limited = anyhow::Error::new(SnapshotUpstreamStatus {
+            provider: "Cursor",
+            status: 429,
+        })
+        .context("allowance check");
+        assert_eq!(snapshot_http_status(&limited), Some(429));
     }
 
     #[test]

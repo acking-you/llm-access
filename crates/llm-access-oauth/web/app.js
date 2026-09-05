@@ -1,6 +1,6 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
-const state = { sessions: [], errors: [], consoleUrl: "", login: null, poll: null, loading: false, lastSync: null, syncFailed: false };
+const state = { sessions: [], errors: [], failedProviders: new Set(), consoleUrl: "", login: null, poll: null, loading: false, lastSync: null, syncFailed: false };
 const names = { codex: "Codex", cursor: "Cursor", grok: "Grok" };
 const availabilityNames = { available: "可用", unavailable: "不可用", disabled: "已停用", unknown: "待确认" };
 const availabilityReasons = {
@@ -9,10 +9,11 @@ const availabilityReasons = {
   account_refresh_error: "llm-access 记录了刷新异常", account_check_error: "llm-access 最近检测失败", account_state_unknown: "llm-access 尚未提供已知状态",
   account_missing: "未读取到绑定账号", refresh_pending: "凭据已过期，等待刷新结果", signed_out: "OAuth 已登出",
   oauth_check_succeeded: "最近一次 OAuth 检测成功", oauth_check_error: "最近一次 OAuth 检测失败", not_checked: "尚无可用性检测结果",
+  oauth_quota_limited: "提供商额度接口受限，当前可用性待确认", oauth_transport_error: "OAuth 检测连接失败，当前可用性待确认",
   sync_failed: "状态同步失败，当前可用性待确认", state_missing: "管理接口尚未提供可用性状态",
 };
 function availability(session) {
-  if (state.syncFailed) return { state: "unknown", reason: "sync_failed" };
+  if (state.syncFailed || state.failedProviders.has(session.provider)) return { state: "unknown", reason: "sync_failed" };
   const value = session.metadata.availability;
   return value && Object.hasOwn(availabilityNames, value.state) ? value : { state: "unknown", reason: "state_missing" };
 }
@@ -71,7 +72,7 @@ function accountLink(session, previous = false) {
 function render() {
   const all = state.sessions;
   $("stats").replaceChildren(...[["已加载", all.length], ["可用", all.filter((s) => availability(s).state === "available").length], ["当前不可用", all.filter((s) => ["unavailable", "disabled"].includes(availability(s).state)).length], ["未绑定", all.filter((s) => !s.binding && s.status === "active").length], ["已登出", all.filter((s) => s.status === "signed_out").length]].map(([label, count]) => node("div", { className: "stat" }, node("strong", {}, count), node("span", {}, label))));
-  $("sync-state").textContent = state.syncFailed ? `状态同步失败 · 上次同步 ${date(state.lastSync)}` : state.lastSync ? `已同步 llm-access：${date(state.lastSync)} · 每 15 秒自动更新` : "正在读取 llm-access 状态…";
+  $("sync-state").textContent = state.syncFailed || state.failedProviders.size ? `${state.syncFailed ? "状态同步失败" : "部分网关同步失败"} · 上次完整同步 ${date(state.lastSync)}` : state.lastSync ? `已同步 llm-access：${date(state.lastSync)} · 每 15 秒自动更新` : "正在读取 llm-access 状态…";
   const search = $("search").value.trim().toLowerCase(), filter = $("binding").value;
   const rows = all.filter((s) => (!$("provider").value || s.provider === $("provider").value)
     && (!$("availability").value || availability(s).state === $("availability").value)
@@ -104,7 +105,10 @@ async function load() {
   try {
     const recovering = state.syncFailed || state.errors.length > 0;
     const response = await api("/api/sessions");
-    state.sessions = response.sessions; state.errors = response.errors; state.consoleUrl = response.console_url; state.lastSync = Date.now(); state.syncFailed = false;
+    state.failedProviders = new Set(response.errors.flatMap((error) => error.providers));
+    state.sessions = [...response.sessions, ...state.sessions.filter((session) => state.failedProviders.has(session.provider))];
+    state.errors = response.errors; state.consoleUrl = response.console_url; state.syncFailed = false;
+    if (!state.errors.length) state.lastSync = Date.now();
     if (state.errors.length) notice(state.errors.map((e) => `${e.provider}：${e.error}`).join("；"), "error");
     else if (recovering) notice("");
   } catch (error) { state.syncFailed = true; notice(error.message, "error"); }
