@@ -27,10 +27,11 @@ pub fn catalog_model(id: &str, owned_by: &str) -> Value {
     };
     let (reasoning_effort, reasoning_efforts, supports_backend_search) = match (owned_by, id) {
         ("grok", "grok-4.6" | "grok:grok-4.6") => ("high", grok46_reasoning_efforts(), true),
-        ("cursor", id) if id.contains("grok-4.6") => ("high", grok46_reasoning_efforts(), false),
+        ("cursor", id) if id.contains("grok-4.6") => ("high", grok46_reasoning_efforts(), true),
         ("grok", "grok-4.5") => ("high", grok45_reasoning_efforts(), false),
         ("grok", _) => ("high", generic_reasoning_efforts(), false),
-        ("cursor", _) if supports_reasoning_effort => ("high", cursor_reasoning_efforts(), false),
+        ("cursor", _) if supports_reasoning_effort => ("high", cursor_reasoning_efforts(), true),
+        ("cursor", _) => ("high", json!([]), true),
         _ if supports_reasoning_effort => ("high", generic_reasoning_efforts(), false),
         _ => ("high", json!([]), false),
     };
@@ -43,6 +44,7 @@ pub fn catalog_model(id: &str, owned_by: &str) -> Value {
         "api_backend": api_backend,
         "context_window": context_window,
         "supports_reasoning_effort": supports_reasoning_effort,
+        "supports_tool_use": matches!(owned_by, "cursor" | "grok"),
         "supports_backend_search": supports_backend_search,
     });
     if supports_reasoning_effort {
@@ -598,6 +600,7 @@ pub struct AnthropicToResponses {
     input_tokens: u64,
     output_tokens: u64,
     cached_tokens: u64,
+    cache_write_tokens: u64,
     tool_index: usize,
     next_output_index: usize,
     text_output_index: Option<usize>,
@@ -1514,14 +1517,20 @@ impl AnthropicToResponses {
     }
 
     fn usage_object(&self) -> Value {
+        // Messages input excludes cache reads and writes; Responses input is
+        // their inclusive total. Keep the same accounting for SSE and JSON.
+        let input_tokens = self
+            .input_tokens
+            .saturating_add(self.cached_tokens)
+            .saturating_add(self.cache_write_tokens);
         json!({
-            "input_tokens": self.input_tokens,
+            "input_tokens": input_tokens,
             "output_tokens": self.output_tokens,
-            "total_tokens": self
-                .input_tokens
-                .saturating_add(self.output_tokens)
-                .saturating_add(self.cached_tokens),
-            "input_tokens_details": { "cached_tokens": self.cached_tokens },
+            "total_tokens": input_tokens.saturating_add(self.output_tokens),
+            "input_tokens_details": {
+                "cached_tokens": self.cached_tokens,
+                "cache_write_tokens": self.cache_write_tokens
+            },
             "output_tokens_details": { "reasoning_tokens": 0 }
         })
     }
@@ -1535,6 +1544,12 @@ impl AnthropicToResponses {
         }
         if let Some(cached) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
             self.cached_tokens = cached;
+        }
+        if let Some(written) = usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+        {
+            self.cache_write_tokens = written;
         }
     }
 
@@ -1843,6 +1858,24 @@ mod tests {
         );
         let fable = catalog_model("claude-fable-5[1m]", "cursor");
         assert_eq!(fable["api_backend"], "responses");
+        for id in ["cursor-grok-4.6-high", "claude-fable-5-1-high[1m]", "gpt-6-astra"] {
+            let model = catalog_model(id, "cursor");
+            assert_eq!(model["supports_backend_search"], true);
+            assert_eq!(model["supports_tool_use"], true);
+            let request = responses_to_messages(&json!({
+                "model": id,
+                "input": "search",
+                "tools": [{"type": "web_search"}]
+            }))
+            .unwrap();
+            assert_eq!(
+                crate::providers::cursor::request::cursor_request_context(&request)
+                    .web_search_enabled,
+                Some(true)
+            );
+        }
+        assert_eq!(catalog_model("grok-4.5", "grok")["supports_backend_search"], false);
+        assert_eq!(catalog_model("unknown", "configured")["supports_backend_search"], false);
     }
 
     #[test]
@@ -1852,6 +1885,7 @@ mod tests {
         assert_eq!(model["context_window"], 500_000);
         assert_eq!(model["model"], "grok-4.6");
         assert_eq!(model["supports_reasoning_effort"], true);
+        assert_eq!(model["supports_backend_search"], true);
         assert!(
             model["reasoning_efforts"]
                 .as_array()
@@ -1859,6 +1893,63 @@ mod tests {
                 .iter()
                 .any(|item| item["value"] == "low")
         );
+    }
+
+    #[test]
+    fn responses_usage_includes_cache_reads_and_writes_in_stream_and_json() {
+        for (input, cached, written, output) in
+            [(4, 26_201, 336, 20), (14_872, 512, 0, 47), (16, 0, 0, 39), (0, 0, 2_000, 1)]
+        {
+            let message = json!({
+                "model": "claude-fixture",
+                "content": [{"type":"text", "text":"complete answer"}],
+                "stop_reason": "end_turn",
+                "usage": {
+                    "input_tokens":input, "output_tokens":output,
+                    "cache_read_input_tokens":cached,
+                    "cache_creation_input_tokens":written
+                }
+            });
+            let response = messages_json_to_responses(&message, "resp_cache", "claude-fixture");
+            let expected = json!({
+                "input_tokens": input + cached + written,
+                "output_tokens": output,
+                "total_tokens": input + cached + written + output,
+                "input_tokens_details": {"cached_tokens":cached,"cache_write_tokens":written},
+                "output_tokens_details": {"reasoning_tokens":0}
+            });
+            assert_eq!(response["status"], "completed");
+            assert_eq!(response["usage"], expected);
+
+            // Start carries input/cache counters; later output-only updates
+            // and nullable heartbeats must not discard or double-count them.
+            let mut translator =
+                AnthropicToResponses::new("resp_cache".into(), "claude-fixture".into());
+            let mut bytes = translator.push(&encode_sse_event(
+                None,
+                &json!({
+                    "type":"message_start", "message":{"usage":message["usage"]}
+                })
+                .to_string(),
+            ));
+            for usage in [
+                json!({"output_tokens":output}),
+                json!({"input_tokens":null,"cache_read_input_tokens":null,"cache_creation_input_tokens":null}),
+            ] {
+                bytes.extend(
+                    translator.push(&encode_sse_event(
+                        None,
+                        &json!({
+                            "type":"message_delta", "usage":usage
+                        })
+                        .to_string(),
+                    )),
+                );
+            }
+            bytes.extend(translator.push(&encode_sse_event(None, r#"{"type":"message_stop"}"#)));
+            bytes.extend(translator.finish());
+            assert_eq!(terminal_response(&bytes).unwrap()["usage"], expected);
+        }
     }
 
     #[test]

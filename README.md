@@ -19,6 +19,21 @@ cargo clippy --workspace --all-targets --jobs 8 -- -D warnings
 
 Runtime credentials and production configuration are never committed.
 
+## Cursor Responses interoperability
+
+Cursor's Messages-to-Responses converter reports inclusive `input_tokens`
+(ordinary input plus cache reads and writes), with separate
+`input_tokens_details.cached_tokens` and `cache_write_tokens` counters.
+`total_tokens` is input plus output, without counting cache tokens twice.
+Streaming and non-streaming responses use the same conversion.
+
+The model catalog advertises Cursor's hosted web search via
+`supports_backend_search: true`. Responses clients must request
+`{"type":"web_search"}` in `tools` to enable it; a custom function with that
+name stays client-owned. Grok catalog entries retain their model-specific
+search support. Hosted calls use Responses search lifecycle/output items and
+can be replayed in subsequent requests.
+
 ## Codex alignment and Astra pricing
 
 The bundled catalog tracks `openai/codex` commit
