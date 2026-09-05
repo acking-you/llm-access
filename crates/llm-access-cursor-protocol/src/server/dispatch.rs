@@ -1,0 +1,486 @@
+//! Same-model, key-authorized transport failover shared by both HTTP protocols.
+//!
+//! Each transport is visited once. An HTTP rejection or an explicit pre-output
+//! SSE rejection can move to the other adapter. Lifecycle/thinking frames are
+//! speculative until text/tools commit; discard that prelude on a switch.
+//! Heartbeat comments keep the downstream alive without leaking response ids.
+
+use std::{sync::Arc, time::Duration};
+
+use axum::{
+    body::Body,
+    http::{HeaderMap, StatusCode},
+    response::Response,
+};
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use llm_access_support::sse::{SseDecoder, SseEvent};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::{
+    anthropic::{json_error, schema::MessagesRequest},
+    provider::{Provider, RequestContext},
+};
+
+const MAX_PRELUDE_BYTES: usize = 1024 * 1024;
+const HEARTBEAT: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+pub(super) enum ProviderRequest {
+    Messages(MessagesRequest),
+    Responses { body: Value, headers: HeaderMap },
+}
+
+impl ProviderRequest {
+    fn portable(&self) -> bool {
+        let value = match self {
+            Self::Messages(body) => serde_json::to_value(body).expect("Messages JSON"),
+            Self::Responses {
+                body, ..
+            } => body.clone(),
+        };
+        if value
+            .get("previous_response_id")
+            .is_some_and(|id| !id.is_null() && id.as_str() != Some(""))
+        {
+            return false;
+        }
+        let mut calls = std::collections::BTreeSet::new();
+        let mut results = Vec::new();
+        let mut inspect = |item: &Value| match item["type"].as_str() {
+            Some("function_call" | "custom_tool_call") => {
+                if let Some(id) = item["call_id"].as_str() {
+                    calls.insert(id.to_string());
+                }
+            },
+            Some("tool_use" | "server_tool_use") => {
+                if let Some(id) = item["id"].as_str() {
+                    calls.insert(id.to_string());
+                }
+            },
+            Some("function_call_output" | "custom_tool_call_output") => {
+                if let Some(id) = item["call_id"].as_str() {
+                    results.push(id.to_string());
+                }
+            },
+            Some("tool_result") => {
+                if let Some(id) = item["tool_use_id"].as_str() {
+                    results.push(id.to_string());
+                }
+            },
+            _ => {},
+        };
+        for item in value["input"].as_array().into_iter().flatten() {
+            // Ordinary encrypted continuations stay on their original adapter.
+            // Authorized moderation fallback has already applied PlaintextOnly.
+            if item
+                .get("encrypted_content")
+                .is_some_and(|value| !value.is_null())
+            {
+                return false;
+            }
+            inspect(item);
+        }
+        for message in value["messages"].as_array().into_iter().flatten() {
+            for block in message["content"].as_array().into_iter().flatten() {
+                inspect(block);
+            }
+        }
+        results.iter().all(|id| calls.contains(id))
+    }
+
+    async fn call(&self, provider: &dyn Provider, model: &str, ctx: RequestContext) -> Response {
+        match self {
+            Self::Messages(body) => provider.handle_messages(body.clone(), ctx).await,
+            Self::Responses {
+                body,
+                headers,
+            } => {
+                provider
+                    .handle_responses(body.clone(), model.to_string(), ctx, headers.clone())
+                    .await
+            },
+        }
+    }
+
+    fn error_event(&self, status: u16, message: &str) -> Bytes {
+        let kind = crate::retry::anthropic_error_kind_for_status(status, message);
+        let (event, data) = match self {
+            Self::Messages(_) => {
+                ("error", json!({"type":"error", "error":{"type":kind,"message":message}}))
+            },
+            Self::Responses {
+                ..
+            } => (
+                "error",
+                json!({"type":"error", "code":crate::retry::responses_error_code(Some(kind),message),"message":message}),
+            ),
+        };
+        Bytes::from(format!("event: {event}\ndata: {data}\n\n"))
+    }
+}
+
+struct Dispatch {
+    fallback: Option<Arc<dyn Provider>>,
+    model: String,
+    context: RequestContext,
+    request: ProviderRequest,
+}
+
+impl Dispatch {
+    fn commit(&self) {
+        if let Some(monitor) = &self.context.monitor {
+            monitor.commit_transport(&self.context.req_id);
+        }
+    }
+
+    fn switch(&mut self, status: u16, message: &str) -> Option<Arc<dyn Provider>> {
+        if !retryable(status, message) {
+            return None;
+        }
+        let fallback = self.fallback.take()?;
+        let managed = self.context.managed_cursor.as_ref()?;
+        self.context.managed_cursor = Some(managed.next_transport());
+        if let Some(monitor) = &self.context.monitor {
+            monitor.transport_failover(&self.context.req_id, fallback.name(), status, message);
+        }
+        self.context.provider = fallback.name().to_string();
+        Some(fallback)
+    }
+
+    async fn call(&self, provider: &dyn Provider) -> Response {
+        self.request
+            .call(provider, &self.model, self.context.clone())
+            .await
+    }
+}
+
+/// Only explicit pre-output rejections are replayed. Neither a disconnected
+/// stream nor an ambiguous/active operation is proof that execution stopped.
+fn retryable(status: u16, message: &str) -> bool {
+    let status = crate::retry::classify_proxy_error_status(status, message);
+    let lower = message.to_ascii_lowercase();
+    matches!(status, 401 | 429 | 500 | 502 | 503 | 504)
+        && !lower.contains("already active for this session")
+        && !lower.contains("upstream response stream failed")
+        && !lower.contains("stream ended without")
+        && !lower.contains("stream is invalid")
+        && !lower.contains("upstream stream failed")
+}
+
+pub(super) async fn dispatch(
+    provider: Arc<dyn Provider>,
+    fallback: Option<Arc<dyn Provider>>,
+    model: String,
+    context: RequestContext,
+    request: ProviderRequest,
+) -> Response {
+    // Preserve ordinary single-transport timing, errors and streaming.
+    if fallback.is_none() || !request.portable() {
+        return request.call(provider.as_ref(), &model, context).await;
+    }
+    if let Some(monitor) = &context.monitor {
+        monitor.defer_transport_failure(&context.req_id);
+    }
+    let mut state = Dispatch {
+        fallback,
+        model,
+        context,
+        request,
+    };
+    let mut response = state.call(provider.as_ref()).await;
+    if !response.status().is_success() {
+        let (rebuilt, status, message) = inspect_error(response).await;
+        response = if let Some(next) = state.switch(status, &message) {
+            state.call(next.as_ref()).await
+        } else {
+            rebuilt
+        };
+    }
+    if !is_sse(&response) || !response.status().is_success() {
+        state.commit();
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    // A second transport has its own request id/rate limits. Never publish
+    // first-attempt provider headers as if they described the final account.
+    parts.headers = parts
+        .headers
+        .iter()
+        .filter(|(name, _)| {
+            matches!(
+                name.as_str(),
+                "content-type" | "cache-control" | "access-control-allow-origin"
+            )
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tx.closed() => {},
+            _ = pump(&tx, body, state) => {},
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|chunk| (chunk, rx))
+    });
+    Response::from_parts(parts, Body::from_stream(stream))
+}
+
+fn is_sse(response: &Response) -> bool {
+    response
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("text/event-stream"))
+}
+
+async fn inspect_error(response: Response) -> (Response, u16, String) {
+    let status = response.status();
+    let (parts, body) = response.into_parts();
+    match axum::body::to_bytes(body, MAX_PRELUDE_BYTES).await {
+        Ok(bytes) => {
+            let message = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .pointer("/error/message")
+                        .or_else(|| value.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+            (Response::from_parts(parts, Body::from(bytes)), status.as_u16(), message)
+        },
+        Err(_) => (
+            json_error(
+                StatusCode::BAD_GATEWAY,
+                "api_error",
+                "upstream error body could not be read",
+            ),
+            409,
+            "upstream error body could not be read".into(),
+        ),
+    }
+}
+
+enum Decision {
+    Prelude,
+    Commit,
+    Failure(u16, String),
+}
+
+fn classify(event: &SseEvent) -> Decision {
+    if event.data.trim().is_empty() {
+        return Decision::Prelude;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
+        return Decision::Commit;
+    };
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .or(event.event.as_deref())
+        .unwrap_or("");
+    if matches!(kind, "error" | "response.failed") {
+        let error = value
+            .pointer("/response/error")
+            .or_else(|| value.get("error"))
+            .unwrap_or(&value);
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("upstream rejected the request");
+        let code = error
+            .get("code")
+            .filter(|code| code.as_str().is_some_and(|code| !code.is_empty()))
+            .or_else(|| error.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let status = match code {
+            "rate_limit_error" | "rate_limit" | "rate_limit_exceeded" => 429,
+            "authentication_error" | "invalid_api_key" => 401,
+            "permission_error" | "permission_denied" => 403,
+            "invalid_request_error" | "invalid_request" | "context_length_exceeded" => 400,
+            "overloaded_error" => 503,
+            "api_error" | "server_error" => 502,
+            _ => 409, // Unknown failure semantics must not create a new Run.
+        };
+        return Decision::Failure(
+            crate::retry::classify_proxy_error_status(status, message),
+            message.to_string(),
+        );
+    }
+    let prelude = match kind {
+        // Reached only while deciding a speculative prelude: any earlier
+        // text/tool block has already committed the attempt permanently.
+        "ping" | "content_block_stop" => true,
+        "message_start" => value
+            .pointer("/message/content")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty),
+        "response.created" | "response.in_progress" => value
+            .pointer("/response/output")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty),
+        "content_block_start" => {
+            let block = &value["content_block"];
+            block["type"] == "thinking"
+                || (block["type"] == "text" && block["text"].as_str() == Some(""))
+        },
+        "content_block_delta" => {
+            matches!(value["delta"]["type"].as_str(), Some("thinking_delta" | "signature_delta"))
+        },
+        "response.output_item.added" => {
+            value["item"]["type"] == "reasoning"
+                || (value["item"]["type"] == "message"
+                    && value["item"]["content"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty))
+        },
+        "response.output_item.done" => value["item"]["type"] == "reasoning",
+        "response.content_part.added" => {
+            value["part"]["type"] == "output_text" && value["part"]["text"].as_str() == Some("")
+        },
+        _ => kind.starts_with("response.reasoning"),
+    };
+    if prelude { Decision::Prelude } else { Decision::Commit }
+}
+
+async fn pump(
+    tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    mut body: Body,
+    mut state: Dispatch,
+) {
+    let mut decoder = SseDecoder::new(MAX_PRELUDE_BYTES);
+    let mut prelude = Vec::new();
+    let mut committed = false;
+    let mut heartbeat =
+        tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
+    loop {
+        let frame = tokio::select! {
+            frame = body.frame() => frame,
+            _ = heartbeat.tick() => {
+                if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() { return; }
+                continue;
+            },
+        };
+        let chunk = match frame {
+            Some(Ok(frame)) => match frame.into_data() {
+                Ok(chunk) => chunk,
+                Err(_) => continue,
+            },
+            Some(Err(error)) => {
+                state.commit();
+                let _ = tx.send(Err(std::io::Error::other(error))).await;
+                return;
+            },
+            None => {
+                if !committed {
+                    let message = "upstream stream ended without a committed response";
+                    if let Some(monitor) = &state.context.monitor {
+                        monitor.provider_attempt_failed(&state.context.req_id, Some(502), message);
+                    }
+                    prelude.extend_from_slice(&state.request.error_event(502, message));
+                }
+                state.commit();
+                if !prelude.is_empty() {
+                    let _ = tx.send(Ok(Bytes::from(prelude))).await;
+                }
+                return;
+            },
+        };
+        if committed {
+            if let Ok(events) = decoder.push(&chunk) {
+                for event in events {
+                    if let Decision::Failure(status, message) = classify(&event)
+                        && let Some(monitor) = &state.context.monitor
+                    {
+                        monitor.provider_attempt_failed(
+                            &state.context.req_id,
+                            Some(status),
+                            message,
+                        );
+                    }
+                }
+            }
+            if tx.send(Ok(chunk)).await.is_err() {
+                return;
+            }
+            continue;
+        }
+        prelude.extend_from_slice(&chunk);
+        let mut failure = None;
+        match decoder.push(&chunk) {
+            Ok(events) => {
+                for event in events {
+                    match classify(&event) {
+                        Decision::Prelude => {},
+                        Decision::Commit => {
+                            committed = true;
+                        },
+                        Decision::Failure(status, message) => {
+                            failure = Some((status, message));
+                            break;
+                        },
+                    }
+                }
+            },
+            Err(_) => committed = true,
+        }
+        if let Some((status, message)) = failure {
+            if !committed && let Some(next) = state.switch(status, &message) {
+                // Drop the failed stream before acquiring any replacement account.
+                drop(body);
+                prelude.clear();
+                decoder = SseDecoder::new(MAX_PRELUDE_BYTES);
+                let call = state.call(next.as_ref());
+                tokio::pin!(call);
+                let response = loop {
+                    tokio::select! {
+                        response = &mut call => break response,
+                        _ = heartbeat.tick() => {
+                            if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() { return; }
+                        },
+                    }
+                };
+                if response.status().is_success() && is_sse(&response) {
+                    body = response.into_body();
+                    continue;
+                }
+                let (_, status, message) = inspect_error(response).await;
+                if let Some(monitor) = &state.context.monitor {
+                    monitor.provider_attempt_failed(&state.context.req_id, Some(status), &message);
+                }
+                state.commit();
+                let _ = tx
+                    .send(Ok(state.request.error_event(status, &message)))
+                    .await;
+                return;
+            }
+            if let Some(monitor) = &state.context.monitor {
+                monitor.provider_attempt_failed(&state.context.req_id, Some(status), message);
+            }
+            committed = true;
+        }
+        // Bound speculative buffering. If the upstream produces a very large
+        // prelude, commit it and permanently disable replay for this request.
+        if committed || prelude.len() >= MAX_PRELUDE_BYTES {
+            committed = true;
+            state.fallback = None;
+            state.commit();
+            if tx
+                .send(Ok(Bytes::from(std::mem::take(&mut prelude))))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -8,8 +8,8 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -17,10 +17,10 @@ use std::{
 use arc_swap::ArcSwap;
 use llm_access_core::store::{
     AdminCursorAccountStore, AdminKey, AdminKeyStore, AuthenticatedKey, CursorUpstream,
-    ProviderCursorRoute, ProviderRouteStore, PROTOCOL_ANTHROPIC, PROVIDER_CURSOR,
+    PROTOCOL_ANTHROPIC, PROVIDER_CURSOR, ProviderCursorRoute, ProviderRouteStore,
 };
 use llm_access_support::provider_auth::{
-    validate_provider_key, ProviderAccessRequirement, ProviderAuthError,
+    ProviderAccessRequirement, ProviderAuthError, validate_provider_key,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -39,6 +39,7 @@ struct DispatchSnapshot {
     by_hash: HashMap<String, Arc<DispatchEntry>>,
     by_key_id: HashMap<String, Arc<DispatchEntry>>,
     models: Arc<[(String, String)]>,
+    account_models: HashMap<String, Arc<[String]>>,
     loaded_at_ms: i64,
 }
 
@@ -112,6 +113,17 @@ impl CursorDispatchSource {
                 CursorUpstream::Grok => "grok",
             };
             if let Some(upstream) = account.upstream_snapshot {
+                snapshot.account_models.insert(
+                    account.name,
+                    upstream
+                        .models
+                        .iter()
+                        .flat_map(|model| {
+                            std::iter::once(model.model_id.clone()).chain(model.aliases.clone())
+                        })
+                        .collect::<Vec<_>>()
+                        .into(),
+                );
                 models.extend(
                     upstream
                         .models
@@ -181,6 +193,11 @@ impl CursorDispatchCache {
     /// Return the model catalog already loaded alongside the dispatch view.
     pub fn advertised_models(&self) -> Arc<[(String, String)]> {
         Arc::clone(&self.snapshot.load().models)
+    }
+
+    /// Snapshot account entitlements once when constructing a request pool.
+    pub fn account_model_catalogs(&self) -> HashMap<String, Arc<[String]>> {
+        self.snapshot.load().account_models.clone()
     }
 
     /// Apply one completed request's billable usage to the local key view.
@@ -370,6 +387,7 @@ mod tests {
             by_hash: HashMap::from([(sha256_hex(secret.as_bytes()), Arc::clone(&entry))]),
             by_key_id: HashMap::from([("key-1".into(), entry)]),
             models: Arc::from([]),
+            account_models: HashMap::new(),
             loaded_at_ms: 1,
         }
     }
@@ -416,6 +434,9 @@ mod tests {
     #[test]
     fn rotated_account_auth_updates_every_key_route() {
         let mut original = snapshot("secret", "active", 20);
+        original
+            .account_models
+            .insert("grok-a".into(), vec!["grok-4.6".into()].into());
         let entry = original.by_key_id.get_mut("key-1").expect("entry");
         let mut replacement = (**entry).clone();
         replacement.routes = vec![ProviderCursorRoute {
@@ -443,6 +464,7 @@ mod tests {
             snapshot_with_account_auth_json(&Arc::new(original), "grok-a", r#"{"access":"new"}"#);
 
         assert_eq!(updated.by_key_id["key-1"].routes[0].auth_json, r#"{"access":"new"}"#);
+        assert_eq!(&*updated.account_models["grok-a"], &["grok-4.6".to_string()]);
         assert!(Arc::ptr_eq(&updated.by_key_id["key-1"], &updated.by_hash[&sha256_hex(b"secret")]));
     }
 }

@@ -20,6 +20,7 @@ use crate::{
 pub(super) struct ModelRoute {
     pub(super) model: String,
     pub(super) provider: Arc<dyn Provider>,
+    pub(super) fallback: Option<Arc<dyn Provider>>,
 }
 
 pub(super) struct ModelRouteError {
@@ -57,6 +58,8 @@ pub(super) fn resolve_model_route(
             model: Some(model),
         });
     };
+    let fallback =
+        managed.and_then(|managed| registry.failover_provider(&model, provider.name(), managed));
     let model = if provider.name() == "grok" {
         model.strip_prefix("grok:").unwrap_or(&model).to_string()
     } else {
@@ -65,6 +68,7 @@ pub(super) fn resolve_model_route(
     Ok(ModelRoute {
         model,
         provider,
+        fallback,
     })
 }
 

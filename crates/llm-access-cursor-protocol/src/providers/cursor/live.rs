@@ -11722,7 +11722,7 @@ pub fn live_sse_response(
                                     .unwrap_or("-");
                                 log_live_stream_request_failed(req_id, status, &error);
                                 if let Some((ref handle, ref req_id)) = state.monitor {
-                                    handle.request_failed(req_id, Some(status), error.clone());
+                                    handle.provider_attempt_failed(req_id, Some(status), error.clone());
                                 }
                                 let data = serde_json::json!({
                                     "type": "error",
@@ -11747,7 +11747,7 @@ pub fn live_sse_response(
                                         "Cursor stream ended without turn_ended",
                                     );
                                     if let Some((ref handle, ref req_id)) = state.monitor {
-                                        handle.request_failed(
+                                        handle.provider_attempt_failed(
                                             req_id,
                                             Some(502),
                                             "Cursor stream ended without turn_ended",

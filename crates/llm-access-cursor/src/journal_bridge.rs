@@ -203,6 +203,7 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         "client_type": request.client_type,
         "effort": request.effort,
         "transport": request.provider,
+        "transport_attempts": request.transport_attempts,
         "stream_chunks": request.stream_chunks,
         "status": request.status.label(),
         "timing_phases_ms": request.request_metadata.phase_ms,
@@ -303,6 +304,7 @@ mod tests {
     fn completion_keeps_shared_route_identity() {
         let now = SystemTime::now();
         let event = event_from_completed(&CompletedRequest {
+            transport_attempts: Vec::new(),
             request_id: "request-1".into(),
             session_id: Some("session-1".into()),
             provider: Some("cursor".into()),
@@ -439,6 +441,7 @@ mod tests {
     fn completed_request() -> CompletedRequest {
         let now = SystemTime::now();
         CompletedRequest {
+            transport_attempts: Vec::new(),
             request_id: "request-1".into(),
             session_id: None,
             provider: Some("cursor".into()),
@@ -472,5 +475,32 @@ mod tests {
             responses_adaptation: None,
             final_event_type: None,
         }
+    }
+
+    #[test]
+    fn transport_failover_attempts_survive_journal_conversion() {
+        let mut request = completed_request();
+        request.key_id = Some("fallback-key".into());
+        request.key_name = Some("fallback".into());
+        request.provider = Some("grok".into());
+        request.account_name = Some("grok-a".into());
+        request.transport_attempts = vec![serde_json::json!({
+            "transport":"cursor", "account_name":"cursor-a", "status_code":429,
+            "next_transport":"grok", "error":"account quota exceeded"
+        })];
+        let event = event_from_completed(&request).expect("managed request produces a usage event");
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("usage event retains routing diagnostics"),
+        )
+        .expect("routing diagnostics are valid JSON");
+        assert_eq!(diagnostics["transport"], "grok");
+        assert_eq!(
+            diagnostics["transport_attempts"],
+            serde_json::json!(request.transport_attempts)
+        );
+        assert_eq!(event.account_name.as_deref(), Some("grok-a"));
     }
 }

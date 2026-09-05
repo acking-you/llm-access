@@ -31,6 +31,35 @@ pub trait Provider: Send + Sync {
     fn supported_models(&self) -> Vec<String>;
     async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response;
     async fn handle_count_tokens(&self, body: MessagesRequest, ctx: RequestContext) -> Response;
+    async fn handle_responses(
+        &self,
+        body: serde_json::Value,
+        model: String,
+        ctx: RequestContext,
+        _headers: http::HeaderMap,
+    ) -> Response {
+        let mut messages = match crate::openai::responses_to_messages(&body) {
+            Ok(messages) => messages,
+            Err(error) => {
+                return crate::anthropic::json_error(
+                    http::StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    error.to_string(),
+                );
+            },
+        };
+        messages.model = Some(model.clone());
+        let functions = crate::openai::request::prepare_cursor_functions(
+            &mut messages,
+            body.get("tool_choice"),
+        );
+        crate::server::responses::wrap_anthropic_as_responses_with_functions(
+            self.handle_messages(messages, ctx).await,
+            &model,
+            functions,
+        )
+        .await
+    }
 }
 
 /// One Cursor-gateway credential admitted by the shared control plane.
@@ -174,6 +203,10 @@ pub trait CursorAccountPool: Send + Sync {
     /// The adapter owns ordering and failover selection after this filter.
     fn candidates(&self, upstream: CursorUpstream) -> Vec<CursorCredential>;
 
+    /// Last provider-advertised account catalog. Missing is unknown, not
+    /// evidence that another transport can serve the requested model.
+    fn model_catalog(&self, account_name: &str) -> Option<Arc<[String]>>;
+
     /// Acquire the shared account-policy permit for one candidate.
     fn try_acquire(
         &self,
@@ -222,6 +255,8 @@ pub struct ManagedCursorContext {
     /// Keeps the shared key-level request permit alive through streaming.
     _key_lease: Arc<dyn CursorRequestLease>,
     selection: Arc<Mutex<CursorSelectionState>>,
+    model_filter: Option<(String, Option<String>)>,
+    require_advertised_model: bool,
 }
 
 impl fmt::Debug for ManagedCursorContext {
@@ -247,12 +282,70 @@ impl ManagedCursorContext {
             pool,
             _key_lease: key_lease,
             selection: Arc::new(Mutex::new(CursorSelectionState::default())),
+            model_filter: None,
+            require_advertised_model: false,
         }
     }
 
     /// Snapshot request-eligible candidates.
     pub fn candidates(&self, upstream: CursorUpstream) -> Vec<CursorCredential> {
-        self.pool.candidates(upstream)
+        self.pool
+            .candidates(upstream)
+            .into_iter()
+            .filter(|candidate| match self.model_available(candidate) {
+                Some(available) => available,
+                None => !self.require_advertised_model,
+            })
+            .collect()
+    }
+
+    /// Apply request-model eligibility without querying storage.
+    pub fn with_model(mut self, model: &str, effort: Option<String>) -> Self {
+        self.model_filter = Some((model.to_string(), effort));
+        self
+    }
+
+    pub(crate) fn has_advertised_model(&self, upstream: CursorUpstream) -> bool {
+        self.candidates(upstream)
+            .iter()
+            .any(|candidate| self.model_available(candidate) == Some(true))
+    }
+
+    fn model_available(&self, candidate: &CursorCredential) -> Option<bool> {
+        let (model, effort) = self.model_filter.as_ref()?;
+        let catalog = self.pool.model_catalog(&candidate.account_name)?;
+        let model = crate::registry::normalize_incoming_model(model);
+        let wire = match candidate.upstream {
+            CursorUpstream::Cursor => {
+                let model = crate::providers::cursor::model::apply_effort_to_cursor_model(
+                    &model,
+                    effort.as_deref(),
+                );
+                crate::providers::cursor::model::resolve_cursor_model(&model)
+                    .ok()?
+                    .model_id
+            },
+            CursorUpstream::Grok => model.strip_prefix("grok:").unwrap_or(&model).to_string(),
+        };
+        Some(catalog.iter().any(|id| id == &wire))
+    }
+
+    /// A transport is visited at most once by the outer dispatcher. Retain
+    /// attempted account identities, but release the old permit and give the
+    /// new transport its own bounded account-failover budget.
+    pub(crate) fn next_transport(&self) -> Self {
+        let mut next = self.clone();
+        next.require_advertised_model = true;
+        let attempted_accounts = self.attempted_accounts();
+        self.selection
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .current = None;
+        next.selection = Arc::new(Mutex::new(CursorSelectionState {
+            attempted_accounts,
+            ..CursorSelectionState::default()
+        }));
+        next
     }
 
     /// Acquire and remember one candidate unless another selection won the

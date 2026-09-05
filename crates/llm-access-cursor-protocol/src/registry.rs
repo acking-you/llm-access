@@ -37,6 +37,10 @@ pub struct Registry {
 }
 
 impl Registry {
+    #[cfg(test)]
+    pub(crate) fn register_test_provider(&mut self, provider: Arc<dyn Provider>) {
+        self.handlers.insert(provider.name().to_string(), provider);
+    }
     /// Register both retained transports: Cursor and Grok.
     pub fn new() -> Self {
         let mut models = BTreeMap::new();
@@ -140,10 +144,10 @@ impl Registry {
     }
 
     /// Resolve the shared Grok 4.6 alias using only the key-admitted accounts.
-    /// Keep one session on one transport while its eligible pool is unchanged:
-    /// Cursor's live tool continuations and Grok's reasoning items cannot be
-    /// switched between transports on every turn. Explicit prefixes bypass
-    /// automatic transport selection, never the key/group/account policy.
+    /// Keep the initial transport stable while the eligible pool is unchanged.
+    /// The shared dispatcher may switch after a replay-safe failure; normal
+    /// turns are not randomly moved across provider-specific continuations.
+    /// Explicit prefixes pin the transport, never bypass key/account policy.
     pub fn provider_for_request(
         &self,
         raw_model: &str,
@@ -159,6 +163,33 @@ impl Registry {
             return self.provider(provider);
         }
         self.provider_for_model(raw_model)
+    }
+
+    /// Explicit transport prefixes remain a pin. Otherwise a failover may
+    /// only use an implemented transport with a positively advertised model
+    /// in this key's authorized account pool.
+    pub(crate) fn failover_provider(
+        &self,
+        model: &str,
+        current: &str,
+        managed: &ManagedCursorContext,
+    ) -> Option<Arc<dyn Provider>> {
+        if model.starts_with("grok:")
+            || CURSOR_PREFIXES
+                .iter()
+                .any(|prefix| model.starts_with(prefix))
+        {
+            return None;
+        }
+        let (other, upstream) = match current {
+            "cursor" if GROK_MODELS.contains(&model) => ("grok", CursorUpstream::Grok),
+            "grok" => ("cursor", CursorUpstream::Cursor),
+            _ => return None,
+        };
+        managed
+            .has_advertised_model(upstream)
+            .then(|| self.provider(other))
+            .flatten()
     }
 
     /// Human-readable unknown-model diagnostic.
@@ -249,6 +280,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::provider::CursorAccountPool for Pool {
+        fn model_catalog(&self, _: &str) -> Option<Arc<[String]>> {
+            None
+        }
         fn candidates(&self, upstream: CursorUpstream) -> Vec<crate::provider::CursorCredential> {
             self.0
                 .iter()

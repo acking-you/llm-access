@@ -279,6 +279,21 @@ impl Default for GrokProvider {
 
 #[async_trait]
 impl Provider for GrokProvider {
+    async fn handle_responses(
+        &self,
+        body: serde_json::Value,
+        model: String,
+        ctx: RequestContext,
+        headers: http::HeaderMap,
+    ) -> Response {
+        self.handle_responses_raw(
+            &serde_json::to_vec(&body).expect("JSON value"),
+            model,
+            ctx,
+            &headers,
+        )
+        .await
+    }
     fn name(&self) -> &'static str {
         "grok"
     }
@@ -560,7 +575,7 @@ fn passthrough_response(
                 },
                 Err(_) => {
                     if let Some(monitor) = monitor.as_ref() {
-                        monitor.request_failed(
+                        monitor.provider_attempt_failed(
                             req_id.as_str(),
                             Some(StatusCode::BAD_GATEWAY.as_u16()),
                             "Grok upstream response stream failed",
@@ -782,7 +797,7 @@ where
     ) -> Vec<u8> {
         self.error_sent = true;
         if let Some(monitor) = self.monitor.as_ref() {
-            monitor.request_failed(
+            monitor.provider_attempt_failed(
                 &self.req_id,
                 Some(StatusCode::BAD_GATEWAY.as_u16()),
                 error_message,

@@ -138,10 +138,21 @@ impl GrokClient {
             .body(body.to_vec())
             .send()
             .await
-            .map_err(|_| GrokError {
-                status: StatusCode::BAD_GATEWAY,
+            .map_err(|error| GrokError {
+                // Once sending may have begun, another account/transport can
+                // duplicate a Run. Only a failed connection is safe to replay.
+                status: if error.is_connect() {
+                    StatusCode::BAD_GATEWAY
+                } else {
+                    StatusCode::CONFLICT
+                },
                 retry_after: None,
-                message: "Grok upstream request failed".into(),
+                message: if error.is_connect() {
+                    "Grok upstream connect failed"
+                } else {
+                    "Grok upstream request acceptance is ambiguous"
+                }
+                .into(),
             })?;
         let status = response.status();
         if !status.is_success() {
@@ -306,6 +317,35 @@ fn responses_url(base_url: &str) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn connect_failure_is_retryable_but_accepted_connection_reset_is_ambiguous() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            // The request reached the upstream, but no HTTP response exists.
+        });
+        let client =
+            super::GrokClient::new(format!("http://{address}/v1"), "test".into(), None).unwrap();
+        let error = client
+            .post_bytes_with_headers("fixture", b"{}", &[])
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status, http::StatusCode::CONFLICT);
+        assert!(error.message.contains("acceptance is ambiguous"));
+        server.await.unwrap();
+        let error = client
+            .post_bytes_with_headers("fixture", b"{}", &[])
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status, http::StatusCode::BAD_GATEWAY);
+        assert!(error.message.contains("connect failed"));
+    }
     use std::sync::Arc;
 
     use super::{GrokClient, responses_url};

@@ -1,0 +1,732 @@
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use async_trait::async_trait;
+use llm_access_core::{store::CursorUpstream, usage::ModerationFallbackTrace};
+
+use super::*;
+use crate::{
+    monitor::{EndpointKind, MonitorHandle, RequestStatus},
+    provider::{
+        ClaudeCodeAgentHeaders, CursorAccountPool, CursorAccountPoolError, CursorCredential,
+        CursorRequestLease, ManagedCursorContext, ManagedRequestMetadata, ManagedRouteMetadata,
+    },
+    server::telemetry::{RequestMonitorGuard, monitor_response_body},
+};
+
+struct Lease(Arc<AtomicUsize>);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct Pool {
+    catalogs: HashMap<String, Arc<[String]>>,
+    active_leases: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl CursorAccountPool for Pool {
+    fn candidates(&self, upstream: CursorUpstream) -> Vec<CursorCredential> {
+        let name = match upstream {
+            CursorUpstream::Cursor => "cursor-a",
+            CursorUpstream::Grok => "grok-a",
+        };
+        vec![CursorCredential {
+            upstream,
+            account_name: name.into(),
+            access_token: "fixture".into(),
+            refresh_token: None,
+            api_key: None,
+            expires_at_ms: None,
+            issuer: None,
+            client_id: None,
+            proxy: None,
+        }]
+    }
+    fn model_catalog(&self, name: &str) -> Option<Arc<[String]>> {
+        self.catalogs.get(name).cloned()
+    }
+    fn try_acquire(&self, _: &str) -> Result<Arc<dyn CursorRequestLease>, CursorAccountPoolError> {
+        assert_eq!(
+            self.active_leases.fetch_add(1, Ordering::SeqCst),
+            0,
+            "previous account permit must be released"
+        );
+        Ok(Arc::new(Lease(Arc::clone(&self.active_leases))))
+    }
+    async fn refresh(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<CursorCredential>, CursorAccountPoolError> {
+        panic!("test dispatch does not refresh credentials")
+    }
+}
+
+fn managed(catalogs: &[(&str, &[&str])]) -> (ManagedCursorContext, Arc<AtomicUsize>) {
+    let active_leases = Arc::new(AtomicUsize::new(0));
+    let pool = Pool {
+        catalogs: catalogs
+            .iter()
+            .map(|(account, ids)| {
+                (
+                    account.to_string(),
+                    ids.iter()
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>()
+                        .into(),
+                )
+            })
+            .collect(),
+        active_leases: Arc::clone(&active_leases),
+    };
+    let context = ManagedCursorContext::new(
+        ManagedRouteMetadata {
+            key_id: "fallback-key".into(),
+            key_name: "fixture".into(),
+            account_group_id_at_event: Some("authorized-group".into()),
+            route_strategy_at_event: "auto".into(),
+            moderation_enabled: false,
+        },
+        ManagedRequestMetadata {
+            moderation_fallback: Some(ModerationFallbackTrace {
+                invocation_id: "invoke".into(),
+                source_usage_event_id: "source-usage".into(),
+                cursor_usage_event_id: "inner-usage".into(),
+                review_id: "review-id".into(),
+                source_key_id: "source-key".into(),
+                source_provider: "codex".into(),
+            }),
+            ..Default::default()
+        },
+        Arc::new(pool),
+        Arc::new(()),
+    )
+    .with_model("grok-4.6", None);
+    (context, active_leases)
+}
+
+fn both() -> (ManagedCursorContext, Arc<AtomicUsize>) {
+    managed(&[("cursor-a", &["cursor-grok-4.6-high"]), ("grok-a", &["grok-4.6"])])
+}
+
+#[derive(Debug)]
+struct Call {
+    provider: String,
+    body: Value,
+    session: Option<String>,
+    review: Option<String>,
+}
+
+struct Stub {
+    name: &'static str,
+    reply: Mutex<Option<Response>>,
+    calls: Arc<Mutex<Vec<Call>>>,
+}
+
+impl Stub {
+    fn provider(
+        name: &'static str,
+        reply: Response,
+        calls: &Arc<Mutex<Vec<Call>>>,
+    ) -> Arc<dyn Provider> {
+        Arc::new(Self {
+            name,
+            reply: Mutex::new(Some(reply)),
+            calls: Arc::clone(calls),
+        })
+    }
+    fn respond(&self, value: Value, ctx: RequestContext) -> Response {
+        let managed = ctx.managed_cursor.as_ref().unwrap();
+        let upstream =
+            if self.name == "cursor" { CursorUpstream::Cursor } else { CursorUpstream::Grok };
+        let selected = managed
+            .select_initial(managed.candidates(upstream).into_iter().next().unwrap())
+            .unwrap();
+        assert_eq!(
+            selected.credential.upstream, upstream,
+            "must never reuse the other transport's credential"
+        );
+        if let Some(monitor) = &ctx.monitor {
+            monitor.account_selected(&ctx.req_id, &selected.credential.account_name);
+            monitor.model_resolved(&ctx.req_id, format!("{}-wire-model", self.name));
+        }
+        self.calls.lock().unwrap().push(Call {
+            provider: self.name.into(),
+            body: value,
+            session: ctx.session_id.clone(),
+            review: managed
+                .request_metadata
+                .moderation_fallback
+                .as_ref()
+                .map(|trace| trace.review_id.clone()),
+        });
+        self.reply
+            .lock()
+            .unwrap()
+            .take()
+            .expect("a transport must be attempted only once")
+    }
+}
+
+#[async_trait]
+impl Provider for Stub {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn supported_models(&self) -> Vec<String> {
+        vec!["grok-4.6".into()]
+    }
+    async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
+        self.respond(serde_json::to_value(body).unwrap(), ctx)
+    }
+    async fn handle_count_tokens(&self, _: MessagesRequest, _: RequestContext) -> Response {
+        panic!("not a model invocation")
+    }
+    async fn handle_responses(
+        &self,
+        body: Value,
+        _: String,
+        ctx: RequestContext,
+        _: HeaderMap,
+    ) -> Response {
+        self.respond(body, ctx)
+    }
+}
+
+fn sse(chunks: Vec<Bytes>) -> Response {
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(futures_util::stream::iter(
+            chunks.into_iter().map(Ok::<_, std::io::Error>),
+        )))
+        .unwrap()
+}
+
+fn event(value: Value) -> Bytes {
+    Bytes::from(format!("event: {}\ndata: {value}\n\n", value["type"].as_str().unwrap()))
+}
+
+fn request(responses: bool) -> ProviderRequest {
+    if responses {
+        ProviderRequest::Responses {
+            body: json!({"model":"grok-4.6","stream":true,"input":[{"role":"user","content":"hello"}]}),
+            headers: HeaderMap::new(),
+        }
+    } else {
+        ProviderRequest::Messages(serde_json::from_value(json!({"model":"grok-4.6","stream":true,"max_tokens":128,"messages":[{"role":"user","content":"hello"}]})).unwrap())
+    }
+}
+
+fn context(
+    managed: ManagedCursorContext,
+    provider: &str,
+    monitor: MonitorHandle,
+) -> RequestContext {
+    monitor.request_started("request", Some("same-session".into()), EndpointKind::Messages);
+    monitor.managed_context_resolved("request", &managed);
+    monitor.provider_selected("request", provider, "grok-4.6", None);
+    RequestContext {
+        req_id: "request".into(),
+        client_request_id: Some("same-operation".into()),
+        stainless_helper: None,
+        session_id: Some("same-session".into()),
+        provider: provider.into(),
+        monitor: Some(monitor),
+        managed_cursor: Some(managed),
+        claude_code: ClaudeCodeAgentHeaders::default(),
+        hold_http_until_live_open: false,
+    }
+}
+
+#[tokio::test]
+async fn http_rejections_switch_both_directions_and_preserve_payload_trace_and_leases() {
+    for (first, second) in [("cursor", "grok"), ("grok", "cursor")] {
+        for responses in [false, true] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let (managed, leases) = both();
+            let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+            let ctx = context(managed, first, monitor.clone());
+            let primary = Stub::provider(
+                first,
+                json_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    "account quota reached",
+                ),
+                &calls,
+            );
+            let fallback = Stub::provider(second, Response::new(Body::from("success")), &calls);
+            let response =
+                dispatch(primary, Some(fallback), "grok-4.6".into(), ctx, request(responses)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let response = monitor_response_body(
+                response,
+                RequestMonitorGuard::new(Some(monitor), "request".into()),
+            );
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+                "success"
+            );
+            let completed = completions.try_recv().unwrap();
+            assert_eq!(completed.status, RequestStatus::Completed);
+            assert_eq!(completed.provider.as_deref(), Some(second));
+            assert_eq!(completed.account_name.as_deref(), Some(format!("{second}-a").as_str()));
+            assert_eq!(completed.transport_attempts[0]["transport"], first);
+            assert_eq!(completed.transport_attempts[0]["status_code"], 429);
+            assert_eq!(completed.quota_failover_count, 1);
+            assert_eq!(leases.load(Ordering::SeqCst), 0);
+            assert!(completions.try_recv().is_err());
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].body, calls[1].body);
+            assert_eq!(calls[0].provider, first);
+            assert_eq!(calls[1].provider, second);
+            assert!(
+                calls
+                    .iter()
+                    .all(|call| call.session.as_deref() == Some("same-session")
+                        && call.review.as_deref() == Some("review-id"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn pre_output_sse_failure_discards_old_lifecycle_and_completes_only_once() {
+    for responses in [false, true] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (managed, leases) = both();
+        let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+        let ctx = context(managed, "cursor", monitor.clone());
+        let old_start = if responses {
+            json!({"type":"response.created","response":{"id":"old-id","output":[]}})
+        } else {
+            json!({"type":"message_start","message":{"id":"old-id","content":[]}})
+        };
+        let failure = event(
+            json!({"type":"error","error":{"type":"rate_limit_error","message":"account exhausted"}}),
+        );
+        let monitor_for_stream = monitor.clone();
+        let stream = futures_util::stream::iter([event(old_start), failure])
+            .enumerate()
+            .map(move |(index, bytes)| {
+                if index == 1 {
+                    monitor_for_stream.provider_attempt_failed(
+                        "request",
+                        Some(429),
+                        "account exhausted",
+                    );
+                }
+                Ok::<_, std::io::Error>(bytes)
+            });
+        let primary = Stub::provider(
+            "cursor",
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(stream))
+                .unwrap(),
+            &calls,
+        );
+        let new_start = if responses {
+            json!({"type":"response.created","response":{"id":"new-id","output":[]}})
+        } else {
+            json!({"type":"message_start","message":{"id":"new-id","content":[]}})
+        };
+        let commit = if responses {
+            json!({"type":"response.output_text.delta","delta":"answer"})
+        } else {
+            json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"answer"}})
+        };
+        let fallback = Stub::provider("grok", sse(vec![event(new_start), event(commit)]), &calls);
+        let response =
+            dispatch(primary, Some(fallback), "grok-4.6".into(), ctx, request(responses)).await;
+        let response = monitor_response_body(
+            response,
+            RequestMonitorGuard::new(Some(monitor), "request".into()),
+        );
+        let output = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let output = String::from_utf8(output.to_vec()).unwrap();
+        assert!(!output.contains("old-id") && !output.contains("account exhausted"), "{output}");
+        assert!(output.contains("new-id") && output.contains("answer"));
+        let completed = completions.try_recv().unwrap();
+        assert_eq!(completed.provider.as_deref(), Some("grok"));
+        assert_eq!(completed.status, RequestStatus::Completed);
+        assert!(completed.error.is_none());
+        assert_eq!(completed.transport_attempts.len(), 1);
+        assert!(completions.try_recv().is_err());
+        assert_eq!(leases.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn committed_text_or_tools_never_replay_even_when_error_shares_chunk() {
+    for commit in [
+        json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"partial answer"}}),
+        json!({"type":"content_block_start","content_block":{"type":"tool_use","id":"call-1","name":"Write"}}),
+        json!({"type":"response.output_item.added","item":{"type":"function_call","call_id":"call-1","name":"Write"}}),
+        json!({"type":"response.web_search_call.in_progress","item_id":"search-1"}),
+    ] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (managed, _) = both();
+        let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+        let ctx = context(managed, "cursor", monitor.clone());
+        let mut chunk = event(commit).to_vec();
+        chunk.extend_from_slice(&event(
+            json!({"type":"error","error":{"type":"rate_limit_error","message":"late rejection"}}),
+        ));
+        let primary = Stub::provider("cursor", sse(vec![Bytes::from(chunk)]), &calls);
+        let fallback = Stub::provider("grok", Response::new(Body::empty()), &calls);
+        let response =
+            dispatch(primary, Some(fallback), "grok-4.6".into(), ctx, request(false)).await;
+        let response = monitor_response_body(
+            response,
+            RequestMonitorGuard::new(Some(monitor), "request".into()),
+        );
+        let output = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&output).contains("late rejection"));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(completions.try_recv().unwrap().status, RequestStatus::Failed);
+        assert!(completions.try_recv().is_err());
+    }
+}
+
+#[test]
+fn availability_uses_account_catalog_and_resolved_effort_not_provider_label() {
+    let registry = crate::registry::Registry::new();
+    let (ctx, _) = both();
+    assert!(
+        registry
+            .failover_provider("grok-4.6", "cursor", &ctx)
+            .is_some()
+    );
+    assert!(
+        registry
+            .failover_provider("grok-4.6", "grok", &ctx)
+            .is_some()
+    );
+    assert!(
+        registry
+            .failover_provider("cursor:grok-4.6", "cursor", &ctx)
+            .is_none()
+    );
+    assert!(
+        registry
+            .failover_provider("grok:grok-4.6", "grok", &ctx)
+            .is_none()
+    );
+    let (ctx, _) = managed(&[("cursor-a", &["claude-sonnet-5"]), ("grok-a", &["grok-4.6"])]);
+    assert!(ctx.candidates(CursorUpstream::Cursor).is_empty());
+    assert!(
+        registry
+            .failover_provider("grok-4.6", "grok", &ctx)
+            .is_none()
+    );
+    let (ctx, _) = managed(&[]);
+    assert!(
+        registry
+            .failover_provider("grok-4.6", "grok", &ctx)
+            .is_none(),
+        "unknown catalog is not a cross-transport entitlement"
+    );
+    let (ctx, _) = managed(&[("cursor-a", &["cursor-grok-4.6-low"])]);
+    assert!(ctx.candidates(CursorUpstream::Cursor).is_empty());
+    let ctx = ctx.with_model("grok-4.6", Some("low".into()));
+    assert!(
+        registry
+            .failover_provider("grok-4.6", "grok", &ctx)
+            .is_some()
+    );
+}
+
+#[test]
+fn parameter_policy_context_and_ambiguous_errors_are_not_replayable() {
+    for (status, message) in [
+        (400, "unsupported Responses tool type"),
+        (403, "blocked by content policy"),
+        (413, "context too long"),
+        (409, "acceptance is ambiguous"),
+        (502, "Cursor live open timed out; nested Connect error 429"),
+        (503, "A Cursor live run is already active for this session"),
+        (502, "Grok upstream response stream failed"),
+    ] {
+        assert!(!retryable(status, message), "{status}: {message}");
+    }
+    for status in [401, 429, 500, 502, 503, 504] {
+        assert!(retryable(status, "explicit upstream rejection"));
+    }
+}
+
+#[test]
+fn reasoning_lifecycle_stays_speculative_and_specific_error_codes_win() {
+    for value in [
+        json!({"type":"content_block_start","content_block":{"type":"thinking","thinking":""}}),
+        json!({"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"working"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"response.output_item.done","item":{"type":"reasoning","summary":[]}}),
+    ] {
+        assert!(matches!(
+            classify(&SseEvent {
+                event: None,
+                data: value.to_string()
+            }),
+            Decision::Prelude
+        ));
+    }
+    let value = json!({"type":"response.failed","response":{"error":{"type":"server_error","code":"context_length_exceeded","message":"too many tokens"}}});
+    assert!(matches!(
+        classify(&SseEvent {
+            event: None,
+            data: value.to_string()
+        }),
+        Decision::Failure(400, _)
+    ));
+}
+
+#[tokio::test]
+async fn two_failed_transports_stop_and_return_last_http_error() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (managed, leases) = both();
+    let (monitor, _) = MonitorHandle::with_completion_channel();
+    let ctx = context(managed, "grok", monitor);
+    let first = Stub::provider(
+        "grok",
+        json_error(StatusCode::BAD_GATEWAY, "api_error", "first rejection"),
+        &calls,
+    );
+    let second = Stub::provider(
+        "cursor",
+        json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "second rejection"),
+        &calls,
+    );
+    let response = dispatch(first, Some(second), "grok-4.6".into(), ctx, request(false)).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        String::from_utf8_lossy(
+            &axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap()
+        )
+        .contains("second rejection")
+    );
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    assert_eq!(leases.load(Ordering::SeqCst), 0);
+}
+
+use futures_util::StreamExt;
+
+#[test]
+fn opaque_or_server_only_continuations_are_not_silently_replayed() {
+    for body in [
+        json!({"previous_response_id":"response-on-another-account","input":"continue"}),
+        json!({"input":[{"type":"reasoning","encrypted_content":"opaque"}]}),
+        json!({"input":[{"type":"function_call_output","call_id":"missing","output":"ok"}]}),
+    ] {
+        assert!(
+            !ProviderRequest::Responses {
+                body,
+                headers: HeaderMap::new()
+            }
+            .portable()
+        );
+    }
+    assert!(ProviderRequest::Responses {
+        body:json!({"input":[{"type":"function_call","call_id":"call","name":"Read","arguments":"{}"},{"type":"function_call_output","call_id":"call","output":"ok"}]}),
+        headers:HeaderMap::new(),
+    }.portable());
+}
+
+#[tokio::test]
+async fn real_http_endpoints_switch_both_directions_and_restore_namespaced_custom_tools() {
+    for responses in [false, true] {
+        for (first, second) in [("cursor", "grok"), ("grok", "cursor")] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let (managed, leases) = both();
+            let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+            let mut registry = crate::registry::Registry::new();
+            let body = if responses {
+                json!({"model":"grok-4.6","stream":false,"input":[
+                    {"role":"user","content":"run this tool"},
+                    {"type":"reasoning","summary":[],"encrypted_content":"opaque-moderation-history"}
+                ],"tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec"}]}]})
+            } else {
+                json!({"model":"grok-4.6","stream":false,"max_tokens":128,"messages":[{"role":"user","content":"run this tool"}],
+                    "tools":[{"name":"exec","input_schema":{"type":"object","properties":{"input":{"type":"string"}}}}]})
+            };
+            let output = if responses {
+                let mut normalized = body.clone();
+                crate::openai::compatibility::ResponsesCompatibility::prepare(
+                    &mut normalized,
+                    crate::openai::compatibility::OpaqueContextPolicy::PlaintextOnly,
+                )
+                .unwrap();
+                json!({"id":"response-final","object":"response","status":"completed","model":"grok-4.6","output":[{
+                    "type":"function_call","id":"item-final","call_id":"call-final","name":normalized["tools"][0]["name"],
+                    "arguments":json!({"input":"echo hello"}).to_string()
+                }],"usage":{"input_tokens":5,"output_tokens":3}})
+            } else {
+                json!({"id":"message-final","type":"message","role":"assistant","model":"grok-4.6","stop_reason":"tool_use","content":[{
+                    "type":"tool_use","id":"call-final","name":"exec","input":{"input":"echo hello"}
+                }],"usage":{"input_tokens":5,"output_tokens":3}})
+            };
+            registry.register_test_provider(Stub::provider(
+                first,
+                json_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    "account quota exceeded",
+                ),
+                &calls,
+            ));
+            registry.register_test_provider(Stub::provider(
+                second,
+                Response::builder()
+                    .header("content-type", "application/json")
+                    .body(Body::from(output.to_string()))
+                    .unwrap(),
+                &calls,
+            ));
+            let session = (0..128)
+                .map(|n| format!("http-session-{n}"))
+                .find(|session| {
+                    let scoped = crate::server::session::scope_managed_session_id(
+                        session.clone(),
+                        Some("fallback-key"),
+                    );
+                    registry
+                        .provider_for_request("grok-4.6", Some(&managed), &scoped)
+                        .unwrap()
+                        .name()
+                        == first
+                })
+                .unwrap();
+            let app = crate::server::app_with_monitor(Arc::new(registry), Some(monitor))
+                .layer(axum::Extension(managed));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let endpoint = if responses { "responses" } else { "messages" };
+            let response = reqwest::Client::new()
+                .post(format!("http://{address}/v1/{endpoint}"))
+                .header("content-type", "application/json")
+                .header("x-claude-code-session-id", &session)
+                .body(body.to_string())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let output: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+            let completed = tokio::time::timeout(Duration::from_secs(2), completions.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(completed.provider.as_deref(), Some(second));
+            assert_eq!(completed.status, RequestStatus::Completed);
+            assert_eq!(completed.transport_attempts.len(), 1);
+            assert_eq!(
+                completed
+                    .request_metadata
+                    .moderation_fallback
+                    .unwrap()
+                    .review_id,
+                "review-id"
+            );
+            if responses {
+                assert_eq!(output["output"][0]["type"], "custom_tool_call");
+                assert_eq!(output["output"][0]["namespace"], "functions");
+                assert_eq!(output["output"][0]["name"], "exec");
+                assert_eq!(output["output"][0]["call_id"], "call-final");
+                assert_eq!(output["output"][0]["input"], "echo hello");
+            } else {
+                assert_eq!(output["content"][0]["id"], "call-final");
+                assert_eq!(output["content"][0]["name"], "exec");
+            }
+            {
+                let records = calls.lock().unwrap();
+                assert_eq!(records.len(), 2);
+                assert_eq!(records[0].body, records[1].body);
+                assert_eq!(records[0].session, records[1].session);
+                assert!(
+                    !records[1]
+                        .body
+                        .to_string()
+                        .contains("opaque-moderation-history")
+                );
+            }
+            server.abort();
+            let _ = server.await;
+            assert_eq!(leases.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn raw_body_failure_never_switches_and_downstream_drop_releases_permit() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (managed, leases) = both();
+    let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+    let ctx = context(managed, "grok", monitor.clone());
+    let stream = futures_util::stream::once(async {
+        Err::<Bytes, _>(std::io::Error::other("ambiguous transport reset"))
+    });
+    let primary = Stub::provider(
+        "grok",
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(stream))
+            .unwrap(),
+        &calls,
+    );
+    let fallback = Stub::provider("cursor", Response::new(Body::empty()), &calls);
+    let response = dispatch(primary, Some(fallback), "grok-4.6".into(), ctx, request(true)).await;
+    let response =
+        monitor_response_body(response, RequestMonitorGuard::new(Some(monitor), "request".into()));
+    assert!(
+        axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .is_err()
+    );
+    assert_eq!(completions.try_recv().unwrap().status, RequestStatus::Failed);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_eq!(leases.load(Ordering::SeqCst), 0);
+
+    let (managed, leases) = both();
+    let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+    let ctx = context(managed, "cursor", monitor.clone());
+    let pending = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+    let primary = Stub::provider(
+        "cursor",
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(pending))
+            .unwrap(),
+        &calls,
+    );
+    let fallback = Stub::provider("grok", Response::new(Body::empty()), &calls);
+    let response = dispatch(primary, Some(fallback), "grok-4.6".into(), ctx, request(false)).await;
+    drop(monitor_response_body(
+        response,
+        RequestMonitorGuard::new(Some(monitor), "request".into()),
+    ));
+    assert_eq!(completions.try_recv().unwrap().status, RequestStatus::Abandoned);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while leases.load(Ordering::SeqCst) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}

@@ -67,9 +67,10 @@ async fn healthz() -> Json<serde_json::Value> {
 }
 
 
+mod dispatch;
 mod http;
 mod models;
-mod responses;
+pub(crate) mod responses;
 mod session;
 mod telemetry;
 
@@ -208,6 +209,13 @@ async fn dispatch_request(
     };
 
     let resolved_session = resolve_session_id(header_session_id, &body);
+    let effort = crate::providers::translate_shared::read_effort(&body)
+        .ok()
+        .flatten()
+        .map(str::to_string);
+    let managed_cursor = managed_cursor.map(|managed| {
+        managed.with_model(body.model.as_deref().unwrap_or_default(), effort.clone())
+    });
     if resolved_session.fallback {
         log.info(
             "session_id_fallback",
@@ -271,10 +279,6 @@ async fn dispatch_request(
     let provider = route.provider;
     body.model = Some(normalized_model.clone());
 
-    let effort = crate::providers::translate_shared::read_effort(&body)
-        .ok()
-        .flatten()
-        .map(str::to_string);
     provider_selected(state.monitor.as_ref(), &req_id, provider.name(), &normalized_model, effort);
 
     let context = request_context(&headers, RequestContextParts {
@@ -294,7 +298,14 @@ async fn dispatch_request(
     let response = if count_tokens {
         provider.handle_count_tokens(body, context).await
     } else {
-        provider.handle_messages(body, context).await
+        dispatch::dispatch(
+            Arc::clone(&provider),
+            route.fallback,
+            normalized_model.clone(),
+            context,
+            dispatch::ProviderRequest::Messages(body),
+        )
+        .await
     };
     finish_provider_response(
         &log,

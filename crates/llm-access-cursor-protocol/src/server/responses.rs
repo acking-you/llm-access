@@ -1,7 +1,7 @@
 //! OpenAI Responses endpoint and Anthropic response adaptation.
 
 use std::{
-    sync::{Arc, LazyLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -56,6 +56,20 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
     let value = prepared_json.value;
     let converted = crate::openai::responses_to_messages(&value);
     let resolved_session = resolve_responses_session_id(&headers, &value, converted.as_ref().ok());
+    // Read effort independently of tool lowering: namespace/custom requests
+    // cannot be converted until ResponsesCompatibility has prepared them.
+    let effort = value
+        .pointer("/reasoning/effort")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let managed_cursor = managed_cursor.map(|managed| {
+        managed.with_model(
+            crate::openai::responses_model(&value)
+                .as_deref()
+                .unwrap_or_default(),
+            effort,
+        )
+    });
     if resolved_session.fallback {
         log.info(
             "session_id_fallback",
@@ -144,37 +158,17 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         // Responses must hold the status until pre-output errors are known.
         hold_http_until_live_open: true,
     });
-    let response = if provider.name() == "grok" {
-        shared_grok_provider()
-            .handle_responses_raw(
-                &serde_json::to_vec(&normalized).expect("JSON value"),
-                normalized_model.clone(),
-                context,
-                &headers,
-            )
-            .await
-    } else {
-        let mut messages = match crate::openai::responses_to_messages(&normalized) {
-            Ok(messages) => messages,
-            Err(error) => {
-                let response =
-                    json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
-                request_guard.failed(response.status(), error.to_string());
-                return response;
-            },
-        };
-        messages.model = Some(normalized_model.clone());
-        let function_names = crate::openai::request::prepare_cursor_functions(
-            &mut messages,
-            normalized.get("tool_choice"),
-        );
-        wrap_anthropic_as_responses_with_functions(
-            provider.handle_messages(messages, context).await,
-            &normalized_model,
-            function_names,
-        )
-        .await
-    };
+    let response = super::dispatch::dispatch(
+        Arc::clone(&provider),
+        route.fallback,
+        normalized_model.clone(),
+        context,
+        super::dispatch::ProviderRequest::Responses {
+            body: normalized,
+            headers,
+        },
+    )
+    .await;
     let response = compatibility
         .restore_response(response, state.monitor.clone(), req_id.clone())
         .await;
@@ -193,18 +187,12 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
     .await
 }
 
-fn shared_grok_provider() -> &'static crate::providers::grok::GrokProvider {
-    static PROVIDER: LazyLock<crate::providers::grok::GrokProvider> =
-        LazyLock::new(crate::providers::grok::GrokProvider::new);
-    &PROVIDER
-}
-
 #[cfg(test)]
 pub(super) async fn wrap_anthropic_as_responses(response: Response, model: &str) -> Response {
     wrap_anthropic_as_responses_with_functions(response, model, Default::default()).await
 }
 
-async fn wrap_anthropic_as_responses_with_functions(
+pub(crate) async fn wrap_anthropic_as_responses_with_functions(
     response: Response,
     model: &str,
     function_names: crate::openai::request::FunctionNames,

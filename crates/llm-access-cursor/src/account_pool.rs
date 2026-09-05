@@ -23,6 +23,7 @@ pub struct SharedCursorAccountPool {
     request_limiter: Arc<RequestLimiter>,
     rpm_limiter: Arc<RpmLimiter>,
     candidates: Vec<(ProviderCursorRoute, CursorCredential)>,
+    model_catalogs: std::collections::HashMap<String, Arc<[String]>>,
 }
 
 impl SharedCursorAccountPool {
@@ -47,6 +48,7 @@ impl SharedCursorAccountPool {
 
         Ok(Self {
             key_id: key.key_id,
+            model_catalogs: dispatch.account_model_catalogs(),
             dispatch,
             credential_refresher,
             request_limiter,
@@ -64,6 +66,10 @@ impl SharedCursorAccountPool {
 
 #[async_trait]
 impl CursorAccountPool for SharedCursorAccountPool {
+    fn model_catalog(&self, account_name: &str) -> Option<Arc<[String]>> {
+        self.model_catalogs.get(account_name).cloned()
+    }
+
     fn candidates(&self, upstream: CursorUpstream) -> Vec<CursorCredential> {
         self.candidates
             .iter()
