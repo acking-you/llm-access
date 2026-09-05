@@ -271,7 +271,8 @@ impl PostgresControlRepository {
         let (codex_name, cursor_name) = binding_columns(binding);
         query(
             "UPDATE llm_oauth_sessions SET codex_account_name = $2, cursor_account_name = $3,
-            last_account_name = COALESCE($2, $3), auth_json = '{}'::jsonb, updated_at_ms = $4
+            last_account_name = COALESCE($2, $3), auth_json = '{}'::jsonb, updated_at_ms = $4,
+            metadata_json = metadata_json || jsonb_build_object('bound_at_ms', $4::bigint)
             WHERE id = $1::uuid",
         )
         .bind(new_id)
@@ -451,7 +452,9 @@ impl PostgresControlRepository {
         }
         query(
             "UPDATE llm_oauth_sessions SET metadata_json = CASE WHEN $3::text IS NULL THEN \
-             $2::jsonb ELSE metadata_json END,
+             $2::jsonb || CASE WHEN metadata_json ? 'bound_at_ms' THEN \
+             jsonb_build_object('bound_at_ms', metadata_json->'bound_at_ms') ELSE '{}'::jsonb END \
+             ELSE metadata_json END,
             checked_at_ms = CASE WHEN $3::text IS NULL THEN $4 ELSE checked_at_ms END,
             last_error = $3, updated_at_ms = $4 WHERE id = $1::uuid",
         )
