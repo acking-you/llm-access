@@ -88,6 +88,8 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
     let route = match resolve_model_route(
         &state.registry,
         crate::openai::responses_model(&value).as_deref(),
+        managed_cursor.as_ref(),
+        session_id.as_deref().unwrap_or_default(),
     ) {
         Ok(route) => route,
         Err(error) => {
@@ -134,9 +136,14 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
             },
         };
         messages.model = Some(normalized_model.clone());
-        wrap_anthropic_as_responses(
+        let function_names = crate::openai::request::prepare_cursor_functions(
+            &mut messages,
+            value.get("tool_choice"),
+        );
+        wrap_anthropic_as_responses_with_functions(
             provider.handle_messages(messages, context).await,
             &normalized_model,
+            function_names,
         )
         .await
     };
@@ -161,7 +168,16 @@ fn shared_grok_provider() -> &'static crate::providers::grok::GrokProvider {
     &PROVIDER
 }
 
+#[cfg(test)]
 pub(super) async fn wrap_anthropic_as_responses(response: Response, model: &str) -> Response {
+    wrap_anthropic_as_responses_with_functions(response, model, Default::default()).await
+}
+
+async fn wrap_anthropic_as_responses_with_functions(
+    response: Response,
+    model: &str,
+    function_names: crate::openai::request::FunctionNames,
+) -> Response {
     // Anthropic response
     // ├─ JSON ─► one-shot Responses JSON
     // ├─ early classified SSE error ─► HTTP 4xx JSON (before headers commit)
@@ -199,14 +215,20 @@ pub(super) async fn wrap_anthropic_as_responses(response: Response, model: &str)
         let id = format!("resp_{}", Uuid::new_v4().simple());
         return (
             StatusCode::OK,
-            Json(crate::openai::messages_json_to_responses(&value, &id, model)),
+            Json(crate::openai::messages_json_to_responses_with_functions(
+                &value,
+                &id,
+                model,
+                function_names,
+            )),
         )
             .into_response();
     }
     let id = format!("resp_{}", Uuid::new_v4().simple());
     let model = model.to_string();
     let (parts, mut body) = response.into_parts();
-    let mut translator = crate::openai::AnthropicToResponses::new(id, model);
+    let mut translator =
+        crate::openai::AnthropicToResponses::new(id, model).with_function_names(function_names);
     let mut prelude = Vec::new();
     // Hold HTTP headers so pre-output Cursor policy errors can become JSON 4xx.
     // grok-build treats streamed response.failed as HTTP 500 "our side".

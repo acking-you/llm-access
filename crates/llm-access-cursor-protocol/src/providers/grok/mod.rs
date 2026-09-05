@@ -222,7 +222,16 @@ impl GrokProvider {
                     extra_headers.push((name, value));
                 }
             }
-            match translate::request::normalize_responses_tool_choice(&mut value) {
+            let normalized = (|| -> anyhow::Result<bool> {
+                let mut changed = crate::openai::request::normalize_request(&mut value)?;
+                changed |= translate::request::normalize_responses_tool_choice(&mut value)?;
+                if value.get("model").and_then(serde_json::Value::as_str) != Some(&model) {
+                    value["model"] = serde_json::json!(&model);
+                    changed = true;
+                }
+                Ok(changed)
+            })();
+            match normalized {
                 Ok(true) => upstream_body = Cow::Owned(value.to_string().into_bytes()),
                 Ok(false) => {},
                 Err(error) => {
@@ -241,7 +250,12 @@ impl GrokProvider {
             Ok(response) => response,
             Err(error) => return map_error(error),
         };
-        passthrough_stream(upstream, ctx.monitor.clone(), ctx.req_id.clone(), model)
+        passthrough_response(
+            upstream.into_response(),
+            ctx.monitor.clone(),
+            ctx.req_id.clone(),
+            model,
+        )
     }
 }
 impl Default for GrokProvider {
@@ -465,16 +479,29 @@ fn grok_passthrough_failed_sse(model: &str) -> Bytes {
     Bytes::from(format!("data: {event}\n\n"))
 }
 
-fn passthrough_stream(
-    response: client::GrokResponse,
+fn passthrough_response(
+    upstream: reqwest::Response,
     monitor: Option<MonitorHandle>,
     req_id: String,
     model: String,
 ) -> Response {
-    let upstream = response.into_response();
-    let mut builder = Response::builder()
-        .header(http::header::CONTENT_TYPE, "text/event-stream")
-        .header(http::header::CACHE_CONTROL, "no-cache");
+    let is_sse = upstream
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+        });
+    let mut builder = Response::builder().status(upstream.status());
+    if let Some(content_type) = upstream.headers().get(http::header::CONTENT_TYPE) {
+        builder = builder.header(http::header::CONTENT_TYPE, content_type);
+    }
+    if is_sse {
+        builder = builder.header(http::header::CACHE_CONTROL, "no-cache");
+    }
     for name in PASSTHROUGH_RESPONSE_HEADERS {
         if let Some(value) = upstream.headers().get(*name) {
             builder = builder.header(*name, value);
@@ -501,7 +528,7 @@ fn passthrough_stream(
                             output_tokens,
                         );
                     }
-                    Ok::<Bytes, Infallible>(chunk)
+                    Ok::<Bytes, std::io::Error>(chunk)
                 },
                 Err(_) => {
                     if let Some(monitor) = monitor.as_ref() {
@@ -511,7 +538,11 @@ fn passthrough_stream(
                             "Grok upstream response stream failed",
                         );
                     }
-                    Ok(grok_passthrough_failed_sse(&model))
+                    if is_sse {
+                        Ok(grok_passthrough_failed_sse(&model))
+                    } else {
+                        Err(std::io::Error::other("Grok upstream response body failed"))
+                    }
                 },
             };
             std::future::ready(Some(output))
@@ -826,6 +857,48 @@ mod tests {
 
     use super::*;
     use crate::monitor::{EndpointKind, MonitorHandle};
+
+    #[tokio::test]
+    async fn raw_responses_preserve_json_and_sse_content_types_and_bytes() {
+        for (content_type, payload) in [
+            (
+                "application/json",
+                r#"{"id":"resp_1","status":"completed","output":[],"usage":{"input_tokens":9,"output_tokens":2}}"#,
+            ),
+            (
+                "text/event-stream; charset=utf-8",
+                "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n",
+            ),
+        ] {
+            let upstream = http::Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, content_type)
+                .header("x-request-id", "request_1")
+                .body(payload)
+                .unwrap();
+            let response =
+                passthrough_response(upstream.into(), None, "req_1".into(), "grok-4.6".into());
+            assert_eq!(response.headers()[http::header::CONTENT_TYPE], content_type);
+            assert_eq!(response.headers()["x-request-id"], "request_1");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(bytes.as_ref(), payload.as_bytes());
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_json_transport_failure_does_not_inject_sse_into_json() {
+        let broken = futures_util::stream::iter([
+            Ok(Bytes::from_static(b"{\"output\":")),
+            Err(std::io::Error::other("broken transport")),
+        ]);
+        let upstream = http::Response::builder()
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(reqwest::Body::wrap_stream(broken))
+            .unwrap();
+        let response =
+            passthrough_response(upstream.into(), None, "req_1".into(), "grok-4.6".into());
+        assert!(response.into_body().collect().await.is_err());
+    }
 
     struct ChannelStream(mpsc::Receiver<Result<Bytes, client::GrokError>>);
 

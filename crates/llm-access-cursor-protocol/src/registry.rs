@@ -2,7 +2,10 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use crate::provider::Provider;
+use llm_access_core::store::CursorUpstream;
+use sha2::{Digest, Sha256};
+
+use crate::provider::{ManagedCursorContext, Provider};
 
 /// Anthropic-style aliases served by Cursor.
 pub const ANTHROPIC_STYLE_ALIASES: &[&str] = &[
@@ -22,7 +25,7 @@ pub const ANTHROPIC_STYLE_ALIASES: &[&str] = &[
 ];
 
 /// Explicit prefixes that force the Cursor transport.
-pub const CURSOR_PREFIXES: &[&str] = &["cursor:", "cursor-plan:", "cursor-ask:"];
+pub const CURSOR_PREFIXES: &[&str] = &["cursor:", "cursor-agent:", "cursor-plan:", "cursor-ask:"];
 
 /// Grok models implemented by the xAI transport.
 pub(crate) const GROK_MODELS: &[&str] = &["grok-composer-2.5-fast", "grok-4.5", "grok-4.6"];
@@ -74,7 +77,11 @@ impl Registry {
     /// Return models exposed for one provider.
     pub fn supported_models_for(&self, provider: &str) -> Vec<String> {
         let mut models = self.models.get(provider).cloned().unwrap_or_default();
+        if provider == "grok" {
+            models.extend(GROK_MODELS.iter().map(|model| format!("grok:{model}")));
+        }
         if provider == "cursor" {
+            models.push("cursor:grok-4.6".to_string());
             for alias in ANTHROPIC_STYLE_ALIASES {
                 if !models.iter().any(|value| value == alias) {
                     models.push((*alias).to_string());
@@ -105,13 +112,16 @@ impl Registry {
             .collect()
     }
 
-    /// Resolve a model to its request transport.
-    ///
-    /// Grok owns only its explicit model ids. Anthropic aliases and Cursor's
-    /// live/static catalog route to Cursor; the two supported transports never
-    /// compete for the same aliases.
+    /// Resolve an explicit transport or the default for catalog discovery.
+    /// Managed requests use `provider_for_request` for shared model aliases.
     pub fn provider_for_model(&self, raw_model: &str) -> Option<Arc<dyn Provider>> {
         let normalized = normalize_incoming_model(raw_model);
+        if let Some(model) = normalized.strip_prefix("grok:") {
+            return GROK_MODELS
+                .contains(&model)
+                .then(|| self.provider("grok"))
+                .flatten();
+        }
         if self
             .models
             .get("grok")
@@ -129,6 +139,28 @@ impl Registry {
         None
     }
 
+    /// Resolve the shared Grok 4.6 alias using only the key-admitted accounts.
+    /// Keep one session on one transport while its eligible pool is unchanged:
+    /// Cursor's live tool continuations and Grok's reasoning items cannot be
+    /// switched between transports on every turn. Explicit prefixes bypass
+    /// automatic transport selection, never the key/group/account policy.
+    pub fn provider_for_request(
+        &self,
+        raw_model: &str,
+        managed: Option<&ManagedCursorContext>,
+        session_id: &str,
+    ) -> Option<Arc<dyn Provider>> {
+        if normalize_incoming_model(raw_model) == "grok-4.6"
+            && let Some(managed) = managed
+        {
+            let cursor = managed.candidates(CursorUpstream::Cursor).len();
+            let grok = managed.candidates(CursorUpstream::Grok).len();
+            let provider = shared_grok_transport(cursor, grok, &managed.route.key_id, session_id);
+            return self.provider(provider);
+        }
+        self.provider_for_model(raw_model)
+    }
+
     /// Human-readable unknown-model diagnostic.
     pub fn unknown_model_message(&self) -> String {
         let parts = self
@@ -138,6 +170,29 @@ impl Registry {
             .collect::<Vec<_>>();
         format!("Supported: {}.", parts.join("; "))
     }
+}
+
+fn shared_grok_transport(
+    cursor: usize,
+    grok: usize,
+    key_id: &str,
+    session_id: &str,
+) -> &'static str {
+    if cursor == 0 {
+        return "grok";
+    }
+    if grok == 0 {
+        return "cursor";
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"grok-4.6-transport:v1\0");
+    hash.update(key_id.as_bytes());
+    hash.update([0]);
+    hash.update(session_id.as_bytes());
+    let digest = hash.finalize();
+    let slot = u64::from_be_bytes(digest[..8].try_into().expect("SHA256 prefix"))
+        % (cursor as u64 + grok as u64);
+    if slot < cursor as u64 { "cursor" } else { "grok" }
 }
 
 impl Default for Registry {
@@ -189,6 +244,135 @@ fn build_cursor_models() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Pool(Vec<crate::provider::CursorCredential>);
+
+    #[async_trait::async_trait]
+    impl crate::provider::CursorAccountPool for Pool {
+        fn candidates(&self, upstream: CursorUpstream) -> Vec<crate::provider::CursorCredential> {
+            self.0
+                .iter()
+                .filter(|c| c.upstream == upstream)
+                .cloned()
+                .collect()
+        }
+
+        fn try_acquire(
+            &self,
+            _: &str,
+        ) -> Result<
+            Arc<dyn crate::provider::CursorRequestLease>,
+            crate::provider::CursorAccountPoolError,
+        > {
+            panic!("transport resolution must not bypass provider admission or consume a permit")
+        }
+
+        async fn refresh(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<
+            Option<crate::provider::CursorCredential>,
+            crate::provider::CursorAccountPoolError,
+        > {
+            panic!("routing must not refresh credentials")
+        }
+    }
+
+    fn managed(upstreams: &[CursorUpstream]) -> ManagedCursorContext {
+        use crate::provider::{CursorCredential, ManagedRequestMetadata, ManagedRouteMetadata};
+        let candidates = upstreams
+            .iter()
+            .enumerate()
+            .map(|(i, upstream)| CursorCredential {
+                upstream: *upstream,
+                account_name: format!("account-{i}"),
+                access_token: "fixture".into(),
+                refresh_token: None,
+                api_key: None,
+                expires_at_ms: None,
+                issuer: None,
+                client_id: None,
+                proxy: None,
+            })
+            .collect();
+        ManagedCursorContext::new(
+            ManagedRouteMetadata {
+                key_id: "key-only-eligible-group-members".into(),
+                key_name: "fixture".into(),
+                account_group_id_at_event: Some("group".into()),
+                route_strategy_at_event: "auto".into(),
+                moderation_enabled: false,
+            },
+            ManagedRequestMetadata::default(),
+            Arc::new(Pool(candidates)),
+            Arc::new(()),
+        )
+    }
+
+    #[test]
+    fn shared_grok_alias_uses_only_key_eligible_transports() {
+        let registry = Registry::new();
+        for (upstream, expected) in
+            [(CursorUpstream::Cursor, "cursor"), (CursorUpstream::Grok, "grok")]
+        {
+            let managed = managed(&[upstream]);
+            for session in ["first", "second"] {
+                assert_eq!(
+                    registry
+                        .provider_for_request("grok-4.6", Some(&managed), session)
+                        .unwrap()
+                        .name(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_grok_routes_are_session_stable_and_both_transports_are_reachable() {
+        let registry = Registry::new();
+        let managed = managed(&[CursorUpstream::Cursor, CursorUpstream::Grok]);
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..64 {
+            let session = format!("session-{i}");
+            let route = registry
+                .provider_for_request("grok-4.6", Some(&managed), &session)
+                .unwrap();
+            seen.insert(route.name());
+            assert_eq!(
+                route.name(),
+                registry
+                    .provider_for_request("grok-4.6", Some(&managed), &session)
+                    .unwrap()
+                    .name()
+            );
+        }
+        assert_eq!(seen, std::collections::BTreeSet::from(["cursor", "grok"]));
+    }
+
+    #[test]
+    fn explicit_transport_aliases_do_not_switch_even_when_the_key_lacks_that_upstream() {
+        let registry = Registry::new();
+        for upstream in [CursorUpstream::Cursor, CursorUpstream::Grok] {
+            let managed = managed(&[upstream]);
+            for (model, expected) in [
+                ("cursor:grok-4.6", "cursor"),
+                ("cursor-agent:grok-4.6", "cursor"),
+                ("cursor-grok-4.6-xhigh-fast", "cursor"),
+                ("grok:grok-4.6", "grok"),
+            ] {
+                assert_eq!(
+                    registry
+                        .provider_for_request(model, Some(&managed), "session")
+                        .unwrap()
+                        .name(),
+                    expected
+                );
+            }
+        }
+        assert!(registry.provider_for_model("grok:unknown").is_none());
+    }
 
     #[test]
     fn normalize_model_trims_hint() {

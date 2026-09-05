@@ -31,6 +31,8 @@ pub(super) struct ModelRouteError {
 pub(super) fn resolve_model_route(
     registry: &Registry,
     model: Option<&str>,
+    managed: Option<&crate::provider::ManagedCursorContext>,
+    session_id: &str,
 ) -> Result<ModelRoute, ModelRouteError> {
     let Some(model) = model else {
         return Err(ModelRouteError {
@@ -44,7 +46,7 @@ pub(super) fn resolve_model_route(
         });
     };
     let model = normalize_incoming_model(model);
-    let Some(provider) = registry.provider_for_model(&model) else {
+    let Some(provider) = registry.provider_for_request(&model, managed, session_id) else {
         return Err(ModelRouteError {
             response: Box::new(json_error(
                 StatusCode::BAD_REQUEST,
@@ -54,6 +56,11 @@ pub(super) fn resolve_model_route(
             monitor_message: format!("Unknown model: {model}"),
             model: Some(model),
         });
+    };
+    let model = if provider.name() == "grok" {
+        model.strip_prefix("grok:").unwrap_or(&model).to_string()
+    } else {
+        model
     };
     Ok(ModelRoute {
         model,

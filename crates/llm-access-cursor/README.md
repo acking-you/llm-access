@@ -140,6 +140,51 @@ An empty tool catalog omits the no-op `auto`/`none` choice, which the OAuth
 endpoint otherwise rejects even on a search-free continuation.
 String-valued upstream validation errors are also retained in diagnostics.
 
+The bare `grok-4.6` model is shared by both transports. Routing considers only
+accounts admitted by the key's fixed-account/group policy. A Cursor-only key
+uses Cursor, a Grok-only key uses OAuth; mixed pools distribute sessions across
+both, weighted by their eligible account counts. The key/session hash keeps the
+transport stable across tool-result turns while the eligible pool is unchanged.
+Account RPM, concurrency, credential refresh, and transport-local failover still
+run inside the selected adapter. This does not retry an in-flight conversation
+on a different transport after an upstream failure.
+
+Use `cursor:grok-4.6` to force Cursor or `grok:grok-4.6` to force Grok OAuth;
+neither bypasses account eligibility. Cursor resolves the family alias to its
+live-catalog spelling `cursor-grok-4.6-high`; low/medium/high/xhigh effort selects
+the corresponding tier. Exact `cursor-grok-4.6-*-fast` ids keep the fast lane.
+Messages, token counting, and Responses use the same transport resolver.
+
+Codex Responses Lite requests can begin with one developer `additional_tools`
+item instead of top-level `tools`. Grok rejects that item with HTTP 422 and the
+old Cursor converter silently lost its tools. Both paths now reuse
+`openai::request::normalize_request`, which lifts the leading declaration and
+removes Lite-only `reasoning.context`. It preserves all developer messages,
+tool schemas, call IDs, results, and the remaining history. Later or conflicting
+declarations are rejected explicitly because hoisting them would change tool
+visibility. See the [Responses tool declaration contract](https://developers.openai.com/api/docs/guides/tools-tool-search#add-tools-at-a-specific-point-in-the-input).
+
+Cursor's bridge keeps structured tool-result text/images and rejects malformed
+function arguments or unknown history item types instead of erasing them.
+All Responses function definitions use the existing client MCP transport with
+their exact JSON schemas, including native-looking names such as `read`,
+`bash`, and `Write`. The same reversible name mapping applies to declarations,
+history, tool choice, and streamed/JSON output, while call IDs are unchanged.
+Native Cursor `Read(file_path)` must never be relabeled as a user-defined
+`read(path)`. No tools (or `tool_choice:"none"`) means an empty client catalog.
+Omitted `stream` defaults to JSON, matching Responses; hosted search/page-open
+ownership follows the Cursor transport even when the model is named Grok.
+OAuth continues forwarding native Responses fields/events without round-tripping
+through Messages. Cursor remains bounded by its Agent protocol capabilities
+(for example it has no native `max_output_tokens` field); this adapter does not
+claim to implement every OpenAI-hosted tool or encrypted cross-provider state.
+
+Raw Responses replies preserve the upstream content type: non-streaming JSON
+must not be labeled as SSE. Transport failures while reading JSON remain body
+errors, not SSE events appended to a JSON document. Source-side fallback usage
+records distinguish an early client disconnect (499), an internal stream
+failure (502), and a terminal response observed before the client closes.
+
 Messages follow-up requests preserve hosted call/result metadata and text
 citations as context, without inventing client function results or erasing
 the source URLs. A client-tool pause does not fabricate a failed pending

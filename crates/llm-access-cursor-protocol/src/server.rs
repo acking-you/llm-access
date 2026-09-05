@@ -234,7 +234,12 @@ async fn dispatch_request(
         managed_cursor.as_ref(),
     );
 
-    let route = match resolve_model_route(&state.registry, body.model.as_deref()) {
+    let route = match resolve_model_route(
+        &state.registry,
+        body.model.as_deref(),
+        managed_cursor.as_ref(),
+        session_id.as_deref().unwrap_or_default(),
+    ) {
         Ok(route) => route,
         Err(error) => {
             if let Some(model) = error.model.as_deref() {

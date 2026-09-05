@@ -444,7 +444,7 @@ fn passthrough_streaming_response(
         guard.usage_meta.mark_post_headers_body();
         if observer.completed_cleanly() {
             guard.mark_completed_cleanly();
-        } else {
+        } else if !guard.internal_failure {
             guard.mark_internal_failure(
                 "moderation fallback stream closed before a terminal event",
                 "moderation_fallback_stream",
@@ -475,6 +475,7 @@ fn chat_streaming_response(
             match event {
                 Ok(event) => {
                     observer.observe_event(&event.event, &event.data);
+                    guard.update_observer(&observer);
                     if let Some(chunk) = convert_response_event_to_chat_chunk(
                         &event,
                         Some(&tool_name_restore_map),
@@ -484,7 +485,6 @@ fn chat_streaming_response(
                     ) {
                         let chunk = encode_json_sse_chunk(&chunk);
                         guard.observe_downstream_chunk(&chunk, observer.last_event_type());
-                        guard.update_observer(&observer);
                         yield Ok::<Bytes, io::Error>(chunk);
                     }
                 },
@@ -510,7 +510,7 @@ fn chat_streaming_response(
             guard.observe_downstream_chunk(&done, Some("done"));
             guard.mark_completed_cleanly();
             yield Ok::<Bytes, io::Error>(done);
-        } else {
+        } else if !guard.internal_failure {
             guard.mark_internal_failure(
                 "moderation fallback stream closed before a terminal event",
                 "moderation_fallback_stream",
@@ -603,6 +603,11 @@ impl ModerationFallbackStreamGuard {
     fn update_observer(&mut self, observer: &FallbackSseObserver) {
         self.usage = observer.usage();
         self.usage_details = observer.provider_usage_details();
+        if let Some(error) = observer.terminal_error.as_deref() {
+            self.mark_internal_failure(error, "moderation_fallback_upstream_error");
+        } else if observer.completed_cleanly() {
+            self.mark_completed_cleanly();
+        }
     }
 
     fn mark_internal_failure(&mut self, message: &str, error_class: &str) {
@@ -667,8 +672,16 @@ impl Drop for ModerationFallbackStreamGuard {
             return;
         }
         if self.internal_failure {
+            self.status = StatusCode::BAD_GATEWAY;
             self.usage_meta.mark_stream_internal_incomplete();
         } else if !self.terminal_observed {
+            self.status = StatusCode::from_u16(499).expect("client closed request status");
+            capture_error_message(
+                &mut self.usage_meta,
+                "Client response stream disconnected before fallback completion",
+            );
+            self.usage_meta
+                .capture_error_class("moderation_fallback_client_disconnect");
             self.usage_meta.mark_downstream_disconnect();
         }
         self.finalize_diagnostics();
@@ -1103,6 +1116,7 @@ struct FallbackSseObserver {
     provider_usage_sample_bytes: usize,
     provider_usage_truncated: bool,
     terminal: bool,
+    terminal_error: Option<String>,
 }
 
 impl FallbackSseObserver {
@@ -1118,6 +1132,7 @@ impl FallbackSseObserver {
             provider_usage_sample_bytes: 0,
             provider_usage_truncated: false,
             terminal: false,
+            terminal_error: None,
         }
     }
 
@@ -1181,6 +1196,16 @@ impl FallbackSseObserver {
             event_type.as_deref().or(value_type),
             Some("response.completed" | "response.incomplete" | "message_stop")
         );
+        if matches!(event_type.as_deref().or(value_type), Some("response.failed" | "error")) {
+            self.terminal_error = Some(
+                value
+                    .pointer("/response/error/message")
+                    .or_else(|| value.pointer("/error/message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("moderation fallback upstream returned an error event")
+                    .to_string(),
+            );
+        }
         if let Some(usage) = fallback_provider_usage_value(&value) {
             let sample = json!({
                 "event_type": event_type.as_deref().or(value_type),
@@ -1218,7 +1243,7 @@ impl FallbackSseObserver {
     }
 
     fn completed_cleanly(&self) -> bool {
-        self.terminal
+        self.terminal && self.terminal_error.is_none()
     }
 
     fn usage(&self) -> NormalizedFallbackUsage {
@@ -1421,8 +1446,11 @@ mod tests {
         assert_eq!(usage.output_tokens, 4);
     }
 
-    #[tokio::test]
-    async fn dropped_fallback_stream_still_records_source_key_usage() {
+    async fn assert_dropped_fallback_status(
+        terminal_observed: bool,
+        internal_failure: bool,
+        upstream_error: bool,
+    ) {
         let store = Arc::new(RecordingStore::default());
         let limiter = Arc::new(super::super::RequestLimiter::default());
         let permit = limiter
@@ -1451,7 +1479,7 @@ mod tests {
         };
         let trace = new_moderation_fallback_trace(&input);
         let expected_event_id = trace.source_usage_event_id.clone();
-        let guard = ModerationFallbackStreamGuard::new(
+        let mut guard = ModerationFallbackStreamGuard::new(
             input,
             StatusCode::OK,
             Bytes::from_static(br#"{"model":"grok-4.6"}"#),
@@ -1459,6 +1487,25 @@ mod tests {
             trace,
         );
 
+        if terminal_observed {
+            let mut observer = FallbackSseObserver::new(ProtocolFamily::Anthropic);
+            observer.observe_chunk(&Bytes::from_static(
+                b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ));
+            guard.update_observer(&observer);
+        }
+        if internal_failure {
+            guard.mark_internal_failure("upstream body failed", "moderation_fallback_stream");
+        }
+        if upstream_error {
+            let mut observer = FallbackSseObserver::new(ProtocolFamily::OpenAi);
+            observer.observe_event(
+                "response.failed",
+                r#"{"type":"response.failed","response":{"error":{"message":"provider failure"}}}"#,
+            );
+            observer.observe_event("", "[DONE]");
+            guard.update_observer(&observer);
+        }
         drop(guard);
         for _ in 0..10 {
             if !store.events.lock().expect("events lock").is_empty() {
@@ -1470,8 +1517,40 @@ mod tests {
         let events = store.events.lock().expect("events lock");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_id, expected_event_id);
-        assert_eq!(events[0].stream.stream_completed_cleanly, Some(false));
-        assert_eq!(events[0].stream.downstream_disconnect, Some(true));
+        let failed = internal_failure || upstream_error;
+        let expected_status = if failed {
+            502
+        } else if terminal_observed {
+            200
+        } else {
+            499
+        };
+        assert_eq!(events[0].status_code, expected_status);
+        assert_eq!(events[0].stream.stream_completed_cleanly, Some(terminal_observed && !failed));
+        assert_eq!(events[0].stream.downstream_disconnect, Some(!terminal_observed && !failed));
+        if expected_status != 200 {
+            assert!(events[0].error_message.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_fallback_stream_records_499_not_success() {
+        assert_dropped_fallback_status(false, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn dropped_fallback_after_terminal_event_preserves_success() {
+        assert_dropped_fallback_status(true, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn dropped_fallback_with_internal_failure_records_502() {
+        assert_dropped_fallback_status(false, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn dropped_fallback_after_upstream_error_and_done_records_502() {
+        assert_dropped_fallback_status(false, false, true).await;
     }
 
     #[test]

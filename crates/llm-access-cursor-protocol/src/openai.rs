@@ -1,5 +1,7 @@
 use serde_json::{Map, Value, json};
 
+pub mod request;
+
 use crate::anthropic::{
     schema::{Message, MessagesRequest},
     sse::{SseEvent, encode_sse_event, parse_sse_events},
@@ -23,7 +25,8 @@ pub fn catalog_model(id: &str, owned_by: &str) -> Value {
         _ => false,
     };
     let (reasoning_effort, reasoning_efforts, supports_backend_search) = match (owned_by, id) {
-        ("grok", "grok-4.6") => ("high", grok46_reasoning_efforts(), true),
+        ("grok", "grok-4.6" | "grok:grok-4.6") => ("high", grok46_reasoning_efforts(), true),
+        ("cursor", id) if id.contains("grok-4.6") => ("high", grok46_reasoning_efforts(), false),
         ("grok", "grok-4.5") => ("high", grok45_reasoning_efforts(), false),
         ("grok", _) => ("high", generic_reasoning_efforts(), false),
         ("cursor", _) if supports_reasoning_effort => ("high", cursor_reasoning_efforts(), false),
@@ -123,6 +126,9 @@ fn cursor_reasoning_efforts() -> Value {
 
 fn cursor_honors_effort(id: &str) -> bool {
     let lower = id.to_ascii_lowercase();
+    if lower.contains("grok-4.6") {
+        return true;
+    }
     if lower.contains("grok") || lower == "auto" {
         return false;
     }
@@ -159,25 +165,39 @@ pub fn responses_model(body: &Value) -> Option<String> {
 }
 
 pub fn responses_to_messages(body: &Value) -> anyhow::Result<MessagesRequest> {
+    // Both raw Grok Responses and Cursor's Messages bridge use the same Lite
+    // lowering. Borrow ordinary requests; clone only when a declaration exists.
+    let mut normalized;
+    let body = if body
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(|item| item["type"] == "additional_tools"))
+    {
+        normalized = body.clone();
+        request::normalize_request(&mut normalized)?;
+        &normalized
+    } else {
+        body
+    };
     let model = responses_model(body);
     let max_tokens = body
         .get("max_output_tokens")
         .or_else(|| body.get("max_tokens"))
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok());
-    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(true);
+    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let mut extra = Map::new();
     if let Some(instructions) = body.get("instructions") {
         extra.insert("system".into(), instructions.clone());
     }
     if let Some(tools) = body.get("tools") {
-        // Cursor exposes page opening as a separate hosted capability.
-        // Grok's Responses web_search already owns its browsing operations.
-        let cursor_web_tools = !model.as_deref().is_some_and(|model| {
-            crate::registry::GROK_MODELS
-                .contains(&crate::registry::normalize_incoming_model(model).as_str())
-        });
-        extra.insert("tools".into(), convert_tools(tools, cursor_web_tools)?);
+        // This bridge serves Cursor irrespective of the model family. Grok
+        // OAuth uses raw Responses and never executes the converted request.
+        extra.insert("tools".into(), convert_tools(tools)?);
+    } else {
+        // Absence of Responses tools is an empty client catalog, never
+        // permission to expose Cursor's implicit filesystem/shell tools.
+        extra.insert("tools".into(), json!([]));
     }
     if let Some(effort) = body.pointer("/reasoning/effort") {
         if let Some(value) = effort.as_str() {
@@ -234,7 +254,7 @@ pub fn responses_to_messages(body: &Value) -> anyhow::Result<MessagesRequest> {
     })
 }
 
-fn convert_tools(tools: &Value, cursor_web_tools: bool) -> anyhow::Result<Value> {
+fn convert_tools(tools: &Value) -> anyhow::Result<Value> {
     let Some(items) = tools.as_array() else {
         anyhow::bail!("tools must be an array");
     };
@@ -258,7 +278,7 @@ fn convert_tools(tools: &Value, cursor_web_tools: bool) -> anyhow::Result<Value>
                 "description": "Search X",
                 "input_schema": {"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}
             })),
-            _ => {
+            "function" => {
                 let name = tool
                     .get("name")
                     .and_then(Value::as_str)
@@ -274,13 +294,13 @@ fn convert_tools(tools: &Value, cursor_web_tools: bool) -> anyhow::Result<Value>
                     "input_schema": schema
                 }));
             }
+            _ => anyhow::bail!("unsupported Responses tool type for Cursor: {kind}"),
         }
     }
     // Responses' web_search capability includes opening result pages. Keep
     // both operations server-owned; never convert either into a client
     // function simply because an agent also has a custom WebSearch tool.
-    if cursor_web_tools
-        && out.iter().any(|tool| tool["type"] == "web_search_20250305")
+    if out.iter().any(|tool| tool["type"] == "web_search_20250305")
         && !out.iter().any(|tool| tool["type"] == "web_fetch_20250910")
     {
         out.push(json!({"type":"web_fetch_20250910","name":"web_fetch"}));
@@ -376,7 +396,9 @@ fn convert_input(input: Option<&Value>) -> anyhow::Result<(Vec<Message>, Vec<Str
                     .ok_or_else(|| anyhow::anyhow!("function_call lacks name"))?;
                 let arguments = item.get("arguments").cloned().unwrap_or(json!("{}"));
                 let input = match arguments {
-                    Value::String(raw) => serde_json::from_str(&raw).unwrap_or(json!({})),
+                    Value::String(raw) => serde_json::from_str(&raw).map_err(|error| {
+                        anyhow::anyhow!("invalid function_call arguments: {error}")
+                    })?,
                     other => other,
                 };
                 messages.push(Message {
@@ -397,6 +419,7 @@ fn convert_input(input: Option<&Value>) -> anyhow::Result<(Vec<Message>, Vec<Str
                 let output = item.get("output").cloned().unwrap_or(json!(""));
                 let content = match output {
                     Value::String(text) => json!(text),
+                    Value::Array(_) => convert_message_content(Some(&output))?,
                     other => json!(other.to_string()),
                 };
                 messages.push(Message {
@@ -437,7 +460,7 @@ fn convert_input(input: Option<&Value>) -> anyhow::Result<(Vec<Message>, Vec<Str
                     content: json!([{"type":"compaction","content":content}]),
                 });
             },
-            _ => {},
+            _ => anyhow::bail!("unsupported Responses input item type for Cursor: {kind}"),
         }
     }
     Ok((messages, system_parts))
@@ -563,6 +586,7 @@ pub struct AnthropicToResponses {
     buffer: Vec<u8>,
     id: String,
     model: String,
+    function_names: request::FunctionNames,
     started: bool,
     finished: bool,
     failed: bool,
@@ -614,6 +638,12 @@ impl HostedResponsesTool {
 }
 
 impl AnthropicToResponses {
+    /// Preserve the client's function identity across Cursor's MCP transport.
+    pub fn with_function_names(mut self, names: request::FunctionNames) -> Self {
+        self.function_names = names;
+        self
+    }
+
     pub fn new(id: String, model: String) -> Self {
         Self {
             id,
@@ -843,7 +873,13 @@ impl AnthropicToResponses {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    let name = block.get("name").cloned().unwrap_or(json!(""));
+                    let wire_name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                    let name = self
+                        .function_names
+                        .get(wire_name)
+                        .map(String::as_str)
+                        .unwrap_or(wire_name)
+                        .to_string();
                     let item_id = format!("fc_{call_id}");
                     self.tool_item_ids.push(item_id.clone());
                     let output_index = self.allocate_output_index();
@@ -1531,7 +1567,17 @@ impl AnthropicToResponses {
 }
 
 pub fn messages_json_to_responses(value: &Value, id: &str, model: &str) -> Value {
-    let mut translator = AnthropicToResponses::new(id.to_string(), model.to_string());
+    messages_json_to_responses_with_functions(value, id, model, request::FunctionNames::new())
+}
+
+pub fn messages_json_to_responses_with_functions(
+    value: &Value,
+    id: &str,
+    model: &str,
+    names: request::FunctionNames,
+) -> Value {
+    let mut translator =
+        AnthropicToResponses::new(id.to_string(), model.to_string()).with_function_names(names);
     let sse = anthropic_message_to_sse(value, model);
     let mut bytes = translator.push(&sse);
     bytes.extend(translator.finish());
@@ -1749,6 +1795,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cursor_lite_conversion_preserves_developer_tools_results_and_default_json() {
+        let body = json!({"model":"grok-4.6", "reasoning":{"context":"all_turns","effort":"low"}, "input":[
+            {"type":"additional_tools","role":"developer","tools":[
+                {"type":"function","name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
+                {"type":"web_search"}
+            ]},
+            {"role":"developer","content":[{"type":"input_text","text":"Keep these rules."}]},
+            {"role":"user","content":"Read"},
+            {"type":"function_call","call_id":"read_1","name":"read","arguments":"{\"path\":\"fixture\"}"},
+            {"type":"function_call_output","call_id":"read_1","output":[{"type":"input_text","text":"image below"},
+                {"type":"input_image","image_url":"data:image/png;base64,YQ=="}]}
+        ]});
+        let request = responses_to_messages(&body).unwrap();
+        assert!(!request.stream);
+        assert_eq!(
+            request.extra["tools"][0]["input_schema"],
+            body["input"][0]["tools"][0]["parameters"]
+        );
+        assert_eq!(request.extra["tools"][2]["type"], "web_fetch_20250910");
+        assert_eq!(request.messages.len(), 4);
+        assert_eq!(request.messages[0].role, "developer");
+        assert_eq!(request.messages[0].content[0]["text"], "Keep these rules.");
+        assert_eq!(request.messages[2].content[0]["id"], "read_1");
+        assert_eq!(request.messages[2].content[0]["input"]["path"], "fixture");
+        assert_eq!(request.messages[3].content[0]["tool_use_id"], "read_1");
+        assert_eq!(request.messages[3].content[0]["content"][1]["source"]["data"], "YQ==");
+    }
+
+    #[test]
+    fn cursor_conversion_rejects_invalid_arguments_and_unknown_history_instead_of_erasing_them() {
+        for item in [
+            json!({"type":"function_call","call_id":"c1","name":"read","arguments":"{broken"}),
+            json!({"type":"unknown_future_item","data":"must not disappear"}),
+        ] {
+            assert!(responses_to_messages(&json!({"input":[item]})).is_err());
+        }
+    }
+
+    #[test]
     fn catalog_marks_cursor_as_responses() {
         let model = catalog_model("cursor-grok-4.6-xhigh-fast", "cursor");
         assert_eq!(
@@ -1953,17 +2038,13 @@ mod tests {
 
     #[test]
     fn cursor_web_alignment_preserves_grok_responses_tools() {
-        let request = responses_to_messages(
-            &json!({"model":"grok-4.6","input":"search","tools":[{"type":"web_search"}]}),
-        )
-        .unwrap();
-        let translated = crate::providers::grok::translate::request::translate_request(
-            &request,
-            "grok-4.6".into(),
-        )
-        .unwrap();
-        let json = serde_json::to_value(translated).unwrap();
-        assert_eq!(json["tools"], json!([{"type":"web_search"}]));
+        let mut body = json!({"model":"grok-4.6","input":"search","tools":[{"type":"web_search"}]});
+        let request = responses_to_messages(&body).unwrap();
+        assert_eq!(request.extra["tools"].as_array().unwrap().len(), 2);
+        // OAuth uses the shared normalization and raw Responses path, not a
+        // Responses -> Cursor Messages -> Grok round trip.
+        assert!(!request::normalize_request(&mut body).unwrap());
+        assert_eq!(body["tools"], json!([{"type":"web_search"}]));
     }
 
     #[test]

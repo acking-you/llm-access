@@ -79,6 +79,27 @@ fn cursor_haiku_model_id(configured: Option<&str>) -> String {
 /// Bare Fable aliases otherwise always resolve to `thinking-max`. Fast in
 /// grok-build is `low`.
 pub fn apply_effort_to_cursor_model(model: &str, effort: Option<&str>) -> String {
+    // Preserve agent/plan/ask mode when translating a shared family alias.
+    for prefix in crate::registry::CURSOR_PREFIXES {
+        if let Some(rest) = model.strip_prefix(prefix)
+            && is_grok46_family(rest)
+        {
+            return format!("{prefix}{}", apply_effort_to_cursor_model(rest, effort));
+        }
+    }
+    if is_grok46_family(model) {
+        let fast = if model.ends_with("-fast") { "-fast" } else { "" };
+        let tier = match effort {
+            Some("low" | "fast" | "minimal") => Some("low"),
+            Some("medium") => Some("medium"),
+            Some("high") => Some("high"),
+            Some("xhigh" | "max") => Some("xhigh"),
+            _ => None,
+        };
+        if let Some(tier) = tier {
+            return format!("cursor-grok-4.6-{tier}{fast}");
+        }
+    }
     let Some(effort) = effort else {
         return model.to_string();
     };
@@ -114,6 +135,10 @@ pub fn apply_effort_to_cursor_model(model: &str, effort: Option<&str>) -> String
     model.to_string()
 }
 
+fn is_grok46_family(model: &str) -> bool {
+    model == "grok-4.6" || model == "cursor-grok-4.6" || model.starts_with("cursor-grok-4.6-")
+}
+
 /// Resolve a model string into a (model_id, mode) pair.
 ///
 /// Returns an error if the model is not recognized.
@@ -143,6 +168,10 @@ pub fn resolve_cursor_model(model: &str) -> Result<CursorModelResolution, String
     // Wire ids must match Cursor CLI `agent models` catalog (2026.07+), not
     // display names. Bare "cursor" is NOT a valid upstream model id.
     match normalized.as_str() {
+        "grok-4.6" | "cursor-grok-4.6" => Ok(CursorModelResolution {
+            model_id: "cursor-grok-4.6-high".to_string(),
+            mode: CursorAgentMode::Agent,
+        }),
         "cursor" | "cursor-agent" | "auto" => Ok(CursorModelResolution {
             // CLI default is Auto; Composer is a safe concrete Agent model.
             model_id: "composer-2.5".to_string(),
@@ -652,6 +681,33 @@ pub fn cursor_anthropic_surface_models() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn grok46_shared_and_explicit_aliases_resolve_exact_cursor_catalog_tiers() {
+        use super::*;
+        assert_eq!(resolve_cursor_model("grok-4.6").unwrap().model_id, "cursor-grok-4.6-high");
+        for prefix in ["", "cursor:", "cursor-agent:", "cursor-plan:", "cursor-ask:"] {
+            for effort in ["low", "medium", "high", "xhigh"] {
+                let routed =
+                    apply_effort_to_cursor_model(&format!("{prefix}grok-4.6"), Some(effort));
+                let resolved = resolve_cursor_model(&routed).unwrap();
+                assert_eq!(resolved.model_id, format!("cursor-grok-4.6-{effort}"));
+                if prefix == "cursor-plan:" {
+                    assert_eq!(resolved.mode, CursorAgentMode::Plan);
+                }
+                if prefix == "cursor-ask:" {
+                    assert_eq!(resolved.mode, CursorAgentMode::Ask);
+                }
+            }
+        }
+        assert_eq!(
+            apply_effort_to_cursor_model("cursor-grok-4.6-high-fast", Some("low")),
+            "cursor-grok-4.6-low-fast"
+        );
+        assert_eq!(
+            apply_effort_to_cursor_model("cursor-grok-4.6-xhigh-fast", None),
+            "cursor-grok-4.6-xhigh-fast"
+        );
+    }
     use super::*;
 
     // The live catalog is process-global; serialize tests that mutate it so
