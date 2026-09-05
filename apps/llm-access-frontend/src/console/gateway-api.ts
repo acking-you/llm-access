@@ -141,6 +141,8 @@ export const gatewayApi = {
   },
   usageDetail: (_provider: "codex" | "kiro" | "cursor" | "" | undefined, id: string) =>
     request<JsonObject>(`/admin/llm-gateway/usage/${encodeURIComponent(id)}`),
+  moderationSessionsByReviewId: (reviewId: string) =>
+    request<JsonObject>(`/admin/llm-gateway/moderation/banned-sessions${queryString({ q: reviewId, status: "all", limit: 5 })}`),
   usageFilters: (provider: UsageQuery["provider"] = "") =>
     request<JsonObject>(`/admin/llm-gateway/usage/filter-options${queryString({ provider_type: provider || undefined })}`),
   metrics: (providerType: string, source: string, window: string) =>

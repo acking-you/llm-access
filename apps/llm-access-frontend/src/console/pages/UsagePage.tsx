@@ -13,6 +13,8 @@ import {
   StatStrip,
 } from "../components";
 import { gatewayApi } from "../gateway-api";
+import { moderationFallback } from "../usage-fallback";
+import { UsageFallbackDetail } from "../UsageFallbackDetail";
 import type { JsonObject, JsonValue, Tone } from "../model";
 import {
   asArray,
@@ -840,6 +842,12 @@ function streamPresentation(row: JsonObject): StreamPresentation {
 function diagnosticBadges(row: JsonObject): UsageBadge[] {
   const diagnostics = parseJsonObject(row.routing_diagnostics_json);
   const badges: UsageBadge[] = [];
+  const moderation = moderationFallback(row);
+  if (moderation) badges.push({
+    label: moderation.label,
+    tone: moderation.role === "source" ? "warning" : "info",
+    title: moderation.reviewId ? `Review ID: ${moderation.reviewId}` : "未记录 Review ID",
+  });
   const upstreamPool = text(diagnostics.upstream_pool, "");
   if (upstreamPool === "direct_anthropic_test") badges.push({ label: "Anthropic 测试", tone: "info" });
   if (upstreamPool === "direct_anthropic") badges.push({ label: "Anthropic 直连", tone: "info" });
@@ -1390,7 +1398,7 @@ function KiroTimeoutDetail(props: { timeouts: KiroTimeoutPresentation[] }) {
   );
 }
 
-function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () => void }) {
+function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () => void; onOpenEvent: (id: string) => void }) {
   const detail = props.detail;
   const model = modelPresentation(detail);
   const status = numberValue(detail.status_code);
@@ -1426,6 +1434,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
   const latestHeaderTimeout = headerTimeouts[headerTimeouts.length - 1];
   const review = reviewPresentation(detail, diagnostics);
   const runtime = kiroRuntimePresentation(detail);
+  const fallback = moderationFallback(detail);
   return (
     <div className="console-usage-detail">
       <header className="console-usage-detail-head">
@@ -1439,6 +1448,8 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
 
       <div className="console-usage-badges">{badges.map((badge, index) => <Pill key={`${badge.label}-${index}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>
       {errorSummary ? <div className="console-usage-error"><strong>{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}
+
+      {fallback ? <UsageFallbackDetail fallback={fallback} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : null}
 
       <DetailSection title="请求概览">
         <KeyValueGrid items={[
@@ -1602,9 +1613,12 @@ export function UsagePage() {
     return () => { active = false; };
   }, [draft.provider]);
 
-  const openDetail = async (row: JsonObject) => {
+  const openDetail = async (row: JsonObject, related = false) => {
     const requestId = detailRequest.current + 1;
     detailRequest.current = requestId;
+    const previousSelected = selected;
+    const previousDetail = detail;
+    setError(null);
     setSelected(row);
     setDetail(row);
     setDetailLoading(true);
@@ -1616,8 +1630,12 @@ export function UsagePage() {
       if (detailRequest.current === requestId) setDetail(next);
     } catch (detailError) {
       if (detailRequest.current === requestId) {
-        setError(detailError instanceof Error ? detailError.message : String(detailError));
-        setDetail(row);
+        const message = detailError instanceof Error ? detailError.message : String(detailError);
+        setError(related ? `无法加载关联 Usage ${text(row.id)}：${message}` : message);
+        if (related) {
+          setSelected(previousSelected);
+          setDetail(previousDetail);
+        } else setDetail(row);
       }
     } finally {
       if (detailRequest.current === requestId) setDetailLoading(false);
@@ -1769,6 +1787,7 @@ export function UsagePage() {
               <tbody>
                 {events.map((row, index) => {
                   const badges = rowBadges(row);
+                  const fallback = moderationFallback(row);
                   const model = modelPresentation(row);
                   const selectedRow = text(selected?.id, "") === text(row.id, "");
                   const errorSummary = bedrockErrorText(row.error_message, text(row.error_class, ""));
@@ -1780,7 +1799,7 @@ export function UsagePage() {
                       <td data-label="时间 / ID"><strong className="usage-time">{formatTime(row.created_at)}</strong><span className="mono usage-id" title={text(row.id)}>{text(row.id)}</span></td>
                       <td data-label="Key / 账号"><strong title={text(row.key_id)}>{text(row.key_name)}</strong><span title={text(row.account_name)}>{text(row.account_name)}</span></td>
                       <td data-label="模型"><strong className="mono" title={model.requested}>{model.requested || "—"}</strong><span title={model.mapped ? model.effective : undefined}>{model.mapped ? `→ ${model.effective} · ` : ""}{text(row.endpoint)}</span></td>
-                      <td data-label="状态与特殊标记"><div className="console-usage-badges">{badges.map((badge, badgeIndex) => <Pill key={`${badge.label}-${badgeIndex}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>{errorSummary ? <span className="usage-error-summary" title={errorSummary}>{errorSummary}</span> : null}</td>
+                      <td data-label="状态与特殊标记"><div className="console-usage-badges">{badges.map((badge, badgeIndex) => <Pill key={`${badge.label}-${badgeIndex}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>{fallback ? <span className="mono usage-fallback-review" title={fallback.reviewId || "未记录 Review ID"}>Review · {fallback.reviewId ? `${fallback.reviewId.slice(0, 12)}${fallback.reviewId.length > 12 ? "…" : ""}` : "未记录"}</span> : null}{errorSummary ? <span className="usage-error-summary" title={errorSummary}>{errorSummary}</span> : null}</td>
                       <td data-label="Dispatch 缓存">{cacheTrace ? <div className="usage-cache-path"><Pill tone={cacheTrace.tone}>{cacheTrace.terminalLabel}</Pill><strong title={cacheTrace.path}>{cacheTrace.path}</strong><span>{formatMicroseconds(cacheTrace.totalUs)}</span></div> : <span>无链路记录</span>}</td>
                       <td data-label="请求形态 / 结束"><div className="usage-stream-state"><Pill tone={stream.shapeTone}>{stream.shape}</Pill><Pill tone={stream.outcomeTone}>{stream.outcome}</Pill></div><span title={stream.evidence}>{stream.evidence}</span></td>
                       <td data-label="延迟"><div className="usage-latencies"><LatencyValue value={row.latency_ms} kind="total" label="整体" /><LatencyValue value={row.first_sse_write_ms} kind="first" label="首字" /><LatencyValue value={row.stream_finish_ms} kind="total" label="完成" /></div>{tps > 0 ? <span>{tps.toFixed(1)} t/s</span> : null}</td>
@@ -1798,7 +1817,7 @@ export function UsagePage() {
 
         {selected && detail ? (
           <aside className="console-usage-inspector" aria-label="Usage 请求详情">
-            <UsageDetail key={text(detail.id)} detail={detail} loading={detailLoading} onClose={() => { detailRequest.current += 1; setSelected(null); setDetail(null); setDetailLoading(false); }} />
+            <UsageDetail key={text(detail.id)} detail={detail} loading={detailLoading} onOpenEvent={(id) => void openDetail({ id }, true)} onClose={() => { detailRequest.current += 1; setSelected(null); setDetail(null); setDetailLoading(false); }} />
           </aside>
         ) : null}
       </div>

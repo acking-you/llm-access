@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "test:runtime": "node --test tests/runtime-settings.test.mjs",
+    "test:usage": "node --test tests/usage-fallback.test.mjs",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b --pretty false",
     "dev": "vite --host 127.0.0.1",

@@ -2648,6 +2648,33 @@ html.console-sidebar-collapsed {
 
 .console-usage-section:last-child { border-bottom: 0; }
 
+.console-fallback-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.console-fallback-heading h3 { margin: 0; font-size: 14px; }
+.console-fallback-section > p { font-size: 12px; line-height: 1.6; }
+.console-fallback-review-id {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 14px 0;
+}
+.console-fallback-review-id > span { flex-shrink: 0; color: var(--muted-foreground); font-size: 12px; }
+.console-fallback-review-id code { min-width: 0; flex: 1; overflow-wrap: anywhere; font-size: 12px; }
+.console-fallback-event-links { display: grid; gap: 12px; margin-bottom: 14px; }
+.console-fallback-event-links > div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.console-fallback-event-links > div > span { width: 100%; color: var(--muted-foreground); font-size: 12px; }
+.console-fallback-event-links code { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
+.console-fallback-event-links button { flex-shrink: 0; }
+.console-fallback-review-record { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 14px; }
+.console-fallback-review-record > [role="status"] { display: flex; align-items: center; font-size: 12px; }
+.console-fallback-note { overflow-wrap: anywhere; white-space: pre-wrap; font-size: 12px; line-height: 1.6; }
+.usage-fallback-review { color: var(--muted-foreground); font-size: 11px; }
+
 .console-review-detail {
   border-left: 3px solid var(--info);
   display: flex;
