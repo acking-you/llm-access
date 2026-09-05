@@ -243,6 +243,9 @@ pub struct NewAdminCursorAccount {
 /// Mutable Cursor account policy.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AdminCursorAccountPatch {
+    /// Optional compare-and-swap guard for provider refresh and snapshot
+    /// writes.
+    pub expected_auth_json: Option<String>,
     /// Replacement label.
     pub label: Option<Option<String>>,
     /// Replacement email.

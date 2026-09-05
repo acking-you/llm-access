@@ -387,3 +387,6 @@ pub fn canonical_kiro_pool_strategy(raw: Option<&str>) -> String {
         .unwrap_or(KIRO_POOL_STRATEGY_BALANCED)
         .to_string()
 }
+
+mod oauth;
+pub use oauth::*;

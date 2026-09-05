@@ -1,17 +1,14 @@
 //! Account-scoped single-flight refresh for managed Cursor and Grok
 //! credentials.
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use llm_access_core::store::{
     AdminCursorAccountCredential, AdminCursorAccountPatch, AdminCursorAccountStore,
 };
 use llm_access_cursor_protocol::{
-    managed_auth::{
-        credential_needs_refresh, decode_admin_credential, encode_refreshed_auth_json,
-        refresh_managed_credential,
-    },
+    managed_auth::{credential_needs_refresh, decode_admin_credential, encode_refreshed_auth_json},
     provider::CursorCredential,
 };
 use tokio::sync::Mutex;
@@ -21,6 +18,7 @@ trait CredentialRefreshBackend: Send + Sync {
     async fn refresh(
         &self,
         credential: CursorCredential,
+        original_auth_json: &str,
     ) -> anyhow::Result<Option<CursorCredential>>;
 }
 
@@ -31,8 +29,13 @@ impl CredentialRefreshBackend for ProviderCredentialRefreshBackend {
     async fn refresh(
         &self,
         credential: CursorCredential,
+        original_auth_json: &str,
     ) -> anyhow::Result<Option<CursorCredential>> {
-        refresh_managed_credential(credential).await
+        llm_access_cursor_protocol::managed_auth::refresh_managed_auth_json(
+            original_auth_json,
+            credential,
+        )
+        .await
     }
 }
 
@@ -51,7 +54,6 @@ pub struct RefreshedCursorCredential {
 pub struct CursorCredentialRefresher {
     store: Arc<dyn AdminCursorAccountStore>,
     backend: Arc<dyn CredentialRefreshBackend>,
-    account_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl CursorCredentialRefresher {
@@ -67,7 +69,6 @@ impl CursorCredentialRefresher {
         Arc::new(Self {
             store,
             backend,
-            account_locks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -78,7 +79,7 @@ impl CursorCredentialRefresher {
         account_name: &str,
         rejected_access_token: &str,
     ) -> anyhow::Result<Option<RefreshedCursorCredential>> {
-        let account_lock = self.account_lock(account_name).await;
+        let account_lock = self.account_lock(account_name)?;
         let _guard = account_lock.lock().await;
         let persisted = self.load(account_name).await?;
         let current = decode_admin_credential(&persisted)?;
@@ -97,7 +98,7 @@ impl CursorCredentialRefresher {
         &self,
         account_name: &str,
     ) -> anyhow::Result<AdminCursorAccountCredential> {
-        let account_lock = self.account_lock(account_name).await;
+        let account_lock = self.account_lock(account_name)?;
         let _guard = account_lock.lock().await;
         let persisted = self.load(account_name).await?;
         let current = decode_admin_credential(&persisted)?;
@@ -122,13 +123,8 @@ impl CursorCredentialRefresher {
         })
     }
 
-    async fn account_lock(&self, account_name: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.account_locks.lock().await;
-        Arc::clone(
-            locks
-                .entry(account_name.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
+    fn account_lock(&self, account_name: &str) -> anyhow::Result<Arc<Mutex<()>>> {
+        llm_access_support::refresh_lock::account_refresh_lock("cursor", account_name)
     }
 
     async fn load(&self, account_name: &str) -> anyhow::Result<AdminCursorAccountCredential> {
@@ -143,12 +139,13 @@ impl CursorCredentialRefresher {
         persisted: AdminCursorAccountCredential,
         current: CursorCredential,
     ) -> anyhow::Result<Option<RefreshedCursorCredential>> {
-        let Some(refreshed) = self.backend.refresh(current).await? else {
+        let Some(refreshed) = self.backend.refresh(current, &persisted.auth_json).await? else {
             return Ok(None);
         };
         let auth_json = encode_refreshed_auth_json(&persisted.auth_json, &refreshed)?;
         self.store
             .patch_admin_cursor_account(&persisted.name, AdminCursorAccountPatch {
+                expected_auth_json: Some(persisted.auth_json.clone()),
                 auth_json: Some(auth_json.clone()),
                 last_error: Some(None),
                 updated_at_ms: now_ms(),
@@ -294,6 +291,7 @@ mod tests {
         async fn refresh(
             &self,
             mut credential: CursorCredential,
+            _original_auth_json: &str,
         ) -> anyhow::Result<Option<CursorCredential>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::task::yield_now().await;

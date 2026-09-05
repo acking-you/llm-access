@@ -133,6 +133,56 @@ fn is_definitive_cursor_refresh_rejection(status: reqwest::StatusCode) -> bool {
     )
 }
 
+/// Cursor Desktop 3.18.25's `_performAccessTokenRefresh` wire contract.
+pub async fn refresh_desktop_cursor_credential(
+    mut credential: CursorCredential,
+) -> anyhow::Result<Option<CursorCredential>> {
+    if credential.upstream != CursorUpstream::Cursor {
+        anyhow::bail!("attempted Cursor Desktop refresh for a non-Cursor account");
+    }
+    let Some(refresh) = credential
+        .refresh_token
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    let client = llm_access_support::provider_http::apply_provider_proxy(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none()),
+        credential.proxy.as_ref(),
+    )?
+    .build()?;
+    let response = client
+        .post(format!("{}/oauth/token", config::cursor_auth_base_url().trim_end_matches('/')))
+        .header("x-cursor-client-type", "ide")
+        .json(&serde_json::json!({
+            "grant_type": "refresh_token", "client_id": "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB",
+            "refresh_token": refresh,
+        }))
+        .send()
+        .await?;
+    if is_definitive_cursor_refresh_rejection(response.status()) {
+        return Ok(None);
+    }
+    let response: serde_json::Value = response.error_for_status()?.json().await?;
+    if response
+        .get("shouldLogout")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return Ok(None);
+    }
+    let access = json_string(&response, &["access_token"])
+        .ok_or_else(|| anyhow::anyhow!("Cursor Desktop refresh returned no access token"))?;
+    credential.expires_at_ms = token_expiry_ms(&access);
+    // Desktop explicitly calls storeAccessRefreshToken(access_token, access_token).
+    credential.refresh_token = Some(access.clone());
+    credential.access_token = access;
+    Ok(Some(credential))
+}
+
 fn json_string(value: &serde_json::Value, names: &[&str]) -> Option<String> {
     names
         .iter()

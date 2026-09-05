@@ -19,6 +19,10 @@ cargo clippy --workspace --all-targets --jobs 8 -- -D warnings
 
 Runtime credentials and production configuration are never committed.
 
+The standalone [`llm-access-oauth`](crates/llm-access-oauth/README.md) binary
+provides remote Codex/Grok device authorization, Cursor remote link authorization,
+quota inspection, and atomic OAuth/account replacement with an embedded Web UI.
+
 ## Cursor Responses interoperability
 
 Cursor's Messages-to-Responses converter reports inclusive `input_tokens`

@@ -11,6 +11,7 @@ members = [
     "crates/llm-access-cursor-protocol",
     "crates/llm-access-kiro",
     "crates/llm-access-migrations",
+    "crates/llm-access-oauth",
     "crates/llm-access-store",
     "crates/llm-access-support",
     "crates/llm-usage-journal",

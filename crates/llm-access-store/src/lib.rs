@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 pub mod duckdb;
 /// In-process request-path dispatch replica.
 pub mod local_dispatch_cache;
+/// OAuth registry and credential binding contracts.
+pub mod oauth;
 /// Postgres control-plane repository.
 pub mod postgres;
 /// Shared record types reused by active storage backends.

@@ -27,6 +27,8 @@ mod kiro_refresh;
 mod kiro_status;
 /// Keyword moderation gate.
 pub mod moderation;
+/// Unified OAuth management, independent of account routing policy.
+pub mod oauth;
 mod process_memory;
 /// Provider request entrypoints.
 pub mod provider;
@@ -258,6 +260,11 @@ fn duckdb_schema_output_path(config: &StorageConfig) -> PathBuf {
 pub fn router_with_simulator(
     runtime: runtime::LlmAccessRuntime,
 ) -> (Router, Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>) {
+    let oauth_router = runtime
+        .oauth_repository
+        .clone()
+        .map(|repository| oauth::router(repository, oauth::OAuthAdminPlane::Codex))
+        .unwrap_or_default();
     let request_activity = Arc::new(activity::RequestActivityTracker::new());
     let geoip = runtime.geoip();
     let mut provider_state = provider::ProviderState::new_with_config_store_activity_and_latency(
@@ -727,7 +734,7 @@ pub fn router_with_simulator(
         .layer(middleware::from_fn(request_context::request_context_middleware))
         .layer(cors_layer())
         .with_state(state);
-    (app, kiro_cache_simulator)
+    (app.merge(oauth_router), kiro_cache_simulator)
 }
 
 /// Build the HTTP router, discarding the cache simulator handle. Retained for

@@ -96,6 +96,22 @@ pub async fn refresh_managed_credential(
     }
 }
 
+/// Refresh according to the credential's explicit upstream client contract.
+/// Existing Agent credentials keep their current `/auth/refresh` protocol;
+/// Desktop logins are tagged at creation and use Desktop's `/oauth/token`.
+pub async fn refresh_managed_auth_json(
+    auth_json: &str,
+    credential: CursorCredential,
+) -> anyhow::Result<Option<CursorCredential>> {
+    let auth: serde_json::Value = serde_json::from_str(auth_json)?;
+    if credential.upstream == CursorUpstream::Cursor
+        && auth.get("oauth_client").and_then(serde_json::Value::as_str) == Some("cursor_desktop")
+    {
+        return crate::providers::cursor::auth::refresh_desktop_cursor_credential(credential).await;
+    }
+    refresh_managed_credential(credential).await
+}
+
 /// Replace access, refresh, and expiry fields while preserving provider
 /// metadata.
 pub fn encode_refreshed_auth_json(
