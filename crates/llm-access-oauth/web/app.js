@@ -1,6 +1,6 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
-const state = { sessions: [], errors: [], failedProviders: new Set(), consoleUrl: "", login: null, poll: null, loading: false, lastSync: null, syncFailed: false };
+const state = { sessions: [], errors: [], failedProviders: new Set(), consoleUrl: "", login: null, loginStarting: false, poll: null, loading: false, lastSync: null, syncFailed: false };
 const names = { codex: "Codex", cursor: "Cursor", grok: "Grok" };
 const availabilityNames = { available: "可用", unavailable: "不可用", disabled: "已停用", unknown: "待确认" };
 const availabilityReasons = {
@@ -31,7 +31,11 @@ function node(tag, attrs = {}, ...children) {
 async function api(path, options = {}) {
   const response = await fetch(path, { ...options, headers: { "content-type": "application/json", "x-oauth-ui": "1", ...options.headers } });
   const body = await response.json();
-  if (!response.ok) throw new Error(body.error || `请求失败 (${response.status})`);
+  if (!response.ok) {
+    const error = new Error(body.error || `请求失败 (${response.status})`);
+    error.status = response.status;
+    throw error;
+  }
   return body;
 }
 const post = (path, body = {}) => api(path, { method: "POST", body: JSON.stringify(body) });
@@ -122,7 +126,12 @@ async function observe(session, button) {
     await load();
   } catch (error) { notice(error.message, "error"); button.disabled = false; button.textContent = "读取最新额度"; }
 }
-function showDialog(...children) { $("dialog-content").replaceChildren(...children); if (!$("dialog").open) $("dialog").showModal(); }
+function showDialog(...children) {
+  $("dialog-content").replaceChildren(...children);
+  const heading = $("dialog-content").querySelector("h2");
+  if (heading) { heading.id = "dialog-title"; $("dialog").setAttribute("aria-labelledby", heading.id); }
+  if (!$("dialog").open) $("dialog").showModal();
+}
 function closeDialog() { $("dialog").close(); clearTimeout(state.poll); }
 function dialogError(error) { const target = $("dialog-content").querySelector(".dialog-error"); if (target) target.textContent = error.message || error; }
 function logoutDialog(session) {
@@ -161,43 +170,126 @@ function replaceDialog(session) {
     node("div", { className: "dialog-error", role: "alert" }), node("div", { className: "dialog-actions" }, node("button", { onclick: closeDialog }, "取消"), submit));
 }
 function newLoginDialog() {
-  const provider = node("select", {}, ...Object.entries(names).map(([value, label]) => node("option", { value }, label)));
+  const provider = node("select", { "aria-label": "登录提供商" }, ...Object.entries(names).map(([value, label]) => node("option", { value }, label)));
+  const cancel = node("button", { onclick: closeDialog }, "取消");
   const submit = node("button", { className: "primary", onclick: async () => {
-    submit.disabled = true; submit.textContent = "准备登录…";
-    try { const flow = await post("/api/login", { provider: provider.value }); state.login = flow; sessionStorage.setItem("oauth_login_id", flow.id); showLogin(flow); }
-    catch (error) { dialogError(error); submit.disabled = false; submit.textContent = "开始登录"; }
+    state.loginStarting = true; submit.disabled = true; cancel.disabled = true; provider.disabled = true;
+    submit.replaceChildren(node("span", { className: "login-spinner", "aria-hidden": "true" }), "准备登录…"); dialogError("");
+    try {
+      const flow = await post("/api/login", { provider: provider.value });
+      sessionStorage.setItem("oauth_login_id", flow.id); await updateLogin(flow);
+    } catch (error) { dialogError(error); submit.disabled = false; cancel.disabled = false; provider.disabled = false; submit.textContent = "开始登录"; }
+    finally { state.loginStarting = false; }
   } }, "开始登录");
   showDialog(node("h2", {}, "登录新的 OAuth"), node("p", {}, "登录完成后独立保存为未绑定状态。你可以随后将它用于替换账号 OAuth。"),
     node("div", { className: "fields" }, node("label", {}, "提供商", provider)), node("div", { className: "dialog-error", role: "alert" }),
-    node("div", { className: "dialog-actions" }, node("button", { onclick: closeDialog }, "取消"), submit));
+    node("div", { className: "dialog-actions" }, cancel, submit));
+}
+function loginCopyButton(field, label, feedback) {
+  let reset;
+  const button = node("button", { onclick: async () => {
+    clearTimeout(reset); button.disabled = true; button.textContent = `复制${label}`;
+    try {
+      await navigator.clipboard.writeText(field.value);
+      button.textContent = "已复制"; feedback.textContent = `${label}已复制。`;
+    } catch {
+      field.focus(); field.select(); feedback.textContent = `无法自动复制，已选中${label}，请手动复制。`;
+    } finally {
+      button.disabled = false; reset = setTimeout(() => { button.textContent = `复制${label}`; }, 2000);
+    }
+  } }, `复制${label}`);
+  return button;
+}
+function waitingForLogin(flow) { return ["pending", "ready", "saving"].includes(flow.phase); }
+function scheduleLoginPoll(flow, delay = 1000) {
+  clearTimeout(state.poll);
+  if (waitingForLogin(flow)) state.poll = setTimeout(() => pollLogin(flow.id), delay);
 }
 function showLogin(flow) {
-  $("dialog").dataset.phase = flow.phase;
+  $("dialog").dataset.phase = flow.phase; $("dialog").dataset.loginId = flow.id;
   clearTimeout(state.poll);
-  const status = node("p", {}, flow.phase === "save_failed" ? "登录已完成，等待保存。" : flow.phase === "saving" ? "正在保存登录…" : "请在提供商页面完成登录，然后回到此窗口。"), children = [node("h2", {}, `登录 ${names[flow.provider]}`), status];
-  children.push(node("a", { className: "primary auth-link", href: flow.prompt.url, target: "_blank", rel: "noreferrer" }, "打开提供商登录页面"));
-  children.push(node("p", {}, flow.prompt.user_code ? "在任意设备打开链接，输入以下登录码完成授权。此程序会自动接收结果。" : "在任意设备打开这份一次性链接完成授权。配对信息包含在链接中，此程序会自动接收结果。"));
-  if (flow.prompt.user_code) children.push(node("div", { className: "device-code" }, flow.prompt.user_code));
+  const saved = flow.phase === "saved", failed = ["error", "save_failed"].includes(flow.phase);
+  const messages = {
+    pending: ["等待你完成登录", "请保持此窗口打开。在其他浏览器完成授权后，这里会自动更新。"],
+    ready: ["授权已完成", "正在保存这份 OAuth，请稍候…"],
+    saving: ["授权已完成", "正在保存这份 OAuth，请稍候…"],
+    saved: ["登录成功", `${names[flow.provider]} OAuth 已保存，当前未绑定账号。`],
+    save_failed: ["授权已完成，尚未保存", "请重试保存，无需再次登录提供商。"],
+    error: ["登录未完成", "本次登录已结束，请关闭后重新发起登录。"],
+  };
+  const [heading, description] = messages[flow.phase] || messages.error;
+  const children = [node("h2", {}, saved ? "登录成功" : `登录 ${names[flow.provider]}`)];
+  if (flow.phase === "pending") {
+    children.push(node("p", {}, flow.prompt.user_code ? "复制链接到任意浏览器或其他设备，输入登录码完成授权；也可以直接打开登录页面。" : "复制完整链接到任意浏览器或其他设备完成授权；也可以直接打开。Cursor 无需单独输入登录码。"));
+    const feedback = node("p", { className: "copy-feedback", role: "status", "aria-live": "polite" });
+    const url = node("textarea", { id: "login-url", className: "login-url", rows: 3, readOnly: true, spellcheck: false, value: flow.prompt.url, onfocus: (event) => event.currentTarget.select() });
+    children.push(node("div", { className: "login-field" }, node("label", { htmlFor: "login-url" }, "登录链接"), url,
+      node("div", { className: "login-field-actions" }, loginCopyButton(url, "链接", feedback),
+        node("a", { className: "auth-link", href: flow.prompt.url, target: "_blank", rel: "noreferrer" }, "打开登录页面 ↗"))));
+    if (flow.prompt.user_code) {
+      const code = node("input", { id: "login-code", className: "login-code", type: "text", readOnly: true, spellcheck: false, value: flow.prompt.user_code, onfocus: (event) => event.currentTarget.select() });
+      children.push(node("div", { className: "login-field" }, node("label", { htmlFor: "login-code" }, "登录码"),
+        node("div", { className: "login-field-actions" }, code, loginCopyButton(code, "登录码", feedback))));
+    }
+    children.push(feedback);
+  }
+  children.push(node("div", { className: `login-status${saved ? " success" : failed ? " failed" : ""}`, role: "status", "aria-live": "polite" },
+    node("span", { className: waitingForLogin(flow) ? "login-spinner" : "login-symbol", "aria-hidden": "true" }, saved ? "✓" : failed ? "!" : ""),
+    node("div", {}, node("strong", {}, heading), node("p", {}, description))));
+  if (flow.phase === "pending" && flow.expires_at_ms) children.push(node("p", { className: "login-expiry" }, `有效期至 ${date(flow.expires_at_ms)}`));
+  if (saved) {
+    children.push(node("p", {}, "现在可以在列表中选择这份 OAuth，用于替换已有账号的登录。"),
+      node("div", { className: "mono" }, `OAuth ${flow.id}`),
+      node("div", { className: "dialog-actions" }, node("button", { onclick: closeDialog }, "完成"),
+        node("button", { className: "primary", onclick: () => {
+          $("search").value = flow.id;
+          for (const id of ["provider", "binding", "availability"]) $(id).value = "";
+          render(); closeDialog();
+        } }, "查看此 OAuth")));
+    showDialog(...children); return;
+  }
   children.push(node("div", { className: "dialog-error", role: "alert" }, flow.error || ""));
-  const cancel = node("button", { disabled: flow.phase === "saving", onclick: async () => {
-    try { await api(`/api/login/${flow.id}`, { method: "DELETE" }); sessionStorage.removeItem("oauth_login_id"); state.login = null; closeDialog(); } catch (error) { dialogError(error); }
-  } }, flow.phase === "save_failed" ? "放弃未保存的登录" : "取消登录");
+  const cancel = node("button", { disabled: ["ready", "saving"].includes(flow.phase), onclick: async () => {
+    cancel.disabled = true; clearTimeout(state.poll);
+    if (flow.phase === "error") {
+      sessionStorage.removeItem("oauth_login_id"); state.login = null; closeDialog();
+      await api(`/api/login/${flow.id}`, { method: "DELETE" }).catch(() => {}); return;
+    }
+    try {
+      await api(`/api/login/${flow.id}`, { method: "DELETE" });
+      if (state.login?.id !== flow.id) return;
+      sessionStorage.removeItem("oauth_login_id"); state.login = null; closeDialog();
+    } catch (error) { if (state.login?.id === flow.id) { dialogError(error); cancel.disabled = false; scheduleLoginPoll(state.login); } }
+  } }, flow.phase === "save_failed" ? "放弃未保存的登录" : flow.phase === "error" ? "关闭" : "取消登录");
   const actions = [cancel];
-  if (flow.phase === "save_failed") actions.push(node("button", { className: "primary", onclick: async (event) => { const button = event.currentTarget; button.disabled = true; try { const next = await post(`/api/login/${flow.id}/save`); await updateLogin(next); } catch (error) { dialogError(error); button.disabled = false; } } }, "重试保存"));
+  if (flow.phase === "save_failed") actions.push(node("button", { className: "primary", onclick: async () => {
+    await updateLogin({ ...flow, phase: "saving", error: null });
+    try { const next = await post(`/api/login/${flow.id}/save`); if (state.login?.id === flow.id) await updateLogin(next); }
+    catch { if (state.login?.id === flow.id) dialogError("暂时无法确认保存结果，正在自动查询。请保持此窗口打开。"); }
+  } }, "重试保存"));
   children.push(node("div", { className: "dialog-actions" }, actions)); showDialog(...children);
-  if (["pending", "saving"].includes(flow.phase)) state.poll = setTimeout(() => pollLogin(flow.id), 1000);
+  scheduleLoginPoll(flow);
 }
 async function updateLogin(flow) {
   state.login = flow;
   if (flow.phase === "saved") {
-    sessionStorage.removeItem("oauth_login_id"); state.login = null; closeDialog(); notice("登录已保存，当前未绑定账号。", "success"); await load();
+    sessionStorage.removeItem("oauth_login_id"); state.login = null; showLogin(flow); notice(`${names[flow.provider]} 登录成功，OAuth 已保存为未绑定账号。`, "success"); await load();
     const session = state.sessions.find((s) => s.id === flow.id); if (session) { await post(`/api/sessions/${session.id}/refresh`, { provider: session.provider }).catch(() => {}); await load(); }
   } else if (flow.phase === "error") { sessionStorage.removeItem("oauth_login_id"); showLogin(flow); }
-  else if (!$("dialog").open || flow.phase !== $("dialog").dataset.phase) { $("dialog").dataset.phase = flow.phase; showLogin(flow); }
-  else state.poll = setTimeout(() => pollLogin(flow.id), 1000);
+  else if (!$("dialog").open || flow.phase !== $("dialog").dataset.phase || flow.id !== $("dialog").dataset.loginId) showLogin(flow);
+  else { dialogError(flow.error || ""); scheduleLoginPoll(flow); }
 }
-async function pollLogin(id) { try { await updateLogin(await api(`/api/login/${id}`)); } catch (error) { dialogError(error); } }
-$("dialog").addEventListener("cancel", (event) => { if (state.login) event.preventDefault(); });
+async function pollLogin(id) {
+  try {
+    const flow = await api(`/api/login/${id}`);
+    if (state.login?.id === id) await updateLogin(flow);
+  } catch (error) {
+    if (state.login?.id !== id) return;
+    if (error.status && error.status < 500 && error.status !== 429) await updateLogin({ ...state.login, phase: "error", error: error.message });
+    else { dialogError("暂时无法读取登录结果，正在自动重试。请保持此窗口打开。"); scheduleLoginPoll(state.login, 3000); }
+  }
+}
+$("dialog").addEventListener("cancel", (event) => { if (state.login || state.loginStarting) event.preventDefault(); });
 $("new-login").addEventListener("click", newLoginDialog);
 $("reload").addEventListener("click", () => { notice(""); load(); });
 for (const name of ["search", "provider", "binding", "availability"]) $(name).addEventListener(name === "search" ? "input" : "change", render);
