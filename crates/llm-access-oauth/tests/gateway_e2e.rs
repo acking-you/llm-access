@@ -18,6 +18,128 @@ use llm_access_store::postgres::PostgresControlRepository;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+async fn assert_console_handoff_survives_manager_restart(
+    base: &str,
+    app: &Router,
+    old_cookie: &str,
+) {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+    let endpoint = format!("{base}/admin/llm-gateway/oauth/browser-session");
+    let request = json!({"audience": "http://127.0.0.1:19194"});
+    let denied = client
+        .post(&endpoint)
+        .header("host", "public.example")
+        .header("x-forwarded-for", "203.0.113.42")
+        .json(&request)
+        .send()
+        .await
+        .expect("unauthorized issue");
+    assert_eq!(denied.status().as_u16(), 403);
+    let response = client
+        .post(&endpoint)
+        .json(&request)
+        .send()
+        .await
+        .expect("issue");
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let grant: Value = response.json().await.expect("grant");
+    assert_eq!(grant["expires_in"], 60);
+    let denied = client
+        .post(format!("{endpoint}/consume"))
+        .header("host", "public.example")
+        .header("x-forwarded-for", "203.0.113.42")
+        .json(&json!({"ticket": grant["ticket"], "audience": request["audience"]}))
+        .send()
+        .await
+        .expect("unauthorized consume");
+    assert_eq!(denied.status().as_u16(), 403);
+    let (status, _, cookie) =
+        call(app, Method::POST, "/api/console-session", None, json!({"ticket": grant["ticket"]}))
+            .await;
+    assert_eq!(status, 200, "fresh browser enters without a startup key");
+    assert!(cookie.expect("session cookie").contains("HttpOnly"));
+
+    let (restarted, _) = application(
+        ServerConfig::new(
+            "127.0.0.1:19194".parse().expect("bind"),
+            None,
+            "http://127.0.0.1:19191".into(),
+        )
+        .expect("config"),
+        GatewayClient::new(base, base, None).expect("client"),
+    )
+    .expect("restart");
+    let (status, _, _) =
+        call(&restarted, Method::GET, "/api/sessions", Some(old_cookie), json!({})).await;
+    assert_eq!(status, 401, "restart invalidates the old browser cookie");
+    let grant: Value = client
+        .post(&endpoint)
+        .json(&request)
+        .send()
+        .await
+        .expect("new grant")
+        .json()
+        .await
+        .expect("JSON");
+    let (status, _, cookie) = call(
+        &restarted,
+        Method::POST,
+        "/api/console-session",
+        Some(old_cookie),
+        json!({"ticket": grant["ticket"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "console handoff replaces the stale cookie");
+    let cookie = cookie.expect("renewed cookie");
+    assert_ne!(cookie, old_cookie);
+    let (status, inventory, _) =
+        call(&restarted, Method::GET, "/api/sessions", Some(&cookie), json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(inventory["errors"], json!([]));
+    let (status, _, _) = call(
+        &restarted,
+        Method::POST,
+        "/api/console-session",
+        None,
+        json!({"ticket": grant["ticket"]}),
+    )
+    .await;
+    assert_eq!(status, 401, "a copied handoff ticket cannot be replayed");
+
+    let grant: Value = client
+        .post(&endpoint)
+        .json(&json!({"audience": "http://localhost:19194"}))
+        .send()
+        .await
+        .expect("alias grant")
+        .json()
+        .await
+        .expect("JSON");
+    let response = restarted
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/console-session")
+                .header("host", "localhost:19194")
+                .header("origin", "http://localhost:19194")
+                .header("x-oauth-ui", "1")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"ticket": grant["ticket"]}).to_string()))
+                .expect("alias request"),
+        )
+        .await
+        .expect("alias response");
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "configured loopback aliases keep their own audience"
+    );
+}
+
 async fn call(
     app: &Router,
     method: Method,
@@ -123,6 +245,7 @@ async fn standalone_manager_lists_replaces_and_logs_out_via_the_real_gateway_api
         call(&app, Method::POST, "/api/session", None, json!({"key":key})).await;
     assert_eq!(status, 200);
     let cookie = cookie.expect("authenticated UI cookie");
+    assert_console_handoff_survives_manager_restart(&base, &app, &cookie).await;
     assert_cached_codex_quota(&repo, &app, &cookie).await;
     // A completed provider exchange is written only by the server-side client.
     let new_id = uuid::Uuid::new_v4().to_string();

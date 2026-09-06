@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 mod availability;
+mod browser_session;
 /// Provider login metadata and public client registrations.
 pub mod provider;
 
@@ -61,6 +62,7 @@ fn changed_response(value: Value, credential: &OAuthCredential) -> Response {
 struct AdminState {
     repository: Arc<PostgresControlRepository>,
     plane: OAuthAdminPlane,
+    browser_sessions: browser_session::BrowserSessions,
 }
 
 /// Mount only the provider plane owned by this process.
@@ -73,6 +75,7 @@ pub fn router(repository: Arc<PostgresControlRepository>, plane: OAuthAdminPlane
         .nest(
             prefix,
             Router::new()
+                .merge(browser_session::router())
                 .route("/sessions", get(list).post(login))
                 .route("/bindings/{name}", get(binding))
                 .route("/sessions/{id}/logout", post(logout))
@@ -83,6 +86,7 @@ pub fn router(repository: Arc<PostgresControlRepository>, plane: OAuthAdminPlane
         .with_state(AdminState {
             repository,
             plane,
+            browser_sessions: browser_session::BrowserSessions::default(),
         })
 }
 

@@ -6,7 +6,7 @@ use anyhow::{Context, bail};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{Next, from_fn_with_state},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -229,6 +229,7 @@ pub fn application(
             }),
         )
         .route("/api/session", post(bootstrap))
+        .route("/api/console-session", post(console_bootstrap))
         .route("/api/sessions", get(inventory))
         .route("/api/login", post(start_login))
         .route("/api/login/{id}", get(login_status).delete(cancel_login))
@@ -286,7 +287,7 @@ async fn browser_boundary(State(state): State<AppState>, request: Request, next:
             return ApiError(StatusCode::FORBIDDEN, "Missing UI request header".into())
                 .into_response();
         }
-        if request.uri().path() != "/api/session" {
+        if !matches!(request.uri().path(), "/api/session" | "/api/console-session") {
             let cookie = headers
                 .get(header::COOKIE)
                 .and_then(|h| h.to_str().ok())
@@ -296,7 +297,8 @@ async fn browser_boundary(State(state): State<AppState>, request: Request, next:
             if !cookie.is_some_and(|cookie| secret_matches(cookie, &state.ui_secret)) {
                 return ApiError(
                     StatusCode::UNAUTHORIZED,
-                    "请使用程序启动时给出的完整地址打开管理界面".into(),
+                    "请从 llm-access 账号页面重新打开 OAuth 管理，或使用程序启动时给出的完整地址"
+                        .into(),
                 )
                 .into_response();
             }
@@ -334,6 +336,48 @@ async fn bootstrap(State(state): State<AppState>, Json(body): Json<Bootstrap>) -
     if !secret_matches(&body.key, &state.ui_secret) {
         return ApiError(StatusCode::UNAUTHORIZED, "管理界面访问密钥无效".into()).into_response();
     }
+    browser_session_cookie(&state)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsoleBootstrap {
+    ticket: String,
+}
+
+async fn console_bootstrap(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ConsoleBootstrap>,
+) -> Response {
+    // The boundary has already checked Host against the configured allowlist.
+    // Bind to the browser's actual origin, including the allowed localhost alias.
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let audience = format!("{}://{host}", state.config.origin.scheme());
+    let proof = state
+        .gateway
+        .request(
+            OAuthProvider::Codex,
+            Method::POST,
+            "/browser-session/consume",
+            Some(&json!({"ticket": body.ticket, "audience": audience})),
+        )
+        .await;
+    match proof {
+        Ok(value) if value["ok"] == true => browser_session_cookie(&state),
+        Err(error) if error.0.is_server_error() => error.into_response(),
+        _ => ApiError(
+            StatusCode::UNAUTHORIZED,
+            "管理入口凭证无效或已过期，请从 llm-access 账号页面重新打开".into(),
+        )
+        .into_response(),
+    }
+}
+
+fn browser_session_cookie(state: &AppState) -> Response {
     let secure = if state.config.origin.scheme() == "https" { "; Secure" } else { "" };
     let cookie =
         format!("oauth_session={}; Path=/; HttpOnly; SameSite=Strict{secure}", state.ui_secret);
@@ -597,6 +641,12 @@ mod tests {
             ("/", "evil.invalid", None, StatusCode::FORBIDDEN),
             (
                 "/api/sessions",
+                "127.0.0.1:19194",
+                Some("https://evil.invalid"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "/api/console-session",
                 "127.0.0.1:19194",
                 Some("https://evil.invalid"),
                 StatusCode::FORBIDDEN,

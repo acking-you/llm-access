@@ -299,8 +299,12 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) sync
 $("search").value = new URLSearchParams(location.search).get("account") || "";
 (async () => {
   try {
-    const params = new URLSearchParams(location.hash.slice(1)), key = params.get("key");
-    if (key) { history.replaceState(null, "", location.pathname + location.search); await post("/api/session", { key }); }
+    const params = new URLSearchParams(location.hash.slice(1)), key = params.get("key"), ticket = params.get("ticket");
+    if (ticket || key) {
+      history.replaceState(null, "", location.pathname + location.search);
+      if (ticket) await post("/api/console-session", { ticket });
+      else await post("/api/session", { key });
+    }
     await load(); const id = sessionStorage.getItem("oauth_login_id"); if (id) await updateLogin(await api(`/api/login/${id}`));
   } catch (error) { notice(error.message, "error"); }
 })();
