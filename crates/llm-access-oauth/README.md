@@ -27,6 +27,8 @@ llm-access-oauth \
 
 binary 可在远程主机运行。管理页面通过 SSH 端口转发访问，或以 `--bind 0.0.0.0:19194 --public-origin https://oauth.example.com` 接入已配置的 HTTPS 反向代理。提供商登录始终使用远程授权，不打开本机浏览器、不监听 OAuth localhost 回调，也不要求复制 access/refresh token。
 
+从 llm-access 账号页面点击“打开 OAuth 管理”时，控制台使用现有管理权限取得一次性入口凭证，在新窗口自动建立 OAuth 管理会话。无需先打开终端中的启动地址，程序重启后也可以重新点击入口。入口凭证有效期 60 秒，绑定目标管理 origin，使用一次后失效；管理 token 和程序启动密钥不会写入控制台链接。此入口需要同时更新主 llm-access API、控制台和 OAuth binary。独立运行时仍可使用程序打印的完整启动地址。
+
 ## 登录协议
 
 | 提供商 | 远程授权入口 | 完成方式 |

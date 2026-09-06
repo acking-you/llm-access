@@ -473,6 +473,8 @@ export function AccountEditor(props: AccountEditorProps) {
   const [oauth, setOAuth] = useState<JsonObject | null>(null);
   const [oauthLoading, setOAuthLoading] = useState(true);
   const [oauthError, setOAuthError] = useState<string | null>(null);
+  const [oauthOpening, setOAuthOpening] = useState(false);
+  const [oauthOpenError, setOAuthOpenError] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
     setOAuth(null);
@@ -587,6 +589,29 @@ export function AccountEditor(props: AccountEditorProps) {
   const accountBase = `/admin/${providerAdminRoot(props.provider)}-gateway/accounts/${encodeURIComponent(accountName)}`;
   const busy = pending !== null;
 
+  const openOAuthManager = async () => {
+    setOAuthOpenError(null);
+    const popup = window.open("about:blank", "_blank");
+    if (!popup) { setOAuthOpenError("请允许此页面打开新窗口，然后重试。"); return; }
+    popup.opener = null;
+    popup.document.title = "正在打开 OAuth 管理";
+    popup.document.body.textContent = "正在打开 OAuth 管理…";
+    setOAuthOpening(true);
+    try {
+      const target = new URL(import.meta.env.VITE_LLM_OAUTH_URL || "http://127.0.0.1:19194");
+      target.searchParams.set("account", accountName);
+      const grant = await gatewayApi.request<JsonObject>("/admin/llm-gateway/oauth/browser-session", {
+        method: "POST", body: JSON.stringify({ audience: target.origin }),
+      }, { trackRoute: false });
+      if (typeof grant.ticket !== "string" || !grant.ticket) throw new Error("无法取得 OAuth 管理入口，请重试。");
+      target.hash = new URLSearchParams({ ticket: grant.ticket }).toString();
+      if (!popup.closed) popup.location.replace(target.href);
+    } catch (error) {
+      popup.close();
+      setOAuthOpenError(error instanceof Error ? error.message : "无法打开 OAuth 管理，请重试。");
+    } finally { setOAuthOpening(false); }
+  };
+
   return (
     <div className="console-account-editor">
       <AccountIdentity provider={props.provider} account={current} />
@@ -594,8 +619,9 @@ export function AccountEditor(props: AccountEditorProps) {
         <section className="console-account-section">
           <div className="console-section-head">
             <h3>OAuth 登录</h3>
-            <a className="ghost" href={`${(import.meta.env.VITE_LLM_OAUTH_URL || "http://127.0.0.1:19194").replace(/\/$/, "")}/?account=${encodeURIComponent(accountName)}`} target="_blank" rel="noreferrer"><ExternalLink size={14} />打开 OAuth 管理</a>
+            <button type="button" className="ghost" disabled={oauthOpening} onClick={() => void openOAuthManager()}><ExternalLink size={14} />{oauthOpening ? "正在打开…" : "打开 OAuth 管理"}</button>
           </div>
+          {oauthOpenError ? <InlineNotice tone="warning">{oauthOpenError}</InlineNotice> : null}
           {oauthError ? <InlineNotice tone="warning">{oauthError}</InlineNotice> : oauth ? (
             <KeyValueGrid items={[
               { label: "OAuth ID", value: text(oauth.id) },
