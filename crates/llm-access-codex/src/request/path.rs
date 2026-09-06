@@ -1,5 +1,13 @@
 //! Gateway path classification (supported POST paths, file-finalize, models).
 
+/// Inference endpoints sharing the Responses request and streaming protocol.
+pub fn is_responses_inference_path(path: &str) -> bool {
+    matches!(
+        path.split('?').next(),
+        Some("/v1/responses" | "/v1/guardian" | "/v1/guardian-classifier")
+    )
+}
+
 /// Return whether `path` is a supported Codex POST endpoint.
 ///
 /// Matches the fixed set of upstream POST paths (responses, chat-completions,
@@ -9,6 +17,8 @@ pub fn is_supported_codex_post_path(path: &str) -> bool {
     matches!(
         path,
         "/v1/responses"
+            | "/v1/guardian"
+            | "/v1/guardian-classifier"
             | "/v1/responses/compact"
             | "/v1/chat/completions"
             | "/v1/messages"

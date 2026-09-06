@@ -43,6 +43,10 @@ pub fn normalized_codex_gateway_path(path: &str) -> Option<String> {
         "/models" | "/v1/models" => Some("/v1/models".to_string()),
         "/chat/completions" | "/v1/chat/completions" => Some("/v1/chat/completions".to_string()),
         "/responses" | "/v1/responses" => Some("/v1/responses".to_string()),
+        "/guardian" | "/v1/guardian" => Some("/v1/guardian".to_string()),
+        "/guardian-classifier" | "/v1/guardian-classifier" => {
+            Some("/v1/guardian-classifier".to_string())
+        },
         "/responses/compact" | "/v1/responses/compact" => Some("/v1/responses/compact".to_string()),
         "/messages" | "/v1/messages" => Some("/v1/messages".to_string()),
         value => {
@@ -73,6 +77,8 @@ fn is_native_codex_path(path: &str) -> bool {
             | "/v1/messages"
             | "/v1/chat/completions"
             | "/v1/responses"
+            | "/v1/guardian"
+            | "/v1/guardian-classifier"
             | "/v1/responses/compact"
             | "/v1/alpha/search"
             | "/v1/memories/trace_summarize"

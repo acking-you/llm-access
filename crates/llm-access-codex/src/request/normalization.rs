@@ -106,6 +106,7 @@ pub fn normalize_reasoning_effort(value: &str) -> Option<String> {
     }
     Some(match value.as_str() {
         "extra_high" => "xhigh".to_string(),
+        "persistent" => "disabled".to_string(),
         _ => value,
     })
 }

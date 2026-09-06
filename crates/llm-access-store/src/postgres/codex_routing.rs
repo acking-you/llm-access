@@ -387,6 +387,8 @@ mod tests {
         CodexRateLimitBucket {
             limit_id: limit_id.to_string(),
             limit_name: None,
+            normal_model_slug: None,
+            allowed: None,
             display_name: limit_id.to_string(),
             is_primary: false,
             plan_type: Some("plus".to_string()),

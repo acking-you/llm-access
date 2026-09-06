@@ -115,6 +115,8 @@ pub(crate) struct ResetCreditConsumeUpstreamResult {
 #[derive(Debug, Clone, Deserialize)]
 struct UsageRateLimitDetails {
     #[serde(default)]
+    allowed: Option<bool>,
+    #[serde(default)]
     primary_window: Option<UsageRateLimitWindow>,
     #[serde(default)]
     secondary_window: Option<UsageRateLimitWindow>,
@@ -122,6 +124,8 @@ struct UsageRateLimitDetails {
 
 #[derive(Debug, Clone, Deserialize)]
 struct UsageAdditionalRateLimit {
+    #[serde(default)]
+    normal_model_slug: Option<String>,
     #[serde(default)]
     metered_feature: Option<String>,
     #[serde(default)]
@@ -1945,6 +1949,7 @@ async fn fetch_oauth_usage_once(
     let client_version = provider::resolve_codex_client_version(Some(version));
     let mut request = codex_refresh::provider_client(proxy)?
         .get(&source_url)
+        .header("x-openai-codex-luna-reserve", "1")
         .header(reqwest::header::USER_AGENT, codex_user_agent(&client_version))
         .header("version", &client_version)
         .header("x-codex-installation-id", installation_id)
@@ -2171,6 +2176,11 @@ fn map_rate_limit_status_payload(payload: UsageStatusPayload) -> MappedUsageStat
     let mut buckets = vec![CodexRateLimitBucket {
         limit_id: "codex".to_string(),
         limit_name: None,
+        normal_model_slug: None,
+        allowed: payload
+            .rate_limit
+            .as_ref()
+            .and_then(|details| details.allowed),
         display_name: "codex".to_string(),
         is_primary: true,
         plan_type: plan_type.clone(),
@@ -2206,6 +2216,8 @@ fn map_rate_limit_status_payload(payload: UsageStatusPayload) -> MappedUsageStat
                 CodexRateLimitBucket {
                     limit_id,
                     limit_name: details.limit_name.clone(),
+                    normal_model_slug: details.normal_model_slug.clone(),
+                    allowed: details.rate_limit.as_ref().and_then(|limit| limit.allowed),
                     display_name,
                     is_primary: false,
                     plan_type: plan_type.clone(),
@@ -2352,6 +2364,28 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn usage_preserves_reserve_quota_and_normal_model_metadata() {
+        let payload = serde_json::from_value(serde_json::json!({
+            "rate_limit":{"allowed":false},
+            "additional_rate_limits":[{"metered_feature":"base_model_inference", "limit_name":"gpt-reserve", "normal_model_slug":"gpt-5.6-luna", "rate_limit":{"allowed":true, "primary_window":{"used_percent":10.0}}}]
+        })).expect("valid protocol fixture");
+        let status = super::map_rate_limit_status_payload(payload);
+        assert_eq!(status.buckets[0].allowed, Some(false));
+        let reserve = &status.buckets[1];
+        assert_eq!(reserve.limit_id, "base_model_inference");
+        assert_eq!(reserve.limit_name.as_deref(), Some("gpt-reserve"));
+        assert_eq!(reserve.normal_model_slug.as_deref(), Some("gpt-5.6-luna"));
+        assert_eq!(reserve.allowed, Some(true));
+        assert_eq!(
+            reserve
+                .primary
+                .as_ref()
+                .expect("valid protocol fixture")
+                .remaining_percent,
+            90.0
+        );
+    }
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
@@ -2963,6 +2997,8 @@ mod tests {
         CodexRateLimitBucket {
             limit_id: "codex".to_string(),
             limit_name: None,
+            normal_model_slug: None,
+            allowed: None,
             display_name: "codex".to_string(),
             is_primary: true,
             plan_type: Some("Pro".to_string()),

@@ -424,6 +424,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "oauth_sessions",
         sql: include_str!("../migrations/postgres/0080_oauth_sessions.sql"),
     },
+    SqlMigration {
+        version: 81,
+        name: "codex_client_version_0153_4",
+        sql: include_str!("../migrations/postgres/0081_codex_client_version_0153_4.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

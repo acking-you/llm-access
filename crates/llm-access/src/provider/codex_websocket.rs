@@ -18,8 +18,9 @@ use llm_access_codex::{
     request::{
         align_responses_lite_prefix_ids, apply_cpa_execution_request_identity,
         extract_last_message_content, force_account_installation_id,
-        is_codex_usage_pre_subtraction_candidate, prepare_responses_websocket_request,
-        resolve_codex_session, validate_codex_identity_headers, CodexRequestPolicy,
+        is_codex_usage_pre_subtraction_candidate, is_responses_inference_path,
+        prepare_responses_websocket_request_for_endpoint, resolve_codex_request_identity,
+        validate_codex_identity_headers, CodexRequestPolicy,
     },
     response::{extract_usage_from_bytes, subtract_openai_usage_in_value},
     types::{CodexResolvedSessionSource, GatewayResponseAdapter, PreparedGatewayRequest},
@@ -146,7 +147,7 @@ pub async fn codex_websocket_entry(
     let Some(upstream_path) = normalized_websocket_path(uri.path()) else {
         return (StatusCode::NOT_FOUND, "unsupported codex websocket endpoint").into_response();
     };
-    if upstream_path == "/v1/responses" {
+    if is_responses_inference_path(&upstream_path) {
         if let Err(error) = validate_codex_identity_headers(&headers) {
             return (error.status, error.message).into_response();
         }
@@ -197,21 +198,38 @@ pub async fn codex_websocket_entry(
     };
     let limit_ids_by_account = HashMap::new();
     let failed_accounts = HashSet::new();
-    let preferred_account = if upstream_path == "/v1/responses" {
-        let handshake_session = resolve_codex_session(&headers);
-        build_codex_affinity_id(
+    let preferred_account = if is_responses_inference_path(&upstream_path) {
+        let identity = match resolve_codex_request_identity(&headers, None) {
+            Ok(identity) => identity,
+            Err(error) => return (error.status, error.message).into_response(),
+        };
+        let own_id = build_codex_affinity_id(
             &key.key_id,
-            handshake_session
-                .as_ref()
-                .map(|session| session.id.as_str()),
-            handshake_session.as_ref().map(|session| session.source),
-        )
-        .as_ref()
-        .and_then(|affinity_id| {
-            state
-                .codex_session_affinity
-                .lookup(affinity_id, &runtime_config.affinity)
-        })
+            identity.session.as_ref().map(|session| session.id.as_str()),
+            identity.session.as_ref().map(|session| session.source),
+        );
+        let parent_id = build_codex_affinity_id(
+            &key.key_id,
+            identity
+                .parent_thread_id
+                .as_deref()
+                .or(identity.forked_from_thread_id.as_deref()),
+            Some(CodexResolvedSessionSource::MetadataThreadId),
+        );
+        parent_id
+            .as_ref()
+            .and_then(|id| {
+                state
+                    .codex_session_affinity
+                    .lookup(id, &runtime_config.affinity)
+            })
+            .or_else(|| {
+                own_id.as_ref().and_then(|id| {
+                    state
+                        .codex_session_affinity
+                        .lookup(id, &runtime_config.affinity)
+                })
+            })
     } else {
         None
     };
@@ -264,7 +282,7 @@ pub async fn codex_websocket_entry(
                 .into_response();
         },
     };
-    let responses_protocol = upstream_path == "/v1/responses";
+    let responses_protocol = is_responses_inference_path(&upstream_path);
     let (upstream, auth) = match connect_upstream_with_auth_recovery(
         &upstream_url,
         &headers,
@@ -351,6 +369,8 @@ fn normalized_websocket_path(path: &str) -> Option<String> {
         .unwrap_or(path);
     let path = match path {
         "/responses" => "/v1/responses",
+        "/guardian" => "/v1/guardian",
+        "/guardian-classifier" => "/v1/guardian-classifier",
         "/realtime" => "/v1/realtime",
         "/live" => "/v1/live",
         value => value,
@@ -359,7 +379,8 @@ fn normalized_websocket_path(path: &str) -> Option<String> {
         .strip_prefix("/live/")
         .map(|call_id| format!("/v1/live/{call_id}"))
         .unwrap_or_else(|| path.to_string());
-    if matches!(path.as_str(), "/v1/responses" | "/v1/realtime" | "/v1/live")
+    if is_responses_inference_path(&path)
+        || matches!(path.as_str(), "/v1/realtime" | "/v1/live")
         || path
             .strip_prefix("/v1/live/")
             .is_some_and(|call_id| !call_id.is_empty() && !call_id.contains('/'))
@@ -493,13 +514,19 @@ async fn connect_upstream_with_auth_recovery(
     prepared: Option<&PreparedGatewayRequest>,
     mut auth: CodexAuthSnapshot,
 ) -> Result<(ConnectedUpstream, CodexAuthSnapshot), UpstreamConnectFailure> {
-    let upstream_headers = codex_websocket_upstream_headers(
+    let guardian = url::Url::parse(url).ok().is_some_and(|url| {
+        matches!(url.path().rsplit('/').next(), Some("guardian" | "guardian-classifier"))
+    });
+    let mut upstream_headers = codex_websocket_upstream_headers(
         request_headers,
         &auth,
         client_version,
         responses_protocol,
         prepared,
     );
+    if guardian {
+        upstream_headers.remove("x-codex-routing-hint");
+    }
     let first_failure =
         match connect_upstream_with_transport_retry(url, upstream_headers, route.proxy.as_ref())
             .await
@@ -519,13 +546,16 @@ async fn connect_upstream_with_auth_recovery(
         installation_id: route.installation_id.clone(),
         is_fedramp_account: refreshed.is_fedramp_account,
     };
-    let upstream_headers = codex_websocket_upstream_headers(
+    let mut upstream_headers = codex_websocket_upstream_headers(
         request_headers,
         &auth,
         client_version,
         responses_protocol,
         prepared,
     );
+    if guardian {
+        upstream_headers.remove("x-codex-routing-hint");
+    }
     let result =
         connect_upstream_with_transport_retry(url, upstream_headers, route.proxy.as_ref()).await;
     if let Err(failure) = &result {
@@ -683,6 +713,7 @@ async fn relay_websocket(
     _key_permit: LimitPermit,
     mut _account_permit: LimitPermit,
 ) {
+    let endpoint = normalized_websocket_path(usage_uri.path()).expect("validated WebSocket route");
     let mut response_in_flight = false;
     let mut pending_usage = None::<PendingWebsocketUsage>;
     let mut websocket_session_id = None::<String>;
@@ -701,7 +732,7 @@ async fn relay_websocket(
                 DownstreamMessage::Text(text) => {
                     let (value, use_responses_lite) = match validate_client_frame(
                         &text,
-                        true,
+                        &endpoint,
                         &client_version,
                         key.codex_responses_lite_enabled,
                     ) {
@@ -729,7 +760,7 @@ async fn relay_websocket(
                     if usage_pre_subtraction_enabled
                         && usage_pre_subtraction_tokens > 0
                         && is_codex_usage_pre_subtraction_candidate(
-                            "/v1/responses",
+                            &endpoint,
                             text.as_bytes(),
                             value.get("model").and_then(Value::as_str),
                         )
@@ -746,12 +777,21 @@ async fn relay_websocket(
                         );
                     }
                     meta.last_message_content = extract_last_message_content(&body).ok().flatten();
-                    let mut prepared = websocket_prepared_request(
+                    let mut prepared = match websocket_prepared_request(
                         &value,
                         body.clone(),
                         &usage_headers,
                         use_responses_lite,
-                    );
+                        &endpoint,
+                    ) {
+                        Ok(prepared) => prepared,
+                        Err(message) => {
+                            let _ = downstream
+                                .send(local_error_message(&message, "invalid_websocket_request"))
+                                .await;
+                            continue;
+                        },
+                    };
                     if let Err(error) = apply_cpa_execution_request_identity(
                         &mut prepared,
                         &cpa_caller_credential,
@@ -768,14 +808,23 @@ async fn relay_websocket(
                         return;
                     }
                     align_responses_lite_prefix_ids(&mut prepared);
-                    let websocket_affinity_id = build_codex_affinity_id(
+                    let websocket_affinity_id =
+                        codex_session_affinity.request_id(&key.key_id, &prepared, &affinity_config);
+                    let parent_affinity_id = build_codex_affinity_id(
                         &key.key_id,
-                        prepared.resolved_session_id.as_deref(),
-                        prepared.resolved_session_source,
+                        prepared
+                            .affinity_parent_thread_id
+                            .as_deref()
+                            .or(prepared.forked_from_thread_id.as_deref()),
+                        Some(CodexResolvedSessionSource::MetadataThreadId),
                     );
-                    let preferred_account =
-                        websocket_affinity_id.as_ref().and_then(|affinity_id| {
-                            codex_session_affinity.lookup(affinity_id, &affinity_config)
+                    let preferred_account = parent_affinity_id
+                        .as_ref()
+                        .and_then(|id| codex_session_affinity.lookup(id, &affinity_config))
+                        .or_else(|| {
+                            websocket_affinity_id
+                                .as_ref()
+                                .and_then(|id| codex_session_affinity.lookup(id, &affinity_config))
                         });
                     let current_route_overloaded = codex_model_overload_for_route(
                         codex_account_cooldowns.as_ref(),
@@ -801,7 +850,7 @@ async fn relay_websocket(
                                 preferred_account.as_deref(),
                                 None,
                                 CodexRouteSelectionContext {
-                                    endpoint: "/v1/responses",
+                                    endpoint: &endpoint,
                                     limit_ids_by_account: &limit_ids_by_account,
                                     requested_model: prepared.model.as_deref(),
                                 },
@@ -1005,9 +1054,9 @@ async fn relay_websocket(
                         );
                     }
                     websocket_session_id = prepared
-                        .resolved_session_id
+                        .upstream_session_id
                         .clone()
-                        .or_else(|| prepared.upstream_session_id.clone());
+                        .or_else(|| prepared.resolved_session_id.clone());
                     reservation.commit();
                     response_in_flight = true;
                     pending_usage = Some(PendingWebsocketUsage {
@@ -1067,7 +1116,7 @@ async fn relay_websocket(
                     DownstreamMessage::Text(text) => {
                         let (value, use_responses_lite) = match validate_client_frame(
                             &text,
-                            responses_protocol,
+                            &endpoint,
                             &client_version,
                             key.codex_responses_lite_enabled,
                         ) {
@@ -1115,7 +1164,7 @@ async fn relay_websocket(
                             if usage_pre_subtraction_enabled
                                 && usage_pre_subtraction_tokens > 0
                                 && is_codex_usage_pre_subtraction_candidate(
-                                    "/v1/responses",
+                                    &endpoint,
                                     text.as_bytes(),
                                     value.get("model").and_then(Value::as_str),
                                 )
@@ -1133,12 +1182,19 @@ async fn relay_websocket(
                             }
                             meta.last_message_content =
                                 extract_last_message_content(&body).ok().flatten();
-                            let mut prepared = websocket_prepared_request(
+                            let mut prepared = match websocket_prepared_request(
                                 &value,
                                 body.clone(),
                                 &usage_headers,
                                 use_responses_lite,
-                            );
+                                &endpoint,
+                            ) {
+                                Ok(prepared) => prepared,
+                                Err(message) => {
+                                    if send_local_error(&mut downstream_tx, &message, "invalid_websocket_request").await.is_err() { break; }
+                                    continue;
+                                }
+                            };
                             if let Some(session_id) = websocket_session_id.as_deref() {
                                 if let Err(message) = pin_websocket_session(&mut prepared, session_id) {
                                     if send_local_error(
@@ -1235,6 +1291,12 @@ async fn relay_websocket(
                                 break;
                             }
                             reservation.commit();
+                            // The connection keeps its selected account across
+                            // continuations; refresh the calling thread's index
+                            // so newly spawned descendants inherit that account.
+                            if let Some(id) = codex_session_affinity.request_id(&key.key_id, &prepared, &affinity_config) {
+                                codex_session_affinity.remember(&id, &route.account_name, &affinity_config);
+                            }
                             response_in_flight = true;
                             pending_usage = Some(PendingWebsocketUsage { prepared, meta });
                         } else if upstream_tx.send(UpstreamMessage::Text(text.as_str().into())).await.is_err() {
@@ -1423,12 +1485,15 @@ fn websocket_prepared_request(
     client_request_body: Bytes,
     headers: &HeaderMap,
     use_responses_lite: bool,
-) -> PreparedGatewayRequest {
+    endpoint: &str,
+) -> Result<PreparedGatewayRequest, String> {
     let canonical_body = Bytes::from(value.to_string());
-    let resolved_session = resolve_codex_session(headers);
-    PreparedGatewayRequest {
-        original_path: "/v1/responses".to_string(),
-        upstream_path: "/v1/responses".to_string(),
+    let identity =
+        resolve_codex_request_identity(headers, Some(value)).map_err(|error| error.message)?;
+    let resolved_session = identity.session;
+    Ok(PreparedGatewayRequest {
+        original_path: endpoint.to_string(),
+        upstream_path: endpoint.to_string(),
         method: Method::GET,
         client_request_body: Some(client_request_body),
         request_body: canonical_body.clone(),
@@ -1449,11 +1514,13 @@ fn websocket_prepared_request(
         resolved_session_id: resolved_session.as_ref().map(|session| session.id.clone()),
         resolved_session_source: resolved_session.as_ref().map(|session| session.source),
         upstream_session_id: resolved_session.as_ref().map(|session| session.id.clone()),
-        forked_from_thread_id: None,
+        forked_from_thread_id: identity.forked_from_thread_id,
+        affinity_thread_id: identity.thread_id,
+        affinity_parent_thread_id: identity.parent_thread_id,
         tool_name_restore_map: BTreeMap::new(),
         billable_multiplier: 1,
         last_message_content: extract_last_message_content(&canonical_body).ok().flatten(),
-    }
+    })
 }
 
 fn pin_websocket_session(
@@ -1713,7 +1780,7 @@ fn adjust_websocket_usage_text(text: &str, terminal: bool, amount: u64) -> Optio
 
 fn validate_client_frame(
     text: &str,
-    responses_protocol: bool,
+    endpoint: &str,
     client_version: &str,
     responses_lite_enabled: bool,
 ) -> Result<(Value, bool), String> {
@@ -1722,11 +1789,15 @@ fn validate_client_frame(
     }
     let mut value = serde_json::from_str::<Value>(text)
         .map_err(|err| format!("Codex websocket frame is not valid JSON: {err}"))?;
-    let use_responses_lite = if responses_protocol {
-        prepare_responses_websocket_request(&mut value, CodexRequestPolicy {
-            client_version,
-            responses_lite_enabled,
-        })
+    let use_responses_lite = if is_responses_inference_path(endpoint) {
+        prepare_responses_websocket_request_for_endpoint(
+            &mut value,
+            CodexRequestPolicy {
+                client_version,
+                responses_lite_enabled,
+            },
+            endpoint,
+        )
         .map_err(|err| err.message)?
     } else if value
         .as_object()
@@ -1823,6 +1894,62 @@ fn local_upstream_connect_error_message(failure: &UpstreamConnectFailure) -> Dow
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guardian_frames_use_body_parent_identity_for_account_affinity() {
+        let affinity = super::super::CodexSessionAffinity::default();
+        let config = super::super::CodexAffinityRuntimeConfig::default();
+        let mut root_headers = HeaderMap::new();
+        root_headers.insert("session-id", "root-session".parse().expect("header"));
+        root_headers.insert("thread-id", "parent-thread".parse().expect("header"));
+        let frame = json!({"type":"response.create", "model":"gpt-5.5", "input":[{"role":"user", "content":"hello"}]});
+        let root = websocket_prepared_request(
+            &frame,
+            Bytes::from(frame.to_string()),
+            &root_headers,
+            false,
+            "/v1/responses",
+        )
+        .expect("parent frame");
+        let id = affinity
+            .request_id("key-a", &root, &config)
+            .expect("parent affinity");
+        affinity.remember(&id, "account-a", &config);
+        let mut child = frame;
+        child["model"] = json!("gpt-6-astra");
+        child["tool_choice"] = json!("none");
+        child["instructions"] = json!("Guardian instructions");
+        child["client_metadata"] = json!({"x-codex-turn-metadata":json!({"session_id":"root-session", "thread_id":"child", "parent_thread_id":"parent-thread"}).to_string()});
+        let endpoint = "/v1/guardian-classifier";
+        let (wire, lite) = validate_client_frame(&child.to_string(), endpoint, "0.153.4", true)
+            .expect("Guardian frame");
+        let prepared = websocket_prepared_request(
+            &wire,
+            Bytes::from(child.to_string()),
+            &root_headers,
+            lite,
+            endpoint,
+        )
+        .expect("child frame");
+        assert_eq!(prepared.upstream_path, endpoint);
+        let child_id = affinity
+            .request_id("key-a", &prepared, &config)
+            .expect("child affinity");
+        assert_ne!(id, child_id);
+        let parent_id = build_codex_affinity_id(
+            "key-a",
+            prepared.affinity_parent_thread_id.as_deref(),
+            Some(CodexResolvedSessionSource::MetadataThreadId),
+        )
+        .expect("parent lookup");
+        assert_eq!(affinity.lookup(&parent_id, &config).as_deref(), Some("account-a"));
+        let other_key = build_codex_affinity_id(
+            "key-b",
+            prepared.affinity_parent_thread_id.as_deref(),
+            Some(CodexResolvedSessionSource::MetadataThreadId),
+        )
+        .expect("other key");
+        assert!(affinity.lookup(&other_key, &config).is_none());
+    }
     use super::*;
 
     #[test]
@@ -2028,15 +2155,16 @@ mod tests {
     fn rejects_invalid_frames_before_upstream_dispatch() {
         let error = validate_client_frame(
             r#"{"type":"response.create","model":"gpt-5.5","input":[],"unknown":true}"#,
-            true,
+            "/v1/responses",
             "0.146.0",
             true,
         )
         .expect_err("unknown websocket fields must be rejected");
         assert!(error.contains("unsupported top-level"));
 
-        let error = validate_client_frame(r#"{"event":"session.update"}"#, false, "0.146.0", true)
-            .expect_err("realtime events require type");
+        let error =
+            validate_client_frame(r#"{"event":"session.update"}"#, "/v1/realtime", "0.146.0", true)
+                .expect_err("realtime events require type");
         assert!(error.contains("requires a non-empty string `type`"));
     }
 
@@ -2061,7 +2189,7 @@ mod tests {
             .to_string();
 
             let (enabled, use_responses_lite) =
-                validate_client_frame(&frame, true, "0.146.0", true)
+                validate_client_frame(&frame, "/v1/responses", "0.146.0", true)
                     .expect("enabled websocket Lite request");
             let expected_instructions =
                 llm_access_codex::models::codex_model_transport_profile(model)
@@ -2082,7 +2210,7 @@ mod tests {
             assert_eq!(enabled["access_programs"], json!({"cyber": "standard"}));
 
             let (disabled, use_responses_lite) =
-                validate_client_frame(&frame, true, "0.146.0", false)
+                validate_client_frame(&frame, "/v1/responses", "0.146.0", false)
                     .expect("disabled websocket Lite request");
             assert!(!use_responses_lite, "model={model}");
             assert!(disabled.get("instructions").is_some());
@@ -2112,12 +2240,15 @@ mod tests {
             .to_string()
         };
 
-        let (_, first_standard) = validate_client_frame(&frame("gpt-5.5"), true, "0.146.0", true)
-            .expect("first standard request");
-        let (_, lite) = validate_client_frame(&frame("gpt-5.6-sol"), true, "0.146.0", true)
-            .expect("Lite request");
-        let (_, second_standard) = validate_client_frame(&frame("gpt-5.5"), true, "0.146.0", true)
-            .expect("second standard request");
+        let (_, first_standard) =
+            validate_client_frame(&frame("gpt-5.5"), "/v1/responses", "0.146.0", true)
+                .expect("first standard request");
+        let (_, lite) =
+            validate_client_frame(&frame("gpt-5.6-sol"), "/v1/responses", "0.146.0", true)
+                .expect("Lite request");
+        let (_, second_standard) =
+            validate_client_frame(&frame("gpt-5.5"), "/v1/responses", "0.146.0", true)
+                .expect("second standard request");
 
         assert!(!first_standard);
         assert!(lite);
@@ -2137,8 +2268,14 @@ mod tests {
                 "content": [{"type": "input_text", "text": "first prompt"}]
             }]
         });
-        let mut first_prepared =
-            websocket_prepared_request(&first, Bytes::from(first.to_string()), &headers, false);
+        let mut first_prepared = websocket_prepared_request(
+            &first,
+            Bytes::from(first.to_string()),
+            &headers,
+            false,
+            "/v1/responses",
+        )
+        .expect("valid request identity");
         apply_cpa_execution_request_identity(
             &mut first_prepared,
             "caller-a",
@@ -2160,8 +2297,14 @@ mod tests {
                 "content": [{"type": "input_text", "text": "follow up"}]
             }]
         });
-        let mut second_prepared =
-            websocket_prepared_request(&second, Bytes::from(second.to_string()), &headers, false);
+        let mut second_prepared = websocket_prepared_request(
+            &second,
+            Bytes::from(second.to_string()),
+            &headers,
+            false,
+            "/v1/responses",
+        )
+        .expect("valid request identity");
         pin_websocket_session(&mut second_prepared, &session_id)
             .expect("connection session should pin");
         let second_body: Value =

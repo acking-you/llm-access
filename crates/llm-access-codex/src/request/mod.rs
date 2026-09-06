@@ -17,12 +17,15 @@
 
 use serde_json::Value;
 
+#[cfg(test)]
+mod alignment_tests;
 mod chat_completions;
 mod cpa_identity;
 mod endpoint_contract;
 mod environment_context;
 mod fields;
 mod headers;
+mod identity;
 mod installation_identity;
 mod last_message;
 mod native_responses;
@@ -39,6 +42,7 @@ pub use headers::{
     external_origin, extract_client_ip_from_headers, extract_header_value,
     resolve_request_url_from_headers, serialize_headers_json,
 };
+pub use identity::{resolve_codex_request_identity, CodexRequestIdentity};
 pub use installation_identity::force_account_installation_id;
 pub use last_message::extract_last_message_content;
 pub use native_responses::validate_responses_websocket_request;
@@ -47,6 +51,7 @@ pub use normalization::{
     normalize_codex_client_version, normalize_reasoning_effort, normalize_upstream_base_url,
     DEFAULT_CODEX_UPSTREAM_BASE_URL, DEFAULT_CODEX_WIRE_ORIGINATOR,
 };
+pub use path::is_responses_inference_path;
 pub use policy::{
     align_responses_store_with_upstream, apply_codex_fast_policy, apply_gpt53_codex_spark_mapping,
 };
@@ -55,7 +60,7 @@ pub use prepare::{
     prepare_codex_http_request_body, prepare_gateway_request_from_bytes,
     prepare_gateway_request_from_bytes_for_client_version,
     prepare_gateway_request_from_bytes_with_policy, prepare_responses_websocket_request,
-    CodexHttpRequestBody, CodexRequestPolicy,
+    prepare_responses_websocket_request_for_endpoint, CodexHttpRequestBody, CodexRequestPolicy,
 };
 pub use session::{
     resolve_codex_session, resolve_codex_thread_id, validate_codex_identity_headers,
@@ -150,6 +155,8 @@ mod tests {
             resolved_session_source: None,
             upstream_session_id: None,
             forked_from_thread_id: None,
+            affinity_thread_id: None,
+            affinity_parent_thread_id: None,
             tool_name_restore_map: Default::default(),
             billable_multiplier: 1,
             last_message_content: None,

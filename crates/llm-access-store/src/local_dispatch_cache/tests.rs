@@ -169,6 +169,8 @@ fn codex_bucket(account_name: &str, remaining: f64) -> CodexRateLimitBucket {
     CodexRateLimitBucket {
         limit_id: "model-special".to_string(),
         limit_name: None,
+        normal_model_slug: None,
+        allowed: None,
         display_name: "model-special".to_string(),
         is_primary: false,
         plan_type: Some("plus".to_string()),

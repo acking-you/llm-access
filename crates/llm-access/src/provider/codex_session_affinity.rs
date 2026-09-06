@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use llm_access_codex::types::CodexResolvedSessionSource;
+use llm_access_codex::types::{CodexResolvedSessionSource, PreparedGatewayRequest};
 use llm_access_core::store::{
     AdminRuntimeConfig, DEFAULT_CODEX_FALLBACK_AFFINITY_ENABLED,
     DEFAULT_CODEX_FALLBACK_AFFINITY_TTL_SECONDS, DEFAULT_CODEX_SESSION_AFFINITY_ENABLED,
@@ -86,6 +86,7 @@ struct CodexAffinityEntry {
 struct CodexSessionAffinityInner {
     capacity: usize,
     entries: LruCache<String, CodexAffinityEntry>,
+    threads: LruCache<String, CodexAffinityId>,
 }
 
 pub(crate) struct CodexSessionAffinity {
@@ -105,6 +106,7 @@ impl CodexSessionAffinity {
             inner: Mutex::new(CodexSessionAffinityInner {
                 capacity,
                 entries: LruCache::new(NonZeroUsize::new(capacity).expect("capacity is non-zero")),
+                threads: LruCache::new(NonZeroUsize::new(capacity).expect("capacity is non-zero")),
             }),
         }
     }
@@ -118,6 +120,11 @@ impl CodexSessionAffinity {
             return None;
         }
         let mut inner = self.reconfigure(config);
+        let indexed = inner.threads.get(&affinity_id.key).cloned();
+        let affinity_id = indexed.as_ref().unwrap_or(affinity_id);
+        if !config.can_store_source(affinity_id.source) {
+            return None;
+        }
         let entry = inner.entries.get(&affinity_id.key)?;
         if entry.source != affinity_id.source
             || entry.last_seen.elapsed() > config.ttl_for_source(entry.source)
@@ -126,6 +133,53 @@ impl CodexSessionAffinity {
             return None;
         }
         Some(entry.account_name.clone())
+    }
+
+    /// Keep child rejection/continuation state separate while indexing its
+    /// actual thread so descendants can find the account selected for it.
+    pub(crate) fn request_id(
+        &self,
+        key_id: &str,
+        prepared: &PreparedGatewayRequest,
+        config: &CodexAffinityRuntimeConfig,
+    ) -> Option<CodexAffinityId> {
+        let child_thread = prepared
+            .affinity_parent_thread_id
+            .as_ref()
+            .and(prepared.affinity_thread_id.as_deref());
+        let id = build_codex_affinity_id(
+            key_id,
+            child_thread.or(prepared.resolved_session_id.as_deref()),
+            if child_thread.is_some() {
+                Some(CodexResolvedSessionSource::MetadataThreadId)
+            } else {
+                prepared.resolved_session_source
+            },
+        )?;
+        self.index_thread(key_id, prepared.affinity_thread_id.as_deref(), &id, config);
+        Some(id)
+    }
+
+    pub(crate) fn index_thread(
+        &self,
+        key_id: &str,
+        thread_id: Option<&str>,
+        id: &CodexAffinityId,
+        config: &CodexAffinityRuntimeConfig,
+    ) {
+        if !config.can_store_source(id.source) {
+            return;
+        }
+        let Some(thread_id) = thread_id else {
+            return;
+        };
+        let thread_key = affinity_key(key_id, thread_id);
+        let mut inner = self.reconfigure(config);
+        if thread_key == id.key {
+            inner.threads.pop(&thread_key);
+        } else {
+            inner.threads.put(thread_key, id.clone());
+        }
     }
 
     pub(crate) fn remember(
@@ -179,6 +233,9 @@ impl CodexSessionAffinity {
             inner.capacity = capacity;
             inner
                 .entries
+                .resize(NonZeroUsize::new(capacity).expect("capacity is non-zero"));
+            inner
+                .threads
                 .resize(NonZeroUsize::new(capacity).expect("capacity is non-zero"));
         }
         inner

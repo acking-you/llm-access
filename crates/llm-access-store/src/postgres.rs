@@ -1749,6 +1749,43 @@ mod tests {
             .expect("lookup result")
             .expect("key must exist");
         assert_eq!(key.key_name, "external");
+
+        // An empty database returns defaults without persisting a config row.
+        // Seed that row before exercising an upgrade of existing configuration.
+        repo.update_admin_runtime_config(config)
+            .await
+            .expect("persist test configuration");
+        let migration = llm_access_migrations::postgres_migrations()
+            .iter()
+            .find(|migration| migration.version == 81)
+            .expect("CLI version migration");
+        let pool = sqlx_postgres::PgPool::connect(&database_url)
+            .await
+            .expect("test pool");
+        for (before, after) in [
+            ("0.153.0", "0.153.4"),
+            ("0.153.4", "0.153.4"),
+            ("0.154.0", "0.154.0"),
+            ("custom-build", "custom-build"),
+        ] {
+            sqlx_core::query::query("UPDATE llm_runtime_config SET codex_client_version = $1")
+                .bind(before)
+                .execute(&pool)
+                .await
+                .expect("set test version");
+            sqlx_core::raw_sql::raw_sql(migration.sql)
+                .execute(&pool)
+                .await
+                .expect("migrate version");
+            let actual: String = sqlx_core::query_scalar::query_scalar(
+                "SELECT codex_client_version FROM llm_runtime_config LIMIT 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("read migrated version");
+            assert_eq!(actual, after);
+        }
+        pool.close().await;
     }
 
     #[tokio::test]

@@ -108,7 +108,9 @@ pub fn align_responses_store_with_upstream(
     prepared: &PreparedGatewayRequest,
     upstream_base: &str,
 ) -> CodexGatewayResult<PreparedGatewayRequest> {
-    if !prepared.upstream_path.starts_with("/v1/responses") {
+    if !prepared.upstream_path.starts_with("/v1/responses")
+        && !super::is_responses_inference_path(&prepared.upstream_path)
+    {
         return Ok(prepared.clone());
     }
 

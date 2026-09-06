@@ -198,7 +198,7 @@ pub const MAX_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT: u64 = 100;
 /// Default Codex client version sent to upstream requests. Keep this aligned
 /// with the newest released `codex-cli` tag; the upstream development branch
 /// intentionally uses `0.0.0` and is not a wire version.
-pub const DEFAULT_CODEX_CLIENT_VERSION: &str = "0.153.0";
+pub const DEFAULT_CODEX_CLIENT_VERSION: &str = "0.153.4";
 /// Default account cooldown after a real Codex upstream error.
 pub const DEFAULT_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS: u64 = 60;
 /// Default lower bound for randomized Codex status refresh.

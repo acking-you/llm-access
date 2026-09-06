@@ -363,12 +363,13 @@ pub async fn dispatch_codex_proxy(
             Some(CodexResolvedSessionSource::HeaderThreadId),
         )
     } else {
-        build_codex_affinity_id(
-            &key.key_id,
-            prepared.resolved_session_id.as_deref(),
-            prepared.resolved_session_source,
-        )
+        codex_session_affinity.request_id(&key.key_id, &prepared, &runtime_config.affinity)
     };
+    let subagent_parent_affinity_id = build_codex_affinity_id(
+        &key.key_id,
+        prepared.affinity_parent_thread_id.as_deref(),
+        Some(CodexResolvedSessionSource::MetadataThreadId),
+    );
     let fork_parent_affinity_id = build_codex_affinity_id(
         &key.key_id,
         prepared.forked_from_thread_id.as_deref(),
@@ -599,8 +600,14 @@ pub async fn dispatch_codex_proxy(
     {
         codex_session_affinity.remember(affinity_id, account_name, &runtime_config.affinity);
     }
-    let parent_affinity_hit = inherited_affinity_account.is_some();
-    let preferred_account_name = current_affinity_account.or(inherited_affinity_account);
+    let subagent_parent_account = subagent_parent_affinity_id
+        .as_ref()
+        .and_then(|id| codex_session_affinity.lookup(id, &runtime_config.affinity));
+    let parent_affinity_hit =
+        subagent_parent_account.is_some() || inherited_affinity_account.is_some();
+    let preferred_account_name = subagent_parent_account
+        .or(current_affinity_account)
+        .or(inherited_affinity_account);
     let session_counts =
         (routes.len() > 1 && codex_affinity_id.is_some() && preferred_account_name.is_none())
             .then(|| codex_session_affinity.account_session_counts(&runtime_config.affinity));
@@ -2035,6 +2042,8 @@ mod moderation_fallback_tests {
             resolved_session_source: None,
             upstream_session_id: None,
             forked_from_thread_id: None,
+            affinity_thread_id: None,
+            affinity_parent_thread_id: None,
             tool_name_restore_map: BTreeMap::new(),
             billable_multiplier: 1,
             last_message_content: None,

@@ -307,6 +307,8 @@ mod tests {
             resolved_session_source: None,
             upstream_session_id: None,
             forked_from_thread_id: None,
+            affinity_thread_id: None,
+            affinity_parent_thread_id: None,
             tool_name_restore_map: Default::default(),
             billable_multiplier: 1,
             last_message_content: None,

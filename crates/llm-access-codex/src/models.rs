@@ -17,7 +17,7 @@ use crate::{
 const GATEWAY_MODELS_OWNER: &str = "static-flow";
 const DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT: u64 = 95;
 // Pinned from openai/codex main at
-// 8e4b7d31dede18adba90479cab2bbf75c258ad40.
+// ac192cd7937b0d73edc6dffe009940ae53782dd4.
 // Excludes unpublished daybreak models; Astra is listed for gateway discovery.
 const BUNDLED_CODEX_MODELS_JSON: &str = include_str!("../codex_models.json");
 static DEFAULT_PUBLIC_MODEL_CATALOG: LazyLock<Result<Value, String>> = LazyLock::new(|| {
@@ -389,7 +389,15 @@ fn filter_catalog_for_client_version(mut value: Value, client_version: &str) -> 
             return false;
         };
         let Some(profile) = profiles.get(slug) else {
-            return false;
+            // Reserve is account-specific and has no bundled model profile.
+            // Retain only an upstream advertisement, including its capabilities.
+            return slug == "gpt-reserve"
+                && item
+                    .get("minimal_client_version")
+                    .and_then(Value::as_str)
+                    .is_none_or(|minimum| {
+                        codex_client_version_meets_minimum(client_version, minimum)
+                    });
         };
         if !codex_model_is_version_compatible(profile, client_version) {
             return false;
@@ -521,6 +529,21 @@ pub fn append_client_version_query(url: &str, client_version: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reserve_catalog_requires_an_upstream_advertisement() {
+        let catalog = serde_json::json!({"models":[{"slug":"gpt-reserve", "minimal_client_version":"0.153.4", "base_instructions":"account policy", "use_responses_lite":false}]});
+        let normalized = super::filter_catalog_for_client_version(catalog.clone(), "0.153.4")
+            .expect("valid protocol fixture");
+        assert_eq!(normalized, catalog);
+        assert!(super::filter_catalog_for_client_version(catalog, "0.152.0").is_err());
+        let bundled = super::default_public_model_catalog_value_for_client_version("0.153.4")
+            .expect("valid protocol fixture");
+        assert!(!bundled["models"]
+            .as_array()
+            .expect("valid protocol fixture")
+            .iter()
+            .any(|model| model["slug"] == "gpt-reserve"));
+    }
     use serde_json::json;
 
     use super::{

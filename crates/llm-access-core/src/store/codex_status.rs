@@ -79,6 +79,12 @@ pub struct CodexRateLimitBucket {
     pub limit_id: String,
     /// Upstream limit name when available.
     pub limit_name: Option<String>,
+    /// Normal model displayed for a dedicated reserve quota, when advertised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_model_slug: Option<String>,
+    /// Whether upstream currently allows this quota bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<bool>,
     /// Human-readable bucket name.
     pub display_name: String,
     /// Whether this is the primary request bucket.

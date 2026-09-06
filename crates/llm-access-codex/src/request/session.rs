@@ -65,6 +65,7 @@ pub fn validate_codex_identity_headers(headers: &HeaderMap) -> CodexGatewayResul
     let thread_id = validated_identity_header(headers, "thread-id")?;
     let legacy_thread_id = validated_identity_header(headers, "thread_id")?;
     reject_conflicting_identity("thread-id", thread_id, legacy_thread_id)?;
+    let parent_thread = validated_identity_header(headers, "x-codex-parent-thread-id")?;
     validated_identity_header(headers, "x-client-request-id")?;
 
     let Some(raw_metadata) = headers.get(SESSION_METADATA_HEADER) else {
@@ -78,7 +79,7 @@ pub fn validate_codex_identity_headers(headers: &HeaderMap) -> CodexGatewayResul
     let metadata = metadata
         .as_object()
         .ok_or_else(|| bad_request("x-codex-turn-metadata must be a JSON object"))?;
-    for name in ["session_id", "thread_id", "forked_from_thread_id"] {
+    for name in ["session_id", "thread_id", "forked_from_thread_id", "parent_thread_id"] {
         let Some(value) = metadata.get(name) else {
             continue;
         };
@@ -106,6 +107,14 @@ pub fn validate_codex_identity_headers(headers: &HeaderMap) -> CodexGatewayResul
         "thread-id and x-codex-turn-metadata thread_id",
         direct_thread,
         metadata_thread,
+    )?;
+    reject_conflicting_identity(
+        "x-codex-parent-thread-id and x-codex-turn-metadata parent_thread_id",
+        parent_thread,
+        metadata
+            .get("parent_thread_id")
+            .and_then(Value::as_str)
+            .and_then(normalize_explicit_id),
     )?;
     Ok(())
 }

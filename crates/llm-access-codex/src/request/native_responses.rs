@@ -61,7 +61,28 @@ pub fn apply_codex_model_transport_profile(
     responses_lite_enabled: bool,
     synthesize_lite_prefix: bool,
 ) -> CodexGatewayResult<bool> {
+    let preserve_instructions = super::is_responses_inference_path(path) && path != "/v1/responses";
+    let path = if preserve_instructions { "/v1/responses" } else { path };
     let Some(profile) = profile else {
+        if root.get("model").and_then(Value::as_str) == Some("gpt-reserve") {
+            // The client resolves this account-specific model. Do not invent a
+            // normal-model alias or overwrite its instructions and capabilities.
+            let lite = root
+                .get("input")
+                .and_then(Value::as_array)
+                .is_some_and(|input| {
+                    input.iter().any(|item| {
+                        item.get("type").and_then(Value::as_str) == Some("additional_tools")
+                    })
+                });
+            if lite {
+                validate_responses_lite_tool_choice(root)?;
+            }
+            if lite && !responses_lite_enabled {
+                lift_responses_lite_prefix_for_standard(root, true)?;
+            }
+            return Ok(lite && responses_lite_enabled);
+        }
         if synthesize_lite_prefix {
             root.entry("reasoning".to_string())
                 .or_insert_with(|| json!({"effort": DEFAULT_CODEX_REASONING_EFFORT}));
@@ -76,8 +97,13 @@ pub fn apply_codex_model_transport_profile(
         root.remove("stream_options");
     }
     if !profile.use_responses_lite || !responses_lite_enabled {
-        lift_responses_lite_prefix_for_standard(root)?;
-        root.insert("instructions".to_string(), Value::String(profile.base_instructions.clone()));
+        lift_responses_lite_prefix_for_standard(root, preserve_instructions)?;
+        if !preserve_instructions {
+            root.insert(
+                "instructions".to_string(),
+                Value::String(profile.base_instructions.clone()),
+            );
+        }
         return Ok(false);
     }
 
@@ -89,7 +115,7 @@ pub fn apply_codex_model_transport_profile(
     if synthesize_lite_prefix {
         synthesize_adapted_responses_lite_prefix(root, profile)?;
     } else {
-        normalize_native_responses_lite_prefix(root, profile)?;
+        normalize_native_responses_lite_prefix(root, profile, preserve_instructions)?;
     }
     // Current Codex always disables top-level parallel tool calls for Responses
     // Lite. Code Mode can still run nested tools concurrently inside one `exec`
@@ -107,8 +133,10 @@ pub fn apply_codex_model_transport_profile(
 fn validate_responses_lite_tool_choice(root: &Map<String, Value>) -> CodexGatewayResult<()> {
     match root.get("tool_choice") {
         None => Ok(()),
-        Some(Value::String(choice)) if choice == "auto" => Ok(()),
-        _ => Err(bad_request("Responses Lite only supports top-level tool_choice `auto`")),
+        Some(Value::String(choice)) if matches!(choice.as_str(), "auto" | "none") => Ok(()),
+        _ => {
+            Err(bad_request("Responses Lite only supports top-level tool_choice `auto` or `none`"))
+        },
     }
 }
 
@@ -178,7 +206,8 @@ fn normalize_reasoning_for_profile(
             && profile.supported_reasoning_efforts.contains("xhigh")
         {
             "xhigh"
-        } else if profile.supported_reasoning_efforts.is_empty()
+        } else if normalized == "disabled"
+            || profile.supported_reasoning_efforts.is_empty()
             || profile.supported_reasoning_efforts.contains(&normalized)
         {
             if normalized == "ultra" {
@@ -374,6 +403,7 @@ fn take_responses_lite_tools(root: &mut Map<String, Value>) -> CodexGatewayResul
 
 fn lift_responses_lite_prefix_for_standard(
     root: &mut Map<String, Value>,
+    preserve_instructions: bool,
 ) -> CodexGatewayResult<()> {
     let additional_tools_indices = root
         .get("input")
@@ -423,9 +453,10 @@ fn lift_responses_lite_prefix_for_standard(
                 )
             })?;
         input.remove(0);
-        if input
-            .first()
-            .is_some_and(is_responses_lite_instruction_item)
+        if !preserve_instructions
+            && input
+                .first()
+                .is_some_and(is_responses_lite_instruction_item)
         {
             input.remove(0);
         }
@@ -484,6 +515,7 @@ fn set_responses_lite_instruction_item(root: &mut Map<String, Value>, instructio
 fn normalize_native_responses_lite_prefix(
     root: &mut Map<String, Value>,
     profile: &CodexModelTransportProfile,
+    preserve_instructions: bool,
 ) -> CodexGatewayResult<()> {
     let input = root
         .get("input")
@@ -492,6 +524,11 @@ fn normalize_native_responses_lite_prefix(
     let additional_tools_indices = responses_lite_additional_tools_indices(input);
 
     if additional_tools_indices.is_empty() {
+        if preserve_instructions {
+            let tools = take_responses_lite_tools(root)?;
+            let instructions = take_responses_lite_instructions(root)?.unwrap_or_default();
+            return prepend_responses_lite_prefix(root, tools, instructions);
+        }
         return synthesize_native_responses_lite_prefix(root, profile);
     }
     if additional_tools_indices.as_slice() != [0] {
@@ -509,7 +546,7 @@ fn normalize_native_responses_lite_prefix(
         ));
     }
 
-    take_responses_lite_instructions(root)?;
+    let instructions = take_responses_lite_instructions(root)?;
     let tools = take_responses_lite_tools(root)?;
     if !tools.is_empty() {
         let additional_tools = root
@@ -522,7 +559,22 @@ fn normalize_native_responses_lite_prefix(
         // When both encodings are present, they replace the stale Lite prefix.
         additional_tools.insert("tools".to_string(), Value::Array(tools));
     }
-    set_responses_lite_instruction_item(root, &profile.base_instructions);
+    if preserve_instructions {
+        if let Some(instructions) = instructions {
+            root.get_mut("input")
+                .and_then(Value::as_array_mut)
+                .expect("validated Lite input")
+                .insert(
+                    1,
+                    json!({
+                        "type": "message", "role": "developer",
+                        "content": [{"type": "input_text", "text": instructions}],
+                    }),
+                );
+        }
+    } else {
+        set_responses_lite_instruction_item(root, &profile.base_instructions);
+    }
     Ok(())
 }
 /// Normalize a native `/responses` request body in place for the upstream.
@@ -654,9 +706,13 @@ pub fn validate_responses_websocket_request(
         .filter(|model| !model.is_empty())
         .ok_or_else(|| bad_request("response.create requires a non-empty string `model`"))?;
     let profile = codex_model_transport_profile(model)
-        .map_err(|err| crate::error::internal_error("Failed to load Codex model profiles", err))?
-        .ok_or_else(|| bad_request(&format!("unsupported Codex model `{model}`")))?;
-    if !codex_model_is_version_compatible(profile, client_version) {
+        .map_err(|err| crate::error::internal_error("Failed to load Codex model profiles", err))?;
+    if profile.is_none() && model != "gpt-reserve" {
+        return Err(bad_request(&format!("unsupported Codex model `{model}`")));
+    }
+    if let Some(profile) =
+        profile.filter(|profile| !codex_model_is_version_compatible(profile, client_version))
+    {
         return Err(bad_request(&format!(
             "model `{model}` requires Codex client version {} or newer",
             profile.minimal_client_version
@@ -689,7 +745,7 @@ pub fn validate_responses_websocket_request(
     }
     validate_native_responses_request("/v1/responses", root)?;
     validate_responses_media_urls(root)?;
-    validate_responses_context_window(root, Some(profile))
+    validate_responses_context_window(root, profile)
 }
 
 /// Reject remote media references before they consume an upstream account.

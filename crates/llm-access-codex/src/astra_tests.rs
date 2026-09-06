@@ -24,6 +24,15 @@ fn astra_catalog_requires_0153_and_exposes_pinned_lite_capabilities() {
     assert_eq!(profile.context_window, Some(272_000));
     assert_eq!(profile.max_context_window, Some(872_000));
     assert_eq!(profile.multi_agent_reasoning_effort.as_deref(), Some("xhigh"));
+    let current = models::default_public_model_catalog_value_for_client_version("0.153.4")
+        .expect("valid protocol fixture");
+    let astra = current["models"]
+        .as_array()
+        .expect("valid protocol fixture")
+        .iter()
+        .find(|model| model["slug"] == "gpt-6-astra")
+        .expect("valid protocol fixture");
+    assert_eq!(astra["supports_experimental_context"], true);
     let public: Value = serde_json::from_slice(
         &models::default_openai_models_response_json(1).expect("valid Astra protocol fixture"),
     )
@@ -68,9 +77,9 @@ fn astra_adapters_use_lite_and_upstream_ultra_effort() {
 }
 
 #[test]
-fn native_responses_preserve_durable_configuration_and_ticket_metadata() {
+fn native_responses_preserve_durable_configuration_and_guardian_credits_metadata() {
     let control = json!({"type":"configuration_update", "reasoning":{"effort":"max"}});
-    let body = json!({"model":"gpt-6-astra", "input":[control.clone(), {"role":"user","content":"Hello"}], "client_metadata":{"guardian_ticket_requested":"true"}});
+    let body = json!({"model":"gpt-6-astra", "input":[control.clone(), {"role":"user","content":"Hello"}], "client_metadata":{"guardian_credits_requested":"true"}});
     let prepared = request::prepare_gateway_request_from_bytes(
         "/v1/responses",
         "",
@@ -86,7 +95,7 @@ fn native_responses_preserve_durable_configuration_and_ticket_metadata() {
         .as_array()
         .expect("valid Astra protocol fixture")
         .contains(&control));
-    assert_eq!(upstream["client_metadata"]["guardian_ticket_requested"], "true");
+    assert_eq!(upstream["client_metadata"]["guardian_credits_requested"], "true");
 }
 
 #[test]

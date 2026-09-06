@@ -20,6 +20,7 @@ use super::{
     chat_completions::adapt_openai_chat_completions_request,
     endpoint_contract::validate_native_endpoint_contract,
     extract_non_empty_string,
+    identity::{resolve_codex_request_identity, CodexRequestIdentity},
     last_message::extract_last_message_content_from_value,
     native_responses::{
         align_responses_lite_prefix_item_ids, apply_codex_model_transport_profile,
@@ -33,11 +34,8 @@ use super::{
         rewrite_responses_path, validate_responses_prompt_source, validate_responses_request,
         validate_responses_stream_options,
     },
-    path::{is_models_path, is_supported_codex_post_path},
+    path::{is_models_path, is_responses_inference_path, is_supported_codex_post_path},
     policy::{normalize_gpt53_codex_spark_request, resolve_billable_multiplier},
-    session::{
-        resolve_codex_forked_from_thread_id, resolve_codex_session, validate_codex_identity_headers,
-    },
     tools::normalize_responses_tool_schemas,
 };
 use crate::{
@@ -149,6 +147,13 @@ pub fn is_codex_usage_pre_subtraction_candidate(
     body: &[u8],
     model: Option<&str>,
 ) -> bool {
+    // These requests preserve client instructions, so no managed-prompt
+    // allowance is applicable.
+    if (is_responses_inference_path(gateway_path) && gateway_path != "/v1/responses")
+        || model == Some("gpt-reserve")
+    {
+        return false;
+    }
     let Some(Value::Object(root)) = serde_json::from_slice::<Value>(body).ok() else {
         return false;
     };
@@ -210,7 +215,7 @@ pub fn prepare_codex_http_request_body(
     prepared: &PreparedGatewayRequest,
 ) -> CodexGatewayResult<CodexHttpRequestBody> {
     let is_responses_post = prepared.method == Method::POST
-        && prepared.upstream_path.split('?').next() == Some("/v1/responses")
+        && is_responses_inference_path(&prepared.upstream_path)
         && !prepared.request_body.is_empty();
     if !is_responses_post {
         return Ok(CodexHttpRequestBody {
@@ -324,6 +329,10 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
             "Unsupported method for the requested llm gateway endpoint",
         ));
     }
+    // Guardian has its own upstream route but shares the Responses schema.
+    let inference_path = gateway_path;
+    let guardian = is_responses_inference_path(gateway_path) && gateway_path != "/v1/responses";
+    let gateway_path = if guardian { "/v1/responses" } else { gateway_path };
     let body = decode_gateway_request_body(headers, body, max_request_body_bytes)?;
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -342,6 +351,11 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
     } else {
         None
     };
+    if guardian {
+        if let Some(root) = json_value.as_mut().and_then(Value::as_object_mut) {
+            root.remove("service_tier");
+        }
+    }
     let is_model_endpoint = matches!(
         gateway_path,
         "/v1/chat/completions"
@@ -367,10 +381,16 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
         .unwrap_or(super::DEFAULT_PUBLIC_GPT_MODEL_ID);
     let trusted_model_profile = codex_model_transport_profile(profile_model)
         .map_err(|err| internal_error("Failed to load Codex model transport profiles", err))?;
+    let reserve = profile_model == "gpt-reserve";
+    if reserve && !is_responses_prompt_path(gateway_path) {
+        return Err(bad_request(
+            "gpt-reserve requires native Responses input with client-provided model settings",
+        ));
+    }
     if is_model_endpoint && model.is_none() {
         return Err(bad_request("Codex request requires a non-empty string `model`"));
     }
-    if is_model_endpoint && trusted_model_profile.is_none() {
+    if is_model_endpoint && trusted_model_profile.is_none() && !reserve {
         return Err(bad_request(&format!("unsupported Codex model `{profile_model}`")));
     }
     if let Some(profile) = trusted_model_profile {
@@ -395,7 +415,7 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
         .and_then(|value| value.get("stream"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let original_path = format!("{gateway_path}{query}");
+    let original_path = format!("{inference_path}{query}");
     let mut force_upstream_stream = false;
     let mut response_adapter = GatewayResponseAdapter::Responses;
     let mut upstream_path = original_path.clone();
@@ -447,8 +467,10 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
             if let Some(prompt_cache_key) = extract_non_empty_string(root.get("prompt_cache_key")) {
                 thread_anchor = Some(prompt_cache_key.to_string());
             }
-            if !(policy.responses_lite_enabled
-                && trusted_model_profile.is_some_and(|profile| profile.use_responses_lite))
+            if !guardian
+                && !reserve
+                && !(policy.responses_lite_enabled
+                    && trusted_model_profile.is_some_and(|profile| profile.use_responses_lite))
             {
                 set_codex_default_instructions(root);
             }
@@ -465,18 +487,17 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
     let resolves_codex_session = matches!(gateway_path, "/v1/chat/completions" | "/v1/messages")
         || is_responses_prompt_path(gateway_path);
     if resolves_codex_session {
-        validate_codex_identity_headers(headers)?;
         if let Some(Value::Object(root)) = json_value.as_mut() {
             strip_responses_input_item_namespaces(root);
         }
     }
 
-    let resolved_session = resolves_codex_session
-        .then(|| resolve_codex_session(headers))
-        .flatten();
-    let forked_from_thread_id = resolves_codex_session
-        .then(|| resolve_codex_forked_from_thread_id(headers))
-        .flatten();
+    let identity = if resolves_codex_session {
+        resolve_codex_request_identity(headers, json_value.as_ref())?
+    } else {
+        CodexRequestIdentity::default()
+    };
+    let resolved_session = identity.session;
 
     let mut use_responses_lite = false;
     if matches!(gateway_path, "/v1/chat/completions" | "/v1/messages")
@@ -492,7 +513,7 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
         };
         validate_responses_prompt_source(normalized_path, root)?;
         use_responses_lite = apply_codex_model_transport_profile(
-            normalized_path,
+            if guardian { inference_path } else { normalized_path },
             root,
             trusted_model_profile,
             policy.responses_lite_enabled,
@@ -538,7 +559,9 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
         resolved_session_id: resolved_session.as_ref().map(|session| session.id.clone()),
         resolved_session_source: resolved_session.as_ref().map(|session| session.source),
         upstream_session_id: resolved_session.as_ref().map(|session| session.id.clone()),
-        forked_from_thread_id,
+        forked_from_thread_id: identity.forked_from_thread_id,
+        affinity_thread_id: identity.thread_id,
+        affinity_parent_thread_id: identity.parent_thread_id,
         tool_name_restore_map,
         billable_multiplier,
         last_message_content,
@@ -554,25 +577,45 @@ pub fn prepare_responses_websocket_request(
     value: &mut Value,
     policy: CodexRequestPolicy<'_>,
 ) -> CodexGatewayResult<bool> {
+    prepare_responses_websocket_request_for_endpoint(value, policy, "/v1/responses")
+}
+
+/// Normalize a Responses or Guardian frame while retaining its inference route.
+pub fn prepare_responses_websocket_request_for_endpoint(
+    value: &mut Value,
+    policy: CodexRequestPolicy<'_>,
+    endpoint: &str,
+) -> CodexGatewayResult<bool> {
+    if !is_responses_inference_path(endpoint) {
+        return Err(bad_request("unsupported Responses WebSocket endpoint"));
+    }
+    let guardian = endpoint != "/v1/responses";
     validate_responses_websocket_request(value, policy.client_version)?;
     let root = value
         .as_object_mut()
         .expect("validated responses websocket frame must be an object");
     let model = extract_non_empty_string(root.get("model"))
         .expect("validated responses websocket frame must contain a model");
+    let reserve = model == "gpt-reserve";
     let trusted_model_profile = codex_model_transport_profile(model)
-        .map_err(|err| internal_error("Failed to load Codex model transport profiles", err))?
-        .expect("validated responses websocket model must have a profile");
-    if !(policy.responses_lite_enabled && trusted_model_profile.use_responses_lite) {
+        .map_err(|err| internal_error("Failed to load Codex model transport profiles", err))?;
+    if !guardian
+        && !reserve
+        && !(policy.responses_lite_enabled
+            && trusted_model_profile.is_some_and(|profile| profile.use_responses_lite))
+    {
         set_codex_default_instructions(root);
+    }
+    if guardian {
+        root.remove("service_tier");
     }
     strip_responses_input_item_namespaces(root);
     normalize_native_responses_request("/v1/responses", root)?;
     validate_responses_prompt_source("/v1/responses", root)?;
     let use_responses_lite = apply_codex_model_transport_profile(
-        "/v1/responses",
+        endpoint,
         root,
-        Some(trusted_model_profile),
+        trusted_model_profile,
         policy.responses_lite_enabled,
         false,
     )?;
@@ -581,7 +624,7 @@ pub fn prepare_responses_websocket_request(
     validate_responses_stream_options(root)?;
     validate_native_responses_request("/v1/responses", root)?;
     validate_responses_media_urls(root)?;
-    validate_responses_context_window(root, Some(trusted_model_profile))?;
+    validate_responses_context_window(root, trusted_model_profile)?;
     set_responses_websocket_lite_metadata(root, use_responses_lite)?;
     Ok(use_responses_lite)
 }

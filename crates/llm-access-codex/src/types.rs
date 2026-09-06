@@ -127,6 +127,10 @@ pub struct PreparedGatewayRequest {
     /// Parent thread named by official Codex fork metadata, used only for
     /// inheriting account affinity into the new child thread.
     pub forked_from_thread_id: Option<String>,
+    /// Per-request thread identity used to index the selected account.
+    pub affinity_thread_id: Option<String>,
+    /// Parent thread used for subagent account affinity, never a response ID.
+    pub affinity_parent_thread_id: Option<String>,
     /// Reverse map for restoring shortened OpenAI tool names.
     pub tool_name_restore_map: BTreeMap<String, String>,
     /// Request-level billable-token multiplier.

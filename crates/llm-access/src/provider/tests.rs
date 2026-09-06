@@ -50,6 +50,8 @@ use super::{
 const SAMPLE_PNG_BASE64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
 
+mod codex_alignment;
+
 const SAMPLE_PNG_BYTES: &[u8] = &[
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0,
     0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 252, 255, 31, 0, 3, 3, 2, 0,
@@ -8301,7 +8303,7 @@ async fn codex_dispatch_forwards_only_explicit_thread_metadata_headers() {
 }
 
 #[tokio::test]
-async fn codex_dispatch_inherits_parent_account_affinity_for_forked_thread() {
+async fn codex_dispatch_inherits_parent_account_affinity_for_forks_and_subagents() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("codex upstream env lock");
@@ -8338,7 +8340,7 @@ async fn codex_dispatch_inherits_parent_account_affinity_for_forked_thread() {
             .header(header::CONTENT_TYPE, "application/json")
             .header(
                 "x-codex-turn-metadata",
-                r#"{"session_id":"parent-thread","thread_id":"parent-thread"}"#,
+                r#"{"session_id":"root-session","thread_id":"parent-thread"}"#,
             )
             .body(Body::from(
                 r#"{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"inspect the repository"}]}],"stream":false}"#,
@@ -8346,36 +8348,64 @@ async fn codex_dispatch_inherits_parent_account_affinity_for_forked_thread() {
             .expect("parent request"),
     )
     .await;
-    let child = super::provider_entry(
-        state,
-        Request::builder()
+    let mut children = Vec::new();
+    for (thread, parent, metadata_in_body) in [
+        ("fork-thread", "parent-thread", false),
+        ("child-thread", "parent-thread", true),
+        ("grandchild-thread", "child-thread", true),
+    ] {
+        let mut metadata = json!({"session_id":thread, "thread_id":thread});
+        metadata[if metadata_in_body { "parent_thread_id" } else { "forked_from_thread_id" }] =
+            json!(parent);
+        let mut body = json!({"model":"gpt-5.4", "input":"continue the task", "stream":false, "prompt_cache_key":format!("cache-{thread}")});
+        let mut request = Request::builder()
             .method("POST")
             .uri("/v1/responses")
             .header(header::AUTHORIZATION, "Bearer codex-secret")
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(
-                "x-codex-turn-metadata",
-                r#"{"session_id":"child-thread","thread_id":"child-thread","forked_from_thread_id":"parent-thread"}"#,
+            .header(header::CONTENT_TYPE, "application/json");
+        if metadata_in_body {
+            // An existing child binding must yield to its parent's current account.
+            let id = build_codex_affinity_id(
+                "key-2",
+                Some(thread),
+                Some(CodexResolvedSessionSource::MetadataThreadId),
             )
-            .body(Body::from(
-                r#"{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"continue in the fork"}]}],"stream":false}"#,
-            ))
-            .expect("child request"),
-    )
-    .await;
+            .expect("child affinity");
+            state.codex_session_affinity.remember(
+                &id,
+                "codex-b",
+                &CodexAffinityRuntimeConfig::default(),
+            );
+            body["client_metadata"] = json!({"x-codex-turn-metadata":metadata.to_string(), "parent_response_id":"resp-not-a-thread"});
+        } else {
+            request = request.header("x-codex-turn-metadata", metadata.to_string());
+        }
+        let response = super::provider_entry(
+            state.clone(),
+            request
+                .body(Body::from(body.to_string()))
+                .expect("child request"),
+        )
+        .await;
+        children.push(response.status());
+    }
 
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
 
     assert_eq!(parent.status(), StatusCode::OK);
-    assert_eq!(child.status(), StatusCode::OK);
+    assert!(children.iter().all(|status| *status == StatusCode::OK), "{children:?}");
     let requests = captured.requests.lock().expect("captured requests");
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 4);
     assert_eq!(requests[0].authorization.as_deref(), Some("Bearer upstream-token-a"));
-    assert_eq!(requests[1].authorization.as_deref(), Some("Bearer upstream-token-a"));
-    let child_cache_key = requests[1].body["prompt_cache_key"]
-        .as_str()
-        .expect("CPA-derived child cache identity");
-    assert_eq!(requests[1].session_id.as_deref(), Some(child_cache_key));
+    for (index, thread) in ["fork-thread", "child-thread", "grandchild-thread"]
+        .iter()
+        .enumerate()
+    {
+        let request = &requests[index + 1];
+        assert_eq!(request.authorization.as_deref(), Some("Bearer upstream-token-a"));
+        assert_eq!(request.body["prompt_cache_key"], format!("cache-{thread}"));
+        assert_eq!(request.session_id.as_deref(), Some(format!("cache-{thread}").as_str()));
+    }
 }
 
 #[tokio::test]

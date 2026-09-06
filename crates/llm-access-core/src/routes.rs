@@ -329,6 +329,8 @@ pub fn provider_route_requirement(path: &str) -> Option<ProviderRouteRequirement
             "/api/llm-gateway/models"
                 | "/api/llm-gateway/chat/completions"
                 | "/api/llm-gateway/responses"
+                | "/api/llm-gateway/guardian"
+                | "/api/llm-gateway/guardian-classifier"
                 | "/api/llm-gateway/responses/compact"
                 | "/api/llm-gateway/messages"
                 | "/api/llm-gateway/alpha/search"

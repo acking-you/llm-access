@@ -655,6 +655,56 @@ pub fn router_with_simulator(
         .route("/api/kiro-gateway/access", get(public::get_kiro_gateway_access))
         .route("/v1/chat/completions", post(provider_entry_handler))
         .route("/v1/responses", post(provider_entry_handler).get(codex_websocket_handler))
+        .route("/v1/guardian", post(provider_entry_handler).get(codex_websocket_handler))
+        .route("/v1/guardian-classifier", post(provider_entry_handler).get(codex_websocket_handler))
+        .route(
+            "/api/llm-gateway/guardian",
+            post(provider_entry_handler).get(codex_websocket_handler),
+        )
+        .route(
+            "/api/llm-gateway/guardian-classifier",
+            post(provider_entry_handler).get(codex_websocket_handler),
+        )
+        .route(
+            "/api/llm-gateway/v1/guardian",
+            post(provider_entry_handler).get(codex_websocket_handler),
+        )
+        .route(
+            "/api/llm-gateway/v1/guardian-classifier",
+            post(provider_entry_handler).get(codex_websocket_handler),
+        )
+        .route(
+            "/api/codex-gateway/guardian",
+            post(provider_entry_handler).get(codex_websocket_handler),
+        )
+        .route(
+            "/api/codex-gateway/guardian-classifier",
+            post(provider_entry_handler).get(codex_websocket_handler),
+        )
+        .route(
+            "/api/codex-gateway/v1/guardian",
+            post(provider_entry_handler).get(codex_websocket_handler),
+        )
+        .route(
+            "/api/codex-gateway/v1/guardian-classifier",
+            post(provider_entry_handler).get(codex_websocket_handler),
+        )
+        .route(
+            "/api/llm-access/guardian",
+            post(provider_entry_handler).get(codex_websocket_handler),
+        )
+        .route(
+            "/api/llm-access/guardian-classifier",
+            post(provider_entry_handler).get(codex_websocket_handler),
+        )
+        .route(
+            "/api/llm-access/v1/guardian",
+            post(provider_entry_handler).get(codex_websocket_handler),
+        )
+        .route(
+            "/api/llm-access/v1/guardian-classifier",
+            post(provider_entry_handler).get(codex_websocket_handler),
+        )
         .route("/v1/responses/compact", post(provider_entry_handler))
         .route("/v1/models", get(provider_entry_handler))
         .route("/v1/alpha/search", post(provider_entry_handler))
@@ -1697,7 +1747,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         assert_eq!(value["auth_cache_ttl_seconds"], 60);
         assert_eq!(value["max_request_body_bytes"], 8 * 1024 * 1024);
-        assert_eq!(value["codex_client_version"], "0.153.0");
+        assert_eq!(value["codex_client_version"], "0.153.4");
         assert_eq!(value["kiro_prefix_cache_mode"], "prefix_tree");
         assert_eq!(value["kiro_context_usage_min_request_tokens"], 15_000);
     }

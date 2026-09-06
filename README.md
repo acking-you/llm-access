@@ -67,10 +67,31 @@ can be replayed in subsequent requests.
 ## Codex alignment and Astra pricing
 
 The bundled catalog tracks `openai/codex` commit
-`8e4b7d31dede18adba90479cab2bbf75c258ad40` (client contract `0.153.0`).
+`ac192cd7937b0d73edc6dffe009940ae53782dd4` (released CLI identity `0.153.4`).
 GPT-6-Astra uses Responses Lite; local `ultra` resolves to the upstream catalog's
 multi-agent effort (`xhigh` for Astra). Unpublished daybreak models are excluded.
 Account-specific model availability remains controlled by the upstream account.
+
+HTTP and WebSocket accept `/v1/guardian` and `/v1/guardian-classifier`, including
+the existing gateway prefixes. They preserve review instructions and
+`client_metadata.parent_response_id`, omit `service_tier`, and support the
+classifier's `tool_choice: "none"`. Parent inference can forward
+`guardian_credits_requested`; upstream determines credit eligibility.
+`persistent` reasoning is sent as `disabled`, and durable `configuration_update`
+items are retained. Astra advertises `supports_experimental_context`.
+
+Subagents prefer the account associated with `parent_thread_id` from Codex turn
+metadata or `x-codex-parent-thread-id`. Request body metadata takes precedence
+over WebSocket handshake metadata. The lookup is scoped to the authenticated
+gateway key and indexes parent threads independently from root session IDs;
+children keep their own thread/cache identity and strict rejection state.
+Affinity remains a preference subject to account availability and concurrency.
+
+Explicit `gpt-reserve` requests are accepted through native Responses and retain
+client-provided model settings. Reserve is advertised only when the upstream
+account catalog includes it; the gateway does not switch models automatically.
+Usage refresh requests reserve quota metadata and preserves bucket `allowed`
+and `normal_model_slug`. The latter is display metadata, never a model rewrite.
 
 [Astra standard prices](https://developers.openai.com/api/docs/models/gpt-6-astra)
 are USD 10 / 1 / 12.5 / 50 per million ordinary-input / cache-read / cache-write /
