@@ -404,6 +404,7 @@ pub fn router_with_simulator(
             "/admin/llm-gateway/accounts",
             get(admin::list_llm_gateway_accounts).post(admin::import_llm_gateway_account),
         )
+        .route("/admin/llm-gateway/accounts/runtime", post(admin::codex_accounts_runtime))
         .route(
             "/admin/llm-gateway/accounts/import-jobs",
             get(admin::list_llm_gateway_account_import_jobs)

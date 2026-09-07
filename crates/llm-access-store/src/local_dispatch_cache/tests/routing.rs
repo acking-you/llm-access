@@ -230,6 +230,10 @@ fn codex_limit_id_changes_local_candidate_order() {
             .codex_accounts
             .insert(name.to_string(), CodexRoutingEntry {
                 account_name: name.to_string(),
+                session_capacity: llm_access_core::store::CodexSessionCapacityConfig {
+                    max_root_sessions: 7,
+                    ..Default::default()
+                },
                 ..CodexRoutingEntry::default()
             });
         replica
@@ -283,5 +287,11 @@ fn codex_limit_id_changes_local_candidate_order() {
     let key = cache.authenticate("codex-hash").expect("key");
 
     assert_eq!(cache.resolve_codex(&key, None).routes[0].account_name, "generic");
+    assert_eq!(
+        cache.resolve_codex(&key, None).routes[0]
+            .session_capacity
+            .max_root_sessions,
+        7
+    );
     assert_eq!(cache.resolve_codex(&key, Some("model-special")).routes[0].account_name, "special");
 }

@@ -1,3 +1,4 @@
+import { CodexCapacityCell, CapacityFreshness, useCodexAccountRuntime } from "../codex-capacity";
 // Live Codex/Kiro inventory and create-key UI. StaticFlow Yew
 // `/admin/{llm,kiro}-gateway*` pages are handoff-only by default.
 import { Activity, ArrowLeft, ListChecks, Pencil, Plus, RefreshCw, RotateCcw, ScanSearch, Trash2, Upload } from "lucide-react";
@@ -154,7 +155,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       { key: "plan_type", label: "套餐", render: (row) => <Pill tone="info">{text(row.plan_type)}</Pill> },
       { key: "primary_remaining_percent", label: "主窗口", render: (row) => formatPercent(row.primary_remaining_percent) },
       { key: "route_weight_tier", label: "权重", render: (row) => text(row.route_weight_tier) },
-      { key: "request_max_concurrency", label: "并发 / RPM", render: (row) => `${text(row.request_max_concurrency, "∞")} / ${text(row.request_rpm_limit, "∞")}` },
+      { key: "runtime", label: "实时容量", render: (row) => <CodexCapacityCell runtime={isObject(row.runtime) ? row.runtime : undefined} /> },
       { key: "effective_proxy_config_name", label: "代理", render: (row) => text(row.effective_proxy_config_name, text(row.effective_proxy_source)) },
       { key: "last_usage_success_at", label: "Usage 刷新", render: (row) => <span className="mono small">{formatTime(row.last_usage_success_at)}</span> },
     ],
@@ -661,6 +662,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
     return all.filter((row) => JSON.stringify(row).toLowerCase().includes(query));
   }, [config.listKey, config.supportsServerSearch, search, snapshot]);
 
+  const capacityRuntime = useCodexAccountRuntime(props.kind === "codex-accounts", [...rows.map((row) => text(row.name)), ...(selected ? [text(selected.name)] : [])]);
+  const displayRows = props.kind === "codex-accounts" ? rows.map((row) => ({ ...row, runtime: capacityRuntime.accounts[text(row.name)] ?? null })) : rows;
   const total = numberValue(snapshot.total, rows.length);
   useEffect(() => {
     if (!linkedAccount.current || (props.kind !== "codex-accounts" && props.kind !== "cursor-accounts")) return;
@@ -889,12 +892,14 @@ export function InventoryPage(props: { kind: InventoryKind }) {
       />
 
       {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
+      {props.kind === "codex-accounts" ? <CapacityFreshness generatedAt={capacityRuntime.generatedAt} error={capacityRuntime.error} /> : null}
 
       {accountWorkspaceOpen && selected ? (
         <section className="console-account-workspace" aria-label={`${text(selected[config.idField])} 账号配置`}>
           <AccountEditor
             provider={accountProvider}
             account={selected}
+            runtime={capacityRuntime.accounts[text(selected.name)]}
             proxies={proxyConfigs}
             onUpdated={setSelected}
             onReload={load}
@@ -950,7 +955,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
             <label className="console-compact-field"><span>问题</span><select value={issue} onChange={(event) => { setIssue(event.target.value); setOffset(0); }}><option value="">全部</option><option value="abnormal">仅异常</option></select></label>
           ) : null}
         </Toolbar>
-        <DataTable rows={rows} columns={tableColumns} onSelect={setSelected} rowActions={config.readOnly ? undefined : actions} />
+        <DataTable rows={displayRows} columns={tableColumns} onSelect={setSelected} rowActions={config.readOnly ? undefined : actions} />
         {total > limit ? <Pager offset={offset} limit={limit} total={total} onChange={setOffset} /> : null}
           </Panel>
 

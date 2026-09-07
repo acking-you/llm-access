@@ -83,6 +83,8 @@ pub struct ProviderCodexRoute {
     pub auth_refresh_enabled: bool,
     /// Account-owned fallback environment for requests without native context.
     pub default_environment: Option<super::CodexDefaultEnvironment>,
+    /// Per-account root-session admission and bounded subagent overflow.
+    pub session_capacity: super::CodexSessionCapacityConfig,
     /// Whether keyword moderation blocks requests for this key route.
     pub moderation_enabled: bool,
     /// Whether Codex fast/priority requests are allowed for this key.

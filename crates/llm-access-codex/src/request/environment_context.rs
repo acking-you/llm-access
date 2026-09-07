@@ -306,6 +306,8 @@ mod tests {
             resolved_session_id: None,
             resolved_session_source: None,
             upstream_session_id: None,
+            upstream_identity_headers: None,
+            account_identity_restore_map: Default::default(),
             forked_from_thread_id: None,
             affinity_thread_id: None,
             affinity_parent_thread_id: None,

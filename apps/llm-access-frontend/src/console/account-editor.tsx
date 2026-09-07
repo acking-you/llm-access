@@ -1,3 +1,4 @@
+import { CodexCapacityDetail } from "./codex-capacity";
 import { Activity, Bot, ExternalLink, RefreshCw, RotateCcw, Save, ScanSearch, ShieldCheck } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { gatewayApi, providerAdminRoot, type InventoryProvider } from "./gateway-api";
@@ -20,6 +21,7 @@ import { ErrorNotice, InlineNotice, JsonInspector, KeyValueGrid, Pill, ProgressB
 interface AccountEditorProps {
   provider: InventoryProvider;
   account: JsonObject;
+  runtime?: JsonObject;
   proxies: JsonObject[];
   onUpdated: (account: JsonObject) => void;
   onReload: () => Promise<void>;
@@ -27,6 +29,11 @@ interface AccountEditorProps {
 }
 
 interface CodexDraft {
+  maxRootSessions: string;
+  sessionWindow: string;
+  subagentFallback: boolean;
+  maxChildren: string;
+  newChildrenLimit: string;
   requestMax: string;
   requestRpm: string;
   requestMin: string;
@@ -72,11 +79,17 @@ function proxyChoice(account: JsonObject): string {
 }
 
 function codexDraft(account: JsonObject): CodexDraft {
+  const capacity = isObject(account.session_capacity) ? account.session_capacity : {};
   const environment = isObject(account.default_environment) ? account.default_environment : null;
   const workspaceRoots = environment && Array.isArray(environment.workspace_roots)
     ? environment.workspace_roots.filter((value): value is string => typeof value === "string")
     : [];
   return {
+    maxRootSessions: optionalNumberText(capacity.max_root_sessions) || "0",
+    sessionWindow: optionalNumberText(capacity.window_seconds) || "600",
+    subagentFallback: boolValue(capacity.subagent_fallback_enabled),
+    maxChildren: optionalNumberText(capacity.max_children_per_root) || "8",
+    newChildrenLimit: optionalNumberText(capacity.max_new_children_per_window) || "32",
     requestMax: optionalNumberText(account.request_max_concurrency),
     requestRpm: optionalNumberText(account.request_rpm_limit),
     requestMin: optionalNumberText(account.request_min_start_interval_ms),
@@ -172,6 +185,13 @@ function codexMutationBody(codex: CodexDraft): JsonObject {
     };
   }
   return {
+    session_capacity: {
+      max_root_sessions: parseInteger(codex.maxRootSessions, "根会话上限", { min: 0, max: 100000 }),
+      window_seconds: parseInteger(codex.sessionWindow, "会话窗口", { min: 1, max: 86400 }),
+      subagent_fallback_enabled: codex.subagentFallback,
+      max_children_per_root: parseInteger(codex.maxChildren, "每根挂载上限", { min: 1, max: 10000 }),
+      max_new_children_per_window: parseInteger(codex.newChildrenLimit, "窗口内新挂载上限", { min: 1, max: 100000 }),
+    },
     route_weight_tier: codex.routeTier,
     ...proxyPatch(codex.proxy),
     request_max_concurrency: requestMax,
@@ -615,6 +635,7 @@ export function AccountEditor(props: AccountEditorProps) {
   return (
     <div className="console-account-editor">
       <AccountIdentity provider={props.provider} account={current} />
+      {props.provider === "codex" ? <CodexCapacityDetail runtime={props.runtime} /> : null}
       {props.provider !== "kiro" ? (
         <section className="console-account-section">
           <div className="console-section-head">
@@ -672,6 +693,14 @@ export function AccountEditor(props: AccountEditorProps) {
                 }
               }} /><span><b>缺省环境注入</b><small>请求未携带原生 environment context 时使用。</small></span></label>
             </div>
+            <div className="console-section-head"><h3>会话容量</h3></div>
+            <div className="console-form-grid account-config">
+              <label className="console-form-field"><span>根会话上限</span><input type="number" min="0" max="100000" required value={codex.maxRootSessions} onChange={(event) => setCodex({ ...codex, maxRootSessions: event.target.value })} /><small>0 关闭。统计窗口内出现过的不同根 session，原生子线程共用根容量。</small></label>
+              <label className="console-form-field"><span>滚动窗口（秒）</span><input type="number" min="1" max="86400" required value={codex.sessionWindow} onChange={(event) => setCodex({ ...codex, sessionWindow: event.target.value })} /><small>按最近上游请求时间计算。</small></label>
+              <label className="console-form-field"><span>每个根的挂载上限</span><input type="number" min="1" max="10000" required value={codex.maxChildren} onChange={(event) => setCodex({ ...codex, maxChildren: event.target.value })} /><small>网关派生的活跃子线程数量。</small></label>
+              <label className="console-form-field"><span>窗口内新挂载上限</span><input type="number" min="1" max="100000" required value={codex.newChildrenLimit} onChange={(event) => setCodex({ ...codex, newChildrenLimit: event.target.value })} /><small>限制这个账号创建新挂载的速度。</small></label>
+            </div>
+            <div className="console-toggle-grid"><label><input type="checkbox" checked={codex.subagentFallback} onChange={(event) => setCodex({ ...codex, subagentFallback: event.target.checked })} /><span><b>容量满时允许子线程挂载</b><small>先尝试其他账号，再在同调用方的已有根下分配独立线程；继续遵守 RPM 和并发限制。实际上游限流效果需观察验证。</small></span></label></div>
             <div className="console-section-head"><h3>默认 Codex 环境</h3><Pill tone={codex.environmentEnabled ? "success" : "neutral"}>{codex.environmentEnabled ? "启用" : "关闭"}</Pill></div>
             <InlineNotice tone="info">这里配置的是模型可见的虚拟环境。路径应保持中性，不要写账号名、邮箱或宿主机用户名；网关固定声明 external 权限，不会授予文件访问能力。</InlineNotice>
             <div className="console-form-grid account-config">

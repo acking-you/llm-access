@@ -11,6 +11,17 @@ use std::{
 
 const RPM_WINDOW: Duration = Duration::from_secs(60);
 
+/// Live request-start capacity, including starts reserved but not dispatched.
+#[derive(Debug, Clone, Copy, serde::Serialize, PartialEq, Eq)]
+pub struct RpmSnapshot {
+    /// Total occupied positions in the rolling window.
+    pub observed: u64,
+    /// Configured maximum starts.
+    pub limit: u64,
+    /// Time until another start can be admitted, zero if capacity exists.
+    pub retry_after_ms: u64,
+}
+
 /// A rejected request start and the exact time until the oldest live start
 /// leaves the rolling window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +103,31 @@ pub struct RpmLimiter {
 }
 
 impl RpmLimiter {
+    /// Read the same rolling window used by admission without reserving a
+    /// start.
+    pub fn snapshot(&self, scope: &str, limit: u64, now: Instant) -> RpmSnapshot {
+        let mut scopes = self
+            .inner
+            .scopes
+            .lock()
+            .expect("rpm limiter mutex poisoned");
+        let Some(starts) = scopes.get_mut(scope) else {
+            return RpmSnapshot {
+                observed: 0,
+                limit,
+                retry_after_ms: if limit == 0 { 60_000 } else { 0 },
+            };
+        };
+        prune_expired(starts, now);
+        RpmSnapshot {
+            observed: starts.len() as u64,
+            limit,
+            retry_after_ms: rejection(starts, limit, now).map_or(0, |rejection| {
+                rejection.retry_after.as_millis().min(u128::from(u64::MAX)) as u64
+            }),
+        }
+    }
+
     /// Atomically reserve one request start, or return the rolling-window wait.
     pub fn try_reserve(
         &self,

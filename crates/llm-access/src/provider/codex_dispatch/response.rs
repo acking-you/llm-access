@@ -171,6 +171,13 @@ pub(super) async fn adapt_codex_upstream_response(
             prepared.model.as_deref(),
             prepared.client_visible_model.as_deref(),
         );
+        if let Some(lease) = &usage_meta.session_lease {
+            lease.remember_response(&completed_response);
+        }
+        llm_access_codex::request::restore_account_session_identity(
+            &mut completed_response,
+            &prepared.account_identity_restore_map,
+        );
         let pre_subtraction_tokens = codex_usage_pre_subtraction_tokens(&usage_meta);
         let pre_subtracted_tokens =
             subtract_openai_usage_in_value(&mut completed_response, pre_subtraction_tokens);
@@ -197,7 +204,7 @@ pub(super) async fn adapt_codex_upstream_response(
                 return CodexUpstreamOutcome::Responded(
                     (StatusCode::BAD_GATEWAY, "codex upstream response adaptation failed")
                         .into_response(),
-                )
+                );
             },
         };
         if let Err(err) = record_codex_usage(
@@ -406,6 +413,13 @@ pub(super) async fn adapt_codex_upstream_response_from_parts(
         let pre_subtraction_tokens = codex_usage_pre_subtraction_tokens(&usage_meta);
         match serde_json::from_slice::<Value>(effective_success_bytes) {
             Ok(mut response) => {
+                if let Some(lease) = &usage_meta.session_lease {
+                    lease.remember_response(&response);
+                }
+                llm_access_codex::request::restore_account_session_identity(
+                    &mut response,
+                    &prepared.account_identity_restore_map,
+                );
                 let applied = subtract_openai_usage_in_value(&mut response, pre_subtraction_tokens);
                 if applied > 0 {
                     merge_routing_diagnostics_json(
@@ -522,7 +536,7 @@ pub(super) async fn adapt_codex_upstream_response_from_parts(
                     Err(err) => {
                         return CodexUpstreamOutcome::Responded(
                             (StatusCode::BAD_GATEWAY, err).into_response(),
-                        )
+                        );
                     },
                 }
             },
@@ -537,7 +551,7 @@ pub(super) async fn adapt_codex_upstream_response_from_parts(
                     Err(err) => {
                         return CodexUpstreamOutcome::Responded(
                             (StatusCode::BAD_GATEWAY, err).into_response(),
-                        )
+                        );
                     },
                 }
             },
@@ -585,7 +599,7 @@ pub fn codex_status_from_error_json_value(value: &Value) -> Option<StatusCode> {
         match value.pointer(pointer).and_then(Value::as_str) {
             Some("invalid_api_key") => return Some(StatusCode::UNAUTHORIZED),
             Some("insufficient_quota" | "quota_exceeded" | "rate_limit_exceeded") => {
-                return Some(StatusCode::TOO_MANY_REQUESTS)
+                return Some(StatusCode::TOO_MANY_REQUESTS);
             },
             Some("bad_gateway") => return Some(StatusCode::BAD_GATEWAY),
             _ => {},

@@ -153,7 +153,8 @@ impl PostgresControlRepository {
                         WHEN jsonb_typeof(settings_json -> 'default_environment') = 'object'
                         THEN (settings_json -> 'default_environment')::text
                         ELSE NULL
-                    END
+                    END,
+                    COALESCE(settings_json -> 'session_capacity', '{}'::jsonb)::text
                  FROM llm_codex_accounts
                  ORDER BY created_at_ms DESC, account_name DESC",
                 &[],
@@ -329,7 +330,8 @@ impl PostgresControlRepository {
                         WHEN jsonb_typeof(settings_json -> 'default_environment') = 'object'
                         THEN (settings_json -> 'default_environment')::text
                         ELSE NULL
-                    END
+                    END,
+                    COALESCE(settings_json -> 'session_capacity', '{}'::jsonb)::text
                  FROM llm_codex_accounts
                  ORDER BY created_at_ms DESC, account_name DESC
                  LIMIT $1 OFFSET $2",
@@ -522,6 +524,8 @@ impl PostgresControlRepository {
                         THEN (a.settings_json -> 'default_environment')::text
                         ELSE NULL
                     END AS default_environment_json,
+                    COALESCE(a.settings_json -> 'session_capacity', '{}'::jsonb)::text AS \
+                        session_capacity_json,
                     a.created_at_ms
                 FROM llm_codex_accounts a
                 LEFT JOIN status_accounts sa ON sa.account_name = a.account_name
@@ -597,7 +601,8 @@ impl PostgresControlRepository {
                 usage_error_message,
                 auto_reset_rate_limit_enabled,
                 auto_reset_rate_limit_threshold_percent,
-                default_environment_json
+                default_environment_json,
+                session_capacity_json
              FROM account_rows
              {filter_sql}
              ORDER BY {order_by}
@@ -702,6 +707,7 @@ impl PostgresControlRepository {
             map_gpt53_codex_to_spark: row.map_gpt53_codex_to_spark,
             auth_refresh_enabled: row.auth_refresh_enabled,
             default_environment: row.default_environment.clone(),
+            session_capacity: row.session_capacity,
             auto_reset_rate_limit_enabled: row.auto_reset_rate_limit_enabled,
             auto_reset_rate_limit_threshold_percent: row
                 .auto_reset_rate_limit_threshold_percent
@@ -744,6 +750,7 @@ impl PostgresControlRepository {
             map_gpt53_codex_to_spark: settings.map_gpt53_codex_to_spark,
             auto_refresh_enabled: settings.auth_refresh_enabled,
             default_environment: settings.default_environment.clone(),
+            session_capacity: settings.session_capacity,
             request_max_concurrency: settings.request_max_concurrency,
             request_min_start_interval_ms: settings.request_min_start_interval_ms,
             request_rpm_limit: settings.request_rpm_limit,
@@ -794,6 +801,7 @@ impl PostgresControlRepository {
             map_gpt53_codex_to_spark: settings.map_gpt53_codex_to_spark,
             auto_refresh_enabled: settings.auth_refresh_enabled,
             default_environment: settings.default_environment.clone(),
+            session_capacity: settings.session_capacity,
             request_max_concurrency: settings.request_max_concurrency,
             request_min_start_interval_ms: settings.request_min_start_interval_ms,
             request_rpm_limit: settings.request_rpm_limit,
@@ -1103,6 +1111,10 @@ impl AdminCodexAccountStore for PostgresControlRepository {
         if let Some(value) = patch.request_min_start_interval_ms {
             settings.request_min_start_interval_ms = value;
         }
+        if let Some(policy) = patch.session_capacity {
+            policy.validate().map_err(anyhow::Error::msg)?;
+            settings.session_capacity = policy;
+        }
         if let Some(value) = patch.request_rpm_limit {
             settings.request_rpm_limit = value;
         }
@@ -1240,6 +1252,7 @@ impl AdminCodexAccountStore for PostgresControlRepository {
             map_gpt53_codex_to_spark: settings.map_gpt53_codex_to_spark,
             auth_refresh_enabled: settings.auth_refresh_enabled,
             default_environment: settings.default_environment,
+            session_capacity: settings.session_capacity,
             moderation_enabled: true,
             codex_fast_enabled: true,
             codex_strict_session_rejection_enabled: false,

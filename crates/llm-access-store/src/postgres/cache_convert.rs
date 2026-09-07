@@ -165,6 +165,7 @@ pub fn cached_codex_account_view_from_row(
         map_gpt53_codex_to_spark: settings.map_gpt53_codex_to_spark,
         auth_refresh_enabled: settings.auth_refresh_enabled,
         default_environment: settings.default_environment.clone(),
+        session_capacity: settings.session_capacity,
         auto_reset_rate_limit_enabled: settings.auto_reset_rate_limit_enabled,
         auto_reset_rate_limit_threshold_percent: settings.auto_reset_rate_limit_threshold_percent,
         route_weight_tier: settings.route_weight_tier.clone(),

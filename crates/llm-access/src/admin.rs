@@ -957,6 +957,8 @@ pub(crate) struct PatchLlmGatewayAccountRequest {
     #[serde(default)]
     request_rpm_limit: Option<u64>,
     #[serde(default)]
+    session_capacity: Option<core_store::CodexSessionCapacityConfig>,
+    #[serde(default)]
     request_max_concurrency_unlimited: bool,
     #[serde(default)]
     request_min_start_interval_ms_unlimited: bool,

@@ -444,6 +444,7 @@ pub async fn dispatch_kiro_proxy(
         kiro_cache_simulator,
         request_limiter,
         rpm_limiter,
+        codex_session_capacity,
         codex_account_cooldowns,
         anthropic_channel_cooldowns,
         codex_session_affinity,
@@ -470,7 +471,7 @@ pub async fn dispatch_kiro_proxy(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "api_error",
                 "runtime config store error",
-            )
+            );
         },
     };
     let account_attempt_limit = usize::try_from(runtime_config.account_failure_retry_limit)
@@ -504,7 +505,7 @@ pub async fn dispatch_kiro_proxy(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "api_error",
                 "route resolution failed",
-            )
+            );
         },
     };
     if routes.is_empty() {
@@ -547,7 +548,7 @@ pub async fn dispatch_kiro_proxy(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "request body is too large",
-            )
+            );
         },
     };
     usage_meta =
@@ -560,7 +561,7 @@ pub async fn dispatch_kiro_proxy(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 &format!("failed to parse request JSON: {err}"),
-            )
+            );
         },
     };
     usage_meta.mark_pre_handler_done(clamp_duration_ms(parse_started.elapsed()));
@@ -972,6 +973,7 @@ pub async fn dispatch_kiro_proxy(
                         kiro_cache_simulator: kiro_cache_simulator.clone(),
                         request_limiter: request_limiter.clone(),
                         rpm_limiter: rpm_limiter.clone(),
+                        codex_session_capacity,
                         codex_account_cooldowns,
                         anthropic_channel_cooldowns,
                         codex_session_affinity,
@@ -1268,7 +1270,7 @@ pub async fn dispatch_kiro_proxy(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "api_error",
                         &format!("Kiro cache configuration is invalid: {err}"),
-                    )
+                    );
                 },
             };
         if matches!(conversion.session_tracking.source, SessionIdSource::GeneratedFallback(_)) {
@@ -1355,7 +1357,7 @@ pub async fn dispatch_kiro_proxy(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "api_error",
                     "failed to encode kiro request",
-                )
+                );
             },
         };
         if route.zero_cache_debug_enabled || route.full_request_logging_enabled {
@@ -1777,7 +1779,7 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "api_error",
                 &format!("failed to encode kiro mcp request: {err}"),
-            )
+            );
         },
     };
 

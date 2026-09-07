@@ -199,6 +199,32 @@ fn account_codex_turn_metadata_header(
     metadata.insert("installation_id".to_string(), Value::String(installation_id.to_string()));
     Some(value.to_string())
 }
+fn account_identity_headers<'a>(
+    headers: &'a HeaderMap,
+    prepared: Option<&PreparedGatewayRequest>,
+) -> std::borrow::Cow<'a, HeaderMap> {
+    let Some(projected) = prepared.and_then(|request| request.upstream_identity_headers.as_ref())
+    else {
+        return std::borrow::Cow::Borrowed(headers);
+    };
+    let mut headers = headers.clone();
+    for name in [
+        "session-id",
+        "session_id",
+        "thread-id",
+        "thread_id",
+        "x-client-request-id",
+        "x-codex-parent-thread-id",
+        "x-openai-subagent",
+        "x-codex-turn-metadata",
+        "x-codex-window-id",
+    ] {
+        headers.remove(name);
+    }
+    headers.extend(projected.clone());
+    std::borrow::Cow::Owned(headers)
+}
+
 fn resolve_codex_upstream_session_headers(
     request_headers: &HeaderMap,
     prepared: Option<&PreparedGatewayRequest>,
@@ -248,6 +274,8 @@ pub(super) fn codex_websocket_upstream_headers(
     responses_protocol: bool,
     prepared: Option<&PreparedGatewayRequest>,
 ) -> HeaderMap {
+    let projected_headers = account_identity_headers(request_headers, prepared);
+    let request_headers = projected_headers.as_ref();
     let mut headers = HeaderMap::new();
     let mut insert = |name: &'static str, value: String| {
         if let Ok(value) = value.parse() {
@@ -420,6 +448,8 @@ pub fn add_codex_upstream_headers(
     auth: &CodexAuthSnapshot,
     codex_client_version: &str,
 ) -> reqwest::RequestBuilder {
+    let projected_headers = account_identity_headers(request_headers, Some(prepared));
+    let request_headers = projected_headers.as_ref();
     let session_headers = resolve_codex_upstream_session_headers(request_headers, Some(prepared));
     let incoming_turn_state = header_value(request_headers, "x-codex-turn-state");
 

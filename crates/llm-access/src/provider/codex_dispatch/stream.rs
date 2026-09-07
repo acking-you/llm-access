@@ -118,7 +118,7 @@ fn adapt_codex_event_to_client_chunks(
     anthropic_metadata: &mut AnthropicStreamMetadata,
     pre_subtraction_tokens: u64,
 ) -> Vec<Bytes> {
-    let adjusted_event = if pre_subtraction_tokens > 0 && is_terminal_usage_event(event) {
+    let mut adjusted_event = if pre_subtraction_tokens > 0 && is_terminal_usage_event(event) {
         match serde_json::from_str::<Value>(&event.data) {
             Ok(mut value) => {
                 if subtract_openai_usage_in_value(&mut value, pre_subtraction_tokens) > 0 {
@@ -137,6 +137,15 @@ fn adapt_codex_event_to_client_chunks(
     } else {
         event.clone()
     };
+    if !prepared.account_identity_restore_map.is_empty() {
+        if let Ok(mut value) = serde_json::from_str::<Value>(&adjusted_event.data) {
+            llm_access_codex::request::restore_account_session_identity(
+                &mut value,
+                &prepared.account_identity_restore_map,
+            );
+            adjusted_event.data = value.to_string();
+        }
+    }
     let event = &adjusted_event;
     match response_adapter {
         GatewayResponseAdapter::Responses => vec![encode_sse_event_with_model_alias(
@@ -278,6 +287,11 @@ pub(super) async fn stream_codex_upstream_response(
         let mut affinity_recorded = false;
         for preflight in preflight_events {
             guard.usage_collector.observe_event(&preflight.event);
+            if let Some(lease) = &guard.usage_meta.session_lease {
+                if matches!(preflight.event.event.as_str(), "response.created" | "response.completed" | "response.incomplete" | "message" | "") {
+                    if let Ok(value) = serde_json::from_str::<Value>(&preflight.event.data) { lease.remember_response(&value); }
+                }
+            }
             if !affinity_recorded && guard.usage_collector.completed_cleanly() {
                 remember_codex_affinity(
                     codex_session_affinity.as_ref(),
@@ -361,6 +375,11 @@ pub(super) async fn stream_codex_upstream_response(
                         return;
                     }
                     guard.usage_collector.observe_event(&event);
+                    if let Some(lease) = &guard.usage_meta.session_lease {
+                        if matches!(event.event.as_str(), "response.created" | "response.completed" | "response.incomplete" | "message" | "") {
+                            if let Ok(value) = serde_json::from_str::<Value>(&event.data) { lease.remember_response(&value); }
+                        }
+                    }
                     if !affinity_recorded && guard.usage_collector.completed_cleanly() {
                         remember_codex_affinity(
                             codex_session_affinity.as_ref(),

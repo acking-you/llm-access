@@ -64,6 +64,7 @@ impl ProviderUsageMetadata {
             request_activity: None,
             activity_key_id: None,
             structured_review_context: None,
+            session_lease: None,
         }
     }
 
@@ -115,6 +116,7 @@ impl ProviderUsageMetadata {
             request_activity: None,
             activity_key_id: None,
             structured_review_context: None,
+            session_lease: None,
         }
     }
 
@@ -128,7 +130,7 @@ impl ProviderUsageMetadata {
         self
     }
 
-    fn record_upstream_start(&self) {
+    pub(super) fn record_upstream_start(&self) {
         if let (Some(tracker), Some(key_id)) =
             (self.request_activity.as_ref(), self.activity_key_id.as_deref())
         {
@@ -285,10 +287,7 @@ impl ProviderUsageMetadata {
         runtime
             .entry("first_kiro_frame_ms")
             .or_insert_with(|| serde_json::json!(self.elapsed_ms()));
-        diagnostics.insert(
-            "kiro_runtime_response".to_string(),
-            Value::Object(runtime),
-        );
+        diagnostics.insert("kiro_runtime_response".to_string(), Value::Object(runtime));
         self.routing_diagnostics_json = Some(Value::Object(diagnostics).to_string());
     }
 
@@ -401,6 +400,9 @@ pub async fn send_upstream_request(
         request.headers(),
     );
     meta.record_upstream_start();
+    if let Some(lease) = &meta.session_lease {
+        lease.mark_sent(Instant::now());
+    }
     if let Some(rpm_reservation) = rpm_reservation {
         rpm_reservation.commit();
     }

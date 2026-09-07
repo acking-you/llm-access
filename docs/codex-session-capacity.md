@@ -1,0 +1,110 @@
+# Codex account session capacity
+
+Configure each account in **Codex accounts → account settings → 会话容量**.
+Existing accounts have `max_root_sessions: 0`, which leaves admission disabled.
+
+```http
+PATCH /admin/llm-gateway/accounts/example
+Content-Type: application/json
+
+{
+  "session_capacity": {
+    "max_root_sessions": 10,
+    "window_seconds": 600,
+    "subagent_fallback_enabled": true,
+    "max_children_per_root": 8,
+    "max_new_children_per_window": 32
+  }
+}
+```
+
+`session_capacity` replaces the complete policy object. The console submits
+all five fields. A zero root limit disables new admission; existing mapped
+conversations retain their identities while their bindings remain available.
+Account aliases share state by the same upstream identity used for RPM. Known
+aliases use the stricter enabled policy, including the longer rolling window.
+
+## Admission and continuation
+
+1. Try normal routes, respecting account affinity, health, concurrency, pacing,
+   RPM, and the root-session window. An existing root or a native child of it
+   consumes no additional root position.
+2. After normal capacity is exhausted, accounts that enabled subagent fallback
+   may attach a **new** conversation beneath an existing root belonging to the
+   same gateway key. Prefer the affinity account; within an account prefer roots
+   with fewer live mounts, then the least recently used root.
+3. The new conversation gets an independent, stable thread ID and independent
+   input/response history. Its root session and default prompt cache key are
+   shared with its host. Native descendants keep their immediate parent tree.
+   Internal review/compaction requests are not converted into ordinary children.
+4. If RPM or all permitted root/child capacities are exhausted, return a local
+   429 with `Retry-After`. Upstream cooldowns and retry policy still apply.
+
+IDs use a deterministic account/key namespace. Headers, flat client metadata,
+and serialized turn metadata use the same projection. The client's logical
+identity continues to own moderation, session rejection, and local affinity.
+Echoed protocol identifiers are restored without rewriting model text or
+server response IDs.
+
+An uncommitted reservation is released on cancellation or local preflight
+failure. Once an upstream attempt starts, its root remains in the exposure
+ledger even if that request fails. Child traffic refreshes the root's exposure
+window. Active requests and open mapped WebSockets pin their root positions;
+they are never evicted to admit a new root.
+
+For enabled pools, WebSocket admission happens on the first Responses frame,
+before opening the upstream connection. The resulting connection stays on
+the selected account/thread. Each frame reserves RPM separately. WebSocket
+`previous_response_id` requests use the account that actually emitted that
+response, rather than the last account used by the logical conversation.
+Within a connection the response must also belong to its admitted thread.
+Native HTTP retains the upstream contract: it rejects `previous_response_id`
+and expects full history. Both streamed and collected HTTP Responses record
+response ownership and restore echoed identity fields.
+Unknown continuation bindings return `session_continuation_unbound` (409);
+the client must supply full history. Existing continuation IDs are never
+silently cleared or sent to another account.
+
+Bindings are retained for up to 24 hours of inactivity; active leases are
+retained until released. Known response IDs expire 24 hours after observation.
+The exposure ledger also retains 24 hours so increasing a configured window does not forget recent
+starts. This state, like RPM, is process-local and resets on restart. It does
+not coordinate multiple independently running API processes. Enabling admission
+starts tracking new requests; it does not reconstruct previously untracked
+sessions from Usage. Clients in an enabled pool must provide a stable session
+identity; missing identity returns `session_identity_required` (400).
+
+## Observability
+
+Usage details show the selection sequence and final client/account identities:
+
+- `codex_session_events`: account skips, normal admissions, mounts, reuse, and
+  terminal capacity rejection (bounded to 64 steps).
+- `codex_session_capacity`: the final selected assignment and admission limits.
+- `codex_account_capacity`: account capacity at request start, including the
+  current RPM reservation, even when root admission is disabled.
+
+The account inventory and account editor poll a small runtime endpoint every
+five seconds while visible:
+
+```http
+POST /admin/llm-gateway/accounts/runtime
+Content-Type: application/json
+
+{"account_names":["example"]}
+```
+
+The admin-authenticated response contains RPM occupancy/limit/wait, account
+concurrency, pacing wait, account cooldown, root occupancy/reservations,
+mounted/native child counts, new mounts in the configured window, the effective
+policy, a snapshot timestamp, and the process instance ID/uptime. It reads the
+same in-memory state used for admission, without querying usage analytics.
+Load account inventory/details before polling; unknown names are omitted.
+The console keeps a visibly stale snapshot when refreshing fails.
+
+Subagent overflow follows the ordinary Codex `collab_spawn` / `thread_spawn`
+wire shape. Local integration tests verify routing, isolation, identity
+projection, and continuation behavior against HTTP and WebSocket mocks.
+Whether the upstream applies the same session accounting to gateway-created
+children as to native children requires observing real upstream traffic; this
+feature does not promise additional server-side quota.

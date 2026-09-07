@@ -294,6 +294,8 @@ pub(crate) struct CachedCodexAccountView {
     #[serde(default)]
     pub default_environment: Option<llm_access_core::store::CodexDefaultEnvironment>,
     #[serde(default)]
+    pub session_capacity: llm_access_core::store::CodexSessionCapacityConfig,
+    #[serde(default)]
     pub auto_reset_rate_limit_enabled: bool,
     #[serde(default = "default_codex_auto_reset_threshold")]
     pub auto_reset_rate_limit_threshold_percent: u64,

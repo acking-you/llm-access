@@ -1423,6 +1423,7 @@ fn usage_meta_for_retry_test() -> super::ProviderUsageMetadata {
         request_activity: None,
         activity_key_id: None,
         structured_review_context: None,
+        session_lease: None,
     }
 }
 
@@ -1472,7 +1473,10 @@ fn empty_route_store() -> Arc<dyn ProviderRouteStore> {
     Arc::new(EmptyProviderRouteStore)
 }
 
-fn codex_route_for_account(account_name: &str, access_token: &str) -> ProviderCodexRoute {
+pub(super) fn codex_route_for_account(
+    account_name: &str,
+    access_token: &str,
+) -> ProviderCodexRoute {
     ProviderCodexRoute {
         rpm_identity: account_name.to_string(),
         account_name: account_name.to_string(),
@@ -1483,6 +1487,7 @@ fn codex_route_for_account(account_name: &str, access_token: &str) -> ProviderCo
         map_gpt53_codex_to_spark: true,
         auth_refresh_enabled: true,
         default_environment: None,
+        session_capacity: Default::default(),
         moderation_enabled: true,
         codex_fast_enabled: true,
         codex_strict_session_rejection_enabled: false,
@@ -1499,6 +1504,496 @@ fn codex_route_for_account(account_name: &str, access_token: &str) -> ProviderCo
         cached_error_message: None,
         proxy: None,
     }
+}
+
+#[tokio::test]
+async fn codex_capacity_continuations_use_the_response_owner_after_account_switch() {
+    use super::{
+        codex_capacity::{CodexSessionCapacity, SessionInput},
+        codex_capacity_routing::{select_capacity_route, CapacityRoutingContext},
+    };
+    let limiter = Arc::new(RequestLimiter::default());
+    let rpm = super::RpmLimiter::default();
+    let cooldowns = Arc::new(CodexAccountCooldowns::default());
+    let sessions = Arc::new(CodexSessionCapacity::default());
+    let mut routes = vec![
+        codex_route_for_account("capacity-a", "token-a"),
+        codex_route_for_account("capacity-b", "token-b"),
+    ];
+    for route in &mut routes {
+        route.session_capacity.max_root_sessions = 1;
+    }
+    let mut input = SessionInput {
+        owner: "key".into(),
+        root: "conversation".into(),
+        thread: "conversation".into(),
+        parent: None,
+        continuation: false,
+        previous_response_id: None,
+        mountable: true,
+    };
+    for (index, route) in routes.iter().enumerate() {
+        let lease = sessions
+            .reserve(route, &input, false, Instant::now())
+            .expect("capacity integration fixture")
+            .expect("capacity integration fixture");
+        lease.mark_sent(Instant::now());
+        lease.remember_response(&json!({"type":"response.completed", "response":{"id":format!("resp-{index}"), "output":[]}}));
+    }
+    assert_eq!(sessions.bound_identity(&input).as_deref(), Some("capacity-b"));
+    input.continuation = true;
+    input.previous_response_id = Some("resp-0".into());
+    for failed in [HashSet::new(), HashSet::from(["capacity-a".to_string()])] {
+        let mut meta = usage_meta_for_retry_test();
+        let result = select_capacity_route(CapacityRoutingContext {
+            limiter: &limiter,
+            rpm: &rpm,
+            sessions: &sessions,
+            cooldowns: &cooldowns,
+            routes: &routes,
+            failed: &failed,
+            preferred: Some("capacity-b"),
+            session_counts: None,
+            selection: CodexRouteSelectionContext {
+                endpoint: "/v1/responses",
+                limit_ids_by_account: &HashMap::new(),
+                requested_model: None,
+            },
+            input: Some(&input),
+            meta: &mut meta,
+        })
+        .await;
+        if failed.is_empty() {
+            assert_eq!(result.expect("capacity integration fixture").0.account_name, "capacity-a");
+        } else {
+            assert_eq!(
+                result.err().expect("capacity must reject").status(),
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+    }
+    input.previous_response_id = Some("unknown-response".into());
+    let mut meta = usage_meta_for_retry_test();
+    let result = select_capacity_route(CapacityRoutingContext {
+        limiter: &limiter,
+        rpm: &rpm,
+        sessions: &sessions,
+        cooldowns: &cooldowns,
+        routes: &routes,
+        failed: &HashSet::new(),
+        preferred: None,
+        session_counts: None,
+        selection: CodexRouteSelectionContext {
+            endpoint: "/v1/responses",
+            limit_ids_by_account: &HashMap::new(),
+            requested_model: None,
+        },
+        input: Some(&input),
+        meta: &mut meta,
+    })
+    .await;
+    assert_eq!(result.err().expect("capacity must reject").status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn codex_capacity_http_records_streamed_and_collected_response_owners() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream env lock");
+    let captured = Arc::new(CapturedCodexUpstream::default());
+    let upstream_base = spawn_codex_test_upstream(
+        captured.clone(),
+        post(
+            |State(captured): State<Arc<CapturedCodexUpstream>>,
+             headers: HeaderMap,
+             request: Request<Body>| async move {
+                let response = fake_codex_responses_with_content_type(
+                    captured,
+                    headers,
+                    request,
+                    "text/event-stream",
+                )
+                .await;
+                let bytes = to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("SSE fixture");
+                // An omitted event field is valid SSE; Responses type remains in data.
+                let body = String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .filter(|line| !line.starts_with("event:"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n";
+                ([(header::CONTENT_TYPE, "text/event-stream")], body)
+            },
+        ),
+    )
+    .await;
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream_base);
+    let mut route = codex_route_for_account("capacity-continuation", "token");
+    route.session_capacity.max_root_sessions = 2;
+    let state = super::ProviderState::new(
+        Arc::new(RecordingControlStore::default()),
+        Arc::new(StaticMultiCodexRouteStore {
+            codex_routes: vec![route],
+            kiro_route: static_kiro_route(),
+        }),
+    );
+    for stream in [true, false] {
+        for continuation in [false, true] {
+            let mut body = json!({"model":"gpt-5.5", "input":[{"role":"user", "content":"hello"}], "stream":stream});
+            if continuation {
+                body["previous_response_id"] = json!("resp_1");
+            }
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(header::AUTHORIZATION, "Bearer codex-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("session-id", if stream { "streamed" } else { "collected" })
+                .body(Body::from(body.to_string()))
+                .expect("continuation request");
+            let response = super::provider_entry(state.clone(), request).await;
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("continuation response");
+            assert_eq!(
+                status,
+                if continuation { StatusCode::BAD_REQUEST } else { StatusCode::OK },
+                "{}",
+                String::from_utf8_lossy(&body)
+            );
+            let session = if stream { "streamed" } else { "collected" };
+            let input = super::codex_capacity::SessionInput {
+                owner: "key-usage".into(),
+                root: session.into(),
+                thread: session.into(),
+                parent: None,
+                continuation: true,
+                previous_response_id: Some("resp_1".into()),
+                mountable: true,
+            };
+            assert_eq!(
+                state
+                    .codex_session_capacity
+                    .continuation_identity(&input)
+                    .as_deref(),
+                Some("capacity-continuation")
+            );
+        }
+    }
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+    let requests = captured.requests.lock().expect("captured requests");
+    assert_eq!(requests.len(), 2);
+    assert!(requests
+        .iter()
+        .all(|request| request.body.get("previous_response_id").is_none()));
+}
+
+#[tokio::test]
+async fn codex_capacity_http_switches_accounts_before_mounting_and_records_usage() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("codex upstream env lock");
+    let captured = Arc::new(CapturedCodexUpstream::default());
+    let upstream_base =
+        spawn_codex_test_upstream(captured.clone(), post(fake_codex_responses)).await;
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream_base);
+    let mut routes = vec![
+        codex_route_for_account("capacity-a", "token-a"),
+        codex_route_for_account("capacity-b", "token-b"),
+    ];
+    for route in &mut routes {
+        route.session_capacity = llm_access_core::store::CodexSessionCapacityConfig {
+            max_root_sessions: 1,
+            subagent_fallback_enabled: true,
+            max_children_per_root: 1,
+            max_new_children_per_window: 1,
+            ..Default::default()
+        };
+    }
+    let store = Arc::new(RecordingControlStore::default());
+    let state = super::ProviderState::new(
+        store.clone(),
+        Arc::new(StaticMultiCodexRouteStore {
+            codex_routes: routes,
+            kiro_route: static_kiro_route(),
+        }),
+    );
+    for session in ["root-a", "root-b", "overflow-a", "overflow-a", "overflow-b"] {
+        let response =
+            super::provider_entry(state.clone(), codex_limit_test_request("gpt-5.5", session))
+                .await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("capacity integration fixture");
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    }
+    let rejected =
+        super::provider_entry(state.clone(), codex_limit_test_request("gpt-5.5", "no-room")).await;
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(rejected.headers().contains_key("retry-after"));
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+    let requests = captured
+        .requests
+        .lock()
+        .expect("capacity integration fixture");
+    assert_eq!(requests.len(), 5);
+    assert_ne!(requests[0].authorization, requests[1].authorization);
+    assert_eq!(requests[0].session_id, requests[2].session_id);
+    assert_eq!(requests[2].session_id, requests[3].session_id);
+    assert_ne!(requests[0].x_client_request_id, requests[2].x_client_request_id);
+    assert_eq!(requests[2].x_client_request_id, requests[3].x_client_request_id);
+    assert_eq!(requests[2].body["client_metadata"]["x-openai-subagent"], "collab_spawn");
+    assert_eq!(
+        requests[2].body["client_metadata"]["session_id"].as_str(),
+        requests[0].session_id.as_deref()
+    );
+    assert_ne!(requests[0].session_id.as_deref(), Some("root-a"));
+    drop(requests);
+    wait_for_usage_event_count(store.as_ref(), 6).await;
+    let events = store
+        .usage_events
+        .lock()
+        .expect("capacity integration fixture");
+    assert_eq!(events.len(), 6);
+    assert!(events.iter().any(|event| {
+        event
+            .routing_diagnostics_json
+            .as_deref()
+            .is_some_and(|raw| raw.contains("subagent_fallback"))
+    }));
+    assert!(events.iter().any(|event| {
+        event.status_code == 429
+            && event
+                .routing_diagnostics_json
+                .as_deref()
+                .is_some_and(|raw| raw.contains("session_new_children_limit"))
+    }));
+    drop(events);
+    let runtime = state.codex_accounts_runtime(&["capacity-a".into(), "capacity-b".into()]);
+    let rows = runtime["accounts"]
+        .as_array()
+        .expect("capacity integration fixture");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["rpm"]["observed"]
+                .as_u64()
+                .expect("capacity integration fixture"))
+            .sum::<u64>(),
+        5
+    );
+    assert!(rows
+        .iter()
+        .all(|row| row["sessions"]["roots_used"] == 1 && row["concurrency"]["in_flight"] == 0));
+}
+
+#[tokio::test]
+async fn codex_capacity_websocket_defers_handshake_and_pins_child_continuations() {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    use futures_util::{SinkExt, StreamExt};
+    use tungstenite::client::IntoClientRequest;
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("codex upstream env lock");
+    let captured = Arc::new(Mutex::new(Vec::<(HeaderMap, serde_json::Value)>::new()));
+    let capture = captured.clone();
+    let upstream = Router::new().route("/v1/responses", axum::routing::get(move |ws: WebSocketUpgrade, headers: HeaderMap| {
+        let capture = capture.clone(); async move { ws.on_upgrade(move |mut socket| async move {
+            while let Some(Ok(Message::Text(text))) = socket.recv().await {
+                let body: serde_json::Value = serde_json::from_str(&text).expect("capacity integration fixture");
+                capture.lock().expect("capacity integration fixture").push((headers.clone(), body.clone()));
+                let response_id = format!("resp-{}", headers.get("thread-id").expect("capacity integration fixture").to_str().expect("capacity integration fixture"));
+                let event = json!({"type":"response.completed", "response":{"id":response_id,"status":"completed","model":"gpt-5.5","output":[],"prompt_cache_key":body["prompt_cache_key"],"client_metadata":body["client_metadata"],"usage":{"input_tokens":10,"output_tokens":1,"total_tokens":11}}});
+                if socket.send(Message::Text(event.to_string().into())).await.is_err() { break; }
+            }
+        }) }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("capacity integration fixture");
+    let upstream_addr = listener.local_addr().expect("capacity integration fixture");
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, upstream)
+            .await
+            .expect("capacity integration fixture");
+    });
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", format!("http://{upstream_addr}"));
+    let mut route = codex_route_for_account("ws-capacity", "token");
+    route.session_capacity = llm_access_core::store::CodexSessionCapacityConfig {
+        max_root_sessions: 1,
+        subagent_fallback_enabled: true,
+        max_children_per_root: 1,
+        max_new_children_per_window: 1,
+        ..Default::default()
+    };
+    let store = Arc::new(RecordingControlStore::default());
+    let state = super::ProviderState::new(
+        store.clone(),
+        Arc::new(StaticMultiCodexRouteStore {
+            codex_routes: vec![route],
+            kiro_route: static_kiro_route(),
+        }),
+    );
+    let gateway = Router::new()
+        .route(
+            "/v1/responses",
+            axum::routing::get(
+                |State(state): State<super::ProviderState>,
+                 ws: WebSocketUpgrade,
+                 headers: HeaderMap,
+                 uri: axum::http::Uri| async move {
+                    super::codex_websocket::codex_websocket_entry(state, ws, headers, uri).await
+                },
+            ),
+        )
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("capacity integration fixture");
+    let gateway_addr = listener.local_addr().expect("capacity integration fixture");
+    let gateway_task = tokio::spawn(async move {
+        axum::serve(listener, gateway)
+            .await
+            .expect("capacity integration fixture");
+    });
+    let connect = |session: &str| {
+        let mut request = format!("ws://{gateway_addr}/v1/responses")
+            .into_client_request()
+            .expect("capacity integration fixture");
+        request.headers_mut().insert(
+            "authorization",
+            "Bearer codex-secret"
+                .parse()
+                .expect("capacity integration fixture"),
+        );
+        request
+            .headers_mut()
+            .insert("session-id", session.parse().expect("capacity integration fixture"));
+        request
+            .headers_mut()
+            .insert("thread-id", session.parse().expect("capacity integration fixture"));
+        tokio_tungstenite::connect_async(request)
+    };
+    let frame = |session: &str| json!({"type":"response.create","model":"gpt-5.5","input":[{"role":"user","content":"independent"}],"prompt_cache_key":session,"client_metadata":{"session_id":session,"thread_id":session}});
+    let (mut root, _) = connect("ws-root")
+        .await
+        .expect("capacity integration fixture");
+    assert!(
+        !state
+            .request_limiter
+            .scopes
+            .lock()
+            .expect("limiter scopes")
+            .contains_key("account:codex:ws-capacity"),
+        "no account concurrency or pacing before the first frame"
+    );
+    assert!(
+        captured
+            .lock()
+            .expect("capacity integration fixture")
+            .is_empty(),
+        "no upstream request before identity admission"
+    );
+    root.send(tungstenite::Message::Text(frame("ws-root").to_string().into()))
+        .await
+        .expect("capacity integration fixture");
+    let root_reply = tokio::time::timeout(Duration::from_secs(5), root.next())
+        .await
+        .expect("capacity integration fixture")
+        .expect("capacity integration fixture")
+        .expect("capacity integration fixture");
+    let root_reply: serde_json::Value =
+        serde_json::from_str(root_reply.to_text().expect("capacity integration fixture"))
+            .expect("capacity integration fixture");
+    assert_eq!(root_reply["type"], "response.completed");
+    let (mut child, _) = connect("ws-independent")
+        .await
+        .expect("capacity integration fixture");
+    child
+        .send(tungstenite::Message::Text(frame("ws-independent").to_string().into()))
+        .await
+        .expect("capacity integration fixture");
+    let reply = tokio::time::timeout(Duration::from_secs(5), child.next())
+        .await
+        .expect("capacity integration fixture")
+        .expect("capacity integration fixture")
+        .expect("capacity integration fixture");
+    let reply: serde_json::Value =
+        serde_json::from_str(reply.to_text().expect("capacity integration fixture"))
+            .expect("capacity integration fixture");
+    assert_eq!(reply["response"]["prompt_cache_key"], "ws-independent");
+    assert_eq!(reply["response"]["client_metadata"]["thread_id"], "ws-independent");
+    let mut next = frame("ws-independent");
+    next["previous_response_id"] = reply["response"]["id"].clone();
+    child
+        .send(tungstenite::Message::Text(next.to_string().into()))
+        .await
+        .expect("capacity integration fixture");
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.next())
+        .await
+        .expect("capacity integration fixture")
+        .expect("capacity integration fixture")
+        .expect("capacity integration fixture");
+    let mut foreign_response = frame("ws-independent");
+    foreign_response["previous_response_id"] = root_reply["response"]["id"].clone();
+    child
+        .send(tungstenite::Message::Text(foreign_response.to_string().into()))
+        .await
+        .expect("foreign response frame");
+    let rejected_continuation = tokio::time::timeout(Duration::from_secs(5), child.next())
+        .await
+        .expect("local rejection")
+        .expect("error frame")
+        .expect("valid websocket frame");
+    let rejected_continuation: serde_json::Value =
+        serde_json::from_str(rejected_continuation.to_text().expect("error text"))
+            .expect("error JSON");
+    assert_eq!(rejected_continuation["status"], 409);
+    assert_eq!(rejected_continuation["error"]["code"], "session_continuation_unbound");
+    let (mut rejected, _) = connect("ws-no-room")
+        .await
+        .expect("capacity integration fixture");
+    rejected
+        .send(tungstenite::Message::Text(frame("ws-no-room").to_string().into()))
+        .await
+        .expect("capacity integration fixture");
+    let error = tokio::time::timeout(Duration::from_secs(5), rejected.next())
+        .await
+        .expect("capacity integration fixture")
+        .expect("capacity integration fixture")
+        .expect("capacity integration fixture");
+    assert!(error
+        .to_text()
+        .expect("capacity integration fixture")
+        .contains("session_new_children_limit"));
+    let error: serde_json::Value =
+        serde_json::from_str(error.to_text().expect("error frame")).expect("error JSON");
+    assert_eq!(error["status"], 429);
+    assert_eq!(error["error"]["type"], "rate_limit_error");
+    assert!(error["headers"]["retry-after"].as_str().is_some());
+    let requests = captured.lock().expect("capacity integration fixture");
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].0["session-id"], requests[1].0["session-id"]);
+    assert_ne!(requests[0].0["thread-id"], requests[1].0["thread-id"]);
+    assert_eq!(requests[1].0["thread-id"], requests[2].0["thread-id"]);
+    assert_eq!(requests[1].0["x-openai-subagent"], "collab_spawn");
+    assert_eq!(requests[2].1["previous_response_id"], reply["response"]["id"]);
+    assert_ne!(requests[2].1["previous_response_id"], root_reply["response"]["id"]);
+    drop(requests);
+    let runtime = state.codex_accounts_runtime(&["ws-capacity".into()]);
+    assert_eq!(runtime["accounts"][0]["rpm"]["observed"], 3);
+    assert_eq!(runtime["accounts"][0]["sessions"]["roots_used"], 1);
+    let _ = root.close(None).await;
+    let _ = child.close(None).await;
+    let _ = rejected.close(None).await;
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+    upstream_task.abort();
+    gateway_task.abort();
+    wait_for_usage_event_count(store.as_ref(), 5).await;
 }
 
 fn two_codex_route_store() -> Arc<dyn ProviderRouteStore> {
@@ -13734,6 +14229,7 @@ async fn kiro_generate_uses_fixed_social_profile_arn_when_route_is_missing_it() 
                 map_gpt53_codex_to_spark: true,
                 auth_refresh_enabled: true,
                 default_environment: None,
+                session_capacity: Default::default(),
                 moderation_enabled: true,
                 codex_fast_enabled: true,
                 codex_strict_session_rejection_enabled: false,
@@ -13811,6 +14307,7 @@ async fn kiro_generate_headers_include_runtime_middleware_for_external_idp_inter
                 map_gpt53_codex_to_spark: true,
                 auth_refresh_enabled: true,
                 default_environment: None,
+                session_capacity: Default::default(),
                 moderation_enabled: true,
                 codex_fast_enabled: true,
                 codex_strict_session_rejection_enabled: false,
@@ -15639,6 +16136,7 @@ async fn kiro_dispatch_applies_key_model_mapping_before_upstream_conversion() {
                 map_gpt53_codex_to_spark: true,
                 auth_refresh_enabled: true,
                 default_environment: None,
+                session_capacity: Default::default(),
                 moderation_enabled: true,
                 codex_fast_enabled: true,
                 codex_strict_session_rejection_enabled: false,
@@ -18706,6 +19204,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         request_activity: None,
         activity_key_id: None,
         structured_review_context: None,
+        session_lease: None,
     };
 
     let route = static_kiro_route();
@@ -18801,6 +19300,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         request_activity: None,
         activity_key_id: None,
         structured_review_context: None,
+        session_lease: None,
     };
 
     let route = static_kiro_route();
@@ -18905,6 +19405,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         request_activity: None,
         activity_key_id: None,
         structured_review_context: None,
+        session_lease: None,
     };
 
     super::record_kiro_usage(super::KiroUsageRecord {
@@ -18978,6 +19479,7 @@ fn provider_usage_metadata_tracks_stream_outcome_fields() {
         request_activity: None,
         activity_key_id: None,
         structured_review_context: None,
+        session_lease: None,
     };
 
     meta.observe_stream_write(12, Some("message_start"));

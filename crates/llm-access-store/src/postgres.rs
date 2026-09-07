@@ -552,6 +552,7 @@ struct CodexAdminAccountListRow {
     auto_reset_rate_limit_enabled: bool,
     auto_reset_rate_limit_threshold_percent: i64,
     default_environment: Option<llm_access_core::store::CodexDefaultEnvironment>,
+    session_capacity: llm_access_core::store::CodexSessionCapacityConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -597,6 +598,7 @@ struct CodexAccountSettings {
     map_gpt53_codex_to_spark: bool,
     auth_refresh_enabled: bool,
     default_environment: Option<llm_access_core::store::CodexDefaultEnvironment>,
+    session_capacity: llm_access_core::store::CodexSessionCapacityConfig,
     auto_reset_rate_limit_enabled: bool,
     auto_reset_rate_limit_threshold_percent: u64,
     route_weight_tier: Option<String>,
@@ -615,6 +617,7 @@ impl Default for CodexAccountSettings {
             map_gpt53_codex_to_spark: false,
             auth_refresh_enabled: true,
             default_environment: None,
+            session_capacity: Default::default(),
             auto_reset_rate_limit_enabled: false,
             auto_reset_rate_limit_threshold_percent:
                 llm_access_core::store::DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
@@ -979,6 +982,7 @@ impl ControlStore for PostgresControlRepository {
 #[cfg(test)]
 mod tests {
     mod astra_pricing_tests;
+    mod session_capacity_tests;
     use std::{collections::HashSet, sync::OnceLock};
 
     use anyhow::Context;

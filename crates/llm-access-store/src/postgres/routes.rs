@@ -285,6 +285,7 @@ impl ProviderRouteStore for PostgresControlRepository {
                 map_gpt53_codex_to_spark: view.map_gpt53_codex_to_spark,
                 auth_refresh_enabled: view.auth_refresh_enabled,
                 default_environment: view.default_environment,
+                session_capacity: view.session_capacity,
                 moderation_enabled: snapshot.moderation_enabled,
                 codex_fast_enabled: snapshot.codex_fast_enabled,
                 codex_strict_session_rejection_enabled: snapshot
@@ -390,6 +391,7 @@ impl ProviderRouteStore for PostgresControlRepository {
             map_gpt53_codex_to_spark: view.map_gpt53_codex_to_spark,
             auth_refresh_enabled: view.auth_refresh_enabled,
             default_environment: view.default_environment,
+            session_capacity: view.session_capacity,
             moderation_enabled: true,
             codex_fast_enabled: true,
             codex_strict_session_rejection_enabled: false,

@@ -5,6 +5,9 @@ mod anthropic_upstream_dispatch;
 mod anthropic_upstream_payload;
 mod client;
 mod codex_auth;
+mod codex_capacity;
+mod codex_capacity_routing;
+mod codex_capacity_runtime;
 mod codex_content_review;
 mod codex_dispatch;
 mod codex_environment;
@@ -230,6 +233,7 @@ struct ProviderUsageMetadata {
     request_activity: Option<Arc<RequestActivityTracker>>,
     activity_key_id: Option<String>,
     structured_review_context: Option<StructuredReviewContext>,
+    session_lease: Option<Arc<codex_capacity::SessionLease>>,
 }
 
 #[derive(Debug, Clone)]
@@ -296,6 +300,7 @@ pub struct ProviderState {
     kiro_cache_simulator: Arc<KiroCacheSimulator>,
     request_limiter: Arc<RequestLimiter>,
     rpm_limiter: Arc<RpmLimiter>,
+    codex_session_capacity: Arc<codex_capacity::CodexSessionCapacity>,
     codex_account_cooldowns: Arc<CodexAccountCooldowns>,
     anthropic_channel_cooldowns: Arc<AnthropicChannelCooldowns>,
     codex_session_affinity: Arc<CodexSessionAffinity>,
@@ -321,6 +326,7 @@ pub struct ProviderDispatchDeps {
     kiro_cache_simulator: Arc<KiroCacheSimulator>,
     request_limiter: Arc<RequestLimiter>,
     rpm_limiter: Arc<RpmLimiter>,
+    codex_session_capacity: Arc<codex_capacity::CodexSessionCapacity>,
     codex_account_cooldowns: Arc<CodexAccountCooldowns>,
     anthropic_channel_cooldowns: Arc<AnthropicChannelCooldowns>,
     codex_session_affinity: Arc<CodexSessionAffinity>,

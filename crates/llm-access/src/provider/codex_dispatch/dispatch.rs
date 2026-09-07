@@ -56,9 +56,8 @@ use super::{
             ModerationFallbackInput, ModerationFallbackResponseAdapter,
         },
         route_selection::{
-            hydrate_codex_route_for_dispatch, select_codex_route_with_account_permit,
-            select_codex_same_account_retry_with_permit, CodexRouteSelectionContext,
-            CodexRouteSelectionDiagnostics,
+            hydrate_codex_route_for_dispatch, select_codex_same_account_retry_with_permit,
+            CodexRouteSelectionContext, CodexRouteSelectionDiagnostics,
         },
         usage_meta::{
             capture_client_request_body_json, capture_codex_account_installation_id,
@@ -104,6 +103,7 @@ pub async fn dispatch_codex_proxy(
         admin_config_store,
         request_limiter,
         rpm_limiter,
+        codex_session_capacity,
         codex_account_cooldowns,
         codex_session_affinity,
         codex_session_rejection,
@@ -656,6 +656,11 @@ pub async fn dispatch_codex_proxy(
             return response;
         },
     };
+    let capacity_input = super::super::codex_capacity_routing::session_input(
+        &key.key_id,
+        &prepared,
+        &request_headers,
+    );
     let account_attempt_limit = runtime_config.account_attempt_limit;
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
@@ -675,17 +680,23 @@ pub async fn dispatch_codex_proxy(
             )
             .await
         } else {
-            select_codex_route_with_account_permit(
-                &request_limiter,
-                &codex_account_cooldowns,
-                &routes,
-                &failed_accounts,
-                preferred_account_name.as_deref(),
-                session_counts.as_ref(),
-                CodexRouteSelectionContext {
-                    endpoint: &gateway_path,
-                    limit_ids_by_account: &limit_ids_by_account,
-                    requested_model: prepared.model.as_deref(),
+            super::super::codex_capacity_routing::select_capacity_route(
+                super::super::codex_capacity_routing::CapacityRoutingContext {
+                    limiter: &request_limiter,
+                    rpm: &rpm_limiter,
+                    sessions: &codex_session_capacity,
+                    cooldowns: &codex_account_cooldowns,
+                    routes: &routes,
+                    failed: &failed_accounts,
+                    preferred: preferred_account_name.as_deref(),
+                    session_counts: session_counts.as_ref(),
+                    selection: CodexRouteSelectionContext {
+                        endpoint: &gateway_path,
+                        limit_ids_by_account: &limit_ids_by_account,
+                        requested_model: prepared.model.as_deref(),
+                    },
+                    input: capacity_input.as_ref(),
+                    meta: &mut usage_meta,
                 },
             )
             .await
@@ -693,6 +704,23 @@ pub async fn dispatch_codex_proxy(
         let (route, account_permit, selection_diagnostics) = match selection {
             Ok(value) => value,
             Err(response) => {
+                if response
+                    .extensions()
+                    .get::<super::super::codex_capacity::CapacityRejection>()
+                    .is_some()
+                {
+                    record_codex_terminal_failure_usage(
+                        control_store.as_ref(),
+                        &key,
+                        &prepared,
+                        &gateway_path,
+                        &body,
+                        response.status(),
+                        &mut usage_meta,
+                    )
+                    .await;
+                    return response;
+                }
                 let diagnostics = response
                     .extensions()
                     .get::<CodexRouteSelectionDiagnostics>()
@@ -834,6 +862,29 @@ pub async fn dispatch_codex_proxy(
             .await;
         }
         capture_codex_account_installation_id(&mut usage_meta, &route.installation_id);
+        if let Some(lease) = &usage_meta.session_lease {
+            if let Err(error) = llm_access_codex::request::apply_account_session_identity(
+                &mut prepared,
+                &request_headers,
+                &lease.assignment,
+                &route.rpm_identity,
+                &key.key_id,
+            ) {
+                return record_codex_route_preflight_rejection(
+                    CodexRoutePreflightRejection {
+                        control_store: control_store.as_ref(),
+                        key: &key,
+                        endpoint: &gateway_path,
+                        client_body: &body,
+                        prepared: &prepared,
+                        status: error.status,
+                        message: &error.message,
+                    },
+                    &mut usage_meta,
+                )
+                .await;
+            }
+        }
         // Apply the environment last among request-body rewrites so its size
         // and context-window checks cover the final upstream payload.
         if let Err(err) = apply_route_default_environment(
@@ -1571,6 +1622,7 @@ async fn send_codex_attempt(
     let reservation = rpm_limiter
         .try_reserve(&rpm_scope, route.account_request_rpm_limit, Instant::now())
         .map_err(CodexRequestSendError::Rpm)?;
+    super::super::codex_capacity_routing::capture_account_capacity(usage_meta, route, rpm_limiter);
     let request = add_codex_upstream_headers(
         client.request(method.clone(), upstream_url),
         request_headers,
@@ -2041,6 +2093,8 @@ mod moderation_fallback_tests {
             resolved_session_id: None,
             resolved_session_source: None,
             upstream_session_id: None,
+            upstream_identity_headers: None,
+            account_identity_restore_map: Default::default(),
             forked_from_thread_id: None,
             affinity_thread_id: None,
             affinity_parent_thread_id: None,

@@ -124,6 +124,11 @@ pub struct PreparedGatewayRequest {
     /// Session identity sent to the Codex upstream. CPA gives an explicit
     /// `prompt_cache_key` precedence over client session headers here.
     pub upstream_session_id: Option<String>,
+    /// Final account identity header projection, applied after client
+    /// compatibility headers.
+    pub upstream_identity_headers: Option<http::HeaderMap>,
+    /// Exact echoed identity values to restore for the caller.
+    pub account_identity_restore_map: BTreeMap<String, String>,
     /// Parent thread named by official Codex fork metadata, used only for
     /// inheriting account affinity into the new child thread.
     pub forked_from_thread_id: Option<String>,

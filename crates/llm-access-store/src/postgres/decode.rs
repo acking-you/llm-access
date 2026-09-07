@@ -443,6 +443,8 @@ pub fn decode_codex_admin_account_list_row(row: PgRow) -> anyhow::Result<CodexAd
         auto_reset_rate_limit_enabled: row.get(24),
         auto_reset_rate_limit_threshold_percent: row.get(25),
         default_environment,
+        session_capacity: serde_json::from_str(&row.get::<_, String>(27))
+            .context("decode Codex session capacity")?,
     })
 }
 
@@ -620,5 +622,9 @@ pub fn decode_codex_account_settings(value: &str) -> anyhow::Result<CodexAccount
             .map_err(anyhow::Error::msg)
             .context("validate codex default environment")?;
     }
+    settings
+        .session_capacity
+        .validate()
+        .map_err(anyhow::Error::msg)?;
     Ok(settings)
 }

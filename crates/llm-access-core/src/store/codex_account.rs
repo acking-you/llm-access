@@ -222,6 +222,9 @@ pub struct AdminCodexAccount {
     /// Account-owned fallback environment for requests without native context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_environment: Option<CodexDefaultEnvironment>,
+    /// Per-account root-session admission and bounded subagent overflow.
+    #[serde(default)]
+    pub session_capacity: super::CodexSessionCapacityConfig,
     /// Per-account request concurrency cap.
     pub request_max_concurrency: Option<u64>,
     /// Per-account request pacing interval.
@@ -493,6 +496,8 @@ pub struct AdminCodexAccountPatch {
     pub request_min_start_interval_ms: Option<Option<u64>>,
     /// New rolling request starts per minute for this upstream account.
     pub request_rpm_limit: Option<u64>,
+    /// Replacement session admission policy.
+    pub session_capacity: Option<super::CodexSessionCapacityConfig>,
     /// New Codex image generation/edit account toggle.
     pub codex_image_generation_enabled: Option<bool>,
     /// New per-account Codex image generation/edit concurrency cap.
@@ -663,6 +668,7 @@ mod tests {
             map_gpt53_codex_to_spark: false,
             auto_refresh_enabled: true,
             default_environment: None,
+            session_capacity: Default::default(),
             request_max_concurrency: None,
             request_rpm_limit: super::default_codex_account_rpm_limit(),
             request_min_start_interval_ms: None,

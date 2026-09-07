@@ -1,3 +1,4 @@
+import { CodexSessionUsage } from "../codex-capacity";
 import { Activity, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Filter, LoaderCircle, RotateCcw, X } from "lucide-react";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -843,6 +844,10 @@ function streamPresentation(row: JsonObject): StreamPresentation {
 function diagnosticBadges(row: JsonObject): UsageBadge[] {
   const diagnostics = parseJsonObject(row.routing_diagnostics_json);
   const badges: UsageBadge[] = [];
+  const capacity = asObject(diagnostics.codex_session_capacity);
+  const assignment = asObject(capacity.assignment);
+  if (boolValue(assignment.synthetic_subagent)) badges.push({ label: "子线程挂载", tone: "warning", title: `${text(capacity.account)} · ${text(assignment.session_id)} → ${text(assignment.thread_id)}` });
+  else if (text(capacity.decision, "") === "new_root") badges.push({ label: "新根会话", tone: "info" });
   const moderation = moderationFallback(row);
   if (moderation) badges.push({
     label: moderation.label,
@@ -1453,6 +1458,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
 
       {fallback ? <UsageFallbackDetail fallback={fallback} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : null}
 
+      <CodexSessionUsage diagnostics={diagnostics} />
       <DetailSection title="请求概览">
         <KeyValueGrid items={[
           { label: "Event ID", value: text(detail.id) },

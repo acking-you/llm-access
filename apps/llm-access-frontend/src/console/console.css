@@ -3411,3 +3411,8 @@ html.console-sidebar-collapsed {
     animation: none !important;
   }
 }
+
+.console-capacity-cell { display: grid; gap: 0.2rem; font-size: 0.75rem; white-space: nowrap; }
+.console-capacity-timeline { padding-left: 1.4rem; display: grid; gap: 0.75rem; }
+.console-capacity-timeline li > span { margin-left: 0.7rem; font-size: 0.8rem; }
+.console-capacity-stale { color: var(--warning, #b7791f); font-size: 0.8rem; }

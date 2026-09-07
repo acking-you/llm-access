@@ -316,6 +316,9 @@ pub(crate) async fn list_llm_gateway_accounts(
         Ok(page) => page,
         Err(_) => return internal_error("Failed to list llm gateway accounts").into_response(),
     };
+    state
+        .provider_state
+        .register_codex_account_runtime(&page.accounts);
     Json(AdminAccountsResponse {
         accounts: apply_cached_codex_status_to_admin_accounts(page.accounts, status),
         summary: page.summary,
@@ -594,6 +597,9 @@ pub(crate) async fn patch_llm_gateway_account(
                     );
                 }
             }
+            state
+                .provider_state
+                .register_codex_account_runtime(std::slice::from_ref(&account));
             Json(account).into_response()
         },
         Ok(None) => not_found("LLM gateway account not found").into_response(),
@@ -618,7 +624,12 @@ pub(crate) async fn get_llm_gateway_account(
         .get_admin_codex_account(&name)
         .await
     {
-        Ok(Some(account)) => Json(account).into_response(),
+        Ok(Some(account)) => {
+            state
+                .provider_state
+                .register_codex_account_runtime(std::slice::from_ref(&account));
+            Json(account).into_response()
+        },
         Ok(None) => not_found("LLM gateway account not found").into_response(),
         Err(_) => internal_error("Failed to load llm gateway account").into_response(),
     }
@@ -1007,6 +1018,7 @@ pub(crate) fn codex_validation_route(
         map_gpt53_codex_to_spark: false,
         auth_refresh_enabled: true,
         default_environment: None,
+        session_capacity: Default::default(),
         moderation_enabled: true,
         codex_fast_enabled: true,
         codex_strict_session_rejection_enabled: false,
@@ -1348,6 +1360,9 @@ pub(crate) fn normalize_account_patch(
     } else {
         request.request_min_start_interval_ms.map(Some)
     };
+    if let Some(policy) = request.session_capacity {
+        policy.validate().map_err(|message| bad_request(&message))?;
+    }
     if let Some(value) = request.request_rpm_limit {
         validate_rpm_limit("request_rpm_limit", value)?;
     }
@@ -1388,6 +1403,7 @@ pub(crate) fn normalize_account_patch(
         request_max_concurrency,
         request_min_start_interval_ms,
         request_rpm_limit: request.request_rpm_limit,
+        session_capacity: request.session_capacity,
         codex_image_generation_enabled: request.codex_image_generation_enabled,
         codex_image_generation_max_concurrency: request.codex_image_generation_max_concurrency,
         updated_at_ms: now_ms(),
@@ -1464,11 +1480,16 @@ pub(crate) async fn delete_llm_gateway_account(
         .delete_admin_codex_account(&name)
         .await
     {
-        Ok(Some(account)) => Json(DeleteResponse {
-            deleted: true,
-            id: account.name,
-        })
-        .into_response(),
+        Ok(Some(account)) => {
+            state
+                .provider_state
+                .forget_codex_account_runtime(&account.name);
+            Json(DeleteResponse {
+                deleted: true,
+                id: account.name,
+            })
+            .into_response()
+        },
         Ok(None) => not_found("LLM gateway account not found").into_response(),
         Err(_) => internal_error("Failed to delete llm gateway account").into_response(),
     }
@@ -1942,4 +1963,30 @@ pub(crate) struct NormalizedCodexBatchImportJobItem {
     pub(crate) requested_account_id: Option<String>,
     pub(crate) raw_auth_json: String,
     pub(crate) auth: NormalizedCodexAuth,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct CodexAccountRuntimeRequest {
+    account_names: Vec<String>,
+}
+
+pub(crate) async fn codex_accounts_runtime(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(request): Json<CodexAccountRuntimeRequest>,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    if request.account_names.len() > 200
+        || request.account_names.iter().any(|name| name.len() > 256)
+    {
+        return bad_request("account_names must contain at most 200 account names").into_response();
+    }
+    Json(
+        state
+            .provider_state
+            .codex_accounts_runtime(&request.account_names),
+    )
+    .into_response()
 }
