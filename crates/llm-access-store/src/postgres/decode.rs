@@ -152,6 +152,9 @@ fn decode_key_bundle(row: &PgRow) -> anyhow::Result<KeyBundle> {
             codex_full_request_logging_enabled: row
                 .get_optional_bool("codex_full_request_logging_enabled")
                 .unwrap_or(false),
+            codex_account_rpm_exempt: row
+                .get_optional_bool("codex_account_rpm_exempt")
+                .unwrap_or(false),
             codex_strict_session_rejection_enabled: row.get::<_, Option<bool>>(19).unwrap_or(false),
             codex_image_generation_enabled: row.get::<_, Option<bool>>(20).unwrap_or(true),
             codex_image_direct_generation_enabled: row.get::<_, Option<bool>>(21).unwrap_or(false),
@@ -252,6 +255,7 @@ pub fn admin_key_from_bundle(bundle: &KeyBundle) -> AdminKey {
         codex_fast_enabled: bundle.route.codex_fast_enabled,
         codex_responses_lite_enabled: bundle.route.codex_responses_lite_enabled,
         codex_full_request_logging_enabled: bundle.route.codex_full_request_logging_enabled,
+        codex_account_rpm_exempt: bundle.route.codex_account_rpm_exempt,
         codex_strict_session_rejection_enabled: bundle.route.codex_strict_session_rejection_enabled,
         codex_image_generation_enabled: bundle.route.codex_image_generation_enabled,
         codex_image_standalone_generation_enabled: bundle.route.codex_image_generation_enabled,

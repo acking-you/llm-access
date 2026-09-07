@@ -208,6 +208,9 @@ fn account_identity_headers<'a>(
         return std::borrow::Cow::Borrowed(headers);
     };
     let mut headers = headers.clone();
+    if prepared.is_some_and(|request| request.strip_account_bound_turn_state) {
+        headers.remove("x-codex-turn-state");
+    }
     for name in [
         "session-id",
         "session_id",

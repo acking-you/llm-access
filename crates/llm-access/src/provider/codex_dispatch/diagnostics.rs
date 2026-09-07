@@ -306,8 +306,13 @@ pub(super) fn has_codex_failover_candidate(
     failed_accounts: &HashSet<String>,
     current_account: &str,
 ) -> bool {
+    let current_identity = routes
+        .iter()
+        .find(|route| route.account_name == current_account)
+        .map(|route| &route.rpm_identity);
     routes.iter().any(|candidate| {
         candidate.account_name != current_account
+            && Some(&candidate.rpm_identity) != current_identity
             && !failed_accounts.contains(&candidate.account_name)
     })
 }

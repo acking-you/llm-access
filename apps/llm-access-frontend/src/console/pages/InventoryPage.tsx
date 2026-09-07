@@ -434,6 +434,7 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
       codex_fast_enabled: row.codex_fast_enabled ?? false,
       codex_responses_lite_enabled: row.codex_responses_lite_enabled ?? false,
       codex_full_request_logging_enabled: row.codex_full_request_logging_enabled ?? false,
+      ...(kind === "codex-keys" ? { codex_account_rpm_exempt: row.codex_account_rpm_exempt ?? false } : {}),
       codex_strict_session_rejection_enabled: row.codex_strict_session_rejection_enabled ?? false,
       codex_image_generation_enabled: row.codex_image_generation_enabled ?? false,
       codex_image_standalone_generation_enabled: row.codex_image_standalone_generation_enabled ?? false,

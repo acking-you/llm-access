@@ -441,6 +441,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
             "../migrations/postgres/0083_codex_session_capacity_enabled_defaults.sql"
         ),
     },
+    SqlMigration {
+        version: 84,
+        name: "codex_key_rpm_exemption",
+        sql: include_str!("../migrations/postgres/0084_codex_key_rpm_exemption.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

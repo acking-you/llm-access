@@ -546,6 +546,7 @@ pub(crate) fn normalize_key_patch(
         codex_fast_enabled: request.codex_fast_enabled,
         codex_responses_lite_enabled: request.codex_responses_lite_enabled,
         codex_full_request_logging_enabled: request.codex_full_request_logging_enabled,
+        codex_account_rpm_exempt: request.codex_account_rpm_exempt,
         codex_strict_session_rejection_enabled: request.codex_strict_session_rejection_enabled,
         codex_image_generation_enabled: request.codex_image_generation_enabled,
         codex_image_standalone_generation_enabled,

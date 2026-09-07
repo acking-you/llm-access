@@ -1356,6 +1356,7 @@ pub(crate) fn normalize_kiro_key_patch(
     request.codex_fast_enabled = None;
     request.codex_responses_lite_enabled = None;
     request.codex_full_request_logging_enabled = None;
+    request.codex_account_rpm_exempt = None;
     request.codex_strict_session_rejection_enabled = None;
     // Codex-only image toggles must never persist onto a Kiro key, even though
     // they would be inert there — drop all three (the legacy alias plus the

@@ -684,6 +684,7 @@ pub async fn dispatch_codex_proxy(
                 super::super::codex_capacity_routing::CapacityRoutingContext {
                     limiter: &request_limiter,
                     rpm: &rpm_limiter,
+                    rpm_exempt: key.codex_account_rpm_exempt,
                     sessions: &codex_session_capacity,
                     cooldowns: &codex_account_cooldowns,
                     routes: &routes,
@@ -771,17 +772,35 @@ pub async fn dispatch_codex_proxy(
         usage_meta.add_routing_wait(clamp_duration_ms(route_started.elapsed()));
         attempt_count = attempt_count.saturating_add(1);
         let selected_rpm_identity = route.rpm_identity.clone();
+        let selected_account_name = route.account_name.clone();
         let route = match hydrate_codex_route_for_dispatch(route, route_store.as_ref()).await {
             Ok(route) => route,
             Err(_) => {
+                record_account_preflight_failure(
+                    &mut usage_meta,
+                    &selected_account_name,
+                    "route_hydration",
+                );
                 usage_meta.mark_failover();
                 exclude_codex_rpm_identity(&routes, &mut failed_accounts, &selected_rpm_identity);
-                if attempt_count >= account_attempt_limit {
-                    return (
+                if attempt_count >= account_attempt_limit
+                    || !has_unfailed_codex_route(&routes, &failed_accounts)
+                {
+                    record_codex_terminal_failure_usage(
+                        control_store.as_ref(),
+                        &key,
+                        &prepared,
+                        &gateway_path,
+                        &body,
+                        StatusCode::BAD_GATEWAY,
+                        &mut usage_meta,
+                    )
+                    .await;
+                    return codex_surface_error_response(
+                        &gateway_path,
                         StatusCode::BAD_GATEWAY,
                         "all eligible codex accounts failed for this request",
-                    )
-                        .into_response();
+                    );
                 }
                 continue;
             },
@@ -800,14 +819,31 @@ pub async fn dispatch_codex_proxy(
                 is_fedramp_account: ctx.is_fedramp_account,
             },
             Err(_) => {
+                record_account_preflight_failure(
+                    &mut usage_meta,
+                    &route.account_name,
+                    "account_auth",
+                );
                 usage_meta.mark_failover();
                 exclude_codex_rpm_identity(&routes, &mut failed_accounts, &route.rpm_identity);
-                if attempt_count >= account_attempt_limit {
-                    return (
+                if attempt_count >= account_attempt_limit
+                    || !has_unfailed_codex_route(&routes, &failed_accounts)
+                {
+                    record_codex_terminal_failure_usage(
+                        control_store.as_ref(),
+                        &key,
+                        &prepared,
+                        &gateway_path,
+                        &body,
+                        StatusCode::BAD_GATEWAY,
+                        &mut usage_meta,
+                    )
+                    .await;
+                    return codex_surface_error_response(
+                        &gateway_path,
                         StatusCode::BAD_GATEWAY,
                         "all eligible codex accounts failed for this request",
-                    )
-                        .into_response();
+                    );
                 }
                 continue;
             },
@@ -858,28 +894,28 @@ pub async fn dispatch_codex_proxy(
             .await;
         }
         capture_codex_account_installation_id(&mut usage_meta, &route.installation_id);
-        if let Some(lease) = &usage_meta.session_lease {
-            if let Err(error) = llm_access_codex::request::apply_account_session_identity(
-                &mut prepared,
-                &request_headers,
-                &lease.assignment,
-                &route.rpm_identity,
-                &key.key_id,
-            ) {
-                return record_codex_route_preflight_rejection(
-                    CodexRoutePreflightRejection {
-                        control_store: control_store.as_ref(),
-                        key: &key,
-                        endpoint: &gateway_path,
-                        client_body: &body,
-                        prepared: &prepared,
-                        status: error.status,
-                        message: &error.message,
-                    },
-                    &mut usage_meta,
-                )
-                .await;
-            }
+        if let Err(error) = super::super::codex_capacity_routing::project_account_identity(
+            &mut prepared,
+            &request_headers,
+            &route,
+            &key.key_id,
+            capacity_input.as_ref(),
+            &mut usage_meta,
+            &codex_session_capacity,
+        ) {
+            return record_codex_route_preflight_rejection(
+                CodexRoutePreflightRejection {
+                    control_store: control_store.as_ref(),
+                    key: &key,
+                    endpoint: &gateway_path,
+                    client_body: &body,
+                    prepared: &prepared,
+                    status: error.status,
+                    message: &error.message,
+                },
+                &mut usage_meta,
+            )
+            .await;
         }
         // Admission -> account identity -> Lite prefix IDs. Generate the
         // prefix from the final thread, never from a shared cache/root key.
@@ -911,14 +947,31 @@ pub async fn dispatch_codex_proxy(
         let client = match provider_client(route.proxy.as_ref()) {
             Ok(client) => client,
             Err(_) => {
+                record_account_preflight_failure(
+                    &mut usage_meta,
+                    &route.account_name,
+                    "upstream_client",
+                );
                 usage_meta.mark_failover();
                 exclude_codex_rpm_identity(&routes, &mut failed_accounts, &route.rpm_identity);
-                if attempt_count >= account_attempt_limit {
-                    return (
+                if attempt_count >= account_attempt_limit
+                    || !has_unfailed_codex_route(&routes, &failed_accounts)
+                {
+                    record_codex_terminal_failure_usage(
+                        control_store.as_ref(),
+                        &key,
+                        &prepared,
+                        &gateway_path,
+                        &body,
+                        StatusCode::BAD_GATEWAY,
+                        &mut usage_meta,
+                    )
+                    .await;
+                    return codex_surface_error_response(
+                        &gateway_path,
                         StatusCode::BAD_GATEWAY,
                         "all eligible codex accounts failed for this request",
-                    )
-                        .into_response();
+                    );
                 }
                 continue;
             },
@@ -933,6 +986,12 @@ pub async fn dispatch_codex_proxy(
             client_version: &runtime_config.client_version,
             route: &route,
             rpm_limiter: &rpm_limiter,
+            rpm_exempt: key.codex_account_rpm_exempt,
+            allow_same_account_retry: !has_codex_failover_candidate(
+                &routes,
+                &failed_accounts,
+                &route.account_name,
+            ),
             usage_meta: &mut usage_meta,
         })
         .await
@@ -951,7 +1010,6 @@ pub async fn dispatch_codex_proxy(
                     gateway_path: &gateway_path,
                     decrement_attempt_on_rpm: true,
                 }) {
-                    CodexAttemptFailureAction::Respond(response) => return response,
                     CodexAttemptFailureAction::RespondAndRecord(response) => {
                         record_codex_terminal_failure_usage(
                             control_store.as_ref(),
@@ -994,6 +1052,12 @@ pub async fn dispatch_codex_proxy(
                         client_version: &runtime_config.client_version,
                         route: &route,
                         rpm_limiter: &rpm_limiter,
+                        rpm_exempt: key.codex_account_rpm_exempt,
+                        allow_same_account_retry: !has_codex_failover_candidate(
+                            &routes,
+                            &failed_accounts,
+                            &route.account_name,
+                        ),
                         usage_meta: &mut usage_meta,
                     })
                     .await
@@ -1014,7 +1078,6 @@ pub async fn dispatch_codex_proxy(
                                 decrement_attempt_on_rpm: false,
                             },
                         ) {
-                            CodexAttemptFailureAction::Respond(response) => return response,
                             CodexAttemptFailureAction::RespondAndRecord(response) => {
                                 record_codex_terminal_failure_usage(
                                     control_store.as_ref(),
@@ -1042,14 +1105,31 @@ pub async fn dispatch_codex_proxy(
                         )
                         .await;
                     }
+                    record_account_preflight_failure(
+                        &mut usage_meta,
+                        &route.account_name,
+                        "account_auth_refresh",
+                    );
                     usage_meta.mark_failover();
                     exclude_codex_rpm_identity(&routes, &mut failed_accounts, &route.rpm_identity);
-                    if attempt_count >= account_attempt_limit {
-                        return (
+                    if attempt_count >= account_attempt_limit
+                        || !has_unfailed_codex_route(&routes, &failed_accounts)
+                    {
+                        record_codex_terminal_failure_usage(
+                            control_store.as_ref(),
+                            &key,
+                            &prepared,
+                            &gateway_path,
+                            &body,
+                            StatusCode::BAD_GATEWAY,
+                            &mut usage_meta,
+                        )
+                        .await;
+                        return codex_surface_error_response(
+                            &gateway_path,
                             StatusCode::BAD_GATEWAY,
                             "all eligible codex accounts failed for this request",
-                        )
-                            .into_response();
+                        );
                     }
                     continue;
                 },
@@ -1066,8 +1146,31 @@ pub async fn dispatch_codex_proxy(
             let bytes = match response.bytes().await {
                 Ok(bytes) => bytes,
                 Err(_) => {
-                    return (StatusCode::BAD_GATEWAY, "codex upstream response read failed")
-                        .into_response();
+                    if retry_codex_transport_failure(
+                        &mut usage_meta,
+                        &route,
+                        &routes,
+                        &mut failed_accounts,
+                        attempt_count,
+                        account_attempt_limit,
+                    ) {
+                        continue 'account_loop;
+                    }
+                    record_codex_terminal_failure_usage(
+                        control_store.as_ref(),
+                        &key,
+                        &prepared,
+                        &gateway_path,
+                        &body,
+                        StatusCode::BAD_GATEWAY,
+                        &mut usage_meta,
+                    )
+                    .await;
+                    return codex_surface_error_response(
+                        &gateway_path,
+                        StatusCode::BAD_GATEWAY,
+                        "codex upstream response read failed",
+                    );
                 },
             };
             codex_refresh::persist_terminal_request_auth_error(
@@ -1084,6 +1187,12 @@ pub async fn dispatch_codex_proxy(
                         && candidate.account_name != route.account_name
                 })
             {
+                record_account_retry(
+                    &mut usage_meta,
+                    &route.account_name,
+                    "upstream_auth",
+                    Some(status),
+                );
                 usage_meta.mark_failover();
                 exclude_codex_rpm_identity(&routes, &mut failed_accounts, &route.rpm_identity);
                 continue;
@@ -1204,8 +1313,31 @@ pub async fn dispatch_codex_proxy(
         let mut bytes = match response.bytes().await {
             Ok(bytes) => bytes,
             Err(_) => {
-                return (StatusCode::BAD_GATEWAY, "codex upstream response read failed")
-                    .into_response();
+                if retry_codex_transport_failure(
+                    &mut usage_meta,
+                    &route,
+                    &routes,
+                    &mut failed_accounts,
+                    attempt_count,
+                    account_attempt_limit,
+                ) {
+                    continue 'account_loop;
+                }
+                record_codex_terminal_failure_usage(
+                    control_store.as_ref(),
+                    &key,
+                    &prepared,
+                    &gateway_path,
+                    &body,
+                    StatusCode::BAD_GATEWAY,
+                    &mut usage_meta,
+                )
+                .await;
+                return codex_surface_error_response(
+                    &gateway_path,
+                    StatusCode::BAD_GATEWAY,
+                    "codex upstream response read failed",
+                );
             },
         };
         if is_codex_invalid_encrypted_content_response(status, &bytes) {
@@ -1220,6 +1352,12 @@ pub async fn dispatch_codex_proxy(
                     client_version: &runtime_config.client_version,
                     route: &route,
                     rpm_limiter: &rpm_limiter,
+                    rpm_exempt: key.codex_account_rpm_exempt,
+                    allow_same_account_retry: !has_codex_failover_candidate(
+                        &routes,
+                        &failed_accounts,
+                        &route.account_name,
+                    ),
                     usage_meta: &mut usage_meta,
                 })
                 .await
@@ -1238,7 +1376,6 @@ pub async fn dispatch_codex_proxy(
                             gateway_path: &gateway_path,
                             decrement_attempt_on_rpm: false,
                         }) {
-                            CodexAttemptFailureAction::Respond(response) => return response,
                             CodexAttemptFailureAction::RespondAndRecord(response) => {
                                 record_codex_terminal_failure_usage(
                                     control_store.as_ref(),
@@ -1334,8 +1471,31 @@ pub async fn dispatch_codex_proxy(
                 bytes = match response.bytes().await {
                     Ok(bytes) => bytes,
                     Err(_) => {
-                        return (StatusCode::BAD_GATEWAY, "codex upstream response read failed")
-                            .into_response();
+                        if retry_codex_transport_failure(
+                            &mut usage_meta,
+                            &route,
+                            &routes,
+                            &mut failed_accounts,
+                            attempt_count,
+                            account_attempt_limit,
+                        ) {
+                            continue 'account_loop;
+                        }
+                        record_codex_terminal_failure_usage(
+                            control_store.as_ref(),
+                            &key,
+                            &prepared,
+                            &gateway_path,
+                            &body,
+                            StatusCode::BAD_GATEWAY,
+                            &mut usage_meta,
+                        )
+                        .await;
+                        return codex_surface_error_response(
+                            &gateway_path,
+                            StatusCode::BAD_GATEWAY,
+                            "codex upstream response read failed",
+                        );
                     },
                 };
             }
@@ -1404,6 +1564,12 @@ pub async fn dispatch_codex_proxy(
             && attempt_count < account_attempt_limit
             && has_codex_failover_candidate(&routes, &failed_accounts, &route.account_name)
         {
+            record_account_retry(
+                &mut usage_meta,
+                &route.account_name,
+                classified_error.class.as_str(),
+                Some(status),
+            );
             usage_meta.mark_failover();
             exclude_codex_rpm_identity(&routes, &mut failed_accounts, &route.rpm_identity);
             continue;
@@ -1597,6 +1763,8 @@ struct CodexAttemptContext<'a> {
     client_version: &'a str,
     route: &'a ProviderCodexRoute,
     rpm_limiter: &'a RpmLimiter,
+    rpm_exempt: bool,
+    allow_same_account_retry: bool,
     usage_meta: &'a mut ProviderUsageMetadata,
 }
 
@@ -1613,15 +1781,32 @@ async fn send_codex_attempt(
         client_version,
         route,
         rpm_limiter,
+        rpm_exempt,
+        allow_same_account_retry,
         usage_meta,
     } = context;
     let wire_body =
         prepare_codex_http_request_body(prepared).map_err(CodexRequestSendError::Preparation)?;
     let rpm_scope = format!("codex:{}", route.rpm_identity);
-    let reservation = rpm_limiter
-        .try_reserve(&rpm_scope, route.account_request_rpm_limit, Instant::now())
-        .map_err(CodexRequestSendError::Rpm)?;
-    super::super::codex_capacity_routing::capture_account_capacity(usage_meta, route, rpm_limiter);
+    let reservation = super::super::codex_capacity_routing::reserve_account_rpm(
+        rpm_limiter,
+        &rpm_scope,
+        route.account_request_rpm_limit,
+        rpm_exempt,
+        Instant::now(),
+    )
+    .map_err(CodexRequestSendError::Rpm)?;
+    super::super::codex_capacity_routing::capture_account_capacity(
+        usage_meta,
+        route,
+        rpm_limiter,
+        rpm_exempt,
+    );
+    // Earlier failures remain in the timeline. Terminal fields describe only
+    // the attempt that ultimately completes or fails.
+    usage_meta.error_message = None;
+    usage_meta.error_class = None;
+    usage_meta.error_body = None;
     let request = add_codex_upstream_headers(
         client.request(method.clone(), upstream_url),
         request_headers,
@@ -1650,6 +1835,8 @@ async fn send_codex_attempt(
             rpm_limiter,
             rpm_scope: &rpm_scope,
             rpm_limit: route.account_request_rpm_limit,
+            rpm_exempt,
+            allow_same_account_retry,
         },
     )
     .await?;
@@ -1659,7 +1846,6 @@ async fn send_codex_attempt(
 
 enum CodexAttemptFailureAction {
     RetryAccount,
-    Respond(Response),
     RespondAndRecord(Response),
 }
 
@@ -1788,6 +1974,12 @@ fn handle_codex_attempt_failure(
         },
         CodexRequestSendError::Rpm(rejection) => {
             capture_codex_local_rpm_rejection(usage_meta, rejection);
+            record_account_retry(
+                usage_meta,
+                &route.account_name,
+                "account_rpm_limit",
+                Some(StatusCode::TOO_MANY_REQUESTS),
+            );
             *shortest_local_rpm_rejection =
                 Some(shorter_rpm_rejection(shortest_local_rpm_rejection.take(), rejection));
             usage_meta.mark_failover();
@@ -1833,18 +2025,21 @@ fn handle_codex_attempt_failure(
             CodexAttemptFailureAction::RetryAccount
         },
         CodexRequestSendError::Transport => {
-            usage_meta.mark_failover();
-            exclude_codex_rpm_identity(routes, failed_accounts, &route.rpm_identity);
-            if *attempt_count >= account_attempt_limit {
-                CodexAttemptFailureAction::Respond(
-                    (
-                        StatusCode::BAD_GATEWAY,
-                        "all eligible codex accounts failed for this request",
-                    )
-                        .into_response(),
-                )
-            } else {
+            if retry_codex_transport_failure(
+                usage_meta,
+                route,
+                routes,
+                failed_accounts,
+                *attempt_count,
+                account_attempt_limit,
+            ) {
                 CodexAttemptFailureAction::RetryAccount
+            } else {
+                CodexAttemptFailureAction::RespondAndRecord(codex_surface_error_response(
+                    gateway_path,
+                    StatusCode::BAD_GATEWAY,
+                    "codex upstream transport failed",
+                ))
             }
         },
     }
@@ -1911,7 +2106,9 @@ fn classify_codex_upstream_outcome(
     }
     let disposition = codex_error_disposition(&error);
     let account_name = ctx.route.account_name.clone();
-    if error.class == CodexUpstreamErrorClass::ServerOverloaded && allow_same_account_overload_retry
+    if error.class == CodexUpstreamErrorClass::ServerOverloaded
+        && allow_same_account_overload_retry
+        && !has_codex_failover_candidate(routes, failed_accounts, &account_name)
     {
         let rpm_identity = ctx.route.rpm_identity.clone();
         let CodexStreamContext {
@@ -1985,6 +2182,12 @@ fn classify_codex_upstream_outcome(
             mut usage_meta,
             ..
         } = *ctx;
+        record_account_retry(
+            &mut usage_meta,
+            &account_name,
+            error.class.as_str(),
+            Some(error.status),
+        );
         usage_meta.mark_failover();
         let mut permits = permits.into_iter();
         let key_permit = permits
@@ -2066,6 +2269,61 @@ fn log_codex_error_disposition(
     );
 }
 
+
+fn record_account_retry(
+    meta: &mut ProviderUsageMetadata,
+    account: &str,
+    reason: &str,
+    status: Option<StatusCode>,
+) {
+    super::super::usage_meta::append_routing_diagnostic_event(
+        meta,
+        "codex_session_events",
+        serde_json::json!({
+            "decision":"retry_account", "account":account, "reason":reason,
+            "status":status.map(|status| status.as_u16()), "phase":"upstream_precommit",
+        }),
+    );
+}
+
+/// No bytes have reached the client at these failure boundaries. Release the
+/// current account through the outer loop, retaining the original request for
+/// the next account's identity projection. Exhaustion still produces Usage.
+fn retry_codex_transport_failure(
+    meta: &mut ProviderUsageMetadata,
+    route: &ProviderCodexRoute,
+    routes: &[ProviderCodexRoute],
+    failed: &mut HashSet<String>,
+    attempt: usize,
+    limit: usize,
+) -> bool {
+    meta.capture_error_class("upstream_transport");
+    capture_error_message(meta, "codex upstream transport failed before downstream response");
+    let retry =
+        attempt < limit && has_codex_failover_candidate(routes, failed, &route.account_name);
+    if retry {
+        record_account_retry(
+            meta,
+            &route.account_name,
+            "upstream_transport",
+            Some(StatusCode::BAD_GATEWAY),
+        );
+        meta.mark_failover();
+    }
+    exclude_codex_rpm_identity(routes, failed, &route.rpm_identity);
+    retry
+}
+
+fn record_account_preflight_failure(meta: &mut ProviderUsageMetadata, account: &str, reason: &str) {
+    meta.capture_error_class(reason);
+    capture_error_message(meta, "Codex account could not be prepared for dispatch");
+    super::super::usage_meta::append_routing_diagnostic_event(
+        meta,
+        "codex_session_events",
+        serde_json::json!({"decision":"skip", "account":account, "reason":reason, "phase":"route_preflight"}),
+    );
+}
+
 #[cfg(test)]
 mod moderation_fallback_tests {
     use std::collections::BTreeMap;
@@ -2093,6 +2351,7 @@ mod moderation_fallback_tests {
             resolved_session_source: None,
             upstream_session_id: None,
             upstream_identity_headers: None,
+            strip_account_bound_turn_state: false,
             account_identity_restore_map: Default::default(),
             forked_from_thread_id: None,
             affinity_thread_id: None,

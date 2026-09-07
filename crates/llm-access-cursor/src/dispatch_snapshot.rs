@@ -8,8 +8,8 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
         atomic::{AtomicU64, Ordering},
+        Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -17,10 +17,10 @@ use std::{
 use arc_swap::ArcSwap;
 use llm_access_core::store::{
     AdminCursorAccountStore, AdminKey, AdminKeyStore, AuthenticatedKey, CursorUpstream,
-    PROTOCOL_ANTHROPIC, PROVIDER_CURSOR, ProviderCursorRoute, ProviderRouteStore,
+    ProviderCursorRoute, ProviderRouteStore, PROTOCOL_ANTHROPIC, PROVIDER_CURSOR,
 };
 use llm_access_support::provider_auth::{
-    ProviderAccessRequirement, ProviderAuthError, validate_provider_key,
+    validate_provider_key, ProviderAccessRequirement, ProviderAuthError,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -357,6 +357,7 @@ fn authenticated_key(key: AdminKey) -> AuthenticatedKey {
         moderation_fallback_enabled: false,
         codex_responses_lite_enabled: false,
         codex_full_request_logging_enabled: full_request_logging_enabled,
+        codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
     }
 }
@@ -398,6 +399,7 @@ mod tests {
             moderation_fallback_enabled: false,
             codex_responses_lite_enabled: false,
             codex_full_request_logging_enabled: false,
+            codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
         };
         let entry = Arc::new(DispatchEntry {

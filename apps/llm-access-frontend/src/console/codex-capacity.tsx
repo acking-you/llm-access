@@ -73,12 +73,16 @@ export function CodexCapacityDetail({ runtime }: { runtime?: JsonObject }) {
   </section>;
 }
 
-const decisionLabels: Record<string, string> = { skip: "跳过账号", reject: "容量拒绝", reuse: "复用会话", new_root: "新建根会话", native_subagent: "原生子线程", subagent_fallback: "子线程挂载", websocket_reuse: "连接内复用" };
-const reasonLabels: Record<string, string> = { session_roots_full: "根会话容量已满", session_children_full: "根下挂载已满", session_new_children_limit: "窗口内新挂载已满", session_no_eligible_host: "没有可用的同调用方宿主", session_identity_required: "缺少稳定的会话标识，请提供 session ID", session_continuation_unbound: "续接缺少原账号绑定，需提供完整历史", session_continuation_account_unavailable: "续接所属账号当前不可用", account_rpm_limit: "RPM 已满", account_rpm_limit_exceeded: "RPM 已满" };
-const phaseLabels: Record<string, string> = { normal: "普通选号", subagent_fallback: "子线程 fallback" };
+const decisionLabels: Record<string, string> = { identity_projection: "身份转换", retry_account: "尝试其他账号", skip: "跳过账号", reject: "容量拒绝", reuse: "复用会话", new_root: "新建根会话", native_subagent: "原生子线程", subagent_fallback: "子线程挂载", websocket_reuse: "连接内复用" };
+const reasonLabels: Record<string, string> = { route_hydration: "账号路由加载失败", account_auth: "账号认证准备失败", account_auth_refresh: "账号认证刷新失败", upstream_client: "上游连接准备失败", websocket_upstream_handshake: "WebSocket 握手失败", websocket_send_failed: "WebSocket 首帧发送失败", upstream_transport: "上游传输失败", upstream_auth: "上游认证失败", retryable: "上游可重试错误", server_overloaded: "上游过载", stream: "输出前流失败", session_roots_full: "根会话容量已满", session_children_full: "根下挂载已满", session_new_children_limit: "窗口内新挂载已满", session_no_eligible_host: "没有可用的同调用方宿主", session_identity_required: "缺少稳定的会话标识，请提供 session ID", session_continuation_unbound: "续接缺少原账号绑定，需提供完整历史", session_continuation_account_unavailable: "续接所属账号当前不可用", account_rpm_limit: "RPM 已满", account_rpm_limit_exceeded: "RPM 已满" };
+const phaseLabels: Record<string, string> = { route_preflight: "请求发送前", upstream_precommit: "尚未向客户端输出", normal: "普通选号", subagent_fallback: "子线程 fallback" };
 
 export function CodexSessionUsage({ diagnostics }: { diagnostics: JsonObject }) {
   const events = listAt(diagnostics, "codex_session_events");
+  const retries = listAt(diagnostics, "codex_retry_events");
+  const routeResolve = object(diagnostics.codex_route_resolve);
+  const projection = object(diagnostics.codex_identity_projection);
+  const rpmExempt = boolValue(diagnostics.codex_rpm_exempt, boolValue(object(diagnostics.codex_account_capacity).rpm_exempt));
   const capacity = object(diagnostics.codex_account_capacity), rpm = object(capacity.rpm), sessions = object(capacity.sessions), policy = object(capacity.session_capacity);
   if (!events.length && !Object.keys(capacity).length) return null;
   const selected = object(diagnostics.codex_session_capacity), assignment = object(selected.assignment);
@@ -86,8 +90,9 @@ export function CodexSessionUsage({ diagnostics }: { diagnostics: JsonObject }) 
   return <section className="console-account-section">
     <div className="console-section-head"><h3>会话容量与身份转换</h3><Pill tone={rejected ? "danger" : boolValue(assignment.synthetic_subagent) ? "warning" : "info"}>{rejected ? "容量拒绝" : decisionLabels[text(selected.decision)] ?? "准入决策"}</Pill></div>
     <p className="muted small">先尝试普通选号；可用账号均无根容量时，再尝试启用了子线程挂载的账号。下方记录准入过程，最终请求结果见 HTTP 状态与结束方式。</p>
+    {routeResolve.candidate_count !== undefined ? <p className="muted small">本 Key 路由范围内候选账号：{text(routeResolve.candidate_count)}。亲和优先使用原账号；容量不足或上游可重试失败时，在允许的候选范围内换号。</p> : null}
     {Object.keys(capacity).length ? <KeyValueGrid items={[
-      { label: "请求开始时 RPM（含本次预占）", value: `${text(rpm.observed)} / ${text(rpm.limit)}` },
+      { label: rpmExempt ? "账号 RPM（本请求豁免，不占用）" : "请求开始时 RPM（含本次预占）", value: `${text(rpm.observed)} / ${text(rpm.limit)}` },
       { label: "请求开始时根占用", value: numberValue(policy.max_root_sessions) ? `${text(sessions.roots_used)} / ${text(policy.max_root_sessions)}` : "未限制" },
       { label: "滚动窗口", value: `${text(policy.window_seconds)} 秒` },
       { label: "活跃挂载", value: text(sessions.mounted_sessions, "未启用") },
@@ -99,16 +104,25 @@ export function CodexSessionUsage({ diagnostics }: { diagnostics: JsonObject }) 
       const needsHistory = reason === "session_identity_required" || reason === "session_continuation_unbound";
       // Render recorded phases only: historical events may not include one.
       const phase = text(event.phase, event.decision === "subagent_fallback" ? "subagent_fallback" : "");
+      const identityFields = listAt(event, "fields");
       return <li key={index}><strong>{text(event.account, "请求")} · {decisionLabels[text(event.decision)] ?? text(event.decision)}</strong>
         {phase ? <Pill tone={phase === "subagent_fallback" ? "warning" : "neutral"}>{phaseLabels[phase] ?? phase}</Pill> : null}
+        {boolValue(event.rpm_exempt) ? <Pill tone="info">RPM 豁免</Pill> : null}
+        {boolValue(event.turn_state_dropped) ? <span>已移除原账号的 Turn State，避免粘回原路由</span> : null}
+        {boolValue(event.account_changed) ? <span>换号：{text(event.previous_account)} → {text(event.account)}</span> : null}
+        {event.status !== undefined && event.status !== null ? <span>HTTP {text(event.status)}</span> : null}
         {reason ? <span>{reasonLabels[reason] ?? reason}</span> : null}
         {rpm.limit !== undefined ? <span>RPM {text(rpm.observed)} / {text(rpm.limit)}</span> : null}
-        {capacity.roots_used !== undefined && numberValue(rootLimit) > 0 ? <span>根占用 {text(capacity.roots_used)} / {text(rootLimit)}</span> : null}
+        {!reason.startsWith("account_rpm_limit") && capacity.roots_used !== undefined && numberValue(rootLimit) > 0 ? <span>根占用 {text(capacity.roots_used)} / {text(rootLimit)}</span> : null}
         {capacity.mounted_sessions !== undefined ? <span>挂载 {text(capacity.mounted_sessions)}</span> : null}
         {capacity.new_children_in_window !== undefined ? <span>窗口内新挂载 {text(capacity.new_children_in_window)} / {text(limits.max_new_children_per_window)}</span> : null}
         {!needsHistory && numberValue(retryMs) > 0 ? <span>建议等待 {formatDuration(retryMs)}</span> : null}
+        {identityFields.length ? <details><summary>查看身份字段转换（{identityFields.length}）</summary><KeyValueGrid items={identityFields.map((field) => ({ label: text(field.field), value: <span className="mono small">{text(field.client)} → {text(field.upstream)}</span> }))} /><p className="muted small">Installation：{text(event.installation_id)}。响应中的身份字段还原为客户端值。</p></details> : null}
       </li>;
     })}</ol>
+    {retries.length ? <details><summary>同账号重试记录（{retries.length}）</summary><ol>{retries.map((retry, index) => <li key={index}>HTTP {text(retry.status)} · {text(retry.reason)} · 第 {text(retry.attempt)} 次 · 等待 {formatDuration(retry.delay_ms)}</li>)}</ol></details> : null}
+    {rpmExempt ? <p className="muted small">此 Key 已开启账号 RPM 豁免：本请求及其重试不占用本地账号 RPM；并发、会话容量、上游限流及 Usage 仍正常生效。</p> : null}
+    {projection.account ? <p className="muted small">最终身份所属账号：{text(projection.account)}。每个账号从客户端原始身份独立派生。</p> : null}
     {events.length === 64 ? <p className="muted small">最多显示前 64 步；最终身份见下方。</p> : null}
     {assignment.thread_id ? <KeyValueGrid items={[
       { label: "客户端 session", value: text(selected.client_session_id) }, { label: "客户端 thread", value: text(selected.client_thread_id) },

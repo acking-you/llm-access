@@ -115,6 +115,7 @@ pub(super) fn session_input(
 pub(super) struct CapacityRoutingContext<'a> {
     pub limiter: &'a Arc<RequestLimiter>,
     pub rpm: &'a RpmLimiter,
+    pub rpm_exempt: bool,
     pub sessions: &'a Arc<CodexSessionCapacity>,
     pub cooldowns: &'a Arc<CodexAccountCooldowns>,
     pub routes: &'a [ProviderCodexRoute],
@@ -130,13 +131,15 @@ pub(super) fn capture_account_capacity(
     meta: &mut ProviderUsageMetadata,
     route: &ProviderCodexRoute,
     rpm: &RpmLimiter,
+    rpm_exempt: bool,
 ) {
     merge_routing_diagnostics_json(meta, &json!({"codex_account_capacity": {
         "account": route.account_name,
         "rpm": rpm.snapshot(&format!("codex:{}", route.rpm_identity), route.account_request_rpm_limit, Instant::now()),
         "sessions": meta.session_lease.as_ref().map(|lease| lease.snapshot(route.session_capacity)),
         "session_capacity": route.session_capacity,
-        "includes_current_reservation": true,
+        "includes_current_reservation": !rpm_exempt,
+        "rpm_exempt": rpm_exempt,
     }}).to_string());
 }
 
@@ -146,6 +149,7 @@ pub(super) async fn select_capacity_route(
     let CapacityRoutingContext {
         limiter,
         rpm,
+        rpm_exempt,
         sessions,
         cooldowns,
         routes,
@@ -156,6 +160,7 @@ pub(super) async fn select_capacity_route(
         input,
         meta,
     } = context;
+    merge_routing_diagnostics_json(meta, &json!({"codex_rpm_exempt":rpm_exempt}).to_string());
     sessions.register_routes(routes);
     let mut routes = routes.to_vec();
     sessions.normalize_routes(&mut routes);
@@ -292,11 +297,11 @@ pub(super) async fn select_capacity_route(
                     route.account_request_rpm_limit,
                     now,
                 );
-                if rpm_state.observed >= rpm_state.limit {
+                if !rpm_exempt && rpm_state.observed >= rpm_state.limit {
                     append_routing_diagnostic_event(
                         meta,
                         "codex_session_events",
-                        json!({"account": route.account_name, "decision": "skip", "reason": "account_rpm_limit", "rpm": rpm_state}),
+                        json!({"account": route.account_name, "decision": "skip", "phase": if overflow { "subagent_fallback" } else { "normal" }, "reason": "account_rpm_limit", "rpm": rpm_state}),
                     );
                     last_rejection = Some(CapacityRejection {
                         reason: "account_rpm_limit_exceeded",
@@ -347,7 +352,7 @@ pub(super) async fn select_capacity_route(
                             route.session_capacity,
                             Instant::now(),
                         );
-                        let event = json!({"account": route.account_name, "decision": lease.decision, "client_session_id": input.root, "client_thread_id": input.thread, "assignment": lease.assignment, "capacity": snapshot, "limits": route.session_capacity, "rpm": rpm.snapshot(&format!("codex:{}", route.rpm_identity), route.account_request_rpm_limit, Instant::now())});
+                        let event = json!({"account": route.account_name, "decision": lease.decision, "rpm_exempt": rpm_exempt, "previous_account": preferred, "client_session_id": input.root, "client_thread_id": input.thread, "assignment": lease.assignment, "capacity": snapshot, "limits": route.session_capacity, "rpm": rpm.snapshot(&format!("codex:{}", route.rpm_identity), route.account_request_rpm_limit, Instant::now())});
                         append_routing_diagnostic_event(
                             meta,
                             "codex_session_events",
@@ -421,4 +426,118 @@ pub(super) fn capacity_rejection_response(
     );
     response.extensions_mut().insert(rejection);
     response
+}
+
+/// Exempt requests do not reserve or commit a start. The real account window
+/// remains available for diagnostics and for other keys sharing this account.
+pub(super) fn reserve_account_rpm(
+    rpm: &RpmLimiter,
+    scope: &str,
+    limit: u64,
+    exempt: bool,
+    now: Instant,
+) -> Result<Option<super::RpmReservation>, super::RpmLimitRejection> {
+    if exempt {
+        Ok(None)
+    } else {
+        rpm.try_reserve(scope, limit, now).map(Some)
+    }
+}
+
+/// Project each attempt from its original client request. Session admission may
+/// supply a mounted identity; disabling capacity must not disable account
+/// isolation. Only typed identity fields are retained in the usage summary.
+pub(super) fn project_account_identity(
+    prepared: &mut PreparedGatewayRequest,
+    headers: &HeaderMap,
+    route: &ProviderCodexRoute,
+    owner: &str,
+    input: Option<&SessionInput>,
+    meta: &mut ProviderUsageMetadata,
+    sessions: &CodexSessionCapacity,
+) -> llm_access_codex::error::CodexGatewayResult<()> {
+    use llm_access_codex::request::{codex_account_node_id, CodexAccountSessionIdentity};
+    let assignment = meta
+        .session_lease
+        .as_ref()
+        .map(|lease| lease.assignment.clone())
+        .or_else(|| {
+            input.map(|input| CodexAccountSessionIdentity {
+                session_id: codex_account_node_id(&route.rpm_identity, owner, &input.root),
+                thread_id: codex_account_node_id(&route.rpm_identity, owner, &input.thread),
+                parent_thread_id: input
+                    .parent
+                    .as_ref()
+                    .map(|parent| codex_account_node_id(&route.rpm_identity, owner, parent)),
+                synthetic_subagent: false,
+            })
+        });
+    let Some(assignment) = assignment else {
+        return Ok(());
+    };
+    llm_access_codex::request::apply_account_session_identity(
+        prepared,
+        headers,
+        &assignment,
+        &route.rpm_identity,
+        owner,
+    )?;
+    let previous = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|diagnostics| {
+            diagnostics
+                .get("codex_identity_projection")
+                .and_then(|value| value.get("account"))
+                .or_else(|| {
+                    diagnostics
+                        .get("codex_session_capacity")?
+                        .get("previous_account")
+                })?
+                .as_str()
+                .map(str::to_string)
+        });
+    let mut body: Value =
+        serde_json::from_slice(&prepared.request_body).expect("validated projected request");
+    let body_token = body
+        .get("client_metadata")
+        .and_then(|metadata| metadata.get("x-codex-turn-state"))
+        .and_then(Value::as_str);
+    let header_token = headers
+        .get("x-codex-turn-state")
+        .and_then(|value| value.to_str().ok());
+    for token in [body_token, header_token].into_iter().flatten() {
+        prepared.strip_account_bound_turn_state |=
+            sessions.foreign_turn_state(owner, token, &route.rpm_identity, previous.as_deref());
+    }
+    if prepared.strip_account_bound_turn_state {
+        if let Some(metadata) = body
+            .get_mut("client_metadata")
+            .and_then(Value::as_object_mut)
+        {
+            metadata.remove("x-codex-turn-state");
+        }
+        prepared.request_body = serde_json::to_vec(&body).expect("projected request").into();
+    }
+    let fields = prepared
+        .account_identity_restore_map
+        .iter()
+        .filter_map(|(key, original)| {
+            let (field, mapped) = key.split_once(':')?;
+            Some(json!({"field":field, "client":original, "upstream":mapped}))
+        })
+        .collect::<Vec<_>>();
+    let event = json!({
+        "decision":"identity_projection", "account":route.account_name,
+        "previous_account":previous,
+        "account_changed":previous.as_deref().is_some_and(|name| name != route.account_name),
+        "assignment":assignment, "fields":fields,
+        "installation_id":route.installation_id,
+        "echo_policy":"restore_typed_identity_fields",
+        "turn_state_dropped":prepared.strip_account_bound_turn_state,
+    });
+    append_routing_diagnostic_event(meta, "codex_session_events", event.clone());
+    merge_routing_diagnostics_json(meta, &json!({"codex_identity_projection":event}).to_string());
+    Ok(())
 }

@@ -1415,6 +1415,7 @@ mod tests {
             moderation_fallback_enabled: false,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
+            codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
         };
         assert!(reject_key(&active).is_none());
@@ -1445,6 +1446,7 @@ mod tests {
             moderation_fallback_enabled: false,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
+            codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
         };
         let request = crate::request::parse_image_request(

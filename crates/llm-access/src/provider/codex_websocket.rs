@@ -186,15 +186,9 @@ pub async fn codex_websocket_entry(
             Err(response) => return response,
         };
     let responses_protocol = is_responses_inference_path(&upstream_path);
-    let mut effective_routes = routes.clone();
-    state
-        .codex_session_capacity
-        .normalize_routes(&mut effective_routes);
-    let defer_session_admission = responses_protocol
-        && (effective_routes
-            .iter()
-            .any(|route| route.session_capacity.max_root_sessions > 0)
-            || state.codex_session_capacity.has_bindings());
+    // Responses identity lives in the first frame. Waiting for it keeps the
+    // upstream handshake and body aligned even when root capacity is disabled.
+    let defer_session_admission = responses_protocol;
     let key_permit = match try_acquire_key_permit(
         &state.request_limiter,
         &key,
@@ -362,6 +356,7 @@ pub async fn codex_websocket_entry(
                 runtime_config.usage_pre_subtraction_enabled,
                 runtime_config.usage_pre_subtraction_tokens,
                 runtime_config.max_request_body_bytes,
+                runtime_config.account_attempt_limit,
                 route,
                 rpm_limiter,
                 key,
@@ -720,6 +715,7 @@ async fn relay_websocket(
     usage_pre_subtraction_enabled: bool,
     usage_pre_subtraction_tokens: u64,
     max_request_body_bytes: usize,
+    account_attempt_limit: usize,
     mut route: ProviderCodexRoute,
     rpm_limiter: Arc<RpmLimiter>,
     key: AuthenticatedKey,
@@ -759,8 +755,15 @@ async fn relay_websocket(
     let mut websocket_client_thread = None::<String>;
     let mut websocket_client_cache_key = None::<String>;
     let upstream = if responses_protocol {
+        let mut retry_frame = None;
+        let mut retry_meta = None;
+        let mut failed_accounts = HashSet::new();
         loop {
-            let Some(message) = downstream.recv().await else {
+            let next = match retry_frame.take() {
+                Some(frame) => Some(Ok(DownstreamMessage::Text(frame))),
+                None => downstream.recv().await,
+            };
+            let Some(message) = next else {
                 return;
             };
             let message = match message {
@@ -788,15 +791,24 @@ async fn relay_websocket(
                         },
                     };
                     let body = Bytes::copy_from_slice(text.as_bytes());
-                    let mut meta = ProviderUsageMetadata::from_request_parts(
-                        &Method::GET,
-                        &usage_uri,
-                        &usage_headers,
-                        &geoip,
-                    )
-                    .await
-                    .with_request_body(&body, 0)
-                    .with_request_activity(Arc::clone(&review_deps.request_activity), &key.key_id);
+                    let mut meta = match retry_meta.take() {
+                        Some(meta) => meta,
+                        None => {
+                            failed_accounts.clear();
+                            ProviderUsageMetadata::from_request_parts(
+                                &Method::GET,
+                                &usage_uri,
+                                &usage_headers,
+                                &geoip,
+                            )
+                            .await
+                            .with_request_body(&body, 0)
+                            .with_request_activity(
+                                Arc::clone(&review_deps.request_activity),
+                                &key.key_id,
+                            )
+                        },
+                    };
                     if usage_pre_subtraction_enabled
                         && usage_pre_subtraction_tokens > 0
                         && is_codex_usage_pre_subtraction_candidate(
@@ -882,15 +894,16 @@ async fn relay_websocket(
                         .is_some_and(|account_name| account_name != route.account_name)
                         || current_route_overloaded
                         || defer_session_admission
+                        || !failed_accounts.is_empty()
                     {
                         drop(_account_permit.take());
-                        let failed_accounts = HashSet::new();
                         let limit_ids_by_account = HashMap::new();
                         let (selected_route, selected_permit, _) =
                             match super::codex_capacity_routing::select_capacity_route(
                                 super::codex_capacity_routing::CapacityRoutingContext {
                                     limiter: &request_limiter,
                                     rpm: &rpm_limiter,
+                                    rpm_exempt: key.codex_account_rpm_exempt,
                                     sessions: &review_deps.codex_session_capacity,
                                     cooldowns: &codex_account_cooldowns,
                                     routes: &route_candidates,
@@ -967,13 +980,38 @@ async fn relay_websocket(
                                 != route.map_gpt53_codex_to_spark
                             || selected_route.proxy != route.proxy;
                         route = match hydrate_codex_route_for_dispatch(
-                            selected_route,
+                            selected_route.clone(),
                             route_store.as_ref(),
                         )
                         .await
                         {
                             Ok(route) => route,
                             Err(_) => {
+                                if prepare_websocket_account_retry(
+                                    &route_candidates,
+                                    &selected_route,
+                                    &mut failed_accounts,
+                                    account_attempt_limit,
+                                    capacity_input.as_ref(),
+                                    &mut meta,
+                                    "route_hydration",
+                                    None,
+                                ) {
+                                    retry_frame = Some(text);
+                                    retry_meta = Some(meta);
+                                    continue;
+                                }
+                                meta.capture_error_class("route_hydration");
+                                let _ = record_codex_usage(
+                                    control_store.as_ref(),
+                                    &key,
+                                    &prepared,
+                                    StatusCode::BAD_GATEWAY,
+                                    &selected_route,
+                                    missing_codex_usage(),
+                                    &meta,
+                                )
+                                .await;
                                 let _ = downstream
                                     .send(local_error_message(
                                         "codex websocket route hydration failed",
@@ -998,6 +1036,31 @@ async fn relay_websocket(
                                     is_fedramp_account: context.is_fedramp_account,
                                 },
                                 Err(_) => {
+                                    if prepare_websocket_account_retry(
+                                        &route_candidates,
+                                        &route,
+                                        &mut failed_accounts,
+                                        account_attempt_limit,
+                                        capacity_input.as_ref(),
+                                        &mut meta,
+                                        "account_auth",
+                                        None,
+                                    ) {
+                                        retry_frame = Some(text);
+                                        retry_meta = Some(meta);
+                                        continue;
+                                    }
+                                    meta.capture_error_class("account_auth");
+                                    let _ = record_codex_usage(
+                                        control_store.as_ref(),
+                                        &key,
+                                        &prepared,
+                                        StatusCode::BAD_GATEWAY,
+                                        &route,
+                                        missing_codex_usage(),
+                                        &meta,
+                                    )
+                                    .await;
                                     let _ = downstream
                                         .send(local_error_message(
                                             "codex account authentication failed",
@@ -1009,7 +1072,9 @@ async fn relay_websocket(
                             },
                         );
                         _account_permit = Some(selected_permit);
-                        route_changed = selected_route_changed || defer_session_admission;
+                        route_changed = selected_route_changed
+                            || defer_session_admission
+                            || !failed_accounts.is_empty();
                     }
                     if let Err(error) = force_account_installation_id(
                         &mut prepared,
@@ -1030,26 +1095,21 @@ async fn relay_websocket(
                         .upstream_session_id
                         .clone()
                         .or_else(|| prepared.resolved_session_id.clone());
-                    if let Some(lease) = &meta.session_lease {
-                        websocket_client_thread =
-                            capacity_input.as_ref().map(|input| input.thread.clone());
-                        if let Err(error) =
-                            llm_access_codex::request::apply_account_session_identity(
-                                &mut prepared,
-                                &usage_headers,
-                                &lease.assignment,
-                                &route.rpm_identity,
-                                &key.key_id,
-                            )
-                        {
-                            let _ = downstream
-                                .send(local_error_message(
-                                    &error.message,
-                                    "invalid_websocket_request",
-                                ))
-                                .await;
-                            return;
-                        }
+                    websocket_client_thread =
+                        capacity_input.as_ref().map(|input| input.thread.clone());
+                    if let Err(error) = super::codex_capacity_routing::project_account_identity(
+                        &mut prepared,
+                        &usage_headers,
+                        &route,
+                        &key.key_id,
+                        capacity_input.as_ref(),
+                        &mut meta,
+                        &review_deps.codex_session_capacity,
+                    ) {
+                        let _ = downstream
+                            .send(local_error_message(&error.message, "invalid_websocket_request"))
+                            .await;
+                        return;
                     }
                     // The wire thread is known only after account admission.
                     align_responses_lite_prefix_ids(&mut prepared);
@@ -1092,13 +1152,29 @@ async fn relay_websocket(
                             .await;
                         return;
                     }
-                    let reservation = match rpm_limiter.try_reserve(
+                    let reservation = match super::codex_capacity_routing::reserve_account_rpm(
+                        &rpm_limiter,
                         &format!("codex:{}", route.rpm_identity),
                         route.account_request_rpm_limit,
+                        key.codex_account_rpm_exempt,
                         Instant::now(),
                     ) {
                         Ok(reservation) => reservation,
                         Err(rejection) => {
+                            if prepare_websocket_account_retry(
+                                &route_candidates,
+                                &route,
+                                &mut failed_accounts,
+                                usize::MAX,
+                                capacity_input.as_ref(),
+                                &mut meta,
+                                "account_rpm_limit",
+                                Some(StatusCode::TOO_MANY_REQUESTS),
+                            ) {
+                                retry_frame = Some(text);
+                                retry_meta = Some(meta);
+                                continue;
+                            }
                             let message = format!(
                                 "codex account RPM limit reached; retry after {} ms",
                                 rejection.retry_after.as_millis()
@@ -1154,6 +1230,32 @@ async fn relay_websocket(
                                 upstream.socket
                             },
                             Err(failure) => {
+                                let retryable = failure.status.is_none_or(|status| {
+                                    status.is_server_error()
+                                        || matches!(
+                                            status,
+                                            StatusCode::TOO_MANY_REQUESTS
+                                                | StatusCode::REQUEST_TIMEOUT
+                                                | StatusCode::UNAUTHORIZED
+                                                | StatusCode::FORBIDDEN
+                                        )
+                                });
+                                if retryable
+                                    && prepare_websocket_account_retry(
+                                        &route_candidates,
+                                        &route,
+                                        &mut failed_accounts,
+                                        account_attempt_limit,
+                                        capacity_input.as_ref(),
+                                        &mut meta,
+                                        "websocket_upstream_handshake",
+                                        failure.status,
+                                    )
+                                {
+                                    retry_frame = Some(text);
+                                    retry_meta = Some(meta);
+                                    continue;
+                                }
                                 tracing::warn!(
                                     account = %route.account_name,
                                     status = failure.status.map(|status| status.as_u16()),
@@ -1204,15 +1306,31 @@ async fn relay_websocket(
                         &mut meta,
                         &route,
                         &rpm_limiter,
+                        key.codex_account_rpm_exempt,
                     );
                     meta.record_upstream_start();
-                    reservation.commit();
-                    websocket_session_lease = meta.session_lease.clone();
+                    if let Some(reservation) = reservation {
+                        reservation.commit();
+                    }
                     if connected
                         .send(UpstreamMessage::Text(upstream_text.into()))
                         .await
                         .is_err()
                     {
+                        if prepare_websocket_account_retry(
+                            &route_candidates,
+                            &route,
+                            &mut failed_accounts,
+                            account_attempt_limit,
+                            capacity_input.as_ref(),
+                            &mut meta,
+                            "websocket_send_failed",
+                            Some(StatusCode::BAD_GATEWAY),
+                        ) {
+                            retry_frame = Some(text);
+                            retry_meta = Some(meta);
+                            continue;
+                        }
                         meta.capture_error_class("websocket_send_failed");
                         let _ = record_codex_usage(
                             control_store.as_ref(),
@@ -1237,6 +1355,7 @@ async fn relay_websocket(
                         .upstream_session_id
                         .clone()
                         .or_else(|| prepared.resolved_session_id.clone());
+                    websocket_session_lease = meta.session_lease.clone();
                     response_in_flight = true;
                     pending_usage = Some(PendingWebsocketUsage {
                         prepared,
@@ -1410,14 +1529,15 @@ async fn relay_websocket(
                                     let _ = downstream_tx.send(local_capacity_error_message("response ID does not belong to this admitted thread", reason, StatusCode::CONFLICT, 0)).await;
                                     continue;
                                 }
-                                if let Err(error) = llm_access_codex::request::apply_account_session_identity(&mut prepared, &usage_headers, &lease.assignment, &route.rpm_identity, &key.key_id) {
-                                    let _ = send_local_error(&mut downstream_tx, &error.message, "invalid_websocket_request").await;
-                                    continue;
-                                }
                                 meta.session_lease = Some(Arc::clone(lease));
-                                let event = json!({"account": route.account_name, "decision": "websocket_reuse", "client_session_id": input.as_ref().map(|input| &input.root), "client_thread_id": websocket_client_thread, "assignment": lease.assignment, "capacity": review_deps.codex_session_capacity.snapshot(&route.rpm_identity, route.session_capacity, Instant::now()), "limits": route.session_capacity, "rpm": rpm_limiter.snapshot(&format!("codex:{}", route.rpm_identity), route.account_request_rpm_limit, Instant::now())});
+                                let event = json!({"account": route.account_name, "decision": "websocket_reuse", "rpm_exempt": key.codex_account_rpm_exempt, "client_session_id": input.as_ref().map(|input| &input.root), "client_thread_id": websocket_client_thread, "assignment": lease.assignment, "capacity": review_deps.codex_session_capacity.snapshot(&route.rpm_identity, route.session_capacity, Instant::now()), "limits": route.session_capacity, "rpm": rpm_limiter.snapshot(&format!("codex:{}", route.rpm_identity), route.account_request_rpm_limit, Instant::now())});
                                 super::usage_meta::append_routing_diagnostic_event(&mut meta, "codex_session_events", event.clone());
                                 merge_routing_diagnostics_json(&mut meta, &json!({"codex_session_capacity": event}).to_string());
+                            }
+                            let identity_input = super::codex_capacity_routing::session_input(&key.key_id, &prepared, &usage_headers);
+                            if let Err(error) = super::codex_capacity_routing::project_account_identity(&mut prepared, &usage_headers, &route, &key.key_id, identity_input.as_ref(), &mut meta, &review_deps.codex_session_capacity) {
+                                let _ = send_local_error(&mut downstream_tx, &error.message, "invalid_websocket_request").await;
+                                continue;
                             }
                             align_responses_lite_prefix_ids(&mut prepared);
                             let client_ip = meta.client_ip.clone();
@@ -1466,9 +1586,11 @@ async fn relay_websocket(
                                 }
                                 continue;
                             }
-                            let reservation = match rpm_limiter.try_reserve(
+                            let reservation = match super::codex_capacity_routing::reserve_account_rpm(
+                                &rpm_limiter,
                                 &format!("codex:{}", route.rpm_identity),
                                 route.account_request_rpm_limit,
+                                key.codex_account_rpm_exempt,
                                 Instant::now(),
                             ) {
                                 Ok(reservation) => reservation,
@@ -1488,9 +1610,9 @@ async fn relay_websocket(
                                 String::from_utf8_lossy(&prepared.request_body).into_owned();
                             if let Some(lease) = &meta.session_lease { lease.mark_sent(Instant::now()); }
                             meta.upstream_request = llm_access_core::usage::UsageUpstreamRequest::from_http_request("GET", &reqwest::Url::parse(&upstream_url).expect("validated websocket URL"), &codex_websocket_upstream_headers(&usage_headers, auth.as_ref().expect("admitted account authentication"), &client_version, true, Some(&prepared)));
-                            super::codex_capacity_routing::capture_account_capacity(&mut meta, &route, &rpm_limiter);
+                            super::codex_capacity_routing::capture_account_capacity(&mut meta, &route, &rpm_limiter, key.codex_account_rpm_exempt);
                             meta.record_upstream_start();
-                            reservation.commit();
+                            if let Some(reservation) = reservation { reservation.commit(); }
                             if upstream_tx
                                 .send(UpstreamMessage::Text(upstream_text.into()))
                                 .await
@@ -1732,6 +1854,7 @@ fn websocket_prepared_request(
         resolved_session_source: resolved_session.as_ref().map(|session| session.source),
         upstream_session_id: resolved_session.as_ref().map(|session| session.id.clone()),
         upstream_identity_headers: None,
+        strip_account_bound_turn_state: false,
         account_identity_restore_map: Default::default(),
         forked_from_thread_id: identity.forked_from_thread_id,
         affinity_thread_id: identity.thread_id,
@@ -2155,6 +2278,54 @@ async fn record_websocket_rpm_rejection(
         meta,
     )
     .await;
+}
+
+
+/// Before the first upstream frame reaches the client, a handshake/send failure
+/// may select another identity. A continuation cannot leave its response owner.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "precommit retry needs route scope, ownership, budget and usage context"
+)]
+fn prepare_websocket_account_retry(
+    routes: &[ProviderCodexRoute],
+    route: &ProviderCodexRoute,
+    failed: &mut HashSet<String>,
+    attempt_limit: usize,
+    input: Option<&super::codex_capacity::SessionInput>,
+    meta: &mut ProviderUsageMetadata,
+    reason: &str,
+    status: Option<StatusCode>,
+) -> bool {
+    if input.is_some_and(|input| input.continuation) {
+        return false;
+    }
+    failed.extend(
+        routes
+            .iter()
+            .filter(|candidate| candidate.rpm_identity == route.rpm_identity)
+            .map(|candidate| candidate.account_name.clone()),
+    );
+    let attempts = routes
+        .iter()
+        .filter(|candidate| failed.contains(&candidate.account_name))
+        .map(|candidate| &candidate.rpm_identity)
+        .collect::<HashSet<_>>()
+        .len();
+    if attempts >= attempt_limit
+        || !routes
+            .iter()
+            .any(|candidate| !failed.contains(&candidate.account_name))
+    {
+        return false;
+    }
+    meta.mark_failover();
+    super::usage_meta::append_routing_diagnostic_event(
+        meta,
+        "codex_session_events",
+        json!({"decision":"retry_account", "account":route.account_name, "reason":reason, "status":status.map(|status| status.as_u16()), "phase":"upstream_precommit"}),
+    );
+    true
 }
 
 #[cfg(test)]

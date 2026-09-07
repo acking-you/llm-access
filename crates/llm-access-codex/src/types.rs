@@ -127,6 +127,8 @@ pub struct PreparedGatewayRequest {
     /// Final account identity header projection, applied after client
     /// compatibility headers.
     pub upstream_identity_headers: Option<http::HeaderMap>,
+    /// Omit an opaque sticky-routing token owned by a different account.
+    pub strip_account_bound_turn_state: bool,
     /// Exact echoed identity values to restore for the caller.
     pub account_identity_restore_map: BTreeMap<String, String>,
     /// Parent thread named by official Codex fork metadata, used only for

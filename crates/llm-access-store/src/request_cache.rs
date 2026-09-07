@@ -101,6 +101,9 @@ pub(crate) struct CachedAuthenticatedKey {
     pub codex_responses_lite_enabled: bool,
     #[serde(default)]
     pub codex_full_request_logging_enabled: bool,
+    /// Skip account RPM admission and accounting for this Codex key.
+    #[serde(default)]
+    pub codex_account_rpm_exempt: bool,
     #[serde(default)]
     pub kiro_thinking_guard_enabled: bool,
     #[serde(default)]
@@ -1173,6 +1176,7 @@ mod tests {
             moderation_fallback_enabled: false,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
+            codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
         }
     }
@@ -1402,6 +1406,7 @@ mod tests {
             moderation_fallback_enabled: false,
             codex_responses_lite_enabled: false,
             codex_full_request_logging_enabled: true,
+            codex_account_rpm_exempt: true,
             kiro_thinking_guard_enabled: false,
         };
 
@@ -1427,6 +1432,7 @@ mod tests {
         .expect("deserialize legacy auth payload");
 
         assert!(!decoded.codex_full_request_logging_enabled);
+        assert!(!decoded.codex_account_rpm_exempt);
     }
 
     #[test]

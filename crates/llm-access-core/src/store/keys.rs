@@ -96,6 +96,9 @@ pub struct AdminKey {
     /// diagnostics.
     #[serde(default)]
     pub codex_full_request_logging_enabled: bool,
+    /// Skip account RPM admission and accounting for this Codex key.
+    #[serde(default)]
+    pub codex_account_rpm_exempt: bool,
     /// Whether repeated fatal Codex errors for the same session are rejected
     /// early for this key.
     #[serde(default)]
@@ -430,6 +433,8 @@ pub struct AdminKeyPatch {
     pub codex_responses_lite_enabled: Option<bool>,
     /// New Codex full request logging toggle.
     pub codex_full_request_logging_enabled: Option<bool>,
+    /// Skip account RPM admission and accounting for this Codex key.
+    pub codex_account_rpm_exempt: Option<bool>,
     /// New Codex strict session-rejection toggle.
     pub codex_strict_session_rejection_enabled: Option<bool>,
     /// Deprecated compatibility alias for the standalone Codex image gateway
@@ -508,6 +513,7 @@ mod tests {
             codex_fast_enabled: true,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
+            codex_account_rpm_exempt: false,
             codex_strict_session_rejection_enabled: false,
             codex_image_generation_enabled: true,
             codex_image_standalone_generation_enabled: true,

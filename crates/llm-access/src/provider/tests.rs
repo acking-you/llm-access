@@ -479,6 +479,7 @@ impl ControlStore for TestStore {
             moderation_fallback_enabled: false,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
+            codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
         }))
     }
@@ -1131,6 +1132,7 @@ struct RecordingControlStore {
     moderation_records: Mutex<Vec<NewModerationBannedSession>>,
     anthropic_channel_errors: Mutex<Vec<(String, String)>>,
     moderation_fallback_enabled: AtomicBool,
+    codex_account_rpm_exempt: AtomicBool,
 }
 
 #[async_trait]
@@ -1157,6 +1159,7 @@ impl ControlStore for RecordingControlStore {
             moderation_fallback_enabled: self.moderation_fallback_enabled.load(Ordering::SeqCst),
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: secret == "codex-logging-secret",
+            codex_account_rpm_exempt: self.codex_account_rpm_exempt.load(Ordering::SeqCst),
             kiro_thinking_guard_enabled: false,
         }))
     }
@@ -1614,6 +1617,7 @@ async fn codex_capacity_continuations_use_the_response_owner_after_account_switc
         let result = select_capacity_route(CapacityRoutingContext {
             limiter: &limiter,
             rpm: &rpm,
+            rpm_exempt: false,
             sessions: &sessions,
             cooldowns: &cooldowns,
             routes: &routes,
@@ -1643,6 +1647,7 @@ async fn codex_capacity_continuations_use_the_response_owner_after_account_switc
     let result = select_capacity_route(CapacityRoutingContext {
         limiter: &limiter,
         rpm: &rpm,
+        rpm_exempt: false,
         sessions: &sessions,
         cooldowns: &cooldowns,
         routes: &routes,
@@ -2440,6 +2445,7 @@ async fn forced_proxy_route_store_overrides_candidates_and_hydrated_routes() {
         moderation_fallback_enabled: false,
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
+        codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
     };
 
@@ -3602,12 +3608,14 @@ async fn codex_http_503_retries_same_account_before_returning_success() {
         &client,
         client.post(&url),
         || client.post(&url),
-        reservation,
+        Some(reservation),
         super::codex_dispatch::CodexHttpRetryContext {
             meta: &mut usage_meta,
             rpm_limiter: &rpm_limiter,
             rpm_scope: "codex:test",
             rpm_limit: 20,
+            rpm_exempt: false,
+            allow_same_account_retry: true,
         },
     )
     .await
@@ -8803,10 +8811,22 @@ async fn codex_dispatch_gives_prompt_cache_key_cpa_upstream_session_precedence()
     let requests = captured.requests.lock().expect("captured requests");
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].conversation_id, None);
-    assert_eq!(requests[0].session_id.as_deref(), Some("thread-anchor"));
-    assert_eq!(requests[0].x_client_request_id.as_deref(), Some("client-request"));
+    assert_eq!(
+        requests[0].session_id.as_deref(),
+        Some(
+            llm_access_codex::request::codex_account_node_id("codex-a", "key-2", "legacy-session")
+                .as_str()
+        )
+    );
+    assert_ne!(requests[0].x_client_request_id.as_deref(), Some("client-request"));
+    assert!(requests[0].x_client_request_id.is_some());
     assert_eq!(requests[0].x_codex_turn_state.as_deref(), Some("stale-turn-state"));
-    assert_eq!(requests[0].body["prompt_cache_key"].as_str(), Some("thread-anchor"));
+    assert_ne!(requests[0].body["prompt_cache_key"].as_str(), Some("thread-anchor"));
+    assert_ne!(
+        requests[0].body["prompt_cache_key"].as_str(),
+        requests[0].session_id.as_deref(),
+        "custom cache partition stays distinct from root"
+    );
 }
 
 #[tokio::test]
@@ -8858,8 +8878,24 @@ async fn codex_dispatch_forwards_only_explicit_thread_metadata_headers() {
     assert_eq!(response.status(), StatusCode::OK);
     let requests = captured.requests.lock().expect("captured requests");
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].session_id.as_deref(), Some("thread-anchor"));
-    assert_eq!(requests[0].x_client_request_id.as_deref(), Some("thread-anchor"));
+    assert_eq!(
+        requests[0].session_id.as_deref(),
+        Some(
+            llm_access_codex::request::codex_account_node_id(
+                "codex-a",
+                "key-2",
+                "session-from-metadata"
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(
+        requests[0].x_client_request_id.as_deref(),
+        Some(
+            llm_access_codex::request::codex_account_node_id("codex-a", "key-2", "thread-anchor")
+                .as_str()
+        )
+    );
     assert_eq!(requests[0].conversation_id, None);
 }
 
@@ -8964,8 +9000,15 @@ async fn codex_dispatch_inherits_parent_account_affinity_for_forks_and_subagents
     {
         let request = &requests[index + 1];
         assert_eq!(request.authorization.as_deref(), Some("Bearer upstream-token-a"));
-        assert_eq!(request.body["prompt_cache_key"], format!("cache-{thread}"));
-        assert_eq!(request.session_id.as_deref(), Some(format!("cache-{thread}").as_str()));
+        assert_ne!(request.body["prompt_cache_key"], format!("cache-{thread}"));
+        assert_ne!(request.body["prompt_cache_key"].as_str(), request.session_id.as_deref());
+        assert_eq!(
+            request.session_id.as_deref(),
+            Some(
+                llm_access_codex::request::codex_account_node_id("codex-a", "key-2", thread)
+                    .as_str()
+            )
+        );
     }
 }
 
@@ -9018,7 +9061,7 @@ async fn codex_dispatch_uses_cpa_cache_key_as_upstream_session() {
     let requests = captured.requests.lock().expect("captured requests");
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].conversation_id, None);
-    assert_eq!(requests[0].x_client_request_id, None);
+    assert_eq!(requests[0].x_client_request_id, requests[0].session_id);
     let prompt_cache_key = requests[0].body["prompt_cache_key"]
         .as_str()
         .expect("CPA cache identity");
@@ -10039,7 +10082,6 @@ async fn codex_dispatch_fails_over_recoverable_overload_in_sse_stream() {
     );
     assert_eq!(auths, vec![
         "Bearer upstream-token-a".to_string(),
-        "Bearer upstream-token-a".to_string(),
         "Bearer upstream-token-b".to_string(),
         "Bearer upstream-token-b".to_string(),
     ]);
@@ -10092,7 +10134,7 @@ async fn codex_dispatch_overload_cooldown_does_not_suppress_other_models() {
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
 
     assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(first_request_count, 4);
+    assert_eq!(first_request_count, 3);
     assert_eq!(same_model.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(same_model.headers().contains_key(header::RETRY_AFTER));
     assert_eq!(same_model_request_count, first_request_count);
@@ -10174,7 +10216,6 @@ async fn codex_dispatch_fails_over_chat_stream_error_before_first_client_chunk()
         .collect::<Vec<_>>();
     assert_eq!(auths, vec![
         "Bearer upstream-token-a".to_string(),
-        "Bearer upstream-token-a".to_string(),
         "Bearer upstream-token-b".to_string(),
     ]);
     let final_upstream_body = requests
@@ -10189,7 +10230,7 @@ async fn codex_dispatch_fails_over_chat_stream_error_before_first_client_chunk()
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 200);
     assert_eq!(events[0].quota_failover_count, 1);
-    assert_eq!(events[0].retry.same_account_retry_count, 1);
+    assert_eq!(events[0].retry.same_account_retry_count, 0);
     assert_eq!(events[0].account_name.as_deref(), Some("codex-b"));
     let recorded_upstream_body: serde_json::Value = serde_json::from_str(
         events[0]
@@ -10374,7 +10415,6 @@ async fn codex_dispatch_fails_over_responses_error_after_long_lifecycle_prelude(
         .collect::<Vec<_>>();
     assert_eq!(auths, vec![
         "Bearer upstream-token-a".to_string(),
-        "Bearer upstream-token-a".to_string(),
         "Bearer upstream-token-b".to_string(),
     ]);
     drop(requests);
@@ -10452,7 +10492,6 @@ async fn codex_dispatch_fails_over_anthropic_stream_error_before_first_client_ch
         .filter_map(|request| request.authorization.clone())
         .collect::<Vec<_>>();
     assert_eq!(auths, vec![
-        "Bearer upstream-token-a".to_string(),
         "Bearer upstream-token-a".to_string(),
         "Bearer upstream-token-b".to_string(),
     ]);
@@ -10755,7 +10794,14 @@ async fn codex_dispatch_cyber_policy_records_and_blocks_derived_cpa_session() {
         .session_id
         .clone()
         .expect("CPA upstream session header");
-    assert_eq!(record.session_id, upstream_session);
+    assert_eq!(
+        llm_access_codex::request::codex_account_node_id(
+            "codex-a",
+            "key-usage",
+            &record.session_id
+        ),
+        upstream_session
+    );
 }
 
 #[tokio::test]
@@ -11007,17 +11053,37 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
         .filter(|request| request.body["model"] == "codex-auto-review")
         .collect::<Vec<_>>();
     assert_eq!(review_requests.len(), 2);
-    assert_eq!(review_requests[0].body["prompt_cache_key"], "guardian:benign-cyber-session");
-    assert_eq!(review_requests[1].body["prompt_cache_key"], "guardian:dynamic-cyber-session");
-    assert_eq!(review_requests[0].session_id.as_deref(), Some("benign-cyber-session"));
-    assert_eq!(review_requests[1].session_id.as_deref(), Some("dynamic-cyber-session"));
+    assert_ne!(review_requests[0].body["prompt_cache_key"], "guardian:benign-cyber-session");
+    assert_ne!(review_requests[1].body["prompt_cache_key"], "guardian:dynamic-cyber-session");
+    assert_eq!(
+        review_requests[0].session_id.as_deref(),
+        Some(
+            llm_access_codex::request::codex_account_node_id(
+                "codex-a",
+                "review-key",
+                "benign-cyber-session"
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(
+        review_requests[1].session_id.as_deref(),
+        Some(
+            llm_access_codex::request::codex_account_node_id(
+                "codex-a",
+                "review-key",
+                "dynamic-cyber-session"
+            )
+            .as_str()
+        )
+    );
     assert_ne!(review_requests[0].session_id, review_requests[1].session_id);
     assert!(review_requests.iter().all(|request| {
         request
             .x_client_request_id
             .as_deref()
             .and_then(|thread_id| uuid::Uuid::parse_str(thread_id).ok())
-            .is_some_and(|thread_id| thread_id.get_version_num() == 7)
+            .is_some_and(|thread_id| thread_id.get_version_num() == 5)
     }));
     assert!(review_requests.iter().all(|request| {
         request.body["client_metadata"]["session_id"]
@@ -11477,7 +11543,8 @@ async fn codex_compact_does_not_treat_conversation_header_as_upstream_identity()
     let requests = captured.requests.lock().expect("captured requests");
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].conversation_id, None);
-    assert_eq!(requests[0].x_client_request_id, None);
+    assert_ne!(requests[0].x_client_request_id.as_deref(), Some("compact-thread"));
+    assert!(requests[0].x_client_request_id.is_some(), "account-scoped request identity");
     let prompt_cache_key = requests[0].body["prompt_cache_key"]
         .as_str()
         .expect("CPA compact session identity");
@@ -13551,10 +13618,10 @@ async fn codex_dispatch_falls_back_across_rpm_limited_accounts_without_extra_ups
         super::provider_entry(state.clone(), codex_limit_test_request("gpt-5.5", "rpm-session-a"))
             .await;
     let second =
-        super::provider_entry(state.clone(), codex_limit_test_request("gpt-5.5", "rpm-session-b"))
+        super::provider_entry(state.clone(), codex_limit_test_request("gpt-5.5", "rpm-session-a"))
             .await;
     let third =
-        super::provider_entry(state, codex_limit_test_request("gpt-5.5", "rpm-session-c")).await;
+        super::provider_entry(state, codex_limit_test_request("gpt-5.5", "rpm-session-a")).await;
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
 
     assert_eq!(first.status(), StatusCode::OK);
@@ -13566,6 +13633,13 @@ async fn codex_dispatch_falls_back_across_rpm_limited_accounts_without_extra_ups
         .expect("RPM response body");
     let body = String::from_utf8(body.to_vec()).expect("utf8 RPM response");
     assert!(body.contains("account_rpm_limit_exceeded"), "body: {body}");
+    {
+        let requests = captured.requests.lock().expect("captured requests");
+        assert_ne!(
+            requests[0].session_id, requests[1].session_id,
+            "same client session gets a separate identity on each account"
+        );
+    }
     assert_eq!(
         captured.requests.lock().expect("captured requests").len(),
         2,
@@ -19222,6 +19296,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         moderation_fallback_enabled: false,
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
+        codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
     };
     let meta = super::ProviderUsageMetadata {
@@ -19318,6 +19393,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         moderation_fallback_enabled: false,
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
+        codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
     };
     let meta = super::ProviderUsageMetadata {
@@ -19422,6 +19498,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         moderation_fallback_enabled: false,
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
+        codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
     };
     let mut route = static_kiro_route();

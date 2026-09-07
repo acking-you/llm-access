@@ -144,6 +144,8 @@ pub struct KeyDispatchEntry {
     pub codex_responses_lite_enabled: bool,
     /// Full Codex request logging.
     pub codex_full_request_logging_enabled: bool,
+    /// Skip account RPM admission and accounting for this Codex key.
+    pub codex_account_rpm_exempt: bool,
     /// Kiro thinking guard.
     pub kiro_thinking_guard_enabled: bool,
     /// Route strategy storage string.
@@ -174,6 +176,7 @@ impl KeyDispatchEntry {
             billable_tokens_used: self.billable_tokens_used,
             codex_responses_lite_enabled: self.codex_responses_lite_enabled,
             codex_full_request_logging_enabled: self.codex_full_request_logging_enabled,
+            codex_account_rpm_exempt: self.codex_account_rpm_exempt,
             kiro_thinking_guard_enabled: self.kiro_thinking_guard_enabled,
             moderation_fallback_enabled: self.policy.moderation_fallback_enabled,
         }

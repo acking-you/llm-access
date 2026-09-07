@@ -1,8 +1,8 @@
 //! Per-account upstream retry policy.
 //!
-//! This is deliberately separate from account failover: a 503 is retried on
-//! the same account first, while the outer dispatcher decides whether an
-//! exhausted retry budget should cool down or fail over to another account.
+//! When another account is available, return a 503 to the account loop for
+//! failover immediately. With no alternative, retain bounded same-account
+//! retries. Both paths keep normal RPM accounting unless the key is exempt.
 
 use std::time::Instant;
 
@@ -50,30 +50,34 @@ pub(in crate::provider) struct CodexHttpRetryContext<'a> {
     pub(in crate::provider) rpm_limiter: &'a RpmLimiter,
     pub(in crate::provider) rpm_scope: &'a str,
     pub(in crate::provider) rpm_limit: u64,
+    pub(in crate::provider) rpm_exempt: bool,
+    pub(in crate::provider) allow_same_account_retry: bool,
 }
 
-/// Match codex-rs's transport policy for HTTP 503 overload responses.
+/// Use bounded HTTP 503 overload retries only when no other account is
+/// available.
 ///
-/// The retry budget belongs to one account. Every retry re-reserves RPM and
-/// emits a diagnostic event, so usage metrics can distinguish upstream 503s
+/// The retry budget belongs to one account. Each non-exempt retry reserves RPM
+/// and emits a diagnostic event, so usage metrics can distinguish upstream 503s
 /// from local account failover or cooldown decisions.
 pub(in crate::provider) async fn send_codex_request_with_http_retries<F>(
     client: &reqwest::Client,
     initial_request: reqwest::RequestBuilder,
     mut retry_request: F,
-    initial_reservation: RpmReservation,
+    initial_reservation: Option<RpmReservation>,
     context: CodexHttpRetryContext<'_>,
 ) -> Result<reqwest::Response, CodexRequestSendError>
 where
     F: FnMut() -> reqwest::RequestBuilder,
 {
     let mut response =
-        send_upstream_request(client, initial_request, context.meta, Some(initial_reservation))
+        send_upstream_request(client, initial_request, context.meta, initial_reservation)
             .await
             .map_err(|_| CodexRequestSendError::Transport)?;
 
     for attempt in 1..=CODEX_HTTP_MAX_RETRIES {
-        if response.status() != StatusCode::SERVICE_UNAVAILABLE {
+        if response.status() != StatusCode::SERVICE_UNAVAILABLE || !context.allow_same_account_retry
+        {
             return Ok(response);
         }
 
@@ -83,11 +87,15 @@ where
         let _ = response.bytes().await;
         let delay = record_codex_overload_retry(context.meta, attempt, "codex_http_5xx");
         tokio::time::sleep(delay).await;
-        let reservation = context
-            .rpm_limiter
-            .try_reserve(context.rpm_scope, context.rpm_limit, Instant::now())
-            .map_err(CodexRequestSendError::Rpm)?;
-        response = send_upstream_request(client, retry_request(), context.meta, Some(reservation))
+        let reservation = super::super::codex_capacity_routing::reserve_account_rpm(
+            context.rpm_limiter,
+            context.rpm_scope,
+            context.rpm_limit,
+            context.rpm_exempt,
+            Instant::now(),
+        )
+        .map_err(CodexRequestSendError::Rpm)?;
+        response = send_upstream_request(client, retry_request(), context.meta, reservation)
             .await
             .map_err(|_| CodexRequestSendError::Transport)?;
     }

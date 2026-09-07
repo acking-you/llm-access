@@ -692,6 +692,7 @@ impl AdminKeyStore for EmptyAdminKeyStore {
             codex_fast_enabled: true,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
+            codex_account_rpm_exempt: false,
             codex_strict_session_rejection_enabled: false,
             codex_image_generation_enabled: true,
             codex_image_standalone_generation_enabled: true,

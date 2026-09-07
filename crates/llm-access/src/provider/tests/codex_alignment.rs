@@ -290,13 +290,20 @@ async fn guardian_http_routes_preserve_instructions_and_parent_response_on_the_w
 
 #[tokio::test]
 async fn guardian_websocket_reselects_parent_account_and_keeps_child_cache_on_continuation() {
+    for (exempt, fail_first) in [(false, false), (true, false), (false, true)] {
+        assert_guardian_websocket_identity_and_rpm(exempt, fail_first).await;
+    }
+}
+
+async fn assert_guardian_websocket_identity_and_rpm(exempt: bool, fail_first: bool) {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("upstream env lock");
     type CapturedFrames = Arc<Mutex<Vec<(HeaderMap, serde_json::Value)>>>;
     let captured = CapturedFrames::default();
     let upstream = Router::new().route("/v1/guardian-classifier", get(
-        |State(captured): State<CapturedFrames>, headers: HeaderMap, ws: axum::extract::ws::WebSocketUpgrade| async move {
+        move |State(captured): State<CapturedFrames>, headers: HeaderMap, ws: axum::extract::ws::WebSocketUpgrade| async move {
+            if fail_first && headers[header::AUTHORIZATION] == "Bearer upstream-token-a" { return (StatusCode::SERVICE_UNAVAILABLE, "temporary overload").into_response(); }
             ws.on_upgrade(move |mut socket| async move {
                 while let Some(Ok(axum::extract::ws::Message::Text(text))) = socket.recv().await {
                     let frame: serde_json::Value = serde_json::from_str(&text).expect("frame");
@@ -323,27 +330,43 @@ async fn guardian_websocket_reselects_parent_account_and_keeps_child_cache_on_co
     ];
     for route in &mut routes {
         route.session_capacity = Default::default();
+        if exempt {
+            route.account_request_rpm_limit = 1;
+        }
     }
+    let store = Arc::new(RecordingControlStore::default());
+    store
+        .codex_account_rpm_exempt
+        .store(exempt, Ordering::SeqCst);
     let state = super::super::ProviderState::new(
-        Arc::new(TestStore),
+        store.clone(),
         Arc::new(StaticMultiCodexRouteStore {
             codex_routes: routes,
             kiro_route: static_kiro_route(),
         }),
     );
+    if exempt {
+        state
+            .rpm_limiter
+            .try_reserve("codex:codex-b", 1, Instant::now())
+            .expect("fill account window")
+            .commit();
+    }
     let config = CodexAffinityRuntimeConfig::default();
     let parent = build_codex_affinity_id(
-        "key-2",
+        "key-usage",
         Some("parent-session"),
         Some(CodexResolvedSessionSource::HeaderSessionId),
     )
     .expect("parent affinity");
+    state.codex_session_affinity.remember(
+        &parent,
+        if fail_first { "codex-a" } else { "codex-b" },
+        &config,
+    );
     state
         .codex_session_affinity
-        .remember(&parent, "codex-b", &config);
-    state
-        .codex_session_affinity
-        .index_thread("key-2", Some("parent-thread"), &parent, &config);
+        .index_thread("key-usage", Some("parent-thread"), &parent, &config);
     let gateway = Router::new()
         .route(
             "/api/llm-gateway/guardian-classifier",
@@ -356,7 +379,7 @@ async fn guardian_websocket_reselects_parent_account_and_keeps_child_cache_on_co
                 },
             ),
         )
-        .with_state(state);
+        .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("gateway listener");
@@ -422,6 +445,28 @@ async fn guardian_websocket_reselects_parent_account_and_keeps_child_cache_on_co
             .expect("replayed WebSocket message");
         assert_eq!(message["internal_chat_message_metadata_passthrough"]["turn_id"], "client-turn");
     }
+    assert_eq!(
+        state.codex_accounts_runtime(&["codex-b".into()])["accounts"][0]["rpm"]["observed"],
+        if exempt { 1 } else { 2 }
+    );
+    wait_for_usage_event_count(store.as_ref(), 2).await;
+    if fail_first {
+        let events = store.usage_events.lock().expect("usage");
+        let diagnostics: Value = serde_json::from_str(
+            events[0]
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("json");
+        assert!(diagnostics["codex_session_events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .any(|event| event["decision"] == "retry_account"
+                && event["reason"] == "websocket_upstream_handshake"
+                && event["status"] == 503));
+    }
     let frames = captured.lock().expect("captured frames");
     assert_eq!(frames.len(), 2);
     assert_eq!(frames[0].1["prompt_cache_key"], frames[1].1["prompt_cache_key"]);
@@ -440,4 +485,223 @@ async fn guardian_websocket_reselects_parent_account_and_keeps_child_cache_on_co
             assert!(frame.to_string().contains("Guardian policy"));
         }
     }
+}
+
+#[tokio::test]
+async fn retryable_errors_switch_accounts_and_project_from_original_identity() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream env lock");
+    type Captures = Arc<Mutex<Vec<(HeaderMap, Value)>>>;
+    for status in [0, 408, 429, 500, 502, 503, 504] {
+        let captures = Captures::default();
+        let app = Router::new().route("/v1/responses", post(
+            move |State(captures): State<Captures>, headers: HeaderMap, request: Request<Body>| async move {
+                let bytes = read_codex_upstream_request_body(&headers, request).await;
+                let body: Value = serde_json::from_slice(&bytes).expect("upstream body");
+                let first = headers[header::AUTHORIZATION] == "Bearer retry-a";
+                captures.lock().expect("capture").push((headers, body.clone()));
+                if first {
+                    if status == 408 {
+                        return (StatusCode::REQUEST_TIMEOUT, axum::Json(json!({"error":{"message":"request deadline elapsed"}}))).into_response();
+                    }
+                    if status == 0 {
+                        let chunks = futures_util::stream::iter([Ok(Bytes::from_static(b"{")), Err(std::io::Error::other("mock truncated error body"))]).then(|chunk| async move { if chunk.is_err() { tokio::time::sleep(Duration::from_millis(10)).await; } chunk });
+                        return Response::builder().status(StatusCode::BAD_GATEWAY).header(header::CONTENT_LENGTH, "1000").body(Body::from_stream(chunks)).expect("truncated response");
+                    }
+                    return (StatusCode::from_u16(status).expect("status"), axum::Json(json!({"error":{"code":if status == 503 {"server_is_overloaded"} else if status == 429 {"rate_limit_exceeded"} else {"internal_server_error"},"message":"temporary upstream failure"}}))).into_response();
+                }
+                ([(header::CONTENT_TYPE, "text/event-stream")], format!("event: response.completed\ndata: {}\n\n", json!({"type":"response.completed","response":{"id":"resp-b","status":"completed","model":body["model"],"client_metadata":body["client_metadata"],"prompt_cache_key":body["prompt_cache_key"],"output":[],"usage":{"input_tokens":10,"output_tokens":1,"total_tokens":11}}}))).into_response()
+            }
+        )).with_state(captures.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        std::env::set_var(
+            "CODEX_UPSTREAM_BASE_URL",
+            format!("http://{}", listener.local_addr().expect("address")),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("server");
+        });
+        let store = Arc::new(RecordingControlStore::default());
+        let mut routes = vec![
+            codex_route_for_account("retry-a", "retry-a"),
+            codex_route_for_account("retry-b", "retry-b"),
+        ];
+        // Isolation is independent of the operator's session-capacity toggle.
+        if status == 500 {
+            for route in &mut routes {
+                route.session_capacity.max_root_sessions = 0;
+            }
+        }
+        let state = super::super::ProviderState::new(
+            store.clone(),
+            Arc::new(StaticMultiCodexRouteStore {
+                codex_routes: routes,
+                kiro_route: static_kiro_route(),
+            }),
+        );
+        let mut request_body = identity_wire_body("guardian-v2:parent-thread", "client-thread");
+        request_body["client_metadata"]["x-codex-turn-state"] = json!("sticky-token-a");
+        let make_request = || {
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(header::AUTHORIZATION, "Bearer codex-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-codex-turn-state", "sticky-token-a")
+                .body(Body::from(request_body.to_string()))
+                .expect("request")
+        };
+        let response = super::super::provider_entry(state.clone(), make_request()).await;
+        let actual = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response");
+        if status == 503 {
+            let later = super::super::provider_entry(state, make_request()).await;
+            assert_eq!(later.status(), StatusCode::OK);
+            let _ = to_bytes(later.into_body(), usize::MAX)
+                .await
+                .expect("later response");
+        }
+        std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+        server.abort();
+        assert_eq!(actual, StatusCode::OK, "status {status}: {}", String::from_utf8_lossy(&bytes));
+        let response: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(response["prompt_cache_key"], "guardian-v2:parent-thread");
+        assert_eq!(response["client_metadata"]["thread_id"], "client-thread");
+        assert_eq!(response["client_metadata"]["turn_id"], "client-turn");
+        {
+            let requests = captures.lock().expect("captures");
+            assert_eq!(
+                requests.len(),
+                if status == 503 { 3 } else { 2 },
+                "status {status} must prefer another account"
+            );
+            for (index, (headers, body)) in requests.iter().enumerate() {
+                assert_identity_on_wire(headers, body, "client-thread");
+                assert_eq!(headers.get("x-codex-turn-state").is_some(), index == 0);
+                assert_eq!(body["client_metadata"].get("x-codex-turn-state").is_some(), index == 0);
+                let account = if index == 0 { "retry-a" } else { "retry-b" };
+                assert_eq!(
+                    body["client_metadata"]["turn_id"],
+                    llm_access_codex::request::codex_account_node_id(
+                        account,
+                        "key-usage",
+                        "client-turn"
+                    )
+                );
+            }
+            assert_ne!(requests[0].0["session-id"], requests[1].0["session-id"]);
+            assert_ne!(requests[0].1["prompt_cache_key"], requests[1].1["prompt_cache_key"]);
+        }
+        wait_for_usage_event_count(store.as_ref(), 1).await;
+        let events = store.usage_events.lock().expect("usage");
+        let diagnostics: Value = serde_json::from_str(
+            events[0]
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("json");
+        let timeline = diagnostics["codex_session_events"]
+            .as_array()
+            .expect("timeline");
+        assert!(timeline
+            .iter()
+            .any(|event| event["decision"] == "retry_account"
+                && event["account"] == "retry-a"
+                && event["status"] == if status == 0 { 502 } else { status }));
+        assert_eq!(diagnostics["codex_identity_projection"]["previous_account"], "retry-a");
+        assert_eq!(diagnostics["codex_identity_projection"]["account"], "retry-b");
+        assert_eq!(diagnostics["codex_identity_projection"]["account_changed"], true);
+        assert_eq!(diagnostics["codex_identity_projection"]["turn_state_dropped"], true);
+        assert!(
+            events[0].error_class.is_none(),
+            "successful failover must not retain a terminal error"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rpm_exempt_key_bypasses_full_window_without_counting_and_keeps_session_limits() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream env lock");
+    let captured = Arc::new(CapturedCodexUpstream::default());
+    let upstream = spawn_codex_test_upstream(captured.clone(), post(fake_codex_responses)).await;
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream);
+    let mut route = codex_route_for_account("exempt-account", "token");
+    route.account_request_rpm_limit = 1;
+    route.session_capacity.max_root_sessions = 1;
+    route.session_capacity.subagent_fallback_enabled = false;
+    let store = Arc::new(RecordingControlStore::default());
+    let state = super::super::ProviderState::new(
+        store.clone(),
+        Arc::new(StaticMultiCodexRouteStore {
+            codex_routes: vec![route],
+            kiro_route: static_kiro_route(),
+        }),
+    );
+    for exempt in [false, true, true] {
+        store
+            .codex_account_rpm_exempt
+            .store(exempt, Ordering::SeqCst);
+        let response = super::super::provider_entry(
+            state.clone(),
+            codex_limit_test_request("gpt-5.5", "same-root"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("drain");
+    }
+    let rejected = super::super::provider_entry(
+        state.clone(),
+        codex_limit_test_request("gpt-5.5", "different-root"),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = to_bytes(rejected.into_body(), usize::MAX)
+        .await
+        .expect("capacity rejection");
+    assert!(String::from_utf8_lossy(&body).contains("session_"));
+    store
+        .codex_account_rpm_exempt
+        .store(false, Ordering::SeqCst);
+    let rejected = super::super::provider_entry(
+        state.clone(),
+        codex_limit_test_request("gpt-5.5", "same-root"),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    let _ = to_bytes(rejected.into_body(), usize::MAX)
+        .await
+        .expect("drain");
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+    assert_eq!(captured.requests.lock().expect("capture").len(), 3);
+    assert_eq!(
+        state.codex_accounts_runtime(&["exempt-account".into()])["accounts"][0]["rpm"]["observed"],
+        1
+    );
+    wait_for_usage_event_count(store.as_ref(), 5).await;
+    let events = store.usage_events.lock().expect("usage");
+    let exempt: Vec<_> = events
+        .iter()
+        .filter(|event| event.status_code == 200)
+        .map(|event| {
+            serde_json::from_str::<Value>(
+                event
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .expect("diagnostics"),
+            )
+            .expect("json")["codex_account_capacity"]["rpm_exempt"]
+                .clone()
+        })
+        .collect();
+    assert_eq!(exempt, vec![json!(false), json!(true), json!(true)]);
 }

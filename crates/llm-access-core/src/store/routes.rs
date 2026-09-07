@@ -44,6 +44,8 @@ pub struct AuthenticatedKey {
     pub codex_responses_lite_enabled: bool,
     /// Whether every Codex request should retain full request payloads.
     pub codex_full_request_logging_enabled: bool,
+    /// Skip account RPM admission and accounting for this Codex key.
+    pub codex_account_rpm_exempt: bool,
     /// Whether latest-user-turn Kiro probe review is enabled.
     pub kiro_thinking_guard_enabled: bool,
     /// Whether an AI-reviewed moderation rejection falls back to the global

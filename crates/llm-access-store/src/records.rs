@@ -77,6 +77,8 @@ pub struct KeyRouteConfig {
     pub codex_responses_lite_enabled: bool,
     /// Whether every Codex request should retain full request payloads.
     pub codex_full_request_logging_enabled: bool,
+    /// Skip account RPM admission and accounting for this Codex key.
+    pub codex_account_rpm_exempt: bool,
     /// Whether repeated fatal Codex session errors are rejected early.
     pub codex_strict_session_rejection_enabled: bool,
     /// Whether Codex image generation/edit requests are enabled through the

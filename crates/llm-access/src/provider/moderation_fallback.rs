@@ -1416,6 +1416,7 @@ mod tests {
             moderation_fallback_enabled: true,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
+            codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
         }
     }

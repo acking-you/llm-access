@@ -44,7 +44,7 @@ aliases use the stricter enabled policy, including the longer rolling window.
 4. If RPM or all permitted root/child capacities are exhausted, return a local
    429 with `Retry-After`. Upstream cooldowns and retry policy still apply.
 
-IDs use a deterministic account/key namespace. Headers, flat client metadata,
+IDs use a deterministic account/key namespace even when capacity admission is disabled. Headers, flat client metadata,
 and serialized turn metadata use the same projection. The client's logical
 identity continues to own moderation, session rejection, and local affinity.
 Echoed protocol identifiers are restored without rewriting model text or
@@ -73,7 +73,7 @@ ledger even if that request fails. Child traffic refreshes the root's exposure
 window. Active requests and open mapped WebSockets pin their root positions;
 they are never evicted to admit a new root.
 
-For enabled pools, WebSocket admission happens on the first Responses frame,
+WebSocket admission happens on the first Responses frame,
 before opening the upstream connection. The resulting connection stays on
 the selected account/thread. Each frame reserves RPM separately. WebSocket
 `previous_response_id` requests use the account that actually emitted that
@@ -99,8 +99,11 @@ identity; missing identity returns `session_identity_required` (400).
 
 Usage details show the selection sequence and final client/account identities:
 
-- `codex_session_events`: account skips, normal admissions, mounts, reuse, and
+- `codex_session_events`: account skips, normal admissions, mounts, reuse, retry reasons/status,
+  per-attempt identity field mappings, removed foreign sticky-routing tokens, and
   terminal capacity rejection (bounded to 64 steps).
+- `codex_identity_projection`: final identity projection, prior account, whether
+  the account changed, and whether foreign turn state was removed.
 - `codex_session_capacity`: the final selected assignment and admission limits.
 - `codex_account_capacity`: account capacity at request start, including the
   current RPM reservation, even when root admission is disabled.
@@ -140,3 +143,33 @@ projection, and continuation behavior against HTTP and WebSocket mocks.
 Whether the upstream applies the same session accounting to gateway-created
 children as to native children requires observing real upstream traffic; this
 feature does not promise additional server-side quota.
+
+## Key routing and RPM exemptions
+
+Fallback stays inside the key's configured route scope. An `auto` key bound to
+an account group containing one account has only one candidate. Expand that
+group to allow failover to additional accounts; ordinary affinity is a preference,
+not an exclusive account constraint. Usage shows the resolved candidate count.
+
+**Codex Keys → edit → 账号 RPM 豁免** controls `codex_account_rpm_exempt`, default
+`false`. Administrators may patch this boolean for dedicated review keys. The
+policy follows the authenticated key, not the client-supplied model name.
+An exempt request bypasses local account RPM checks and creates no account RPM
+reservation, including HTTP retries and every WebSocket frame. Concurrency,
+pacing, session capacity, upstream limits, moderation, tokens, and Usage remain
+enforced/recorded. Runtime account RPM continues to reflect actual non-exempt
+starts; Usage labels exempt requests and their unchanged account snapshots.
+
+Recoverable HTTP errors and buffered-response read failures can fail over before
+any downstream output. With another distinct account available, HTTP/SSE 503
+prefers that account; bounded same-account overload retries remain when the
+candidate pool has no alternative. WebSocket first-frame handshake/send failures
+also retry eligible accounts before forwarding a response. Established WebSocket
+continuations retain their response owner, and emitted responses are never replayed.
+
+Each attempt projects from the original client request. The opaque
+`x-codex-turn-state` token is not UUID-mapped: a bounded process-local LRU stores
+hashed token ownership, so a token from another account is removed from both
+headers and frame metadata. Ownership survives subsequent calls in the same turn,
+where Codex may continue sending the original token. Token values are not included
+in the identity summary. This cache, like the other routing state, resets on restart.

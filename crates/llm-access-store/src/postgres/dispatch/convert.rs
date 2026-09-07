@@ -170,6 +170,7 @@ pub(crate) fn key_entry_from_bundle(
         billable_tokens_used: bundle.rollup.billable_tokens,
         codex_responses_lite_enabled: bundle.route.codex_responses_lite_enabled,
         codex_full_request_logging_enabled: bundle.route.codex_full_request_logging_enabled,
+        codex_account_rpm_exempt: bundle.route.codex_account_rpm_exempt,
         kiro_thinking_guard_enabled: bundle.route.kiro_thinking_guard_enabled,
         route_strategy: bundle
             .route
@@ -200,6 +201,7 @@ pub(super) fn key_entry_from_kiro_snapshot(
         billable_tokens_used: snapshot.key.billable_tokens_used,
         codex_responses_lite_enabled: snapshot.key.codex_responses_lite_enabled,
         codex_full_request_logging_enabled: snapshot.key.codex_full_request_logging_enabled,
+        codex_account_rpm_exempt: snapshot.key.codex_account_rpm_exempt,
         kiro_thinking_guard_enabled: snapshot.key.kiro_thinking_guard_enabled,
         route_strategy: snapshot.route_strategy.clone(),
         account_group_id: snapshot.account_group_id_at_event.clone(),
@@ -263,6 +265,7 @@ pub(super) fn key_entry_from_codex_snapshot(
         billable_tokens_used: snapshot.key.billable_tokens_used,
         codex_responses_lite_enabled: snapshot.key.codex_responses_lite_enabled,
         codex_full_request_logging_enabled: snapshot.key.codex_full_request_logging_enabled,
+        codex_account_rpm_exempt: snapshot.key.codex_account_rpm_exempt,
         kiro_thinking_guard_enabled: snapshot.key.kiro_thinking_guard_enabled,
         route_strategy: snapshot.route_strategy.clone(),
         account_group_id: snapshot.account_group_id_at_event.clone(),
@@ -381,6 +384,7 @@ pub(super) fn authenticated_key_from_entry(key: &KeyDispatchEntry) -> CachedAuth
         billable_tokens_used: key.billable_tokens_used,
         codex_responses_lite_enabled: key.codex_responses_lite_enabled,
         codex_full_request_logging_enabled: key.codex_full_request_logging_enabled,
+        codex_account_rpm_exempt: key.codex_account_rpm_exempt,
         kiro_thinking_guard_enabled: key.kiro_thinking_guard_enabled,
         moderation_fallback_enabled: key.policy.moderation_fallback_enabled,
     }

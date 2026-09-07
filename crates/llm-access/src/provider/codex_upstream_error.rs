@@ -342,7 +342,7 @@ fn classify_status_and_message(status: StatusCode, message: &str) -> CodexUpstre
     ) {
         return CodexUpstreamErrorClass::InvalidRequest;
     }
-    if status == StatusCode::TOO_MANY_REQUESTS {
+    if matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS) {
         return CodexUpstreamErrorClass::Retryable;
     }
     if status.is_server_error() {

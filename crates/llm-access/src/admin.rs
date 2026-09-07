@@ -751,6 +751,8 @@ pub(crate) struct PatchLlmGatewayKeyRequest {
     codex_responses_lite_enabled: Option<bool>,
     #[serde(default)]
     codex_full_request_logging_enabled: Option<bool>,
+    /// Skip account RPM admission and accounting for this Codex key.
+    codex_account_rpm_exempt: Option<bool>,
     #[serde(default)]
     codex_strict_session_rejection_enabled: Option<bool>,
     #[serde(default)]

@@ -982,6 +982,7 @@ impl ControlStore for PostgresControlRepository {
 #[cfg(test)]
 mod tests {
     mod astra_pricing_tests;
+    mod rpm_exemption_tests;
     mod session_capacity_tests;
     use std::{collections::HashSet, sync::OnceLock};
 

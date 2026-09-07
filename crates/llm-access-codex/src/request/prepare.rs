@@ -567,6 +567,7 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
         resolved_session_source: resolved_session.as_ref().map(|session| session.source),
         upstream_session_id: resolved_session.as_ref().map(|session| session.id.clone()),
         upstream_identity_headers: None,
+        strip_account_bound_turn_state: false,
         account_identity_restore_map: Default::default(),
         forked_from_thread_id: identity.forked_from_thread_id,
         affinity_thread_id: identity.thread_id,

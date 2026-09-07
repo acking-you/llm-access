@@ -353,6 +353,8 @@ pub(super) struct RuntimeAccount {
 pub(super) struct CodexSessionCapacity {
     accounts: Mutex<HashMap<String, AccountSessions>>,
     registry: Mutex<HashMap<String, RuntimeAccount>>,
+    // Hash opaque tokens to bound memory and keep credentials out of diagnostics.
+    turn_state_owners: Mutex<lru::LruCache<[u8; 32], String>>,
     pub started_at: Instant,
     pub instance_id: String,
 }
@@ -362,6 +364,9 @@ impl Default for CodexSessionCapacity {
         Self {
             accounts: Mutex::default(),
             registry: Mutex::default(),
+            turn_state_owners: Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(16_384).expect("positive cache capacity"),
+            )),
             started_at: Instant::now(),
             instance_id: uuid::Uuid::new_v4().to_string(),
         }
@@ -369,11 +374,32 @@ impl Default for CodexSessionCapacity {
 }
 
 impl CodexSessionCapacity {
-    pub fn has_bindings(&self) -> bool {
-        self.accounts
-            .lock()
-            .values()
-            .any(|account| !account.bindings.is_empty())
+    /// Sticky routing belongs to the account that first accepted a token.
+    /// Remember ownership across requests: Codex retains its first token for
+    /// the whole turn, so checking only the immediate failover is insufficient.
+    pub fn foreign_turn_state(
+        &self,
+        owner: &str,
+        token: &str,
+        identity: &str,
+        previous_account: Option<&str>,
+    ) -> bool {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(owner.len().to_be_bytes());
+        digest.update(owner);
+        digest.update(token);
+        let key: [u8; 32] = digest.finalize().into();
+        let previous_identity = previous_account.and_then(|name| {
+            self.registry
+                .lock()
+                .get(name)
+                .map(|account| account.identity.clone())
+        });
+        let mut owners = self.turn_state_owners.lock();
+        let observed_owner =
+            owners.get_or_insert(key, || previous_identity.unwrap_or_else(|| identity.to_string()));
+        observed_owner != identity
     }
 
     pub fn register(&self, settings: RuntimeAccount) {
