@@ -105,6 +105,14 @@ Usage details show the selection sequence and final client/account identities:
 - `codex_account_capacity`: account capacity at request start, including the
   current RPM reservation, even when root admission is disabled.
 
+The timeline labels recorded normal/fallback phases, explains capacity and
+continuation rejections, and shows root/child occupancy and suggested waits.
+Admission does not imply upstream success; the HTTP/stream outcome remains
+the request's result. Identity summaries do not require full body logging.
+Other transformed fields are available in the headers and body inspectors;
+ordinary successful requests retain full bodies only when the key enables
+full request logging.
+
 The account inventory and account editor poll a small runtime endpoint every
 five seconds while visible:
 
@@ -122,6 +130,9 @@ policy, a snapshot timestamp, and the process instance ID/uptime. It reads the
 same in-memory state used for admission, without querying usage analytics.
 Load account inventory/details before polling; unknown names are omitted.
 The console keeps a visibly stale snapshot when refreshing fails.
+Its freshness line also shows the process instance and uptime to make counter
+resets on API restarts visible. These are gateway admission counters, not a
+measurement of undisclosed upstream session limits.
 
 Subagent overflow follows the ordinary Codex `collab_spawn` / `thread_spawn`
 wire shape. Local integration tests verify routing, isolation, identity

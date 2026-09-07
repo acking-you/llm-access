@@ -32,7 +32,7 @@ export function useCodexAccountRuntime(enabled: boolean, names: string[]) {
     return () => { controller.abort(); window.clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
   }, [enabled, namesKey]);
   const accounts = Object.fromEntries(listAt(snapshot, "accounts").map((account) => [text(account.name), account]));
-  return { accounts, generatedAt: snapshot.generated_at, instanceId: text(snapshot.instance_id, ""), error };
+  return { accounts, generatedAt: snapshot.generated_at, instanceId: text(snapshot.instance_id, ""), uptimeMs: snapshot.uptime_ms, error };
 }
 
 export function CodexCapacityCell({ runtime }: { runtime?: JsonObject }) {
@@ -74,15 +74,18 @@ export function CodexCapacityDetail({ runtime }: { runtime?: JsonObject }) {
 }
 
 const decisionLabels: Record<string, string> = { skip: "跳过账号", reject: "容量拒绝", reuse: "复用会话", new_root: "新建根会话", native_subagent: "原生子线程", subagent_fallback: "子线程挂载", websocket_reuse: "连接内复用" };
-const reasonLabels: Record<string, string> = { session_roots_full: "根会话容量已满", session_children_full: "根下挂载已满", session_new_children_limit: "窗口内新挂载已满", session_no_eligible_host: "没有可用的同调用方宿主", session_continuation_unbound: "续接缺少原账号绑定", account_rpm_limit: "RPM 已满", account_rpm_limit_exceeded: "RPM 已满" };
+const reasonLabels: Record<string, string> = { session_roots_full: "根会话容量已满", session_children_full: "根下挂载已满", session_new_children_limit: "窗口内新挂载已满", session_no_eligible_host: "没有可用的同调用方宿主", session_identity_required: "缺少稳定的会话标识，请提供 session ID", session_continuation_unbound: "续接缺少原账号绑定，需提供完整历史", session_continuation_account_unavailable: "续接所属账号当前不可用", account_rpm_limit: "RPM 已满", account_rpm_limit_exceeded: "RPM 已满" };
+const phaseLabels: Record<string, string> = { normal: "普通选号", subagent_fallback: "子线程 fallback" };
 
 export function CodexSessionUsage({ diagnostics }: { diagnostics: JsonObject }) {
   const events = listAt(diagnostics, "codex_session_events");
   const capacity = object(diagnostics.codex_account_capacity), rpm = object(capacity.rpm), sessions = object(capacity.sessions), policy = object(capacity.session_capacity);
   if (!events.length && !Object.keys(capacity).length) return null;
   const selected = object(diagnostics.codex_session_capacity), assignment = object(selected.assignment);
+  const rejected = events[events.length - 1]?.decision === "reject";
   return <section className="console-account-section">
-    <div className="console-section-head"><h3>会话容量与身份转换</h3><Pill tone={boolValue(assignment.synthetic_subagent) ? "warning" : "info"}>{decisionLabels[text(selected.decision)] ?? "准入决策"}</Pill></div>
+    <div className="console-section-head"><h3>会话容量与身份转换</h3><Pill tone={rejected ? "danger" : boolValue(assignment.synthetic_subagent) ? "warning" : "info"}>{rejected ? "容量拒绝" : decisionLabels[text(selected.decision)] ?? "准入决策"}</Pill></div>
+    <p className="muted small">先尝试普通选号；可用账号均无根容量时，再尝试启用了子线程挂载的账号。下方记录准入过程，最终请求结果见 HTTP 状态与结束方式。</p>
     {Object.keys(capacity).length ? <KeyValueGrid items={[
       { label: "请求开始时 RPM（含本次预占）", value: `${text(rpm.observed)} / ${text(rpm.limit)}` },
       { label: "请求开始时根占用", value: numberValue(policy.max_root_sessions) ? `${text(sessions.roots_used)} / ${text(policy.max_root_sessions)}` : "未限制" },
@@ -90,11 +93,20 @@ export function CodexSessionUsage({ diagnostics }: { diagnostics: JsonObject }) 
       { label: "活跃挂载", value: text(sessions.mounted_sessions, "未启用") },
     ]} /> : null}
     <ol className="console-capacity-timeline">{events.map((event, index) => {
-      const capacity = object(event.capacity), rpm = object(event.rpm), reason = text(event.reason, text(capacity.reason, ""));
+      const capacity = object(event.capacity), rpm = object(event.rpm), limits = object(event.limits), reason = text(event.reason, text(capacity.reason, ""));
+      const rootLimit = capacity.root_limit ?? limits.max_root_sessions;
+      const retryMs = capacity.retry_after_ms ?? rpm.retry_after_ms;
+      const needsHistory = reason === "session_identity_required" || reason === "session_continuation_unbound";
+      // Render recorded phases only: historical events may not include one.
+      const phase = text(event.phase, event.decision === "subagent_fallback" ? "subagent_fallback" : "");
       return <li key={index}><strong>{text(event.account, "请求")} · {decisionLabels[text(event.decision)] ?? text(event.decision)}</strong>
+        {phase ? <Pill tone={phase === "subagent_fallback" ? "warning" : "neutral"}>{phaseLabels[phase] ?? phase}</Pill> : null}
         {reason ? <span>{reasonLabels[reason] ?? reason}</span> : null}
         {rpm.limit !== undefined ? <span>RPM {text(rpm.observed)} / {text(rpm.limit)}</span> : null}
-        {capacity.roots_used !== undefined ? <span>根占用 {text(capacity.roots_used)}{capacity.root_limit !== undefined ? ` / ${text(capacity.root_limit)}` : ""}</span> : null}
+        {capacity.roots_used !== undefined && numberValue(rootLimit) > 0 ? <span>根占用 {text(capacity.roots_used)} / {text(rootLimit)}</span> : null}
+        {capacity.mounted_sessions !== undefined ? <span>挂载 {text(capacity.mounted_sessions)}</span> : null}
+        {capacity.new_children_in_window !== undefined ? <span>窗口内新挂载 {text(capacity.new_children_in_window)} / {text(limits.max_new_children_per_window)}</span> : null}
+        {!needsHistory && numberValue(retryMs) > 0 ? <span>建议等待 {formatDuration(retryMs)}</span> : null}
       </li>;
     })}</ol>
     {events.length === 64 ? <p className="muted small">最多显示前 64 步；最终身份见下方。</p> : null}
@@ -103,9 +115,11 @@ export function CodexSessionUsage({ diagnostics }: { diagnostics: JsonObject }) 
       { label: "上游根 session", value: text(assignment.session_id) }, { label: "上游 thread", value: text(assignment.thread_id) },
       { label: "上游 parent", value: text(assignment.parent_thread_id) }, { label: "实际账号", value: text(selected.account) },
     ]} /> : null}
+    <p className="muted small">身份映射摘要独立于完整 Body 日志保存。Headers 与其他请求字段可在下方“消息与 Headers”“完整请求与响应”查看；普通成功请求的完整 Body 需要启用 Key 的完整请求日志。</p>
   </section>;
 }
 
-export function CapacityFreshness({ generatedAt, error }: { generatedAt: unknown; error: string }) {
-  return <p className={error ? "console-capacity-stale" : "muted small"}>{error ? `实时状态暂未更新，保留上次快照：${error}` : "实时容量每 5 秒刷新"} · 最近快照 {formatTime(generatedAt)}</p>;
+export function CapacityFreshness({ generatedAt, instanceId, uptimeMs, error }: { generatedAt: unknown; instanceId: string; uptimeMs: unknown; error: string }) {
+  const status = error ? `${generatedAt ? "实时状态暂未更新，保留上次快照" : "实时状态读取失败"}：${error}` : generatedAt ? "实时容量每 5 秒刷新" : "正在读取实时容量…";
+  return <p className={error ? "console-capacity-stale" : "muted small"}>{status} · 最近快照 {formatTime(generatedAt)}{instanceId ? <> · 实例 <span className="mono" title={instanceId}>{instanceId}</span> · 已运行 {formatDuration(uptimeMs)}（重启后重新计数）</> : null}</p>;
 }

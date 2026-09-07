@@ -892,7 +892,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
       />
 
       {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
-      {props.kind === "codex-accounts" ? <CapacityFreshness generatedAt={capacityRuntime.generatedAt} error={capacityRuntime.error} /> : null}
+      {props.kind === "codex-accounts" ? <CapacityFreshness generatedAt={capacityRuntime.generatedAt} instanceId={capacityRuntime.instanceId} uptimeMs={capacityRuntime.uptimeMs} error={capacityRuntime.error} /> : null}
 
       {accountWorkspaceOpen && selected ? (
         <section className="console-account-workspace" aria-label={`${text(selected[config.idField])} 账号配置`}>
