@@ -524,6 +524,26 @@ fn normalize_native_responses_lite_prefix(
     let additional_tools_indices = responses_lite_additional_tools_indices(input);
 
     if additional_tools_indices.is_empty() {
+        if root
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .is_some()
+        {
+            // Codex's WebSocket delta omits an unchanged prefix already owned
+            // by previous_response_id. Do not append new instructions/tools
+            // when the caller sent only the incremental input (or a warmup).
+            let tools = take_responses_lite_tools(root)?;
+            let instructions = take_responses_lite_instructions(root)?;
+            if tools.is_empty() && instructions.is_none() {
+                return Ok(());
+            }
+            let instructions = if preserve_instructions {
+                instructions.unwrap_or_default()
+            } else {
+                profile.base_instructions.clone()
+            };
+            return prepend_responses_lite_prefix(root, tools, instructions);
+        }
         if preserve_instructions {
             let tools = take_responses_lite_tools(root)?;
             let instructions = take_responses_lite_instructions(root)?.unwrap_or_default();
@@ -948,12 +968,11 @@ fn validate_native_responses_input_roles(input: Option<&Value>) -> CodexGatewayR
 
     Ok(())
 }
-/// Strip per-item `id` fields from a native `/responses` `input` array.
+/// Remove legacy, unprefixed item IDs using Codex's ResponseItemId rule.
 ///
-/// Returns `true` if any `id` was removed. Used when realigning the request
-/// with upstream `store` semantics: item ids are only valid when the upstream
-/// persists the response, so they must be dropped otherwise.
-pub fn strip_input_item_ids(root: &mut Map<String, Value>) -> bool {
+/// Prefixed IDs identify replayed messages, tool calls and compaction items
+/// even with `store=false`; they are independent of stored response IDs.
+pub(super) fn strip_legacy_input_item_ids(root: &mut Map<String, Value>) -> bool {
     let Some(Value::Array(items)) = root.get_mut("input") else {
         return false;
     };
@@ -962,7 +981,15 @@ pub fn strip_input_item_ids(root: &mut Map<String, Value>) -> bool {
         let Some(item_obj) = item.as_object_mut() else {
             continue;
         };
-        if item_obj.remove("id").is_some() {
+        if item_obj
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| {
+                !id.split_once('_')
+                    .is_some_and(|(prefix, suffix)| !prefix.is_empty() && !suffix.is_empty())
+            })
+        {
+            item_obj.remove("id");
             removed_any = true;
         }
     }

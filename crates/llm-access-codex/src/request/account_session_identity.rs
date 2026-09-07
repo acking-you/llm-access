@@ -19,10 +19,13 @@
 //! Fixed account installation identity is normalized before this projection.
 //! Response IDs remain upstream-owned; model output is never text-replaced.
 
+use std::collections::BTreeMap;
+
 use http::{HeaderMap, HeaderValue};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::encode_codex_turn_metadata_header;
 use crate::{
     error::{bad_request, internal_error, CodexGatewayResult},
     types::PreparedGatewayRequest,
@@ -43,9 +46,61 @@ pub struct CodexAccountSessionIdentity {
 
 /// Stable per-account node namespace, shared by all references to a node.
 pub fn codex_account_node_id(account: &str, owner: &str, node: &str) -> String {
-    let name = serde_json::to_string(&["llm-access:codex:node:v1", account, owner, node])
-        .expect("string tuple");
+    account_scoped_id("llm-access:codex:node:v1", account, owner, node)
+}
+
+fn account_scoped_id(namespace: &str, account: &str, owner: &str, value: &str) -> String {
+    let name = serde_json::to_string(&[namespace, account, owner, value]).expect("string tuple");
     Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes()).to_string()
+}
+
+// References to a thread or turn use the same namespace as the referenced
+// node. Keep body-item turn references and the response restore map in sync.
+const NODE_REFERENCE_FIELDS: &[&str] = &[
+    "turn_id",
+    "parent_turn_id",
+    "root_turn_id",
+    "forked_from_thread_id",
+    "context_window_id",
+    "guardian_classifier_source_thread_id",
+];
+
+fn map_node_reference(
+    field: &str,
+    original: &str,
+    account: &str,
+    owner: &str,
+    restore: &mut BTreeMap<String, String>,
+) -> String {
+    let mapped = codex_account_node_id(account, owner, original);
+    restore.insert(format!("{field}:{mapped}"), original.to_string());
+    mapped
+}
+
+fn map_input_turn_references(
+    root: &mut Map<String, Value>,
+    account: &str,
+    owner: &str,
+    restore: &mut BTreeMap<String, String>,
+) {
+    let Some(input) = root.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in input {
+        // Only this typed protocol field is an identity reference. Content,
+        // tool arguments/results and encrypted checkpoints remain opaque.
+        let Some(turn_id) = item
+            .get_mut("internal_chat_message_metadata_passthrough")
+            .and_then(Value::as_object_mut)
+            .and_then(|metadata| metadata.get_mut("turn_id"))
+        else {
+            continue;
+        };
+        if let Some(original) = turn_id.as_str().filter(|id| !id.is_empty()) {
+            *turn_id =
+                Value::String(map_node_reference("turn_id", original, account, owner, restore));
+        }
+    }
 }
 
 /// Rewrite only protocol identity, preserving the original client routing
@@ -86,6 +141,27 @@ pub fn apply_account_session_identity(
         .transpose()
         .map_err(|_| bad_request("invalid Codex turn metadata"))?
         .unwrap_or_default();
+    let original_session = metadata
+        .get("session_id")
+        .and_then(Value::as_str)
+        .or_else(|| turn.get("session_id").and_then(Value::as_str))
+        .or_else(|| {
+            headers
+                .get("session-id")
+                .or_else(|| headers.get("session_id"))
+                .and_then(|value| value.to_str().ok())
+        })
+        .or(prepared.resolved_session_id.as_deref());
+    // Normal Codex traffic shares its root's cache. Internal reviewers may
+    // deliberately choose a separate cache (e.g. guardian-v2:<parent thread>).
+    // Preserve that partition across reviewer sockets and retries without
+    // turning the cache key into an extra root-session reservation.
+    let cache_key = match original_cache_key.as_deref() {
+        Some(original) if Some(original) != original_session => {
+            account_scoped_id("llm-access:codex:cache:v1", account, owner, original)
+        },
+        _ => assignment.session_id.clone(),
+    };
     // Installation normalization runs before this projection. Even clients
     // without turn metadata need the same installation in the newly built turn.
     if let Some(installation) = metadata
@@ -180,17 +256,20 @@ pub fn apply_account_session_identity(
             HeaderValue::from_str(subagent).map_err(|_| bad_request("invalid subagent header"))?,
         );
     }
-    for field in ["turn_id", "parent_turn_id", "root_turn_id", "forked_from_thread_id"] {
+    for &field in NODE_REFERENCE_FIELDS {
         let original = metadata
             .get(field)
             .and_then(Value::as_str)
             .or_else(|| turn.get(field).and_then(Value::as_str))
             .map(str::to_string);
         if let Some(original) = original {
-            let mapped = codex_account_node_id(account, owner, &original);
-            prepared
-                .account_identity_restore_map
-                .insert(format!("{field}:{mapped}"), original);
+            let mapped = map_node_reference(
+                field,
+                &original,
+                account,
+                owner,
+                &mut prepared.account_identity_restore_map,
+            );
             turn.insert(field.into(), Value::String(mapped.clone()));
             if metadata.contains_key(field) {
                 metadata.insert(field.into(), Value::String(mapped));
@@ -226,25 +305,31 @@ pub fn apply_account_session_identity(
                 .map_err(|error| internal_error("invalid mapped window", error))?,
         );
     }
+    let header_json = encode_codex_turn_metadata_header(&turn)
+        .map_err(|error| internal_error("encode Codex turn header", error))?;
     let turn_json = serde_json::to_string(&turn)
         .map_err(|error| internal_error("encode Codex turn metadata", error))?;
     projected.insert(
         "x-codex-turn-metadata",
-        HeaderValue::from_str(&turn_json)
+        HeaderValue::from_str(&header_json)
             .map_err(|_| bad_request("Codex turn metadata is not valid header text"))?,
     );
     metadata.insert("x-codex-turn-metadata".into(), Value::String(turn_json));
     if let Some(original) = original_cache_key {
         prepared
             .account_identity_restore_map
-            .insert(format!("prompt_cache_key:{}", assignment.session_id), original);
+            .insert(format!("prompt_cache_key:{cache_key}"), original);
     }
-    root.insert("prompt_cache_key".into(), Value::String(assignment.session_id.clone()));
-    prepared.thread_anchor = Some(assignment.session_id.clone());
+    root.insert("prompt_cache_key".into(), Value::String(cache_key.clone()));
+    prepared.thread_anchor = Some(cache_key);
     prepared.upstream_session_id = Some(assignment.session_id.clone());
     prepared.upstream_identity_headers = Some(projected);
+    map_input_turn_references(root, account, owner, &mut prepared.account_identity_restore_map);
     if compact {
-        return Ok(());
+        // Compact accepts prompt_cache_key and input references, but its body
+        // has no client_metadata field. Commit the body changes as well as the
+        // header projection so both transports use the same account identity.
+        root.remove("client_metadata");
     }
     prepared.request_body = serde_json::to_vec(&body)
         .map_err(|error| internal_error("encode account-scoped Responses request", error))?
@@ -254,10 +339,7 @@ pub fn apply_account_session_identity(
 
 /// Restore exact echoed protocol identifiers without changing model text or
 /// response IDs.
-pub fn restore_account_session_identity(
-    value: &mut Value,
-    restore: &std::collections::BTreeMap<String, String>,
-) {
+pub fn restore_account_session_identity(value: &mut Value, restore: &BTreeMap<String, String>) {
     match value {
         Value::Object(object) => {
             for (key, value) in object {
@@ -271,6 +353,8 @@ pub fn restore_account_session_identity(
                         | "parent_turn_id"
                         | "root_turn_id"
                         | "forked_from_thread_id"
+                        | "context_window_id"
+                        | "guardian_classifier_source_thread_id"
                         | "window_id"
                         | "x-codex-window-id"
                         | "x-codex-parent-thread-id"
@@ -391,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_turn_uses_account_installation_and_compact_body_stays_unchanged() {
+    fn generated_turn_uses_account_installation_and_compact_commits_supported_fields() {
         let mut request = prepared(
             json!({"input":[], "client_metadata":{"x-codex-installation-id":"account-installation"}}),
         );
@@ -412,13 +496,22 @@ mod tests {
         )
         .expect("capacity test fixture");
         assert_eq!(turn["installation_id"], "account-installation");
-        let mut compact =
-            prepared(json!({"model":"gpt-5.5", "input":[], "instructions":"compact"}));
+        let mut compact = prepared(json!({
+            "model":"gpt-5.5", "input":[], "instructions":"compact",
+            "prompt_cache_key":"client-root",
+        }));
         compact.upstream_path = "/v1/responses/compact".into();
-        let original_body = compact.request_body.clone();
         apply_account_session_identity(&mut compact, &HeaderMap::new(), &assignment, "a", "key")
             .expect("capacity test fixture");
-        assert_eq!(compact.request_body, original_body);
+        let body: Value = serde_json::from_slice(&compact.request_body).expect("compact body JSON");
+        assert_eq!(body["prompt_cache_key"], assignment.session_id);
+        assert_eq!(body["instructions"], "compact");
+        assert!(body.get("client_metadata").is_none());
+        assert!(body
+            .as_object()
+            .expect("compact body object")
+            .keys()
+            .all(|key| super::super::fields::is_compact_responses_field(key)));
         assert_eq!(
             compact
                 .upstream_identity_headers
@@ -434,5 +527,128 @@ mod tests {
         assert_ne!(node, codex_account_node_id("account-b", "key", "root"));
         assert_ne!(node, codex_account_node_id("account-a", "other-key", "root"));
         assert!(Uuid::parse_str(&node).is_ok());
+    }
+
+    #[test]
+    fn custom_cache_partitions_are_stable_across_threads_but_isolated_by_account_and_key() {
+        let project = |account: &str, owner: &str, thread: &str, cache: &str| {
+            let mut request = prepared(json!({
+                "input": [], "prompt_cache_key": cache,
+                "client_metadata": {"session_id":"client-root", "thread_id":thread},
+            }));
+            let assignment = CodexAccountSessionIdentity {
+                session_id: codex_account_node_id(account, owner, "host-root"),
+                thread_id: codex_account_node_id(account, owner, thread),
+                parent_thread_id: Some(codex_account_node_id(account, owner, "host-thread")),
+                synthetic_subagent: false,
+            };
+            apply_account_session_identity(
+                &mut request,
+                &HeaderMap::new(),
+                &assignment,
+                account,
+                owner,
+            )
+            .expect("account identity projection");
+            let body: Value =
+                serde_json::from_slice(&request.request_body).expect("mapped body JSON");
+            let cache_key = body["prompt_cache_key"]
+                .as_str()
+                .expect("cache key string")
+                .to_string();
+            let mut echo = body;
+            restore_account_session_identity(&mut echo, &request.account_identity_restore_map);
+            assert_eq!(echo["prompt_cache_key"], cache);
+            (cache_key, assignment.session_id)
+        };
+        let (cache, session) = project("a", "key", "classifier-1", "guardian-v2:parent");
+        assert_ne!(cache, session);
+        assert_ne!(cache, "guardian-v2:parent");
+        assert_eq!(cache, project("a", "key", "classifier-2", "guardian-v2:parent").0);
+        assert_ne!(cache, project("a", "key", "classifier-1", "guardian-v2:other-parent").0);
+        assert_ne!(cache, project("b", "key", "classifier-1", "guardian-v2:parent").0);
+        assert_ne!(cache, project("a", "other-key", "classifier-1", "guardian-v2:parent").0);
+        let (default_cache, host_root) = project("a", "key", "child", "client-root");
+        assert_eq!(default_cache, host_root, "ordinary child traffic still shares its host cache");
+    }
+
+    #[test]
+    fn typed_turn_references_round_trip_without_rewriting_content_or_response_ids() {
+        let original = json!({
+            "input": [
+                {"type":"message", "id":"msg_keep", "role":"user", "content":"current-turn",
+                 "internal_chat_message_metadata_passthrough":{"turn_id":"current-turn","create_time":123.5}},
+                {"type":"function_call", "id":"fc_keep", "call_id":"call-keep", "arguments":"{\"turn_id\":\"older-turn\"}",
+                 "internal_chat_message_metadata_passthrough":{"turn_id":"older-turn"}},
+                {"type":"compaction", "id":"cmp_keep", "encrypted_content":"opaque-checkpoint"},
+            ],
+            "previous_response_id":"resp-keep",
+            "client_metadata": {
+                "session_id":"client-root", "thread_id":"client-thread", "turn_id":"current-turn",
+                "parent_response_id":"resp-parent",
+                "x-codex-turn-metadata":json!({
+                    "session_id":"client-root", "thread_id":"client-thread", "turn_id":"current-turn",
+                    "parent_turn_id":"older-turn", "root_turn_id":"root-turn",
+                    "forked_from_thread_id":"parent-thread", "guardian_classifier_source_thread_id":"parent-thread",
+                    "context_window_id":"context-window",
+                }).to_string(),
+            },
+        });
+        let mut request = prepared(original.clone());
+        let assignment = CodexAccountSessionIdentity {
+            session_id: codex_account_node_id("a", "key", "client-root"),
+            thread_id: codex_account_node_id("a", "key", "client-thread"),
+            parent_thread_id: Some(codex_account_node_id("a", "key", "parent-thread")),
+            synthetic_subagent: false,
+        };
+        apply_account_session_identity(&mut request, &HeaderMap::new(), &assignment, "a", "key")
+            .expect("account identity projection");
+        let mut body: Value =
+            serde_json::from_slice(&request.request_body).expect("mapped body JSON");
+        let turn: Value = serde_json::from_str(
+            body["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .expect("serialized turn metadata"),
+        )
+        .expect("mapped turn metadata JSON");
+        assert_eq!(
+            body["input"][0]["internal_chat_message_metadata_passthrough"]["turn_id"],
+            turn["turn_id"]
+        );
+        assert_eq!(
+            body["input"][1]["internal_chat_message_metadata_passthrough"]["turn_id"],
+            turn["parent_turn_id"]
+        );
+        assert_eq!(
+            turn["guardian_classifier_source_thread_id"],
+            assignment
+                .parent_thread_id
+                .clone()
+                .expect("assigned parent thread")
+        );
+        assert_eq!(turn["forked_from_thread_id"], turn["guardian_classifier_source_thread_id"]);
+        assert_ne!(turn["context_window_id"], "context-window");
+        assert_eq!(body["input"][0]["content"], original["input"][0]["content"]);
+        assert_eq!(body["input"][1]["arguments"], original["input"][1]["arguments"]);
+        assert_eq!(body["input"][2], original["input"][2]);
+        assert_eq!(body["previous_response_id"], "resp-keep");
+        assert_eq!(body["client_metadata"]["parent_response_id"], "resp-parent");
+        restore_account_session_identity(&mut body, &request.account_identity_restore_map);
+        assert_eq!(body["input"], original["input"]);
+        let restored: Value = serde_json::from_str(
+            body["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .expect("serialized restored metadata"),
+        )
+        .expect("restored metadata JSON");
+        let original_turn: Value = serde_json::from_str(
+            original["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .expect("serialized original metadata"),
+        )
+        .expect("original metadata JSON");
+        for &field in NODE_REFERENCE_FIELDS {
+            assert_eq!(restored[field], original_turn[field], "{field}");
+        }
     }
 }

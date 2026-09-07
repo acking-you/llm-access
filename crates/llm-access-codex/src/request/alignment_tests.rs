@@ -5,6 +5,76 @@ use serde_json::{json, Value};
 use super::*;
 
 #[test]
+fn lite_websocket_continuations_do_not_reintroduce_prefix_items() {
+    for endpoint in ["/v1/responses", "/v1/guardian-classifier"] {
+        for input in [
+            json!([]),
+            json!([{"type":"function_call_output", "call_id":"call-keep", "output":"done"}]),
+        ] {
+            let mut frame = json!({"type":"response.create", "model":"gpt-6-astra", "previous_response_id":"resp-kept", "input":input});
+            assert!(prepare_responses_websocket_request_for_endpoint(
+                &mut frame,
+                CodexRequestPolicy::new("0.153.4"),
+                endpoint,
+            )
+            .expect("valid Lite continuation"));
+            assert_eq!(frame["input"], input);
+            assert_eq!(frame["previous_response_id"], "resp-kept");
+            assert!(frame.get("tools").is_none());
+            assert!(frame.get("instructions").is_none());
+        }
+    }
+}
+
+#[test]
+fn replay_item_ids_follow_codex_rules_on_http_compact_and_websocket() {
+    let ids = ["msg_valid", "cmp_checkpoint", "custom_future", "legacy", "", "_suffix", "prefix_"];
+    let input: Vec<Value> = ids
+        .iter()
+        .map(|id| {
+            json!({
+                "type":"message", "id":id, "role":"user", "content":"hello",
+            })
+        })
+        .collect();
+    let body = json!({"model":"gpt-5.5", "input":input});
+    let mut variants = Vec::new();
+    for path in ["/v1/responses", "/v1/responses/compact", "/v1/guardian-classifier"] {
+        let prepared = prepare_gateway_request_from_bytes(
+            path,
+            "",
+            Method::POST,
+            &HeaderMap::new(),
+            body.to_string().into(),
+            1_000_000,
+        )
+        .expect("prepare native request");
+        let prepared =
+            align_responses_store_with_upstream(&prepared, "https://chatgpt.com/backend-api/codex")
+                .expect("align replay IDs");
+        variants.push(
+            serde_json::from_slice::<Value>(&prepared.request_body).expect("prepared body JSON"),
+        );
+    }
+    let mut ws = body;
+    ws["type"] = json!("response.create");
+    ws["previous_response_id"] = json!("resp-kept");
+    prepare_responses_websocket_request(&mut ws, CodexRequestPolicy::new("0.153.4"))
+        .expect("prepare WebSocket replay");
+    assert_eq!(ws["previous_response_id"], "resp-kept");
+    variants.push(ws);
+    for wire in variants {
+        for (index, id) in ids.iter().enumerate() {
+            if index < 3 {
+                assert_eq!(wire["input"][index]["id"], *id);
+            } else {
+                assert!(wire["input"][index].get("id").is_none(), "{id}");
+            }
+        }
+    }
+}
+
+#[test]
 fn guardian_http_and_websocket_preserve_review_contract() {
     for endpoint in ["/v1/guardian", "/v1/guardian-classifier"] {
         for lite in [false, true] {

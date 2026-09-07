@@ -4,11 +4,11 @@ use http::{HeaderMap, HeaderValue};
 use serde_json::Value;
 
 use super::{
-    resolve_codex_session, resolve_codex_thread_id,
+    encode_codex_turn_metadata_header, resolve_codex_session, resolve_codex_thread_id,
     session::{resolve_codex_forked_from_thread_id, ResolvedCodexSession},
     validate_codex_identity_headers,
 };
-use crate::error::{bad_request, CodexGatewayResult};
+use crate::error::{bad_request, internal_error, CodexGatewayResult};
 
 const TURN_METADATA: &str = "x-codex-turn-metadata";
 const PARENT_THREAD: &str = "x-codex-parent-thread-id";
@@ -62,7 +62,10 @@ pub fn resolve_codex_request_identity(
                     }
                 }
             }
-            projected.insert(TURN_METADATA, identity_header(raw)?);
+            // Body metadata is UTF-8 and may contain the full tool inventory.
+            // Even this local routing projection must use the slim ASCII
+            // header contract before passing through header validation.
+            projected.insert(TURN_METADATA, turn_metadata_header(&value)?);
         }
         for (field, canonical, alias) in [
             ("session_id", "session-id", "session_id"),
@@ -91,7 +94,7 @@ pub fn resolve_codex_request_identity(
                                 field
                             });
                         }
-                        projected.insert(TURN_METADATA, identity_header(&turn.to_string())?);
+                        projected.insert(TURN_METADATA, turn_metadata_header(&turn)?);
                     }
                 }
             }
@@ -118,4 +121,13 @@ pub fn resolve_codex_request_identity(
 fn identity_header(value: &str) -> CodexGatewayResult<HeaderValue> {
     HeaderValue::from_str(value)
         .map_err(|_| bad_request("Codex identity metadata must be valid HTTP header text"))
+}
+
+fn turn_metadata_header(value: &Value) -> CodexGatewayResult<HeaderValue> {
+    let turn = value.as_object().ok_or_else(|| {
+        bad_request("client_metadata x-codex-turn-metadata must be a JSON object")
+    })?;
+    let encoded = encode_codex_turn_metadata_header(turn)
+        .map_err(|error| internal_error("encode Codex turn header", error))?;
+    identity_header(&encoded)
 }

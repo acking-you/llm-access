@@ -522,7 +522,9 @@ pub(super) async fn adapt_codex_upstream_response_from_parts(
                 ) {
                     Body::from(body)
                 } else {
-                    Body::from(bytes)
+                    // Identity restoration and usage adjustment already ran,
+                    // even when the model name does not need alias rewriting.
+                    Body::from(client_success_bytes)
                 }
             },
             GatewayResponseAdapter::ChatCompletions => {

@@ -839,10 +839,6 @@ pub async fn dispatch_codex_proxy(
                 .await;
             },
         };
-        // Store alignment strips provider-specific item ids for non-Azure
-        // routes. Rebuild the Responses Lite prefix ids afterwards so the
-        // request still matches Codex's deterministic prompt identity.
-        align_responses_lite_prefix_ids(&mut prepared);
         if let Err(err) =
             force_account_installation_id(&mut prepared, &request_headers, &route.installation_id)
         {
@@ -885,6 +881,9 @@ pub async fn dispatch_codex_proxy(
                 .await;
             }
         }
+        // Admission -> account identity -> Lite prefix IDs. Generate the
+        // prefix from the final thread, never from a shared cache/root key.
+        align_responses_lite_prefix_ids(&mut prepared);
         // Apply the environment last among request-body rewrites so its size
         // and context-window checks cover the final upstream payload.
         if let Err(err) = apply_route_default_environment(

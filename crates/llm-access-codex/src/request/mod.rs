@@ -40,6 +40,7 @@ mod policy;
 mod prepare;
 mod session;
 mod tools;
+mod turn_metadata;
 
 pub use cpa_identity::{apply_cpa_execution_request_identity, apply_cpa_request_identity};
 pub use environment_context::{apply_account_default_environment, CodexEnvironmentContextOutcome};
@@ -71,6 +72,7 @@ pub use session::{
     resolve_codex_session, resolve_codex_thread_id, validate_codex_identity_headers,
 };
 pub use tools::{normalize_tool_parameters_schema, restore_openai_tool_name};
+pub use turn_metadata::encode_codex_turn_metadata_header;
 
 const DEFAULT_PUBLIC_GPT_MODEL_ID: &str = "gpt-5.5";
 const NATIVE_RESPONSES_UPSTREAM_UNSUPPORTED_FIELDS: &[&str] = &[
@@ -258,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn align_responses_store_with_upstream_removes_input_item_ids_for_non_azure() {
+    fn align_responses_store_with_upstream_keeps_prefixed_input_item_ids_for_non_azure() {
         let prepared = prepared_responses_request(
             "/v1/responses",
             json!({
@@ -280,7 +282,7 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_slice(&aligned.request_body).expect("aligned body json");
 
-        assert_eq!(body["input"][0].get("id"), None);
+        assert_eq!(body["input"][0]["id"], "rs_item_1");
         assert_eq!(body.get("store"), Some(&json!(false)));
     }
 
@@ -386,7 +388,7 @@ mod tests {
 
         assert_eq!(body.get("store"), None);
         assert_eq!(body.get("previous_response_id"), None);
-        assert_eq!(body["input"][0].get("id"), None);
+        assert_eq!(body["input"][0]["id"], "rs_item_1");
     }
 
     #[test]
@@ -552,7 +554,8 @@ mod tests {
 
     #[tokio::test]
     async fn native_responses_lite_forces_default_access_program_and_aligns_prefix_ids() {
-        let headers = axum::http::HeaderMap::new();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("thread-id", "thread-1".parse().expect("thread header"));
         let body = Body::from(
             r#"{"model":"gpt-5.6-sol","input":"hello","prompt_cache_key":"thread-1","access_programs":{"cyber":"daybreak_blue"}}"#,
         );
@@ -594,10 +597,9 @@ mod tests {
                 .expect("route-specific store alignment should succeed");
         let stripped_body: serde_json::Value =
             serde_json::from_slice(&stripped.request_body).expect("store-aligned body json");
-        assert!(stripped_body["input"][0].get("id").is_none());
-        assert!(stripped_body["input"][1].get("id").is_none());
+        assert_eq!(stripped_body["input"][0]["id"], additional_tools_id);
+        assert_eq!(stripped_body["input"][1]["id"], instructions_id);
         prepared = stripped;
-        assert!(align_responses_lite_prefix_ids(&mut prepared));
         assert!(!align_responses_lite_prefix_ids(&mut prepared));
 
         let mut repeated = prepare_gateway_request(

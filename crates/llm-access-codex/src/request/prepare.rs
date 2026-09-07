@@ -25,9 +25,10 @@ use super::{
     native_responses::{
         align_responses_lite_prefix_item_ids, apply_codex_model_transport_profile,
         normalize_native_responses_request, set_codex_default_instructions,
-        strip_responses_input_item_namespaces, validate_native_responses_contract,
-        validate_native_responses_request, validate_responses_context_window,
-        validate_responses_media_urls, validate_responses_websocket_request,
+        strip_legacy_input_item_ids, strip_responses_input_item_namespaces,
+        validate_native_responses_contract, validate_native_responses_request,
+        validate_responses_context_window, validate_responses_media_urls,
+        validate_responses_websocket_request,
     },
     normalization::{
         filter_responses_request_fields, normalize_codex_public_model, normalize_responses_request,
@@ -51,15 +52,21 @@ use crate::{
 
 const CODEX_HTTP_REQUEST_COMPRESSION_LEVEL: i32 = 3;
 
-/// Align generated Responses Lite prefix IDs after the gateway has resolved
-/// the same upstream thread identity used for CPA session affinity.
+/// Finalize Lite prefix IDs after account identity projection. A child thread
+/// has its own prefix namespace even when it shares a root and prompt cache.
 pub fn align_responses_lite_prefix_ids(prepared: &mut PreparedGatewayRequest) -> bool {
     if !prepared.use_responses_lite {
         return false;
     }
     let Some(thread_id) = prepared
-        .thread_anchor
-        .as_deref()
+        .upstream_identity_headers
+        .as_ref()
+        .and_then(|headers| headers.get("thread-id"))
+        .and_then(|value| value.to_str().ok())
+        .or(prepared.affinity_thread_id.as_deref())
+        // Compatibility adapters without an explicit thread use their
+        // resolved execution session as the only available thread identity.
+        .or(prepared.upstream_session_id.as_deref())
         .map(str::trim)
         .filter(|value| !value.is_empty())
     else {
@@ -612,6 +619,7 @@ pub fn prepare_responses_websocket_request_for_endpoint(
         root.remove("service_tier");
     }
     strip_responses_input_item_namespaces(root);
+    strip_legacy_input_item_ids(root);
     normalize_native_responses_request("/v1/responses", root)?;
     validate_responses_prompt_source("/v1/responses", root)?;
     let use_responses_lite = apply_codex_model_transport_profile(

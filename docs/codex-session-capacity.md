@@ -50,6 +50,23 @@ identity continues to own moderation, session rejection, and local affinity.
 Echoed protocol identifiers are restored without rewriting model text or
 server response IDs.
 
+The projection also covers context-window and Guardian source-thread IDs and
+the typed `input[].internal_chat_message_metadata_passthrough.turn_id`
+references. Full turn metadata remains in the JSON body; compatibility headers
+omit `tool_namespaces_info` and escape non-ASCII characters, matching Codex core.
+Compact writes the mapped cache key and input references into its supported
+body fields without adding `client_metadata`.
+
+An explicit cache partition distinct from the client root (for example,
+`guardian-v2:<parent-thread>`) receives a separate deterministic account/key
+namespace. It stays stable across classifier threads on that account and does
+not consume another root position. Ordinary children still share the host's
+default cache. Responses Lite prefix IDs use the final mapped **thread**, not
+the root or cache key; incremental WebSocket continuations retain their delta
+without another prefix. Replay item IDs with non-empty prefixes are preserved
+on both transports, including encrypted compaction checkpoints; only legacy
+unprefixed IDs are removed on non-Azure routes.
+
 An uncommitted reservation is released on cancellation or local preflight
 failure. Once an upstream attempt starts, its root remains in the exposure
 ledger even if that request fails. Child traffic refreshes the root's exposure

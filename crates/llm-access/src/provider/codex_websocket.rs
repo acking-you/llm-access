@@ -847,7 +847,6 @@ async fn relay_websocket(
                             .await;
                         return;
                     }
-                    align_responses_lite_prefix_ids(&mut prepared);
                     let websocket_affinity_id =
                         codex_session_affinity.request_id(&key.key_id, &prepared, &affinity_config);
                     let parent_affinity_id = build_codex_affinity_id(
@@ -1052,6 +1051,8 @@ async fn relay_websocket(
                             return;
                         }
                     }
+                    // The wire thread is known only after account admission.
+                    align_responses_lite_prefix_ids(&mut prepared);
                     let client_ip = meta.client_ip.clone();
                     if let Some(rejection) = enforce_websocket_content_review(
                         WebsocketReviewInput {
@@ -1372,7 +1373,6 @@ async fn relay_websocket(
                                     continue;
                                 }
                             }
-                            align_responses_lite_prefix_ids(&mut prepared);
                             if let Err(error) =
                                 force_account_installation_id(
                                     &mut prepared,
@@ -1419,6 +1419,7 @@ async fn relay_websocket(
                                 super::usage_meta::append_routing_diagnostic_event(&mut meta, "codex_session_events", event.clone());
                                 merge_routing_diagnostics_json(&mut meta, &json!({"codex_session_capacity": event}).to_string());
                             }
+                            align_responses_lite_prefix_ids(&mut prepared);
                             let client_ip = meta.client_ip.clone();
                             if let Some(rejection) = enforce_websocket_content_review(
                                 WebsocketReviewInput {

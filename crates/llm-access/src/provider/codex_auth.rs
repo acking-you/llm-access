@@ -197,7 +197,7 @@ fn account_codex_turn_metadata_header(
     let mut value = serde_json::from_str::<Value>(&raw).ok()?;
     let metadata = value.as_object_mut()?;
     metadata.insert("installation_id".to_string(), Value::String(installation_id.to_string()));
-    Some(value.to_string())
+    llm_access_codex::request::encode_codex_turn_metadata_header(metadata).ok()
 }
 fn account_identity_headers<'a>(
     headers: &'a HeaderMap,

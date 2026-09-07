@@ -6,7 +6,7 @@ use axum::body::Bytes;
 use serde_json::Value;
 
 use super::{
-    native_responses::strip_input_item_ids,
+    native_responses::strip_legacy_input_item_ids,
     normalization::{is_azure_responses_upstream_base, validate_responses_prompt_source},
 };
 use crate::{
@@ -127,7 +127,7 @@ pub fn align_responses_store_with_upstream(
     let changed = if prepared.upstream_path.starts_with("/v1/responses/compact") {
         let removed_store = root.remove("store").is_some();
         let removed_previous_response_id = root.remove("previous_response_id").is_some();
-        let removed_item_ids = strip_input_item_ids(root);
+        let removed_item_ids = strip_legacy_input_item_ids(root);
         removed_store || removed_previous_response_id || removed_item_ids
     } else {
         let is_azure = is_azure_responses_upstream_base(upstream_base);
@@ -140,7 +140,7 @@ pub fn align_responses_store_with_upstream(
         if !store && root.remove("previous_response_id").is_some() {
             changed = true;
         }
-        if !(store && is_azure) && strip_input_item_ids(root) {
+        if !(store && is_azure) && strip_legacy_input_item_ids(root) {
             changed = true;
         }
         validate_responses_prompt_source("/v1/responses", root)?;
