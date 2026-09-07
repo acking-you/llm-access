@@ -25,6 +25,7 @@ chrono = { workspace = true }
 eventsource-stream = "0.2"
 flate2 = "1.1"
 futures-util = "0.3"
+hashbrown = { workspace = true }
 httpdate = "1"
 llm-access-codex = { path = "../llm-access-codex" }
 llm-access-codex-image = { path = "../llm-access-codex-image" }
@@ -37,6 +38,7 @@ llm-access-support = { path = "../llm-access-support" }
 llm-usage-journal = { path = "../llm-usage-journal" }
 lru = { workspace = true }
 maxminddb = "0.30"
+parking_lot = { workspace = true }
 rand = "0.9"
 reqwest = { workspace = true, features = ["stream"] }
 redis = { workspace = true }

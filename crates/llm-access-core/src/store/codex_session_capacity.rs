@@ -6,13 +6,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CodexSessionCapacityConfig {
-    /// Distinct root sessions seen in the rolling window; zero disables
-    /// admission.
+    /// Distinct root sessions seen in the rolling window; defaults to five.
+    /// Zero explicitly disables admission.
     pub max_root_sessions: u64,
     /// Rolling root exposure and new-child window, in seconds.
     pub window_seconds: u64,
     /// Allow new conversations beneath an existing root after normal routes
-    /// fill.
+    /// fill. Enabled by default.
     pub subagent_fallback_enabled: bool,
     /// Maximum live gateway-created child bindings beneath each root.
     pub max_children_per_root: u64,
@@ -23,9 +23,9 @@ pub struct CodexSessionCapacityConfig {
 impl Default for CodexSessionCapacityConfig {
     fn default() -> Self {
         Self {
-            max_root_sessions: 0,
+            max_root_sessions: 5,
             window_seconds: 600,
-            subagent_fallback_enabled: false,
+            subagent_fallback_enabled: true,
             max_children_per_root: 8,
             max_new_children_per_window: 32,
         }
@@ -70,5 +70,32 @@ impl CodexSessionCapacityConfig {
                 .max_new_children_per_window
                 .min(other.max_new_children_per_window),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CodexSessionCapacityConfig;
+
+    #[test]
+    fn omitted_policy_enables_five_roots_and_bounded_overflow() {
+        let policy: CodexSessionCapacityConfig = serde_json::from_str("{}").expect("empty policy");
+        assert_eq!(policy, CodexSessionCapacityConfig::default());
+        assert_eq!(policy.max_root_sessions, 5);
+        assert_eq!(policy.window_seconds, 600);
+        assert!(policy.subagent_fallback_enabled);
+        assert_eq!(policy.max_children_per_root, 8);
+        assert_eq!(policy.max_new_children_per_window, 32);
+        policy.validate().expect("default policy is valid");
+    }
+
+    #[test]
+    fn explicit_opt_out_survives_deserialization() {
+        let policy: CodexSessionCapacityConfig =
+            serde_json::from_str(r#"{"max_root_sessions":0,"subagent_fallback_enabled":false}"#)
+                .expect("disabled policy");
+        assert_eq!(policy.max_root_sessions, 0);
+        assert!(!policy.subagent_fallback_enabled);
+        policy.validate().expect("disabled policy is valid");
     }
 }

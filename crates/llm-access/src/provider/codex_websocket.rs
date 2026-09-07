@@ -746,6 +746,15 @@ async fn relay_websocket(
     let websocket_execution_session_id = uuid::Uuid::new_v4().to_string();
     let defer_session_admission = upstream.is_none();
     let mut preconnected_upstream = upstream;
+    // Capacity-enabled Responses connection:
+    //   downstream upgrade (key permit only)
+    //     -> first frame supplies client thread / previous_response_id
+    //     -> account selection + session lease -> upstream connect/send
+    //     -> later frames: same account/thread, fresh RPM admission per start
+    //     -> close: release connection lease; keep sent exposure/response owners
+    //
+    // The Arc below pins the root between turns, when pending_usage is empty.
+    // A reconnect selects the recorded response owner before opening upstream.
     let mut websocket_session_lease = None::<Arc<super::codex_capacity::SessionLease>>;
     let mut websocket_client_thread = None::<String>;
     let mut websocket_client_cache_key = None::<String>;

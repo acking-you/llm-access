@@ -434,6 +434,13 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_session_capacity",
         sql: include_str!("../migrations/postgres/0082_codex_session_capacity.sql"),
     },
+    SqlMigration {
+        version: 83,
+        name: "codex_session_capacity_enabled_defaults",
+        sql: include_str!(
+            "../migrations/postgres/0083_codex_session_capacity_enabled_defaults.sql"
+        ),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

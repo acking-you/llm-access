@@ -85,9 +85,9 @@ function codexDraft(account: JsonObject): CodexDraft {
     ? environment.workspace_roots.filter((value): value is string => typeof value === "string")
     : [];
   return {
-    maxRootSessions: optionalNumberText(capacity.max_root_sessions) || "0",
+    maxRootSessions: optionalNumberText(capacity.max_root_sessions) || "5",
     sessionWindow: optionalNumberText(capacity.window_seconds) || "600",
-    subagentFallback: boolValue(capacity.subagent_fallback_enabled),
+    subagentFallback: capacity.subagent_fallback_enabled === undefined ? true : boolValue(capacity.subagent_fallback_enabled),
     maxChildren: optionalNumberText(capacity.max_children_per_root) || "8",
     newChildrenLimit: optionalNumberText(capacity.max_new_children_per_window) || "32",
     requestMax: optionalNumberText(account.request_max_concurrency),
@@ -695,7 +695,7 @@ export function AccountEditor(props: AccountEditorProps) {
             </div>
             <div className="console-section-head"><h3>会话容量</h3></div>
             <div className="console-form-grid account-config">
-              <label className="console-form-field"><span>根会话上限</span><input type="number" min="0" max="100000" required value={codex.maxRootSessions} onChange={(event) => setCodex({ ...codex, maxRootSessions: event.target.value })} /><small>0 关闭。统计窗口内出现过的不同根 session，原生子线程共用根容量。</small></label>
+              <label className="console-form-field"><span>根会话上限</span><input type="number" min="0" max="100000" required value={codex.maxRootSessions} onChange={(event) => setCodex({ ...codex, maxRootSessions: event.target.value })} /><small>默认 600 秒内 5 个根会话，0 关闭。原生子线程共用根容量。</small></label>
               <label className="console-form-field"><span>滚动窗口（秒）</span><input type="number" min="1" max="86400" required value={codex.sessionWindow} onChange={(event) => setCodex({ ...codex, sessionWindow: event.target.value })} /><small>按最近上游请求时间计算。</small></label>
               <label className="console-form-field"><span>每个根的挂载上限</span><input type="number" min="1" max="10000" required value={codex.maxChildren} onChange={(event) => setCodex({ ...codex, maxChildren: event.target.value })} /><small>网关派生的活跃子线程数量。</small></label>
               <label className="console-form-field"><span>窗口内新挂载上限</span><input type="number" min="1" max="100000" required value={codex.newChildrenLimit} onChange={(event) => setCodex({ ...codex, newChildrenLimit: event.target.value })} /><small>限制这个账号创建新挂载的速度。</small></label>

@@ -1,5 +1,23 @@
 //! One account-scoped identity projection for HTTP headers and Responses
 //! bodies.
+//!
+//! ```text
+//! original client IDs ──┬─> affinity / moderation (original namespace)
+//!                       └─> admission(account, gateway key, root, thread)
+//!                                      │
+//!                       account-scoped UUIDv5 assignment
+//!                         ├─ normal: own root + own thread
+//!                         └─ overflow: host root + independent child thread
+//!                                      │
+//!              headers + client_metadata + turn metadata + prompt_cache_key
+//!                                      │
+//!                               upstream response
+//!                                      │
+//!                restore echoed protocol ID fields ──> client
+//! ```
+//!
+//! Fixed account installation identity is normalized before this projection.
+//! Response IDs remain upstream-owned; model output is never text-replaced.
 
 use http::{HeaderMap, HeaderValue};
 use serde_json::{Map, Value};

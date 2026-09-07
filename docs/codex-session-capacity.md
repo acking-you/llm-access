@@ -1,7 +1,11 @@
 # Codex account session capacity
 
 Configure each account in **Codex accounts → account settings → 会话容量**.
-Existing accounts have `max_root_sessions: 0`, which leaves admission disabled.
+The default is **five root sessions per 600 seconds**, with bounded subagent
+mounting enabled. Set `max_root_sessions: 0` to explicitly disable admission.
+Migration 83 updates missing policies and policies exactly equal to the old
+disabled default (`0 / 600 / false / 8 / 32`); customized policies are retained.
+This is a one-time backfill, so a subsequent explicit opt-out stays disabled.
 
 ```http
 PATCH /admin/llm-gateway/accounts/example
@@ -9,7 +13,7 @@ Content-Type: application/json
 
 {
   "session_capacity": {
-    "max_root_sessions": 10,
+    "max_root_sessions": 5,
     "window_seconds": 600,
     "subagent_fallback_enabled": true,
     "max_children_per_root": 8,

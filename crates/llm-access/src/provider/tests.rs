@@ -1487,7 +1487,13 @@ pub(super) fn codex_route_for_account(
         map_gpt53_codex_to_spark: true,
         auth_refresh_enabled: true,
         default_environment: None,
-        session_capacity: Default::default(),
+        // General provider tests exercise the explicit opt-out path. Capacity
+        // tests below install their policy, including an unmodified default.
+        session_capacity: llm_access_core::store::CodexSessionCapacityConfig {
+            max_root_sessions: 0,
+            subagent_fallback_enabled: false,
+            ..Default::default()
+        },
         moderation_enabled: true,
         codex_fast_enabled: true,
         codex_strict_session_rejection_enabled: false,
@@ -1504,6 +1510,66 @@ pub(super) fn codex_route_for_account(
         cached_error_message: None,
         proxy: None,
     }
+}
+
+#[tokio::test]
+async fn codex_capacity_default_admits_five_roots_then_mounts_the_sixth() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("codex upstream env lock");
+    let captured = Arc::new(CapturedCodexUpstream::default());
+    let upstream_base =
+        spawn_codex_test_upstream(captured.clone(), post(fake_codex_responses)).await;
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream_base);
+    let mut route = codex_route_for_account("default-capacity", "token");
+    route.session_capacity = Default::default();
+    let store = Arc::new(RecordingControlStore::default());
+    let state = super::ProviderState::new(
+        store.clone(),
+        Arc::new(StaticMultiCodexRouteStore {
+            codex_routes: vec![route],
+            kiro_route: static_kiro_route(),
+        }),
+    );
+    for index in 0..6 {
+        let response = super::provider_entry(
+            state.clone(),
+            codex_limit_test_request("gpt-5.5", &format!("default-root-{index}")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read default-capacity response");
+    }
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+    let requests = captured.requests.lock().expect("captured requests");
+    assert_eq!(requests.len(), 6);
+    let roots = requests[..5]
+        .iter()
+        .map(|request| request.session_id.clone().expect("wire root"))
+        .collect::<HashSet<_>>();
+    assert_eq!(roots.len(), 5);
+    assert!(requests[..5]
+        .iter()
+        .all(|request| request.body["client_metadata"]["x-openai-subagent"].is_null()));
+    let mounted = &requests[5];
+    assert!(roots.contains(mounted.session_id.as_ref().expect("mounted root")));
+    assert_eq!(mounted.body["client_metadata"]["x-openai-subagent"], "collab_spawn");
+    assert!(!roots.contains(
+        mounted
+            .x_client_request_id
+            .as_ref()
+            .expect("mounted thread")
+    ));
+    drop(requests);
+    wait_for_usage_event_count(store.as_ref(), 6).await;
+    let runtime = state.codex_accounts_runtime(&["default-capacity".into()]);
+    let account = &runtime["accounts"][0];
+    assert_eq!(account["sessions"]["roots_used"], 5);
+    assert_eq!(account["sessions"]["mounted_sessions"], 1);
+    assert_eq!(account["session_capacity"]["window_seconds"], 600);
+    assert_eq!(account["rpm"]["observed"], 6);
 }
 
 #[tokio::test]

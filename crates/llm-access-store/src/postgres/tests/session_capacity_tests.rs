@@ -1,6 +1,102 @@
 use super::{super::PostgresControlRepository, *};
 
 #[tokio::test]
+async fn codex_session_capacity_migration_enables_old_defaults_once_and_preserves_custom_policies()
+{
+    use llm_access_core::store::{AdminCodexAccountPatch, CodexSessionCapacityConfig};
+
+    let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {
+        eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let _guard = test_db_guard().await;
+    reset_test_db(&database_url)
+        .await
+        .expect("isolated database");
+    seed_test_codex_account_page_fixture(&database_url)
+        .await
+        .expect("seed accounts");
+    let client = SqlxClient::connect(&database_url)
+        .await
+        .expect("test database");
+    client.batch_execute(r#"
+        DELETE FROM llm_access_schema_migrations WHERE version = 83;
+        UPDATE llm_codex_accounts SET settings_json = jsonb_set(settings_json, '{session_capacity}',
+            '{"max_root_sessions":0,"window_seconds":600,"subagent_fallback_enabled":false,"max_children_per_root":8,"max_new_children_per_window":32}'::jsonb)
+            WHERE account_name = 'codex-mid';
+        UPDATE llm_codex_accounts SET settings_json = jsonb_set(settings_json, '{session_capacity}',
+            '{"max_root_sessions":9,"window_seconds":120,"subagent_fallback_enabled":false,"max_children_per_root":3,"max_new_children_per_window":7}'::jsonb)
+            WHERE account_name = 'codex-old';
+        INSERT INTO llm_codex_accounts (account_name, account_id, status, auth_json, settings_json, created_at_ms, updated_at_ms)
+        VALUES ('custom-disabled', 'acct-custom-disabled', 'active', '{"access_token":"fixture"}'::jsonb,
+            '{"session_capacity":{"max_root_sessions":0,"window_seconds":120,"subagent_fallback_enabled":false,"max_children_per_root":3,"max_new_children_per_window":7}}'::jsonb, 1, 1);
+    "#).await.expect("simulate version-82 accounts");
+
+    let repo = PostgresControlRepository::connect(&database_url, None)
+        .await
+        .expect("run migration");
+    for name in ["codex-new", "codex-mid"] {
+        let account = repo
+            .get_admin_codex_account(name)
+            .await
+            .expect("read migrated account")
+            .expect("account");
+        assert_eq!(account.session_capacity, CodexSessionCapacityConfig::default());
+    }
+    let custom = CodexSessionCapacityConfig {
+        max_root_sessions: 9,
+        window_seconds: 120,
+        subagent_fallback_enabled: false,
+        max_children_per_root: 3,
+        max_new_children_per_window: 7,
+    };
+    assert_eq!(
+        repo.get_admin_codex_account("codex-old")
+            .await
+            .expect("custom account")
+            .expect("account")
+            .session_capacity,
+        custom
+    );
+    assert_eq!(
+        repo.get_admin_codex_account("custom-disabled")
+            .await
+            .expect("disabled account")
+            .expect("account")
+            .session_capacity,
+        CodexSessionCapacityConfig {
+            max_root_sessions: 0,
+            ..custom
+        }
+    );
+
+    let disabled = CodexSessionCapacityConfig {
+        max_root_sessions: 0,
+        subagent_fallback_enabled: false,
+        ..Default::default()
+    };
+    repo.patch_admin_codex_account("codex-new", AdminCodexAccountPatch {
+        session_capacity: Some(disabled),
+        updated_at_ms: 2000,
+        ..Default::default()
+    })
+    .await
+    .expect("explicit opt out");
+    let restarted = PostgresControlRepository::connect(&database_url, None)
+        .await
+        .expect("reconnect");
+    assert_eq!(
+        restarted
+            .get_admin_codex_account("codex-new")
+            .await
+            .expect("read opt out")
+            .expect("account")
+            .session_capacity,
+        disabled
+    );
+}
+
+#[tokio::test]
 async fn codex_session_capacity_round_trips_through_patch_inventory_and_dispatch() {
     let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {
         eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
@@ -97,7 +193,7 @@ async fn codex_session_capacity_round_trips_through_patch_inventory_and_dispatch
             .expect("capacity test fixture")
             .session_capacity
             .max_root_sessions,
-        0
+        5
     );
     repo.patch_admin_codex_account("codex-new", llm_access_core::store::AdminCodexAccountPatch {
         request_rpm_limit: Some(17),

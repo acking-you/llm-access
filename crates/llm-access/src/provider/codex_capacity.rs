@@ -1,13 +1,35 @@
 //! Account-scoped session admission. Exposure history is independent of binding
 //! eviction.
+//!
+//! ```text
+//! registry[local account name]             accounts[upstream rpm_identity]
+//!   alias A ─┐                              ├─ roots[wire root ID]
+//!   alias B ─┴─ intersect policies ──────────┤    owner + last upstream start
+//!                                           ├─ bindings[(gateway key, client thread)]
+//!                                           │    wire IDs + leases + response owners
+//!                                           └─ new_children[upstream start times]
+//!
+//! reserve under accounts lock ──> binding.leases += 1
+//!   ├─ abort before send ──> final lease drop removes the unsent binding
+//!   └─ mark_sent ─────────> record exposure; child also refreshes its root
+//!        └─ final lease drop ──> unpin; exposure remains until window expiry
+//! ```
+//!
+//! Each synchronous method holds at most one of the two capacity mutexes;
+//! neither lock crosses an await or calls back into the request/RPM limiters.
+//! `reserve` repeats the preview and updates the binding under the same lock.
+//! Active leases pin roots even after the clock window would have expired.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    collections::VecDeque,
+    hash::RandomState,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+use hashbrown::{HashMap, HashSet};
 use llm_access_core::store::{CodexSessionCapacityConfig, ProviderCodexRoute};
+use parking_lot::Mutex;
 use serde::Serialize;
 
 const BINDING_RETENTION: Duration = Duration::from_secs(86_400);
@@ -63,7 +85,9 @@ struct RootExposure {
 #[derive(Debug, Default)]
 struct AccountSessions {
     roots: HashMap<String, RootExposure>,
-    bindings: HashMap<(String, String), Binding>,
+    // Client-chosen thread IDs retain HashDoS-resistant hashing. Internal
+    // UUID/account indexes use hashbrown's default hasher, as the dispatch cache does.
+    bindings: HashMap<(String, String), Binding, RandomState>,
     new_children: VecDeque<Instant>,
 }
 
@@ -348,32 +372,22 @@ impl CodexSessionCapacity {
     pub fn has_bindings(&self) -> bool {
         self.accounts
             .lock()
-            .expect("session capacity mutex poisoned")
             .values()
             .any(|account| !account.bindings.is_empty())
     }
 
     pub fn register(&self, settings: RuntimeAccount) {
-        self.registry
-            .lock()
-            .expect("capacity registry mutex poisoned")
-            .insert(settings.name.clone(), settings);
+        self.registry.lock().insert(settings.name.clone(), settings);
     }
 
     pub fn unregister(&self, name: &str) {
-        self.registry
-            .lock()
-            .expect("capacity registry mutex poisoned")
-            .remove(name);
+        self.registry.lock().remove(name);
         // Exposure belongs to the upstream identity and survives deleting an
         // alias.
     }
 
     pub fn register_routes(&self, routes: &[ProviderCodexRoute]) {
-        let mut registry = self
-            .registry
-            .lock()
-            .expect("capacity registry mutex poisoned");
+        let mut registry = self.registry.lock();
         for route in routes {
             registry.insert(route.account_name.clone(), RuntimeAccount {
                 name: route.account_name.clone(),
@@ -387,10 +401,7 @@ impl CodexSessionCapacity {
     }
 
     pub fn normalize_routes(&self, routes: &mut [ProviderCodexRoute]) {
-        let registry = self
-            .registry
-            .lock()
-            .expect("capacity registry mutex poisoned");
+        let registry = self.registry.lock();
         let mut limits = HashMap::<&str, (u64, CodexSessionCapacityConfig)>::new();
         for account in registry.values() {
             limits
@@ -410,10 +421,7 @@ impl CodexSessionCapacity {
     }
 
     pub fn registered(&self, names: &[String]) -> Vec<RuntimeAccount> {
-        let registry = self
-            .registry
-            .lock()
-            .expect("capacity registry mutex poisoned");
+        let registry = self.registry.lock();
         names
             .iter()
             .filter_map(|name| registry.get(name).cloned())
@@ -421,10 +429,7 @@ impl CodexSessionCapacity {
     }
 
     pub fn effective_settings(&self, settings: &RuntimeAccount) -> RuntimeAccount {
-        let registry = self
-            .registry
-            .lock()
-            .expect("capacity registry mutex poisoned");
+        let registry = self.registry.lock();
         let mut effective = settings.clone();
         for other in registry
             .values()
@@ -443,10 +448,7 @@ impl CodexSessionCapacity {
         overflow: bool,
         now: Instant,
     ) -> Result<(), CapacityRejection> {
-        let mut accounts = self
-            .accounts
-            .lock()
-            .expect("session capacity mutex poisoned");
+        let mut accounts = self.accounts.lock();
         let account = accounts.entry(route.rpm_identity.clone()).or_default();
         account.prune(now);
         if route.session_capacity.max_root_sessions == 0
@@ -468,10 +470,11 @@ impl CodexSessionCapacity {
         overflow: bool,
         now: Instant,
     ) -> Result<Option<Arc<SessionLease>>, CapacityRejection> {
-        let mut accounts = self
-            .accounts
-            .lock()
-            .expect("session capacity mutex poisoned");
+        // preview ── unlock ── await account permit ── reserve
+        //                                             └─ lock: recheck + increment
+        // A preview is advisory: another request may reserve the last slot
+        // while this caller waits. Only the recheck below commits admission.
+        let mut accounts = self.accounts.lock();
         let account = accounts.entry(route.rpm_identity.clone()).or_default();
         account.prune(now);
         let key = (input.owner.clone(), input.thread.clone());
@@ -500,10 +503,7 @@ impl CodexSessionCapacity {
     }
 
     pub fn bound_identity(&self, input: &SessionInput) -> Option<String> {
-        let accounts = self
-            .accounts
-            .lock()
-            .expect("session capacity mutex poisoned");
+        let accounts = self.accounts.lock();
         accounts
             .iter()
             .filter_map(|(identity, account)| {
@@ -518,10 +518,7 @@ impl CodexSessionCapacity {
 
     pub fn continuation_identity(&self, input: &SessionInput) -> Option<String> {
         let response_id = input.previous_response_id.as_ref()?;
-        let accounts = self
-            .accounts
-            .lock()
-            .expect("session capacity mutex poisoned");
+        let accounts = self.accounts.lock();
         accounts.iter().find_map(|(identity, account)| {
             account
                 .bindings
@@ -542,10 +539,7 @@ impl CodexSessionCapacity {
         policy: CodexSessionCapacityConfig,
         now: Instant,
     ) -> SessionCapacitySnapshot {
-        let mut accounts = self
-            .accounts
-            .lock()
-            .expect("session capacity mutex poisoned");
+        let mut accounts = self.accounts.lock();
         let Some(account) = accounts.get_mut(identity) else {
             return SessionCapacitySnapshot::default();
         };
@@ -565,6 +559,10 @@ pub(super) struct SessionLease {
 
 impl SessionLease {
     pub fn remember_response(&self, value: &serde_json::Value) {
+        // upstream response ID ──> (gateway key, client thread, account)
+        //                                  └─ continuation_identity pins reconnects
+        // Record ownership before restoring echoed client metadata. Response IDs
+        // themselves are upstream continuation tokens and are never rewritten.
         let response = value.get("response").unwrap_or(value);
         if value.get("response").is_none() && response.get("output").is_none() {
             return;
@@ -576,11 +574,7 @@ impl SessionLease {
         else {
             return;
         };
-        let mut accounts = self
-            .capacity
-            .accounts
-            .lock()
-            .expect("session capacity mutex poisoned");
+        let mut accounts = self.capacity.accounts.lock();
         if let Some(binding) = accounts
             .get_mut(&self.identity)
             .and_then(|account| account.bindings.get_mut(&self.key))
@@ -599,11 +593,7 @@ impl SessionLease {
 
     /// Called at the actual upstream start, including same-account retries.
     pub fn mark_sent(&self, now: Instant) {
-        let mut accounts = self
-            .capacity
-            .accounts
-            .lock()
-            .expect("session capacity mutex poisoned");
+        let mut accounts = self.capacity.accounts.lock();
         let account = accounts.get_mut(&self.identity).expect("leased account");
         let binding = account.bindings.get_mut(&self.key).expect("leased binding");
         if binding.last_seen.is_none() && binding.assignment.synthetic_subagent {
@@ -621,11 +611,7 @@ impl SessionLease {
 
 impl Drop for SessionLease {
     fn drop(&mut self) {
-        let mut accounts = self
-            .capacity
-            .accounts
-            .lock()
-            .expect("session capacity mutex poisoned");
+        let mut accounts = self.capacity.accounts.lock();
         let Some(account) = accounts.get_mut(&self.identity) else {
             return;
         };

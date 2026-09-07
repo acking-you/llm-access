@@ -1,5 +1,29 @@
 //! Shared HTTP/WebSocket account admission and its request-level explanation.
+//!
+//! ```text
+//! client session + key ──> existing/response binding ──> preferred/pinned account
+//!                                    │
+//! normal pass: all eligible accounts ─┤  reuse a root or admit a new root
+//!                                    │  no normal capacity remains
+//! overflow pass: enabled accounts ────┘  attach a new thread under a same-key root
+//!       │
+//!       ├─ preview RPM + sessions ──> await concurrency/pacing permit
+//!       │                                  │
+//!       │                           reserve session (atomic recheck)
+//!       │                                  ├─ race lost: drop permit, rescan
+//!       │                                  └─ success: usage gets lease + decision
+//!       └─ exhausted ──> local capacity error + retry-after + usage trace
+//!
+//! selected account ──> auth / review / request preparation ──> upstream start
+//!                       fail: leases roll back              reserve/commit RPM,
+//!                                                           mark session sent
+//! ```
+//!
+//! A continuation is restricted to its response-owning account before either
+//! pass; overflow cannot change its parent or send its response ID elsewhere.
 
+// Borrow the existing route selector's collection types without copying them;
+// admission-owned indexes and the rejection set use hashbrown.
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -225,7 +249,7 @@ pub(super) async fn select_capacity_route(
         .and_then(|identity| routes.iter().find(|route| route.rpm_identity == *identity))
         .map(|route| route.account_name.as_str())
         .or(preferred);
-    let mut rejected = HashSet::new();
+    let mut rejected = hashbrown::HashSet::new();
     let mut last_rejection = None;
     // A normal pass visits every healthy candidate before any synthetic child.
     for overflow in [false, true] {

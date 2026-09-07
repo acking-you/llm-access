@@ -1,4 +1,21 @@
 //! Small in-process snapshots for the account inventory; no usage queries.
+//!
+//! ```text
+//! account page ── every 5s ──> registered names + effective alias policies
+//!                                  │
+//!                request scopes lock (concurrency / pacing)
+//!                  ├─ registry lock ──> effective policy ──> release
+//!                  ├─ RPM lock ───────> rolling starts ────> release
+//!                  ├─ cooldown lock ──> remaining wait ────> release
+//!                  └─ sessions lock ──> roots / children ──> release
+//!                                  │
+//!                             release scopes ──> JSON response
+//! ```
+//!
+//! The inner locks are acquired separately and never acquire request scopes
+//! in return. Keep network/usage-store calls outside this synchronous path.
+//! Each counter is a live snapshot; the group is not one atomic observation
+//! across all limiters. Instance ID and uptime identify process-local resets.
 
 use std::time::{Duration, Instant};
 
