@@ -1595,6 +1595,7 @@ async fn codex_capacity_continuations_use_the_response_owner_after_account_switc
         route.session_capacity.max_root_sessions = 1;
     }
     let mut input = SessionInput {
+        class: super::codex_capacity::SessionClass::Ordinary,
         owner: "key".into(),
         root: "conversation".into(),
         thread: "conversation".into(),
@@ -1739,6 +1740,7 @@ async fn codex_capacity_http_records_streamed_and_collected_response_owners() {
             );
             let session = if stream { "streamed" } else { "collected" };
             let input = super::codex_capacity::SessionInput {
+                class: super::codex_capacity::SessionClass::Ordinary,
                 owner: "key-usage".into(),
                 root: session.into(),
                 thread: session.into(),

@@ -39,7 +39,7 @@ use llm_access_core::store::{is_terminal_codex_auth_error, ProviderCodexRoute};
 use serde_json::{json, Value};
 
 use super::{
-    codex_capacity::{CapacityRejection, CodexSessionCapacity, SessionInput},
+    codex_capacity::{CapacityRejection, CodexSessionCapacity, SessionClass, SessionInput},
     errors::codex_surface_error_response_with_code,
     route_selection::{
         codex_model_overload_for_route, select_codex_route_with_account_permit,
@@ -83,6 +83,7 @@ pub(super) fn session_input(
         .or(prepared.resolved_session_id.as_deref())
         .or(prepared.upstream_session_id.as_deref())?;
     Some(SessionInput {
+        class: SessionClass::Ordinary,
         owner: owner.to_string(),
         root: root.to_string(),
         thread: prepared
@@ -187,11 +188,12 @@ pub(super) async fn select_capacity_route(
         ));
     }
 
-    let Some(input) = input.filter(|_| {
-        routes
-            .iter()
-            .any(|route| route.session_capacity.max_root_sessions > 0)
-            || input.is_some_and(|input| sessions.bound_identity(input).is_some())
+    let Some(input) = input.filter(|input| {
+        input.class == SessionClass::InternalReview
+            || routes
+                .iter()
+                .any(|route| route.session_capacity.max_root_sessions > 0)
+            || sessions.bound_identity(input).is_some()
     }) else {
         return select_codex_route_with_account_permit(
             limiter,
@@ -352,7 +354,7 @@ pub(super) async fn select_capacity_route(
                             route.session_capacity,
                             Instant::now(),
                         );
-                        let event = json!({"account": route.account_name, "decision": lease.decision, "rpm_exempt": rpm_exempt, "previous_account": preferred, "client_session_id": input.root, "client_thread_id": input.thread, "assignment": lease.assignment, "capacity": snapshot, "limits": route.session_capacity, "rpm": rpm.snapshot(&format!("codex:{}", route.rpm_identity), route.account_request_rpm_limit, Instant::now())});
+                        let event = json!({"account": route.account_name, "decision": lease.decision, "session_class": input.class, "rpm_exempt": rpm_exempt, "previous_account": preferred, "client_session_id": input.root, "client_thread_id": input.thread, "assignment": lease.assignment, "capacity": snapshot, "limits": route.session_capacity, "rpm": rpm.snapshot(&format!("codex:{}", route.rpm_identity), route.account_request_rpm_limit, Instant::now())});
                         append_routing_diagnostic_event(
                             meta,
                             "codex_session_events",

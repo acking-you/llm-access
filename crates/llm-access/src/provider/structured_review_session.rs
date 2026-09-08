@@ -7,13 +7,10 @@
 //! ephemeral thread, matching Codex's trunk/fork behavior without allowing two
 //! in-flight requests to claim the same reviewer thread.
 
-use std::{
-    num::NonZeroUsize,
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use std::{num::NonZeroUsize, sync::Arc, time::Instant};
 
 use lru::LruCache;
+use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{codex_session_affinity::CodexAffinityRuntimeConfig, StructuredReviewKind};
@@ -132,7 +129,7 @@ impl StructuredReviewSessionManager {
         let Some(key) = lease.trunk_key.as_ref() else {
             return;
         };
-        let mut inner = self.inner.lock().expect("structured review session mutex");
+        let mut inner = self.inner.lock();
         let is_current = inner
             .entries
             .peek(key)
@@ -142,9 +139,9 @@ impl StructuredReviewSessionManager {
         }
     }
 
-    fn reconfigure(&self, max_entries: usize) -> std::sync::MutexGuard<'_, ReviewSessionInner> {
+    fn reconfigure(&self, max_entries: usize) -> MutexGuard<'_, ReviewSessionInner> {
         let capacity = max_entries.max(1);
-        let mut inner = self.inner.lock().expect("structured review session mutex");
+        let mut inner = self.inner.lock();
         if inner.capacity != capacity {
             inner.capacity = capacity;
             inner

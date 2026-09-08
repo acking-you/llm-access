@@ -5,7 +5,7 @@
 //! registry[local account name]             accounts[upstream rpm_identity]
 //!   alias A ─┐                              ├─ roots[wire root ID]
 //!   alias B ─┴─ intersect policies ──────────┤    owner + last upstream start
-//!                                           ├─ bindings[(gateway key, client thread)]
+//!                                           ├─ bindings[(class, gateway key, client thread)]
 //!                                           │    wire IDs + leases + response owners
 //!                                           └─ new_children[upstream start times]
 //!
@@ -18,7 +18,9 @@
 //! Each synchronous method holds at most one of the two capacity mutexes;
 //! neither lock crosses an await or calls back into the request/RPM limiters.
 //! `reserve` repeats the preview and updates the binding under the same lock.
-//! Active leases pin roots even after the clock window would have expired.
+//! Ordinary leases pin roots even after the clock window would have expired.
+//! Internal reviews retain identities and leases without recording root
+//! exposure.
 
 use std::{
     collections::VecDeque,
@@ -33,9 +35,33 @@ use parking_lot::Mutex;
 use serde::Serialize;
 
 const BINDING_RETENTION: Duration = Duration::from_secs(86_400);
+// Reviews send full history. Idle bookkeeping is a bounded cache, while
+// active leases remain pinned until the request finishes.
+const REVIEW_BINDING_RETENTION: Duration = Duration::from_secs(3_600);
+const MAX_REVIEW_BINDINGS: usize = 1_024;
+const MAX_REVIEW_RESPONSES_PER_BINDING: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SessionClass {
+    Ordinary,
+    InternalReview,
+}
+
+impl SessionClass {
+    fn retention(self) -> Duration {
+        match self {
+            Self::Ordinary => BINDING_RETENTION,
+            Self::InternalReview => REVIEW_BINDING_RETENTION,
+        }
+    }
+}
+
+type BindingKey = (SessionClass, String, String);
 
 #[derive(Debug, Clone)]
 pub(super) struct SessionInput {
+    pub class: SessionClass,
     pub owner: String,
     pub root: String,
     pub thread: String,
@@ -43,6 +69,12 @@ pub(super) struct SessionInput {
     pub continuation: bool,
     pub previous_response_id: Option<String>,
     pub mountable: bool,
+}
+
+impl SessionInput {
+    fn binding_key(&self, thread: &str) -> BindingKey {
+        (self.class, self.owner.clone(), thread.to_string())
+    }
 }
 
 pub(super) use llm_access_codex::request::{
@@ -87,19 +119,38 @@ struct AccountSessions {
     roots: HashMap<String, RootExposure>,
     // Client-chosen thread IDs retain HashDoS-resistant hashing. Internal
     // UUID/account indexes use hashbrown's default hasher, as the dispatch cache does.
-    bindings: HashMap<(String, String), Binding, RandomState>,
+    bindings: HashMap<BindingKey, Binding, RandomState>,
     new_children: VecDeque<Instant>,
 }
 
 impl AccountSessions {
+    fn ordinary_bindings(&self) -> impl Iterator<Item = &Binding> {
+        self.bindings.iter().filter_map(|((class, ..), binding)| {
+            (*class == SessionClass::Ordinary).then_some(binding)
+        })
+    }
+
+    fn review_bindings(&self) -> impl Iterator<Item = (&BindingKey, &Binding)> {
+        self.bindings
+            .iter()
+            .filter(|((class, ..), _)| *class == SessionClass::InternalReview)
+    }
+
+    fn oldest_idle_review(&self) -> Option<BindingKey> {
+        self.review_bindings()
+            .filter(|(_, binding)| binding.leases == 0)
+            .min_by_key(|(_, binding)| binding.last_seen)
+            .map(|(key, _)| key.clone())
+    }
+
     fn prune(&mut self, now: Instant) {
         // Retain the longest supported exposure window: increasing a live policy
         // must not forget upstream starts already observed under a shorter window.
-        self.bindings.retain(|_, binding| {
+        self.bindings.retain(|(class, ..), binding| {
             binding.leases > 0
                 || binding
                     .last_seen
-                    .is_some_and(|seen| now.saturating_duration_since(seen) < BINDING_RETENTION)
+                    .is_some_and(|seen| now.saturating_duration_since(seen) < class.retention())
         });
         self.roots
             .retain(|_, root| now.saturating_duration_since(root.last_seen) < BINDING_RETENTION);
@@ -119,8 +170,7 @@ impl AccountSessions {
             .filter(|(_, root)| now.saturating_duration_since(root.last_seen) < window)
             .map(|(id, _)| id.clone())
             .chain(
-                self.bindings
-                    .values()
+                self.ordinary_bindings()
                     .filter(|binding| binding.leases > 0)
                     .map(|binding| binding.assignment.session_id.clone()),
             )
@@ -142,8 +192,7 @@ impl AccountSessions {
         let window = Duration::from_secs(policy.window_seconds);
         let active_roots = self.active_roots(policy, now);
         let reserved_roots: HashSet<_> = self
-            .bindings
-            .values()
+            .ordinary_bindings()
             .filter(|binding| {
                 binding.leases > 0
                     && self
@@ -157,16 +206,14 @@ impl AccountSessions {
             roots_used: active_roots.len() as u64,
             roots_reserved: reserved_roots.len() as u64,
             mounted_sessions: self
-                .bindings
-                .values()
+                .ordinary_bindings()
                 .filter(|binding| {
                     binding.assignment.synthetic_subagent
                         && Self::child_active(binding, window, now)
                 })
                 .count() as u64,
             native_subagent_threads: self
-                .bindings
-                .values()
+                .ordinary_bindings()
                 .filter(|binding| {
                     !binding.assignment.synthetic_subagent
                         && binding.assignment.parent_thread_id.is_some()
@@ -213,9 +260,7 @@ impl AccountSessions {
                 .unwrap_or(policy.window_seconds * 1000)
                 .max(1),
         };
-        let existing = self
-            .bindings
-            .get(&(input.owner.clone(), input.thread.clone()));
+        let existing = self.bindings.get(&input.binding_key(&input.thread));
         if input.continuation && existing.is_none_or(|binding| binding.last_seen.is_none()) {
             return Err(reject("session_continuation_unbound"));
         }
@@ -226,11 +271,8 @@ impl AccountSessions {
                 let family = input
                     .parent
                     .as_ref()
-                    .and_then(|parent| self.bindings.get(&(input.owner.clone(), parent.clone())))
-                    .or_else(|| {
-                        self.bindings
-                            .get(&(input.owner.clone(), input.root.clone()))
-                    });
+                    .and_then(|parent| self.bindings.get(&input.binding_key(parent)))
+                    .or_else(|| self.bindings.get(&input.binding_key(&input.root)));
                 SessionAssignment {
                     session_id: family
                         .map(|binding| binding.assignment.session_id.clone())
@@ -243,6 +285,18 @@ impl AccountSessions {
                     synthetic_subagent: false,
                 }
             });
+        if input.class == SessionClass::InternalReview {
+            if existing.is_none()
+                && self.review_bindings().count() >= MAX_REVIEW_BINDINGS
+                && self.oldest_idle_review().is_none()
+            {
+                return Err(CapacityRejection {
+                    retry_after_ms: 1_000,
+                    ..reject("review_sessions_full")
+                });
+            }
+            return Ok((normal, "internal_review"));
+        }
         let window = Duration::from_secs(policy.window_seconds);
         if active_roots.contains(&normal.session_id)
             || policy.max_root_sessions == 0
@@ -254,8 +308,7 @@ impl AccountSessions {
                 && existing.is_some_and(|binding| !Self::child_active(binding, window, now))
             {
                 let used = self
-                    .bindings
-                    .values()
+                    .ordinary_bindings()
                     .filter(|binding| {
                         binding.assignment.synthetic_subagent
                             && binding.assignment.session_id == normal.session_id
@@ -288,8 +341,7 @@ impl AccountSessions {
             return Err(reject("session_roots_full"));
         }
         let pending_children = self
-            .bindings
-            .values()
+            .ordinary_bindings()
             .filter(|binding| binding.assignment.synthetic_subagent && binding.last_seen.is_none())
             .count() as u64;
         if snapshot.new_children_in_window + pending_children >= policy.max_new_children_per_window
@@ -304,8 +356,7 @@ impl AccountSessions {
             .filter(|(id, root)| root.owner == input.owner && active_roots.contains(*id))
             .filter_map(|(id, root)| {
                 let children = self
-                    .bindings
-                    .values()
+                    .ordinary_bindings()
                     .filter(|binding| {
                         binding.assignment.synthetic_subagent
                             && binding.assignment.session_id == *id
@@ -477,10 +528,11 @@ impl CodexSessionCapacity {
         let mut accounts = self.accounts.lock();
         let account = accounts.entry(route.rpm_identity.clone()).or_default();
         account.prune(now);
-        if route.session_capacity.max_root_sessions == 0
+        if input.class == SessionClass::Ordinary
+            && route.session_capacity.max_root_sessions == 0
             && !account
                 .bindings
-                .contains_key(&(input.owner.clone(), input.thread.clone()))
+                .contains_key(&input.binding_key(&input.thread))
         {
             return Ok(());
         }
@@ -503,12 +555,25 @@ impl CodexSessionCapacity {
         let mut accounts = self.accounts.lock();
         let account = accounts.entry(route.rpm_identity.clone()).or_default();
         account.prune(now);
-        let key = (input.owner.clone(), input.thread.clone());
-        if route.session_capacity.max_root_sessions == 0 && !account.bindings.contains_key(&key) {
+        let key = input.binding_key(&input.thread);
+        if input.class == SessionClass::Ordinary
+            && route.session_capacity.max_root_sessions == 0
+            && !account.bindings.contains_key(&key)
+        {
             return Ok(None);
         }
         let (assignment, decision) =
             account.plan(&route.rpm_identity, route.session_capacity, input, overflow, now)?;
+        if input.class == SessionClass::InternalReview
+            && !account.bindings.contains_key(&key)
+            && account.review_bindings().count() >= MAX_REVIEW_BINDINGS
+        {
+            // plan and eviction occur under the same mutex. Never evict an
+            // active review or touch ordinary bindings to make room.
+            if let Some(oldest) = account.oldest_idle_review() {
+                account.bindings.remove(&oldest);
+            }
+        }
         let binding = account
             .bindings
             .entry(key.clone())
@@ -535,7 +600,7 @@ impl CodexSessionCapacity {
             .filter_map(|(identity, account)| {
                 account
                     .bindings
-                    .get(&(input.owner.clone(), input.thread.clone()))
+                    .get(&input.binding_key(&input.thread))
                     .and_then(|binding| binding.last_seen.map(|seen| (identity, seen)))
             })
             .max_by_key(|(_, seen)| *seen)
@@ -548,12 +613,12 @@ impl CodexSessionCapacity {
         accounts.iter().find_map(|(identity, account)| {
             account
                 .bindings
-                .get(&(input.owner.clone(), input.thread.clone()))
+                .get(&input.binding_key(&input.thread))
                 .filter(|binding| {
                     binding
                         .responses
                         .get(response_id)
-                        .is_some_and(|seen| seen.elapsed() < BINDING_RETENTION)
+                        .is_some_and(|seen| seen.elapsed() < input.class.retention())
                 })
                 .map(|_| identity.clone())
         })
@@ -578,7 +643,7 @@ impl CodexSessionCapacity {
 pub(super) struct SessionLease {
     capacity: Arc<CodexSessionCapacity>,
     identity: String,
-    key: (String, String),
+    key: BindingKey,
     pub assignment: SessionAssignment,
     pub decision: &'static str,
 }
@@ -607,7 +672,20 @@ impl SessionLease {
         {
             binding
                 .responses
-                .retain(|_, seen| seen.elapsed() < BINDING_RETENTION);
+                .retain(|_, seen| seen.elapsed() < self.key.0.retention());
+            if self.key.0 == SessionClass::InternalReview
+                && !binding.responses.contains_key(id)
+                && binding.responses.len() >= MAX_REVIEW_RESPONSES_PER_BINDING
+            {
+                if let Some(oldest) = binding
+                    .responses
+                    .iter()
+                    .min_by_key(|(_, seen)| **seen)
+                    .map(|(id, _)| id.clone())
+                {
+                    binding.responses.remove(&oldest);
+                }
+            }
             binding.responses.insert(id.to_string(), Instant::now());
         }
     }
@@ -622,16 +700,21 @@ impl SessionLease {
         let mut accounts = self.capacity.accounts.lock();
         let account = accounts.get_mut(&self.identity).expect("leased account");
         let binding = account.bindings.get_mut(&self.key).expect("leased binding");
-        if binding.last_seen.is_none() && binding.assignment.synthetic_subagent {
+        if self.key.0 == SessionClass::Ordinary
+            && binding.last_seen.is_none()
+            && binding.assignment.synthetic_subagent
+        {
             account.new_children.push_back(now);
         }
         binding.last_seen = Some(now);
-        account
-            .roots
-            .insert(binding.assignment.session_id.clone(), RootExposure {
-                owner: self.key.0.clone(),
-                last_seen: now,
-            });
+        if self.key.0 == SessionClass::Ordinary {
+            account
+                .roots
+                .insert(binding.assignment.session_id.clone(), RootExposure {
+                    owner: self.key.1.clone(),
+                    last_seen: now,
+                });
+        }
     }
 }
 
@@ -668,6 +751,7 @@ mod tests {
     }
     fn input(thread: &str) -> SessionInput {
         SessionInput {
+            class: SessionClass::Ordinary,
             owner: "key-a".into(),
             root: thread.into(),
             thread: thread.into(),
@@ -676,6 +760,270 @@ mod tests {
             previous_response_id: None,
             mountable: true,
         }
+    }
+
+    fn review_input(thread: &str) -> SessionInput {
+        SessionInput {
+            class: SessionClass::InternalReview,
+            root: "root".into(),
+            parent: Some("parent".into()),
+            mountable: false,
+            ..input(thread)
+        }
+    }
+
+    #[test]
+    fn reviews_preserve_parent_identity_without_consuming_or_refreshing_ordinary_capacity() {
+        let sessions = Arc::new(CodexSessionCapacity::default());
+        let mut route = route();
+        route.session_capacity.max_children_per_root = 0;
+        route.session_capacity.max_new_children_per_window = 0;
+        let now = Instant::now();
+        let root = sessions
+            .reserve(&route, &input("root"), false, now)
+            .expect("admit root")
+            .expect("root lease");
+        root.mark_sent(now);
+        drop(root);
+        let later = now + Duration::from_secs(50);
+        let before = sessions.snapshot(&route.rpm_identity, route.session_capacity, later);
+        let review = review_input("reviewer");
+        sessions
+            .preview(&route, &review, false, later)
+            .expect("review preview");
+        let lease = sessions
+            .reserve(&route, &review, false, later)
+            .expect("review ignores ordinary limits")
+            .expect("review lease");
+        let after = sessions.snapshot(&route.rpm_identity, route.session_capacity, later);
+        assert_eq!(after.roots_used, before.roots_used);
+        assert_eq!(after.roots_reserved, before.roots_reserved);
+        assert_eq!(after.in_flight, before.in_flight + 1);
+        lease.mark_sent(later);
+        assert_eq!(lease.decision, "internal_review");
+        assert!(!lease.assignment.synthetic_subagent);
+        assert_eq!(
+            lease.assignment.session_id,
+            account_node_id(&route.rpm_identity, &review.owner, "root")
+        );
+        assert_eq!(
+            lease.assignment.thread_id,
+            account_node_id(&route.rpm_identity, &review.owner, "reviewer")
+        );
+        assert_eq!(
+            lease.assignment.parent_thread_id,
+            Some(account_node_id(&route.rpm_identity, &review.owner, "parent"))
+        );
+        let after = sessions.snapshot(&route.rpm_identity, route.session_capacity, later);
+        assert_eq!(after.next_root_expiry_ms, before.next_root_expiry_ms);
+        assert_eq!(after.native_subagent_threads, 0);
+        assert_eq!(after.mounted_sessions, 0);
+        assert_eq!(after.new_children_in_window, 0);
+        assert!(sessions
+            .reserve(&route, &input("another"), true, later)
+            .is_err());
+        let expired = later + Duration::from_secs(10);
+        assert_eq!(
+            sessions
+                .snapshot(&route.rpm_identity, route.session_capacity, expired)
+                .roots_used,
+            0,
+            "active review cannot pin the ordinary root after its window expires"
+        );
+        assert!(sessions
+            .reserve(&route, &input("another"), false, expired)
+            .is_ok());
+        let again = sessions
+            .reserve(&route, &review, false, expired)
+            .expect("reuse review")
+            .expect("review lease");
+        assert_eq!(again.assignment, lease.assignment);
+    }
+
+    #[test]
+    fn review_bindings_and_response_owners_cannot_be_reused_by_ordinary_requests() {
+        let sessions = Arc::new(CodexSessionCapacity::default());
+        let route = route();
+        let now = Instant::now();
+        let root = sessions
+            .reserve(&route, &input("occupied"), false, now)
+            .expect("admit root")
+            .expect("root lease");
+        root.mark_sent(now);
+        let mut review = review_input("reviewer");
+        let lease = sessions
+            .reserve(&route, &review, false, now)
+            .expect("admit review")
+            .expect("review lease");
+        lease.mark_sent(now);
+        lease.remember_response(&serde_json::json!({"id":"resp_review", "output":[]}));
+        review.previous_response_id = Some("resp_review".into());
+        review.continuation = true;
+        assert_eq!(sessions.continuation_identity(&review), Some(route.rpm_identity.clone()));
+        let mut ordinary = SessionInput {
+            class: SessionClass::Ordinary,
+            ..review.clone()
+        };
+        assert!(sessions.bound_identity(&ordinary).is_none());
+        assert!(sessions.continuation_identity(&ordinary).is_none());
+        assert_eq!(
+            sessions
+                .reserve(&route, &ordinary, true, now)
+                .expect_err("no cross-class continuation")
+                .reason,
+            "session_continuation_unbound"
+        );
+        ordinary.continuation = false;
+        ordinary.previous_response_id = None;
+        assert_eq!(
+            sessions
+                .reserve(&route, &ordinary, true, now)
+                .expect_err("no exemption via copied identity")
+                .reason,
+            "session_roots_full"
+        );
+    }
+
+    #[test]
+    fn reviews_keep_leases_with_root_admission_disabled_and_rollback_unsent_bindings() {
+        let sessions = Arc::new(CodexSessionCapacity::default());
+        let mut route = route();
+        route.session_capacity.max_root_sessions = 0;
+        let now = Instant::now();
+        let review = review_input("reviewer");
+        let lease = sessions
+            .reserve(&route, &review, false, now)
+            .expect("admit review")
+            .expect("review still gets a lease");
+        drop(lease);
+        assert!(sessions.accounts.lock()[&route.rpm_identity]
+            .bindings
+            .is_empty());
+        let lease = sessions
+            .reserve(&route, &review, false, now)
+            .expect("admit review")
+            .expect("review lease");
+        lease.mark_sent(now);
+        let assignment = lease.assignment.clone();
+        drop(lease);
+        let again = sessions
+            .reserve(&route, &review, false, now)
+            .expect("reuse review")
+            .expect("review lease");
+        assert_eq!(again.assignment, assignment);
+        assert_eq!(
+            sessions
+                .snapshot(&route.rpm_identity, route.session_capacity, now)
+                .roots_used,
+            0
+        );
+    }
+
+    #[test]
+    fn review_cache_is_bounded_and_evicts_only_idle_reviews() {
+        let sessions = Arc::new(CodexSessionCapacity::default());
+        let route = route();
+        let now = Instant::now();
+        let ordinary = sessions
+            .reserve(&route, &input("root"), false, now)
+            .expect("admit root")
+            .expect("root lease");
+        ordinary.mark_sent(now);
+        drop(ordinary);
+        let mut leases = Vec::new();
+        for index in 0..MAX_REVIEW_BINDINGS {
+            let lease = sessions
+                .reserve(&route, &review_input(&format!("review-{index}")), false, now)
+                .expect("admit review")
+                .expect("review lease");
+            lease.mark_sent(now);
+            leases.push(lease);
+        }
+        let extra = review_input("extra");
+        sessions
+            .preview(&route, &review_input("review-0"), false, now)
+            .expect("existing active review can reuse");
+        let error = sessions
+            .reserve(&route, &extra, true, now)
+            .expect_err("active reviews cannot be evicted");
+        assert_eq!(error.reason, "review_sessions_full");
+        assert_eq!(error.retry_after_ms, 1_000);
+        drop(leases.pop());
+        let extra = sessions
+            .reserve(&route, &extra, false, now)
+            .expect("evict idle review")
+            .expect("review lease");
+        extra.mark_sent(now);
+        {
+            let accounts = sessions.accounts.lock();
+            let account = &accounts[&route.rpm_identity];
+            assert_eq!(account.review_bindings().count(), MAX_REVIEW_BINDINGS);
+            assert_eq!(account.ordinary_bindings().count(), 1);
+            assert!(!account.bindings.contains_key(
+                &review_input(&format!("review-{}", MAX_REVIEW_BINDINGS - 1))
+                    .binding_key(&format!("review-{}", MAX_REVIEW_BINDINGS - 1))
+            ));
+        }
+        drop(extra);
+        drop(leases);
+        let later = now + REVIEW_BINDING_RETENTION;
+        sessions.snapshot(&route.rpm_identity, route.session_capacity, later);
+        let accounts = sessions.accounts.lock();
+        assert_eq!(accounts[&route.rpm_identity].review_bindings().count(), 0);
+        assert_eq!(accounts[&route.rpm_identity].ordinary_bindings().count(), 1);
+    }
+
+    #[test]
+    fn review_response_ownership_is_bounded_while_active_lease_survives_expiry() {
+        let sessions = Arc::new(CodexSessionCapacity::default());
+        let route = route();
+        let now = Instant::now();
+        let review = review_input("reviewer");
+        let lease = sessions
+            .reserve(&route, &review, false, now)
+            .expect("admit review")
+            .expect("review lease");
+        lease.mark_sent(now);
+        for index in 0..MAX_REVIEW_RESPONSES_PER_BINDING {
+            lease
+                .remember_response(&serde_json::json!({"id":format!("resp-{index}"), "output":[]}));
+        }
+        // Give the oldest entry a distinct timestamp without sleeping.
+        sessions
+            .accounts
+            .lock()
+            .get_mut(&route.rpm_identity)
+            .expect("account")
+            .bindings
+            .get_mut(&lease.key)
+            .expect("binding")
+            .responses
+            .insert("resp-0".into(), now - Duration::from_secs(1));
+        lease.remember_response(&serde_json::json!({"id":"resp-new", "output":[]}));
+        {
+            let accounts = sessions.accounts.lock();
+            let responses = &accounts[&route.rpm_identity].bindings[&lease.key].responses;
+            assert_eq!(responses.len(), MAX_REVIEW_RESPONSES_PER_BINDING);
+            assert!(!responses.contains_key("resp-0"));
+            assert!(responses.contains_key("resp-new"));
+        }
+        let later = now + REVIEW_BINDING_RETENTION;
+        assert_eq!(
+            sessions
+                .snapshot(&route.rpm_identity, route.session_capacity, later)
+                .in_flight,
+            1
+        );
+        drop(lease);
+        assert_eq!(
+            sessions
+                .snapshot(&route.rpm_identity, route.session_capacity, later)
+                .in_flight,
+            0
+        );
+        assert!(sessions.accounts.lock()[&route.rpm_identity]
+            .bindings
+            .is_empty());
     }
 
     #[test]

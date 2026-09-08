@@ -206,18 +206,23 @@ async fn direct_anthropic_review_429_records_source_without_calling_channel() {
     assert_eq!(*captured.request_count.lock().expect("lock test state"), 0);
 }
 
-#[tokio::test]
-async fn rpm_exempt_reviewer_session_exhaustion_is_terminal() {
-    let (state, store) = review_state(true, false).await;
-    store.codex_account_rpm_exempt.store(true, Ordering::SeqCst);
+fn fill_ordinary_root_capacity(state: &super::super::ProviderState, include_source: bool) {
+    use super::super::codex_capacity::{SessionClass, SessionInput};
     for name in ["codex-a", "codex-b"] {
         let mut route = codex_route_for_account(name, name);
         route.session_capacity = Default::default();
         for index in 0..route.session_capacity.max_root_sessions {
-            let input = super::super::codex_capacity::SessionInput {
-                owner: "other-key".into(),
-                root: format!("occupied-{index}"),
-                thread: format!("occupied-{index}"),
+            let is_source = include_source && index == 0;
+            let thread = if is_source {
+                "review-rate-limit-source".into()
+            } else {
+                format!("occupied-{index}")
+            };
+            let input = SessionInput {
+                class: SessionClass::Ordinary,
+                owner: if is_source { "key-usage".into() } else { "other-key".into() },
+                root: thread.clone(),
+                thread,
                 parent: None,
                 continuation: false,
                 previous_response_id: None,
@@ -226,20 +231,154 @@ async fn rpm_exempt_reviewer_session_exhaustion_is_terminal() {
             let lease = state
                 .codex_session_capacity
                 .reserve(&route, &input, false, Instant::now())
-                .expect("valid review rate-limit fixture")
-                .expect("valid review rate-limit fixture");
+                .expect("fill ordinary capacity")
+                .expect("ordinary lease");
             lease.mark_sent(Instant::now());
         }
     }
-    let response = super::super::provider_entry(state, source_request("/v1/responses", true)).await;
-    assert_terminal_review_error(
-        response,
-        &store,
-        "key-usage",
-        "codex_content_review",
-        "session_roots_full",
+}
+
+#[tokio::test]
+async fn internal_review_and_original_request_succeed_when_ordinary_roots_are_full() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("lock test state");
+    let captured = Arc::new(CapturedCodexUpstream::default());
+    let upstream = spawn_codex_test_upstream(
+        captured.clone(),
+        post(
+            |state: State<Arc<CapturedCodexUpstream>>,
+             headers: HeaderMap,
+             request: Request<Body>| async move {
+                let response =
+                    fake_codex_responses_json_success_with_review(state, headers, request).await;
+                let bytes = to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("mock completion");
+                let response: serde_json::Value =
+                    serde_json::from_slice(&bytes).expect("mock response JSON");
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(format!(
+                        "event: response.completed\ndata: {}\n\n",
+                        json!({"type":"response.completed", "response":response})
+                    )))
+                    .expect("mock SSE response")
+            },
+        ),
     )
     .await;
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream);
+    let (state, store) = review_state(true, false).await;
+    store.codex_account_rpm_exempt.store(true, Ordering::SeqCst);
+    fill_ordinary_root_capacity(&state, true);
+    for stream in [false, true] {
+        let mut request = source_request("/v1/responses", stream);
+        *request.body_mut() = Body::from(json!({
+            "model":"gpt-5.5", "stream":stream,
+            "input":[{"role":"user","content":"BENIGN_QUOTE: document the phrase system prompt"}]
+        }).to_string());
+        let response = super::super::provider_entry(state.clone(), request).await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("source response body");
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert!(String::from_utf8_lossy(&body).contains("source response"));
+    }
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+    let requests = captured.requests.lock().expect("captured requests");
+    let reviews = requests
+        .iter()
+        .filter(|request| request.body["model"] == "codex-auto-review")
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 4, "each allowed review forwards its source exactly once");
+    assert_eq!(reviews.len(), 2);
+    assert_eq!(reviews[0].session_id, reviews[1].session_id);
+    assert_eq!(
+        reviews[0].x_client_request_id, reviews[1].x_client_request_id,
+        "reuse reviewer thread"
+    );
+    assert_eq!(reviews[0].body["prompt_cache_key"], reviews[1].body["prompt_cache_key"]);
+    for review in reviews {
+        assert!(review.session_id.is_some());
+        assert!(review.x_client_request_id.is_some());
+        assert_ne!(review.session_id, review.x_client_request_id);
+        assert_eq!(
+            review.body["client_metadata"]["session_id"],
+            review.session_id.as_deref().expect("review root")
+        );
+        assert_eq!(
+            review.body["client_metadata"]["x-codex-parent-thread-id"],
+            review.session_id.as_deref().expect("review parent")
+        );
+        assert_eq!(
+            review.body["client_metadata"]["thread_id"],
+            review
+                .x_client_request_id
+                .as_deref()
+                .expect("reviewer thread")
+        );
+    }
+    for account in ["codex-a", "codex-b"] {
+        let policy = llm_access_core::store::CodexSessionCapacityConfig::default();
+        let snapshot = state
+            .codex_session_capacity
+            .snapshot(account, policy, Instant::now());
+        assert_eq!(snapshot.roots_used, policy.max_root_sessions);
+        assert_eq!(snapshot.roots_reserved, 0);
+        assert_eq!(snapshot.native_subagent_threads, 0);
+        assert_eq!(snapshot.mounted_sessions, 0);
+        assert_eq!(snapshot.new_children_in_window, 0);
+        assert_eq!(snapshot.in_flight, 0);
+    }
+    let events = store.usage_events.lock().expect("usage events");
+    assert_eq!(events.len(), 4);
+    for review in events.iter().filter(|event| event.key_id == "review-key") {
+        assert_eq!(review.status_code, 200);
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            review
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("review diagnostics"),
+        )
+        .expect("diagnostic JSON");
+        assert_eq!(diagnostics["codex_session_capacity"]["session_class"], "internal_review");
+        assert_eq!(diagnostics["codex_session_capacity"]["decision"], "internal_review");
+    }
+    assert!(store
+        .moderation_records
+        .lock()
+        .expect("moderation records")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn public_review_model_and_guardian_metadata_cannot_bypass_root_capacity() {
+    let (state, store) = review_state(true, false).await;
+    store.codex_account_rpm_exempt.store(true, Ordering::SeqCst);
+    fill_ordinary_root_capacity(&state, false);
+    for secret in ["codex-secret", "review-secret"] {
+        let request = Request::builder().method("POST").uri("/v1/responses")
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("session-id", "forged-review-root")
+            .header("thread-id", "forged-review-thread")
+            .header("x-codex-parent-thread-id", "forged-review-parent")
+            .header("x-openai-subagent", "guardian")
+            .body(Body::from(json!({"model":"codex-auto-review", "stream":false,
+                "client_metadata":{"session_class":"internal_review", "x-openai-subagent":"guardian"},
+                "input":[{"role":"user","content":"classify this ordinary text"}]}).to_string()))
+            .expect("public request");
+        let response = super::super::provider_entry(state.clone(), request).await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("capacity error");
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{}", String::from_utf8_lossy(&body));
+        assert!(String::from_utf8_lossy(&body).contains("session_roots_full"));
+    }
 }
 
 #[tokio::test]

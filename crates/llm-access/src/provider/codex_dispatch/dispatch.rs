@@ -654,11 +654,18 @@ pub async fn dispatch_codex_proxy(
             return response;
         },
     };
-    let capacity_input = super::super::codex_capacity_routing::session_input(
+    let mut capacity_input = super::super::codex_capacity_routing::session_input(
         &key.key_id,
         &prepared,
         &request_headers,
     );
+    // This typed context is created only after authenticating the configured
+    // review key. Neither model names nor client headers grant this class.
+    if structured_review_context.is_some() {
+        if let Some(input) = capacity_input.as_mut() {
+            input.class = super::super::codex_capacity::SessionClass::InternalReview;
+        }
+    }
     let account_attempt_limit = runtime_config.account_attempt_limit;
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();

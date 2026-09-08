@@ -86,7 +86,7 @@ Unknown continuation bindings return `session_continuation_unbound` (409);
 the client must supply full history. Existing continuation IDs are never
 silently cleared or sent to another account.
 
-Bindings are retained for up to 24 hours of inactivity; active leases are
+Ordinary bindings are retained for up to 24 hours of inactivity; active leases are
 retained until released. Known response IDs expire 24 hours after observation.
 The exposure ledger also retains 24 hours so increasing a configured window does not forget recent
 starts. This state, like RPM, is process-local and resets on restart. It does
@@ -94,6 +94,34 @@ not coordinate multiple independently running API processes. Enabling admission
 starts tracking new requests; it does not reconstruct previously untracked
 sessions from Usage. Clients in an enabled pool must provide a stable session
 identity; missing identity returns `session_identity_required` (400).
+
+## Internal review sessions
+
+Internal structured reviews retain their own reviewer thread, source root and
+parent identity, parent-scoped prompt cache, account binding, response ownership,
+and active session lease. They use a separate binding class and do not consume
+ordinary root reservations, root exposure, native/mounted child counts, or new
+child allowance. Review traffic never refreshes or pins an ordinary root's
+exposure window, including when the same key and logical root are used for both.
+Consequently, a full ordinary root window cannot prevent an internal review from
+starting. An allowed source request still goes through its normal admission.
+
+Only the private typed context created after authenticating the configured
+review key selects this class. Public requests using that key, the
+`codex-auto-review` model name, or Guardian metadata remain ordinary requests.
+Review calls still obey key/account concurrency, pacing, configured RPM policy,
+upstream cooldowns, and the exclusion of an account held by the source WebSocket.
+This exemption changes local gateway accounting, not upstream capacity.
+
+Each account identity retains at most 1,024 review bindings and up to 128 recent
+response IDs per binding. Idle bindings expire one hour after their last upstream
+start. New bindings evict the oldest idle review when needed; active leases are
+never evicted. If all review bindings are active, routing tries other eligible
+accounts and reports
+`review_sessions_full` only when the review cache itself has no capacity.
+Review identity bookkeeping remains enabled when ordinary root admission is
+disabled. All counters except `in_flight` exclude review bindings; `in_flight`
+includes their active leases.
 
 ## Observability
 
@@ -104,7 +132,9 @@ Usage details show the selection sequence and final client/account identities:
   terminal capacity rejection (bounded to 64 steps).
 - `codex_identity_projection`: final identity projection, prior account, whether
   the account changed, and whether foreign turn state was removed.
-- `codex_session_capacity`: the final selected assignment and admission limits.
+- `codex_session_capacity`: the final selected assignment, admission limits, and
+  `session_class` (`ordinary` or `internal_review`). Internal reviews record the
+  `internal_review` admission decision.
 - `codex_account_capacity`: account capacity at request start, including the
   current RPM reservation, even when root admission is disabled.
 
