@@ -96,25 +96,37 @@ impl Provider for GrokBotProvider {
         );
         let usage = encoder.usage_handle();
         let (tx, rx) = tokio::sync::mpsc::channel::<stream::Output>(8);
+        let (completed, outcome) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
+            let monitor = ctx.monitor.clone();
+            let request_id = ctx.req_id.clone();
             let result = tokio::select! {
                 _ = tx.closed() => return,
                 result = stream::run(client, upstream, request, encoder, ctx, tx.clone()) => result,
             };
-            if let Err(error) = result {
+            let result = result.map_err(|error| {
                 let message =
                     crate::providers::grok::client::sanitize_error_message(&error.to_string());
                 let status = error
                     .downcast_ref::<crate::providers::cursor::connect::ConnectEndError>()
                     .map(|e| e.status)
                     .unwrap_or(502);
-                let kind = crate::retry::anthropic_error_kind_for_status(status, &message);
+                (status, message)
+            });
+            if let Err((status, message)) = &result {
+                if let Some(monitor) = &monitor {
+                    monitor.provider_attempt_failed(&request_id, Some(*status), message);
+                }
+                let kind = crate::retry::anthropic_error_kind_for_status(*status, message);
                 let bytes = crate::providers::grok::translate::stream::stream_error_with_details(
-                    kind, &message,
+                    kind, message,
                 );
                 let _ = tx.send(Ok(bytes.into())).await;
-                let _ = tx.send(Err(std::io::Error::other(message))).await;
             }
+            // An HTTP body error can discard the queued SSE error before it is
+            // flushed. Finish the stream normally and retain the typed failure
+            // separately for buffered Messages and Responses callers.
+            let _ = completed.send(result);
         });
         let chunks = futures_util::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|chunk| (chunk, rx))
@@ -128,7 +140,25 @@ impl Provider for GrokBotProvider {
         if body.stream {
             return response;
         }
-        match to_bytes(response.into_body(), 64 * 1024 * 1024).await {
+        let collected = to_bytes(response.into_body(), 64 * 1024 * 1024).await;
+        match outcome.await {
+            Ok(Err((status, message))) => {
+                return json_error(
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                    crate::retry::anthropic_error_kind_for_status(status, &message),
+                    message,
+                );
+            },
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "api_error",
+                    "Grok Bot stream task ended unexpectedly",
+                );
+            },
+            Ok(Ok(())) => {},
+        }
+        match collected {
             Ok(bytes) => match crate::anthropic::accumulate::message_from_sse(&bytes) {
                 Ok(value) => {
                     let mut response = Json(value).into_response();

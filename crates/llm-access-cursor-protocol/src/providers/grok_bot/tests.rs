@@ -74,6 +74,7 @@ struct Fixture {
     calls: Arc<Mutex<Vec<proto::StreamRequest>>>,
     searches: Arc<AtomicUsize>,
     trailer: bool,
+    error_trailer: Option<Value>,
     gzip: bool,
 }
 
@@ -107,7 +108,12 @@ async fn inference(
         bytes.extend_from_slice(&encode_connect_frame(payload, u8::from(state.gzip)));
     }
     if state.trailer {
-        bytes.extend_from_slice(&encode_connect_frame(b"{}", 2));
+        let trailer = state
+            .error_trailer
+            .as_ref()
+            .map(Value::to_string)
+            .unwrap_or("{}".into());
+        bytes.extend_from_slice(&encode_connect_frame(trailer.as_bytes(), 2));
     }
     let chunks: Vec<_> = bytes
         .chunks(3)
@@ -183,11 +189,22 @@ async fn exercise(
     replies: Vec<Vec<proto::StreamResponse>>,
     trailer: bool,
 ) -> (Result<Bytes, reqwest::Error>, crate::monitor::CompletedRequest, Fixture) {
+    exercise_with_error(path, body, replies, trailer, None).await
+}
+
+async fn exercise_with_error(
+    path: &str,
+    body: Value,
+    replies: Vec<Vec<proto::StreamResponse>>,
+    trailer: bool,
+    error_trailer: Option<Value>,
+) -> (Result<Bytes, reqwest::Error>, crate::monitor::CompletedRequest, Fixture) {
     let fixture = Fixture {
         replies: Arc::new(replies),
         calls: Default::default(),
         searches: Default::default(),
         trailer,
+        error_trailer,
         gzip: true,
     };
     let upstream = Router::new()
@@ -221,6 +238,30 @@ async fn exercise(
     app_task.abort();
     upstream_task.abort();
     (bytes, completed, fixture)
+}
+
+#[tokio::test]
+async fn upstream_quota_error_reaches_streaming_and_buffered_clients_and_usage() {
+    for path in ["/v1/messages", "/v1/responses"] {
+        for streaming in [false, true] {
+            let body = if path.ends_with("messages") {
+                json!({"model":"grok-bot:claude-fable-5-1","stream":streaming,"messages":[{"role":"user","content":"hi"}]})
+            } else {
+                json!({"model":"grok-bot:claude-fable-5-1","stream":streaming,"input":"hi"})
+            };
+            let (bytes, completed, _) = exercise_with_error(path, body, vec![vec![]], true,
+                Some(json!({"error":{"code":"resource_exhausted","message":"Weekly allowance exhausted"}}))).await;
+            let bytes =
+                bytes.expect("error response must reach the client without a broken HTTP body");
+            let rendered = String::from_utf8_lossy(&bytes);
+            assert!(rendered.contains("Weekly allowance exhausted"), "{rendered}");
+            assert_eq!(completed.status, crate::monitor::RequestStatus::Failed);
+            assert_eq!(completed.http_status, Some(429));
+            if !streaming {
+                assert!(rendered.contains("rate_limit_error"), "{rendered}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
