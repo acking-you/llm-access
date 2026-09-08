@@ -107,6 +107,7 @@ async fn fetch_grok_bot_snapshot_at(
         if let Some(team) = auth
             .get("selectedTeamId")
             .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+            .filter(|team| *team > 0 && *team <= 9_007_199_254_740_991)
         {
             request = request.header("x-cursor-team-id", team.to_string());
         }
@@ -142,7 +143,8 @@ async fn fetch_grok_bot_snapshot_at(
     };
     let identity = AdminCursorUpstreamIdentity {
         email: value_string(&me, "email"),
-        user_id: value_i64(&me, "userId").map(|v| v.to_string()),
+        user_id: value_string(&me, "userId")
+            .or_else(|| value_i64(&me, "userId").map(|v| v.to_string())),
         first_name: value_string(&me, "firstName"),
         last_name: value_string(&me, "lastName"),
         subscription_tier: value_string(&status, "grokPlanLabel")
@@ -156,6 +158,16 @@ async fn fetch_grok_bot_snapshot_at(
             plan: None,
             usage: Some(AdminCursorUpstreamUsage {
                 total_percent_used: status.get("usagePercent").and_then(Value::as_f64),
+                // These are proto3 booleans: omitted fields decode to false in
+                // the official client. Older stored snapshots retain None.
+                has_available_usage: Some(status["hasAvailableUsage"] == true),
+                has_non_zero_included_limit: Some(status["hasNonZeroIncludedLimit"] == true),
+                uses_pooled_enterprise_allowance: Some(
+                    status["usesPooledEnterpriseAllowance"] == true,
+                ),
+                on_demand_enabled: status
+                    .get("onDemandSettings")
+                    .map(|settings| settings["enabled"] == true),
                 period_start: value_string(&status, "currentPeriodStart"),
                 period_end: value_string(&status, "nextResetTimestampUtc"),
                 ..Default::default()
@@ -677,7 +689,7 @@ mod grok_bot_snapshot_tests {
             assert_eq!(headers["x-cursor-client-type"], "sand");
             assert_eq!(headers["x-cursor-team-id"], "42");
             Json(
-                json!({"usagePercent":37.5,"currentPeriodStart":"2026-09-01T00:00:00Z","nextResetTimestampUtc":"2026-09-08T00:00:00Z","grokPlanLabel":"SuperGrok Heavy"}),
+                json!({"usagePercent":100,"hasAvailableUsage":true,"hasNonZeroIncludedLimit":true,"onDemandSettings":{"eligible":true},"currentPeriodStart":"2026-09-01T00:00:00Z","nextResetTimestampUtc":"2026-09-08T00:00:00Z","grokPlanLabel":"SuperGrok Heavy"}),
             )
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -708,7 +720,11 @@ mod grok_bot_snapshot_tests {
                 .unwrap();
         assert_eq!(result.snapshot.identity.subscription_tier.as_deref(), Some("SuperGrok Heavy"));
         let usage = result.snapshot.usage.unwrap();
-        assert_eq!(usage.total_percent_used, Some(37.5));
+        assert_eq!(usage.total_percent_used, Some(100.0));
+        assert_eq!(usage.has_available_usage, Some(true));
+        assert_eq!(usage.has_non_zero_included_limit, Some(true));
+        assert_eq!(usage.uses_pooled_enterprise_allowance, Some(false));
+        assert_eq!(usage.on_demand_enabled, Some(false));
         assert_eq!(usage.period_end.as_deref(), Some("2026-09-08T00:00:00Z"));
         assert!(usage.total_cost_cents.is_none());
         assert!(!result.snapshot.warnings.is_empty());

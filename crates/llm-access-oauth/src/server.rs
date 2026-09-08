@@ -618,6 +618,7 @@ async fn cancel_login(State(state): State<AppState>, Path(id): Path<String>) -> 
 struct Mutation {
     provider: OAuthProvider,
     new_oauth_id: Option<String>,
+    renewal_credential: Option<String>,
 }
 async fn mutate(
     State(state): State<AppState>,
@@ -626,7 +627,7 @@ async fn mutate(
 ) -> ApiResult {
     uuid::Uuid::parse_str(&id)
         .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "无效的 OAuth ID".into()))?;
-    if !matches!(action.as_str(), "logout" | "replace" | "refresh") {
+    if !matches!(action.as_str(), "logout" | "replace" | "refresh" | "inference-credential") {
         return Err(ApiError(StatusCode::NOT_FOUND, "Unknown OAuth operation".into()));
     }
     let payload = if action == "replace" {
@@ -637,6 +638,17 @@ async fn mutate(
         uuid::Uuid::parse_str(&replacement)
             .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "无效的 OAuth ID".into()))?;
         json!({"new_oauth_id": replacement})
+    } else if action == "inference-credential" {
+        if body.provider != OAuthProvider::GrokBot {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "仅 Grok Bot 使用此推理凭据".into()));
+        }
+        let renewal = body
+            .renewal_credential
+            .filter(|s| !s.trim().is_empty() && s.len() <= 8192)
+            .ok_or_else(|| {
+                ApiError(StatusCode::BAD_REQUEST, "请输入有效的 Bot 推理续期凭据".into())
+            })?;
+        json!({"renewal_credential":renewal})
     } else {
         json!({})
     };

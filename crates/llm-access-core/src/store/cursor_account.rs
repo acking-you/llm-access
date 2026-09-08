@@ -150,6 +150,17 @@ pub struct AdminCursorUpstreamPlan {
 pub struct AdminCursorUpstreamUsage {
     /// Cursor included-usage percentage across all named/Auto buckets.
     pub total_percent_used: Option<f64>,
+    /// Grok Bot's advisory availability flag, not an inference entitlement
+    /// check.
+    pub has_available_usage: Option<bool>,
+    /// Whether Grok Bot grants a nonzero included allowance.
+    pub has_non_zero_included_limit: Option<bool>,
+    /// Pooled enterprise usage must not be presented as an individual
+    /// percentage.
+    pub uses_pooled_enterprise_allowance: Option<bool>,
+    /// Provider-reported on-demand setting; eligibility alone is not
+    /// enablement.
+    pub on_demand_enabled: Option<bool>,
     /// Cursor Auto bucket usage percentage.
     pub auto_percent_used: Option<f64>,
     /// Cursor named/API bucket usage percentage.

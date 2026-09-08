@@ -349,6 +349,7 @@ mod tests {
                 access_token: "fixture".into(),
                 refresh_token: None,
                 api_key: None,
+                grok_bot_inference_renewal_credential: None,
                 expires_at_ms: None,
                 issuer: None,
                 client_id: None,

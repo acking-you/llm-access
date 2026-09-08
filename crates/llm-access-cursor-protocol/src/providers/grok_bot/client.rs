@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::{
     provider::{CursorCredential, RequestContext},
-    providers::cursor::{auth, connect, identity},
+    providers::cursor::{auth, connect},
 };
 
 static NEXT_ACCOUNT: AtomicU64 = AtomicU64::new(0);
@@ -29,6 +29,11 @@ pub struct Client {
 }
 
 impl Client {
+    pub(super) async fn check_inference_credential(&self) -> anyhow::Result<()> {
+        super::inference_auth::tokens(&self.client, &self.base, &self.credential, true).await?;
+        Ok(())
+    }
+
     pub fn new(base: &str, credential: CursorCredential) -> anyhow::Result<Self> {
         let builder = reqwest::Client::builder()
             .http1_only()
@@ -47,25 +52,36 @@ impl Client {
         })
     }
 
-    fn builder(&self, path: &str, req_id: &str) -> reqwest::RequestBuilder {
+    async fn builder(&self, path: &str, req_id: &str) -> anyhow::Result<reqwest::RequestBuilder> {
+        let tokens =
+            super::inference_auth::tokens(&self.client, &self.base, &self.credential, false)
+                .await?;
         // Stable across token refreshes and isolated between managed accounts.
         let machine = auth::cursor_account_digest(&self.credential.access_token);
         let mut builder = self
             .client
             .post(format!("{}{path}", self.base))
-            .bearer_auth(&self.credential.access_token)
+            .bearer_auth(if path == INFERENCE_PATH {
+                tokens.inference_token()
+            } else {
+                &tokens.access_token
+            })
             .header("connect-protocol-version", "1")
             .header("x-cursor-client-type", "sand")
             .header("x-cursor-client-version", "0.30.0")
             .header("x-sand-box-namespace", "prod")
-            .header("x-cursor-checksum", identity::build_cursor_checksum(&machine, None))
+            .header("x-cursor-checksum", super::inference_auth::current_checksum(&machine))
             .header("x-ghost-mode", "true")
             .header("x-request-id", req_id)
             .header("user-agent", "connect-es/1.6.1");
-        if let Some(team) = self.credential.selected_team_id {
+        if let Some(team) = self
+            .credential
+            .selected_team_id
+            .filter(|team| *team > 0 && *team <= 9_007_199_254_740_991)
+        {
             builder = builder.header("x-cursor-team-id", team.to_string());
         }
-        builder
+        Ok(builder)
     }
 
     pub async fn inference(
@@ -75,6 +91,7 @@ impl Client {
     ) -> anyhow::Result<reqwest::Response> {
         let request = self
             .builder(INFERENCE_PATH, &ctx.req_id)
+            .await?
             .header("content-type", "application/connect+proto")
             .header("connect-accept-encoding", "gzip")
             .body(connect::encode_connect_frame(payload.encode_to_vec(), 0))
@@ -108,6 +125,7 @@ impl Client {
     ) -> anyhow::Result<Value> {
         let request = self
             .builder(&format!("/{service}/{method}"), &ctx.req_id)
+            .await?
             .json(&body)
             .build()?;
         let response = tokio::time::timeout(Duration::from_secs(60), self.client.execute(request))
@@ -163,7 +181,6 @@ pub async fn open(
             monitor.account_selected(&ctx.req_id, &selection.credential.account_name);
         }
         let mut credential = selection.credential;
-        let mut refreshed = false;
         if crate::managed_auth::credential_needs_refresh(&credential) {
             match managed.refresh_current(&credential.access_token).await {
                 Ok(Some(rotated)) => credential = rotated,
@@ -180,11 +197,20 @@ pub async fn open(
                     continue;
                 },
             }
-            refreshed = true;
         }
-        let mut client = Client::new(base, credential)?;
+        let client = Client::new(base, credential)?;
+        let mut refreshed = false;
         loop {
-            let response = client.inference(payload, ctx).await?;
+            let response = match client.inference(payload, ctx).await {
+                Ok(response) => response,
+                Err(error) if error.downcast_ref::<UpstreamStatus>().is_some() => {
+                    // A rejected/missing box credential is a pre-inference
+                    // failure. It must not block other accounts in this pool.
+                    last_error = error;
+                    break;
+                },
+                Err(error) => return Err(error),
+            };
             let status = response.status();
             if status.is_success() {
                 if !response
@@ -198,18 +224,18 @@ pub async fn open(
                 return Ok((client, response));
             }
             if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
-                let rotated = managed
-                    .refresh_current(&client.credential.access_token)
-                    .await
-                    .map_err(pool_error)?;
-                if let Some(rotated) = rotated {
-                    client.credential = rotated;
-                    refreshed = true;
-                    if let Some(monitor) = &ctx.monitor {
-                        monitor.same_account_retry(&ctx.req_id, "oauth_401_refresh");
-                    }
-                    continue;
+                super::inference_auth::tokens(
+                    &client.client,
+                    &client.base,
+                    &client.credential,
+                    true,
+                )
+                .await?;
+                refreshed = true;
+                if let Some(monitor) = &ctx.monitor {
+                    monitor.same_account_retry(&ctx.req_id, "grok_bot_inference_401_refresh");
                 }
+                continue;
             }
             let retry_after = response.headers().get(http::header::RETRY_AFTER).cloned();
             let message =

@@ -78,6 +78,8 @@ pub fn credential_metadata(provider: OAuthProvider, raw: &str) -> anyhow::Result
         "expires_at_ms": expires,
         "has_access_token": access.is_some(),
         "has_refresh_token": refresh.is_some(),
+        "has_inference_renewal_credential": provider == OAuthProvider::GrokBot
+            && token_string(&root, &["grok_bot_inference_renewal_credential"]).is_some(),
     }))
 }
 
@@ -149,7 +151,14 @@ pub(super) async fn inspect(
                 account_snapshot::fetch_admin_cursor_snapshot(&cursor_credential(credential, auth))
                     .await?;
             metadata["email"] = json!(snapshot.email);
-            metadata["subject"] = json!(snapshot.user_id);
+            if credential.session.provider == OAuthProvider::GrokBot {
+                // Dashboard ids and OAuth subjects are separate namespaces.
+                // In particular, never erase a grok|... subject with a missing
+                // or numeric Dashboard user id.
+                metadata["upstream_user_id"] = json!(snapshot.user_id);
+            } else {
+                metadata["subject"] = json!(snapshot.user_id);
+            }
             metadata["plan"] = json!(snapshot.snapshot.identity.subscription_tier);
             metadata["quota"] = serde_json::to_value(snapshot.snapshot)?;
         },
@@ -157,7 +166,10 @@ pub(super) async fn inspect(
     Ok(metadata)
 }
 
-fn cursor_credential(credential: &OAuthCredential, auth: &str) -> AdminCursorAccountCredential {
+pub(super) fn cursor_credential(
+    credential: &OAuthCredential,
+    auth: &str,
+) -> AdminCursorAccountCredential {
     AdminCursorAccountCredential {
         name: credential
             .session

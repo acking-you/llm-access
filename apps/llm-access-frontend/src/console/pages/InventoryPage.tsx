@@ -25,6 +25,7 @@ import {
 } from "../components";
 import { gatewayApi } from "../gateway-api";
 import { AccountEditor } from "../account-editor";
+import { GrokBotQuotaSummary } from "../grok-bot-quota";
 import { KeyEditor, keyCandidateAvailability } from "../key-editor";
 import type { JsonObject, JsonValue, Tone } from "../model";
 import {
@@ -357,6 +358,10 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       statusColumn,
       { key: "email", label: "Email", render: (row) => text(row.email, "—") },
       { key: "upstream_snapshot.usage", label: "剩余额度", render: (row) => {
+        if (row.upstream_provider === "grok_bot") {
+          const usage = pathValue(row, "upstream_snapshot.usage");
+          return <GrokBotQuotaSummary usage={isObject(usage) ? usage : {}} />;
+        }
         const used = numberValue(
           pathValue(row, text(row.upstream_provider, "cursor") === "grok" ? "upstream_snapshot.usage.credit_usage_percent" : "upstream_snapshot.usage.total_percent_used"),
           Number.NaN,

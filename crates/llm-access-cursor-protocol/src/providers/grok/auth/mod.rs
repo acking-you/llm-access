@@ -108,6 +108,7 @@ pub async fn refresh_managed_grok_credential(
             .filter(|token| !token.trim().is_empty())
             .or(credential.refresh_token),
         api_key: None,
+        grok_bot_inference_renewal_credential: None,
         expires_at_ms: Some(now_ms().saturating_add(refreshed.expires_in.saturating_mul(1_000))),
         issuer: Some(CANONICAL_ISSUER.into()),
         client_id: Some(CLIENT_ID.into()),
@@ -136,6 +137,7 @@ mod tests {
             access_token: "access".into(),
             refresh_token: Some("refresh".into()),
             api_key: None,
+            grok_bot_inference_renewal_credential: None,
             expires_at_ms: Some(now_ms().saturating_add(REFRESH_SKEW_MS - 1)),
             issuer: Some(CANONICAL_ISSUER.into()),
             client_id: Some(CLIENT_ID.into()),

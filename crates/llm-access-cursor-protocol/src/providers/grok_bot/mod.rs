@@ -1,6 +1,7 @@
 //! Grok Bot inference in the existing Cursor gateway binary and policy plane.
 
 mod client;
+mod inference_auth;
 mod proto;
 pub(crate) mod request;
 mod stream;
@@ -20,6 +21,23 @@ use crate::{
 
 pub struct GrokBotProvider {
     base: String,
+}
+
+/// Check the official renewal exchange and ensure its subject matches the
+/// managed OAuth identity before saving the separate box credential.
+pub async fn validate_inference_credential(
+    credential: &llm_access_core::store::AdminCursorAccountCredential,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        credential.upstream_provider == llm_access_core::store::CursorUpstream::GrokBot,
+        "Grok Bot credential required"
+    );
+    client::Client::new(
+        &GrokBotProvider::default().base,
+        crate::managed_auth::decode_admin_credential(credential)?,
+    )?
+    .check_inference_credential()
+    .await
 }
 
 impl Default for GrokBotProvider {

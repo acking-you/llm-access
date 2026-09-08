@@ -18,6 +18,22 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{provider::*, providers::cursor::connect::encode_connect_frame};
 
+fn token(kind: &str) -> String {
+    use base64::Engine;
+    format!(
+        "fixture.{}.signature",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(json!({"sub":"fixture-bot", "type":kind}).to_string())
+    )
+}
+
+async fn renew(Json(body): Json<Value>) -> Json<Value> {
+    assert_eq!(body["credential"], "fixture-renewal");
+    Json(
+        json!({"accessToken":token("backend"),"grokBotToken":token("grok_bot"),"expiresAtMs":4_102_444_800_000_u64}),
+    )
+}
+
 struct Pool;
 #[async_trait]
 impl CursorAccountPool for Pool {
@@ -28,9 +44,10 @@ impl CursorAccountPool for Pool {
         vec![CursorCredential {
             upstream,
             account_name: "bot-fixture".into(),
-            access_token: "fixture-access".into(),
+            access_token: token("oauth"),
             refresh_token: None,
             api_key: None,
+            grok_bot_inference_renewal_credential: Some("fixture-renewal".into()),
             selected_team_id: Some(42),
             expires_at_ms: None,
             issuer: None,
@@ -83,7 +100,7 @@ async fn inference(
     headers: HeaderMap,
     body: Bytes,
 ) -> axum::response::Response {
-    assert_eq!(headers["authorization"], "Bearer fixture-access");
+    assert_eq!(headers["authorization"], format!("Bearer {}", token("grok_bot")));
     assert_eq!(headers["x-cursor-client-type"], "sand");
     assert_eq!(headers["x-cursor-team-id"], "42");
     assert_eq!(headers["content-type"], "application/connect+proto");
@@ -131,7 +148,7 @@ async fn search(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    assert_eq!(headers["authorization"], "Bearer fixture-access");
+    assert_eq!(headers["authorization"], format!("Bearer {}", token("backend")));
     assert_eq!(headers["x-cursor-team-id"], "42");
     assert_eq!(body["searchTerm"], "Rust release");
     state.searches.fetch_add(1, Ordering::SeqCst);
@@ -208,6 +225,7 @@ async fn exercise_with_error(
         gzip: true,
     };
     let upstream = Router::new()
+        .route("/sand-box/inference-credential", post(renew))
         .route(client::INFERENCE_PATH, post(inference))
         .route("/aiserver.v1.AiService/RunWebSearch", post(search))
         .route("/aiserver.v1.AiService/RunWebFetch", post(fetch))
@@ -519,12 +537,14 @@ fn routing_pins_bot_and_accepts_future_models_without_agent_catalog_entitlement(
 
 #[tokio::test]
 async fn rate_limit_preserves_status_and_retry_after_without_cross_transport_fallback() {
-    let router = Router::new().route(
-        client::INFERENCE_PATH,
-        post(|| async {
-            (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "37")], "quota exhausted")
-        }),
-    );
+    let router = Router::new()
+        .route("/sand-box/inference-credential", post(renew))
+        .route(
+            client::INFERENCE_PATH,
+            post(|| async {
+                (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "37")], "quota exhausted")
+            }),
+        );
     let (base, server) = serve(router).await;
     let provider = GrokBotProvider {
         base,
@@ -551,7 +571,7 @@ async fn rate_limit_preserves_status_and_retry_after_without_cross_transport_fal
 }
 
 async fn fetch(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
-    assert_eq!(headers["authorization"], "Bearer fixture-access");
+    assert_eq!(headers["authorization"], format!("Bearer {}", token("backend")));
     assert_eq!(body["url"], "https://rust-lang.org/");
     Json(json!({"success":{"content":"The fetched page"}}))
 }

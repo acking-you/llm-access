@@ -11,6 +11,7 @@ const availabilityReasons = {
   oauth_check_succeeded: "最近一次 OAuth 检测成功", oauth_check_error: "最近一次 OAuth 检测失败", not_checked: "尚无可用性检测结果",
   oauth_quota_limited: "提供商额度接口受限，当前可用性待确认", oauth_transport_error: "OAuth 检测连接失败，当前可用性待确认",
   sync_failed: "状态同步失败，当前可用性待确认", state_missing: "管理接口尚未提供可用性状态",
+  inference_credentials_missing: "OAuth 已登录，尚未绑定 Bot 推理续期凭据",
 };
 function availability(session) {
   if (state.syncFailed || state.failedProviders.has(session.provider)) return { state: "unknown", reason: "sync_failed" };
@@ -58,7 +59,15 @@ function quota(session) {
     if (q.reset_credits_available != null) content.append(node("div", { className: "muted" }, `重置次数 ${q.reset_credits_available}`));
   } else {
     const used = session.provider === "grok" ? q.usage?.credit_usage_percent : q.usage?.total_percent_used;
-    content.append(quotaLine(session.provider === "grok_bot" ? "Grok Bot 额度" : "账期额度", typeof used === "number" ? 100 - used : null));
+    if (session.provider === "grok_bot") {
+      const usage = q.usage || {};
+      if (usage.uses_pooled_enterprise_allowance === true) content.append(node("div", {}, "企业共享额度"));
+      else if (usage.has_non_zero_included_limit === false) content.append(node("div", {}, "无套餐内额度"));
+      else content.append(quotaLine("周套餐内额度", typeof used === "number" ? Math.max(0, Math.min(100, 100 - used)) : null));
+      content.append(node("div", { className: "muted" }, usage.has_available_usage === true ? "上游额度标志：可用" : usage.has_available_usage === false ? "上游额度标志：不可用" : "可用额度待刷新"));
+      if (usage.has_available_usage === true && used >= 100) content.append(node("div", { className: "muted" }, "套餐内已用尽，实际推理仍可能受限"));
+      content.append(node("div", { className: "muted" }, `按需付费：${usage.on_demand_enabled === true ? "已启用" : usage.on_demand_enabled === false ? "未启用" : "未知"}`));
+    } else content.append(quotaLine("账期额度", typeof used === "number" ? 100 - used : null));
     if (q.usage?.period_end) content.append(node("div", {className: "muted"}, `重置 ${new Date(q.usage.period_end).toLocaleString("zh-CN", {hour12: false})}`));
     if (q.usage?.prepaid_balance_cents != null) content.append(node("div", { className: "muted" }, `预付余额 $${(q.usage.prepaid_balance_cents / 100).toFixed(2)}`));
     if (q.usage?.total_cost_cents != null) content.append(node("div", { className: "muted" }, `账期用量 $${(q.usage.total_cost_cents / 100).toFixed(2)}`));
@@ -93,13 +102,17 @@ function render() {
       node("div", { className: "muted" }, availabilityReasons[usable.reason] || "查看账号详情了解当前状态"),
       usable.updated_at_ms ? node("div", { className: "muted" }, `状态更新 ${date(usable.updated_at_ms)}`) : null,
       node("div", { className: "muted" }, `登录状态：${label}`),
+      session.provider === "grok_bot" ? node("div", { className: "muted" }, m.has_inference_renewal_credential ? "Bot 推理续期凭据：已绑定" : "Bot 推理续期凭据：待绑定") : null,
       node("div", { className: "muted" }, off ? (session.binding ? "账号记录保留" : "登录记录保留") : `到期 ${m.expires_at_ms ? date(m.expires_at_ms) : "未提供"}`),
       node("div", { className: "muted" }, off ? ({ revoked: "上游已确认撤销", local_only: "管理凭据已清除", failed: "上游撤销失败", pending: "上游撤销待确认" }[session.revocation] || "") : (m.has_refresh_token ? "含刷新凭据" : "无刷新凭据")));
     const actions = node("div", { className: "actions" });
+    if (session.provider === "grok_bot" && !off && !missing) actions.append(node("button", { onclick: () => inferenceCredentialDialog(session) }, "绑定推理凭据"));
     if (session.binding || (!off && !missing)) actions.append(node("button", { onclick: () => replaceDialog(session) }, "替换 OAuth"));
     if (!off) actions.append(node("button", { className: "link-button", onclick: () => logoutDialog(session) }, "登出"));
     return node("tr", {}, node("td", {}, node("div", { className: "provider-tag" }, names[session.provider]), node("div", { className: "identity" }, title(session)),
-      node("div", { className: "mono", title: session.id }, `OAuth ${session.id}`)), node("td", {}, quota(session)), node("td", {}, binding), node("td", {}, status), node("td", {}, actions));
+      node("div", { className: "mono", title: session.id }, `OAuth ${session.id}`),
+      session.provider === "grok_bot" ? node("div", { className: "muted" }, "Cursor 登录 · Grok/X 权益可关联") : null,
+      session.provider === "grok_bot" && m.subject ? node("div", { className: "mono", title: m.subject }, `上游身份 ${m.subject}`) : null), node("td", {}, quota(session)), node("td", {}, binding), node("td", {}, status), node("td", {}, actions));
   }));
   $("empty").hidden = rows.length > 0;
   $("empty").textContent = state.loading ? "正在读取 OAuth 信息…" : state.errors.length ? "部分管理接口不可用，请查看上方连接信息。" : all.length ? "没有匹配的 OAuth。" : "暂无 OAuth。登录后将显示为未绑定账号。";
@@ -169,6 +182,22 @@ function replaceDialog(session) {
     node("div", { className: "fields" }, node("label", {}, replacingBound ? "选择已登录、未绑定的新 OAuth" : "选择要替换的 llm-access 账号", select)), detail,
     !options.length ? node("p", {}, replacingBound ? "尚无同提供商的未绑定 OAuth，请先登录新的 OAuth。" : "尚无同提供商的 llm-access 账号。请先在账号控制台中配置账号。") : null,
     node("div", { className: "dialog-error", role: "alert" }), node("div", { className: "dialog-actions" }, node("button", { onclick: closeDialog }, "取消"), submit));
+}
+function inferenceCredentialDialog(session) {
+  const input = node("input", { type: "password", autocomplete: "off", "aria-label": "Bot 推理续期凭据" });
+  const submit = node("button", { className: "primary", onclick: async () => {
+    if (!input.value.trim()) { dialogError("请输入此账号的官方 Bot 云端推理续期凭据。"); return; }
+    submit.disabled = true;
+    try {
+      await post(`/api/sessions/${session.id}/inference-credential`, { provider: session.provider, renewal_credential: input.value });
+      input.value = ""; closeDialog(); notice("Bot 推理身份已验证并绑定，OAuth ID 保留。", "success"); await load();
+    } catch (error) { dialogError(error); submit.disabled = false; }
+  } }, "验证并绑定");
+  showDialog(node("h2", {}, "绑定 Grok Bot 推理身份"),
+    node("p", {}, "高级配置：使用此账号官方 Bot 云端电脑签发的推理续期凭据。普通 Cursor/Grok 登录 Token 不能代替；服务会验证上游身份一致后保存，并自动续期短期推理 Token。"),
+    node("p", {}, "绑定不会增加额度或启用按需付费。官方云端电脑重建或凭据撤销后，需要重新绑定。"),
+    node("label", {}, "推理续期凭据", input), node("div", { className: "dialog-error", role: "alert" }),
+    node("div", { className: "dialog-actions" }, node("button", { onclick: closeDialog }, "取消"), submit));
 }
 function newLoginDialog() {
   const provider = node("select", { "aria-label": "登录提供商" }, ...Object.entries(names).map(([value, label]) => node("option", { value }, label)));

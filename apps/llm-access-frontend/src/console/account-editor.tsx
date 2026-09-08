@@ -1,4 +1,5 @@
 import { CodexCapacityDetail } from "./codex-capacity";
+import { GrokBotQuotaSummary } from "./grok-bot-quota";
 import { Activity, Bot, ExternalLink, RefreshCw, RotateCcw, Save, ScanSearch, ShieldCheck } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { gatewayApi, providerAdminRoot, type InventoryProvider } from "./gateway-api";
@@ -438,9 +439,11 @@ function CursorUpstreamSection(props: { account: JsonObject }) {
       ) : provider === "grok_bot" ? (
         <>
           <div className="console-quota-grid single">
-            <div><span><b>Grok Bot 额度剩余</b><strong>{formatPercent(totalRemaining)}</strong></span><ProgressBar value={totalRemaining ?? 0} /></div>
+            <GrokBotQuotaSummary usage={usage} />
           </div>
+          <InlineNotice tone="info">套餐内百分比与上游可用额度分别展示；额度可用不代表推理鉴权已验证。Grok Bot 通过 Cursor 登录，Grok/X 订阅权益在官方页面关联。</InlineNotice>
           <div className="console-inline-metrics">
+            <span>按需付费 <strong>{usage.on_demand_enabled === true ? "已启用" : usage.on_demand_enabled === false ? "未启用" : "未知"}</strong></span>
             <span>订阅 <strong>{text((isObject(snapshot.identity) ? snapshot.identity : {}).subscription_tier, "—")}</strong></span>
             <span>周期开始 <strong>{formatDateLike(usage.period_start)}</strong></span>
             <span>下次重置 <strong>{formatDateLike(usage.period_end)}</strong></span>

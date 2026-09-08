@@ -46,6 +46,28 @@ the existing Cursor control plane. Register an account with
 `llm-access-oauth` binary and bind that login to a Bot account. Migration 85
 must be applied by the service first.
 
+Desktop OAuth authenticates identity/dashboard calls. Current Host inference
+requires the separately issued `grokBotToken` (`type: grok_bot`), renewed using
+the account's official box credential at `/sand-box/inference-credential`.
+Bind that server-issued renewal credential with
+`POST /admin/cursor-gateway/oauth/sessions/{id}/inference-credential` and body
+`{"renewal_credential":"<secret>"}`. The endpoint verifies the renewed tokens'
+subject against the OAuth identity before a compare-and-swap update, retaining
+the OAuth ID and sole credential owner. It never returns tokens. Provisioning
+or retrieving the official box credential is separate from browser OAuth;
+the service does not scrape a desktop or cloud process environment. Rebind
+after the official box is replaced or its renewal credential is revoked.
+
+The existing account auth JSON stores it as
+`grok_bot_inference_renewal_credential`. Short-lived tokens are cached only in
+memory, isolated by account, OAuth, renewal credential, endpoint and proxy,
+with singleflight renewal two minutes before expiry. Inference uses the Bot
+token; hosted tools use the corresponding short-lived session token. OAuth
+refresh preserves this separate field. Login without it remains saved but is
+shown as needing an inference identity, rather than claiming inference works.
+The Bot checksum follows the official JavaScript 32-bit shift and base64url
+semantics; the existing Cursor Agent checksum is unchanged.
+
 Use `grok-bot:<exact upstream model id>` to pin the transport in mixed pools.
 A key whose eligible accounts are all Bot accounts also accepts unprefixed
 model IDs. IDs are not limited to a hardcoded catalog; for example
@@ -93,6 +115,12 @@ detail. Truncated streams fail instead of becoming successful zero-usage
 requests. Bot account allowance reads DashboardService `GetSandUsageStatus`,
 including its own period/reset time and usage percentage; Cursor billing
 amounts are not substituted for Bot allowance.
+
+The weekly included percentage, `hasAvailableUsage`, enterprise-pool flag and
+on-demand enablement are separate observations. In particular, an upstream
+`hasAvailableUsage: true` does not override an inference `sand_included_limit`
+error. No account-link operation or paid on-demand setting is changed by login
+or by inference-credential binding.
 
 Source: Grok Bot desktop **0.30.0**, and the official host bundle
 [`sand-host-bundle-6c5e8b7.tgz`](https://public-asphr-vm-daemon-bucket.s3.us-east-1.amazonaws.com/sand-host-bundle/sand-host-bundle-6c5e8b7.tgz)

@@ -1,7 +1,7 @@
 //! Project existing llm-access observations; listing never probes an upstream.
 
-use llm_access_core::store::{OAuthProvider, OAuthSession, is_terminal_codex_auth_error};
-use serde_json::{Value, json};
+use llm_access_core::store::{is_terminal_codex_auth_error, OAuthProvider, OAuthSession};
+use serde_json::{json, Value};
 
 pub(super) fn view(session: &OAuthSession, account: Option<&Value>, now: i64) -> Value {
     let (state, reason) = classify(session, account, now);
@@ -85,9 +85,21 @@ fn classify(
     if account.is_some() {
         // Account state is the gateway's current eligibility decision. A quota
         // value alone does not redefine it: model buckets and overage differ.
-        ("available", "account_active")
+        if session.provider == OAuthProvider::GrokBot
+            && session.metadata["has_inference_renewal_credential"] != true
+        {
+            ("unknown", "inference_credentials_missing")
+        } else {
+            ("available", "account_active")
+        }
     } else if session.checked_at_ms.is_some() {
-        ("available", "oauth_check_succeeded")
+        if session.provider == OAuthProvider::GrokBot
+            && session.metadata["has_inference_renewal_credential"] != true
+        {
+            ("unknown", "inference_credentials_missing")
+        } else {
+            ("available", "oauth_check_succeeded")
+        }
     } else {
         ("unknown", "not_checked")
     }
@@ -146,6 +158,16 @@ mod tests {
             created_at_ms: 1,
             updated_at_ms: 1,
         }
+    }
+
+    #[test]
+    fn bot_oauth_success_does_not_claim_inference_is_configured() {
+        let mut session = session();
+        session.provider = OAuthProvider::GrokBot;
+        let account = json!({"status":"active"});
+        assert_eq!(view(&session, Some(&account), 20)["reason"], "inference_credentials_missing");
+        session.metadata["has_inference_renewal_credential"] = json!(true);
+        assert_eq!(view(&session, Some(&account), 20)["reason"], "account_active");
     }
 
     #[test]

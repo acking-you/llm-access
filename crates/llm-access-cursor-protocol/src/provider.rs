@@ -80,6 +80,9 @@ pub struct CursorCredential {
     pub refresh_token: Option<String>,
     /// Optional Cursor API key carried by legacy credential exports.
     pub api_key: Option<String>,
+    /// Box-issued renewal credential for Grok Bot inference; separate from
+    /// OAuth.
+    pub grok_bot_inference_renewal_credential: Option<String>,
     /// Access-token expiry in Unix milliseconds when the bearer is a JWT.
     pub expires_at_ms: Option<u64>,
     /// Canonical OIDC issuer used by Grok refresh.
@@ -99,6 +102,10 @@ impl fmt::Debug for CursorCredential {
             .field("has_access_token", &!self.access_token.is_empty())
             .field("has_refresh_token", &self.refresh_token.is_some())
             .field("has_api_key", &self.api_key.is_some())
+            .field(
+                "has_grok_bot_inference_credential",
+                &self.grok_bot_inference_renewal_credential.is_some(),
+            )
             .field("expires_at_ms", &self.expires_at_ms)
             .field("issuer", &self.issuer)
             .field("client_id", &self.client_id)
@@ -522,6 +529,7 @@ mod tests {
             access_token: "access-secret".into(),
             refresh_token: Some("refresh-secret".into()),
             api_key: Some("api-secret".into()),
+            grok_bot_inference_renewal_credential: Some("bot-renewal-secret".into()),
             expires_at_ms: Some(1),
             issuer: None,
             client_id: None,
@@ -530,7 +538,7 @@ mod tests {
 
         let rendered = format!("{credential:?}");
         assert!(rendered.contains("has_access_token: true"));
-        for secret in ["access-secret", "refresh-secret", "api-secret"] {
+        for secret in ["access-secret", "refresh-secret", "api-secret", "bot-renewal-secret"] {
             assert!(!rendered.contains(secret));
         }
     }

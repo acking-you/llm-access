@@ -84,6 +84,7 @@ pub fn router(repository: Arc<PostgresControlRepository>, plane: OAuthAdminPlane
                 .route("/sessions/{id}/logout", post(logout))
                 .route("/sessions/{id}/replace", post(replace))
                 .route("/sessions/{id}/refresh", post(refresh))
+                .route("/sessions/{id}/inference-credential", post(bind_inference_credential))
                 .route("/sessions/{id}/cursor-account", post(create_cursor_account)),
         )
         .layer(DefaultBodyLimit::max(128 * 1024))
@@ -535,6 +536,66 @@ async fn refresh(
             )
         })?;
     Ok(changed_response(json!({"id": id, "metadata": metadata, "error": error}), &credential))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InferenceCredentialRequest {
+    renewal_credential: String,
+}
+
+async fn bind_inference_credential(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(request): Json<InferenceCredentialRequest>,
+) -> Result<Response, ApiError> {
+    authorize(&headers)?;
+    let _guard = oauth_lock(&id).await?;
+    let credential = state.credential(&id).await?;
+    let _account_guard = account_lock(&credential).await?;
+    let credential = state.credential(&id).await?;
+    if credential.session.provider != OAuthProvider::GrokBot
+        || credential.session.status != "active"
+    {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "An active Grok Bot OAuth is required"));
+    }
+    let renewal = request.renewal_credential.trim();
+    if renewal.is_empty() || renewal.len() > 8192 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "Invalid Grok Bot inference credential"));
+    }
+    let mut auth: Value = serde_json::from_str(&credential.auth_json)
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Cannot decode OAuth"))?;
+    auth["grok_bot_inference_renewal_credential"] = json!(renewal);
+    let auth = auth.to_string();
+    llm_access_cursor_protocol::providers::grok_bot::validate_inference_credential(
+        &provider::cursor_credential(&credential, &auth),
+    )
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::BAD_GATEWAY,
+            "Bot inference credential verification failed; existing OAuth is unchanged",
+        )
+    })?;
+    // This endpoint is Bot-only; the Codex installation/version inputs are not
+    // used by its snapshot adapter. Refresh quota as well as the login labels.
+    let metadata = provider::inspect(&credential, &auth, &id, "")
+        .await
+        .map_err(|_| {
+            ApiError(StatusCode::BAD_GATEWAY, "Cannot verify Bot OAuth identity and quota")
+        })?;
+    state
+        .repository
+        .save_oauth_observation(&credential, &auth, &metadata, None, now_ms())
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::CONFLICT,
+                "OAuth changed during verification; reload before retrying",
+            )
+        })?;
+    Ok(changed_response(json!({"id":id,"metadata":metadata}), &credential))
 }
 
 pub(super) fn now_ms() -> i64 {
