@@ -446,6 +446,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_key_rpm_exemption",
         sql: include_str!("../migrations/postgres/0084_codex_key_rpm_exemption.sql"),
     },
+    SqlMigration {
+        version: 85,
+        name: "grok_bot_oauth",
+        sql: include_str!("../migrations/postgres/0085_grok_bot_oauth.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

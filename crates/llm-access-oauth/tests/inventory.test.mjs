@@ -15,7 +15,7 @@ const session = (provider, status = 'available') => ({ id: provider, provider,
 
 test('partial gateway outages retain only failed-plane entries until recovery', async () => {
   const elements = new Map();
-  let response = { sessions: ['codex', 'cursor', 'grok'].map((p) => session(p)), errors: [] };
+  let response = { sessions: ['codex', 'cursor', 'grok', 'grok_bot'].map((p) => session(p)), errors: [] };
   let fail = false;
   const context = vm.createContext({
     Node: Element, URL, URLSearchParams, setTimeout() {}, clearTimeout() {}, setInterval() {},
@@ -33,19 +33,19 @@ test('partial gateway outages retain only failed-plane entries until recovery', 
   await new Promise(setImmediate);
   const inventory = () => JSON.parse(vm.runInContext(
     'JSON.stringify(Object.fromEntries(state.sessions.map(s => [s.provider, availability(s).state])))', context));
-  assert.deepEqual(inventory(), { codex: 'available', cursor: 'available', grok: 'available' });
+  assert.deepEqual(inventory(), { codex: 'available', cursor: 'available', grok: 'available', grok_bot: 'available' });
 
-  for (const providers of [['codex'], ['cursor', 'grok'], ['codex', 'cursor', 'grok']]) {
-    response = { sessions: ['codex', 'cursor', 'grok'].filter(p => !providers.includes(p)).map(p => session(p)),
+  for (const providers of [['codex'], ['cursor', 'grok', 'grok_bot'], ['codex', 'cursor', 'grok', 'grok_bot']]) {
+    response = { sessions: ['codex', 'cursor', 'grok', 'grok_bot'].filter(p => !providers.includes(p)).map(p => session(p)),
       errors: [{ provider: 'test plane', providers, error: 'unreachable' }] };
     await vm.runInContext('load()', context);
-    assert.deepEqual(inventory(), Object.fromEntries(['codex', 'cursor', 'grok'].map(p =>
+    assert.deepEqual(inventory(), Object.fromEntries(['codex', 'cursor', 'grok', 'grok_bot'].map(p =>
       [p, providers.includes(p) ? 'unknown' : 'available'])));
-    assert.equal(vm.runInContext('state.sessions.length', context), 3);
+    assert.equal(vm.runInContext('state.sessions.length', context), 4);
   }
   fail = true;
   await vm.runInContext('load()', context);
-  assert.deepEqual(inventory(), { codex: 'unknown', cursor: 'unknown', grok: 'unknown' });
+  assert.deepEqual(inventory(), { codex: 'unknown', cursor: 'unknown', grok: 'unknown', grok_bot: 'unknown' });
   fail = false;
   response = { sessions: [session('codex', 'unavailable'), session('grok')], errors: [] };
   await vm.runInContext('load()', context);

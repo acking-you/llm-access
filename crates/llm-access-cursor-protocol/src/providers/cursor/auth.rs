@@ -112,6 +112,7 @@ pub async fn refresh_managed_cursor_credential(
         json_string(&value, &["refreshToken", "refresh_token"]).or(credential.refresh_token);
     let expires_at_ms = token_expiry_ms(&access_token);
     Ok(Some(CursorCredential {
+        selected_team_id: credential.selected_team_id,
         upstream: credential.upstream,
         account_name: credential.account_name,
         access_token,
@@ -135,9 +136,16 @@ fn is_definitive_cursor_refresh_rejection(status: reqwest::StatusCode) -> bool {
 
 /// Cursor Desktop 3.18.25's `_performAccessTokenRefresh` wire contract.
 pub async fn refresh_desktop_cursor_credential(
-    mut credential: CursorCredential,
+    credential: CursorCredential,
 ) -> anyhow::Result<Option<CursorCredential>> {
-    if credential.upstream != CursorUpstream::Cursor {
+    refresh_desktop_cursor_credential_at(credential, &config::cursor_auth_base_url()).await
+}
+
+async fn refresh_desktop_cursor_credential_at(
+    mut credential: CursorCredential,
+    base: &str,
+) -> anyhow::Result<Option<CursorCredential>> {
+    if !matches!(credential.upstream, CursorUpstream::Cursor | CursorUpstream::GrokBot) {
         anyhow::bail!("attempted Cursor Desktop refresh for a non-Cursor account");
     }
     let Some(refresh) = credential
@@ -155,8 +163,11 @@ pub async fn refresh_desktop_cursor_credential(
     )?
     .build()?;
     let response = client
-        .post(format!("{}/oauth/token", config::cursor_auth_base_url().trim_end_matches('/')))
-        .header("x-cursor-client-type", "ide")
+        .post(format!("{}/oauth/token", base.trim_end_matches('/')))
+        .header(
+            "x-cursor-client-type",
+            if credential.upstream == CursorUpstream::GrokBot { "sand" } else { "ide" },
+        )
         .json(&serde_json::json!({
             "grant_type": "refresh_token", "client_id": "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB",
             "refresh_token": refresh,
@@ -178,7 +189,11 @@ pub async fn refresh_desktop_cursor_credential(
         .ok_or_else(|| anyhow::anyhow!("Cursor Desktop refresh returned no access token"))?;
     credential.expires_at_ms = token_expiry_ms(&access);
     // Desktop explicitly calls storeAccessRefreshToken(access_token, access_token).
-    credential.refresh_token = Some(access.clone());
+    credential.refresh_token = if credential.upstream == CursorUpstream::GrokBot {
+        json_string(&response, &["refresh_token"]).or(credential.refresh_token)
+    } else {
+        Some(access.clone())
+    };
     credential.access_token = access;
     Ok(Some(credential))
 }
@@ -286,6 +301,7 @@ mod tests {
     #[tokio::test]
     async fn refresh_rejects_non_cursor_credentials_before_network_io() {
         let result = refresh_managed_cursor_credential(CursorCredential {
+            selected_team_id: None,
             upstream: CursorUpstream::Grok,
             account_name: "grok-account".into(),
             access_token: "access".into(),
@@ -308,5 +324,73 @@ mod tests {
         assert!(is_definitive_cursor_refresh_rejection(reqwest::StatusCode::FORBIDDEN));
         assert!(!is_definitive_cursor_refresh_rejection(reqwest::StatusCode::TOO_MANY_REQUESTS));
         assert!(!is_definitive_cursor_refresh_rejection(reqwest::StatusCode::SERVICE_UNAVAILABLE));
+    }
+}
+
+#[cfg(test)]
+mod bot_refresh_tests {
+    use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn grok_bot_keeps_rotated_refresh_token_and_team_while_desktop_uses_access() {
+        async fn token(
+            State(rotate): State<bool>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            assert!(matches!(headers["x-cursor-client-type"].to_str().unwrap(), "sand" | "ide"));
+            assert_eq!(body["refresh_token"], "old-refresh");
+            assert_eq!(body["client_id"], "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB");
+            Json(if rotate {
+                json!({"access_token":"new-access","refresh_token":"new-refresh"})
+            } else {
+                json!({"access_token":"new-access"})
+            })
+        }
+        for rotate in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    Router::new()
+                        .route("/oauth/token", post(token))
+                        .with_state(rotate),
+                )
+                .await
+                .unwrap();
+            });
+            for upstream in [CursorUpstream::GrokBot, CursorUpstream::Cursor] {
+                let credential = CursorCredential {
+                    upstream,
+                    account_name: "refresh-test".into(),
+                    access_token: "old-access".into(),
+                    refresh_token: Some("old-refresh".into()),
+                    selected_team_id: Some(42),
+                    api_key: None,
+                    expires_at_ms: None,
+                    issuer: None,
+                    client_id: None,
+                    proxy: None,
+                };
+                let refreshed = refresh_desktop_cursor_credential_at(credential, &base)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(refreshed.selected_team_id, Some(42));
+                let expected = if upstream == CursorUpstream::Cursor {
+                    "new-access"
+                } else if rotate {
+                    "new-refresh"
+                } else {
+                    "old-refresh"
+                };
+                assert_eq!(refreshed.refresh_token.as_deref(), Some(expected));
+            }
+            server.abort();
+        }
     }
 }

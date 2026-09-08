@@ -337,14 +337,14 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     create: {
       label: "创建 Key",
       path: "/admin/cursor-gateway/keys",
-      description: "服务端生成 Cursor Key secret；该 Key 同时适用于 Cursor 与 Grok 数据面。",
+      description: "服务端生成 Cursor Key secret；该 Key 适用于 Cursor Agent、Grok Build 与 Grok Bot。",
       template: { name: "", quota_billable_limit: 0, request_max_concurrency: null, request_min_start_interval_ms: null },
     },
   },
   "cursor-accounts": {
     eyebrow: "CURSOR POOL",
     title: "Cursor / Grok 账号池",
-    description: "两种上游各自选号和发请求；账号策略、限流与代理统一存储在 llm-access 控制面。",
+    description: "Cursor Agent、Grok Build 与 Grok Bot 共用账号策略、限流和代理，分别请求各自上游。",
     basePath: "/admin/cursor-gateway/accounts",
     listKey: "accounts",
     idField: "name",
@@ -380,7 +380,12 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       template: { name: "", upstream_provider: "cursor", label: null, email: null, user_id: null, auth_json: { accessToken: "", refreshToken: "", apiKey: "" }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
     },
     secondaryCreates: [{
-      label: "导入 Grok",
+      label: "导入 Grok Bot",
+      path: "/admin/cursor-gateway/accounts",
+      description: "导入 Grok Bot 的 Cursor OAuth 凭据（包含 selectedTeamId）；通过 grok-bot:模型名选择 Bot 推理。已关联 Grok 订阅的账号使用同一入口。",
+      template: { name: "", upstream_provider: "grok_bot", label: null, email: null, user_id: null, auth_json: { accessToken: "", refreshToken: "", oauth_client: "grok_bot", selectedTeamId: null }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
+    }, {
+      label: "导入 Grok Build",
       path: "/admin/cursor-gateway/accounts",
       description: "Grok 与 Cursor 复用账号策略、组、Key 和代理；仅凭据与上游请求实现独立。",
       template: { name: "", upstream_provider: "grok", label: null, email: null, user_id: null, auth_json: { access: "", refresh: "", expires_at_ms: null, issuer: "https://auth.x.ai", client_id: "b1a00492-073a-47ea-816f-4c329264a828" }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
@@ -678,7 +683,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const dialogFieldOptions = useMemo(() => ({
     upstream_provider: [
       { value: "cursor", label: "Cursor Agent" },
-      { value: "grok", label: "Grok CLI" },
+      { value: "grok", label: "Grok Build" },
+      { value: "grok_bot", label: "Grok Bot" },
     ],
     account_group_id: [
       { value: "", label: "不绑定账号组" },

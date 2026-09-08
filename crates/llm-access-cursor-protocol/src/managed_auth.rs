@@ -66,6 +66,9 @@ fn decode_credential(
         anyhow::bail!("Grok account `{account_name}` has unsupported OAuth metadata");
     }
     Ok(CursorCredential {
+        selected_team_id: value
+            .get("selectedTeamId")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())),
         upstream,
         account_name: account_name.to_string(),
         access_token,
@@ -81,7 +84,9 @@ fn decode_credential(
 /// Whether a managed credential should be rotated before dispatch.
 pub fn credential_needs_refresh(credential: &CursorCredential) -> bool {
     match credential.upstream {
-        CursorUpstream::Cursor => cursor_credential_needs_refresh(credential),
+        CursorUpstream::Cursor | CursorUpstream::GrokBot => {
+            cursor_credential_needs_refresh(credential)
+        },
         CursorUpstream::Grok => grok_credential_needs_refresh(credential),
     }
 }
@@ -93,6 +98,9 @@ pub async fn refresh_managed_credential(
     match credential.upstream {
         CursorUpstream::Cursor => refresh_managed_cursor_credential(credential).await,
         CursorUpstream::Grok => refresh_managed_grok_credential(credential).await,
+        CursorUpstream::GrokBot => {
+            crate::providers::cursor::auth::refresh_desktop_cursor_credential(credential).await
+        },
     }
 }
 
@@ -123,7 +131,7 @@ pub fn encode_refreshed_auth_json(
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("managed Cursor account auth is not a JSON object"))?;
     let access_default = match refreshed.upstream {
-        CursorUpstream::Cursor => "accessToken",
+        CursorUpstream::Cursor | CursorUpstream::GrokBot => "accessToken",
         CursorUpstream::Grok => "access",
     };
     replace_string_aliases(
@@ -134,7 +142,7 @@ pub fn encode_refreshed_auth_json(
     );
     if let Some(refresh_token) = refreshed.refresh_token.as_deref() {
         let refresh_default = match refreshed.upstream {
-            CursorUpstream::Cursor => "refreshToken",
+            CursorUpstream::Cursor | CursorUpstream::GrokBot => "refreshToken",
             CursorUpstream::Grok => "refresh",
         };
         replace_string_aliases(

@@ -889,7 +889,7 @@ pub fn claude_local_mcp_tools(req: &MessagesRequest) -> Option<super::proto::Mcp
 }
 
 /// Convert a JSON object into `google.protobuf.Struct` for MCP tool schemas.
-fn json_to_prost_struct(value: &serde_json::Value) -> Option<prost_types::Struct> {
+pub(crate) fn json_to_prost_struct(value: &serde_json::Value) -> Option<prost_types::Struct> {
     let serde_json::Value::Object(map) = value else {
         return None;
     };
@@ -902,7 +902,7 @@ fn json_to_prost_struct(value: &serde_json::Value) -> Option<prost_types::Struct
     })
 }
 
-fn json_to_prost_value(value: &serde_json::Value) -> prost_types::Value {
+pub(crate) fn json_to_prost_value(value: &serde_json::Value) -> prost_types::Value {
     use prost_types::value::Kind;
     let kind = match value {
         serde_json::Value::Null => Kind::NullValue(0),

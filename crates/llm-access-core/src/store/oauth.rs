@@ -16,6 +16,8 @@ pub enum OAuthProvider {
     Cursor,
     /// Grok Build.
     Grok,
+    /// Grok Bot browser pairing, including accounts with linked Grok usage.
+    GrokBot,
 }
 
 impl OAuthProvider {
@@ -25,6 +27,7 @@ impl OAuthProvider {
             Self::Codex => "codex",
             Self::Cursor => "cursor",
             Self::Grok => "grok",
+            Self::GrokBot => "grok_bot",
         }
     }
 }

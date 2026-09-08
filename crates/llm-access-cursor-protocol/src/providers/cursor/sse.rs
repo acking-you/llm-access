@@ -370,6 +370,7 @@ struct CursorSseState {
     text_open: bool,
     next_index: i32,
     thinking_index: i32,
+    thinking_signature: Option<String>,
     text_index: i32,
     usage: CursorUsage,
     usage_handle: CursorUsageHandle,
@@ -410,6 +411,7 @@ impl Default for CursorSseState {
             text_open: false,
             next_index: 0,
             thinking_index: -1,
+            thinking_signature: None,
             text_index: -1,
             usage: CursorUsage::default(),
             usage_handle: CursorUsageHandle::default(),
@@ -573,7 +575,7 @@ impl<'a> CursorSseFramer<'a> {
             "index": self.state.thinking_index,
             "delta": {
                 "type": "signature_delta",
-                "signature": "cursor-proxy"
+                "signature": self.state.thinking_signature.take().unwrap_or_else(|| "cursor-proxy".into())
             }
         });
         write_sse_event(self.output, EVENT_CONTENT_BLOCK_DELTA, &data);
@@ -1420,6 +1422,31 @@ impl CursorSseEncoder {
     /// Alias useful at call sites that refer to encoding rather than pushing.
     pub fn encode_event(&mut self, event: &CursorStreamEvent) {
         self.push_event(event);
+    }
+
+    /// Replace the authoritative snapshot, including fields that became
+    /// unknown.
+    pub fn replace_usage(&mut self, usage: CursorUsage) {
+        self.state.usage = usage;
+        self.state.usage_handle.set(self.state.usage.clone());
+    }
+
+    /// Preserve a provider signature and close the current reasoning block.
+    pub fn finish_thinking(&mut self, signature: Option<&str>) {
+        if let Some(signature) = signature {
+            self.state.thinking_signature = Some(signature.to_owned());
+        }
+        self.with_framer(|framer| framer.close_thinking());
+    }
+
+    /// Finish a model response with the upstream's explicit stop reason.
+    pub fn finish_with_reason(&mut self, reason: &str) {
+        self.with_framer(|framer| framer.emit_final_message(reason));
+    }
+
+    /// Emit a completed external tool without finalizing the usage lifecycle.
+    pub fn emit_tool_block(&mut self, id: &str, name: &str, input: &str) {
+        self.with_framer(|framer| framer.emit_tool_use_block(id, name, input));
     }
 
     pub fn emit_thinking_delta(&mut self, text: &str) {

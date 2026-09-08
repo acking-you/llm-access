@@ -3,11 +3,11 @@
 use std::{collections::HashMap, sync::Arc};
 
 use axum::{
-    Json, Router,
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
+    Json, Router,
 };
 use llm_access_core::store::{
     AdminCodexAccountStore, AdminConfigStore, AdminCursorAccountStore, PublicStatusStore,
@@ -17,7 +17,7 @@ use llm_access_store::{
     postgres::PostgresControlRepository,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 mod availability;
 mod browser_session;
@@ -38,7 +38,10 @@ impl OAuthAdminPlane {
         matches!(
             (self, provider),
             (Self::Codex, OAuthProvider::Codex)
-                | (Self::Cursor, OAuthProvider::Cursor | OAuthProvider::Grok)
+                | (
+                    Self::Cursor,
+                    OAuthProvider::Cursor | OAuthProvider::Grok | OAuthProvider::GrokBot
+                )
         )
     }
 }

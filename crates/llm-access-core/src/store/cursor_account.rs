@@ -22,6 +22,8 @@ pub enum CursorUpstream {
     Cursor,
     /// xAI Grok CLI proxy.
     Grok,
+    /// Grok Bot InferenceService, authenticated by a Cursor OAuth session.
+    GrokBot,
 }
 
 impl CursorUpstream {
@@ -30,6 +32,7 @@ impl CursorUpstream {
         match self {
             Self::Cursor => "cursor",
             Self::Grok => "grok",
+            Self::GrokBot => "grok_bot",
         }
     }
 
@@ -38,6 +41,7 @@ impl CursorUpstream {
         match value.trim().to_ascii_lowercase().as_str() {
             "cursor" => Some(Self::Cursor),
             "grok" => Some(Self::Grok),
+            "grok_bot" => Some(Self::GrokBot),
             _ => None,
         }
     }

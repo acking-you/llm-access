@@ -76,7 +76,96 @@ pub async fn fetch_admin_cursor_snapshot(
     match credential.upstream_provider {
         CursorUpstream::Cursor => fetch_cursor_snapshot(&client, &access_token).await,
         CursorUpstream::Grok => fetch_grok_snapshot(&client, &access_token).await,
+        CursorUpstream::GrokBot => fetch_grok_bot_snapshot(&client, &access_token, &auth).await,
     }
+}
+
+async fn fetch_grok_bot_snapshot(
+    client: &reqwest::Client,
+    token: &str,
+    auth: &Value,
+) -> anyhow::Result<RefreshedAdminCursorSnapshot> {
+    fetch_grok_bot_snapshot_at(client, token, auth, &crate::config::cursor_auth_base_url()).await
+}
+
+async fn fetch_grok_bot_snapshot_at(
+    client: &reqwest::Client,
+    token: &str,
+    auth: &Value,
+    base: &str,
+) -> anyhow::Result<RefreshedAdminCursorSnapshot> {
+    let call = |service: &'static str, method: &'static str| {
+        let mut request = client
+            .post(format!("{}/{service}/{method}", base.trim_end_matches('/')))
+            .bearer_auth(token)
+            .header("connect-protocol-version", "1")
+            .header("x-cursor-client-type", "sand")
+            .header("x-cursor-client-version", "0.30.0")
+            .header("x-sand-box-namespace", "prod")
+            .header("x-ghost-mode", "true")
+            .json(&json!({}));
+        if let Some(team) = auth
+            .get("selectedTeamId")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+        {
+            request = request.header("x-cursor-team-id", team.to_string());
+        }
+        async move {
+            let response = request.send().await?;
+            if !response.status().is_success() {
+                return Err(anyhow::Error::new(SnapshotUpstreamStatus {
+                    provider: "Grok Bot",
+                    status: response.status().as_u16(),
+                }));
+            }
+            response.json::<Value>().await.map_err(anyhow::Error::from)
+        }
+    };
+    let (me, status, models) = tokio::join!(
+        call("aiserver.v1.DashboardService", "GetMe"),
+        call("aiserver.v1.DashboardService", "GetSandUsageStatus"),
+        call("agent.v1.AgentService", "GetUsableModels")
+    );
+    let me = me.context("fetch Grok Bot identity")?;
+    let status = status.context("fetch Grok Bot allowance")?;
+    let mut warnings = Vec::new();
+    let models = match models {
+        Ok(value) => parse_cursor_models(&value),
+        Err(_) => {
+            warnings.push(
+                "Cursor model catalog is unavailable; explicit Grok Bot model ids remain accepted \
+                 for upstream validation"
+                    .into(),
+            );
+            Vec::new()
+        },
+    };
+    let identity = AdminCursorUpstreamIdentity {
+        email: value_string(&me, "email"),
+        user_id: value_i64(&me, "userId").map(|v| v.to_string()),
+        first_name: value_string(&me, "firstName"),
+        last_name: value_string(&me, "lastName"),
+        subscription_tier: value_string(&status, "grokPlanLabel")
+            .or_else(|| value_string(&status, "includedUsageSuperGrokPlan")),
+    };
+    Ok(RefreshedAdminCursorSnapshot {
+        email: identity.email.clone(),
+        user_id: identity.user_id.clone(),
+        snapshot: AdminCursorUpstreamSnapshot {
+            identity,
+            plan: None,
+            usage: Some(AdminCursorUpstreamUsage {
+                total_percent_used: status.get("usagePercent").and_then(Value::as_f64),
+                period_start: value_string(&status, "currentPeriodStart"),
+                period_end: value_string(&status, "nextResetTimestampUtc"),
+                ..Default::default()
+            }),
+            models,
+            model_billed_usage: Vec::new(),
+            cost_source: None,
+            warnings,
+        },
+    })
 }
 
 async fn fetch_cursor_snapshot(
@@ -573,5 +662,56 @@ mod tests {
         assert_eq!(usage.included_limit_cents, Some(2000));
         assert_eq!(usage.prepaid_balance_cents, Some(125));
         assert_eq!(usage.period_end.as_deref(), Some("2026-10-01T00:00:00Z"));
+    }
+}
+
+#[cfg(test)]
+mod grok_bot_snapshot_tests {
+    use axum::{Json, Router, http::HeaderMap, routing::post};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn bot_allowance_uses_sand_status_and_keeps_catalog_advisory() {
+        async fn allowance(headers: HeaderMap) -> Json<Value> {
+            assert_eq!(headers["x-cursor-client-type"], "sand");
+            assert_eq!(headers["x-cursor-team-id"], "42");
+            Json(
+                json!({"usagePercent":37.5,"currentPeriodStart":"2026-09-01T00:00:00Z","nextResetTimestampUtc":"2026-09-08T00:00:00Z","grokPlanLabel":"SuperGrok Heavy"}),
+            )
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route(
+                        "/aiserver.v1.DashboardService/GetMe",
+                        post(|| async {
+                            Json(json!({"email":"fixture@example.test","userId":"42"}))
+                        }),
+                    )
+                    .route("/aiserver.v1.DashboardService/GetSandUsageStatus", post(allowance))
+                    .route(
+                        "/agent.v1.AgentService/GetUsableModels",
+                        post(|| async { axum::http::StatusCode::FORBIDDEN }),
+                    ),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result =
+            fetch_grok_bot_snapshot_at(&client, "fixture", &json!({"selectedTeamId":"42"}), &base)
+                .await
+                .unwrap();
+        assert_eq!(result.snapshot.identity.subscription_tier.as_deref(), Some("SuperGrok Heavy"));
+        let usage = result.snapshot.usage.unwrap();
+        assert_eq!(usage.total_percent_used, Some(37.5));
+        assert_eq!(usage.period_end.as_deref(), Some("2026-09-08T00:00:00Z"));
+        assert!(usage.total_cost_cents.is_none());
+        assert!(!result.snapshot.warnings.is_empty());
+        server.abort();
     }
 }

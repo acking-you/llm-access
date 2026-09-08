@@ -1,10 +1,10 @@
 # llm-access-oauth
 
-独立 Rust binary，内置 Web 界面，通过现有 llm-access 管理 API 管理 Codex、Cursor、Grok OAuth。Kiro 不在管理范围内。程序不读取或改写已安装客户端的登录文件，也不需要数据库连接配置。
+独立 Rust binary，内置 Web 界面，通过现有 llm-access 管理 API 管理 Codex、Cursor、Grok Build、Grok Bot OAuth。Kiro 不在管理范围内。程序不读取或改写已安装客户端的登录文件，也不需要数据库连接配置。
 
 ## 使用
 
-先将同一版本的 **主 llm-access API 和独立 Cursor/Grok 服务**更新到包含 OAuth API 的版本，并由服务执行 Postgres migration 80。共享控制库中的现有 Codex、Cursor、Grok 账号会自动登记 OAuth UUID。只更新这个 binary 不会让旧网关自动获得新接口；界面会明确显示哪个服务需要更新。
+先将同一版本的 **主 llm-access API 和独立 Cursor/Grok 服务**更新到包含 OAuth API 的版本，并由服务执行 Postgres migration 85（包含 migration 80 的 OAuth 注册表）。共享控制库中的现有 Codex、Cursor、Grok 账号会自动登记 OAuth UUID。只更新这个 binary 不会让旧网关自动获得新接口；界面会明确显示哪个服务需要更新。
 
 ```bash
 export CARGO_TARGET_DIR=/mnt/wsl/data4tb/static-flow-data/cargo-target/llm-access
@@ -34,10 +34,12 @@ binary 可在远程主机运行。管理页面通过 SSH 端口转发访问，�
 | 提供商 | 远程授权入口 | 完成方式 |
 | --- | --- | --- |
 | Codex | `auth.openai.com/codex/device` + 登录码 | 用户在网页输入设备码，程序轮询并交换凭据 |
-| Grok | `auth.x.ai/oauth2/device/code` 返回的链接 + 登录码 | RFC 8628 device grant；遵守 pending、slow_down、拒绝和过期结果 |
+| Grok Build 设备码 | `auth.x.ai/oauth2/device/code` 返回的链接 + 登录码 | RFC 8628 device grant；遵守 pending、slow_down、拒绝和过期结果 |
+| Grok Build 授权码 | `auth.x.ai/oauth2/authorize` + PKCE | 浏览器授权后粘贴完整 localhost 回调 URL 或授权码；服务校验 state 并通过 `/oauth2/token` 交换，回调只接受一次 |
+| Grok Bot | `cursor.com/loginDeepControl`，`redirectTarget=sand` | UUID + PKCE 配对，`/auth/poll` 轮询，保留 selectedTeamId；已关联 Grok 订阅仍使用 Cursor 登录 |
 | Cursor Desktop | `cursor.com/loginDeepControl` 一次性链接 | UUID + PKCE 配对信息随链接传递，程序向 `/auth/poll` 轮询；当前客户端协议不提供独立短码 |
 
-Cursor 的链接可以在其他设备上打开，界面会说明它与独立设备码的区别，不把 UUID 伪装成提供商要求输入的短码。Grok 部署若未启用 device endpoint，登录明确失败，不退回 localhost 浏览器流程。
+Cursor 的链接可以在其他设备上打开，界面会说明它与独立设备码的区别，不把 UUID 伪装成提供商要求输入的短码。Grok Build 可明确选择授权码或设备码模式；授权码模式无需远程主机监听浏览器所在机器的 localhost。Grok Bot 的官方登录是链接配对与轮询，并没有另一个独立的授权码兑换接口；页面不会将配对 UUID 冒充授权码。Grok 与 Cursor 的订阅关联须在提供商页面完成，本程序不执行账号合并。
 
 登录窗口展示完整的只读链接和登录码，各自提供复制按钮，也可以直接打开提供商页面。可将链接复制到其他浏览器或设备登录；等待授权和保存期间持续显示加载状态，完成后保留登录成功提示，可直接查看新 OAuth。剪贴板不可用时会选中文本供手动复制。暂时的状态查询失败会自动重试，登录过期或失败则停止等待并明确提示。
 
@@ -45,7 +47,7 @@ Cursor 的链接可以在其他设备上打开，界面会说明它与独立设�
 
 ## 三种账号操作
 
-1. **登出 OAuth**：清除受管凭据，保留 OAuth UUID；如已绑定账号，停用账号并保留分组、限额、代理和路由配置。Codex/Cursor 同时请求上游撤销；Grok Build 当前只有本地凭据清除。界面分别显示上游确认、仅本地清除和撤销失败，不能保证已开始的上游请求被取消。
+1. **登出 OAuth**：清除受管凭据，保留 OAuth UUID；如已绑定账号，停用账号并保留分组、限额、代理和路由配置。Codex/Cursor/Grok Bot 同时请求上游撤销；Grok Build 当前只有本地凭据清除。界面分别显示上游确认、仅本地清除和撤销失败，不能保证已开始的上游请求被取消。
 2. **登录新的 OAuth**：使用上表中的远程授权流程，产生独立的未绑定登录。
 3. **替换账号 OAuth**：选择同提供商的未绑定登录，在一个事务中替换绑定账号的凭据。旧登录变为未绑定，可再次切换回来或单独登出。账号原有配置保留；因本程序登出而停用的原启用账号可恢复，原本手动停用的账号保持停用。
 
@@ -62,6 +64,7 @@ OAuth UUID 对应登录，账号名称对应 llm-access 稳定路由账号，两
 ## 持久化与一致性
 
 - `llm_oauth_sessions` 保存 UUID、提供商、绑定、身份/额度观察、登出状态和时间。已绑定凭据仍只存于原账号 `auth_json`；只有未绑定凭据存于 OAuth 表。
+- migration 85 允许 `grok_bot` 账号和 OAuth 提供商，并沿用原绑定/替换/归档约束。
 - migration 80 为现有账号回填 UUID；账号新增/删除触发器维持登记，外部删除账号时先保存旧登录为未绑定。原有同名账号导入和手动凭据修改也在同一条 SQL 写入中归档旧登录、登记新 UUID；自动刷新维持原 UUID。
 - 替换先锁账号，再按 UUID 排序锁 OAuth，并重新验证绑定，与原有导入/删除入口保持同一锁顺序。唯一约束保证一一绑定；刷新使用现有进程级锁和原始 auth JSON 比较交换，拒绝过期后台写入；Cursor 额度/身份快照同样带凭据条件。
 - Codex 在事务提交后直接复用原有 token apply 更新内存路由，并清除新旧 principal 的身份缓存；即使后续数据库读取失败，也不保留旧凭据。
@@ -78,6 +81,8 @@ OAuth UUID 对应登录，账号名称对应 llm-access 稳定路由账号，两
 - Cursor Agent **2026.09.02-c22c1a3** 的内嵌 `cursor-config/dist/auth/login.js`：远程授权使用 `redirectTarget=cli`，完成页面不要求唤起已安装的 Desktop。
 - Cursor Desktop **3.18.25**：`resources/app/out/vs/workbench/workbench.desktop.main.js`，SHA-256 `0742e3a8832ad1ccd22300756bfa16edc2d75f0a598e2cdfab0a987c1aef3679`。定位 `loginDeepControl`、`getPollingEndpoint`、`_performAccessTokenRefresh`、`/auth/logout`。新 Desktop 登录显式保存 `oauth_client: cursor_desktop`，按该包的 `/oauth/token` 契约轮换；旧 Agent 凭据继续使用既有 `/auth/refresh` 契约。
 
+- Grok Bot **0.30.0** Electron bundle：`loginDeepControl` 的 `redirectTarget=sand`、selected team 配对。Linux **0.24.0** Electron 的 `/oauth/token` 使用 Cursor client id，刷新保留真正的 `refresh_token`（与 Desktop 使用 access token 作 refresh 不同）。最新 host `6c5e8b7` 的传输依据见 `../llm-access-cursor/README.md`。
+
 ## 验证
 
 ```bash
@@ -91,4 +96,4 @@ pnpm --dir apps/llm-access-frontend build
 node --test crates/llm-access-oauth/tests/inventory.test.mjs
 ```
 
-测试覆盖三家远程授权传输、浏览器会话边界、真实 HTTP API 与隔离 Postgres 的绑定/替换/登出链路、并发替换、凭据轮换竞争、手动停用状态保留和凭据不进入浏览器响应。模拟提供商的传输测试不等于已完成真实账号的交互授权；线上登录和额度最终仍由提供商及目标服务的运行状态决定。
+测试覆盖四类提供商的远程授权传输及 Grok Build 授权码 PKCE/state、浏览器会话边界、真实 HTTP API 与隔离 Postgres 的绑定/替换/登出链路、并发替换、凭据轮换竞争、手动停用状态保留和凭据不进入浏览器响应。模拟提供商的传输测试不等于已完成真实账号的交互授权；线上登录和额度最终仍由提供商及目标服务的运行状态决定。

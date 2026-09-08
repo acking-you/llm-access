@@ -72,6 +72,8 @@ pub struct CursorCredential {
     pub upstream: CursorUpstream,
     /// Stable account name used by usage and account-scoped runtime state.
     pub account_name: String,
+    /// Team selected during browser OAuth pairing.
+    pub selected_team_id: Option<i64>,
     /// Cursor access bearer.
     pub access_token: String,
     /// Optional refresh token.
@@ -312,6 +314,11 @@ impl ManagedCursorContext {
     }
 
     fn model_available(&self, candidate: &CursorCredential) -> Option<bool> {
+        // Cursor's Agent catalog does not define Bot inference entitlement.
+        // Explicit Bot requests are validated by InferenceService itself.
+        if candidate.upstream == CursorUpstream::GrokBot {
+            return None;
+        }
         let (model, effort) = self.model_filter.as_ref()?;
         let catalog = self.pool.model_catalog(&candidate.account_name)?;
         let model = crate::registry::normalize_incoming_model(model);
@@ -325,6 +332,7 @@ impl ManagedCursorContext {
                     .ok()?
                     .model_id
             },
+            CursorUpstream::GrokBot => return None,
             CursorUpstream::Grok => model.strip_prefix("grok:").unwrap_or(&model).to_string(),
         };
         Some(catalog.iter().any(|id| id == &wire))
@@ -508,6 +516,7 @@ mod tests {
     #[test]
     fn credential_debug_output_redacts_secret_material() {
         let credential = CursorCredential {
+            selected_team_id: None,
             upstream: CursorUpstream::Cursor,
             account_name: "cursor-a".into(),
             access_token: "access-secret".into(),

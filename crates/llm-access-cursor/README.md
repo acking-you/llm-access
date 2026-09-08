@@ -11,6 +11,8 @@ flowchart TD
     Gate --> Route[Shared key route, group, account policy and proxy resolution]
     Route --> Cursor[Cursor-specific selection and AgentService/Run]
     Route --> Grok[Grok-specific selection and xAI Responses request]
+    Route --> Bot[Grok Bot InferenceService/Stream]
+    Bot --> Monitor[Terminal request monitor]
     Cursor --> Monitor[Terminal request monitor]
     Grok --> Monitor
     Monitor --> Journal[Shared usage journal]
@@ -22,7 +24,7 @@ flowchart TD
 ```
 
 The shared `cursor` provider type is the control-plane and usage identity. Each
-account also has an `upstream_provider` (`cursor` or `grok`) so the two adapters
+account also has an `upstream_provider` (`cursor`, `grok`, or `grok_bot`) so the adapters
 can filter candidates and implement their own rotation, refresh, retry, and
 wire protocol. A retryable Grok transport failure switches to another account;
 the only same-account replay is a request after a successful OAuth token
@@ -33,6 +35,76 @@ resolves each account's `inherit`, `none`, or `fixed` mode into a
 `ProviderProxyConfig`, and the shared reqwest helper applies that resolved
 value. The Cursor process has no provider-specific proxy environment switch or
 second proxy configuration format.
+
+## Grok Bot OAuth inference
+
+Grok Bot runs in this same `llm-access-cursor` binary. Its implementation is
+`llm-access-cursor-protocol/src/providers/grok_bot`; accounts, keys, groups,
+concurrency/RPM limits, proxies, refresh persistence and usage journals reuse
+the existing Cursor control plane. Register an account with
+`upstream_provider: "grok_bot"`, or log in through the existing
+`llm-access-oauth` binary and bind that login to a Bot account. Migration 85
+must be applied by the service first.
+
+Use `grok-bot:<exact upstream model id>` to pin the transport in mixed pools.
+A key whose eligible accounts are all Bot accounts also accepts unprefixed
+model IDs. IDs are not limited to a hardcoded catalog; for example
+`grok-bot:claude-fable-5-1` is forwarded as `claude-fable-5-1`. Availability and
+entitlement are decided by the upstream. AgentService model discovery is
+advisory and never filters an explicit Bot model request. The adapter does
+not switch a Bot request to Cursor Agent or Grok Build after an error.
+
+Both interfaces support streaming and buffered JSON:
+
+```json
+{"model":"grok-bot:claude-fable-5-1","max_tokens":1024,"stream":true,
+ "messages":[{"role":"user","content":"Hello"}]}
+```
+
+POST this body to `/v1/messages`. The corresponding `/v1/responses` body is:
+
+```json
+{"model":"grok-bot:claude-fable-5-1","max_output_tokens":1024,"stream":true,
+ "input":"Hello","tools":[{"type":"web_search"}]}
+```
+
+Text, images, signed reasoning and native function call/result history use
+InferenceService protobuf fields. Hosted web search/fetch call the official
+AiService methods using the selected OAuth account, append their results,
+and continue inference with that same account. Client functions return to the
+caller for execution. Tool IDs are reversibly encoded for the public APIs.
+Up to eight hosted-tool rounds are allowed per request. Unsupported tool
+restrictions, forced tool choices and state-only `previous_response_id`
+requests return a request error; send the full conversation history.
+
+Optional `grok_bot: {"max_mode":true,"parameters":{"context":"1m"}}`
+extends `RequestedModel` in either interface. Parameter IDs and values are
+forwarded for upstream validation; an arbitrary model ID otherwise retains
+the official host's default max mode and empty parameters. Standard reasoning
+effort and thinking settings populate the corresponding model parameters.
+
+Usage comes only from upstream basic/extended snapshots, aggregated across
+hosted-tool invocations. Input, output, cache read/write counts, resolved
+model and web-tool request counts enter the existing journal/console. Missing
+fields remain unknown. InferenceService does not expose a reasoning-token
+counter, so the existing strict Responses usage contract can return
+`usage: null`; the available raw token fields remain observable in the usage
+detail. Truncated streams fail instead of becoming successful zero-usage
+requests. Bot account allowance reads DashboardService `GetSandUsageStatus`,
+including its own period/reset time and usage percentage; Cursor billing
+amounts are not substituted for Bot allowance.
+
+Source: Grok Bot desktop **0.30.0**, and the official host bundle
+[`sand-host-bundle-6c5e8b7.tgz`](https://public-asphr-vm-daemon-bucket.s3.us-east-1.amazonaws.com/sand-host-bundle/sand-host-bundle-6c5e8b7.tgz)
+(SHA-256 `8b14b650f9b7c26539ebd83fb542ae19628e9cc6960053b579a38410902163bd`).
+Relevant host symbols: `InferenceStreamRequest`, `ProtoPromptExecutor`,
+`createSandInferenceInterceptor`, `InferenceCredentialStore` and
+`GetSandUsageStatusResponse`. The host also supports short-lived box-issued
+`grokBotToken` credentials; they are distinct from normal browser OAuth and
+are not invented or obtained through an undocumented token exchange here.
+The adapter uses the host's Cursor OAuth bearer path. HTTP/protobuf/OAuth
+fixtures verify this implementation locally; live model entitlement and
+account access require an actual authorized upstream account.
 
 ## Web tool ownership and execution
 

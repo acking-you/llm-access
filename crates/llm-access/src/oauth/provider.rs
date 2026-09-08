@@ -9,7 +9,7 @@ pub use llm_access_core::store::CODEX_OAUTH_CLIENT_ID as CODEX_CLIENT_ID;
 use llm_access_core::store::{AdminCursorAccountCredential, CursorUpstream, ProviderProxyConfig};
 use llm_access_cursor_protocol::{account_snapshot, managed_auth};
 use llm_access_store::oauth::{OAuthCredential, OAuthProvider};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 /// Public client registration used by Cursor Desktop 3.18.25.
 pub const CURSOR_DESKTOP_CLIENT_ID: &str = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB";
 
@@ -112,7 +112,7 @@ pub(super) async fn refreshed_auth(credential: &OAuthCredential) -> anyhow::Resu
             )
             .await
         },
-        OAuthProvider::Cursor | OAuthProvider::Grok => {
+        OAuthProvider::Cursor | OAuthProvider::Grok | OAuthProvider::GrokBot => {
             let admin = cursor_credential(credential, &credential.auth_json);
             let decoded = managed_auth::decode_admin_credential(&admin)?;
             let refreshed = managed_auth::refresh_managed_auth_json(&credential.auth_json, decoded)
@@ -144,7 +144,7 @@ pub(super) async fn inspect(
             }
             metadata["quota"] = quota;
         },
-        OAuthProvider::Cursor | OAuthProvider::Grok => {
+        OAuthProvider::Cursor | OAuthProvider::Grok | OAuthProvider::GrokBot => {
             let snapshot =
                 account_snapshot::fetch_admin_cursor_snapshot(&cursor_credential(credential, auth))
                     .await?;
@@ -168,6 +168,8 @@ fn cursor_credential(credential: &OAuthCredential, auth: &str) -> AdminCursorAcc
             .clone(),
         upstream_provider: if credential.session.provider == OAuthProvider::Grok {
             CursorUpstream::Grok
+        } else if credential.session.provider == OAuthProvider::GrokBot {
+            CursorUpstream::GrokBot
         } else {
             CursorUpstream::Cursor
         },
@@ -213,7 +215,7 @@ pub(super) async fn revoke(credential: &OAuthCredential) -> anyhow::Result<&'sta
                 .send()
                 .await?
         },
-        OAuthProvider::Cursor => {
+        OAuthProvider::Cursor | OAuthProvider::GrokBot => {
             let Some(access) = access else {
                 return Ok("local_only");
             };
@@ -223,7 +225,14 @@ pub(super) async fn revoke(credential: &OAuthCredential) -> anyhow::Result<&'sta
                     llm_access_cursor_protocol::config::cursor_auth_base_url()
                         .trim_end_matches('/')
                 ))
-                .header("x-cursor-client-type", "ide")
+                .header(
+                    "x-cursor-client-type",
+                    if credential.session.provider == OAuthProvider::GrokBot {
+                        "sand"
+                    } else {
+                        "ide"
+                    },
+                )
                 .bearer_auth(access)
                 .send()
                 .await?

@@ -1,7 +1,7 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const state = { sessions: [], errors: [], failedProviders: new Set(), consoleUrl: "", login: null, loginStarting: false, poll: null, loading: false, lastSync: null, syncFailed: false };
-const names = { codex: "Codex", cursor: "Cursor", grok: "Grok" };
+const names = { codex: "Codex", cursor: "Cursor", grok: "Grok Build", grok_bot: "Grok Bot" };
 const availabilityNames = { available: "可用", unavailable: "不可用", disabled: "已停用", unknown: "待确认" };
 const availabilityReasons = {
   account_active: "llm-access 账号当前可用", account_disabled: "llm-access 已停用此账号", account_unavailable: "llm-access 标记账号不可用",
@@ -58,7 +58,8 @@ function quota(session) {
     if (q.reset_credits_available != null) content.append(node("div", { className: "muted" }, `重置次数 ${q.reset_credits_available}`));
   } else {
     const used = session.provider === "grok" ? q.usage?.credit_usage_percent : q.usage?.total_percent_used;
-    content.append(quotaLine("账期额度", typeof used === "number" ? 100 - used : null));
+    content.append(quotaLine(session.provider === "grok_bot" ? "Grok Bot 额度" : "账期额度", typeof used === "number" ? 100 - used : null));
+    if (q.usage?.period_end) content.append(node("div", {className: "muted"}, `重置 ${new Date(q.usage.period_end).toLocaleString("zh-CN", {hour12: false})}`));
     if (q.usage?.prepaid_balance_cents != null) content.append(node("div", { className: "muted" }, `预付余额 $${(q.usage.prepaid_balance_cents / 100).toFixed(2)}`));
     if (q.usage?.total_cost_cents != null) content.append(node("div", { className: "muted" }, `账期用量 $${(q.usage.total_cost_cents / 100).toFixed(2)}`));
   }
@@ -171,18 +172,26 @@ function replaceDialog(session) {
 }
 function newLoginDialog() {
   const provider = node("select", { "aria-label": "登录提供商" }, ...Object.entries(names).map(([value, label]) => node("option", { value }, label)));
+  const method = node("select", { "aria-label": "授权方式" }, node("option", {value: "authorization_code"}, "授权码（可远程粘贴回调）"), node("option", {value: "remote"}, "设备码"));
+  const methodField = node("label", {hidden: true}, "授权方式", method);
+  const hint = node("p", {className: "muted"});
+  provider.onchange = () => {
+    methodField.hidden = provider.value !== "grok";
+    hint.textContent = provider.value === "grok_bot" ? "使用 Cursor 账号在浏览器授权；已绑定 Grok 订阅的账号也从此登录。无需本机回调，完成后自动获取登录结果。" : provider.value === "grok" ? "授权码模式：浏览器完成授权后，复制地址栏中的完整 localhost 回调地址，即使页面无法打开，也可粘贴回来。" : "在浏览器完成授权后自动获取登录结果。";
+  };
+  provider.onchange();
   const cancel = node("button", { onclick: closeDialog }, "取消");
   const submit = node("button", { className: "primary", onclick: async () => {
     state.loginStarting = true; submit.disabled = true; cancel.disabled = true; provider.disabled = true;
     submit.replaceChildren(node("span", { className: "login-spinner", "aria-hidden": "true" }), "准备登录…"); dialogError("");
     try {
-      const flow = await post("/api/login", { provider: provider.value });
+      const flow = await post("/api/login", { provider: provider.value, method: provider.value === "grok" ? method.value : "remote" });
       sessionStorage.setItem("oauth_login_id", flow.id); await updateLogin(flow);
     } catch (error) { dialogError(error); submit.disabled = false; cancel.disabled = false; provider.disabled = false; submit.textContent = "开始登录"; }
     finally { state.loginStarting = false; }
   } }, "开始登录");
   showDialog(node("h2", {}, "登录新的 OAuth"), node("p", {}, "登录完成后独立保存为未绑定状态。你可以随后将它用于替换账号 OAuth。"),
-    node("div", { className: "fields" }, node("label", {}, "提供商", provider)), node("div", { className: "dialog-error", role: "alert" }),
+    node("div", { className: "fields" }, node("label", {}, "提供商", provider), methodField), hint, node("div", { className: "dialog-error", role: "alert" }),
     node("div", { className: "dialog-actions" }, cancel, submit));
 }
 function loginCopyButton(field, label, feedback) {
@@ -219,8 +228,18 @@ function showLogin(flow) {
   };
   const [heading, description] = messages[flow.phase] || messages.error;
   const children = [node("h2", {}, saved ? "登录成功" : `登录 ${names[flow.provider]}`)];
+  if (flow.prompt.accepts_callback && flow.phase === "pending") {
+    const input = node("textarea", {placeholder: "粘贴完整回调 URL 或授权码", "aria-label": "授权回调", autocomplete: "off"});
+    const button = node("button", {className: "primary", onclick: async () => {
+      button.disabled = true;
+      try { await post(`/api/login/${flow.id}/callback`, {callback: input.value}); input.value = ""; button.textContent = "已提交，正在兑换…"; }
+      catch (error) { dialogError(error); button.disabled = false; }
+    }}, "提交授权码");
+    children.push(node("p", {}, "在其他设备完成授权后，将地址栏回调 URL 粘贴到这里。"), input, button);
+  }
+
   if (flow.phase === "pending") {
-    children.push(node("p", {}, flow.prompt.user_code ? "复制链接到任意浏览器或其他设备，输入登录码完成授权；也可以直接打开登录页面。" : "复制完整链接到任意浏览器或其他设备完成授权；也可以直接打开。Cursor 无需单独输入登录码。"));
+    children.push(node("p", {}, flow.prompt.user_code ? "复制链接到任意浏览器或其他设备，输入登录码完成授权；也可以直接打开登录页面。" : "复制完整链接到任意浏览器或其他设备完成授权；也可以直接打开。授权码模式需粘贴回调，其他模式会自动取得结果。"));
     const feedback = node("p", { className: "copy-feedback", role: "status", "aria-live": "polite" });
     const url = node("textarea", { id: "login-url", className: "login-url", rows: 3, readOnly: true, spellcheck: false, value: flow.prompt.url, onfocus: (event) => event.currentTarget.select() });
     children.push(node("div", { className: "login-field" }, node("label", { htmlFor: "login-url" }, "登录链接"), url,

@@ -78,14 +78,16 @@ impl AccountModelUsageRollupDelta {
             })
             .unwrap_or("(unknown)")
             .trim();
+        let (input_uncached_tokens, input_cached_tokens, cache_write_input_tokens) =
+            account_input_tokens(event);
         Some(Self {
             provider_type: event.provider_type.as_storage_str().to_string(),
             account_name: account_name.to_string(),
             model: model.to_string(),
             pricing_tier: account_usage_pricing_tier(event, model),
-            cache_write_input_tokens: codex_cache_write_input_tokens(event),
-            input_uncached_tokens: event.input_uncached_tokens.max(0),
-            input_cached_tokens: event.input_cached_tokens.max(0),
+            cache_write_input_tokens,
+            input_uncached_tokens,
+            input_cached_tokens,
             output_tokens: event.output_tokens.max(0),
             billable_tokens: event.billable_tokens.max(0),
             usage_missing_events: i64::from(event.usage_missing),
@@ -127,6 +129,30 @@ fn codex_usage_diagnostics(event: &UsageEvent) -> Option<serde_json::Value> {
         .flatten()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
         .and_then(|value| value.get("codex_usage").cloned())
+}
+
+/// Account pricing uses non-read input with writes as a named subset.
+/// Cursor-family journal events keep cache reads and writes together in the
+/// cached counter; repartition only a reported write count for this view.
+/// Key quota totals and the original event remain unchanged.
+fn account_input_tokens(event: &UsageEvent) -> (i64, i64, i64) {
+    let uncached = event.input_uncached_tokens.max(0);
+    let cached = event.input_cached_tokens.max(0);
+    if event.provider_type != crate::provider::ProviderType::Cursor {
+        return (uncached, cached, codex_cache_write_input_tokens(event));
+    }
+    let write = event
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|value| {
+            value
+                .pointer("/cursor_usage/cache_write_tokens")
+                .and_then(serde_json::Value::as_u64)
+        })
+        .filter(|write| *write <= cached as u64)
+        .unwrap_or(0) as i64;
+    (uncached.saturating_add(write), cached - write, write)
 }
 
 fn codex_cache_write_input_tokens(event: &UsageEvent) -> i64 {

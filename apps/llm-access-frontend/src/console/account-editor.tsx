@@ -418,8 +418,8 @@ function CursorUpstreamSection(props: { account: JsonObject }) {
   return (
     <section className="console-account-section">
       <div className="console-section-head">
-        <div><h3>上游额度、模型与实际账单</h3><small>从当前账号的 Cursor Dashboard 或 Grok Billing API 读取并持久化；不会按模型名猜测上游扣费。</small></div>
-        <Pill tone="info">{provider === "grok" ? "Grok Billing" : "Cursor Dashboard"}</Pill>
+        <div><h3>上游额度、模型与实际账单</h3><small>读取并保存当前账号的上游额度、重置时间和实际账单。</small></div>
+        <Pill tone="info">{provider === "grok" ? "Grok Billing" : provider === "grok_bot" ? "Grok Bot 额度" : "Cursor Dashboard"}</Pill>
       </div>
       {provider === "cursor" ? (
         <>
@@ -433,6 +433,17 @@ function CursorUpstreamSection(props: { account: JsonObject }) {
             <span>套餐包含 <strong>{formatCents(plan.included_amount_cents)}</strong></span>
             <span>账期结束 <strong>{formatTime(plan.billing_cycle_end_ms)}</strong></span>
             <span>账号可用模型 <strong>{compactNumber(models.length)}</strong></span>
+          </div>
+        </>
+      ) : provider === "grok_bot" ? (
+        <>
+          <div className="console-quota-grid single">
+            <div><span><b>Grok Bot 额度剩余</b><strong>{formatPercent(totalRemaining)}</strong></span><ProgressBar value={totalRemaining ?? 0} /></div>
+          </div>
+          <div className="console-inline-metrics">
+            <span>订阅 <strong>{text((isObject(snapshot.identity) ? snapshot.identity : {}).subscription_tier, "—")}</strong></span>
+            <span>周期开始 <strong>{formatDateLike(usage.period_start)}</strong></span>
+            <span>下次重置 <strong>{formatDateLike(usage.period_end)}</strong></span>
           </div>
         </>
       ) : (
@@ -462,7 +473,7 @@ function CursorUpstreamSection(props: { account: JsonObject }) {
         </details>
       ) : null}
       <details className="console-usage-raw">
-        <summary>当前账号可用模型（{models.length}）</summary>
+        <summary>{provider === "grok_bot" ? "参考模型目录" : "当前账号可用模型"}（{models.length}）</summary>
         <div className="console-table-wrap">
           <table className="console-table console-account-usage-table">
             <thead><tr><th>模型 ID</th><th>显示名称</th><th>Max</th><th>Context</th><th>最大输出</th></tr></thead>

@@ -111,6 +111,7 @@ impl CursorDispatchSource {
             let provider = match account.upstream_provider {
                 CursorUpstream::Cursor => "cursor",
                 CursorUpstream::Grok => "grok",
+                CursorUpstream::GrokBot => "grok_bot",
             };
             if let Some(upstream) = account.upstream_snapshot {
                 snapshot.account_models.insert(
@@ -124,12 +125,16 @@ impl CursorDispatchSource {
                         .collect::<Vec<_>>()
                         .into(),
                 );
-                models.extend(
-                    upstream
-                        .models
-                        .into_iter()
-                        .map(|model| (model.model_id, provider.to_string())),
-                );
+                models.extend(upstream.models.into_iter().map(|model| {
+                    (
+                        if provider == "grok_bot" {
+                            format!("grok-bot:{}", model.model_id)
+                        } else {
+                            model.model_id
+                        },
+                        provider.to_string(),
+                    )
+                }));
             }
         }
         snapshot.models = models.into_iter().collect::<Vec<_>>().into();

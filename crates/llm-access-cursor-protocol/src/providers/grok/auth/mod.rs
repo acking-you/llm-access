@@ -99,6 +99,7 @@ pub async fn refresh_managed_grok_credential(
     }
 
     Ok(Some(CursorCredential {
+        selected_team_id: None,
         upstream: CursorUpstream::Grok,
         account_name: credential.account_name,
         access_token: refreshed.access_token,
@@ -129,6 +130,7 @@ mod tests {
     #[test]
     fn expiry_refresh_uses_skew() {
         let mut credential = CursorCredential {
+            selected_team_id: None,
             upstream: CursorUpstream::Grok,
             account_name: "grok-a".into(),
             access_token: "access".into(),

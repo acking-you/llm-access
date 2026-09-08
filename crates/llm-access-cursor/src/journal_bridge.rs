@@ -229,7 +229,7 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
     timing.stream_finish_ms.get_or_insert(latency_ms);
 
     let mut routing_diagnostics = serde_json::json!({
-        "protocol": "cursor-agent-run",
+        "protocol": match request.provider.as_deref() { Some("grok_bot") => "grok-bot-inference", Some("grok") => "grok-build-responses", _ => "cursor-agent-run" },
         "session_id": request.session_id,
         "client_type": request.client_type,
         "effort": request.effort,
@@ -331,6 +331,43 @@ mod tests {
     };
 
     use super::{event_from_completed, rollup_batch_for_event};
+
+    #[test]
+    fn bot_account_rollup_preserves_cache_write_pricing_without_changing_key_quota() {
+        let mut request = completed_request();
+        request.provider = Some("grok_bot".into());
+        request.account_name = Some("bot-fixture".into());
+        request.cursor_usage =
+            Some(llm_access_cursor_protocol::providers::cursor::usage::CursorUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(9),
+                cache_read_tokens: Some(80),
+                cache_write_tokens: Some(5),
+                ..Default::default()
+            });
+        let event = event_from_completed(&request).expect("event");
+        let delta = llm_access_core::store::AccountModelUsageRollupDelta::from_usage_event(&event)
+            .expect("account delta");
+        assert_eq!(
+            (
+                delta.input_uncached_tokens,
+                delta.input_cached_tokens,
+                delta.cache_write_input_tokens
+            ),
+            (20, 80, 5)
+        );
+        assert_eq!(
+            (event.input_uncached_tokens, event.input_cached_tokens, event.billable_tokens),
+            (15, 85, 109)
+        );
+        assert_eq!(delta.usage_missing_events, 0);
+        let mut unrelated = event.clone();
+        unrelated.provider_type = llm_access_core::provider::ProviderType::Codex;
+        let delta =
+            llm_access_core::store::AccountModelUsageRollupDelta::from_usage_event(&unrelated)
+                .expect("other provider");
+        assert_eq!(delta.cache_write_input_tokens, 0);
+    }
 
     #[test]
     fn cursor_estimates_are_not_billed_or_marked_reported() {

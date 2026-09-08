@@ -2,19 +2,19 @@
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
-use anyhow::{Context, bail};
+use anyhow::{bail, Context};
 use axum::{
-    Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
-    middleware::{Next, from_fn_with_state},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::{from_fn_with_state, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
+    Json, Router,
 };
 use base64::Engine;
 use llm_access_core::store::OAuthProvider;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use url::Url;
@@ -170,6 +170,7 @@ struct FlowView {
 struct FlowEntry {
     view: FlowView,
     pending_auth: Option<Value>,
+    callback: Option<login::CodeCallback>,
     worker: Option<tokio::task::AbortHandle>,
 }
 
@@ -234,6 +235,7 @@ pub fn application(
         .route("/api/login", post(start_login))
         .route("/api/login/{id}", get(login_status).delete(cancel_login))
         .route("/api/login/{id}/save", post(retry_save))
+        .route("/api/login/{id}/callback", post(submit_callback))
         .route("/api/sessions/{id}/{action}", post(mutate))
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(from_fn_with_state(state.clone(), browser_boundary))
@@ -397,7 +399,11 @@ async fn inventory(State(state): State<AppState>) -> ApiResult {
     let mut errors = Vec::new();
     for (name, providers, result) in [
         ("Codex", vec![OAuthProvider::Codex], codex),
-        ("Cursor / Grok", vec![OAuthProvider::Cursor, OAuthProvider::Grok], cursor),
+        (
+            "Cursor / Grok",
+            vec![OAuthProvider::Cursor, OAuthProvider::Grok, OAuthProvider::GrokBot],
+            cursor,
+        ),
     ] {
         match result {
             Ok(response) => {
@@ -421,6 +427,8 @@ async fn inventory(State(state): State<AppState>) -> ApiResult {
 #[serde(deny_unknown_fields)]
 struct StartLogin {
     provider: OAuthProvider,
+    #[serde(default)]
+    method: login::LoginMethod,
 }
 
 async fn start_login(State(state): State<AppState>, Json(body): Json<StartLogin>) -> ApiResult {
@@ -446,12 +454,14 @@ async fn start_login(State(state): State<AppState>, Json(body): Json<StartLogin>
             return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "请先完成或取消已有登录".into()));
         }
     }
-    let mut pending = login::start(body.provider).await.map_err(|_| {
-        ApiError(
-            StatusCode::BAD_GATEWAY,
-            "无法启动远程登录，请检查网络或提供商是否已启用设备授权。".into(),
-        )
-    })?;
+    let mut pending = login::start_with_method(body.provider, body.method)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::BAD_GATEWAY,
+                "无法启动远程登录，请检查网络或提供商是否已启用设备授权。".into(),
+            )
+        })?;
     let id = uuid::Uuid::new_v4().to_string();
     let view = FlowView {
         id: id.clone(),
@@ -464,6 +474,7 @@ async fn start_login(State(state): State<AppState>, Json(body): Json<StartLogin>
     state.flows.lock().await.insert(id.clone(), FlowEntry {
         view: view.clone(),
         pending_auth: None,
+        callback: pending.callback.take(),
         worker: None,
     });
     let task_state = state.clone();
@@ -492,6 +503,43 @@ async fn start_login(State(state): State<AppState>, Json(body): Json<StartLogin>
         entry.worker = Some(worker.abort_handle());
     }
     Ok(Json(json!(view)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallbackSubmission {
+    callback: String,
+}
+
+async fn submit_callback(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<CallbackSubmission>,
+) -> ApiResult {
+    let mut flows = state.flows.lock().await;
+    let entry = flows
+        .get_mut(&id)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "登录已过期".into()))?;
+    if entry.view.phase != "pending" || entry.view.expires_at_ms <= now_ms() {
+        return Err(ApiError(StatusCode::CONFLICT, "登录不再等待授权码".into()));
+    }
+    let callback = entry
+        .callback
+        .as_ref()
+        .ok_or_else(|| ApiError(StatusCode::CONFLICT, "此登录无需填写授权码或已提交".into()))?;
+    let code = callback.code(&body.callback).map_err(|_| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            "授权码或回调地址无效，请核对当前登录的 state 和回调地址".into(),
+        )
+    })?;
+    entry
+        .callback
+        .take()
+        .expect("checked callback")
+        .submit(code)
+        .map_err(|_| ApiError(StatusCode::CONFLICT, "登录已过期".into()))?;
+    Ok(Json(json!({"ok": true})))
 }
 
 async fn save_completed_login(state: &AppState, id: &str) -> ApiResult {
@@ -609,7 +657,7 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use axum::body::{Body, to_bytes};
+    use axum::body::{to_bytes, Body};
     use tower::ServiceExt;
 
     use super::*;
@@ -701,7 +749,7 @@ mod tests {
         let value: Value = serde_json::from_slice(&body).expect("JSON");
         assert_eq!(value["errors"].as_array().expect("errors").len(), 2);
         assert_eq!(value["errors"][0]["providers"], json!(["codex"]));
-        assert_eq!(value["errors"][1]["providers"], json!(["cursor", "grok"]));
+        assert_eq!(value["errors"][1]["providers"], json!(["cursor", "grok", "grok_bot"]));
         assert!(!String::from_utf8_lossy(&body).contains("upstream-secret"));
     }
 }

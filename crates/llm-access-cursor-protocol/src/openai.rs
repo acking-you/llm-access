@@ -31,7 +31,7 @@ pub fn catalog_model(id: &str, owned_by: &str) -> Value {
         ("grok", "grok-4.5") => ("high", grok45_reasoning_efforts(), false),
         ("grok", _) => ("high", generic_reasoning_efforts(), false),
         ("cursor", _) if supports_reasoning_effort => ("high", cursor_reasoning_efforts(), true),
-        ("cursor", _) => ("high", json!([]), true),
+        ("cursor" | "grok_bot", _) => ("high", json!([]), true),
         _ if supports_reasoning_effort => ("high", generic_reasoning_efforts(), false),
         _ => ("high", json!([]), false),
     };
@@ -44,7 +44,7 @@ pub fn catalog_model(id: &str, owned_by: &str) -> Value {
         "api_backend": api_backend,
         "context_window": context_window,
         "supports_reasoning_effort": supports_reasoning_effort,
-        "supports_tool_use": matches!(owned_by, "cursor" | "grok"),
+        "supports_tool_use": matches!(owned_by, "cursor" | "grok" | "grok_bot"),
         "supports_backend_search": supports_backend_search,
     });
     if supports_reasoning_effort {
@@ -380,10 +380,23 @@ fn convert_input(input: Option<&Value>) -> anyhow::Result<(Vec<Message>, Vec<Str
             },
             "reasoning" => {
                 let text = reasoning_text(item);
+                let signature = item
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty());
                 if !text.is_empty() {
+                    let mut block = json!({"type":"thinking","thinking":text});
+                    if let Some(signature) = signature {
+                        block["signature"] = json!(signature);
+                    }
                     messages.push(Message {
                         role: "assistant".into(),
-                        content: json!([{ "type": "thinking", "thinking": text }]),
+                        content: json!([block]),
+                    });
+                } else if let Some(data) = signature {
+                    messages.push(Message {
+                        role: "assistant".into(),
+                        content: json!([{"type":"redacted_thinking","data":data}]),
                     });
                 }
             },
@@ -609,6 +622,9 @@ pub struct AnthropicToResponses {
     text_item_id: Option<String>,
     text: String,
     reasoning_text: String,
+    reasoning_signature: String,
+    reasoning_blocks: Vec<(usize, Value)>,
+    reasoning_active_index: Option<usize>,
     reasoning_output_index: Option<usize>,
     compaction_text: String,
     compaction_item_id: Option<String>,
@@ -773,11 +789,30 @@ impl AnthropicToResponses {
                 let delta = value.get("delta").cloned().unwrap_or(Value::Null);
                 match delta.get("type").and_then(Value::as_str) {
                     Some("thinking_delta") => {
+                        self.reasoning_active_index = value
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .map(|v| v as usize);
                         if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
                             self.reasoning_delta(text)
                         } else {
                             Vec::new()
                         }
+                    },
+                    Some("signature_delta") => {
+                        self.reasoning_active_index = value
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .map(|v| v as usize);
+                        let out = if self.reasoning_output_index.is_none() {
+                            self.reasoning_delta("")
+                        } else {
+                            Vec::new()
+                        };
+                        if let Some(signature) = delta.get("signature").and_then(Value::as_str) {
+                            self.reasoning_signature.push_str(signature);
+                        }
+                        out
                     },
                     Some("compaction_delta") => {
                         let Some(text) = delta.get("content").and_then(Value::as_str) else {
@@ -942,7 +977,9 @@ impl AnthropicToResponses {
                     .get("index")
                     .and_then(Value::as_u64)
                     .unwrap_or(usize::MAX as u64) as usize;
-                if self.compaction_active_index == Some(index) {
+                if self.reasoning_active_index == Some(index) {
+                    self.close_reasoning()
+                } else if self.compaction_active_index == Some(index) {
                     self.compaction_active_index = None;
                     self.close_compaction_item()
                 } else {
@@ -997,9 +1034,6 @@ impl AnthropicToResponses {
     }
 
     fn reasoning_delta(&mut self, text: &str) -> Vec<u8> {
-        if text.is_empty() {
-            return Vec::new();
-        }
         let mut out = Vec::new();
         let output_index = if let Some(index) = self.reasoning_output_index {
             index
@@ -1016,7 +1050,7 @@ impl AnthropicToResponses {
         self.reasoning_text.push_str(text);
         out.extend(self.emit(json!({
             "type": "response.reasoning_text.delta",
-            "item_id": format!("rs_{}", self.id),
+            "item_id": format!("rs_{}_{}", self.id, self.reasoning_output_index.unwrap_or(0)),
             "output_index": output_index,
             "content_index": 0,
             "delta": text
@@ -1025,13 +1059,37 @@ impl AnthropicToResponses {
     }
 
     fn reasoning_item(&self, status: &str) -> Value {
-        json!({
+        let mut item = json!({
             "type": "reasoning",
-            "id": format!("rs_{}", self.id),
+            "id": format!("rs_{}_{}", self.id, self.reasoning_output_index.unwrap_or(0)),
             "status": status,
             "summary": [],
             "content": [{"type": "reasoning_text", "text": self.reasoning_text}]
-        })
+        });
+        if !self.reasoning_signature.is_empty() {
+            item["encrypted_content"] = json!(self.reasoning_signature);
+        }
+        item
+    }
+
+    fn close_reasoning(&mut self) -> Vec<u8> {
+        let Some(index) = self.reasoning_output_index else {
+            return Vec::new();
+        };
+        let item = self.reasoning_item("completed");
+        let mut out = self.emit(json!({
+            "type":"response.reasoning_text.done","item_id":item["id"],
+            "output_index":index,"content_index":0,"text":self.reasoning_text,
+        }));
+        out.extend(
+            self.emit(json!({"type":"response.output_item.done","output_index":index,"item":item})),
+        );
+        self.reasoning_blocks.push((index, item));
+        self.reasoning_output_index = None;
+        self.reasoning_active_index = None;
+        self.reasoning_text.clear();
+        self.reasoning_signature.clear();
+        out
     }
 
     fn text_delta(&mut self, text: Option<&str>) -> Vec<u8> {
@@ -1200,7 +1258,10 @@ impl AnthropicToResponses {
     }
 
     fn has_deliverable_output(&self) -> bool {
-        !self.text.is_empty() || !self.output_items.is_empty() || !self.reasoning_text.is_empty()
+        !self.text.is_empty()
+            || !self.output_items.is_empty()
+            || !self.reasoning_text.is_empty()
+            || !self.reasoning_blocks.is_empty()
     }
 
     fn compaction_text_delta(&mut self, text: &str) -> Vec<u8> {
@@ -1327,20 +1388,7 @@ impl AnthropicToResponses {
 
     fn close_open_items(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
-        if let Some(output_index) = self.reasoning_output_index {
-            out.extend(self.emit(json!({
-                "type": "response.reasoning_text.done",
-                "item_id": format!("rs_{}", self.id),
-                "output_index": output_index,
-                "content_index": 0,
-                "text": self.reasoning_text
-            })));
-            out.extend(self.emit(json!({
-                "type": "response.output_item.done",
-                "output_index": output_index,
-                "item": self.reasoning_item("completed")
-            })));
-        }
+        out.extend(self.close_reasoning());
         if let Some(item_id) = self.text_item_id.clone() {
             let output_index = self.text_output_index.unwrap_or(0);
             out.extend(self.emit(json!({
@@ -1463,7 +1511,7 @@ impl AnthropicToResponses {
     }
 
     fn final_output(&self) -> Value {
-        let mut indexed_output = Vec::new();
+        let mut indexed_output = self.reasoning_blocks.clone();
         if let Some(output_index) = self.reasoning_output_index {
             indexed_output.push((output_index, self.reasoning_item("completed")));
         }
@@ -1750,6 +1798,20 @@ fn anthropic_message_to_sse(value: &Value, model: &str) -> Vec<u8> {
                         "delta": { "type": "thinking_delta", "thinking": text }
                     })
                     .to_string(),
+                ));
+                if let Some(signature) = block.get("signature").and_then(Value::as_str) {
+                    events.extend(encode_sse_event(
+                        Some("content_block_delta"),
+                        &json!({
+                            "type":"content_block_delta","index":index,
+                            "delta":{"type":"signature_delta","signature":signature}
+                        })
+                        .to_string(),
+                    ));
+                }
+                events.extend(encode_sse_event(
+                    Some("content_block_stop"),
+                    &json!({"type":"content_block_stop","index":index}).to_string(),
                 ));
             },
             "compaction" => {

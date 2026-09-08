@@ -164,7 +164,9 @@ async fn all_providers_preserve_policy_archive_displaced_auth_and_reject_stale_r
     };
     let cache = crate::local_dispatch_cache::LocalDispatchCache::empty();
     repo.attach_local_dispatch(cache.clone());
-    for provider in [OAuthProvider::Codex, OAuthProvider::Cursor, OAuthProvider::Grok] {
+    for provider in
+        [OAuthProvider::Codex, OAuthProvider::Cursor, OAuthProvider::Grok, OAuthProvider::GrokBot]
+    {
         let (name, original_id, original_auth) = seed(&repo, provider).await;
         if provider == OAuthProvider::Codex {
             repo.apply_local_codex_account(&name).await;
@@ -414,7 +416,9 @@ async fn refresh_keeps_identity_and_manual_disable_while_receipt_retries_are_ide
     let Some(repo) = repository().await else {
         return;
     };
-    for provider in [OAuthProvider::Codex, OAuthProvider::Cursor, OAuthProvider::Grok] {
+    for provider in
+        [OAuthProvider::Codex, OAuthProvider::Cursor, OAuthProvider::Grok, OAuthProvider::GrokBot]
+    {
         let (name, old, _) = seed(&repo, provider).await;
         let next = new_login(&repo, provider, "identity").await;
         repo.replace_oauth_session(&old, &next, 20)
@@ -519,7 +523,9 @@ async fn existing_import_and_manual_edit_paths_keep_the_registry_consistent() {
     let Some(repo) = repository().await else {
         return;
     };
-    for provider in [OAuthProvider::Codex, OAuthProvider::Cursor, OAuthProvider::Grok] {
+    for provider in
+        [OAuthProvider::Codex, OAuthProvider::Cursor, OAuthProvider::Grok, OAuthProvider::GrokBot]
+    {
         let (name, original, original_auth) = seed(&repo, provider).await;
         let replacement =
             json!({"access_token":"imported-access","refresh_token":"imported-refresh"})
@@ -625,7 +631,9 @@ async fn existing_import_and_manual_edit_paths_keep_the_registry_consistent() {
 async fn native_import_and_manager_replacement_serialize_without_deadlock() {
     let _guard = super::super::tests::test_db_guard().await;
     let Some(repo) = repository().await else { return };
-    for provider in [OAuthProvider::Codex, OAuthProvider::Cursor, OAuthProvider::Grok] {
+    for provider in
+        [OAuthProvider::Codex, OAuthProvider::Cursor, OAuthProvider::Grok, OAuthProvider::GrokBot]
+    {
         let (name, original, _) = seed(&repo, provider).await;
         let candidate = new_login(&repo, provider, "candidate").await;
         let mut import_tx = repo.client.pool.begin().await.expect("import transaction");

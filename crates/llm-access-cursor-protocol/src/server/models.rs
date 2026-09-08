@@ -60,7 +60,12 @@ pub(super) fn resolve_model_route(
     };
     let fallback =
         managed.and_then(|managed| registry.failover_provider(&model, provider.name(), managed));
-    let model = if provider.name() == "grok" {
+    let model = if provider.name() == "grok_bot" {
+        model
+            .strip_prefix("grok-bot:")
+            .unwrap_or(&model)
+            .to_string()
+    } else if provider.name() == "grok" {
         model.strip_prefix("grok:").unwrap_or(&model).to_string()
     } else {
         model

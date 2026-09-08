@@ -37,8 +37,10 @@ impl CursorAccountPool for Pool {
         let name = match upstream {
             CursorUpstream::Cursor => "cursor-a",
             CursorUpstream::Grok => "grok-a",
+            CursorUpstream::GrokBot => "grok-bot-a",
         };
         vec![CursorCredential {
+            selected_team_id: None,
             upstream,
             account_name: name.into(),
             access_token: "fixture".into(),

@@ -691,7 +691,7 @@ fn validate_account_limits(
 
 fn normalize_upstream(value: &str) -> Result<core_store::CursorUpstream, AdminHttpError> {
     core_store::CursorUpstream::from_storage_str(value)
-        .ok_or_else(|| bad_request("upstream_provider must be one of: cursor, grok"))
+        .ok_or_else(|| bad_request("upstream_provider must be one of: cursor, grok, grok_bot"))
 }
 
 fn normalize_auth_json(

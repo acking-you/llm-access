@@ -9,3 +9,4 @@ pub use self::{
         SseEvent, SseParseStats, encode_sse_event, parse_sse_events, parse_sse_events_with_stats,
     },
 };
+pub(crate) mod accumulate;

@@ -41,7 +41,7 @@ impl Registry {
     pub(crate) fn register_test_provider(&mut self, provider: Arc<dyn Provider>) {
         self.handlers.insert(provider.name().to_string(), provider);
     }
-    /// Register both retained transports: Cursor and Grok.
+    /// Register Cursor Agent, Grok Build and Grok Bot transports.
     pub fn new() -> Self {
         let mut models = BTreeMap::new();
         models.insert("cursor".into(), build_cursor_models());
@@ -53,7 +53,15 @@ impl Registry {
                 .collect(),
         );
 
+        models.insert("grok_bot".into(), vec![
+            "grok-bot:grok-4.5".into(),
+            "grok-bot:claude-fable-5-1".into(),
+        ]);
         let mut handlers = BTreeMap::new();
+        handlers.insert(
+            "grok_bot".into(),
+            Arc::new(crate::providers::grok_bot::GrokBotProvider::default()) as Arc<dyn Provider>,
+        );
         handlers.insert(
             "cursor".into(),
             Arc::new(crate::providers::cursor::CursorProvider::new()) as Arc<dyn Provider>,
@@ -120,6 +128,11 @@ impl Registry {
     /// Managed requests use `provider_for_request` for shared model aliases.
     pub fn provider_for_model(&self, raw_model: &str) -> Option<Arc<dyn Provider>> {
         let normalized = normalize_incoming_model(raw_model);
+        if let Some(model) = normalized.strip_prefix("grok-bot:") {
+            return crate::providers::grok_bot::request::valid_model(model)
+                .then(|| self.provider("grok_bot"))
+                .flatten();
+        }
         if let Some(model) = normalized.strip_prefix("grok:") {
             return GROK_MODELS
                 .contains(&model)
@@ -154,6 +167,15 @@ impl Registry {
         managed: Option<&ManagedCursorContext>,
         session_id: &str,
     ) -> Option<Arc<dyn Provider>> {
+        if !raw_model.contains(':')
+            && let Some(managed) = managed
+            && !managed.candidates(CursorUpstream::GrokBot).is_empty()
+            && managed.candidates(CursorUpstream::Cursor).is_empty()
+            && managed.candidates(CursorUpstream::Grok).is_empty()
+            && crate::providers::grok_bot::request::valid_model(raw_model)
+        {
+            return self.provider("grok_bot");
+        }
         if normalize_incoming_model(raw_model) == "grok-4.6"
             && let Some(managed) = managed
         {
@@ -174,7 +196,9 @@ impl Registry {
         current: &str,
         managed: &ManagedCursorContext,
     ) -> Option<Arc<dyn Provider>> {
-        if model.starts_with("grok:")
+        if model.starts_with("grok-bot:")
+            || current == "grok_bot"
+            || model.starts_with("grok:")
             || CURSOR_PREFIXES
                 .iter()
                 .any(|prefix| model.starts_with(prefix))
@@ -319,6 +343,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, upstream)| CursorCredential {
+                selected_team_id: None,
                 upstream: *upstream,
                 account_name: format!("account-{i}"),
                 access_token: "fixture".into(),
@@ -415,9 +440,13 @@ mod tests {
     }
 
     #[test]
-    fn registry_contains_only_cursor_and_grok() {
+    fn registry_contains_cursor_grok_and_grok_bot() {
         let registry = Registry::new();
-        assert_eq!(registry.list_provider_names(), vec!["cursor".to_string(), "grok".to_string()]);
+        assert_eq!(registry.list_provider_names(), vec![
+            "cursor".to_string(),
+            "grok".to_string(),
+            "grok_bot".to_string()
+        ]);
         assert!(registry.provider("unknown").is_none());
     }
 
