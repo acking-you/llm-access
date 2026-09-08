@@ -619,6 +619,19 @@ impl MonitorHandle {
         });
     }
 
+    /// Record the operator-authorized cached-to-live Grok search mapping.
+    pub fn web_search_adapted(&self, request_id: impl AsRef<str>, tool_count: usize) {
+        self.update_active(request_id.as_ref(), |request| {
+            let diagnostics = request
+                .responses_adaptation
+                .get_or_insert_with(|| serde_json::json!({}));
+            diagnostics["web_search"] = serde_json::json!({
+                "requested":"cached", "effective":"live", "tool_count":tool_count,
+                "reason":"grok_cached_search_unavailable", "policy":"operator_authorized"
+            });
+        });
+    }
+
     /// Record model-specific effort adaptation without losing tool diagnostics.
     pub fn reasoning_effort_adapted(
         &self,

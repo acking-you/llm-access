@@ -20,9 +20,8 @@ use super::{
     kiro_protocol::normalized_kiro_messages_path,
     kiro_usage::record_kiro_thinking_guard_usage,
     structured_review::{
-        record_synthetic_review_failure, review_failure_status, review_model,
-        run_structured_review, ReviewFailure, ReviewSignals, ReviewTranscript,
-        StructuredReviewPolicy, StructuredReviewRequest,
+        record_synthetic_review_failure, review_model, run_structured_review, ReviewFailure,
+        ReviewSignals, ReviewTranscript, StructuredReviewPolicy, StructuredReviewRequest,
     },
     usage_meta::{capture_error_message, capture_response_body},
     KiroThinkingGuardDiagnostics, KiroThinkingGuardUsageRecord, ProviderDispatchDeps,
@@ -136,6 +135,7 @@ impl StructuredReviewPolicy for KiroThinkingGuardReviewPolicy {
                 kind: "review_invalid_decision",
                 message: "Kiro thinking-guard review rationale is empty or too long".to_string(),
                 should_record_synthetic_usage: false,
+                terminal_response: None,
             });
         }
         Ok(decision)
@@ -210,6 +210,7 @@ pub(super) async fn inspect_messages(
                 kind: "runtime_config_unavailable",
                 message: err.to_string(),
                 should_record_synthetic_usage: false,
+                terminal_response: None,
             };
             let config = AdminRuntimeConfig::default();
             return Err(block_for_failure(
@@ -244,6 +245,7 @@ pub(super) async fn inspect_messages(
                 kind: "keyword_config_invalid",
                 message,
                 should_record_synthetic_usage: false,
+                terminal_response: None,
             };
             return Err(block_for_failure(
                 &context,
@@ -290,7 +292,7 @@ pub(super) async fn inspect_messages(
                     super::StructuredReviewKind::KiroThinkingGuard,
                     key,
                     &config,
-                    review_failure_status(failure.kind),
+                    failure.status(),
                     &failure,
                     context.deps,
                 )
@@ -482,6 +484,7 @@ async fn block_with_decision(
         diagnostics,
         (!identity).then_some("kiro_thinking_guard_denied"),
         &text,
+        StatusCode::OK,
     )
     .await;
     anthropic_response(context.request.payload, &text)
@@ -495,13 +498,6 @@ async fn block_for_failure(
     failure: ReviewFailure,
     config: &AdminRuntimeConfig,
 ) -> Response {
-    let text = preset_response(
-        context.request.payload,
-        context.user_text,
-        signals.identity_only(),
-        config,
-        &context.deps.kiro_model_registry,
-    );
     let mut diagnostics = diagnostics_json(
         matched,
         Some(signals),
@@ -513,9 +509,35 @@ async fn block_for_failure(
     );
     diagnostics["review_failure_kind"] = Value::String(failure.kind.to_string());
     diagnostics["review_failure_message"] = Value::String(failure.message.clone());
-    diagnostics["kiro_thinking_guard"]["synthetic_response"] = Value::Bool(true);
-    record_guard_response(context, diagnostics, Some("kiro_thinking_guard_review_failed"), &text)
+    if let Some(response) = failure.terminal_response {
+        response.annotate_diagnostics(&mut diagnostics["kiro_thinking_guard"]);
+        diagnostics["kiro_thinking_guard"]["synthetic_response"] = Value::Bool(false);
+        record_guard_response(
+            context,
+            diagnostics,
+            Some(failure.kind),
+            &String::from_utf8_lossy(&response.body),
+            response.status,
+        )
         .await;
+        return response.into_response();
+    }
+    let text = preset_response(
+        context.request.payload,
+        context.user_text,
+        signals.identity_only(),
+        config,
+        &context.deps.kiro_model_registry,
+    );
+    diagnostics["kiro_thinking_guard"]["synthetic_response"] = Value::Bool(true);
+    record_guard_response(
+        context,
+        diagnostics,
+        Some("kiro_thinking_guard_review_failed"),
+        &text,
+        StatusCode::OK,
+    )
+    .await;
     anthropic_response(context.request.payload, &text)
 }
 
@@ -524,6 +546,7 @@ async fn record_guard_response(
     diagnostics: Value,
     error_class: Option<&str>,
     response_text: &str,
+    status: StatusCode,
 ) {
     let request = context.request;
     let mut meta = ProviderUsageMetadata::from_request_parts(
@@ -541,7 +564,10 @@ async fn record_guard_response(
     meta.routing_diagnostics_json = Some(diagnostics.to_string());
     if let Some(error_class) = error_class {
         meta.capture_error_class(error_class);
-        capture_error_message(&mut meta, error_class);
+        capture_error_message(
+            &mut meta,
+            if status.is_success() { error_class } else { response_text },
+        );
     }
     capture_response_body(&mut meta, response_text);
     meta.mark_stream_finish();
@@ -550,6 +576,7 @@ async fn record_guard_response(
         key: context.key,
         endpoint: context.endpoint,
         model: &request.payload.model,
+        status,
         meta: &meta,
     })
     .await;

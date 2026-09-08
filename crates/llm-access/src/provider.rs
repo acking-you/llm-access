@@ -796,6 +796,7 @@ struct KiroThinkingGuardUsageRecord<'a> {
     key: &'a AuthenticatedKey,
     endpoint: &'a str,
     model: &'a str,
+    status: StatusCode,
     meta: &'a ProviderUsageMetadata,
 }
 

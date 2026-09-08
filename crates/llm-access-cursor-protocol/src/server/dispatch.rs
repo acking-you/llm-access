@@ -363,7 +363,12 @@ async fn pump(
         let frame = tokio::select! {
             frame = body.frame() => frame,
             _ = heartbeat.tick() => {
-                if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() { return; }
+                // A transport chunk can end inside an SSE JSON string or
+                // escape. Inserting a comment there corrupts the event. The
+                // speculative prelude is buffered; after committing, emit
+                // heartbeats only between complete upstream frames.
+                if (!committed || decoder.finish().is_ok())
+                    && tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() { return; }
                 continue;
             },
         };

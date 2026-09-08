@@ -224,7 +224,21 @@ impl GrokProvider {
             }
             let normalized = (|| -> anyhow::Result<bool> {
                 let mut changed = crate::openai::request::normalize_request(&mut value)?;
+                let cached_searches = value["tools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|tool| {
+                        matches!(tool["type"].as_str(), Some("web_search" | "web_search_preview"))
+                            && tool["external_web_access"] == false
+                    })
+                    .count();
                 changed |= translate::request::normalize_responses_web_search(&mut value)?;
+                if cached_searches != 0
+                    && let Some(monitor) = &ctx.monitor
+                {
+                    monitor.web_search_adapted(&ctx.req_id, cached_searches);
+                }
                 changed |= translate::request::normalize_responses_tool_choice(&mut value)?;
                 changed |= translate::request::normalize_responses_function_schemas(&mut value)?;
                 let requested_effort = value.pointer("/reasoning/effort").cloned();

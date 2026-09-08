@@ -67,7 +67,6 @@ use super::{
         select_codex_route_with_account_permit, CodexRouteSelectionContext,
         CodexRouteSelectionDiagnostics,
     },
-    structured_review::review_failure_status,
     usage_meta::{capture_codex_account_installation_id, merge_routing_diagnostics_json},
     CodexAccountCooldowns, CodexAffinityRuntimeConfig, CodexAuthSnapshot, CodexSessionAffinity,
     LimitPermit, ProviderDispatchDeps, ProviderState, ProviderUsageMetadata, RequestLimiter,
@@ -1130,9 +1129,7 @@ async fn relay_websocket(
                     )
                     .await
                     {
-                        let _ = downstream
-                            .send(local_error_message(&rejection.message, rejection.error_type))
-                            .await;
+                        let _ = downstream.send(rejection.into_message()).await;
                         let _ = downstream.send(DownstreamMessage::Close(None)).await;
                         return;
                     }
@@ -1557,12 +1554,7 @@ async fn relay_websocket(
                             )
                             .await
                             {
-                                let _ = send_local_error(
-                                    &mut downstream_tx,
-                                    &rejection.message,
-                                    rejection.error_type,
-                                )
-                                .await;
+                                let _ = downstream_tx.send(rejection.into_message()).await;
                                 let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
                                 break;
                             }
@@ -1920,9 +1912,37 @@ fn capture_websocket_review_diagnostics(
     }
 }
 
-struct WebsocketReviewDenied {
-    message: String,
-    error_type: &'static str,
+enum WebsocketReviewDenied {
+    Local { message: String, error_type: &'static str },
+    ReviewError(Box<super::structured_review::ReviewErrorResponse>),
+}
+
+impl WebsocketReviewDenied {
+    fn into_message(self) -> DownstreamMessage {
+        match self {
+            Self::Local {
+                message,
+                error_type,
+            } => local_error_message(&message, error_type),
+            Self::ReviewError(response) => {
+                // The HTTP upgrade has completed: carry the terminal HTTP
+                // status and retry hint in a Responses websocket error event.
+                let body = serde_json::from_slice::<Value>(&response.body).ok();
+                let error = body.as_ref().and_then(|body| body.get("error")).cloned()
+                    .unwrap_or_else(|| json!({"type":"rate_limit_error", "message":String::from_utf8_lossy(&response.body)}));
+                let mut event =
+                    json!({"type":"error", "status":response.status.as_u16(), "error":error});
+                if let Some(value) = response
+                    .headers
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    event["headers"] = json!({"retry-after":value});
+                }
+                DownstreamMessage::Text(event.to_string().into())
+            },
+        }
+    }
 }
 
 async fn record_websocket_review_rejection(
@@ -1989,29 +2009,37 @@ async fn enforce_websocket_content_review(
                 true,
             )
             .await;
-            Some(WebsocketReviewDenied {
+            Some(WebsocketReviewDenied::Local {
                 message,
                 error_type: "content_policy_violation",
             })
         },
         CodexContentGate::ReviewFailed {
             review_id,
-            kind,
-            message,
+            failure,
             diagnostics,
         } => {
             capture_websocket_review_diagnostics(meta, Some(diagnostics));
+            if let Some(response) = &failure.terminal_response {
+                super::usage_meta::capture_response_body(
+                    meta,
+                    &String::from_utf8_lossy(&response.body),
+                );
+            }
             record_websocket_review_rejection(
                 control_store,
                 input,
                 meta,
-                review_failure_status(kind),
-                kind,
-                &message,
+                failure.status(),
+                failure.kind,
+                &failure.message,
                 false,
             )
             .await;
-            Some(WebsocketReviewDenied {
+            if let Some(response) = failure.terminal_response {
+                return Some(WebsocketReviewDenied::ReviewError(response));
+            }
+            Some(WebsocketReviewDenied::Local {
                 message: format!(
                     "Content review is temporarily unavailable. Review id: {review_id}."
                 ),

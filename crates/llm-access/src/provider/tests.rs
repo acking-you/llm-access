@@ -51,6 +51,7 @@ const SAMPLE_PNG_BASE64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
 
 mod codex_alignment;
+mod review_rate_limit;
 
 const SAMPLE_PNG_BYTES: &[u8] = &[
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0,
@@ -1133,6 +1134,7 @@ struct RecordingControlStore {
     anthropic_channel_errors: Mutex<Vec<(String, String)>>,
     moderation_fallback_enabled: AtomicBool,
     codex_account_rpm_exempt: AtomicBool,
+    kiro_thinking_guard_enabled: AtomicBool,
 }
 
 #[async_trait]
@@ -1160,7 +1162,7 @@ impl ControlStore for RecordingControlStore {
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: secret == "codex-logging-secret",
             codex_account_rpm_exempt: self.codex_account_rpm_exempt.load(Ordering::SeqCst),
-            kiro_thinking_guard_enabled: false,
+            kiro_thinking_guard_enabled: self.kiro_thinking_guard_enabled.load(Ordering::SeqCst),
         }))
     }
 

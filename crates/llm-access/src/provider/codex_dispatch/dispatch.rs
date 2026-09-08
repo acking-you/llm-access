@@ -525,8 +525,7 @@ pub async fn dispatch_codex_proxy(
             },
             CodexContentGate::ReviewFailed {
                 review_id,
-                kind,
-                message,
+                failure,
                 diagnostics,
             } => {
                 return reject_codex_content_review_failure(
@@ -538,8 +537,7 @@ pub async fn dispatch_codex_proxy(
                     &mut usage_meta,
                     CodexReviewFailureRejection {
                         review_id: &review_id,
-                        kind,
-                        message: &message,
+                        failure,
                         diagnostics,
                     },
                 )

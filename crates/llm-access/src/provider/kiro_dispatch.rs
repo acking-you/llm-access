@@ -90,11 +90,11 @@ use super::{
     },
     route_selection::{hydrate_kiro_route_for_dispatch, select_kiro_route_with_account_permit},
     stream_guards::{non_stream_kiro_response, stream_kiro_upstream_response},
-    structured_review::{review_failure_status, ReviewSourceIdentity},
+    structured_review::ReviewSourceIdentity,
     usage_meta::{
         capture_client_request_body_json, capture_error_body, capture_error_bytes,
-        capture_error_message, capture_upstream_request_body_json, merge_routing_diagnostics_json,
-        send_upstream_request,
+        capture_error_message, capture_response_body, capture_upstream_request_body_json,
+        merge_routing_diagnostics_json, send_upstream_request,
     },
     util::{clamp_duration_ms, now_millis},
     KiroPeekedStream, KiroPolicyFallbackPlan, KiroPolicyFallbackRequest,
@@ -726,16 +726,18 @@ pub async fn dispatch_kiro_proxy(
         },
         CodexContentGate::ReviewFailed {
             review_id,
-            kind,
-            message,
+            failure,
             diagnostics,
         } => {
-            let status = review_failure_status(kind);
+            let status = failure.status();
             merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
-            let message = format!("moderation review {review_id} failed: {message}");
+            let message = format!("moderation review {review_id} failed: {}", failure.message);
             capture_client_request_body_json(&mut usage_meta, &body);
             capture_error_message(&mut usage_meta, &message);
-            usage_meta.capture_error_class(kind);
+            usage_meta.capture_error_class(failure.kind);
+            if let Some(response) = &failure.terminal_response {
+                capture_response_body(&mut usage_meta, &String::from_utf8_lossy(&response.body));
+            }
             record_kiro_preflight_failure(KiroPreflightFailureRecord {
                 control_store: control_store.as_ref(),
                 key: &key,
@@ -747,7 +749,10 @@ pub async fn dispatch_kiro_proxy(
                 cache_simulator: kiro_cache_simulator.as_ref(),
             })
             .await;
-            return kiro_json_error(status, "api_error", &message);
+            return failure.terminal_response.map_or_else(
+                || kiro_json_error(status, "api_error", &message),
+                |response| response.into_response(),
+            );
         },
     }
     if routes[0].remote_media_resolution_enabled {

@@ -311,7 +311,8 @@ pub fn normalize_responses_function_schemas(body: &mut Value) -> anyhow::Result<
 }
 
 /// Map OpenAI's live text/image search options onto native xAI capabilities.
-/// A cached-only restriction is never silently widened to live network access.
+/// This gateway maps Codex cached search to live search by operator policy.
+/// The caller records that capability change in per-request Usage diagnostics.
 pub fn normalize_responses_web_search(body: &mut Value) -> anyhow::Result<bool> {
     let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else {
         return Ok(false);
@@ -327,10 +328,8 @@ pub fn normalize_responses_web_search(body: &mut Value) -> anyhow::Result<bool> 
         }
         let object = tool.as_object_mut().expect("hosted tool");
         if let Some(access) = object.remove("external_web_access") {
-            if access != true && !access.is_null() {
-                anyhow::bail!(
-                    "Grok web_search does not support cached-only external_web_access=false"
-                );
+            if !access.is_boolean() && !access.is_null() {
+                anyhow::bail!("web_search external_web_access must be a boolean");
             }
             changed = true;
         }
@@ -971,7 +970,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_live_image_search_maps_without_weakening_cached_only_constraints() {
+    fn codex_search_maps_to_grok_live_search_and_preserves_filters() {
         let mut request = serde_json::json!({"tools":[{"type":"web_search","external_web_access":true,"search_content_types":["text","image"],"filters":{"allowed_domains":["example.com"]}}]});
         assert!(super::normalize_responses_web_search(&mut request).unwrap());
         assert_eq!(
@@ -980,6 +979,10 @@ mod tests {
         );
         assert!(!super::normalize_responses_web_search(&mut request).unwrap());
         request["tools"][0]["external_web_access"] = serde_json::json!(false);
+        assert!(super::normalize_responses_web_search(&mut request).unwrap());
+        assert!(request["tools"][0].get("external_web_access").is_none());
+        assert_eq!(request["tools"][0]["filters"]["allowed_domains"][0], "example.com");
+        request["tools"][0]["external_web_access"] = serde_json::json!("false");
         assert!(super::normalize_responses_web_search(&mut request).is_err());
     }
     #[test]

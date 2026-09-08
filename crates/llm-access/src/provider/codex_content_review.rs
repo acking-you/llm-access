@@ -6,9 +6,8 @@ use serde_json::{json, Value};
 
 use super::{
     structured_review::{
-        record_synthetic_review_failure, review_failure_status, run_structured_review,
-        ReviewFailure, ReviewSignals, ReviewSourceIdentity, ReviewTranscript,
-        StructuredReviewPolicy, StructuredReviewRequest,
+        record_synthetic_review_failure, run_structured_review, ReviewFailure, ReviewSignals,
+        ReviewSourceIdentity, ReviewTranscript, StructuredReviewPolicy, StructuredReviewRequest,
     },
     ProviderDispatchDeps, StructuredReviewKind,
 };
@@ -190,7 +189,7 @@ impl StructuredReviewPolicy for CodexContentReviewPolicy {
 pub(super) enum CodexContentGate {
     Allow { diagnostics: Option<Value> },
     Block { review_id: String, diagnostics: Option<Value>, source: ModerationBlockSource },
-    ReviewFailed { review_id: String, kind: &'static str, message: String, diagnostics: Value },
+    ReviewFailed { review_id: String, failure: ReviewFailure, diagnostics: Value },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,8 +283,12 @@ pub(super) async fn apply_codex_content_reviews(
                     Err(error) => {
                         return CodexContentGate::ReviewFailed {
                             review_id,
-                            kind: "review_persistence_failed",
-                            message: error.to_string(),
+                            failure: ReviewFailure {
+                                kind: "review_persistence_failed",
+                                message: error.to_string(),
+                                should_record_synthetic_usage: false,
+                                terminal_response: None,
+                            },
                             diagnostics,
                         };
                     },
@@ -323,7 +326,7 @@ pub(super) async fn apply_codex_content_reviews(
                         StructuredReviewKind::CodexContent,
                         source_key,
                         &config,
-                        review_failure_status(failure.kind),
+                        failure.status(),
                         &failure,
                         deps,
                     )
@@ -349,6 +352,14 @@ pub(super) async fn apply_codex_content_reviews(
                     "codex_upstream_allowed": false
                 }
             });
+            if let Some(response) = &failure.terminal_response {
+                response.annotate_diagnostics(&mut diagnostics["codex_content_review"]);
+                return CodexContentGate::ReviewFailed {
+                    review_id: candidate.review_id.clone(),
+                    failure,
+                    diagnostics,
+                };
+            }
             // A matched keyword is the explicit local policy fallback when the
             // semantic reviewer is unavailable. Keep the request fail-closed,
             // but return the normal policy block instead of a transient 503.
@@ -360,8 +371,12 @@ pub(super) async fn apply_codex_content_reviews(
                         Err(error) => {
                             return CodexContentGate::ReviewFailed {
                                 review_id,
-                                kind: "review_persistence_failed",
-                                message: error.to_string(),
+                                failure: ReviewFailure {
+                                    kind: "review_persistence_failed",
+                                    message: error.to_string(),
+                                    should_record_synthetic_usage: false,
+                                    terminal_response: None,
+                                },
                                 diagnostics,
                             };
                         },
@@ -386,8 +401,7 @@ pub(super) async fn apply_codex_content_reviews(
             }
             CodexContentGate::ReviewFailed {
                 review_id,
-                kind: failure.kind,
-                message: failure.message,
+                failure,
                 diagnostics,
             }
         },
@@ -459,6 +473,7 @@ async fn review_codex_content(
             kind: "runtime_config_unavailable",
             message: err.to_string(),
             should_record_synthetic_usage: false,
+            terminal_response: None,
         })?;
     let category_definitions = deps
         .moderation_gate
@@ -468,11 +483,13 @@ async fn review_codex_content(
             kind: "review_category_lookup_failed",
             message: err.to_string(),
             should_record_synthetic_usage: false,
+            terminal_response: None,
         })?;
     let source_identity = input.source_identity.ok_or_else(|| ReviewFailure {
         kind: "review_source_identity_missing",
         message: "Codex content review requires resolved source session and thread ids".to_string(),
         should_record_synthetic_usage: false,
+        terminal_response: None,
     })?;
     run_structured_review(
         StructuredReviewRequest {
@@ -599,6 +616,7 @@ fn validate_decision(
             kind: "review_invalid_decision",
             message: "Codex content-review rationale is empty or too long".to_string(),
             should_record_synthetic_usage: false,
+            terminal_response: None,
         });
     }
     let risk_matches_outcome = match decision.outcome {
@@ -614,6 +632,7 @@ fn validate_decision(
             kind: "review_invalid_decision",
             message: "Codex content-review outcome and risk level disagree".to_string(),
             should_record_synthetic_usage: false,
+            terminal_response: None,
         });
     }
     Ok(decision)

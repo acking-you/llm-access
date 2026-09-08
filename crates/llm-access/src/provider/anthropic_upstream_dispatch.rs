@@ -44,20 +44,21 @@ use super::{
     kiro_error::kiro_json_error,
     kiro_model::{kiro_affinity_session_id, resolve_kiro_request_session},
     kiro_protocol::normalized_kiro_messages_path,
+    kiro_usage::record_kiro_selection_failure,
     limiter::{kiro_key_limit_response, try_acquire_key_permit},
     moderation_fallback::{
         dispatch_moderation_fallback, is_moderation_fallback_hop, ModerationFallbackConfig,
         ModerationFallbackInput, ModerationFallbackResponseAdapter,
     },
-    structured_review::{review_failure_status, ReviewSourceIdentity},
+    structured_review::ReviewSourceIdentity,
     usage_meta::{
         capture_client_request_body_json, capture_error_bytes, capture_error_message,
-        capture_upstream_request_body_json, captured_body_json, merge_routing_diagnostics_json,
-        send_upstream_request,
+        capture_response_body, capture_upstream_request_body_json, captured_body_json,
+        merge_routing_diagnostics_json, send_upstream_request,
     },
     util::{clamp_duration_ms, clamp_u64_to_i64, now_millis},
-    LimitPermit, ProviderDispatchDeps, ProviderUsageMetadata, RpmLimitRejection,
-    MAX_PROVIDER_PROXY_BODY_BYTES,
+    KiroSelectionFailureRecord, LimitPermit, ProviderDispatchDeps, ProviderUsageMetadata,
+    RpmLimitRejection, MAX_PROVIDER_PROXY_BODY_BYTES,
 };
 use crate::moderation::{
     moderation_blocked_message, moderation_text_for_kiro, screen_key_moderation, ModerationRequest,
@@ -885,17 +886,32 @@ async fn enforce_direct_anthropic_moderation(
         },
         CodexContentGate::ReviewFailed {
             review_id,
-            kind,
-            message,
+            failure,
             diagnostics,
         } => {
-            let status = review_failure_status(kind);
+            let status = failure.status();
             merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
-            let message = format!("moderation review {review_id} failed: {message}");
-            DirectAnthropicModerationOutcome::Handled(kiro_json_error(
+            let message = format!("moderation review {review_id} failed: {}", failure.message);
+            usage_meta.capture_error_class(failure.kind);
+            capture_error_message(&mut usage_meta, &message);
+            if let Some(response) = &failure.terminal_response {
+                capture_response_body(&mut usage_meta, &String::from_utf8_lossy(&response.body));
+            }
+            if let Err(error) = record_kiro_selection_failure(KiroSelectionFailureRecord {
+                control_store: deps.control_store.as_ref(),
+                key: input.key,
+                endpoint: input.endpoint,
+                model: Some(input.model),
                 status,
-                "api_error",
-                &message,
+                meta: &usage_meta,
+            })
+            .await
+            {
+                tracing::warn!(%error, "failed to record direct Anthropic review rejection");
+            }
+            DirectAnthropicModerationOutcome::Handled(failure.terminal_response.map_or_else(
+                || kiro_json_error(status, "api_error", &message),
+                |response| response.into_response(),
             ))
         },
     }

@@ -501,8 +501,7 @@ pub(super) async fn record_codex_local_rejection_usage(
 
 pub(super) struct CodexReviewFailureRejection<'a> {
     pub(super) review_id: &'a str,
-    pub(super) kind: &'a str,
-    pub(super) message: &'a str,
+    pub(super) failure: super::super::structured_review::ReviewFailure,
     pub(super) diagnostics: Value,
 }
 
@@ -517,21 +516,23 @@ pub(super) async fn reject_codex_content_review_failure(
 ) -> Response {
     tracing::warn!(
         review_id = failure.review_id,
-        failure_kind = failure.kind,
-        error = failure.message,
+        failure_kind = failure.failure.kind,
+        error = failure.failure.message,
         diagnostics = %failure.diagnostics,
         "Codex content review failed closed"
     );
     let public_message =
         format!("Content review is temporarily unavailable. Review id: {}.", failure.review_id);
+    let status = failure.failure.status();
     meta.routing_diagnostics_json = Some(failure.diagnostics.to_string());
     capture_client_request_body_json(meta, body);
-    capture_error_message(meta, failure.message);
-    meta.capture_error_class(failure.kind);
-    capture_error_body(
-        meta,
-        &codex_surface_error_body(endpoint, StatusCode::SERVICE_UNAVAILABLE, &public_message),
-    );
+    capture_error_message(meta, &failure.failure.message);
+    meta.capture_error_class(failure.failure.kind);
+    if let Some(response) = &failure.failure.terminal_response {
+        capture_response_body(meta, &String::from_utf8_lossy(&response.body));
+    } else {
+        capture_error_body(meta, &codex_surface_error_body(endpoint, status, &public_message));
+    }
     record_codex_preflight_failure(CodexPreflightFailureRecord {
         control_store,
         key,
@@ -540,11 +541,14 @@ pub(super) async fn reject_codex_content_review_failure(
             .client_visible_model
             .clone()
             .or_else(|| prepared.model.clone()),
-        status: StatusCode::SERVICE_UNAVAILABLE,
+        status,
         meta,
     })
     .await;
-    codex_surface_error_response(endpoint, StatusCode::SERVICE_UNAVAILABLE, &public_message)
+    failure.failure.terminal_response.map_or_else(
+        || codex_surface_error_response(endpoint, status, &public_message),
+        |response| response.into_response(),
+    )
 }
 
 pub(super) fn capture_codex_selection_diagnostics(

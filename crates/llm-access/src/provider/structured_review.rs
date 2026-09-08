@@ -27,8 +27,9 @@
 use std::sync::{atomic::AtomicBool, Arc};
 
 use axum::{
-    body::{to_bytes, Body},
-    http::{header, Method, Request, StatusCode},
+    body::{to_bytes, Body, Bytes},
+    http::{header, HeaderMap, Method, Request, StatusCode},
+    response::Response,
 };
 use llm_access_core::{
     provider::{ProtocolFamily, ProviderType},
@@ -167,6 +168,74 @@ pub(super) struct ReviewFailure {
     pub kind: &'static str,
     pub message: String,
     pub should_record_synthetic_usage: bool,
+    pub terminal_response: Option<Box<ReviewErrorResponse>>,
+}
+
+/// The nested dispatcher has already exhausted its eligible accounts. Preserve
+/// this admission error across the policy boundary instead of treating it as a
+/// moderation decision or starting another fallback from the source request.
+#[derive(Debug)]
+pub(super) struct ReviewErrorResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+impl ReviewErrorResponse {
+    async fn from_response(response: Response, deadline: tokio::time::Instant) -> Self {
+        let status = response.status();
+        let mut headers: HeaderMap = response
+            .headers()
+            .iter()
+            .filter(|(name, _)| *name == header::CONTENT_TYPE || *name == header::RETRY_AFTER)
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        let body = match tokio::time::timeout_at(
+            deadline,
+            to_bytes(response.into_body(), MAX_REVIEW_RESPONSE_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(body)) => body,
+            _ => {
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    header::HeaderValue::from_static("application/json"),
+                );
+                Bytes::from_static(br#"{"error":{"type":"rate_limit_error","code":"review_rate_limit_exceeded","message":"Review routing returned HTTP 429; response body unavailable."}}"#)
+            },
+        };
+        Self {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    pub(super) fn into_response(self) -> Response {
+        let mut response = Response::new(Body::from(self.body));
+        *response.status_mut() = self.status;
+        *response.headers_mut() = self.headers;
+        response
+    }
+
+    pub(super) fn annotate_diagnostics(&self, review: &mut Value) {
+        review["review_http_status"] = json!(self.status.as_u16());
+        review["review_action"] = json!("return_error");
+        review["review_fallback"] = json!(false);
+        if let Some(value) = self
+            .headers
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+        {
+            review["review_retry_after"] = json!(value);
+        }
+    }
+}
+
+enum StructuredReviewResponse {
+    RateLimited(Response),
+    Completed(StatusCode, Bytes),
 }
 
 /// Policy-owned half of structured review.
@@ -199,6 +268,12 @@ pub(super) trait StructuredReviewPolicy {
 }
 
 impl ReviewFailure {
+    pub(super) fn status(&self) -> StatusCode {
+        self.terminal_response
+            .as_ref()
+            .map_or_else(|| review_failure_status(self.kind), |response| response.status)
+    }
+
     fn with_usage_state(
         kind: &'static str,
         message: impl Into<String>,
@@ -208,6 +283,7 @@ impl ReviewFailure {
             kind,
             message: message.into(),
             should_record_synthetic_usage: !context.usage_recorded(),
+            terminal_response: None,
         }
     }
 }
@@ -305,7 +381,8 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
         usage_recorded: Arc::new(AtomicBool::new(false)),
     };
     let timeout = std::time::Duration::from_millis(config.kiro_thinking_guard_timeout_ms);
-    let response = tokio::time::timeout(timeout, async {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let response = tokio::time::timeout_at(deadline, async {
         let mut attempt = 0_u8;
         loop {
             let mut request = Request::builder()
@@ -322,6 +399,7 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
                     kind: "review_request_build_failed",
                     message: err.to_string(),
                     should_record_synthetic_usage: !review_context.usage_recorded(),
+                    terminal_response: None,
                 })?;
             request.extensions_mut().insert(review_context.clone());
 
@@ -332,6 +410,12 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
             let response =
                 Box::pin(dispatch_codex_proxy(review_key.clone(), request, deps.clone())).await;
             let status = response.status();
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                // Inner Codex routing owns account retries. A final 429 must
+                // terminate both the reviewer and the original request, even
+                // when reading its body fails; never replay the whole pool.
+                return Ok(StructuredReviewResponse::RateLimited(response));
+            }
             let bytes = match to_bytes(response.into_body(), MAX_REVIEW_RESPONSE_BYTES).await {
                 Ok(bytes) => bytes,
                 Err(_err) if attempt == 0 => {
@@ -352,7 +436,7 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
                 tokio::time::sleep(STRUCTURED_REVIEW_RETRY_DELAY).await;
                 continue;
             }
-            break Ok::<_, ReviewFailure>((status, bytes));
+            break Ok::<_, ReviewFailure>(StructuredReviewResponse::Completed(status, bytes));
         }
     })
     .await
@@ -364,6 +448,24 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
         )
     })
     .and_then(|result| result);
+    let response = match response {
+        Ok(StructuredReviewResponse::RateLimited(response)) => {
+            let response = ReviewErrorResponse::from_response(response, deadline).await;
+            let mut failure = ReviewFailure::with_usage_state(
+                "review_non_success_status",
+                format!(
+                    "Codex review returned HTTP {}: {}",
+                    response.status,
+                    super::errors::summarize_error_bytes(&response.body)
+                ),
+                &review_context,
+            );
+            failure.terminal_response = Some(Box::new(response));
+            Err(failure)
+        },
+        Ok(StructuredReviewResponse::Completed(status, bytes)) => Ok((status, bytes)),
+        Err(failure) => Err(failure),
+    };
     let response = match response {
         Ok(response) => response,
         Err(failure) => {
@@ -592,6 +694,7 @@ async fn resolve_review_key(
             kind: "review_key_not_configured",
             message: "dedicated Codex review key is not configured".to_string(),
             should_record_synthetic_usage: true,
+            terminal_response: None,
         })?;
     let admin_key = deps
         .admin_key_store
@@ -601,11 +704,13 @@ async fn resolve_review_key(
             kind: "review_key_lookup_failed",
             message: err.to_string(),
             should_record_synthetic_usage: true,
+            terminal_response: None,
         })?
         .ok_or_else(|| ReviewFailure {
             kind: "review_key_not_found",
             message: format!("dedicated Codex review key `{key_id}` does not exist"),
             should_record_synthetic_usage: true,
+            terminal_response: None,
         })?;
     validate_review_key(&admin_key)?;
     deps.control_store
@@ -615,11 +720,13 @@ async fn resolve_review_key(
             kind: "review_key_authentication_failed",
             message: err.to_string(),
             should_record_synthetic_usage: true,
+            terminal_response: None,
         })?
         .ok_or_else(|| ReviewFailure {
             kind: "review_key_authentication_failed",
             message: "dedicated Codex review key could not be authenticated".to_string(),
             should_record_synthetic_usage: true,
+            terminal_response: None,
         })
 }
 
@@ -634,6 +741,7 @@ fn validate_review_key(key: &AdminKey) -> Result<(), ReviewFailure> {
             kind: "review_key_invalid",
             message: "dedicated review key must be an active Codex key with a secret".to_string(),
             should_record_synthetic_usage: true,
+            terminal_response: None,
         })
     }
 }
@@ -955,7 +1063,7 @@ fn append_text(out: &mut String, text: &str) {
     out.push_str(text);
 }
 
-pub(super) fn review_failure_status(kind: &str) -> StatusCode {
+fn review_failure_status(kind: &str) -> StatusCode {
     if kind == "review_timeout" {
         StatusCode::GATEWAY_TIMEOUT
     } else {
@@ -1019,6 +1127,52 @@ pub(super) async fn record_synthetic_review_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn terminal_review_response_preserves_body_and_only_public_retry_headers() {
+        let body = r#"{"error":{"code":"session_roots_full","message":"no eligible capacity"}}"#;
+        let response = Response::builder()
+            .status(429)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::RETRY_AFTER, "123")
+            .header(header::SET_COOKIE, "private=value")
+            .body(Body::from(body))
+            .expect("valid terminal review response fixture");
+        let response = ReviewErrorResponse::from_response(
+            response,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "123");
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(
+            to_bytes(response.into_body(), 1024)
+                .await
+                .expect("valid terminal review response fixture"),
+            body
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_review_429_body_keeps_terminal_status() {
+        let body =
+            Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+        let response = Response::builder()
+            .status(429)
+            .header(header::RETRY_AFTER, "5")
+            .body(body)
+            .expect("valid terminal review response fixture");
+        let response =
+            ReviewErrorResponse::from_response(response, tokio::time::Instant::now()).await;
+        assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers[header::RETRY_AFTER], "5");
+        assert!(serde_json::from_slice::<Value>(&response.body)
+            .expect("valid terminal review response fixture")
+            .get("error")
+            .is_some());
+    }
 
     #[test]
     fn codex_transcript_excludes_trusted_and_opaque_content() {

@@ -110,6 +110,8 @@ interface ReviewPresentation {
   latencyMs: number | undefined;
   failureKind: string;
   failureMessage: string;
+  httpStatus: number | undefined;
+  retryAfter: string;
   promptCacheKey: string;
   cachedInputTokens: number;
   inputTokens: number;
@@ -579,6 +581,8 @@ function reviewPresentation(row: JsonObject, diagnostics: JsonObject): ReviewPre
     latencyMs: typeof data.review_latency_ms === "number" ? data.review_latency_ms : undefined,
     failureKind,
     failureMessage,
+    httpStatus: typeof data.review_http_status === "number" ? data.review_http_status : undefined,
+    retryAfter: text(data.review_retry_after, ""),
     promptCacheKey: text(data.review_prompt_cache_key, text(diagnostics.review_prompt_cache_key, request.cacheKey)),
     cachedInputTokens: numberValue(row.input_cached_tokens),
     inputTokens: numberValue(row.input_uncached_tokens) + numberValue(row.input_cached_tokens),
@@ -602,6 +606,7 @@ function reviewActionLabel(action: string): string {
     case "block": return "拦截请求并记录会话封禁";
     case "respond_public_identity": return "返回请求模型的公开身份";
     case "refuse_hidden_prompt": return "拒绝泄露隐藏提示词";
+    case "return_error": return "返回审核错误，停止 fallback";
     default: return action || "—";
   }
 }
@@ -1270,7 +1275,7 @@ function ReviewDetail(props: { review: ReviewPresentation }) {
         <span className="done"><i>1</i><b>关键词召回</b><small>{review.keywords.length > 0 ? review.keywords.join("、") : "已由策略召回"}</small></span>
         <span className={review.attempted ? "done" : "pending"}><i>2</i><b>模型审核</b><small>{review.model || "等待 Review 模型"}</small></span>
         <span className={review.completed ? "done" : review.failureKind ? "failed" : "pending"}><i>3</i><b>结构化结论</b><small>{review.failureKind || reviewOutcomeLabel(review.outcome)}</small></span>
-        <span className={review.action === "block" || review.action === "refuse_hidden_prompt" ? "failed" : review.action ? "done" : "pending"}><i>4</i><b>执行动作</b><small>{reviewActionLabel(review.action)}</small></span>
+        <span className={review.action === "block" || review.action === "refuse_hidden_prompt" || review.action === "return_error" ? "failed" : review.action ? "done" : "pending"}><i>4</i><b>执行动作</b><small>{reviewActionLabel(review.action)}</small></span>
       </div>
 
       <KeyValueGrid items={[
@@ -1293,6 +1298,10 @@ function ReviewDetail(props: { review: ReviewPresentation }) {
           { label: "审核期间策略变更", value: review.policyChanged ? "是（旧结论未执行）" : "否", tone: review.policyChanged ? "warning" as Tone : "neutral" as Tone },
         ] : []),
         { label: "执行动作", value: reviewActionLabel(review.action), tone: decisionTone },
+        ...(review.httpStatus === undefined ? [] : [
+          { label: "审核 HTTP 状态", value: String(review.httpStatus), tone: "warning" as Tone },
+          { label: "Retry-After", value: review.retryAfter || "—" },
+        ]),
         { label: "审核耗时", value: review.latencyMs === undefined ? "—" : formatDuration(review.latencyMs) },
         { label: "上游请求", value: review.upstreamAllowed === undefined ? "—" : review.upstreamAllowed ? "已放行" : "未放行", tone: review.upstreamAllowed === undefined ? "neutral" : review.upstreamAllowed ? "success" : "warning" },
         { label: "合成响应", value: review.syntheticResponse ? "是" : "否", tone: review.syntheticResponse ? "info" : "neutral" },
@@ -1440,6 +1449,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
   const headerTimeouts = timeouts.filter((timeout) => timeout.reason === "upstream_headers_timeout");
   const latestHeaderTimeout = headerTimeouts[headerTimeouts.length - 1];
   const review = reviewPresentation(detail, diagnostics);
+  const webSearch = asObject(asObject(diagnostics.responses_adaptation).web_search);
   const runtime = kiroRuntimePresentation(detail);
   const fallback = moderationFallback(detail);
   return (
@@ -1481,6 +1491,17 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       </DetailSection>
 
       {review ? <ReviewDetail review={review} /> : null}
+
+      {webSearch.requested === "cached" && webSearch.effective === "live" ? (
+        <DetailSection title="Grok 搜索模式转换">
+          <p>客户端请求缓存搜索；根据网关配置，已转换为 Grok 实时搜索。</p>
+          <KeyValueGrid items={[
+            { label: "请求模式", value: "缓存搜索（external_web_access=false）" },
+            { label: "实际模式", value: "实时搜索", tone: "warning" },
+            { label: "转换工具数", value: String(numberValue(webSearch.tool_count)) },
+          ]} />
+        </DetailSection>
+      ) : null}
 
       {timeouts.length > 0 ? <KiroTimeoutDetail timeouts={timeouts} /> : null}
 

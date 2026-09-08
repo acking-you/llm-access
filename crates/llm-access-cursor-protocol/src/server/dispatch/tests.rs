@@ -246,6 +246,58 @@ fn context(
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn heartbeats_never_split_sse_strings_or_escapes_after_commit() {
+    for newline in ["\n", "\r\n", "\r"] {
+        for escape_split in [false, true] {
+            let first = event(json!({"type":"response.output_text.delta","delta":"committed"}));
+            let payload = json!({"type":"response.output_text.delta","delta":format!("{}\\tail\"end", "x".repeat(32 * 1024))});
+            let wire = format!(
+                "event: response.output_text.delta{newline}data: {payload}{newline}{newline}"
+            );
+            let split = if escape_split { wire.find("\\\\tail").unwrap() + 1 } else { 24576 };
+            let (tx, mut rx) = mpsc::channel(1);
+            let upstream = Body::from_stream(futures_util::stream::unfold(
+                (
+                    vec![
+                        first,
+                        Bytes::copy_from_slice(&wire.as_bytes()[..split]),
+                        Bytes::copy_from_slice(&wire.as_bytes()[split..]),
+                    ]
+                    .into_iter(),
+                    0,
+                ),
+                |(mut chunks, index)| async move {
+                    if index == 2 {
+                        tokio::time::sleep(HEARTBEAT * 2).await;
+                    }
+                    chunks
+                        .next()
+                        .map(|chunk| (Ok::<_, std::io::Error>(chunk), (chunks, index + 1)))
+                },
+            ));
+            let (managed, _) = both();
+            let (monitor, _) = MonitorHandle::with_completion_channel();
+            let state = Dispatch {
+                fallback: None,
+                model: "grok-4.6".into(),
+                context: context(managed, "grok", monitor),
+                request: request(true),
+            };
+            let pump_task = tokio::spawn(async move { pump(&tx, upstream, state).await });
+            let mut decoder = SseDecoder::default();
+            let mut events = Vec::new();
+            while let Some(chunk) = rx.recv().await {
+                events.extend(decoder.push(&chunk.unwrap()).unwrap());
+            }
+            pump_task.await.unwrap();
+            decoder.finish().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(serde_json::from_str::<Value>(&events[1].data).unwrap(), payload);
+        }
+    }
+}
+
 #[tokio::test]
 async fn http_rejections_switch_both_directions_and_preserve_payload_trace_and_leases() {
     for (first, second) in [("cursor", "grok"), ("grok", "cursor")] {

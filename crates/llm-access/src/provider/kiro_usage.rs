@@ -484,7 +484,7 @@ pub async fn record_kiro_thinking_guard_usage(record: KiroThinkingGuardUsageReco
             None,
             record.endpoint,
             Some(record.model.to_string()),
-            StatusCode::OK,
+            record.status,
             record.meta,
         )
     };
