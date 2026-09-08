@@ -378,70 +378,80 @@ fn codex_error_code_from_value(value: &Value) -> Option<String> {
         .ok()
         .and_then(|nested| codex_error_code_from_value(&nested))
 }
-pub fn retry_codex_without_encrypted_reasoning(
+pub fn retry_codex_with_recovered_reasoning(
     prepared: &PreparedGatewayRequest,
+    status: StatusCode,
+    error: &Bytes,
 ) -> Option<PreparedGatewayRequest> {
     let mut value = serde_json::from_slice::<Value>(&prepared.request_body).ok()?;
     let root = value.as_object_mut()?;
-    if !strip_codex_encrypted_reasoning_items(root) {
+    let encrypted_invalid = is_codex_invalid_encrypted_content_response(status, error);
+    let missing_id = if status == StatusCode::NOT_FOUND {
+        let error: Value = serde_json::from_slice(error).ok()?;
+        let message = error
+            .get("error")
+            .unwrap_or(&error)
+            .get("message")?
+            .as_str()?;
+        message
+            .strip_prefix("Item with id '")
+            .and_then(|rest| rest.split_once("' not found."))
+            .filter(|(_, rest)| {
+                rest.contains("Items are not persisted when `store` is set to false")
+            })
+            .map(|(id, _)| id.to_owned())
+    } else {
+        None
+    };
+    let items = root.get_mut("input")?.as_array_mut()?;
+    // A 404 only authorizes rebuilding reasoning when the missing reference
+    // actually identifies a reasoning item in this request. Never erase a
+    // message, tool call/result, or an opaque compaction checkpoint.
+    if !encrypted_invalid
+        && !missing_id.as_ref().is_some_and(|id| {
+            items
+                .iter()
+                .any(|item| item["type"] == "reasoning" && item["id"] == *id)
+        })
+    {
+        return None;
+    }
+    let mut changed = false;
+    let mut rebuilt = Vec::with_capacity(items.len());
+    for item in std::mem::take(items) {
+        let encrypted = item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|content| !content.is_empty());
+        let unavailable = item["type"] == "reasoning"
+            && ((encrypted_invalid && encrypted)
+                || (missing_id.is_some()
+                    && (!encrypted || missing_id.as_ref().is_some_and(|id| item["id"] == *id))));
+        if !unavailable {
+            rebuilt.push(item);
+            continue;
+        }
+        changed = true;
+        let content: Vec<Value> = ["summary", "content"]
+            .into_iter()
+            .flat_map(|field| item[field].as_array().into_iter().flatten())
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .filter(|text| !text.is_empty())
+            .map(|text| serde_json::json!({"type":"output_text", "text":text}))
+            .collect();
+        if !content.is_empty() {
+            rebuilt
+                .push(serde_json::json!({"type":"message", "role":"assistant", "content":content}));
+        }
+    }
+    *items = rebuilt;
+    if !changed || items.is_empty() {
         return None;
     }
     let request_body = Bytes::from(serde_json::to_vec(&value).ok()?);
     let mut retry = prepared.clone();
     retry.request_body = request_body;
     Some(retry)
-}
-fn strip_codex_encrypted_reasoning_items(root: &mut serde_json::Map<String, Value>) -> bool {
-    let Some(input) = root.get_mut("input") else {
-        return false;
-    };
-    let mut remove_input = false;
-    let changed = match input {
-        Value::Array(items) => {
-            let mut changed = false;
-            let mut filtered = Vec::with_capacity(items.len());
-            for mut item in std::mem::take(items) {
-                let keep = sanitize_codex_encrypted_reasoning_item(&mut item, &mut changed);
-                if keep {
-                    filtered.push(item);
-                }
-            }
-            if changed {
-                if filtered.is_empty() {
-                    remove_input = true;
-                } else {
-                    *items = filtered;
-                }
-            }
-            changed
-        },
-        Value::Object(_) => {
-            let mut changed = false;
-            let keep = sanitize_codex_encrypted_reasoning_item(input, &mut changed);
-            if changed && !keep {
-                remove_input = true;
-            }
-            changed
-        },
-        _ => false,
-    };
-    if remove_input {
-        root.remove("input");
-    }
-    changed
-}
-fn sanitize_codex_encrypted_reasoning_item(item: &mut Value, changed: &mut bool) -> bool {
-    let Some(obj) = item.as_object_mut() else {
-        return true;
-    };
-    if obj.get("type").and_then(Value::as_str) != Some("reasoning") {
-        return true;
-    }
-    if obj.remove("encrypted_content").is_none() {
-        return true;
-    }
-    *changed = true;
-    obj.len() > 1
 }
 pub fn add_codex_upstream_headers(
     mut upstream: reqwest::RequestBuilder,
@@ -532,6 +542,67 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn reasoning_recovery_is_scoped_to_confirmed_reasoning_errors() {
+        let body = json!({"model":"gpt-6-astra", "input":[
+            {"role":"user","content":"continue"},
+            {"type":"reasoning","id":"rs_missing","summary":[],"encrypted_content":"sealed"},
+            {"type":"function_call","id":"fc_saved","call_id":"call_saved","name":"read","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_saved","output":"keep this"},
+            {"type":"compaction","encrypted_content":"checkpoint"}
+        ]});
+        let prepared = llm_access_codex::request::prepare_gateway_request_from_bytes(
+            "/v1/responses",
+            "",
+            Method::POST,
+            &HeaderMap::new(),
+            Bytes::from(body.to_string()),
+            1024 * 1024,
+        )
+        .expect("prepare reasoning fixture");
+        let error = |id| {
+            Bytes::from(json!({"error":{"message":format!(
+            "Item with id '{id}' not found. Items are not persisted when `store` is set to false."
+        )}}).to_string())
+        };
+        assert!(retry_codex_with_recovered_reasoning(
+            &prepared,
+            StatusCode::UNAUTHORIZED,
+            &error("rs_missing")
+        )
+        .is_none());
+        assert!(retry_codex_with_recovered_reasoning(
+            &prepared,
+            StatusCode::NOT_FOUND,
+            &error("fc_saved")
+        )
+        .is_none());
+        assert!(retry_codex_with_recovered_reasoning(
+            &prepared,
+            StatusCode::NOT_FOUND,
+            &error("rs_other")
+        )
+        .is_none());
+        let original = prepared.request_body.clone();
+        let fixed = retry_codex_with_recovered_reasoning(
+            &prepared,
+            StatusCode::NOT_FOUND,
+            &error("rs_missing"),
+        )
+        .expect("recover missing reasoning");
+        let fixed: Value = serde_json::from_slice(&fixed.request_body).expect("recovered JSON");
+        let before: Value = serde_json::from_slice(&original).expect("original prepared JSON");
+        let expected: Vec<_> = before["input"]
+            .as_array()
+            .expect("original input")
+            .iter()
+            .filter(|item| item["id"] != "rs_missing")
+            .cloned()
+            .collect();
+        assert_eq!(fixed["input"], json!(expected));
+        assert_eq!(prepared.request_body, original);
+    }
 
     #[test]
     fn upstream_headers_use_server_version_and_lite_profile() {

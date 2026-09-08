@@ -19,6 +19,7 @@
 //! escapes, before emitting custom-tool items/events. Namespace identity never
 //! depends on splitting a client-controlled tool name.
 
+pub(crate) mod recovery;
 mod response;
 mod tools;
 
@@ -47,6 +48,9 @@ pub struct ResponsesCompatibility {
 }
 
 impl ResponsesCompatibility {
+    pub(crate) fn has_custom_tools(&self) -> bool {
+        self.tools.count_kind(ToolKind::Custom) != 0
+    }
     /// Lower request extensions without changing client call identifiers.
     pub fn prepare(body: &mut Value, opaque_policy: OpaqueContextPolicy) -> Result<Self> {
         super::request::normalize_request(body)?;

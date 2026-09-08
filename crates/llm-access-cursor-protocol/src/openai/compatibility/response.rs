@@ -7,7 +7,12 @@ use futures_util::StreamExt;
 use llm_access_support::sse::{SseDecoder, encode_sse};
 use serde_json::{Value, json};
 
-use super::{ResponsesCompatibility, ToolKind, required_string_allow_empty, tools::ToolBinding};
+use super::{
+    ResponsesCompatibility, ToolKind,
+    recovery::{CustomToolRecovery, add_response_usage},
+    required_string_allow_empty,
+    tools::ToolBinding,
+};
 use crate::monitor::MonitorHandle;
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -19,6 +24,17 @@ impl ResponsesCompatibility {
         response: Response,
         monitor: Option<MonitorHandle>,
         request_id: String,
+    ) -> Response {
+        self.restore_response_with_recovery(response, monitor, request_id, None)
+            .await
+    }
+
+    pub(crate) async fn restore_response_with_recovery(
+        self,
+        response: Response,
+        monitor: Option<MonitorHandle>,
+        request_id: String,
+        recovery: Option<Box<dyn CustomToolRecovery>>,
     ) -> Response {
         if !response.status().is_success() {
             return response;
@@ -39,10 +55,13 @@ impl ResponsesCompatibility {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.contains("text/event-stream"));
         if !is_stream {
+            let mut events = ResponseEvents::new(self);
+            events.recovery = recovery;
             let result = async {
                 let bytes = axum::body::to_bytes(body, MAX_BYTES).await?;
                 let mut value: Value = serde_json::from_slice(&bytes)?;
-                self.restore_json(&mut value)?;
+                events.repair_response(&mut value).await?;
+                events.adapter.restore_json(&mut value)?;
                 Ok::<_, anyhow::Error>(serde_json::to_vec(&value)?)
             }
             .await;
@@ -55,8 +74,11 @@ impl ResponsesCompatibility {
                 ),
             };
         }
+        let keep_alive = recovery.is_some();
+        let mut events = ResponseEvents::new(self);
+        events.recovery = recovery;
         let stream = futures_util::stream::unfold(
-            (body.into_data_stream(), SseDecoder::new(MAX_BYTES), ResponseEvents::new(self), false),
+            (body.into_data_stream(), SseDecoder::new(MAX_BYTES), events, false),
             move |(mut body, mut decoder, mut events, finished)| {
                 let monitor = monitor.clone();
                 let request_id = request_id.clone();
@@ -68,28 +90,32 @@ impl ResponsesCompatibility {
                         let next = body.next().await;
                         let mut output = Vec::new();
                         let result = match next {
-                            Some(Ok(bytes)) => decoder.push(&bytes).and_then(|frames| {
-                                for frame in frames {
-                                    if frame.data == "[DONE]" {
-                                        if !events.terminal {
-                                            bail!(
-                                                "Responses stream ended without a terminal \
-                                                 response"
-                                            );
-                                        }
-                                        output.extend_from_slice(&encode_sse(None, "[DONE]"));
-                                    } else {
-                                        let value = serde_json::from_str(&frame.data)?;
-                                        for event in events.event(value)? {
-                                            output.extend_from_slice(&encode_sse(
-                                                event["type"].as_str(),
-                                                &event.to_string(),
-                                            ));
+                            Some(Ok(bytes)) => {
+                                async {
+                                    let frames = decoder.push(&bytes)?;
+                                    for frame in frames {
+                                        if frame.data == "[DONE]" {
+                                            if !events.terminal {
+                                                bail!(
+                                                    "Responses stream ended without a terminal \
+                                                     response"
+                                                );
+                                            }
+                                            output.extend_from_slice(&encode_sse(None, "[DONE]"));
+                                        } else {
+                                            let value = serde_json::from_str(&frame.data)?;
+                                            for event in events.process_event(value).await? {
+                                                output.extend_from_slice(&encode_sse(
+                                                    event["type"].as_str(),
+                                                    &event.to_string(),
+                                                ));
+                                            }
                                         }
                                     }
+                                    Ok(Some(Bytes::from(std::mem::take(&mut output))))
                                 }
-                                Ok(Some(Bytes::from(std::mem::take(&mut output))))
-                            }),
+                                .await
+                            },
                             Some(Err(error)) => Err(error.into()),
                             None => decoder.finish().and_then(|()| {
                                 if !events.terminal {
@@ -128,7 +154,8 @@ impl ResponsesCompatibility {
                 }
             },
         );
-        Response::from_parts(parts, Body::from_stream(stream))
+        let body = Body::from_stream(stream);
+        Response::from_parts(parts, if keep_alive { with_keepalive(body) } else { body })
     }
 
     pub(super) fn restore_json(&self, value: &mut Value) -> Result<()> {
@@ -205,6 +232,22 @@ impl ResponsesCompatibility {
     }
 }
 
+/// Polling a keepalive never drops the in-flight restoration future. Dropping
+/// the downstream body still cancels that future and its correction request.
+fn with_keepalive(body: Body) -> Body {
+    let period = std::time::Duration::from_secs(10);
+    let timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    Body::from_stream(futures_util::stream::unfold(
+        (body.into_data_stream(), timer),
+        |(mut body, mut timer)| async move {
+            tokio::select! {
+                next = body.next() => next.map(|next| (next, (body, timer))),
+                _ = timer.tick() => Some((Ok(Bytes::from_static(b": keepalive\n\n")), (body, timer))),
+            }
+        },
+    ))
+}
+
 fn custom_input(arguments: &str) -> Result<String> {
     let value: Value = serde_json::from_str(arguments)?;
     Ok(required_string_allow_empty(&value, "input")?.to_string())
@@ -216,6 +259,12 @@ pub(super) struct ResponseEvents {
     sequence: u64,
     terminal: bool,
     response_id: Value,
+    recovery: Option<Box<dyn CustomToolRecovery>>,
+    pending_custom: BTreeMap<String, Value>,
+    custom_calls: BTreeMap<String, Value>,
+    custom_arguments: BTreeMap<String, String>,
+    repaired_arguments: BTreeMap<String, String>,
+    visible_messages: Vec<Value>,
 }
 
 impl ResponseEvents {
@@ -226,6 +275,12 @@ impl ResponseEvents {
             sequence: 0,
             terminal: false,
             response_id: Value::Null,
+            recovery: None,
+            pending_custom: BTreeMap::new(),
+            custom_calls: BTreeMap::new(),
+            custom_arguments: BTreeMap::new(),
+            repaired_arguments: BTreeMap::new(),
+            visible_messages: Vec::new(),
         }
     }
 
@@ -234,7 +289,140 @@ impl ResponseEvents {
         self.sequence += 1;
     }
 
-    pub(super) fn event(&mut self, mut event: Value) -> Result<Vec<Value>> {
+    async fn repair_call(&mut self, call: &mut Value) -> Result<()> {
+        if !self
+            .adapter
+            .binding(call)
+            .is_some_and(|binding| binding.kind == ToolKind::Custom)
+        {
+            return Ok(());
+        }
+        let id = call["id"]
+            .as_str()
+            .or_else(|| call["call_id"].as_str())
+            .map(str::to_string);
+        if let Some(arguments) = id.as_ref().and_then(|id| self.repaired_arguments.get(id)) {
+            call["arguments"] = json!(arguments);
+            return Ok(());
+        }
+        // The terminal full arguments are authoritative. Only use the deltas
+        // when a provider omits the complete field entirely.
+        if call.get("arguments").is_none()
+            && let Some(arguments) = id.as_ref().and_then(|id| self.custom_arguments.get(id))
+        {
+            call["arguments"] = json!(arguments);
+        }
+        loop {
+            let result = required_string_allow_empty(call, "arguments").and_then(custom_input);
+            let Err(error) = result else {
+                if let Some(id) = id {
+                    self.repaired_arguments.insert(
+                        id,
+                        call["arguments"]
+                            .as_str()
+                            .expect("validated arguments")
+                            .to_string(),
+                    );
+                }
+                return Ok(());
+            };
+            let Some(recovery) = &mut self.recovery else {
+                return Err(error);
+            };
+            let arguments = recovery
+                .regenerate(call, &self.visible_messages, &error.to_string())
+                .await?;
+            call["arguments"] = json!(&arguments);
+        }
+    }
+
+    async fn repair_response(&mut self, response: &mut Value) -> Result<()> {
+        if let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) {
+            for item in output {
+                self.repair_call(item).await?;
+                if item["type"] == "message" && !self.visible_messages.contains(item) {
+                    self.visible_messages.push(item.clone());
+                }
+            }
+        }
+        if let Some(recovery) = &self.recovery {
+            for usage in recovery.usage() {
+                add_response_usage(&mut response["usage"], usage);
+            }
+        }
+        Ok(())
+    }
+
+    async fn process_event(&mut self, mut event: Value) -> Result<Vec<Value>> {
+        let kind = event["type"].as_str().unwrap_or_default().to_string();
+        if kind == "response.output_item.added"
+            && self
+                .adapter
+                .binding(&event["item"])
+                .is_some_and(|binding| binding.kind == ToolKind::Custom)
+        {
+            let id = super::required_string(&event["item"], "id")?.to_string();
+            self.custom_calls.insert(id.clone(), event["item"].clone());
+            let mut output = self.transform_event(event)?;
+            // Even the initial empty custom item stays internal until its
+            // complete input is valid. No client can execute a rejected call.
+            self.pending_custom.insert(id, output.remove(0));
+            return Ok(Vec::new());
+        }
+        if kind == "response.function_call_arguments.delta" {
+            let id = event["item_id"].as_str().unwrap_or_default();
+            if self.custom_calls.contains_key(id) {
+                let delta = required_string_allow_empty(&event, "delta")?;
+                let arguments = self.custom_arguments.entry(id.to_string()).or_default();
+                if arguments.len().saturating_add(delta.len()) > MAX_BYTES {
+                    bail!("custom-tool arguments exceed size limit");
+                }
+                arguments.push_str(delta);
+            }
+        }
+        let mut ready_id = None;
+        if kind == "response.function_call_arguments.done" {
+            let id = event["item_id"].as_str().unwrap_or_default().to_string();
+            if let Some(mut call) = self.custom_calls.get(&id).cloned() {
+                call.as_object_mut().expect("call").remove("arguments");
+                if let Some(arguments) = event.get("arguments") {
+                    call["arguments"] = arguments.clone();
+                }
+                self.repair_call(&mut call).await?;
+                event["arguments"] = call["arguments"].clone();
+                ready_id = Some(id);
+            }
+        } else if kind == "response.output_item.done" {
+            self.repair_call(&mut event["item"]).await?;
+            if event["item"]["type"] == "message" {
+                self.visible_messages.push(event["item"].clone());
+            }
+            ready_id = event["item"]["id"].as_str().map(str::to_string);
+        }
+        if let Some(response) = event.get_mut("response") {
+            self.repair_response(response).await?;
+        }
+        let mut output = Vec::new();
+        if let Some(added) = ready_id.and_then(|id| self.pending_custom.remove(&id)) {
+            output.push(added);
+        }
+        output.extend(self.transform_event(event)?);
+        for event in &mut output {
+            self.number(event);
+        }
+        Ok(output)
+    }
+
+    #[cfg(test)]
+    pub(super) fn event(&mut self, event: Value) -> Result<Vec<Value>> {
+        let mut output = self.transform_event(event)?;
+        for event in &mut output {
+            self.number(event);
+        }
+        Ok(output)
+    }
+
+    fn transform_event(&mut self, mut event: Value) -> Result<Vec<Value>> {
         let mut output = Vec::new();
         match event["type"].as_str().unwrap_or_default() {
             "response.output_item.added" | "response.output_item.done" => {
@@ -291,9 +479,6 @@ impl ResponseEvents {
                 }
                 output.push(event);
             },
-        }
-        for event in &mut output {
-            self.number(event);
         }
         Ok(output)
     }

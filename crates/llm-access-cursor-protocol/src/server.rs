@@ -73,6 +73,7 @@ mod models;
 pub(crate) mod responses;
 mod session;
 mod telemetry;
+mod tool_recovery;
 
 use http::{
     RequestContextParts, claude_code_headers_from, header_text, read_json_request, redacted_query,

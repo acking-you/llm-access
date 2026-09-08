@@ -20,6 +20,7 @@ jiff = { version = "0.2", default-features = false, features = ["std", "tz-syste
 llm-access-core = { path = "../llm-access-core" }
 llm-access-support = { path = "../llm-access-support" }
 once_cell = "1.20"
+parking_lot = { workspace = true }
 prost = "0.13"
 prost-types = "0.13"
 rand = "0.8"

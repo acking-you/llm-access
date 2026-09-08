@@ -158,19 +158,43 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         // Responses must hold the status until pre-output errors are known.
         hold_http_until_live_open: true,
     });
-    let response = super::dispatch::dispatch(
-        Arc::clone(&provider),
-        route.fallback,
-        normalized_model.clone(),
-        context,
-        super::dispatch::ProviderRequest::Responses {
-            body: normalized,
-            headers,
-        },
-    )
-    .await;
+    let recovery_request = compatibility
+        .has_custom_tools()
+        .then(|| (normalized.clone(), headers.clone()));
+    let request = super::dispatch::ProviderRequest::Responses {
+        body: normalized,
+        headers,
+    };
+    let mut response = if recovery_request.is_some() {
+        super::dispatch::dispatch_with_recovery(
+            Arc::clone(&provider),
+            route.fallback,
+            normalized_model.clone(),
+            context,
+            request,
+        )
+        .await
+    } else {
+        super::dispatch::dispatch(
+            Arc::clone(&provider),
+            route.fallback,
+            normalized_model.clone(),
+            context,
+            request,
+        )
+        .await
+    };
+    let recovery = recovery_request.and_then(|(body, headers)| {
+        response
+            .extensions_mut()
+            .remove::<super::dispatch::RecoveryTarget>()
+            .map(|target| {
+                Box::new(super::tool_recovery::ToolRecovery::new(target, body, headers))
+                    as Box<dyn crate::openai::compatibility::recovery::CustomToolRecovery>
+            })
+    });
     let response = compatibility
-        .restore_response(response, state.monitor.clone(), req_id.clone())
+        .restore_response_with_recovery(response, state.monitor.clone(), req_id.clone(), recovery)
         .await;
     finish_provider_response(
         &log,

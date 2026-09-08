@@ -4831,6 +4831,7 @@ dependencies = [
  "llm-access-core",
  "llm-access-support",
  "once_cell",
+ "parking_lot",
  "prost 0.13.5",
  "prost-types 0.13.5",
  "rand 0.8.8",

@@ -10,12 +10,13 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
 use llm_access_core::usage::{UsageRetryDetails, UsageUpstreamRequest};
 use llm_access_support::sse::SseDecoder;
+use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use crate::provider::ManagedRequestMetadata;
@@ -67,6 +68,7 @@ impl RequestStatus {
 /// Mutable accounting state while a request is active.
 #[derive(Debug, Clone)]
 struct ActiveRequest {
+    tool_recoveries: Vec<CompletedRequest>,
     transport_retry_pending: bool,
     pending_failure: Option<(Option<u16>, String)>,
     transport_attempts: Vec<serde_json::Value>,
@@ -371,6 +373,7 @@ impl MonitorHandle {
         let request_id = request_id.into();
         self.update(|store| {
             store.active.insert(request_id.clone(), ActiveRequest {
+                tool_recoveries: Vec::new(),
                 transport_retry_pending: false,
                 pending_failure: None,
                 transport_attempts: Vec::new(),
@@ -774,11 +777,11 @@ impl MonitorHandle {
         };
         if nonblocking {
             match self.store.try_lock() {
-                Ok(mut store) => {
+                Some(mut store) => {
                     apply(&mut store);
                     true
                 },
-                Err(_) => false,
+                None => false,
             }
         } else {
             self.update(apply);
@@ -866,6 +869,18 @@ impl MonitorHandle {
         );
     }
 
+    /// Fold internal tool correction into the one billable client request.
+    pub(crate) fn tool_recovery_finished(&self, request_id: &str, attempt: CompletedRequest) {
+        self.update_active(request_id, |request| {
+            request.retry.same_account_retry_count += 1;
+            let reason = "invalid_tool_arguments".to_string();
+            if !request.retry.same_account_retry_reasons.contains(&reason) {
+                request.retry.same_account_retry_reasons.push(reason);
+            }
+            request.tool_recoveries.push(attempt);
+        });
+    }
+
     /// Provider adapters may fail before the dispatcher commits any output.
     /// Keep that attempt active until it is either retried or made terminal.
     pub fn provider_attempt_failed(
@@ -942,11 +957,7 @@ impl MonitorHandle {
     /// Finish an active request after downstream cancellation.
     pub fn request_abandoned(&self, request_id: impl AsRef<str>, error: impl Into<String>) {
         let request_id = request_id.as_ref();
-        let is_active = self
-            .store
-            .lock()
-            .map(|store| store.active.contains_key(request_id))
-            .unwrap_or(false);
+        let is_active = self.store.lock().active.contains_key(request_id);
         if is_active {
             self.finish(request_id, RequestStatus::Abandoned, None, None, None, Some(error.into()));
         }
@@ -965,6 +976,9 @@ impl MonitorHandle {
             let Some(mut active) = store.active.remove(request_id) else {
                 return;
             };
+            active.input_tokens = input_tokens.or(active.input_tokens);
+            active.output_tokens = output_tokens.or(active.output_tokens);
+            finish_tool_recoveries(&mut active);
             mark_phase(&mut active, "response_finish");
             let latency = active.started_instant.elapsed();
             let latency_ms = latency.as_millis().min(i64::MAX as u128) as i64;
@@ -1011,11 +1025,11 @@ impl MonitorHandle {
                 latency,
                 streamed_bytes: active.streamed_bytes,
                 stream_chunks: active.stream_chunks,
-                input_tokens: input_tokens.or(active.input_tokens),
+                input_tokens: active.input_tokens,
                 cursor_usage: active.cursor_usage,
                 cache_read_tokens: active.cache_read_tokens,
                 cache_write_tokens: active.cache_write_tokens,
-                output_tokens: output_tokens.or(active.output_tokens),
+                output_tokens: active.output_tokens,
                 quota_failover_count: active.quota_failover_count,
                 retry: active.retry,
                 error: error.or(active.error),
@@ -1030,9 +1044,7 @@ impl MonitorHandle {
     }
 
     fn update(&self, action: impl FnOnce(&mut MonitorStore)) {
-        if let Ok(mut store) = self.store.lock() {
-            action(&mut store);
-        }
+        action(&mut self.store.lock());
     }
 
     fn update_active(&self, request_id: &str, action: impl FnOnce(&mut ActiveRequest)) {
@@ -1041,6 +1053,73 @@ impl MonitorHandle {
                 action(request);
             }
         });
+    }
+}
+
+fn last_provider_usage(details: &Option<serde_json::Value>) -> serde_json::Value {
+    details
+        .as_ref()
+        .and_then(|details| details["samples"].as_array())
+        .and_then(|samples| samples.last())
+        .and_then(|sample| sample.get("usage"))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null)
+}
+
+fn finish_tool_recoveries(active: &mut ActiveRequest) {
+    if active.tool_recoveries.is_empty() {
+        return;
+    }
+    let mut combined_usage = last_provider_usage(&active.provider_usage_details);
+    let mut recovery_details = Vec::new();
+    for attempt in std::mem::take(&mut active.tool_recoveries) {
+        crate::openai::compatibility::recovery::add_response_usage(
+            &mut combined_usage,
+            &last_provider_usage(&attempt.provider_usage_details),
+        );
+        let add = |a: Option<u64>, b: Option<u64>| a.zip(b).and_then(|(a, b)| a.checked_add(b));
+        active.input_tokens = add(active.input_tokens, attempt.input_tokens);
+        active.output_tokens = add(active.output_tokens, attempt.output_tokens);
+        active.cache_read_tokens = add(active.cache_read_tokens, attempt.cache_read_tokens);
+        active.cache_write_tokens = add(active.cache_write_tokens, attempt.cache_write_tokens);
+        if let Some(total) = active.cursor_usage.as_mut() {
+            let extra = attempt.cursor_usage.clone().unwrap_or_default();
+            total.input_tokens = add(total.input_tokens, extra.input_tokens);
+            total.output_tokens = add(total.output_tokens, extra.output_tokens);
+            total.cache_read_tokens = add(total.cache_read_tokens, extra.cache_read_tokens);
+            total.cache_write_tokens = add(total.cache_write_tokens, extra.cache_write_tokens);
+            total.reasoning_tokens = add(total.reasoning_tokens, extra.reasoning_tokens);
+            total.estimated_input_tokens = total
+                .estimated_input_tokens
+                .saturating_add(extra.estimated_input_tokens);
+            total.estimated_output_tokens = total
+                .estimated_output_tokens
+                .saturating_add(extra.estimated_output_tokens);
+        }
+        recovery_details.push(serde_json::json!({
+            "request_id": attempt.request_id, "provider": attempt.provider,
+            "account_name": attempt.account_name, "model": attempt.mapped_model.or(attempt.model),
+            "status_code": attempt.http_status, "error": attempt.error,
+            "input_tokens": attempt.input_tokens, "output_tokens": attempt.output_tokens,
+            "cache_read_tokens": attempt.cache_read_tokens, "cache_write_tokens": attempt.cache_write_tokens,
+            "cursor_usage": attempt.cursor_usage, "provider_usage_body": attempt.provider_usage_details,
+        }));
+    }
+    if !recovery_details.is_empty() {
+        if let Some(samples) = active
+            .provider_usage_details
+            .as_mut()
+            .and_then(|details| details.get_mut("samples"))
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            samples.push(
+                serde_json::json!({"event_type":"tool_recovery.total", "usage":combined_usage}),
+            );
+        }
+        let adaptation = active
+            .responses_adaptation
+            .get_or_insert_with(|| serde_json::json!({}));
+        adaptation["tool_recovery_attempts"] = serde_json::json!(recovery_details);
     }
 }
 

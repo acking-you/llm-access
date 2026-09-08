@@ -243,6 +243,7 @@ async fn invalid_custom_arguments_preserve_preceding_events_in_the_same_chunk() 
     let mut wire = Vec::new();
     for event in [
         json!({"type":"response.created","response":{"id":"r","output":[]}}),
+        json!({"type":"response.output_text.delta","delta":"Visible before validation"}),
         json!({"type":"response.output_item.added","item":call,"output_index":0}),
         json!({"type":"response.output_item.done","item":call,"output_index":0}),
     ] {
@@ -265,7 +266,108 @@ async fn invalid_custom_arguments_preserve_preceding_events_in_the_same_chunk() 
             .iter()
             .map(|event| event["type"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        vec!["response.created", "response.output_item.added", "response.failed"]
+        vec!["response.created", "response.output_text.delta", "response.failed"]
     );
     assert_eq!(events[2]["sequence_number"], 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn correction_keeps_stream_alive_without_restarting_inference() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use axum::{body::Body, response::Response};
+    use futures_util::StreamExt;
+    struct Delayed(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl recovery::CustomToolRecovery for Delayed {
+        async fn regenerate(&mut self, _: &Value, _: &[Value], _: &str) -> anyhow::Result<String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+            Ok(json!({"input":"text(1);"}).to_string())
+        }
+        fn usage(&self) -> &[Value] {
+            &[]
+        }
+    }
+    let mut request = sample();
+    let adapter =
+        ResponsesCompatibility::prepare(&mut request, OpaqueContextPolicy::Reject).unwrap();
+    let call = json!({"type":"function_call","id":"item","call_id":"call","name":request["tools"][1]["name"],"arguments":"{}"});
+    let wire: Vec<u8> = [
+        json!({"type":"response.output_item.added","item":call,"output_index":0}),
+        json!({"type":"response.output_item.done","item":call,"output_index":0}),
+        json!({"type":"response.completed","response":{"id":"resp","output":[call]}}),
+    ]
+    .into_iter()
+    .flat_map(|event| {
+        llm_access_support::sse::encode_sse(event["type"].as_str(), &event.to_string())
+    })
+    .collect();
+    let response = Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from(wire))
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let response = adapter
+        .restore_response_with_recovery(
+            response,
+            None,
+            "request".into(),
+            Some(Box::new(Delayed(calls.clone()))),
+        )
+        .await;
+    let mut stream = response.into_body().into_data_stream();
+    let mut bytes = Vec::new();
+    let mut heartbeats = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.unwrap();
+        if chunk == ": keepalive\n\n" {
+            heartbeats += 1;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    assert_eq!(heartbeats, 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let output = String::from_utf8(bytes).unwrap();
+    assert!(output.contains("response.completed"));
+    assert!(output.contains("text(1);"));
+}
+
+#[tokio::test]
+async fn complete_custom_arguments_are_assembled_from_deltas_without_regeneration() {
+    use axum::{body::Body, response::Response};
+    let mut body = sample();
+    let adapter = ResponsesCompatibility::prepare(&mut body, OpaqueContextPolicy::Reject).unwrap();
+    let call = json!({"type":"function_call","id":"c","call_id":"call_c","name":body["tools"][1]["name"],"arguments":""});
+    let wire: Vec<u8> = [
+        json!({"type":"response.output_item.added","item":call,"output_index":0}),
+        json!({"type":"response.output_text.delta","delta":"while waiting"}),
+        json!({"type":"response.function_call_arguments.delta","item_id":"c","output_index":0,"delta":"{\"input\":"}),
+        json!({"type":"response.function_call_arguments.delta","item_id":"c","output_index":0,"delta":"\"text(1);\"}"}),
+        json!({"type":"response.function_call_arguments.done","item_id":"c","output_index":0}),
+        json!({"type":"response.output_item.done","item":call,"output_index":0}),
+        json!({"type":"response.completed","response":{"id":"r","output":[call]}}),
+    ].into_iter().flat_map(|event| llm_access_support::sse::encode_sse(event["type"].as_str(), &event.to_string())).collect();
+    let response = Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from(wire))
+        .unwrap();
+    let response = adapter.restore_response(response, None, "req".into()).await;
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let events: Vec<Value> = llm_access_support::sse::SseDecoder::default()
+        .push(&bytes)
+        .unwrap()
+        .into_iter()
+        .map(|event| serde_json::from_str(&event.data).unwrap())
+        .collect();
+    for (i, event) in events.iter().enumerate() {
+        assert_eq!(event["sequence_number"], i);
+    }
+    assert_eq!(events[0]["type"], "response.output_text.delta");
+    assert_eq!(events.last().unwrap()["response"]["output"][0]["input"], "text(1);");
 }

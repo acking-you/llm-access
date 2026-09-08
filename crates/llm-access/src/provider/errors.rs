@@ -42,6 +42,7 @@ pub enum SameAccountRetryReason {
     InvalidThinkingSignature,
     PolicyModelFallback,
     CodexServerOverloaded,
+    InvalidReasoningContext,
 }
 
 impl SameAccountRetryReason {
@@ -58,6 +59,7 @@ impl SameAccountRetryReason {
             Self::InvalidThinkingSignature => "invalid_thinking_signature",
             Self::PolicyModelFallback => "policy_model_fallback",
             Self::CodexServerOverloaded => "codex_server_overloaded",
+            Self::InvalidReasoningContext => "invalid_reasoning_context",
         }
     }
 }
@@ -138,6 +140,7 @@ pub fn randomized_same_account_retry_delay(reason: SameAccountRetryReason) -> Du
         // The Codex HTTP path supplies its own exponential delay; this value
         // is only a safe fallback for callers that need a reason-only delay.
         SameAccountRetryReason::CodexServerOverloaded => (200, 200),
+        SameAccountRetryReason::InvalidReasoningContext => (0, 0),
     };
     Duration::from_millis(rand::rng().random_range(min_ms..=max_ms))
 }

@@ -33,8 +33,8 @@ use super::{
         client::provider_client,
         codex_auth::{
             add_codex_upstream_headers, codex_upstream_base_url, compute_codex_upstream_url,
-            is_codex_invalid_encrypted_content_response, load_codex_dispatch_runtime_config,
-            normalized_codex_gateway_path, retry_codex_without_encrypted_reasoning,
+            load_codex_dispatch_runtime_config, normalized_codex_gateway_path,
+            retry_codex_with_recovered_reasoning,
         },
         codex_content_review::{
             apply_codex_content_reviews, CodexContentGate, CodexContentReviewInput,
@@ -663,6 +663,8 @@ pub async fn dispatch_codex_proxy(
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
     let mut same_account_overload_retries = HashSet::new();
+    let mut reasoning_recoveries = 0;
+    let mut recovered_request = prepared.clone();
     let mut required_retry_route = None::<(String, String)>;
     let mut attempt_count = 0_usize;
     let mut last_upstream_rate_limit = None::<CodexClassifiedUpstreamError>;
@@ -846,11 +848,13 @@ pub async fn dispatch_codex_proxy(
                 continue;
             },
         };
-        let prepared =
-            match apply_gpt53_codex_spark_mapping(&prepared, route.map_gpt53_codex_to_spark) {
-                Ok(prepared) => prepared,
-                Err(err) => return (err.status, err.message).into_response(),
-            };
+        let prepared = match apply_gpt53_codex_spark_mapping(
+            &recovered_request,
+            route.map_gpt53_codex_to_spark,
+        ) {
+            Ok(prepared) => prepared,
+            Err(err) => return (err.status, err.message).into_response(),
+        };
         let prepared = match apply_codex_fast_policy(&prepared, route.codex_fast_enabled) {
             Ok(prepared) => prepared,
             Err(err) => return (err.status, err.message).into_response(),
@@ -1338,8 +1342,31 @@ pub async fn dispatch_codex_proxy(
                 );
             },
         };
-        if is_codex_invalid_encrypted_content_response(status, &bytes) {
-            if let Some(retry_prepared) = retry_codex_without_encrypted_reasoning(&prepared) {
+        while reasoning_recoveries < 2 {
+            if let Some(retry_prepared) =
+                retry_codex_with_recovered_reasoning(&response_prepared, status, &bytes)
+            {
+                reasoning_recoveries += 1;
+                // Retain the context correction across later account retries,
+                // before applying any account-specific identity/model mapping.
+                if let Some(recovered) =
+                    retry_codex_with_recovered_reasoning(&recovered_request, status, &bytes)
+                {
+                    recovered_request = recovered;
+                }
+                usage_meta.record_same_account_retry(
+                    SameAccountRetryReason::InvalidReasoningContext,
+                    std::time::Duration::ZERO,
+                );
+                merge_routing_diagnostics_json(
+                    &mut usage_meta,
+                    &json!({"reasoning_recovery": {
+                        "attempts": reasoning_recoveries,
+                        "trigger_status": status.as_u16(),
+                        "mode": "visible_history_replay"
+                    }})
+                    .to_string(),
+                );
                 response = match send_codex_attempt(CodexAttemptContext {
                     client: &client,
                     method: &method,
@@ -1439,7 +1466,7 @@ pub async fn dispatch_codex_proxy(
                             }
                             usage_meta = *retry_usage_meta;
                             key_permit = Some(retry_key_permit);
-                            continue;
+                            continue 'account_loop;
                         },
                         CodexLoopStep::RetrySameAccount {
                             usage_meta: retry_usage_meta,
@@ -1454,7 +1481,7 @@ pub async fn dispatch_codex_proxy(
                             usage_meta = *retry_usage_meta;
                             key_permit = Some(retry_key_permit);
                             tokio::time::sleep(delay).await;
-                            continue;
+                            continue 'account_loop;
                         },
                     }
                 }
@@ -1496,6 +1523,8 @@ pub async fn dispatch_codex_proxy(
                         );
                     },
                 };
+            } else {
+                break;
             }
         }
         let classified_error =

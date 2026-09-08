@@ -279,6 +279,7 @@ async fn heartbeats_never_split_sse_strings_or_escapes_after_commit() {
             let (managed, _) = both();
             let (monitor, _) = MonitorHandle::with_completion_channel();
             let state = Dispatch {
+                recovery_target: None,
                 fallback: None,
                 model: "grok-4.6".into(),
                 context: context(managed, "grok", monitor),
@@ -400,8 +401,18 @@ async fn pre_output_sse_failure_discards_old_lifecycle_and_completes_only_once()
             json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"answer"}})
         };
         let fallback = Stub::provider("grok", sse(vec![event(new_start), event(commit)]), &calls);
-        let response =
-            dispatch(primary, Some(fallback), "grok-4.6".into(), ctx, request(responses)).await;
+        let mut response = dispatch_with_recovery(
+            primary,
+            Some(fallback),
+            "grok-4.6".into(),
+            ctx,
+            request(responses),
+        )
+        .await;
+        let target = response
+            .extensions_mut()
+            .remove::<RecoveryTarget>()
+            .unwrap();
         let response = monitor_response_body(
             response,
             RequestMonitorGuard::new(Some(monitor), "request".into()),
@@ -418,6 +429,12 @@ async fn pre_output_sse_failure_discards_old_lifecycle_and_completes_only_once()
         assert!(completed.error.is_none());
         assert_eq!(completed.transport_attempts.len(), 1);
         assert!(completions.try_recv().is_err());
+        let selection = target.snapshot();
+        assert_eq!(selection.provider.name(), "grok");
+        assert_eq!(selection.model, "grok-4.6");
+        assert_eq!(selection.context.provider, "grok");
+        drop(selection);
+        drop(target);
         assert_eq!(leases.load(Ordering::SeqCst), 0);
     }
 }

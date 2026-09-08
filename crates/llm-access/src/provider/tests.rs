@@ -5652,15 +5652,30 @@ async fn fake_codex_responses_invalid_encrypted_until_trimmed(
                 .expect("invalid encrypted content response");
     }
 
+    if let Some(item) = body["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["type"] == "reasoning" && item["id"].is_string())
+    {
+        return Response::builder().status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"error":{"message":format!(
+                "Item with id '{}' not found. Items are not persisted when `store` is set to false. Try again with `store` set to true, or remove this item from your input.",
+                item["id"].as_str().expect("reasoning recovery fixture"))}}).to_string())).expect("reasoning recovery fixture");
+    }
+
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
         .body(Body::from(format!(
             "event: response.output_text.delta\ndata: {}\n\nevent: response.completed\ndata: \
              {}\n\n",
-            json!({"delta":"recovered"}),
+            json!({"type":"response.output_text.delta", "delta":"recovered"}),
             json!({
+                "type": "response.completed",
                 "response": {
+                    "status": "completed",
                     "id": "rs_recovered",
                     "created_at": 123,
                     "model": "gpt-5.5",
@@ -9388,7 +9403,7 @@ async fn codex_dispatch_stream_without_completed_emits_terminal_failure() {
 }
 
 #[tokio::test]
-async fn codex_dispatch_retries_invalid_encrypted_content_without_cross_account_failover() {
+async fn codex_dispatch_recovers_reasoning_preserving_visible_history_and_tool_pairs() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("codex upstream env lock");
@@ -9398,66 +9413,90 @@ async fn codex_dispatch_retries_invalid_encrypted_content_without_cross_account_
         .with_state(captured.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind fake upstream");
-    let upstream_base = format!("http://{}", listener.local_addr().expect("local addr"));
-    tokio::spawn(async move {
+        .expect("reasoning recovery fixture");
+    let upstream_base =
+        format!("http://{}", listener.local_addr().expect("reasoning recovery fixture"));
+    let server = tokio::spawn(async move {
         axum::serve(listener, app)
             .await
-            .expect("serve fake upstream");
+            .expect("reasoning recovery fixture");
     });
     std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream_base);
-
-    let route_store = Arc::new(StaticMultiCodexRouteStore {
-        codex_routes: vec![
-            codex_route_for_account("codex-a", "upstream-token-a"),
-            codex_route_for_account("codex-b", "upstream-token-b"),
-        ],
-        kiro_route: static_kiro_route(),
-    });
-    let state = super::ProviderState::new(Arc::new(TestStore), route_store);
-    let response = super::provider_entry(
-        state,
-        Request::builder()
-            .method("POST")
-            .uri("/v1/responses")
-            .header(header::AUTHORIZATION, "Bearer codex-secret")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                r#"{
-                        "model": "gpt-5.5",
-                        "prompt_cache_key": "thread-anchor",
-                        "input": [
-                            {
-                                "type": "reasoning",
-                                "encrypted_content": "sealed"
-                            },
-                            {
-                                "type": "message",
-                                "role": "user",
-                                "content": [{"type": "input_text", "text": "hello"}]
-                            }
-                        ],
-                        "stream": false
-                    }"#,
-            ))
-            .expect("request"),
-    )
-    .await;
-
+    // Both the original 400 and an already-dangling 404 must finish within
+    // the same user request. Exercise JSON and streaming client surfaces.
+    for encrypted in [false, true] {
+        for stream in [false, true] {
+            let route_store = Arc::new(StaticMultiCodexRouteStore {
+                codex_routes: vec![
+                    codex_route_for_account("codex-a", "upstream-token-a"),
+                    codex_route_for_account("codex-b", "upstream-token-b"),
+                ],
+                kiro_route: static_kiro_route(),
+            });
+            let state = super::ProviderState::new(Arc::new(TestStore), route_store);
+            let mut reasoning = json!({"type":"reasoning", "id":"rs_unavailable",
+                "content":null, "summary":[{"type":"summary_text","text":"Keep this visible context"}]});
+            if encrypted {
+                reasoning["encrypted_content"] = json!("sealed");
+            }
+            let history = json!([
+                {"role":"user", "content":"continue"}, reasoning,
+                {"type":"function_call", "call_id":"call_previous", "name":"read", "arguments":"{}"},
+                {"type":"function_call_output", "call_id":"call_previous", "output":"preserve previous result"},
+                {"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"Already read"}]}
+            ]);
+            captured
+                .requests
+                .lock()
+                .expect("reasoning recovery fixture")
+                .clear();
+            let response = super::provider_entry(
+                state,
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/responses")
+                    .header(header::AUTHORIZATION, "Bearer codex-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"model":"gpt-5.5", "prompt_cache_key":"thread-anchor",
+                    "input":history, "store":false, "stream":stream})
+                        .to_string(),
+                    ))
+                    .expect("reasoning recovery fixture"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("reasoning recovery fixture");
+            let result = String::from_utf8(bytes.to_vec()).expect("reasoning recovery fixture");
+            assert!(result.contains("recovered"), "{result}");
+            assert!(!result.contains("response.failed"), "{result}");
+            let requests = captured
+                .requests
+                .lock()
+                .expect("reasoning recovery fixture");
+            assert_eq!(requests.len(), 2);
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.authorization.as_deref()
+                        == Some("Bearer upstream-token-a"))
+            );
+            assert_eq!(requests[0].body["input"][1]["id"], "rs_unavailable");
+            assert_eq!(requests[1].body["store"], false);
+            assert_eq!(
+                requests[1].body["input"][1],
+                json!({"type":"message", "role":"assistant",
+                "content":[{"type":"output_text", "text":"Keep this visible context"}]})
+            );
+            for index in [0, 2, 3, 4] {
+                assert_eq!(requests[1].body["input"][index], requests[0].body["input"][index]);
+            }
+        }
+    }
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let requests = captured.requests.lock().expect("captured requests");
-    assert_eq!(requests.len(), 2);
-    assert_eq!(
-        requests
-            .iter()
-            .map(|request| request.authorization.as_deref())
-            .collect::<Vec<_>>(),
-        vec![Some("Bearer upstream-token-a"), Some("Bearer upstream-token-a")]
-    );
-    assert!(codex_request_has_encrypted_reasoning_input(&requests[0].body));
-    assert!(!codex_request_has_encrypted_reasoning_input(&requests[1].body));
+    server.abort();
 }
 
 #[tokio::test]

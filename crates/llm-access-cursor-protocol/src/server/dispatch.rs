@@ -15,6 +15,7 @@ use axum::{
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use llm_access_support::sse::{SseDecoder, SseEvent};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -126,6 +127,25 @@ struct Dispatch {
     model: String,
     context: RequestContext,
     request: ProviderRequest,
+    recovery_target: Option<RecoveryTarget>,
+}
+
+/// Tracks the transport that actually produced output, including a switch
+/// occurring after HTTP headers. Tool correction must stay on that transport.
+#[derive(Clone)]
+pub(crate) struct RecoveryTarget(Arc<Mutex<RecoverySelection>>);
+
+#[derive(Clone)]
+pub(crate) struct RecoverySelection {
+    pub(crate) provider: Arc<dyn Provider>,
+    pub(crate) model: String,
+    pub(crate) context: RequestContext,
+}
+
+impl RecoveryTarget {
+    pub(crate) fn snapshot(&self) -> RecoverySelection {
+        self.0.lock().clone()
+    }
 }
 
 impl Dispatch {
@@ -149,9 +169,16 @@ impl Dispatch {
         Some(fallback)
     }
 
-    async fn call(&self, provider: &dyn Provider) -> Response {
+    async fn call(&self, provider: Arc<dyn Provider>) -> Response {
+        if let Some(target) = &self.recovery_target {
+            *target.0.lock() = RecoverySelection {
+                provider: Arc::clone(&provider),
+                model: self.model.clone(),
+                context: self.context.clone(),
+            };
+        }
         self.request
-            .call(provider, &self.model, self.context.clone())
+            .call(provider.as_ref(), &self.model, self.context.clone())
             .await
     }
 }
@@ -176,6 +203,35 @@ pub(super) async fn dispatch(
     context: RequestContext,
     request: ProviderRequest,
 ) -> Response {
+    dispatch_inner(provider, fallback, model, context, request, None).await
+}
+
+pub(super) async fn dispatch_with_recovery(
+    provider: Arc<dyn Provider>,
+    fallback: Option<Arc<dyn Provider>>,
+    model: String,
+    context: RequestContext,
+    request: ProviderRequest,
+) -> Response {
+    let target = RecoveryTarget(Arc::new(Mutex::new(RecoverySelection {
+        provider: Arc::clone(&provider),
+        model: model.clone(),
+        context: context.clone(),
+    })));
+    let mut response =
+        dispatch_inner(provider, fallback, model, context, request, Some(target.clone())).await;
+    response.extensions_mut().insert(target);
+    response
+}
+
+async fn dispatch_inner(
+    provider: Arc<dyn Provider>,
+    fallback: Option<Arc<dyn Provider>>,
+    model: String,
+    context: RequestContext,
+    request: ProviderRequest,
+    recovery_target: Option<RecoveryTarget>,
+) -> Response {
     // Preserve ordinary single-transport timing, errors and streaming.
     if fallback.is_none() || !request.portable() {
         return request.call(provider.as_ref(), &model, context).await;
@@ -188,12 +244,13 @@ pub(super) async fn dispatch(
         model,
         context,
         request,
+        recovery_target,
     };
-    let mut response = state.call(provider.as_ref()).await;
+    let mut response = state.call(provider).await;
     if !response.status().is_success() {
         let (rebuilt, status, message) = inspect_error(response).await;
         response = if let Some(next) = state.switch(status, &message) {
-            state.call(next.as_ref()).await
+            state.call(next).await
         } else {
             rebuilt
         };
@@ -441,7 +498,7 @@ async fn pump(
                 drop(body);
                 prelude.clear();
                 decoder = SseDecoder::new(MAX_PRELUDE_BYTES);
-                let call = state.call(next.as_ref());
+                let call = state.call(next);
                 tokio::pin!(call);
                 let response = loop {
                     tokio::select! {
