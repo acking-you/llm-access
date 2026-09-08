@@ -580,7 +580,7 @@ fn normalize_key_patch_for_cursor(
     normalize_key_patch(request)
 }
 
-fn normalize_new_account(
+pub(crate) fn normalize_new_account(
     request: CreateAdminCursorAccountRequest,
 ) -> Result<NewAdminCursorAccount, AdminHttpError> {
     validate_account_limits(

@@ -83,7 +83,8 @@ pub fn router(repository: Arc<PostgresControlRepository>, plane: OAuthAdminPlane
                 .route("/bindings/{name}", get(binding))
                 .route("/sessions/{id}/logout", post(logout))
                 .route("/sessions/{id}/replace", post(replace))
-                .route("/sessions/{id}/refresh", post(refresh)),
+                .route("/sessions/{id}/refresh", post(refresh))
+                .route("/sessions/{id}/cursor-account", post(create_cursor_account)),
         )
         .layer(DefaultBodyLimit::max(128 * 1024))
         .with_state(AdminState {
@@ -312,6 +313,62 @@ async fn login(
             )
         })?;
     Ok(Json(json!({"session": session})))
+}
+
+async fn create_cursor_account(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(mut body): Json<Value>,
+) -> Result<Response, ApiError> {
+    authorize(&headers)?;
+    let _guard = oauth_lock(&id).await?;
+    let credential = state.credential(&id).await?;
+    if credential.session.provider == OAuthProvider::Codex
+        || credential.session.status != "active"
+        || credential.session.binding.is_some()
+    {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "An active unbound Cursor/Grok OAuth is required",
+        ));
+    }
+    let fields = body
+        .as_object_mut()
+        .ok_or(ApiError(StatusCode::BAD_REQUEST, "Expected account settings"))?;
+    if fields.contains_key("auth_json") || fields.contains_key("upstream_provider") {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Credentials and upstream come from the selected OAuth",
+        ));
+    }
+    fields.insert("upstream_provider".into(), json!(credential.session.provider.as_str()));
+    fields.insert(
+        "auth_json".into(),
+        serde_json::from_str(&credential.auth_json)
+            .map_err(|_| ApiError(StatusCode::CONFLICT, "Stored OAuth credential is invalid"))?,
+    );
+    let request: crate::admin::CreateAdminCursorAccountRequest = serde_json::from_value(body)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid account settings"))?;
+    let account = match crate::admin::normalize_new_cursor_account(request) {
+        Ok(account) => account,
+        Err(error) => return Ok(error.into_response()),
+    };
+    let account = state
+        .repository
+        .create_cursor_account_from_oauth(&credential, account)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::CONFLICT,
+                "Account already exists or OAuth changed; reload before retrying",
+            )
+        })?;
+    let mut response = Json(json!({"account": account, "oauth_id": id})).into_response();
+    response
+        .extensions_mut()
+        .insert(OAuthAccountChanged(account.name));
+    Ok(response)
 }
 
 async fn logout(

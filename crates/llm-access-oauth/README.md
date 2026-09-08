@@ -63,6 +63,8 @@ OAuth UUID 对应登录，账号名称对应 llm-access 稳定路由账号，两
 
 ## 持久化与一致性
 
+管理 API `POST /admin/cursor-gateway/oauth/sessions/{id}/cursor-account` 可将未绑定的 Cursor、Grok Build 或 Grok Bot OAuth 直接创建为路由账号。请求使用普通账号设置（例如 `{"name":"grok-bot-example","request_max_concurrency":6,"request_rpm_limit":30,"proxy_mode":"inherit"}`），不接受 `auth_json` 或 `upstream_provider`，它们只从所选 OAuth 读取。创建和绑定在同一事务提交，保留原 OAuth ID，拒绝覆盖同名账号、重复绑定或过期凭据观察；成功后同步发布 Cursor 路由缓存。分组仍通过原账号分组接口配置。
+
 - `llm_oauth_sessions` 保存 UUID、提供商、绑定、身份/额度观察、登出状态和时间。已绑定凭据仍只存于原账号 `auth_json`；只有未绑定凭据存于 OAuth 表。
 - migration 85 允许 `grok_bot` 账号和 OAuth 提供商，并沿用原绑定/替换/归档约束。
 - migration 80 为现有账号回填 UUID；账号新增/删除触发器维持登记，外部删除账号时先保存旧登录为未绑定。原有同名账号导入和手动凭据修改也在同一条 SQL 写入中归档旧登录、登记新 UUID；自动刷新维持原 UUID。

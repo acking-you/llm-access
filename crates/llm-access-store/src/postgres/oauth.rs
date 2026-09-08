@@ -1,7 +1,7 @@
 //! Atomic OAuth/account transitions; account policy and routing keys stay put.
 
 use anyhow::{bail, Context};
-use llm_access_core::store::AdminCursorAccountStore;
+use llm_access_core::store::{AdminCursorAccount, AdminCursorAccountStore, NewAdminCursorAccount};
 use serde_json::{json, Value};
 use sqlx_core::{query::query, row::Row, transaction::Transaction};
 use sqlx_postgres::{PgRow, Postgres};
@@ -201,6 +201,88 @@ impl PostgresControlRepository {
             bail!("OAuth login ID belongs to a different login");
         }
         Ok(existing.session)
+    }
+
+    /// Create a new routing account and transfer one unbound login atomically.
+    /// The original OAuth ID remains the only credential owner in the registry.
+    pub async fn create_cursor_account_from_oauth(
+        &self,
+        observed: &OAuthCredential,
+        account: NewAdminCursorAccount,
+    ) -> anyhow::Result<AdminCursorAccount> {
+        if observed.session.provider == OAuthProvider::Codex
+            || observed.session.provider.as_str() != account.upstream_provider.as_storage_str()
+        {
+            bail!("OAuth provider does not match routing account");
+        }
+        let mut tx = self.client.pool.begin().await?;
+        let available = query(
+            "SELECT id FROM llm_oauth_sessions WHERE id = $1::uuid AND provider = $2
+             AND status = 'active' AND codex_account_name IS NULL AND cursor_account_name IS NULL
+             AND auth_json = $3::jsonb AND auth_json <> '{}'::jsonb FOR UPDATE",
+        )
+        .bind(&observed.session.id)
+        .bind(observed.session.provider.as_str())
+        .bind(&observed.auth_json)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if available.is_none() {
+            bail!("OAuth changed or is no longer active and unbound");
+        }
+        query(
+            "INSERT INTO llm_cursor_accounts
+             (account_id, upstream_provider, label, email, user_id, source, auth_json, status,
+              request_max_concurrency, request_min_start_interval_ms, request_rpm_limit,
+              proxy_mode, proxy_config_id, created_at_ms, updated_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'active', $8, $9, $10, $11, $12, $13, $13)",
+        )
+        .bind(&account.name)
+        .bind(account.upstream_provider.as_storage_str())
+        .bind(&account.label)
+        .bind(&account.email)
+        .bind(&account.user_id)
+        .bind(&account.source)
+        .bind(&account.auth_json)
+        .bind(
+            account
+                .request_max_concurrency
+                .map(i64::try_from)
+                .transpose()?,
+        )
+        .bind(
+            account
+                .request_min_start_interval_ms
+                .map(i64::try_from)
+                .transpose()?,
+        )
+        .bind(i64::try_from(account.request_rpm_limit)?)
+        .bind(&account.proxy_mode)
+        .bind(&account.proxy_config_id)
+        .bind(account.created_at_ms)
+        .execute(&mut *tx)
+        .await?;
+        // The ordinary account-insert trigger registered a new empty binding.
+        // Replace that registration inside this transaction, before publication.
+        query("DELETE FROM llm_oauth_sessions WHERE cursor_account_name = $1 AND id <> $2::uuid")
+            .bind(&account.name)
+            .bind(&observed.session.id)
+            .execute(&mut *tx)
+            .await?;
+        query(
+            "UPDATE llm_oauth_sessions SET cursor_account_name = $2, last_account_name = $2,
+             auth_json = '{}'::jsonb, updated_at_ms = $3,
+             metadata_json = metadata_json || jsonb_build_object('bound_at_ms', $3::bigint)
+             WHERE id = $1::uuid",
+        )
+        .bind(&observed.session.id)
+        .bind(&account.name)
+        .bind(account.created_at_ms)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.get_admin_cursor_account(&account.name)
+            .await?
+            .context("created routing account is unavailable")
     }
 
     /// Replace a binding in one transaction, keeping the displaced OAuth

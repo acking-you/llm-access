@@ -108,6 +108,155 @@ async fn clean(
     }
 }
 
+fn account_for_login(name: String, credential: &OAuthCredential) -> NewAdminCursorAccount {
+    NewAdminCursorAccount {
+        name,
+        upstream_provider: match credential.session.provider {
+            OAuthProvider::Cursor => llm_access_core::store::CursorUpstream::Cursor,
+            OAuthProvider::Grok => llm_access_core::store::CursorUpstream::Grok,
+            OAuthProvider::GrokBot => llm_access_core::store::CursorUpstream::GrokBot,
+            OAuthProvider::Codex => unreachable!(),
+        },
+        label: Some("OAuth account".into()),
+        email: Some("new@example.test".into()),
+        user_id: None,
+        source: "admin".into(),
+        auth_json: credential.auth_json.clone(),
+        request_max_concurrency: Some(6),
+        request_min_start_interval_ms: None,
+        request_rpm_limit: 30,
+        proxy_mode: "inherit".into(),
+        proxy_config_id: None,
+        created_at_ms: 20,
+    }
+}
+
+#[tokio::test]
+async fn unbound_oauth_account_creation_keeps_id_and_serializes_competing_bindings() {
+    let _guard = super::super::tests::test_db_guard().await;
+    let Some(repo) = repository().await else {
+        return;
+    };
+    for provider in [OAuthProvider::Cursor, OAuthProvider::Grok, OAuthProvider::GrokBot] {
+        let id = new_login(&repo, provider, "create-account").await;
+        let credential = repo.oauth_credential(&id).await.expect("credential");
+        let first = format!("oauth-create-{}", uuid::Uuid::new_v4());
+        let second = format!("oauth-create-{}", uuid::Uuid::new_v4());
+        let (a, b) = tokio::join!(
+            repo.create_cursor_account_from_oauth(
+                &credential,
+                account_for_login(first.clone(), &credential)
+            ),
+            repo.create_cursor_account_from_oauth(
+                &credential,
+                account_for_login(second.clone(), &credential)
+            ),
+        );
+        assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+        let (created, absent) = if a.is_ok() { (first, second) } else { (second, first) };
+        assert!(
+            repo.get_admin_cursor_account(&absent)
+                .await
+                .expect("account lookup")
+                .is_none()
+        );
+        let binding = repo
+            .oauth_account_binding(&created, false)
+            .await
+            .expect("binding")
+            .expect("bound");
+        assert_eq!(binding.id, id);
+        let account = repo
+            .get_admin_cursor_account(&created)
+            .await
+            .expect("account")
+            .expect("present");
+        assert_eq!(account.request_max_concurrency, Some(6));
+        assert_eq!(account.request_rpm_limit, 30);
+        let auth = repo.oauth_credential(&id).await.expect("bound auth");
+        assert_eq!(
+            serde_json::from_str::<Value>(&auth.auth_json).expect("json"),
+            serde_json::from_str::<Value>(&credential.auth_json).expect("json")
+        );
+        let row = query(
+            "SELECT count(*), bool_and(auth_json = '{}'::jsonb) FROM llm_oauth_sessions WHERE id \
+             = $1::uuid OR last_account_name = $2",
+        )
+        .bind(&id)
+        .bind(&created)
+        .fetch_one(&repo.client.pool)
+        .await
+        .expect("single owner");
+        assert_eq!(row.get::<i64, _>(0), 1);
+        assert!(row.get::<bool, _>(1));
+        clean(&repo, provider, &created, &[id]).await;
+    }
+}
+
+#[tokio::test]
+async fn unbound_oauth_account_creation_rejects_name_collision_and_stale_credentials() {
+    let _guard = super::super::tests::test_db_guard().await;
+    let Some(repo) = repository().await else {
+        return;
+    };
+    let provider = OAuthProvider::GrokBot;
+    let (name, old_id, old_auth) = seed(&repo, provider).await;
+    let id = new_login(&repo, provider, "collision").await;
+    let credential = repo.oauth_credential(&id).await.expect("credential");
+    assert!(
+        repo.create_cursor_account_from_oauth(
+            &credential,
+            account_for_login(name.clone(), &credential)
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        repo.oauth_credential(&id)
+            .await
+            .expect("unbound")
+            .session
+            .binding
+            .is_none()
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            &repo
+                .oauth_credential(&old_id)
+                .await
+                .expect("unchanged")
+                .auth_json
+        )
+        .expect("json"),
+        serde_json::from_str::<Value>(&old_auth).expect("json")
+    );
+    repo.save_oauth_observation(
+        &credential,
+        r#"{"access_token":"rotated-access"}"#,
+        &credential.session.metadata,
+        None,
+        30,
+    )
+    .await
+    .expect("rotate");
+    let fresh_name = format!("oauth-create-{}", uuid::Uuid::new_v4());
+    assert!(
+        repo.create_cursor_account_from_oauth(
+            &credential,
+            account_for_login(fresh_name.clone(), &credential)
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        repo.get_admin_cursor_account(&fresh_name)
+            .await
+            .expect("not created")
+            .is_none()
+    );
+    clean(&repo, provider, &name, &[id, old_id]).await;
+}
+
 #[tokio::test]
 async fn codex_oauth_keeps_fixed_proxy_when_account_is_disabled_or_unavailable() {
     let _guard = super::super::tests::test_db_guard().await;

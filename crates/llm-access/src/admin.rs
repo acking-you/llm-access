@@ -76,6 +76,9 @@ mod codex;
 mod common;
 mod config;
 mod cursor;
+pub(crate) use cursor::{
+    normalize_new_account as normalize_new_cursor_account, CreateAdminCursorAccountRequest,
+};
 mod kiro;
 mod models;
 mod proxy;
