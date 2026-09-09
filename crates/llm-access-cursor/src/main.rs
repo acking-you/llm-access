@@ -124,6 +124,7 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     );
     let admin = admin.with_grok_reset_store(repository.clone());
     let grok_resets = admin.grok_reset_service();
+    tokio::spawn(run_grok_auto_reset_loop(Arc::clone(&account_store), Arc::clone(&grok_resets)));
     let credential_refresher = admin.credential_refresher();
     tokio::spawn(run_account_snapshot_refresh_loop(
         grok_resets,
@@ -159,6 +160,34 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .context("serve llm-access-cursor")
+}
+
+async fn run_grok_auto_reset_loop(
+    accounts: Arc<dyn AdminCursorAccountStore>,
+    resets: Arc<llm_access::grok_reset_credit::GrokResetService>,
+) {
+    // The general catalog/snapshot loop runs every 30 minutes. Low-allowance
+    // reset policies need a separate cadence without polling other providers.
+    loop {
+        let accounts = match accounts.list_admin_cursor_accounts().await {
+            Ok(accounts) => accounts,
+            Err(error) => {
+                tracing::warn!(%error, "failed to load Grok automatic reset policies");
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                continue;
+            },
+        };
+        for account in accounts.into_iter().filter(|account| {
+            account.upstream_provider == llm_access_core::store::CursorUpstream::Grok
+                && account.status == "active"
+                && account.auto_reset_rate_limit_enabled
+        }) {
+            if let Err(error) = resets.refresh(&account.name, true).await {
+                tracing::warn!(account_name = %account.name, %error, "Grok automatic reset check failed");
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
 }
 
 async fn run_account_snapshot_refresh_loop(

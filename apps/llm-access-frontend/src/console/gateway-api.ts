@@ -21,6 +21,12 @@ function isProxyCheckPath(path: string): boolean {
   return path.includes("/proxy-configs/") && path.includes("/check/");
 }
 
+function includesCursorAccountRefresh(path: string, init?: RequestInit): boolean {
+  return path.startsWith("/admin/cursor-gateway/accounts") && (
+    path.includes("/rate-limit-reset-credits") || init?.method === "POST" || init?.method === "PATCH"
+  );
+}
+
 async function request<T extends JsonValue>(
   path: string,
   init?: RequestInit,
@@ -37,7 +43,10 @@ async function request<T extends JsonValue>(
     },
   }, {
     ...options,
-    timeoutMs: options?.timeoutMs ?? (isProxyCheckPath(path) ? PROXY_CHECK_TIMEOUT_MS : undefined),
+    // Grok may acquire a browser clearance before the billing read, renew once
+    // after a challenge, and refresh allowance after a redemption.
+    timeoutMs: options?.timeoutMs ?? (isProxyCheckPath(path) ? PROXY_CHECK_TIMEOUT_MS
+      : includesCursorAccountRefresh(path, init) ? 300_000 : undefined),
   });
   if (!response.ok) {
     const body = await response.text();
