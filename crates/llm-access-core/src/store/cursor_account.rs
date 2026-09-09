@@ -8,6 +8,11 @@ use crate::provider::RouteStrategy;
 /// Default per-account Cursor request-start limit.
 pub const DEFAULT_CURSOR_REQUEST_RPM_LIMIT: u64 = 30;
 
+/// Default remaining percentage below which an enabled Grok reset may run.
+pub const fn default_grok_auto_reset_threshold_percent() -> u64 {
+    3
+}
+
 /// Provider-specific transport served by the Cursor gateway.
 ///
 /// Keys, groups, account policy, proxies, and usage all use the shared
@@ -72,6 +77,13 @@ pub struct AdminCursorAccount {
     pub request_min_start_interval_ms: Option<u64>,
     /// Rolling request starts allowed per minute.
     pub request_rpm_limit: u64,
+    /// Automatically redeem a Grok reset token below the remaining allowance
+    /// threshold.
+    #[serde(default)]
+    pub auto_reset_rate_limit_enabled: bool,
+    /// Remaining allowance trigger, an integer percentage from 1 through 100.
+    #[serde(default = "default_grok_auto_reset_threshold_percent")]
+    pub auto_reset_rate_limit_threshold_percent: u64,
     /// Shared proxy selection mode: `inherit`, `none`, or `fixed`.
     pub proxy_mode: String,
     /// Shared proxy configuration id when `proxy_mode = fixed`.
@@ -205,6 +217,10 @@ pub struct AdminCursorModelBilledUsage {
 /// Last-good upstream account snapshot cached in the shared control plane.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AdminCursorUpstreamSnapshot {
+    /// Fresh Grok reset-token inventory; absent for other providers or failed
+    /// queries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits: Option<super::GrokResetCredits>,
     /// Provider-reported account identity.
     pub identity: AdminCursorUpstreamIdentity,
     /// Provider-reported subscription plan.
@@ -258,6 +274,10 @@ pub struct NewAdminCursorAccount {
 /// Mutable Cursor account policy.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AdminCursorAccountPatch {
+    /// Update automatic Grok reset opt-in.
+    pub auto_reset_rate_limit_enabled: Option<bool>,
+    /// Update the remaining allowance trigger percentage.
+    pub auto_reset_rate_limit_threshold_percent: Option<u64>,
     /// Optional compare-and-swap guard for provider refresh and snapshot
     /// writes.
     pub expected_auth_json: Option<String>,

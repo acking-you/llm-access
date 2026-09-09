@@ -43,6 +43,10 @@ pub(crate) struct CreateAdminCursorAccountRequest {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct PatchAdminCursorAccountRequest {
+    #[serde(default)]
+    auto_reset_rate_limit_enabled: Option<bool>,
+    #[serde(default)]
+    auto_reset_rate_limit_threshold_percent: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_present_optional_string")]
     label: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_present_optional_string")]
@@ -112,6 +116,14 @@ pub(super) fn router(state: CursorAdminState) -> axum::Router {
         .route(
             "/admin/cursor-gateway/accounts/{name}/refresh-upstream",
             axum::routing::post(refresh_account_upstream),
+        )
+        .route(
+            "/admin/cursor-gateway/accounts/{name}/rate-limit-reset-credits",
+            axum::routing::get(get_reset_credits),
+        )
+        .route(
+            "/admin/cursor-gateway/accounts/{name}/rate-limit-reset-credits/consume",
+            axum::routing::post(consume_reset_credit),
         )
         .with_state(state)
 }
@@ -446,13 +458,7 @@ async fn refresh_changed_account(
     state: &CursorAdminState,
     account: core_store::AdminCursorAccount,
 ) -> Response {
-    match crate::cursor_snapshot_refresh::refresh_account(
-        state.admin_cursor_account_store.as_ref(),
-        state.cursor_credential_refresher.as_ref(),
-        &account.name,
-    )
-    .await
-    {
+    match refresh_with_auto_reset(state, &account.name).await {
         Ok(account) => Json(account).into_response(),
         Err(error) => {
             tracing::warn!(%error, account_name = %account.name, "Cursor account saved but upstream refresh failed");
@@ -528,13 +534,7 @@ async fn refresh_account_upstream(
             return internal_error("Failed to load Cursor account").into_response();
         },
     }
-    match crate::cursor_snapshot_refresh::refresh_account(
-        state.admin_cursor_account_store.as_ref(),
-        state.cursor_credential_refresher.as_ref(),
-        &name,
-    )
-    .await
-    {
+    match refresh_with_auto_reset(&state, &name).await {
         Ok(account) => Json(account).into_response(),
         Err(error) => {
             tracing::warn!(%error, account_name = %name, "failed to refresh Cursor account upstream snapshot");
@@ -650,7 +650,22 @@ fn normalize_account_patch(
     if matches!(proxy_mode.as_deref(), Some("inherit" | "none")) {
         proxy_config_id = Some(None);
     }
+    if request.auto_reset_rate_limit_enabled.is_some()
+        || request.auto_reset_rate_limit_threshold_percent.is_some()
+    {
+        if upstream_provider != core_store::CursorUpstream::Grok {
+            return Err(bad_request("Automatic reset is only supported for Grok Build accounts"));
+        }
+        if request
+            .auto_reset_rate_limit_threshold_percent
+            .is_some_and(|threshold| !(1..=100).contains(&threshold))
+        {
+            return Err(bad_request("Automatic reset threshold must be between 1 and 100"));
+        }
+    }
     Ok(AdminCursorAccountPatch {
+        auto_reset_rate_limit_enabled: request.auto_reset_rate_limit_enabled,
+        auto_reset_rate_limit_threshold_percent: request.auto_reset_rate_limit_threshold_percent,
         expected_auth_json: None,
         label: normalize_present_optional_string(request.label),
         email: normalize_present_optional_string(request.email),
@@ -763,6 +778,125 @@ fn summarize_accounts(
     summary
 }
 
+
+async fn refresh_with_auto_reset(
+    state: &CursorAdminState,
+    name: &str,
+) -> anyhow::Result<core_store::AdminCursorAccount> {
+    let grok = state
+        .admin_cursor_account_store
+        .get_admin_cursor_account(name)
+        .await?
+        .is_some_and(|account| account.upstream_provider == core_store::CursorUpstream::Grok);
+    if grok {
+        state.grok_reset_service.refresh(name, true).await
+    } else {
+        crate::cursor_snapshot_refresh::refresh_account(
+            state.admin_cursor_account_store.as_ref(),
+            state.cursor_credential_refresher.as_ref(),
+            name,
+        )
+        .await
+    }
+}
+
+async fn get_reset_credits(
+    State(state): State<CursorAdminState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    let account = match state.grok_reset_service.refresh(&name, false).await {
+        Ok(account) => account,
+        Err(error) => {
+            tracing::warn!(%error, account_name = %name, "Grok reset inventory refresh failed");
+            return AdminHttpError {
+                status: StatusCode::BAD_GATEWAY,
+                message: "Failed to refresh Grok reset inventory".into(),
+            }
+            .into_response();
+        },
+    };
+    let Some(inventory) = account
+        .upstream_snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.reset_credits.as_ref())
+    else {
+        return AdminHttpError {
+            status: StatusCode::BAD_GATEWAY,
+            message: "Grok reset inventory is unavailable; check upstream snapshot warnings".into(),
+        }
+        .into_response();
+    };
+    let now = now_ms();
+    let credits: Vec<_> = inventory.credits.iter().map(|credit| serde_json::json!({
+        "id": credit.id, "status": if credit.is_available(now) { "available" } else { "expired" },
+        "title": "Grok Build weekly allowance reset", "expires_at": credit.expires_at_ms,
+        "granted_at": credit.granted_at_ms,
+    })).collect();
+    Json(serde_json::json!({"available_count": inventory.credits.iter().filter(|credit| credit.is_available(now)).count(), "credits": credits})).into_response()
+}
+
+#[derive(Deserialize)]
+struct ConsumeGrokResetRequest {
+    idempotency_key: String,
+    credit_id: String,
+}
+
+async fn consume_reset_credit(
+    State(state): State<CursorAdminState>,
+    Path(name): Path<String>,
+    request: Request<Body>,
+) -> Response {
+    let headers = request.headers().clone();
+    let peer_addr = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0);
+    let configured_token = admin_token();
+    if let Err(response) =
+        ensure_reset_credit_consume_access(&headers, peer_addr, configured_token.as_deref())
+    {
+        return response.into_response();
+    }
+    let body = match to_bytes(request.into_body(), 4096).await {
+        Ok(body) => body,
+        Err(_) => return bad_request("reset body exceeds 4096 bytes").into_response(),
+    };
+    let payload = match serde_json::from_slice::<ConsumeGrokResetRequest>(&body) {
+        Ok(payload) => payload,
+        Err(_) => {
+            return bad_request("Grok reset requires JSON {idempotency_key, credit_id}")
+                .into_response();
+        },
+    };
+    for (value, limit) in [(&payload.idempotency_key, 128), (&payload.credit_id, 256)] {
+        if value.trim().is_empty() || value.len() > limit || value.chars().any(char::is_control) {
+            return bad_request("Invalid reset idempotency key or credit ID").into_response();
+        }
+    }
+    let actor = reset_credit_actor_fingerprint(&headers, configured_token.as_deref());
+    match state
+        .grok_reset_service
+        .consume(&name, &payload.credit_id, payload.idempotency_key, actor)
+        .await
+    {
+        Ok(result) => Json(result).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, account_name = %name, "Grok reset could not be completed");
+            AdminHttpError {
+                status: StatusCode::CONFLICT,
+                message: "Grok reset could not be completed; refresh allowance and card status \
+                          before retrying with the same idempotency key"
+                    .into(),
+            }
+            .into_response()
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -803,6 +937,46 @@ mod tests {
             .expect("response");
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn reset_endpoint_uses_socket_peer_and_rejects_forwarded_or_missing_peer() {
+        // Environment-specific tokens are covered by the shared policy tests.
+        if admin_token().is_some() {
+            return;
+        }
+        for (peer, forwarded, expected) in [
+            (None, false, StatusCode::FORBIDDEN),
+            (Some("127.0.0.1:1234"), true, StatusCode::FORBIDDEN),
+            (Some("127.0.0.1:1234"), false, StatusCode::BAD_REQUEST),
+        ] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/admin/cursor-gateway/accounts/missing/rate-limit-reset-credits/consume")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .expect("valid reset test fixture");
+            if let Some(peer) = peer {
+                request.extensions_mut().insert(axum::extract::ConnectInfo(
+                    peer.parse::<std::net::SocketAddr>()
+                        .expect("valid reset test fixture"),
+                ));
+            }
+            if forwarded {
+                request.headers_mut().insert(
+                    "x-forwarded-for",
+                    "127.0.0.1".parse().expect("valid reset test fixture"),
+                );
+            }
+            assert_eq!(
+                router(empty_state())
+                    .oneshot(request)
+                    .await
+                    .expect("valid reset test fixture")
+                    .status(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -857,6 +1031,29 @@ mod tests {
             .expect("request");
         let error = normalize_new_account(request).expect_err("issuer must be rejected");
         assert!(error.message.contains("issuer"));
+    }
+
+    #[test]
+    fn grok_auto_reset_policy_is_validated_and_provider_scoped() {
+        for threshold in [1, 100] {
+            let request = serde_json::from_value(serde_json::json!({"auto_reset_rate_limit_enabled":true,"auto_reset_rate_limit_threshold_percent":threshold})).expect("valid reset test fixture");
+            let patch = normalize_account_patch(request, core_store::CursorUpstream::Grok)
+                .expect("valid reset test fixture");
+            assert_eq!(patch.auto_reset_rate_limit_threshold_percent, Some(threshold));
+        }
+        for provider in [core_store::CursorUpstream::Cursor, core_store::CursorUpstream::GrokBot] {
+            let request =
+                serde_json::from_value(serde_json::json!({"auto_reset_rate_limit_enabled":true}))
+                    .expect("valid reset test fixture");
+            assert!(normalize_account_patch(request, provider).is_err());
+        }
+        for threshold in [0, 101] {
+            let request = serde_json::from_value(
+                serde_json::json!({"auto_reset_rate_limit_threshold_percent":threshold}),
+            )
+            .expect("valid reset test fixture");
+            assert!(normalize_account_patch(request, core_store::CursorUpstream::Grok).is_err());
+        }
     }
 
     #[test]

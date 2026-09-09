@@ -3,6 +3,7 @@
 pub mod account_snapshot;
 pub mod anthropic;
 pub mod config;
+pub mod grok_reset;
 pub mod logging;
 pub mod managed_auth;
 pub mod monitor;

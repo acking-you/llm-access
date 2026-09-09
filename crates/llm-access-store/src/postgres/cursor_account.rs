@@ -26,6 +26,8 @@ struct CursorAccountRecord {
     request_max_concurrency: Option<i64>,
     request_min_start_interval_ms: Option<i64>,
     request_rpm_limit: i64,
+    auto_reset_rate_limit_enabled: bool,
+    auto_reset_rate_limit_threshold_percent: i64,
     proxy_mode: String,
     proxy_config_id: Option<String>,
     last_error: Option<String>,
@@ -48,7 +50,8 @@ impl PostgresControlRepository {
                         request_rpm_limit, proxy_mode, proxy_config_id, last_error,
                         upstream_snapshot_json::text, upstream_snapshot_at_ms,
                         upstream_snapshot_error,
-                        created_at_ms, updated_at_ms
+                        created_at_ms, updated_at_ms,
+                        auto_reset_rate_limit_enabled, auto_reset_rate_limit_threshold_percent
                  FROM llm_cursor_accounts
                  ORDER BY lower(COALESCE(label, email, account_id)), account_id",
                 &[],
@@ -72,7 +75,8 @@ impl PostgresControlRepository {
                         request_rpm_limit, proxy_mode, proxy_config_id, last_error,
                         upstream_snapshot_json::text, upstream_snapshot_at_ms,
                         upstream_snapshot_error,
-                        created_at_ms, updated_at_ms
+                        created_at_ms, updated_at_ms,
+                        auto_reset_rate_limit_enabled, auto_reset_rate_limit_threshold_percent
                  FROM llm_cursor_accounts
                  WHERE account_id = $1",
                 &[&name],
@@ -208,6 +212,8 @@ impl AdminCursorAccountStore for PostgresControlRepository {
                 .request_min_start_interval_ms
                 .map(|value| value as i64),
             request_rpm_limit: account.request_rpm_limit as i64,
+            auto_reset_rate_limit_enabled: false,
+            auto_reset_rate_limit_threshold_percent: 3,
             proxy_mode: account.proxy_mode,
             proxy_config_id: account.proxy_config_id,
             last_error: None,
@@ -218,7 +224,9 @@ impl AdminCursorAccountStore for PostgresControlRepository {
             updated_at_ms: account.created_at_ms,
         };
         self.upsert_cursor_account_record(&record).await?;
-        Ok(admin_cursor_account(&record))
+        self.get_admin_cursor_account(&record.name)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Cursor account disappeared after import"))
     }
 
     async fn patch_admin_cursor_account(
@@ -226,6 +234,15 @@ impl AdminCursorAccountStore for PostgresControlRepository {
         name: &str,
         patch: AdminCursorAccountPatch,
     ) -> anyhow::Result<Option<AdminCursorAccount>> {
+        if let Some(threshold) = patch.auto_reset_rate_limit_threshold_percent {
+            anyhow::ensure!(
+                (1..=100).contains(&threshold),
+                "Grok auto reset threshold must be between 1 and 100"
+            );
+        }
+        let auto_reset_threshold = patch
+            .auto_reset_rate_limit_threshold_percent
+            .map(|v| v as i64);
         let set_label = patch.label.is_some();
         let label = patch.label.flatten();
         let set_email = patch.email.is_some();
@@ -290,6 +307,8 @@ impl AdminCursorAccountStore for PostgresControlRepository {
                          WHEN $26 THEN $27 ELSE upstream_snapshot_at_ms END,
                      upstream_snapshot_error = CASE
                          WHEN $28 THEN $29 ELSE upstream_snapshot_error END,
+                     auto_reset_rate_limit_enabled = COALESCE($32, auto_reset_rate_limit_enabled),
+                     auto_reset_rate_limit_threshold_percent = COALESCE($33, auto_reset_rate_limit_threshold_percent),
                      updated_at_ms = $30
                  WHERE account_id = $1
                    AND ($31::jsonb IS NULL OR auth_json = $31::jsonb)
@@ -298,7 +317,8 @@ impl AdminCursorAccountStore for PostgresControlRepository {
                            request_min_start_interval_ms, request_rpm_limit, proxy_mode,
                            proxy_config_id, last_error, upstream_snapshot_json::text,
                            upstream_snapshot_at_ms, upstream_snapshot_error,
-                           created_at_ms, updated_at_ms"#,
+                           created_at_ms, updated_at_ms,
+                           auto_reset_rate_limit_enabled, auto_reset_rate_limit_threshold_percent"#,
                 &[
                     &name,
                     &set_label,
@@ -331,6 +351,8 @@ impl AdminCursorAccountStore for PostgresControlRepository {
                     &upstream_snapshot_error,
                     &patch.updated_at_ms,
                     &patch.expected_auth_json,
+                    &patch.auto_reset_rate_limit_enabled,
+                    &auto_reset_threshold,
                 ],
             )
             .await
@@ -445,6 +467,8 @@ fn decode_cursor_account(row: super::PgRow) -> CursorAccountRecord {
         upstream_snapshot_error: row.get(16),
         created_at_ms: row.get(17),
         updated_at_ms: row.get(18),
+        auto_reset_rate_limit_enabled: row.get(19),
+        auto_reset_rate_limit_threshold_percent: row.get(20),
     }
 }
 
@@ -466,6 +490,9 @@ fn admin_cursor_account(record: &CursorAccountRecord) -> AdminCursorAccount {
         status: record.status.clone(),
         source: record.source.clone(),
         has_access_token,
+        auto_reset_rate_limit_enabled: record.auto_reset_rate_limit_enabled,
+        auto_reset_rate_limit_threshold_percent: record.auto_reset_rate_limit_threshold_percent
+            as u64,
         request_max_concurrency: optional_u64(record.request_max_concurrency),
         request_min_start_interval_ms: optional_u64(record.request_min_start_interval_ms),
         request_rpm_limit: u64::try_from(record.request_rpm_limit)

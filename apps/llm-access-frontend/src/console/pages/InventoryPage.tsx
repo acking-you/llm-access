@@ -570,9 +570,9 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const [importJobs, setImportJobs] = useState<JsonObject>({});
   const [selectedImportJob, setSelectedImportJob] = useState<JsonValue | null>(null);
   const [importJobPending, setImportJobPending] = useState(false);
-  const [resetCredits, setResetCredits] = useState<{ accountName: string; details: JsonObject } | null>(null);
+  const [resetCredits, setResetCredits] = useState<{ accountName: string; basePath: string; details: JsonObject } | null>(null);
   const [resetCreditsPending, setResetCreditsPending] = useState(false);
-  const [consumeCredit, setConsumeCredit] = useState<{ accountName: string; creditId: JsonValue } | null>(null);
+  const [consumeCredit, setConsumeCredit] = useState<{ accountName: string; basePath: string; idempotencyKey: string; creditId: JsonValue } | null>(null);
   const [proxyConfigs, setProxyConfigs] = useState<JsonObject[]>([]);
   const [keyGroupOptions, setKeyGroupOptions] = useState<JsonObject[]>([]);
   const [keyAccountOptions, setKeyAccountOptions] = useState<JsonObject[]>([]);
@@ -805,14 +805,15 @@ export function InventoryPage(props: { kind: InventoryKind }) {
 
   const openResetCredits = async (row: JsonObject) => {
     const accountName = text(row.name);
+    const basePath = `/admin/${props.kind === "cursor-accounts" ? "cursor" : "llm"}-gateway/accounts/${encodeURIComponent(accountName)}/rate-limit-reset-credits`;
     setResetCreditsPending(true);
     setError(null);
     try {
       const details = await gatewayApi.request<JsonObject>(
-        `/admin/llm-gateway/accounts/${encodeURIComponent(accountName)}/rate-limit-reset-credits`,
+        basePath,
       );
       setSelected(null);
-      setResetCredits({ accountName, details });
+      setResetCredits({ accountName, basePath, details });
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : String(loadError));
     } finally {
@@ -826,10 +827,16 @@ export function InventoryPage(props: { kind: InventoryKind }) {
     setError(null);
     try {
       const result = await gatewayApi.mutate(
-        `/admin/llm-gateway/accounts/${encodeURIComponent(consumeCredit.accountName)}/rate-limit-reset-credits/consume`,
+        `${consumeCredit.basePath}/consume`,
         "POST",
-        { idempotency_key: window.crypto.randomUUID(), credit_id: consumeCredit.creditId },
+        { idempotency_key: consumeCredit.idempotencyKey, credit_id: consumeCredit.creditId },
       );
+      if (result.code === "failed" || result.code === "uncertain") {
+        setError(text(result.message, "重置未确认完成，请刷新额度和重置卡状态。"));
+        await load();
+        setError(text(result.message, "重置未确认完成，请刷新额度和重置卡状态。"));
+        return;
+      }
       setConsumeCredit(null);
       setResetCredits(null);
       setMutationResult(result);
@@ -915,7 +922,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
             proxies={proxyConfigs}
             onUpdated={setSelected}
             onReload={load}
-            onOpenResetCredits={accountProvider === "codex" ? (account) => void openResetCredits(account) : undefined}
+            onOpenResetCredits={accountProvider === "codex" || (accountProvider === "cursor" && text(selected.upstream_provider) === "grok") ? (account) => void openResetCredits(account) : undefined}
           />
         </section>
       ) : keyWorkspaceOpen && selected && keyProvider ? (
@@ -1042,20 +1049,20 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         {resetCredits ? (
           <div className="console-detail-stack">
             <InlineNotice tone={numberValue(resetCredits.details.available_count) > 0 ? "warning" : "info"}>
-              当前可用 {compactNumber(resetCredits.details.available_count)} 个；每次提交都使用新的浏览器安全随机幂等键。
+              当前可用 {compactNumber(resetCredits.details.available_count)} 个；同一次兑换的重试会复用幂等键，避免重复消费。
             </InlineNotice>
             <div className="console-reset-credit-list">
               {resetCreditRows.map((credit, index) => {
                 const available = text(credit.status).toLowerCase() === "available";
                 return (
                   <div key={text(credit.id, String(index))}>
-                    <span><strong>{text(credit.title, text(credit.id))}</strong><small>{text(credit.description, `${text(credit.status)} · expires ${text(credit.expires_at)}`)}</small></span>
+                    <span><strong>{text(credit.title, text(credit.id))}</strong><small>{text(credit.description, `${text(credit.status)} · expires ${formatTime(credit.expires_at)}`)}</small></span>
                     <button
                       type="button"
                       className="primary"
                       disabled={!available}
                       onClick={() => {
-                        setConsumeCredit({ accountName: resetCredits.accountName, creditId: credit.id ?? null });
+                        setConsumeCredit({ accountName: resetCredits.accountName, basePath: resetCredits.basePath, idempotencyKey: window.crypto.randomUUID(), creditId: credit.id ?? null });
                       }}
                     >
                       <RotateCcw size={15} />使用
@@ -1063,14 +1070,14 @@ export function InventoryPage(props: { kind: InventoryKind }) {
                   </div>
                 );
               })}
-              {resetCreditRows.length === 0 && numberValue(resetCredits.details.available_count) > 0 ? (
+              {props.kind === "codex-accounts" && resetCreditRows.length === 0 && numberValue(resetCredits.details.available_count) > 0 ? (
                 <div>
                   <span><strong>服务端可用 credit</strong><small>旧版上游只返回数量，不提供可选 credit ID。</small></span>
                   <button
                     type="button"
                     className="primary"
                     onClick={() => {
-                      setConsumeCredit({ accountName: resetCredits.accountName, creditId: null });
+                      setConsumeCredit({ accountName: resetCredits.accountName, basePath: resetCredits.basePath, idempotencyKey: window.crypto.randomUUID(), creditId: null });
                     }}
                   >
                     <RotateCcw size={15} />使用

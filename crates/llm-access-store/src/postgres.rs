@@ -43,6 +43,7 @@ mod cursor_account;
 mod decode;
 mod dispatch;
 mod dispatch_apply;
+mod grok_reset_credit;
 pub use dispatch::PostgresDispatchSource;
 
 /// Compatibility helper for the former startup-wait 503.

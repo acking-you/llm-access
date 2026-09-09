@@ -17,6 +17,7 @@ pub mod cursor_credential_refresh;
 pub mod cursor_snapshot_refresh;
 mod email;
 mod geoip;
+pub mod grok_reset_credit;
 /// Local Kiro endpoints.
 pub mod kiro;
 mod kiro_cache_snapshot;
@@ -135,6 +136,7 @@ pub struct CursorAdminState {
     admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
     admin_cursor_account_store: Arc<dyn AdminCursorAccountStore>,
     cursor_credential_refresher: Arc<cursor_credential_refresh::CursorCredentialRefresher>,
+    grok_reset_service: Arc<grok_reset_credit::GrokResetService>,
 }
 
 impl CursorAdminState {
@@ -149,7 +151,13 @@ impl CursorAdminState {
         let cursor_credential_refresher = cursor_credential_refresh::CursorCredentialRefresher::new(
             Arc::clone(&admin_cursor_account_store),
         );
+        let grok_reset_service = grok_reset_credit::GrokResetService::new(
+            admin_cursor_account_store.clone(),
+            cursor_credential_refresher.clone(),
+            Arc::new(llm_access_core::store::EmptyGrokResetCreditStore),
+        );
         Self {
+            grok_reset_service,
             admin_config_store,
             admin_key_store,
             admin_account_group_store,
@@ -157,6 +165,24 @@ impl CursorAdminState {
             admin_cursor_account_store,
             cursor_credential_refresher,
         }
+    }
+
+    /// Enable Grok reset mutations with durable claim storage.
+    pub fn with_grok_reset_store(
+        mut self,
+        store: Arc<dyn llm_access_core::store::GrokResetCreditStore>,
+    ) -> Self {
+        self.grok_reset_service = grok_reset_credit::GrokResetService::new(
+            self.admin_cursor_account_store.clone(),
+            self.cursor_credential_refresher.clone(),
+            store,
+        );
+        self
+    }
+
+    /// Share Grok reset coordination with the maintenance loop.
+    pub fn grok_reset_service(&self) -> Arc<grok_reset_credit::GrokResetService> {
+        Arc::clone(&self.grok_reset_service)
     }
 
     /// Share the account-scoped refresh coordinator with the Cursor data plane.

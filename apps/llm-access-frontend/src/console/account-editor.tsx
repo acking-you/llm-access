@@ -63,6 +63,9 @@ interface KiroDraft {
 }
 
 interface CursorDraft {
+  grok: boolean;
+  autoResetEnabled: boolean;
+  autoResetThreshold: string;
   requestMax: string;
   requestRpm: string;
   requestMin: string;
@@ -130,6 +133,9 @@ function kiroDraft(account: JsonObject): KiroDraft {
 
 function cursorDraft(account: JsonObject): CursorDraft {
   return {
+    grok: text(account.upstream_provider) === "grok",
+    autoResetEnabled: boolValue(account.auto_reset_rate_limit_enabled),
+    autoResetThreshold: optionalNumberText(account.auto_reset_rate_limit_threshold_percent) || "3",
     requestMax: optionalNumberText(account.request_max_concurrency),
     requestRpm: optionalNumberText(account.request_rpm_limit) || "30",
     requestMin: optionalNumberText(account.request_min_start_interval_ms),
@@ -230,6 +236,7 @@ function cursorMutationBody(cursor: CursorDraft): JsonObject {
     request_max_concurrency_unlimited: requestMax === null,
     request_min_start_interval_ms_unlimited: requestMin === null,
     ...proxyPatch(cursor.proxy),
+    ...(cursor.grok ? { auto_reset_rate_limit_enabled: cursor.autoResetEnabled, auto_reset_rate_limit_threshold_percent: parseInteger(cursor.autoResetThreshold, "自动 Reset 阈值", { min: 1, max: 100 }) } : {}),
   };
 }
 
@@ -784,12 +791,17 @@ export function AccountEditor(props: AccountEditorProps) {
               <label className="console-form-field"><span>最小起步间隔（ms）</span><input type="number" min="0" value={cursor.requestMin} placeholder="不限制" onChange={(event) => setCursor({ ...cursor, requestMin: event.target.value })} /><small>留空表示不设置额外间隔。</small></label>
               <ProxySelect value={cursor.proxy} proxies={props.proxies} onChange={(proxy) => setCursor({ ...cursor, proxy })} />
             </div>
+            {cursor.grok ? <div className="console-toggle-grid">
+              <label><input type="checkbox" checked={cursor.autoResetEnabled} onChange={(event) => setCursor({ ...cursor, autoResetEnabled: event.target.checked })} /><span><b>自动使用 Reset Credit</b><small>定期检查 Grok Build 周额度，优先使用最早过期的可用重置卡。</small></span></label>
+              <label className="threshold"><span><b>自动 Reset 阈值</b><small>剩余额度低于此百分比时触发。</small></span><input type="number" min="1" max="100" required value={cursor.autoResetThreshold} onChange={(event) => setCursor({ ...cursor, autoResetThreshold: event.target.value })} /><em>%</em></label>
+            </div> : null}
             <div className="console-form-actions"><button type="submit" className="primary" disabled={busy}><Save size={15} />{pending === "保存 Cursor/Grok 账号设置" ? "保存中…" : "保存账号设置"}</button></div>
           </form>
 
           <section className="console-account-section">
             <div className="console-section-head"><h3>账号操作</h3></div>
             <div className="console-operation-grid">
+              {cursor.grok ? <button type="button" className="ghost" disabled={busy} onClick={() => props.onOpenResetCredits?.(current)}><RotateCcw size={15} />查看 / 使用 Reset Credit</button> : null}
               <button type="button" className="ghost" disabled={busy} onClick={() => void mutate("刷新上游信息", `${accountBase}/refresh-upstream`, "POST")}><RefreshCw size={15} />刷新上游信息</button>
               <button type="button" className={statusDisabled ? "primary subtle" : "danger"} disabled={busy} onClick={() => void mutate(statusDisabled ? "启用账号" : "禁用账号", accountBase, "PATCH", { status: statusDisabled ? "active" : "disabled" }, { status: statusDisabled ? "active" : "disabled" })}><ShieldCheck size={15} />{statusDisabled ? "启用账号" : "禁用账号"}</button>
             </div>

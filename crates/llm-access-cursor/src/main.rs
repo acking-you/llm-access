@@ -17,9 +17,10 @@ use llm_access_core::{
     },
 };
 use llm_access_cursor::{
+    AppState,
     config::{Cli, Command, ServeConfig},
     dispatch_snapshot::{CursorDispatchCache, CursorDispatchSource, MIN_REFRESH_INTERVAL},
-    journal_bridge, AppState,
+    journal_bridge,
 };
 use llm_access_cursor_protocol::monitor::MonitorHandle;
 use llm_access_store::postgres::PostgresControlRepository;
@@ -121,8 +122,11 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         repository.clone() as Arc<dyn AdminAccountUsageStore>,
         repository.clone() as Arc<dyn AdminCursorAccountStore>,
     );
+    let admin = admin.with_grok_reset_store(repository.clone());
+    let grok_resets = admin.grok_reset_service();
     let credential_refresher = admin.credential_refresher();
     tokio::spawn(run_account_snapshot_refresh_loop(
+        grok_resets,
         Arc::clone(&account_store),
         Arc::clone(&credential_refresher),
         Arc::clone(&dispatch),
@@ -147,13 +151,18 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         "llm-access Cursor/Grok data plane listening"
     );
     let oauth = llm_access::oauth::router(repository, llm_access::oauth::OAuthAdminPlane::Cursor);
-    axum::serve(listener, llm_access_cursor::http::router_with_admin(state, oauth))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("serve llm-access-cursor")
+    axum::serve(
+        listener,
+        llm_access_cursor::http::router_with_admin(state, oauth)
+            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("serve llm-access-cursor")
 }
 
 async fn run_account_snapshot_refresh_loop(
+    grok_resets: Arc<llm_access::grok_reset_credit::GrokResetService>,
     accounts: Arc<dyn AdminCursorAccountStore>,
     credential_refresher: Arc<llm_access::cursor_credential_refresh::CursorCredentialRefresher>,
     dispatch: Arc<CursorDispatchCache>,
@@ -164,6 +173,7 @@ async fn run_account_snapshot_refresh_loop(
         let report = match llm_access::cursor_snapshot_refresh::refresh_active_accounts(
             accounts.as_ref(),
             credential_refresher.as_ref(),
+            Some(grok_resets.as_ref()),
         )
         .await
         {

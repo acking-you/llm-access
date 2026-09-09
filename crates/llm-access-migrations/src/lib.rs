@@ -451,6 +451,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "grok_bot_oauth",
         sql: include_str!("../migrations/postgres/0085_grok_bot_oauth.sql"),
     },
+    SqlMigration {
+        version: 86,
+        name: "grok_reset_credits",
+        sql: include_str!("../migrations/postgres/0086_grok_reset_credits.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

@@ -75,7 +75,7 @@ pub async fn fetch_admin_cursor_snapshot(
 
     match credential.upstream_provider {
         CursorUpstream::Cursor => fetch_cursor_snapshot(&client, &access_token).await,
-        CursorUpstream::Grok => fetch_grok_snapshot(&client, &access_token).await,
+        CursorUpstream::Grok => fetch_grok_snapshot(&client, &access_token, credential).await,
         CursorUpstream::GrokBot => fetch_grok_bot_snapshot(&client, &access_token, &auth).await,
     }
 }
@@ -154,6 +154,7 @@ async fn fetch_grok_bot_snapshot_at(
         email: identity.email.clone(),
         user_id: identity.user_id.clone(),
         snapshot: AdminCursorUpstreamSnapshot {
+            reset_credits: None,
             identity,
             plan: None,
             usage: Some(AdminCursorUpstreamUsage {
@@ -269,6 +270,7 @@ async fn fetch_cursor_snapshot(
         email: identity.email.clone(),
         user_id: identity.user_id.clone(),
         snapshot: AdminCursorUpstreamSnapshot {
+            reset_credits: None,
             identity,
             plan,
             usage,
@@ -283,6 +285,7 @@ async fn fetch_cursor_snapshot(
 async fn fetch_grok_snapshot(
     client: &reqwest::Client,
     access_token: &str,
+    credential: &AdminCursorAccountCredential,
 ) -> anyhow::Result<RefreshedAdminCursorSnapshot> {
     let base = crate::config::grok_base_url();
     let version = crate::config::grok_client_version();
@@ -305,8 +308,23 @@ async fn fetch_grok_snapshot(
         get_grok(client, &models_url, access_token, &version, Some(&user_id), email.as_deref());
     let billing_call =
         get_grok(client, &billing_url, access_token, &version, Some(&user_id), email.as_deref());
-    let (models_result, billing_result) = tokio::join!(models_call, billing_call);
+    let resets_call = async {
+        let reset_client = crate::grok_reset::GrokResetClient::new(credential)?;
+        reset_client
+            .inventory(access_token)
+            .await
+            .map_err(anyhow::Error::from)
+    };
+    let (models_result, billing_result, resets_result) =
+        tokio::join!(models_call, billing_call, resets_call);
     let mut warnings = Vec::new();
+    let reset_credits = match resets_result {
+        Ok(credits) => Some(credits),
+        Err(error) => {
+            warnings.push(format!("Grok reset-token inventory failed: {error}"));
+            None
+        },
+    };
     let models = match models_result {
         Ok(value) => parse_grok_models(&value),
         Err(error) => {
@@ -334,6 +352,7 @@ async fn fetch_grok_snapshot(
         email,
         user_id: Some(user_id),
         snapshot: AdminCursorUpstreamSnapshot {
+            reset_credits,
             identity,
             plan: Some(AdminCursorUpstreamPlan {
                 name: subscription_tier,

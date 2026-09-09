@@ -27,6 +27,16 @@ pub async fn refresh_account(
     credential_refresher: &CursorCredentialRefresher,
     name: &str,
 ) -> anyhow::Result<AdminCursorAccount> {
+    Ok(refresh_account_with_credential(store, credential_refresher, name)
+        .await?
+        .0)
+}
+
+pub(crate) async fn refresh_account_with_credential(
+    store: &dyn AdminCursorAccountStore,
+    credential_refresher: &CursorCredentialRefresher,
+    name: &str,
+) -> anyhow::Result<(AdminCursorAccount, llm_access_core::store::AdminCursorAccountCredential)> {
     let mut credential = credential_refresher.credential_for_snapshot(name).await?;
     let refreshed =
         match fetch_snapshot_with_auth_retry(credential_refresher, &mut credential).await {
@@ -44,9 +54,9 @@ pub async fn refresh_account(
             },
         };
     let updated_at_ms = now_ms();
-    store
+    let account = store
         .patch_admin_cursor_account(name, AdminCursorAccountPatch {
-            expected_auth_json: Some(credential.auth_json),
+            expected_auth_json: Some(credential.auth_json.clone()),
             email: Some(refreshed.email),
             user_id: Some(refreshed.user_id),
             upstream_snapshot: Some(Some(refreshed.snapshot)),
@@ -56,7 +66,8 @@ pub async fn refresh_account(
             ..AdminCursorAccountPatch::default()
         })
         .await?
-        .ok_or_else(|| anyhow::anyhow!("Cursor account not found"))
+        .ok_or_else(|| anyhow::anyhow!("Cursor account changed during snapshot refresh"))?;
+    Ok((account, credential))
 }
 
 async fn fetch_snapshot_with_auth_retry(
@@ -99,6 +110,7 @@ async fn fetch_snapshot_with_auth_retry(
 pub async fn refresh_active_accounts(
     store: &dyn AdminCursorAccountStore,
     credential_refresher: &CursorCredentialRefresher,
+    grok_resets: Option<&crate::grok_reset_credit::GrokResetService>,
 ) -> anyhow::Result<CursorSnapshotRefreshReport> {
     let accounts = store.list_admin_cursor_accounts().await?;
     let mut report = CursorSnapshotRefreshReport::default();
@@ -107,7 +119,14 @@ pub async fn refresh_active_accounts(
         .filter(|account| account.status == "active")
     {
         report.attempted = report.attempted.saturating_add(1);
-        match refresh_account(store, credential_refresher, &account.name).await {
+        let refreshed = if let Some(resets) = grok_resets
+            .filter(|_| account.upstream_provider == llm_access_core::store::CursorUpstream::Grok)
+        {
+            resets.refresh(&account.name, true).await
+        } else {
+            refresh_account(store, credential_refresher, &account.name).await
+        };
+        match refreshed {
             Ok(_) => {
                 report.refreshed = report.refreshed.saturating_add(1);
                 tracing::info!(
@@ -155,14 +174,14 @@ mod tests {
 
     use llm_access_core::store::EmptyAdminCursorAccountStore;
 
-    use super::{refresh_active_accounts, CursorSnapshotRefreshReport};
+    use super::{CursorSnapshotRefreshReport, refresh_active_accounts};
     use crate::cursor_credential_refresh::CursorCredentialRefresher;
 
     #[tokio::test]
     async fn empty_refresh_pass_has_stable_zero_summary() {
         let store = Arc::new(EmptyAdminCursorAccountStore);
         let refresher = CursorCredentialRefresher::new(store.clone());
-        let report = refresh_active_accounts(store.as_ref(), refresher.as_ref())
+        let report = refresh_active_accounts(store.as_ref(), refresher.as_ref(), None)
             .await
             .expect("empty refresh pass");
         assert_eq!(report, CursorSnapshotRefreshReport::default());

@@ -27,6 +27,11 @@ pub fn grok_base_url() -> String {
     non_empty_env("CCP_GROK_BASE_URL").unwrap_or_else(|| DEFAULT_GROK_BASE_URL.to_string())
 }
 
+/// Consumer billing is separate from the CLI inference proxy.
+pub fn grok_billing_base_url() -> String {
+    non_empty_env("CCP_GROK_BILLING_BASE_URL").unwrap_or_else(|| "https://grok.com".into())
+}
+
 /// Version sent by the Grok adapter.
 pub fn grok_client_version() -> String {
     non_empty_env("CCP_GROK_CLIENT_VERSION")
@@ -246,6 +251,11 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
         pattern_index += 1;
     }
     pattern_index == pattern.len()
+}
+
+/// Internal FlareSolverr v1 endpoint for automatic Grok billing clearance.
+pub fn grok_clearance_solver_url() -> Option<String> {
+    non_empty_env("CCP_GROK_CLEARANCE_SOLVER_URL")
 }
 
 #[cfg(test)]

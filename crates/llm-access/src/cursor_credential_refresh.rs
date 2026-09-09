@@ -182,8 +182,8 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
         Mutex as StdMutex,
+        atomic::{AtomicUsize, Ordering},
     };
 
     use llm_access_core::store::{AdminCursorAccount, CursorUpstream, NewAdminCursorAccount};
@@ -217,6 +217,8 @@ mod tests {
                 request_max_concurrency: None,
                 request_min_start_interval_ms: None,
                 request_rpm_limit: 30,
+                auto_reset_rate_limit_enabled: false,
+                auto_reset_rate_limit_threshold_percent: 3,
                 proxy_mode: "inherit".into(),
                 proxy_config_id: None,
                 last_error: None,

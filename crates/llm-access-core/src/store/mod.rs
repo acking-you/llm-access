@@ -16,6 +16,7 @@ mod codex_status;
 mod config;
 mod cursor_account;
 mod empty;
+mod grok_reset_credit;
 mod groups;
 mod keys;
 mod kiro_account;
@@ -84,10 +85,11 @@ pub use config::{
     UpdateAdminRuntimeConfig, KIRO_BILLABLE_MODEL_FAMILIES,
 };
 pub use cursor_account::{
-    AdminCursorAccount, AdminCursorAccountCredential, AdminCursorAccountPatch,
-    AdminCursorModelBilledUsage, AdminCursorUpstreamIdentity, AdminCursorUpstreamModel,
-    AdminCursorUpstreamPlan, AdminCursorUpstreamSnapshot, AdminCursorUpstreamUsage, CursorUpstream,
-    NewAdminCursorAccount, ProviderCursorRoute, DEFAULT_CURSOR_REQUEST_RPM_LIMIT,
+    default_grok_auto_reset_threshold_percent, AdminCursorAccount, AdminCursorAccountCredential,
+    AdminCursorAccountPatch, AdminCursorModelBilledUsage, AdminCursorUpstreamIdentity,
+    AdminCursorUpstreamModel, AdminCursorUpstreamPlan, AdminCursorUpstreamSnapshot,
+    AdminCursorUpstreamUsage, CursorUpstream, NewAdminCursorAccount, ProviderCursorRoute,
+    DEFAULT_CURSOR_REQUEST_RPM_LIMIT,
 };
 pub use empty::{
     EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore,
@@ -98,6 +100,7 @@ pub use empty::{
     EmptyPublicCommunityStore, EmptyPublicStatusStore, EmptyPublicSubmissionStore,
     EmptyPublicUsageStore, EmptyUsageAnalyticsStore, NoopUsageEventSink, NoopUsageRollupBatchSink,
 };
+pub use grok_reset_credit::*;
 pub use groups::{
     AdminAccountGroup, AdminAccountGroupOption, AdminAccountGroupPatch, AdminAccountGroupsPage,
     NewAdminAccountGroup,
