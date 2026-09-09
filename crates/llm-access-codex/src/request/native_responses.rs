@@ -2,6 +2,8 @@
 //! tool-role repair, validation.
 
 
+use std::ops::Range;
+
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -80,6 +82,14 @@ pub fn apply_codex_model_transport_profile(
             }
             if lite && !responses_lite_enabled {
                 lift_responses_lite_prefix_for_standard(root, true)?;
+            } else if lite {
+                let input = root
+                    .get_mut("input")
+                    .and_then(Value::as_array_mut)
+                    .expect("Lite input is an array");
+                if let Some(prefix) = responses_lite_prefix_range(input)? {
+                    input[..prefix.end].rotate_left(prefix.start);
+                }
             }
             return Ok(lite && responses_lite_enabled);
         }
@@ -405,19 +415,12 @@ fn lift_responses_lite_prefix_for_standard(
     root: &mut Map<String, Value>,
     preserve_instructions: bool,
 ) -> CodexGatewayResult<()> {
-    let additional_tools_indices = root
-        .get("input")
-        .and_then(Value::as_array)
-        .map(|input| responses_lite_additional_tools_indices(input))
-        .unwrap_or_default();
-    if additional_tools_indices.is_empty() {
+    let Some(input) = root.get("input").and_then(Value::as_array) else {
         return Ok(());
-    }
-    if additional_tools_indices.as_slice() != [0] {
-        return Err(bad_request(
-            "Responses Lite input must start with exactly one additional_tools item",
-        ));
-    }
+    };
+    let Some(prefix) = responses_lite_prefix_range(input)? else {
+        return Ok(());
+    };
     match root.get("tools") {
         None | Some(Value::Null) => {},
         Some(Value::Array(tools)) if tools.is_empty() => {},
@@ -434,31 +437,15 @@ fn lift_responses_lite_prefix_for_standard(
             .get_mut("input")
             .and_then(Value::as_array_mut)
             .expect("Responses Lite prefix was found in an input array");
-        let additional_tools = input
-            .first()
-            .and_then(Value::as_object)
-            .expect("additional_tools input item must be an object");
-        if additional_tools.get("role").and_then(Value::as_str) != Some("developer") {
-            return Err(bad_request(
-                "Responses Lite additional_tools must use developer role and an array of tools",
-            ));
-        }
-        let tools = additional_tools
+        let tools = input[prefix.start]
             .get("tools")
             .and_then(Value::as_array)
             .cloned()
-            .ok_or_else(|| {
-                bad_request(
-                    "Responses Lite additional_tools must use developer role and an array of tools",
-                )
-            })?;
-        input.remove(0);
-        if !preserve_instructions
-            && input
-                .first()
-                .is_some_and(is_responses_lite_instruction_item)
-        {
-            input.remove(0);
+            .expect("Lite tool inventory was validated");
+        if preserve_instructions {
+            input.remove(prefix.start);
+        } else {
+            input.drain(prefix);
         }
         tools
     };
@@ -470,14 +457,41 @@ fn lift_responses_lite_prefix_for_standard(
     Ok(())
 }
 
-fn responses_lite_additional_tools_indices(input: &[Value]) -> Vec<usize> {
-    input
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            (item.get("type").and_then(Value::as_str) == Some("additional_tools")).then_some(index)
-        })
-        .collect()
+/// Locate the transport prefix independently of relay-prepended instructions.
+/// Only instruction messages may precede it; never move tool definitions across
+/// conversation history or choose between duplicate inventories.
+fn responses_lite_prefix_range(input: &[Value]) -> CodexGatewayResult<Option<Range<usize>>> {
+    let mut indices = input.iter().enumerate().filter_map(|(index, item)| {
+        (item.get("type").and_then(Value::as_str) == Some("additional_tools")).then_some(index)
+    });
+    let Some(start) = indices.next() else {
+        return Ok(None);
+    };
+    if indices.next().is_some()
+        || !input[..start]
+            .iter()
+            .all(is_responses_lite_instruction_item)
+    {
+        return Err(bad_request(
+            "Responses Lite input must start with exactly one additional_tools item",
+        ));
+    }
+    let additional_tools = &input[start];
+    if additional_tools.get("role").and_then(Value::as_str) != Some("developer")
+        || !additional_tools.get("tools").is_some_and(Value::is_array)
+    {
+        return Err(bad_request(
+            "Responses Lite additional_tools must use developer role and an array of tools",
+        ));
+    }
+    let end = start
+        + 1
+        + usize::from(
+            input
+                .get(start + 1)
+                .is_some_and(is_responses_lite_instruction_item),
+        );
+    Ok(Some(start..end))
 }
 
 fn is_responses_lite_instruction_item(item: &Value) -> bool {
@@ -499,19 +513,6 @@ fn responses_lite_instruction_item(instructions: &str) -> Value {
     })
 }
 
-fn set_responses_lite_instruction_item(root: &mut Map<String, Value>, instructions: &str) {
-    let input = root
-        .get_mut("input")
-        .and_then(Value::as_array_mut)
-        .expect("Responses Lite input was validated as an array");
-    let item = responses_lite_instruction_item(instructions);
-    if input.get(1).is_some_and(is_responses_lite_instruction_item) {
-        input[1] = item;
-    } else {
-        input.insert(1, item);
-    }
-}
-
 fn normalize_native_responses_lite_prefix(
     root: &mut Map<String, Value>,
     profile: &CodexModelTransportProfile,
@@ -521,9 +522,7 @@ fn normalize_native_responses_lite_prefix(
         .get("input")
         .and_then(Value::as_array)
         .ok_or_else(|| bad_request("Responses Lite requires an input array"))?;
-    let additional_tools_indices = responses_lite_additional_tools_indices(input);
-
-    if additional_tools_indices.is_empty() {
+    let Some(mut prefix) = responses_lite_prefix_range(input)? else {
         if root
             .get("previous_response_id")
             .and_then(Value::as_str)
@@ -550,29 +549,17 @@ fn normalize_native_responses_lite_prefix(
             return prepend_responses_lite_prefix(root, tools, instructions);
         }
         return synthesize_native_responses_lite_prefix(root, profile);
-    }
-    if additional_tools_indices.as_slice() != [0] {
-        return Err(bad_request(
-            "Responses Lite input must start with exactly one additional_tools item",
-        ));
-    }
-
-    let additional_tools = &input[0];
-    if additional_tools.get("role").and_then(Value::as_str) != Some("developer")
-        || !additional_tools.get("tools").is_some_and(Value::is_array)
-    {
-        return Err(bad_request(
-            "Responses Lite additional_tools must use developer role and an array of tools",
-        ));
-    }
+    };
 
     let instructions = take_responses_lite_instructions(root)?;
     let tools = take_responses_lite_tools(root)?;
+    let input = root
+        .get_mut("input")
+        .and_then(Value::as_array_mut)
+        .expect("validated Lite input");
     if !tools.is_empty() {
-        let additional_tools = root
-            .get_mut("input")
-            .and_then(Value::as_array_mut)
-            .and_then(|input| input.first_mut())
+        let additional_tools = input
+            .get_mut(prefix.start)
             .and_then(Value::as_object_mut)
             .expect("Responses Lite additional_tools item was validated as an object");
         // Top-level fields describe the current standard Responses request.
@@ -581,20 +568,21 @@ fn normalize_native_responses_lite_prefix(
     }
     if preserve_instructions {
         if let Some(instructions) = instructions {
-            root.get_mut("input")
-                .and_then(Value::as_array_mut)
-                .expect("validated Lite input")
-                .insert(
-                    1,
-                    json!({
-                        "type": "message", "role": "developer",
-                        "content": [{"type": "input_text", "text": instructions}],
-                    }),
-                );
+            input.insert(prefix.start + 1, responses_lite_instruction_item(&instructions));
+            prefix.end += 1;
         }
     } else {
-        set_responses_lite_instruction_item(root, &profile.base_instructions);
+        let item = responses_lite_instruction_item(&profile.base_instructions);
+        if prefix.len() == 2 {
+            input[prefix.start + 1] = item;
+        } else {
+            input.insert(prefix.start + 1, item);
+            prefix.end += 1;
+        }
     }
+    // Keep the tools and their reserved instructions together. Moving only the
+    // tools would let the base-instruction replacement erase a leading message.
+    input[..prefix.end].rotate_left(prefix.start);
     Ok(())
 }
 /// Normalize a native `/responses` request body in place for the upstream.
