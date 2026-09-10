@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -34,23 +34,33 @@ pub(super) struct KiroRuntimeCapabilities {
     pub empty_response_retry_enabled: bool,
     pub truncated_response_retry_enabled: bool,
     pub stream_error_retry_enabled: bool,
+    pub stream_idle_watchdog_enabled: bool,
+    pub auth_expiry_retry_enabled: bool,
+    pub user_agent_refactoring_enabled: bool,
     pub effort_schema_path: Option<EffortSchemaPath>,
     pub effort_levels: Vec<String>,
     pub default_effort_level: Option<String>,
+    pub model: Option<AvailableModel>,
+    pub catalog_available: bool,
 }
 
 impl KiroRuntimeCapabilities {
     pub(super) fn latest_defaults() -> Self {
         Self {
-            // Kiro IDE 1.0.337 uses these values when featureConfiguration is
+            // Kiro IDE 1.0.437 uses these values when featureConfiguration is
             // unavailable; account-scoped values override them at runtime.
             system_prompt_field_enabled: false,
             empty_response_retry_enabled: true,
             truncated_response_retry_enabled: true,
             stream_error_retry_enabled: true,
+            stream_idle_watchdog_enabled: true,
+            auth_expiry_retry_enabled: true,
+            user_agent_refactoring_enabled: false,
             effort_schema_path: None,
             effort_levels: Vec::new(),
             default_effort_level: None,
+            model: None,
+            catalog_available: false,
         }
     }
 
@@ -129,23 +139,79 @@ pub(super) fn clear_kiro_runtime_capability_cache_for_tests() {
         .lock()
         .expect("Kiro capability cache lock")
         .clear();
+    MODEL_CATALOG_CACHE.lock().expect("catalog cache").clear();
     clear_kiro_feature_config_cache_for_tests();
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-struct ListAvailableModelsResponse {
+pub(super) struct ListAvailableModelsResponse {
     #[serde(default)]
-    models: Vec<AvailableModel>,
+    pub models: Vec<AvailableModel>,
     next_token: Option<String>,
+    pub default_model_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AvailableModel {
-    model_id: String,
-    #[serde(default)]
-    additional_model_request_fields_schema: Option<Value>,
+pub(super) struct AvailableModel {
+    pub model_id: String,
+    pub model_name: Option<String>,
+    pub description: Option<String>,
+    pub model_provider: Option<String>,
+    pub rate_multiplier: Option<f64>,
+    pub rate_unit: Option<String>,
+    pub token_limits: Option<ModelTokenLimits>,
+    pub additional_model_request_fields_schema: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ModelTokenLimits {
+    pub max_input_tokens: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+}
+
+type CatalogEntry = Arc<tokio::sync::Mutex<Option<(Instant, ListAvailableModelsResponse)>>>;
+static MODEL_CATALOG_CACHE: LazyLock<Mutex<HashMap<String, CatalogEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(super) async fn resolve_kiro_model_catalog(
+    route: &ProviderKiroRoute,
+    route_store: &dyn ProviderRouteStore,
+) -> anyhow::Result<Option<ListAvailableModelsResponse>> {
+    // An explicitly replaced Runtime must not contact an unrelated production
+    // control plane. Integrators can supply the corresponding management URL.
+    if (std::env::var_os("KIRO_RUNTIME_UPSTREAM_BASE_URL").is_some()
+        || std::env::var_os("KIRO_UPSTREAM_BASE_URL").is_some())
+        && std::env::var_os(KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL_ENV).is_none()
+    {
+        return Ok(None);
+    }
+    let key = format!(
+        "{}\0{}\0{}\0{}",
+        route.routing_identity,
+        route.api_region,
+        route.profile_arn.as_deref().unwrap_or_default(),
+        control_plane_base_url(&route.api_region)
+    );
+    let entry = {
+        let mut cache = MODEL_CATALOG_CACHE
+            .lock()
+            .map_err(|_| anyhow::anyhow!("model catalog cache poisoned"))?;
+        cache.entry(key).or_default().clone()
+    };
+    let mut cached = entry.lock().await;
+    if let Some((at, catalog)) = cached
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < CAPABILITY_CACHE_TTL)
+    {
+        let _ = at;
+        return Ok(Some(catalog.clone()));
+    }
+    let catalog = fetch_model_catalog(route, route_store).await?;
+    *cached = Some((Instant::now(), catalog.clone()));
+    Ok(Some(catalog))
 }
 
 pub(super) async fn resolve_kiro_runtime_capabilities(
@@ -165,10 +231,22 @@ pub(super) async fn resolve_kiro_runtime_capabilities(
     }
 
     let mut capabilities = resolve_kiro_runtime_features(route, route_store).await;
-    let result = fetch_effort_schema_path(route, route_store, model_id).await;
+    let result = resolve_kiro_model_catalog(route, route_store).await;
     let result = match result {
-        Ok(schema) => {
-            if let Some(schema) = schema {
+        Ok(catalog) => {
+            capabilities.catalog_available = catalog.is_some();
+            capabilities.model = catalog.and_then(|catalog| {
+                catalog
+                    .models
+                    .into_iter()
+                    .find(|model| model.model_id == model_id)
+            });
+            if let Some(schema) = capabilities
+                .model
+                .as_ref()
+                .and_then(|model| model.additional_model_request_fields_schema.as_ref())
+                .and_then(effort_schema)
+            {
                 capabilities.effort_schema_path = Some(schema.path);
                 capabilities.effort_levels = schema.levels;
                 capabilities.default_effort_level = schema.default_level;
@@ -213,7 +291,141 @@ pub(super) async fn resolve_kiro_runtime_features(
     capabilities.stream_error_retry_enabled = feature_config
         .stream_error_retry_enabled
         .unwrap_or(capabilities.stream_error_retry_enabled);
+    capabilities.stream_idle_watchdog_enabled = feature_gate(
+        "KIRO_FEATURE_STREAM_IDLE_WATCHDOG_ENABLED",
+        feature_config.stream_idle_watchdog_enabled,
+        true,
+    );
+    capabilities.auth_expiry_retry_enabled = feature_gate(
+        "KIRO_FEATURE_AUTH_EXPIRY_RETRY_ENABLED",
+        feature_config.auth_expiry_retry_enabled,
+        true,
+    );
+    capabilities.user_agent_refactoring_enabled = feature_gate(
+        "KIRO_FEATURE_USER_AGENT_REFACTORING_ENABLED",
+        feature_config.user_agent_refactoring_enabled,
+        false,
+    );
     capabilities
+}
+
+fn feature_gate(env: &str, remote: Option<bool>, default: bool) -> bool {
+    std::env::var(env)
+        .ok()
+        .and_then(|value| match value.as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        })
+        .or(remote)
+        .unwrap_or(default)
+}
+
+/// Lists models visible to this key's routed accounts. Managed aliases retain
+/// their own names/prompts while capabilities come from the upstream target.
+pub(super) async fn public_models(
+    key: &llm_access_core::store::AuthenticatedKey,
+    deps: &super::ProviderDispatchDeps,
+) -> anyhow::Result<Value> {
+    use futures_util::StreamExt;
+    let routes = deps
+        .route_store
+        .resolve_kiro_route_candidates(key)
+        .await?
+        .routes;
+    if routes.is_empty() {
+        return Ok(serde_json::to_value(deps.kiro_model_registry.public_models_response())?);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let routes = routes
+        .into_iter()
+        .filter(|route| seen.insert(route.routing_identity.clone()));
+    let mut catalogs = futures_util::stream::iter(routes)
+        .map(|route| async move {
+            let route = super::route_selection::hydrate_kiro_route_for_dispatch(
+                route,
+                deps.route_store.as_ref(),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("model discovery route could not be hydrated"))?;
+            resolve_kiro_model_catalog(&route, deps.route_store.as_ref()).await
+        })
+        .buffer_unordered(4);
+    let mut models = std::collections::BTreeMap::new();
+    let mut defaults = std::collections::BTreeSet::new();
+    let mut isolated_runtime = false;
+    while let Some(catalog) = catalogs.next().await {
+        match catalog? {
+            Some(catalog) => {
+                defaults.extend(catalog.default_model_id);
+                for model in catalog.models {
+                    models.entry(model.model_id.clone()).or_insert(model);
+                }
+            },
+            None => isolated_runtime = true,
+        }
+    }
+    if isolated_runtime && models.is_empty() {
+        return Ok(serde_json::to_value(deps.kiro_model_registry.public_models_response())?);
+    }
+    let mut data = std::collections::BTreeMap::new();
+    for model in models.values() {
+        if deps
+            .kiro_model_registry
+            .resolve(&model.model_id)
+            .is_some_and(|managed| !managed.enabled)
+        {
+            continue;
+        }
+        data.insert(
+            model.model_id.clone(),
+            model.public_entry(&model.model_id, None, defaults.contains(&model.model_id)),
+        );
+    }
+    for managed in deps
+        .kiro_model_registry
+        .list()
+        .into_iter()
+        .filter(|model| model.enabled)
+    {
+        let target = llm_access_kiro::anthropic::converter::map_model(&managed.target_model_id)
+            .unwrap_or(managed.target_model_id.clone());
+        if let Some(model) = models.get(&target) {
+            data.insert(
+                managed.model_id.clone(),
+                model.public_entry(
+                    &managed.model_id,
+                    Some(&managed.display_name),
+                    defaults.contains(&target),
+                ),
+            );
+        }
+    }
+    Ok(
+        serde_json::json!({"object": "list", "data": data.into_values().collect::<Vec<_>>(), "default_model_ids": defaults}),
+    )
+}
+
+impl AvailableModel {
+    fn public_entry(&self, id: &str, name: Option<&str>, is_default: bool) -> Value {
+        let effort = self
+            .additional_model_request_fields_schema
+            .as_ref()
+            .and_then(effort_schema);
+        serde_json::json!({
+            "id": id, "object": "model", "type": "model", "created": 0,
+            "display_name": name.or(self.model_name.as_deref()).unwrap_or(id),
+            "owned_by": self.model_provider.as_deref().unwrap_or("kiro"),
+            "description": self.description, "is_default": is_default,
+            "max_tokens": self.token_limits.as_ref().and_then(|limits| limits.max_output_tokens),
+            "context_window": self.token_limits.as_ref().and_then(|limits| limits.max_input_tokens),
+            "token_limits": self.token_limits,
+            "rate_multiplier": self.rate_multiplier, "rate_unit": self.rate_unit,
+            "effort_levels": effort.as_ref().map(|effort| &effort.levels),
+            "default_effort": effort.as_ref().and_then(|effort| effort.default_level.as_ref()),
+            "additional_model_request_fields_schema": self.additional_model_request_fields_schema,
+        })
+    }
 }
 
 fn cached_capabilities(cache_key: &str) -> Option<Result<KiroRuntimeCapabilities, String>> {
@@ -292,22 +504,16 @@ fn cache_capability_result(
     }
 }
 
-async fn fetch_effort_schema_path(
+async fn fetch_model_catalog(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
-    model_id: &str,
-) -> anyhow::Result<Option<EffortCapability>> {
-    if (std::env::var_os("KIRO_RUNTIME_UPSTREAM_BASE_URL").is_some()
-        || std::env::var_os("KIRO_UPSTREAM_BASE_URL").is_some())
-        && std::env::var_os(KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL_ENV).is_none()
-    {
-        return Ok(None);
-    }
+) -> anyhow::Result<ListAvailableModelsResponse> {
     let context = kiro_refresh::ensure_context_for_route(route, route_store, false).await?;
     let endpoint = control_plane_base_url(&route.api_region);
     let client =
         provider_client(route.proxy.as_ref()).context("build Kiro control-plane client")?;
     let mut next_token = None::<String>;
+    let mut catalog = ListAvailableModelsResponse::default();
     for _ in 0..MAX_MODEL_PAGES {
         let mut query = vec![("origin", "AI_EDITOR".to_string())];
         if let Some(profile_arn) = route
@@ -329,15 +535,13 @@ async fn fetch_effort_schema_path(
             .json::<ListAvailableModelsResponse>()
             .await
             .context("parse Kiro List-Available-Models")?;
-        if let Some(model) = page.models.iter().find(|model| model.model_id == model_id) {
-            return Ok(model
-                .additional_model_request_fields_schema
-                .as_ref()
-                .and_then(effort_schema));
+        catalog.models.extend(page.models);
+        if page.default_model_id.is_some() {
+            catalog.default_model_id = page.default_model_id;
         }
-        next_token = page.next_token;
+        next_token = page.next_token.filter(|token| !token.is_empty());
         if next_token.is_none() {
-            return Ok(None);
+            return Ok(catalog);
         }
     }
     bail!("Kiro List-Available-Models exceeded pagination cap")
@@ -352,7 +556,10 @@ async fn send_list_available_models(
 ) -> anyhow::Result<reqwest::Response> {
     for attempt in 1..=CONTROL_PLANE_MAX_ATTEMPTS {
         let request = add_kiro_control_plane_headers(
-            client.get(url).query(query),
+            client
+                .get(url)
+                .query(query)
+                .timeout(Duration::from_secs(15)),
             url,
             access_token,
             auth,
@@ -518,6 +725,7 @@ mod tests {
                 "max".to_string(),
             ],
             default_effort_level: Some("high".to_string()),
+            ..KiroRuntimeCapabilities::latest_defaults()
         };
         let implicit = adaptive_request(Some("xhigh"));
         assert_eq!(

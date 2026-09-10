@@ -28,6 +28,9 @@ pub(super) struct KiroFeatureConfig {
     pub empty_response_retry_enabled: Option<bool>,
     pub truncated_response_retry_enabled: Option<bool>,
     pub stream_error_retry_enabled: Option<bool>,
+    pub stream_idle_watchdog_enabled: Option<bool>,
+    pub auth_expiry_retry_enabled: Option<bool>,
+    pub user_agent_refactoring_enabled: Option<bool>,
 }
 
 impl KiroFeatureConfig {
@@ -37,6 +40,9 @@ impl KiroFeatureConfig {
             empty_response_retry_enabled: bool_value(values, "empty_response_retry"),
             truncated_response_retry_enabled: bool_value(values, "truncated_response_retry"),
             stream_error_retry_enabled: bool_value(values, "stream_error_retry"),
+            stream_idle_watchdog_enabled: bool_value(values, "stream_idle_watchdog"),
+            auth_expiry_retry_enabled: bool_value(values, "auth_expiry_retry"),
+            user_agent_refactoring_enabled: bool_value(values, "user_agent_refactoring_enabled"),
         }
     }
 }
@@ -194,6 +200,7 @@ mod tests {
             empty_response_retry_enabled: Some(false),
             truncated_response_retry_enabled: None,
             stream_error_retry_enabled: Some(true),
+            ..KiroFeatureConfig::default()
         });
     }
 }

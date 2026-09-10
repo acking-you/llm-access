@@ -167,7 +167,9 @@ pub fn convert_normalized_request_with_resolved_session_and_profile(
     profile: Option<&KiroRequestProfile>,
 ) -> Result<ConversionResult, ConversionError> {
     let req = &normalized.request;
-    let model_id = map_model(&req.model)
+    let model_id = profile
+        .and_then(|profile| profile.upstream_model_id.clone())
+        .or_else(|| map_model(&req.model))
         .ok_or_else(|| ConversionError::UnsupportedModel(req.model.clone()))?;
     if request_validation_enabled {
         validate_messages_request(req)?;
@@ -225,11 +227,28 @@ pub fn convert_normalized_request_with_resolved_session_and_profile(
     context = context.with_tool_results(validated_tool_results);
     user_input = user_input.with_context(context).with_origin("AI_EDITOR");
 
+    let mut conversation_state = ConversationState::new(resolved_conversation.conversation_id)
+        .with_root_conversation_id(resolved_conversation.root_conversation_id)
+        .with_chat_trigger_type("MANUAL")
+        .with_agent_task_type("vibe")
+        .with_current_message(CurrentMessage::new(user_input))
+        .with_history(history);
+    if let Some(metadata) = req.metadata.as_ref() {
+        if let Some(id) = metadata.agent_continuation_id.as_deref() {
+            if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+                return Err(invalid_request("invalid metadata.agent_continuation_id"));
+            }
+            conversation_state.agent_continuation_id = Some(id.to_string());
+        }
+        if let Some(task_type) = metadata.agent_task_type.as_deref() {
+            if !matches!(task_type, "vibe" | "spectask") {
+                return Err(invalid_request("metadata.agent_task_type must be vibe or spectask"));
+            }
+            conversation_state.agent_task_type = Some(task_type.to_string());
+        }
+    }
     Ok(ConversionResult {
-        conversation_state: ConversationState::new(resolved_conversation.conversation_id)
-            .with_chat_trigger_type("MANUAL")
-            .with_current_message(CurrentMessage::new(user_input))
-            .with_history(history),
+        conversation_state,
         system_prompt,
         tool_name_map,
         session_tracking: resolved_conversation.session_tracking,

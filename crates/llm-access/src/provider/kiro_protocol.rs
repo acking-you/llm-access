@@ -6,6 +6,38 @@ use llm_access_kiro::auth_file::KiroAuthRecord;
 use super::KIRO_PROVIDER_AWS_SDK_VERSION;
 use crate::{kiro_headers, kiro_refresh};
 
+pub(super) fn runtime_headers(
+    features: &super::kiro_capabilities::KiroRuntimeCapabilities,
+    usage_meta: &super::ProviderUsageMetadata,
+    request_body: &[u8],
+) -> kiro_headers::KiroRuntimeHeaders {
+    let headers = serde_json::from_str::<serde_json::Value>(&usage_meta.request_headers_json)
+        .unwrap_or_default();
+    let attribution = match headers
+        .get("x-amzn-kiro-client-attribution")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(value @ ("kiro-ide" | "kiro-cli" | "kiro-web")) => value,
+        Some(_) => "unrecognized",
+        None => "unspecified",
+    };
+    let task = serde_json::from_slice::<serde_json::Value>(request_body)
+        .ok()
+        .and_then(|body| body.pointer("/conversationState/agentTaskType").cloned());
+    kiro_headers::KiroRuntimeHeaders {
+        invocation_id: uuid::Uuid::new_v4().to_string(),
+        attempt: 1,
+        max_attempts: 3,
+        refactored_user_agent: features.user_agent_refactoring_enabled,
+        client_attribution: attribution.to_string(),
+        agent_mode: if task.as_ref().and_then(serde_json::Value::as_str) == Some("spectask") {
+            "spec"
+        } else {
+            "vibe"
+        },
+    }
+}
+
 pub fn normalized_kiro_messages_path(path: &str) -> Option<&'static str> {
     match path {
         "/cc/v1/messages" | "/api/kiro-gateway/cc/v1/messages" => Some("/cc/v1/messages"),
@@ -18,20 +50,23 @@ pub fn add_kiro_upstream_headers(
     upstream_url: &str,
     access_token: &str,
     auth_record: Option<&KiroAuthRecord>,
+    runtime: &kiro_headers::KiroRuntimeHeaders,
 ) -> anyhow::Result<reqwest::RequestBuilder> {
     let auth = auth_record.ok_or_else(|| anyhow::anyhow!("invalid kiro auth record"))?;
     let host = kiro_refresh::upstream_host_header(upstream_url)?;
+    let sdk_request = format!("attempt={}; max={}", runtime.attempt, runtime.max_attempts);
     kiro_headers::add_kiro_headers(upstream, auth, kiro_headers::KiroHeaderConfig {
         upstream_host: &host,
         access_token,
         service: kiro_headers::KiroAwsService::Runtime,
         client_version: KIRO_PROVIDER_AWS_SDK_VERSION,
-        sdk_request: "attempt=1; max=3",
+        sdk_request: &sdk_request,
         content_type: Some("application/json"),
         accept: Some("application/vnd.amazon.eventstream"),
         connection_close: false,
-        agent_mode: Some("vibe"),
+        agent_mode: Some(runtime.agent_mode),
         include_opt_out: true,
+        runtime: Some(runtime),
     })
 }
 pub fn add_kiro_mcp_headers(
@@ -40,20 +75,23 @@ pub fn add_kiro_mcp_headers(
     profile_arn: Option<&str>,
     access_token: &str,
     auth_record: Option<&KiroAuthRecord>,
+    runtime: &kiro_headers::KiroRuntimeHeaders,
 ) -> anyhow::Result<reqwest::RequestBuilder> {
     let auth = auth_record.ok_or_else(|| anyhow::anyhow!("invalid kiro auth record"))?;
     let host = kiro_refresh::upstream_host_header(upstream_url)?;
+    let sdk_request = format!("attempt={}; max={}", runtime.attempt, runtime.max_attempts);
     upstream = kiro_headers::add_kiro_headers(upstream, auth, kiro_headers::KiroHeaderConfig {
         upstream_host: &host,
         access_token,
         service: kiro_headers::KiroAwsService::Runtime,
         client_version: KIRO_PROVIDER_AWS_SDK_VERSION,
-        sdk_request: "attempt=1; max=3",
+        sdk_request: &sdk_request,
         content_type: Some("application/json"),
         accept: None,
         connection_close: false,
         agent_mode: None,
         include_opt_out: false,
+        runtime: Some(runtime),
     })?;
     if let Some(profile_arn) = profile_arn.map(str::trim).filter(|value| !value.is_empty()) {
         upstream = upstream.header("x-amzn-kiro-profile-arn", profile_arn);
@@ -83,6 +121,7 @@ pub fn add_kiro_feature_config_headers(
             connection_close: false,
             agent_mode: None,
             include_opt_out: false,
+            runtime: None,
         })?;
     if let Some(profile_arn) = profile_arn.map(str::trim).filter(|value| !value.is_empty()) {
         upstream = upstream.header("x-amzn-kiro-profile-arn", profile_arn);
@@ -109,5 +148,6 @@ pub fn add_kiro_control_plane_headers(
         connection_close: false,
         agent_mode: None,
         include_opt_out: false,
+        runtime: None,
     })
 }

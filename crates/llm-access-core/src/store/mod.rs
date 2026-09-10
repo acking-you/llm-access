@@ -262,7 +262,7 @@ pub const DEFAULT_KIRO_AUTH_REFRESH_PER_PROXY_MAX_CONCURRENCY: u64 = 1;
 pub const DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS: u64 = 30_000;
 /// Default maximum wait for the first complete event and between later
 /// token-bearing Kiro stream events.
-pub const DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS: u64 = 90_000;
+pub const DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS: u64 = 300_000;
 /// Default usage-event flush batch size.
 pub const DEFAULT_USAGE_EVENT_FLUSH_BATCH_SIZE: u64 = 256;
 /// Default usage-event timed flush interval.

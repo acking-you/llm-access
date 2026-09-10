@@ -1,5 +1,10 @@
 //! Structured Kiro timeout diagnostics shared by dispatch and stream guards.
 
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use futures_util::StreamExt;
+use llm_access_kiro::parser::decoder::EventStreamDecoder;
 use serde_json::{json, Map, Value};
 
 use super::ProviderUsageMetadata;
@@ -7,7 +12,92 @@ use super::ProviderUsageMetadata;
 const MAX_TIMEOUT_EVENTS: usize = 32;
 
 pub(super) const KIRO_HEADERS_TIMEOUT_REASON: &str = "upstream_headers_timeout";
-pub(super) const KIRO_STREAM_IDLE_TIMEOUT_REASON: &str = "stream_token_idle_timeout";
+pub(super) const KIRO_STREAM_IDLE_TIMEOUT_REASON: &str = "stream_idle_timeout";
+
+pub(super) fn watchdog_timeout_ms(configured_ms: u64, enabled: bool) -> u64 {
+    if !enabled {
+        return 0;
+    }
+    std::env::var("KIRO_STREAM_IDLE_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(configured_ms)
+}
+
+pub(super) fn watchdog_warn_ms() -> u64 {
+    std::env::var("KIRO_STREAM_IDLE_WARN_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(60_000)
+}
+
+pub(super) fn record_stream_stall(
+    meta: &mut ProviderUsageMetadata,
+    idle_ms: u64,
+    attempt: usize,
+    tokens: i32,
+) {
+    record_kiro_timeout(meta, KiroTimeoutDiagnostic {
+        phase: "response_stream_warning",
+        reason: "stream_stalled",
+        attempt,
+        timeout_ms: idle_ms,
+        received_output_tokens: tokens,
+        attempt_received_output_tokens: 0,
+        retry_action: "waiting",
+    });
+}
+
+/// Applies the IDE watchdog to buffered responses as well as SSE. Only a
+/// complete EventStream event resets the clock; partial network chunks do not.
+pub(super) async fn read_response_body(
+    response: reqwest::Response,
+    timeout_ms: u64,
+    meta: &mut ProviderUsageMetadata,
+    attempt: usize,
+) -> anyhow::Result<Bytes> {
+    let mut stream = response.bytes_stream();
+    let mut decoder = EventStreamDecoder::new();
+    let mut body = Vec::new();
+    let timeout = Duration::from_millis(timeout_ms);
+    let warn_ms = watchdog_warn_ms();
+    let warn = Duration::from_millis(warn_ms);
+    let mut remaining = timeout;
+    let mut warned = false;
+    loop {
+        let started = Instant::now();
+        let warn_enabled = timeout_ms > 0 && warn_ms > 0 && warn < timeout && !warned;
+        let warning_remaining = remaining.saturating_sub(timeout.saturating_sub(warn));
+        let chunk = tokio::select! {
+            chunk = stream.next() => chunk,
+            _ = tokio::time::sleep(remaining), if timeout_ms > 0 => {
+                record_kiro_timeout(meta, KiroTimeoutDiagnostic {
+                    phase: "response_body", reason: KIRO_STREAM_IDLE_TIMEOUT_REASON,
+                    attempt, timeout_ms, received_output_tokens: 0,
+                    attempt_received_output_tokens: 0, retry_action: "retry_budget",
+                });
+                anyhow::bail!("{KIRO_STREAM_IDLE_TIMEOUT_REASON}: no upstream event for {timeout_ms}ms");
+            }
+            _ = tokio::time::sleep(warning_remaining), if warn_enabled => {
+                remaining = remaining.saturating_sub(started.elapsed());
+                warned = true;
+                record_stream_stall(meta, warn_ms, attempt, 0);
+                continue;
+            }
+        };
+        remaining = remaining.saturating_sub(started.elapsed());
+        let Some(chunk) = chunk else { break };
+        let chunk = chunk?;
+        decoder.feed(&chunk)?;
+        for frame in decoder.decode_iter() {
+            frame?;
+            remaining = timeout;
+            warned = false;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(body))
+}
 
 pub(super) struct KiroTimeoutDiagnostic<'a> {
     pub phase: &'a str,
@@ -101,7 +191,10 @@ fn record_legacy_headers_timeout(meta: &mut ProviderUsageMetadata, timeout_ms: u
 mod tests {
     use serde_json::Value;
 
-    use super::{record_kiro_headers_timeout, record_kiro_timeout, KiroTimeoutDiagnostic};
+    use super::{
+        record_kiro_headers_timeout, record_kiro_timeout, KiroTimeoutDiagnostic,
+        KIRO_STREAM_IDLE_TIMEOUT_REASON,
+    };
     use crate::provider::ProviderUsageMetadata;
 
     #[test]
@@ -110,7 +203,7 @@ mod tests {
         record_kiro_headers_timeout(&mut meta, 30_000, 1, "same_account");
         record_kiro_timeout(&mut meta, KiroTimeoutDiagnostic {
             phase: "response_stream",
-            reason: "stream_token_idle_timeout",
+            reason: KIRO_STREAM_IDLE_TIMEOUT_REASON,
             attempt: 2,
             timeout_ms: 30_000,
             received_output_tokens: 17,
@@ -128,7 +221,7 @@ mod tests {
         assert_eq!(diagnostics["kiro_timeouts"]["events"][1]["received_output_tokens"], 17);
         assert_eq!(
             diagnostics["kiro_timeouts"]["events"][1]["reason"],
-            "stream_token_idle_timeout"
+            KIRO_STREAM_IDLE_TIMEOUT_REASON
         );
         assert_eq!(diagnostics["kiro_upstream_headers_timeout"]["count"], 1);
     }

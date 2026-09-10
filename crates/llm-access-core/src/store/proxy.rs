@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{PROVIDER_CODEX, PROVIDER_CURSOR, PROVIDER_KIRO, usage::ProxyTrafficTotals};
+use super::{usage::ProxyTrafficTotals, PROVIDER_CODEX, PROVIDER_CURSOR, PROVIDER_KIRO};
 
 /// Admin-facing projection of one reusable upstream proxy config.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

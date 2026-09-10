@@ -14,10 +14,10 @@ use super::{
         ProviderAnthropicUpstreamResolution, ProviderAnthropicUpstreamRoute,
     },
     codex_account::{
-        AdminCodexAccount, AdminCodexAccountPageQuery, AdminCodexAccountPatch,
-        AdminCodexAccountsPage, AdminCodexImportJobDetail, AdminCodexImportJobItemResult,
-        AdminCodexImportJobSummary, CodexStatusRefreshTarget, NewAdminCodexAccount,
-        NewAdminCodexImportJob, apply_admin_codex_account_query, summarize_admin_accounts,
+        apply_admin_codex_account_query, summarize_admin_accounts, AdminCodexAccount,
+        AdminCodexAccountPageQuery, AdminCodexAccountPatch, AdminCodexAccountsPage,
+        AdminCodexImportJobDetail, AdminCodexImportJobItemResult, AdminCodexImportJobSummary,
+        CodexStatusRefreshTarget, NewAdminCodexAccount, NewAdminCodexImportJob,
     },
     codex_reset_credit::{
         CodexResetCreditClaimOutcome, CodexResetCreditClaimRequest, CodexResetCreditFinishOutcome,
@@ -34,8 +34,8 @@ use super::{
         NewAdminAccountGroup,
     },
     keys::{
-        AdminKey, AdminKeyPageQuery, AdminKeyPatch, AdminKeysPage, AdminPageRequest, NewAdminKey,
-        apply_admin_key_query, summarize_admin_keys,
+        apply_admin_key_query, summarize_admin_keys, AdminKey, AdminKeyPageQuery, AdminKeyPatch,
+        AdminKeysPage, AdminPageRequest, NewAdminKey,
     },
     kiro_account::{
         AdminKiroAccount, AdminKiroAccountPageQuery, AdminKiroAccountPatch, AdminKiroAccountsPage,
@@ -499,7 +499,7 @@ pub trait AdminModerationStore: Send + Sync {
     /// Delete one keyword by id and release its unreviewed active bans. Returns
     /// the deleted keyword when found.
     async fn delete_moderation_keyword(&self, id: i64)
-    -> anyhow::Result<Option<ModerationKeyword>>;
+        -> anyhow::Result<Option<ModerationKeyword>>;
 
     /// List all configured allowlist phrases for runtime snapshots.
     async fn list_moderation_allowlist_keywords(

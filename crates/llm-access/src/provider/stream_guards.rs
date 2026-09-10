@@ -867,12 +867,15 @@ pub async fn stream_kiro_upstream_response(
             .boxed();
             let mut decoder = EventStreamDecoder::new();
             let mut first_kiro_frame_marked = response.prefetched_complete_frame;
+            let watchdog_enabled = guard.route.stream_idle_timeout_ms > 0;
             let idle_timeout = Duration::from_millis(guard.route.stream_idle_timeout_ms);
+            let warn_ms = super::kiro_timeout::watchdog_warn_ms();
+            let warn_duration = Duration::from_millis(warn_ms);
+            let mut stall_warned = false;
             // Count only time spent waiting on the upstream body. Time spent
             // yielding already translated SSE to a slow downstream consumer
             // is backpressure, not evidence that Kiro stopped producing
-            // tokens. Non-token frames consume this budget without resetting
-            // it, so heartbeats cannot keep a stalled generation alive.
+            // events. Every decoded event resets the budget, matching Kiro IDE.
             let mut idle_wait_remaining = response.idle_wait_remaining.min(idle_timeout);
             let keepalive_timer = tokio::time::sleep(KIRO_DOWNSTREAM_KEEPALIVE_INTERVAL);
             tokio::pin!(keepalive_timer);
@@ -889,6 +892,7 @@ pub async fn stream_kiro_upstream_response(
                 // client backpressure for an upstream token stall.
                 let idle_timer = tokio::time::sleep(idle_wait_remaining);
                 tokio::pin!(idle_timer);
+                let warning_remaining = idle_wait_remaining.saturating_sub(idle_timeout.saturating_sub(warn_duration));
                 let chunk = tokio::select! {
                     chunk_result = body_stream.next() => {
                         idle_wait_remaining =
@@ -904,14 +908,20 @@ pub async fn stream_kiro_upstream_response(
                             None => break 'read_attempt,
                         }
                     }
-                    _ = &mut idle_timer => {
+                    _ = &mut idle_timer, if watchdog_enabled => {
                         stream_token_idle_timeout = true;
                         break 'read_attempt;
+                    }
+                    _ = tokio::time::sleep(warning_remaining), if watchdog_enabled && warn_ms > 0 && warn_duration < idle_timeout && !stall_warned => {
+                        idle_wait_remaining = idle_wait_remaining.saturating_sub(wait_started.elapsed());
+                        stall_warned = true;
+                        super::kiro_timeout::record_stream_stall(&mut guard.usage_meta, warn_ms, attempt + 1 - model_attempt_base, guard.stream_ctx.received_output_tokens());
+                        continue 'read_attempt;
                     }
                     _ = &mut keepalive_timer => {
                         idle_wait_remaining =
                             idle_wait_remaining.saturating_sub(wait_started.elapsed());
-                        if idle_wait_remaining.is_zero() {
+                        if watchdog_enabled && idle_wait_remaining.is_zero() {
                             stream_token_idle_timeout = true;
                             break 'read_attempt;
                         }
@@ -964,11 +974,9 @@ pub async fn stream_kiro_upstream_response(
                         }
                         initial_events_sent = true;
                     }
-                    let received_tokens_before_event = guard.stream_ctx.received_output_tokens();
+                    idle_wait_remaining = idle_timeout;
+                    stall_warned = false;
                     let translated = guard.stream_ctx.process_kiro_event(&event);
-                    if guard.stream_ctx.received_output_tokens() > received_tokens_before_event {
-                        idle_wait_remaining = idle_timeout;
-                    }
                     if guard.stream_ctx.upstream_failure().is_some() {
                         break 'read_attempt;
                     }
@@ -1679,7 +1687,14 @@ pub async fn non_stream_kiro_response(
     let (status, events) = loop {
         attempt += 1;
         let status = response.status();
-        let bytes = match response.bytes().await {
+        let bytes = match super::kiro_timeout::read_response_body(
+            response,
+            ctx.route.stream_idle_timeout_ms,
+            &mut usage_meta,
+            attempt,
+        )
+        .await
+        {
             Ok(bytes) => bytes,
             Err(err)
                 if retry_budget.try_stream_error_retry(StreamErrorRetryInput {

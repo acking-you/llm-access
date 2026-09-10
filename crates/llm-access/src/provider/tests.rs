@@ -14582,7 +14582,7 @@ async fn kiro_generate_headers_include_runtime_middleware_for_external_idp_inter
     assert!(requests[0]
         .x_amz_user_agent
         .as_deref()
-        .is_some_and(|value| value.contains("KiroIDE/1.0.337/")));
+        .is_some_and(|value| value.contains("KiroIDE/1.0.437/")));
     assert!(requests[0]
         .user_agent
         .as_deref()
@@ -14844,7 +14844,7 @@ async fn kiro_stream_token_idle_timeout_is_forwarded_as_retryable_without_same_a
     assert_eq!(diagnostics.pointer("/kiro_timeouts/count"), Some(&json!(1)));
     assert_eq!(
         diagnostics.pointer("/kiro_timeouts/events/0/reason"),
-        Some(&json!("stream_token_idle_timeout"))
+        Some(&json!("stream_idle_timeout"))
     );
     assert_eq!(
         diagnostics.pointer("/kiro_timeouts/events/0/phase"),
@@ -16705,7 +16705,7 @@ async fn kiro_dispatch_keeps_thinking_model_tags_on_current_turn_only() {
     assert_eq!(requests.len(), 1);
     let state = &requests[0].body["conversationState"];
     assert!(state.get("agentContinuationId").is_none());
-    assert!(state.get("agentTaskType").is_none());
+    assert_eq!(state.get("agentTaskType").and_then(|v| v.as_str()), Some("vibe"));
     let current = &state["currentMessage"]["userInputMessage"];
     assert_eq!(current["modelId"], "claude-opus-4.7");
     let current_content = current["content"].as_str().expect("current content");
@@ -16770,7 +16770,7 @@ async fn kiro_dispatch_applies_latest_runtime_feature_configuration() {
         .iter()
         .find(|request| request.path == "/featureConfiguration")
         .expect("feature configuration request");
-    assert_eq!(feature_request.body["query"], "origin=AI_EDITOR&version=1.0.337");
+    assert_eq!(feature_request.body["query"], "origin=AI_EDITOR&version=1.0.437");
     assert_eq!(feature_request.body["profileArn"], "arn:aws:kiro:test");
     assert!(feature_request
         .user_agent

@@ -53,8 +53,10 @@ fn generated_fallback(
     source_name: Option<&'static str>,
     source_value_preview: Option<String>,
 ) -> ResolvedConversationId {
+    let conversation_id = Uuid::new_v4().to_string();
     ResolvedConversationId {
-        conversation_id: Uuid::now_v7().to_string(),
+        root_conversation_id: conversation_id.clone(),
+        conversation_id,
         session_tracking: SessionTracking {
             source: SessionIdSource::GeneratedFallback(reason),
             source_name,
@@ -66,9 +68,56 @@ fn generated_fallback(
 pub fn resolve_conversation_id_from_metadata(
     metadata: Option<&Metadata>,
 ) -> ResolvedConversationId {
+    let mut resolved = resolve_metadata_session(metadata);
+    resolved.root_conversation_id =
+        resolve_root_conversation_id(metadata, &resolved.conversation_id);
+    resolved
+}
+
+/// The IDE preserves valid persisted roots and self-roots new conversations.
+pub fn resolve_root_conversation_id(metadata: Option<&Metadata>, conversation_id: &str) -> String {
+    let root = metadata.and_then(|metadata| {
+        metadata.root_conversation_id.clone().or_else(|| {
+            serde_json::from_str::<serde_json::Value>(metadata.user_id.as_deref()?)
+                .ok()?
+                .get("root_conversation_id")?
+                .as_str()
+                .map(str::to_string)
+        })
+    });
+    root.as_deref()
+        .filter(|root| is_valid_uuid(root))
+        .and_then(|root| Uuid::try_parse(root).ok())
+        .map(|root| root.to_string())
+        .unwrap_or_else(|| conversation_id.to_string())
+}
+
+fn resolve_metadata_session(metadata: Option<&Metadata>) -> ResolvedConversationId {
     let Some(metadata) = metadata else {
         return generated_fallback(SessionFallbackReason::MissingMetadata, None, None);
     };
+
+    if let Some(session_id) = metadata.session_id.as_deref() {
+        if is_valid_uuid(session_id) {
+            let conversation_id = Uuid::try_parse(session_id)
+                .expect("validated UUID")
+                .to_string();
+            return ResolvedConversationId {
+                root_conversation_id: conversation_id.clone(),
+                conversation_id,
+                session_tracking: SessionTracking {
+                    source: SessionIdSource::MetadataJson,
+                    source_name: Some("metadata.session_id"),
+                    source_value_preview: Some(preview_session_value(session_id)),
+                },
+            };
+        }
+        return generated_fallback(
+            SessionFallbackReason::InvalidJsonSessionId,
+            Some("metadata.session_id"),
+            Some(preview_session_value(session_id)),
+        );
+    }
 
     let Some(user_id) = metadata.user_id.as_deref() else {
         return generated_fallback(SessionFallbackReason::MissingUserId, None, None);
@@ -80,6 +129,7 @@ pub fn resolve_conversation_id_from_metadata(
             if is_valid_uuid(session_id) {
                 return ResolvedConversationId {
                     conversation_id: session_id.to_string(),
+                    root_conversation_id: session_id.to_string(),
                     session_tracking: SessionTracking {
                         source: SessionIdSource::MetadataJson,
                         source_name: None,
@@ -120,6 +170,7 @@ pub fn resolve_conversation_id_from_metadata(
     if is_valid_uuid(uuid) {
         ResolvedConversationId {
             conversation_id: uuid.to_string(),
+            root_conversation_id: uuid.to_string(),
             session_tracking: SessionTracking {
                 source: SessionIdSource::MetadataLegacy,
                 source_name: None,
@@ -160,10 +211,11 @@ mod tests {
     }
 
     #[test]
-    fn generated_fallback_uses_uuid_v7() {
+    fn generated_fallback_uses_ide_uuid_v4_and_self_root() {
         let resolved = resolve_conversation_id_from_metadata(None);
         let uuid = Uuid::parse_str(&resolved.conversation_id).expect("valid fallback UUID");
 
-        assert_eq!(uuid.get_version_num(), 7);
+        assert_eq!(uuid.get_version_num(), 4);
+        assert_eq!(resolved.root_conversation_id, resolved.conversation_id);
     }
 }

@@ -36,7 +36,9 @@ pub use model::{
     generation_5_model_spec, get_context_window_size, map_model, Generation5ModelSpec,
 };
 pub use normalize::normalize_request;
-pub use session::{preview_session_value, resolve_conversation_id_from_metadata};
+pub use session::{
+    preview_session_value, resolve_conversation_id_from_metadata, resolve_root_conversation_id,
+};
 pub use thinking::{
     additional_model_request_fields, additional_model_request_fields_for_effort,
     apply_legacy_adaptive_thinking_prefix, EffortSchemaPath,
@@ -50,6 +52,9 @@ use crate::wire::{ConversationState, KiroDocument, KiroImage, ToolResult};
 /// Request-scoped behavior supplied by the gateway model registry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KiroRequestProfile {
+    /// Gateway-selected native model, verified against the account catalog
+    /// before dispatch.
+    pub upstream_model_id: Option<String>,
     pub system_prompt: Option<String>,
     pub public_model_id: Option<String>,
     pub public_model_name: Option<String>,
@@ -135,6 +140,7 @@ pub struct SessionTracking {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedConversationId {
     pub conversation_id: String,
+    pub root_conversation_id: String,
     pub session_tracking: SessionTracking,
 }
 
@@ -330,6 +336,7 @@ mod tests {
             user_id: Some(
                 "user_abc_account__session_a0662283-7fd3-4399-a7eb-52b9a717ae88".to_string(),
             ),
+            ..Metadata::default()
         });
 
         let result = convert_request(&req).expect("conversion should succeed");
@@ -351,6 +358,7 @@ mod tests {
                 r#"{"device_id":"dev","account_uuid":"acct","session_id":"c4dd850d-929f-48d1-9282-f0cfefeec16e"}"#
                     .to_string(),
             ),
+            ..Metadata::default()
         });
 
         let result = convert_request(&req).expect("conversion should succeed");
@@ -385,6 +393,7 @@ mod tests {
         }]);
         req.metadata = Some(Metadata {
             user_id: Some(r#"{"session_id":"invalid-uuid"}"#.to_string()),
+            ..Metadata::default()
         });
 
         let result = convert_request(&req).expect("conversion should succeed");
@@ -1630,7 +1639,7 @@ mod tests {
 
         assert_eq!(result.conversation_state.chat_trigger_type.as_deref(), Some("MANUAL"));
         assert!(result.conversation_state.agent_continuation_id.is_none());
-        assert!(result.conversation_state.agent_task_type.is_none());
+        assert_eq!(result.conversation_state.agent_task_type.as_deref(), Some("vibe"));
     }
 
     #[test]

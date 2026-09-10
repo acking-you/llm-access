@@ -738,7 +738,11 @@ pub(crate) fn build_proxy_client(
 
 pub(crate) fn summarize_upstream_error_body(body: &str) -> String {
     let trimmed = body.trim();
-    if trimmed.is_empty() { "empty body".to_string() } else { trimmed.chars().take(200).collect() }
+    if trimmed.is_empty() {
+        "empty body".to_string()
+    } else {
+        trimmed.chars().take(200).collect()
+    }
 }
 pub(crate) fn normalize_required_proxy_url(raw: &str) -> Result<String, AdminHttpError> {
     let value = raw.trim();

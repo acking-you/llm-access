@@ -27,7 +27,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{mpsc, Mutex};
 
 const DEFAULT_BACKGROUND_REFRESH_WORKERS: usize = 4;
 const MAX_BACKGROUND_REFRESH_WORKERS: usize = 512;
@@ -560,14 +560,12 @@ mod tests {
             list_count: AtomicUsize::new(0),
         });
         let (sender, _receiver) = mpsc::channel(1);
-        assert!(
-            sender
-                .try_send(QueuedRefreshTask {
-                    provider: Arc::clone(&provider),
-                    task: RefreshTask::new("test", "already-queued"),
-                })
-                .is_ok()
-        );
+        assert!(sender
+            .try_send(QueuedRefreshTask {
+                provider: Arc::clone(&provider),
+                task: RefreshTask::new("test", "already-queued"),
+            })
+            .is_ok());
         let state = Arc::new(Mutex::new(SchedulerState::default()));
 
         dispatch_due_tasks_once(&[provider], &sender, &state, DEFAULT_INVENTORY_REFRESH_INTERVAL)
@@ -795,11 +793,9 @@ mod tests {
         let state = state.lock().await;
         assert!(state.queued_or_running.is_empty());
         assert_eq!(state.next_due_at_ms.len(), 4);
-        assert!(
-            state
-                .next_due_at_ms
-                .values()
-                .all(|due| *due >= before + duration_ms(FALLBACK_REFRESH_DELAY))
-        );
+        assert!(state
+            .next_due_at_ms
+            .values()
+            .all(|due| *due >= before + duration_ms(FALLBACK_REFRESH_DELAY)));
     }
 }

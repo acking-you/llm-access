@@ -8,7 +8,7 @@ use llm_access_core::store::{
     GrokResetUsage,
 };
 use llm_access_cursor_protocol::{
-    grok_reset::{GrokResetClient, grok_reset_status},
+    grok_reset::{grok_reset_status, GrokResetClient},
     managed_auth::decode_admin_credential,
 };
 use serde::Serialize;

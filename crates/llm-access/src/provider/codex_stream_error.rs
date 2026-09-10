@@ -42,7 +42,7 @@
 
 use axum::{body::Bytes, http::StatusCode};
 use llm_access_codex::types::GatewayResponseAdapter;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use super::{
     codex_upstream_error::CodexClassifiedUpstreamError,

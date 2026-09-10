@@ -946,7 +946,7 @@ mod tests {
         assert_eq!(config.kiro_context_usage_min_request_tokens, 15_000);
         assert_eq!(config.kiro_compact_trigger_tokens, 780_000);
         assert_eq!(config.kiro_upstream_headers_timeout_ms, 30_000);
-        assert_eq!(config.kiro_stream_idle_timeout_ms, 90_000);
+        assert_eq!(config.kiro_stream_idle_timeout_ms, 300_000);
         assert_eq!(config.kiro_auth_refresh_max_concurrency, 8);
         assert_eq!(config.kiro_auth_refresh_per_proxy_max_concurrency, 1);
     }
@@ -1022,7 +1022,7 @@ mod tests {
             serde_json::from_value(object.into()).expect("deserialize legacy runtime config");
 
         assert_eq!(config.kiro_upstream_headers_timeout_ms, 30_000);
-        assert_eq!(config.kiro_stream_idle_timeout_ms, 90_000);
+        assert_eq!(config.kiro_stream_idle_timeout_ms, 300_000);
         assert_eq!(config.kiro_auth_refresh_max_concurrency, 8);
         assert_eq!(config.kiro_auth_refresh_per_proxy_max_concurrency, 1);
     }

@@ -11,7 +11,8 @@ use llm_access_kiro::{
     anthropic::{
         converter::{
             generation_5_model_spec, preview_session_value, resolve_conversation_id_from_metadata,
-            ResolvedConversationId, SessionFallbackReason, SessionIdSource, SessionTracking,
+            resolve_root_conversation_id, ResolvedConversationId, SessionFallbackReason,
+            SessionIdSource, SessionTracking,
         },
         types::{MessagesRequest, OutputConfig, Thinking},
     },
@@ -104,8 +105,16 @@ pub fn resolve_kiro_request_session(
             continue;
         };
         if uuid::Uuid::try_parse(&raw_value).is_ok() {
+            let conversation_id = uuid::Uuid::try_parse(&raw_value)
+                .expect("validated UUID")
+                .to_string();
             return ResolvedConversationId {
-                conversation_id: raw_value.clone(),
+                root_conversation_id: kiro_root_conversation_id(
+                    headers,
+                    metadata,
+                    &conversation_id,
+                ),
+                conversation_id,
                 session_tracking: SessionTracking {
                     source: SessionIdSource::RequestHeader,
                     source_name: Some(header_name),
@@ -119,6 +128,8 @@ pub fn resolve_kiro_request_session(
     }
 
     let mut resolved = resolve_conversation_id_from_metadata(metadata);
+    resolved.root_conversation_id =
+        kiro_root_conversation_id(headers, metadata, &resolved.conversation_id);
     if matches!(resolved.session_tracking.source, SessionIdSource::GeneratedFallback(_)) {
         if let Some((header_name, preview)) = first_invalid_header {
             resolved.session_tracking = SessionTracking {
@@ -131,6 +142,19 @@ pub fn resolve_kiro_request_session(
         }
     }
     resolved
+}
+
+fn kiro_root_conversation_id(
+    headers: &HeaderMap,
+    metadata: Option<&llm_access_kiro::anthropic::types::Metadata>,
+    conversation_id: &str,
+) -> String {
+    headers
+        .get("x-kiro-root-conversation-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| uuid::Uuid::try_parse(value.trim()).ok())
+        .map(|root| root.to_string())
+        .unwrap_or_else(|| resolve_root_conversation_id(metadata, conversation_id))
 }
 pub fn kiro_affinity_session_id(resolved_session: &ResolvedConversationId) -> Option<&str> {
     if matches!(resolved_session.session_tracking.source, SessionIdSource::GeneratedFallback(_)) {

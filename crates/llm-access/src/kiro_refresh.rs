@@ -706,6 +706,7 @@ async fn fetch_profile_candidates_for_region(
                 connection_close: true,
                 agent_mode: None,
                 include_opt_out: false,
+                runtime: None,
             },
         )?
         .body(request_body)
@@ -868,6 +869,7 @@ pub(crate) async fn fetch_usage_limits_for_route(
             connection_close: true,
             agent_mode: None,
             include_opt_out: false,
+            runtime: None,
         },
     )?
     .send()

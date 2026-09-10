@@ -13,7 +13,8 @@ use llm_access_kiro::anthropic::{
 
 use crate::HttpState;
 
-/// Return the Kiro Anthropic-compatible model catalog.
+/// Return the local managed Kiro model catalog for the unauthenticated admin
+/// handoff.
 pub(crate) async fn get_models(State(state): State<HttpState>) -> impl IntoResponse {
     Json(state.kiro_model_registry.public_models_response())
 }

@@ -44,6 +44,7 @@ pub(super) fn prepare_direct_anthropic_payload(
         .as_ref()
         .filter(|model| model.overridden || !model.builtin)
         .map(|model| KiroRequestProfile {
+            upstream_model_id: None,
             system_prompt: model.system_prompt.clone(),
             public_model_id: Some(model.model_id.clone()),
             public_model_name: Some(model.display_name.clone()),

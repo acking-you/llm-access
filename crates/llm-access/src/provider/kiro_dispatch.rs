@@ -24,7 +24,7 @@ use llm_access_kiro::{
             additional_model_request_fields_for_effort, apply_legacy_adaptive_thinking_prefix,
             convert_normalized_request_with_resolved_session_and_profile, map_model,
             normalize_request, validate_messages_request, ConversionError, KiroRequestProfile,
-            NormalizedRequest, SessionIdSource,
+            NormalizedRequest,
         },
         stream::{anthropic_usage_json, KiroRuntimeFailure},
         types::{MessagesRequest, SystemMessage},
@@ -369,16 +369,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         .resolve(&plan.configured_model)
         .map(|model| model.system_prompt_token_offset_policy())
         .unwrap_or_default();
-    if matches!(conversion.session_tracking.source, SessionIdSource::GeneratedFallback(_)) {
-        if let Some(recovered) = cache_simulator.recover_conversation_id_from_runtime_projection(
-            &cache_ctx.projection,
-            cache_ctx.simulation_config,
-            Instant::now(),
-        ) {
-            conversation_state.conversation_id = recovered.clone();
-            cache_ctx.conversation_id = recovered;
-        }
-    }
+
     let request_body = serde_json::to_vec(&KiroRequest {
         conversation_state,
         profile_arn: route.profile_arn.clone(),
@@ -418,9 +409,19 @@ pub async fn dispatch_kiro_proxy(
     request: Request<Body>,
     deps: ProviderDispatchDeps,
 ) -> Response {
-    if request.uri().path() == "/v1/models" {
+    if matches!(request.uri().path(), "/v1/models" | "/api/kiro-gateway/v1/models") {
         if request.method() == Method::GET {
-            return axum::Json(deps.kiro_model_registry.public_models_response()).into_response();
+            return match super::kiro_capabilities::public_models(&key, &deps).await {
+                Ok(models) => axum::Json(models).into_response(),
+                Err(error) => {
+                    tracing::warn!(error = %error, "Kiro model discovery failed");
+                    kiro_json_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "api_error",
+                        "model discovery failed",
+                    )
+                },
+            };
         }
         return kiro_json_error(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -600,8 +601,9 @@ pub async fn dispatch_kiro_proxy(
         );
     }
     let effective_model = payload.model.clone();
-    let request_profile = managed_model.as_ref().and_then(|model| {
+    let mut request_profile = managed_model.as_ref().and_then(|model| {
         (model.overridden || !model.builtin).then(|| KiroRequestProfile {
+            upstream_model_id: None,
             system_prompt: model.system_prompt.clone(),
             public_model_id: Some(model.model_id.clone()),
             public_model_name: Some(model.display_name.clone()),
@@ -951,6 +953,38 @@ pub async fn dispatch_kiro_proxy(
         })
         .await;
     }
+    // Unknown model names are accepted only after account-scoped discovery;
+    // the selected route below must independently advertise the same model.
+    let native_model = map_model(&effective_model).is_none();
+    if native_model {
+        let mut discovered = false;
+        for candidate in routes.iter().take(account_attempt_limit) {
+            if let Ok(route) =
+                hydrate_kiro_route_for_dispatch(candidate.clone(), route_store.as_ref()).await
+            {
+                if let Ok(Some(catalog)) = super::kiro_capabilities::resolve_kiro_model_catalog(
+                    &route,
+                    route_store.as_ref(),
+                )
+                .await
+                {
+                    if catalog
+                        .models
+                        .iter()
+                        .any(|model| model.model_id == effective_model)
+                    {
+                        discovered = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if discovered {
+            request_profile
+                .get_or_insert_with(KiroRequestProfile::default)
+                .upstream_model_id = Some(effective_model.clone());
+        }
+    }
     normalized.request.clone_from(&payload);
     let conversion = match convert_normalized_request_with_resolved_session_and_profile(
         normalized,
@@ -1130,7 +1164,7 @@ pub async fn dispatch_kiro_proxy(
         usage_meta.add_routing_wait(clamp_duration_ms(route_started.elapsed()));
         attempted_identities.insert(route.routing_identity.clone());
         let selected_routing_identity = route.routing_identity.clone();
-        let route = match hydrate_kiro_route_for_dispatch(route, route_store.as_ref()).await {
+        let mut route = match hydrate_kiro_route_for_dispatch(route, route_store.as_ref()).await {
             Ok(route) => route,
             Err(response) => {
                 usage_meta.mark_failover();
@@ -1151,11 +1185,7 @@ pub async fn dispatch_kiro_proxy(
                     .unwrap_or(response);
             },
         };
-        let capabilities = if payload
-            .thinking
-            .as_ref()
-            .is_some_and(|thinking| thinking.thinking_type == "adaptive")
-        {
+        let capabilities = {
             match resolve_kiro_runtime_capabilities(
                 &route,
                 route_store.as_ref(),
@@ -1214,9 +1244,28 @@ pub async fn dispatch_kiro_proxy(
                     return response;
                 },
             }
-        } else {
-            resolve_kiro_runtime_features(&route, route_store.as_ref()).await
         };
+        if native_model && capabilities.catalog_available && capabilities.model.is_none() {
+            exclude_kiro_routing_identity(
+                &routes,
+                &mut failed_accounts,
+                &selected_routing_identity,
+            );
+            if attempted_identities.len() < account_attempt_limit
+                && has_remaining_kiro_candidate(&routes, &failed_accounts, "")
+            {
+                continue;
+            }
+            return kiro_json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "model is not available for the routed accounts",
+            );
+        }
+        route.stream_idle_timeout_ms = super::kiro_timeout::watchdog_timeout_ms(
+            route.stream_idle_timeout_ms,
+            capabilities.stream_idle_watchdog_enabled,
+        );
         let mut conversation_state = conversion
             .conversation_state_for_system_prompt_field(capabilities.system_prompt_field_enabled);
         let adaptive_effort =
@@ -1263,7 +1312,7 @@ pub async fn dispatch_kiro_proxy(
                 &mut conversation_state.current_message.user_input_message,
             );
         }
-        let mut cache_ctx =
+        let cache_ctx =
             match build_kiro_cache_context(&route, &conversation_state, &kiro_cache_simulator) {
                 Ok(mut context) => {
                     context.system_prompt_token_offset = managed_model
@@ -1280,18 +1329,7 @@ pub async fn dispatch_kiro_proxy(
                     );
                 },
             };
-        if matches!(conversion.session_tracking.source, SessionIdSource::GeneratedFallback(_)) {
-            if let Some(recovered) = kiro_cache_simulator
-                .recover_conversation_id_from_runtime_projection(
-                    &cache_ctx.projection,
-                    cache_ctx.simulation_config,
-                    Instant::now(),
-                )
-            {
-                conversation_state.conversation_id = recovered.clone();
-                cache_ctx.conversation_id = recovered;
-            }
-        }
+
         // Proactive auto-compaction gate (main path): recover the previous
         // turn's cached token counts (real + local) for this conversation prefix
         // and estimate the current turn's real consumption as
@@ -2073,14 +2111,20 @@ async fn peek_kiro_stream(
     let mut buffered_prefix = Vec::new();
     let mut decoder = EventStreamDecoder::new();
     let started_at = tokio::time::Instant::now();
-    let stream_idle_timeout = Duration::from_millis(stream_idle_timeout_ms);
+    let watchdog_enabled = stream_idle_timeout_ms > 0;
+    let stream_idle_timeout = if watchdog_enabled {
+        Duration::from_millis(stream_idle_timeout_ms)
+    } else {
+        Duration::ZERO
+    };
     // Do not hold the downstream HTTP response open while waiting for a
     // complete AWS EventStream frame. A short inspection window preserves
     // pre-response refusal/error handling for routes whose idle budget is at
-    // most one second; normal 90-second routes hand the body to the relay
+    // most one second; normal 300-second routes hand the body to the relay
     // after at most one second so SSE keep-alives can reach the client.
     const PREFETCH_GRACE: Duration = Duration::from_secs(1);
-    let deadline = started_at + stream_idle_timeout.min(PREFETCH_GRACE);
+    let deadline = started_at
+        + if watchdog_enabled { stream_idle_timeout.min(PREFETCH_GRACE) } else { PREFETCH_GRACE };
     loop {
         let chunk_result = match tokio::time::timeout_at(deadline, body_stream.next()).await {
             Ok(Some(chunk_result)) => chunk_result,
@@ -2091,7 +2135,7 @@ async fn peek_kiro_stream(
                     Err(KiroStreamPeekError::Incomplete)
                 };
             },
-            Err(_) if stream_idle_timeout > PREFETCH_GRACE => {
+            Err(_) if !watchdog_enabled || stream_idle_timeout > PREFETCH_GRACE => {
                 return Ok(KiroPeekedStream {
                     status,
                     buffered_prefix: Bytes::from(buffered_prefix),
@@ -2119,8 +2163,7 @@ async fn peek_kiro_stream(
                         status,
                         buffered_prefix: Bytes::from(buffered_prefix),
                         remaining: body_stream.boxed(),
-                        idle_wait_remaining: stream_idle_timeout
-                            .saturating_sub(started_at.elapsed()),
+                        idle_wait_remaining: stream_idle_timeout,
                         prefetched_complete_frame: true,
                     });
                 }
@@ -2427,7 +2470,14 @@ async fn prepare_kiro_non_stream_response_for_route(
         let status = response.status();
         let version = response.version();
         let headers = response.headers().clone();
-        let bytes = match response.bytes().await {
+        let bytes = match super::kiro_timeout::read_response_body(
+            response,
+            route.stream_idle_timeout_ms,
+            ctx.usage_meta,
+            retry + 1,
+        )
+        .await
+        {
             Ok(bytes) => bytes,
             Err(error)
                 if ctx.stream_error_retry_enabled
@@ -2593,6 +2643,16 @@ fn classify_kiro_upstream_failure(
             .unwrap_or(KiroUpstreamFailureAction::Fatal);
     }
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        let reason = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|body| {
+                body.get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            });
+        if matches!(reason.as_deref(), Some("FEATURE_NOT_SUPPORTED" | "TEMPORARILY_SUSPENDED")) {
+            return KiroUpstreamFailureAction::Fatal;
+        }
         return if force_refresh {
             KiroUpstreamFailureAction::RetryNext
         } else {
@@ -2709,11 +2769,15 @@ async fn call_kiro_generate_for_route_inner(
     request_body: &[u8],
     usage_meta: &mut ProviderUsageMetadata,
 ) -> Result<reqwest::Response, KiroRouteFailure> {
+    let features = resolve_kiro_runtime_features(route, route_store).await;
+    let mut runtime_headers =
+        super::kiro_protocol::runtime_headers(&features, usage_meta, request_body);
     let mut force_refresh = false;
     let mut last_failure: Option<KiroRouteFailure> = None;
     let mut request_body = request_body.to_vec();
     let mut invalid_signature_retried = false;
     for attempt in 0..KIRO_SAME_ACCOUNT_MAX_ATTEMPTS {
+        runtime_headers.attempt = attempt + 1;
         let call_ctx =
             match kiro_refresh::ensure_context_for_route(route, route_store, force_refresh).await {
                 Ok(ctx) => ctx,
@@ -2741,6 +2805,7 @@ async fn call_kiro_generate_for_route_inner(
             request_body.clone(),
             usage_meta,
             rpm_reservation,
+            &runtime_headers,
         )
         .await
         {
@@ -2798,7 +2863,14 @@ async fn call_kiro_generate_for_route_inner(
         let headers = response.headers().clone();
         let failure = KiroRouteFailure::from_response(response, KiroRouteFailureKind::Fatal).await;
         let body = failure.body_text();
-        match classify_kiro_upstream_failure(status, &headers, &body, force_refresh) {
+        let auth_retry_used = force_refresh
+            || !features.auth_expiry_retry_enabled
+            || usage_meta
+                .retry
+                .same_account_retry_reasons
+                .iter()
+                .any(|reason| reason == "auth_refresh");
+        match classify_kiro_upstream_failure(status, &headers, &body, auth_retry_used) {
             KiroUpstreamFailureAction::QuotaExhausted => {
                 return Err(failure.with_kind(KiroRouteFailureKind::QuotaExhausted));
             },
@@ -2881,6 +2953,9 @@ pub async fn call_kiro_mcp_for_route(
     request_body: &str,
     usage_meta: &mut ProviderUsageMetadata,
 ) -> Result<McpResponse, KiroRouteFailure> {
+    let features = resolve_kiro_runtime_features(route, route_store).await;
+    let mut runtime_headers =
+        super::kiro_protocol::runtime_headers(&features, usage_meta, request_body.as_bytes());
     let upstream_url = format!(
         "{}{}",
         kiro_refresh::runtime_upstream_base_url(&route.api_region),
@@ -2917,6 +2992,7 @@ pub async fn call_kiro_mcp_for_route(
             },
         };
         attempt += 1;
+        runtime_headers.attempt = attempt;
         let rpm_reservation = match rpm_limiter.try_reserve(
             &kiro_rpm_scope(&route.routing_identity),
             route.account_request_rpm_limit,
@@ -2932,6 +3008,7 @@ pub async fn call_kiro_mcp_for_route(
             request_body.to_string(),
             usage_meta,
             rpm_reservation,
+            &runtime_headers,
         )
         .await
         {
@@ -3075,6 +3152,7 @@ async fn send_kiro_generate_request(
     request_body: Vec<u8>,
     usage_meta: &mut ProviderUsageMetadata,
     rpm_reservation: super::RpmReservation,
+    runtime: &crate::kiro_headers::KiroRuntimeHeaders,
 ) -> anyhow::Result<reqwest::Response> {
     let client = provider_client(route.proxy.as_ref())?;
     let request_body =
@@ -3084,6 +3162,7 @@ async fn send_kiro_generate_request(
         &upstream_url,
         &call_ctx.access_token,
         Some(&call_ctx.auth),
+        runtime,
     )?
     .body(request_body);
     send_kiro_upstream_request_with_headers_timeout(
@@ -3102,6 +3181,7 @@ async fn send_kiro_mcp_request(
     request_body: String,
     usage_meta: &mut ProviderUsageMetadata,
     rpm_reservation: super::RpmReservation,
+    runtime: &crate::kiro_headers::KiroRuntimeHeaders,
 ) -> anyhow::Result<reqwest::Response> {
     let client = provider_client(route.proxy.as_ref())?;
     let request = add_kiro_mcp_headers(
@@ -3110,6 +3190,7 @@ async fn send_kiro_mcp_request(
         call_ctx.auth.profile_arn.as_deref(),
         &call_ctx.access_token,
         Some(&call_ctx.auth),
+        runtime,
     )?
     .body(request_body);
     send_kiro_upstream_request_with_headers_timeout(

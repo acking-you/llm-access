@@ -26,20 +26,30 @@ pub struct ConversationState {
     pub chat_trigger_type: Option<String>,
     pub current_message: CurrentMessage,
     pub conversation_id: String,
+    /// Root of the IDE agent tree. Each child retains its own conversation ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<Message>,
 }
 
 impl ConversationState {
     pub fn new(conversation_id: impl Into<String>) -> Self {
+        let conversation_id = conversation_id.into();
         Self {
             agent_continuation_id: None,
             agent_task_type: None,
             chat_trigger_type: None,
             current_message: CurrentMessage::default(),
-            conversation_id: conversation_id.into(),
+            root_conversation_id: Some(conversation_id.clone()),
+            conversation_id,
             history: Vec::new(),
         }
+    }
+
+    pub fn with_root_conversation_id(mut self, id: impl Into<String>) -> Self {
+        self.root_conversation_id = Some(id.into());
+        self
     }
 
     pub fn with_agent_continuation_id(mut self, id: impl Into<String>) -> Self {

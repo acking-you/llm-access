@@ -174,7 +174,7 @@ mod tests {
 
     use llm_access_core::store::EmptyAdminCursorAccountStore;
 
-    use super::{CursorSnapshotRefreshReport, refresh_active_accounts};
+    use super::{refresh_active_accounts, CursorSnapshotRefreshReport};
     use crate::cursor_credential_refresh::CursorCredentialRefresher;
 
     #[tokio::test]

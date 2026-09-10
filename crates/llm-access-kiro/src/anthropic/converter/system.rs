@@ -119,6 +119,7 @@ mod tests {
         }))
         .expect("request");
         let profile = KiroRequestProfile {
+            upstream_model_id: None,
             system_prompt: Some("managed instruction".to_string()),
             public_model_id: Some("claude-fable-5".to_string()),
             public_model_name: Some("Claude Fable 5".to_string()),

@@ -4,7 +4,7 @@
 //! module, but the router is mounted only by the standalone Cursor binary.
 
 use llm_access_core::store::{AdminCursorAccountPatch, NewAdminCursorAccount};
-use llm_access_cursor_protocol::grok_reset::{GrokResetStatus, grok_reset_status};
+use llm_access_cursor_protocol::grok_reset::{grok_reset_status, GrokResetStatus};
 use serde_json::Value;
 
 use super::*;

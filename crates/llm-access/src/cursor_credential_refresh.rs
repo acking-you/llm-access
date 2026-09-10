@@ -182,8 +182,8 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use std::sync::{
-        Mutex as StdMutex,
         atomic::{AtomicUsize, Ordering},
+        Mutex as StdMutex,
     };
 
     use llm_access_core::store::{AdminCursorAccount, CursorUpstream, NewAdminCursorAccount};

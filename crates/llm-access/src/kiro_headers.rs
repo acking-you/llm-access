@@ -34,6 +34,17 @@ pub(crate) struct KiroHeaderConfig<'a> {
     pub connection_close: bool,
     pub agent_mode: Option<&'a str>,
     pub include_opt_out: bool,
+    pub runtime: Option<&'a KiroRuntimeHeaders>,
+}
+
+/// Per-command protocol state; all transport retries share the invocation ID.
+pub(crate) struct KiroRuntimeHeaders {
+    pub invocation_id: String,
+    pub attempt: usize,
+    pub max_attempts: usize,
+    pub refactored_user_agent: bool,
+    pub client_attribution: String,
+    pub agent_mode: &'static str,
 }
 
 struct KiroUserAgents {
@@ -48,7 +59,14 @@ pub(crate) fn add_kiro_headers(
 ) -> anyhow::Result<reqwest::RequestBuilder> {
     let machine_id = machine_id::generate_from_auth(auth)
         .ok_or_else(|| anyhow!("failed to derive kiro machine id"))?;
-    let user_agents = kiro_user_agents(config.service, config.client_version, &machine_id);
+    let user_agents = kiro_user_agents(
+        config.service,
+        config.client_version,
+        &machine_id,
+        config
+            .runtime
+            .is_some_and(|runtime| runtime.refactored_user_agent),
+    );
 
     if let Some(content_type) = config.content_type {
         request = request.header(reqwest::header::CONTENT_TYPE, content_type);
@@ -65,8 +83,15 @@ pub(crate) fn add_kiro_headers(
     if config.include_opt_out {
         request = request.header("x-amzn-codewhisperer-optout", "true");
     }
-    if auth.auth_method() == "external_idp" {
-        request = request.header("TokenType", "EXTERNAL_IDP");
+    let token_type = match auth.auth_method() {
+        "external_idp" => Some("EXTERNAL_IDP"),
+        "idc" | "IdC" => Some("SSO_OIDC"),
+        "machine_token" => Some("KIRO_MACHINE_TOKEN"),
+        "api_key" => Some("API_KEY"),
+        _ => None,
+    };
+    if let Some(token_type) = token_type {
+        request = request.header("TokenType", token_type);
     }
     if auth
         .provider
@@ -76,11 +101,20 @@ pub(crate) fn add_kiro_headers(
         request = request.header("redirect-for-internal", "true");
     }
 
+    let invocation_id;
+    if let Some(runtime) = config.runtime {
+        invocation_id = runtime.invocation_id.clone();
+        request = request
+            .header("x-kiro-attempt", format!("{};max={}", runtime.attempt, runtime.max_attempts))
+            .header("x-amzn-kiro-client-attribution", &runtime.client_attribution);
+    } else {
+        invocation_id = uuid::Uuid::new_v4().to_string();
+    }
     Ok(request
         .header("x-amz-user-agent", user_agents.x_amz_user_agent)
         .header(reqwest::header::USER_AGENT, user_agents.user_agent)
         .header("host", config.upstream_host)
-        .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
+        .header("amz-sdk-invocation-id", invocation_id)
         .header("amz-sdk-request", config.sdk_request)
         .header("authorization", format!("Bearer {}", config.access_token)))
 }
@@ -89,15 +123,22 @@ fn kiro_user_agents(
     service: KiroAwsService,
     client_version: &str,
     machine_id: &str,
+    refactored: bool,
 ) -> KiroUserAgents {
+    // KAS is the agent runtime version, distinct from the IDE extension version.
+    let custom = if refactored {
+        format!(
+            "KiroIDE/{DEFAULT_KIRO_VERSION} KAS/0.54.0 os/linux \
+             md/appVersion-{DEFAULT_KIRO_VERSION}"
+        )
+    } else {
+        format!("KiroIDE/{DEFAULT_KIRO_VERSION}/{machine_id}")
+    };
     KiroUserAgents {
-        x_amz_user_agent: format!(
-            "aws-sdk-js/{client_version} KiroIDE/{DEFAULT_KIRO_VERSION}/{machine_id}"
-        ),
+        x_amz_user_agent: format!("aws-sdk-js/{client_version} {custom}"),
         user_agent: format!(
             "aws-sdk-js/{client_version} ua/2.1 os/{DEFAULT_SYSTEM_VERSION} lang/js \
-             md/nodejs#{DEFAULT_NODE_VERSION} api/{}#{client_version} \
-             KiroIDE/{DEFAULT_KIRO_VERSION}/{machine_id}",
+             md/nodejs#{DEFAULT_NODE_VERSION} api/{}#{client_version} {custom}",
             service.api_name(),
         ),
     }
@@ -131,6 +172,7 @@ mod tests {
                 connection_close: false,
                 agent_mode: None,
                 include_opt_out: false,
+                runtime: None,
             },
         )
         .expect("headers");
