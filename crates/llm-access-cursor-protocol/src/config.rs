@@ -253,7 +253,13 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
     pattern_index == pattern.len()
 }
 
-/// Internal FlareSolverr v1 endpoint for automatic Grok billing clearance.
+/// Explicit opt-in for browser-dependent Grok reset operations. Defaults off.
+pub fn grok_reset_enabled() -> bool {
+    non_empty_env("CCP_GROK_RESET_ENABLED").is_some_and(|value| parse_env_bool(&value))
+}
+
+/// Internal FlareSolverr v1 endpoint; setting a URL alone does not enable
+/// reset.
 pub fn grok_clearance_solver_url() -> Option<String> {
     non_empty_env("CCP_GROK_CLEARANCE_SOLVER_URL")
 }

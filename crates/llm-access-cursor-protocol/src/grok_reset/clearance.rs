@@ -17,12 +17,11 @@ use tokio::sync::Mutex;
 use super::{GrokResetBrowserCredentials, GrokResetError, MAX_RESPONSE_BYTES};
 
 const REFRESH_AFTER: Duration = Duration::from_secs(15 * 60);
-const RETRY_AFTER: Duration = Duration::from_secs(60);
 static CACHE: Lazy<Arc<Mutex<HashMap<CacheKey, Entry>>>> = Lazy::new(Default::default);
 
 type CacheKey = (String, String, Option<ProviderProxyConfig>);
 struct Entry {
-    browser: Option<GrokResetBrowserCredentials>,
+    browser: GrokResetBrowserCredentials,
     valid_until: Instant,
 }
 
@@ -31,6 +30,7 @@ pub(super) struct ClearanceProvider {
     key: CacheKey,
     client: reqwest::Client,
     cache: Arc<Mutex<HashMap<CacheKey, Entry>>>,
+    availability: Arc<super::availability::ResetAvailability>,
 }
 
 impl ClearanceProvider {
@@ -53,6 +53,7 @@ impl ClearanceProvider {
             key: (endpoint, origin, proxy),
             client,
             cache: CACHE.clone(),
+            availability: super::availability::SERVICE.clone(),
         })
     }
 
@@ -60,36 +61,36 @@ impl ClearanceProvider {
         // Holding this lock across acquisition provides single-flight behavior and
         // ensures at most one memory-intensive browser runs for this process.
         let mut cache = self.cache.lock().await;
+        // Check after acquiring the shared lock so queued accounts also stop
+        // after a failed acquisition. Cached cookies must not bypass the latch.
+        self.availability.require_available().await?;
         let now = Instant::now();
         if let Some(entry) = cache.get(&self.key).filter(|entry| entry.valid_until > now) {
-            return entry.browser.clone().ok_or_else(|| {
-                failure("Grok browser verification is cooling down after a failure")
-            });
+            return Ok(entry.browser.clone());
         }
         cache.retain(|_, entry| entry.valid_until > now);
         if cache.len() >= 64 {
             return Err(failure("Grok browser verification cache capacity reached"));
         }
-        let result = self.acquire().await;
-        let entry = match &result {
-            Ok((browser, lifetime)) => Entry {
-                browser: Some(browser.clone()),
-                valid_until: Instant::now() + *lifetime,
-            },
-            Err(_) => Entry {
-                browser: None,
-                valid_until: Instant::now() + RETRY_AFTER,
+        let (browser, lifetime) = match self.acquire().await {
+            Ok(result) => result,
+            Err(error) => {
+                self.availability.fail().await;
+                return Err(error);
             },
         };
-        cache.insert(self.key.clone(), entry);
-        result.map(|(browser, _)| browser)
+        cache.insert(self.key.clone(), Entry {
+            browser: browser.clone(),
+            valid_until: Instant::now() + lifetime,
+        });
+        Ok(browser)
     }
 
     pub(super) async fn invalidate(&self, rejected: &GrokResetBrowserCredentials) {
         let mut cache = self.cache.lock().await;
         if cache
             .get(&self.key)
-            .and_then(|entry| entry.browser.as_ref())
+            .map(|entry| &entry.browser)
             .is_some_and(|browser| browser.cf_clearance == rejected.cf_clearance)
         {
             cache.remove(&self.key);
@@ -129,7 +130,7 @@ impl ClearanceProvider {
     }
 }
 
-fn failure(message: &str) -> GrokResetError {
+pub(super) fn failure(message: &str) -> GrokResetError {
     // No billing request has been sent. This is a definite local preparation
     // failure, not an ambiguous redemption; the durable claim may be released.
     GrokResetError {
@@ -254,4 +255,4 @@ fn parse_response(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

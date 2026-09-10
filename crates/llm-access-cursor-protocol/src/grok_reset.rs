@@ -10,7 +10,10 @@ use futures_util::StreamExt;
 use llm_access_core::store::{AdminCursorAccountCredential, GrokResetCredit, GrokResetCredits};
 use prost::Message;
 
+mod availability;
 mod clearance;
+
+pub use availability::{GrokResetStatus, grok_reset_status};
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -145,7 +148,9 @@ impl GrokResetClient {
         )?
         .build()?;
         let base = crate::config::grok_billing_base_url();
-        let clearance = crate::config::grok_clearance_solver_url()
+        let clearance = availability::SERVICE
+            .endpoint
+            .clone()
             .map(|endpoint| {
                 let origin = format!("{}/", base.trim_end_matches('/'));
                 clearance::ClearanceProvider::new(endpoint, origin, credential.proxy.clone())
@@ -233,7 +238,7 @@ impl GrokResetClient {
     ) -> Result<Option<GrokResetBrowserCredentials>, GrokResetError> {
         match &self.clearance {
             Some(provider) => provider.get().await.map(Some),
-            None => Ok(None),
+            None => Err(grok_reset_status().await.error()),
         }
     }
 

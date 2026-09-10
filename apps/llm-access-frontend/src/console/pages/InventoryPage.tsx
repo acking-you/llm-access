@@ -1048,12 +1048,19 @@ export function InventoryPage(props: { kind: InventoryKind }) {
       >
         {resetCredits ? (
           <div className="console-detail-stack">
-            <InlineNotice tone={numberValue(resetCredits.details.available_count) > 0 ? "warning" : "info"}>
+            {isObject(resetCredits.details.reset_service) && resetCredits.details.reset_service.callable === false ? (
+              <InlineNotice tone="warning">
+                {resetCredits.details.reset_service.state === "disabled"
+                  ? "Grok 重置服务未启用，不会查询或兑换重置卡。"
+                  : "Grok 认证服务不可用，已停止重试。恢复认证服务并重启 Cursor 服务后才会重新检查。"}
+              </InlineNotice>
+            ) : <InlineNotice tone={numberValue(resetCredits.details.available_count) > 0 ? "warning" : "info"}>
               当前可用 {compactNumber(resetCredits.details.available_count)} 个；同一次兑换的重试会复用幂等键，避免重复消费。
-            </InlineNotice>
+            </InlineNotice>}
             <div className="console-reset-credit-list">
               {resetCreditRows.map((credit, index) => {
-                const available = text(credit.status).toLowerCase() === "available";
+                const available = text(credit.status).toLowerCase() === "available"
+                  && !(isObject(resetCredits.details.reset_service) && resetCredits.details.reset_service.callable === false);
                 return (
                   <div key={text(credit.id, String(index))}>
                     <span><strong>{text(credit.title, text(credit.id))}</strong><small>{text(credit.description, `${text(credit.status)} · expires ${formatTime(credit.expires_at)}`)}</small></span>

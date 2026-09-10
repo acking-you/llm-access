@@ -8,7 +8,8 @@ use llm_access_core::store::{
     GrokResetUsage,
 };
 use llm_access_cursor_protocol::{
-    grok_reset::GrokResetClient, managed_auth::decode_admin_credential,
+    grok_reset::{GrokResetClient, grok_reset_status},
+    managed_auth::decode_admin_credential,
 };
 use serde::Serialize;
 use tokio::sync::Mutex;
@@ -77,6 +78,11 @@ impl GrokResetService {
         let started = now_ms();
         let (account, credential) =
             refresh_account_with_credential(self.accounts.as_ref(), &self.refresher, name).await?;
+        // Ordinary account refresh still updates identity/models/allowance when
+        // reset is disabled. Never enter claim processing with stale cards.
+        if !grok_reset_status().await.is_available() {
+            return Ok(account);
+        }
         let Some(usage) = reset_usage(&account, started) else {
             return Ok(account);
         };
@@ -129,6 +135,8 @@ impl GrokResetService {
         idempotency_key: String,
         actor: String,
     ) -> anyhow::Result<GrokResetResult> {
+        let status = grok_reset_status().await;
+        anyhow::ensure!(status.is_available(), status.message());
         self.ensure_grok(name).await?;
         let _lock = self.operation.lock().await;
         let started = now_ms();

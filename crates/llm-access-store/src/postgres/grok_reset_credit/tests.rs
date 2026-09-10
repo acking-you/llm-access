@@ -82,11 +82,20 @@ async fn durable_reset_serializes_aliases_replays_and_waits_for_fresh_restored_a
         GrokResetClaimResult::Busy,
         "old read must not release barrier"
     );
-    restored.observed_at_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock is after epoch")
-        .as_millis() as i64
-        + 10;
+    // The barrier uses the database's finish time. Derive the fresh test
+    // observation from that clock so a remote Neon clock offset cannot make
+    // this fixture accidentally stale.
+    restored.observed_at_ms = repo
+        .client
+        .query_one(
+            "SELECT (extract(epoch FROM finished_at) * 1000)::bigint FROM \
+             llm_grok_reset_credit_attempts WHERE user_id = $1 AND credit_id = 'card-1'",
+            &[&user],
+        )
+        .await
+        .expect("read persisted finish time")
+        .get::<_, i64>(0)
+        + 1;
     repo.observe_grok_reset_usage(&user, &restored)
         .await
         .expect("reset storage operation succeeds");

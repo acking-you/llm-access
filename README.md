@@ -117,6 +117,32 @@ In the current deployment the API runtime owns both this backlog's producer and
 consumer, so they upgrade together. The raw usage-event journal format is
 unchanged; this change does not require restarting the separate usage worker.
 
+## Optional Grok reset service
+
+Grok reset inventory and redemption are disabled by default. To opt in, start
+the separately installed browser verification service and configure the Cursor
+process with `CCP_GROK_RESET_ENABLED=true` and
+`CCP_GROK_CLEARANCE_SOLVER_URL=http://127.0.0.1:8191/v1`. A solver URL or an
+account's automatic-reset policy alone does not enable browser work.
+
+Before any browser or reset request, all accounts share one lightweight
+`GET /health` check (three-second deadline). A missing/misconfigured service,
+failed health check, or failed browser verification latches the process-wide
+reset state to `unavailable`. There is no timed retry: restore the solver and
+restart the Cursor process to check again. The dedicated automatic-reset loop
+exits when disabled/unavailable; ordinary identity, model, and allowance
+refreshes continue without reset inventory calls. Redemption is never retried
+automatically after submission.
+
+The authenticated `GET /admin/cursor-gateway/grok-reset/status` endpoint returns
+`state`, `callable`, and a sanitized `message`. Inventory responses also include
+this as `reset_service`; disabled/unavailable inventory has
+`available_count: null` and no cards, rather than reporting an empty upstream
+inventory as a successful read. The console displays the state and disables
+redemption. Manual redemption returns HTTP 503 when the service is disabled or
+unavailable. This state only describes reset preparation, not account health
+or a guarantee that the upstream will accept a card.
+
 ## CI database
 
 The Rust CI job runs Postgres integration tests on a temporary, schema-only

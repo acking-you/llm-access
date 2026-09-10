@@ -169,6 +169,14 @@ async fn run_grok_auto_reset_loop(
     // The general catalog/snapshot loop runs every 30 minutes. Low-allowance
     // reset policies need a separate cadence without polling other providers.
     loop {
+        if !llm_access_cursor_protocol::grok_reset::grok_reset_status()
+            .await
+            .is_available()
+        {
+            // Process configuration is immutable; a failed solver is never
+            // probed again by this timer. Normal account maintenance continues.
+            return;
+        }
         let accounts = match accounts.list_admin_cursor_accounts().await {
             Ok(accounts) => accounts,
             Err(error) => {
@@ -182,6 +190,12 @@ async fn run_grok_auto_reset_loop(
                 && account.status == "active"
                 && account.auto_reset_rate_limit_enabled
         }) {
+            if !llm_access_cursor_protocol::grok_reset::grok_reset_status()
+                .await
+                .is_available()
+            {
+                return;
+            }
             if let Err(error) = resets.refresh(&account.name, true).await {
                 tracing::warn!(account_name = %account.name, %error, "Grok automatic reset check failed");
             }

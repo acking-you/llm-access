@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     extract::State,
     http::{HeaderMap, StatusCode},
-    routing::post,
+    routing::{get, post},
 };
 
 use super::*;
@@ -36,10 +36,12 @@ async fn start(router: Router) -> (String, tokio::task::JoinHandle<()>) {
     (base, task)
 }
 
-async fn provider() -> (ClearanceProvider, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+pub(in crate::grok_reset) async fn provider()
+-> (ClearanceProvider, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let (base, task) = start(
         Router::new()
+            .route("/health", get(|| async { Json(serde_json::json!({"status":"ok"})) }))
             .route("/v1", post(solver))
             .with_state(calls.clone()),
     )
@@ -53,6 +55,10 @@ async fn provider() -> (ClearanceProvider, Arc<AtomicUsize>, tokio::task::JoinHa
         ClearanceProvider::new(format!("{base}/v1"), "https://grok.com/".into(), Some(proxy))
             .unwrap();
     provider.cache = Default::default();
+    provider.availability = Arc::new(super::super::availability::ResetAvailability::new(
+        true,
+        Some(format!("{base}/v1")),
+    ));
     (provider, calls, task)
 }
 
@@ -82,26 +88,96 @@ async fn acquisition_is_single_flight_renews_and_ignores_stale_invalidation() {
 }
 
 #[tokio::test]
-async fn verification_failure_backs_off_without_claiming_a_redemption_was_submitted() {
+async fn verification_failure_latches_across_accounts_without_submitting_a_redemption() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
-    let (base, task) = start(Router::new().route(
-        "/v1",
-        post(move || {
-            let counter = counter.clone();
-            async move {
-                counter.fetch_add(1, Ordering::SeqCst);
-                StatusCode::BAD_GATEWAY
-            }
-        }),
-    ))
+    let (base, task) = start(
+        Router::new()
+            .route("/health", get(|| async { Json(serde_json::json!({"status":"ok"})) }))
+            .route(
+                "/v1",
+                post(move || {
+                    let counter = counter.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::BAD_GATEWAY
+                    }
+                }),
+            ),
+    )
     .await;
     let mut provider =
         ClearanceProvider::new(format!("{base}/v1"), "https://grok.com/".into(), None).unwrap();
     provider.cache = Default::default();
+    provider.availability = Arc::new(super::super::availability::ResetAvailability::new(
+        true,
+        Some(format!("{base}/v1")),
+    ));
     assert!(provider.get().await.unwrap_err().definitely_rejected());
-    assert!(provider.get().await.unwrap_err().definitely_rejected());
+    // A newly constructed account client and a different egress must not
+    // bypass a service-wide failure latch or start another browser.
+    let mut other = ClearanceProvider::new(
+        format!("{base}/v1"),
+        "https://grok.com/".into(),
+        Some(ProviderProxyConfig {
+            proxy_url: "http://127.0.0.1:8889".into(),
+            proxy_username: None,
+            proxy_password: None,
+        }),
+    )
+    .unwrap();
+    other.availability = provider.availability.clone();
+    other.cache = provider.cache.clone();
+    for _ in 0..3 {
+        assert!(provider.get().await.unwrap_err().definitely_rejected());
+        assert!(other.get().await.unwrap_err().definitely_rejected());
+    }
+    assert_eq!(
+        provider.availability.status().await,
+        crate::grok_reset::GrokResetStatus::Unavailable
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn absent_service_never_starts_browser_or_billing_and_stays_unavailable() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let (base, task) = start(Router::new().fallback(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async { StatusCode::NOT_FOUND }
+    }))
+    .await;
+    let mut provider =
+        ClearanceProvider::new(format!("{base}/v1"), "https://grok.com/".into(), None).unwrap();
+    provider.availability = Arc::new(super::super::availability::ResetAvailability::new(
+        true,
+        Some(format!("{base}/v1")),
+    ));
+    provider.cache = Default::default();
+    let client = crate::grok_reset::GrokResetClient {
+        client: reqwest::Client::new(),
+        base,
+        clearance: Some(provider),
+    };
+    for _ in 0..3 {
+        assert!(
+            client
+                .inventory("secret")
+                .await
+                .unwrap_err()
+                .definitely_rejected()
+        );
+        assert!(
+            client
+                .redeem("secret", "card")
+                .await
+                .unwrap_err()
+                .definitely_rejected()
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1); // Only the first GET /health.
     task.abort();
 }
 

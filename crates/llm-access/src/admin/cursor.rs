@@ -4,6 +4,8 @@
 //! module, but the router is mounted only by the standalone Cursor binary.
 
 use llm_access_core::store::{AdminCursorAccountPatch, NewAdminCursorAccount};
+use llm_access_cursor_protocol::grok_reset::{GrokResetStatus, grok_reset_status};
+use serde_json::Value;
 
 use super::*;
 
@@ -84,6 +86,7 @@ where
 
 pub(super) fn router(state: CursorAdminState) -> axum::Router {
     axum::Router::new()
+        .route("/admin/cursor-gateway/grok-reset/status", axum::routing::get(get_grok_reset_status))
         .route("/admin/cursor-gateway/keys", axum::routing::get(list_keys).post(create_key))
         .route(
             "/admin/cursor-gateway/keys/{key_id}",
@@ -800,6 +803,21 @@ async fn refresh_with_auto_reset(
     }
 }
 
+fn reset_service_status(status: GrokResetStatus) -> Value {
+    serde_json::json!({"state": status, "callable": status.is_available(), "message": status.message()})
+}
+
+async fn get_grok_reset_status(headers: HeaderMap) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    Json(reset_service_status(grok_reset_status().await)).into_response()
+}
+
+fn unavailable_reset_inventory(status: GrokResetStatus) -> Response {
+    Json(serde_json::json!({"reset_service": reset_service_status(status), "available_count": null, "credits": []})).into_response()
+}
+
 async fn get_reset_credits(
     State(state): State<CursorAdminState>,
     headers: HeaderMap,
@@ -807,6 +825,10 @@ async fn get_reset_credits(
 ) -> Response {
     if let Err(response) = ensure_admin_access(&headers) {
         return response.into_response();
+    }
+    let status = grok_reset_status().await;
+    if !status.is_available() {
+        return unavailable_reset_inventory(status);
     }
     let account = match state.grok_reset_service.refresh(&name, false).await {
         Ok(account) => account,
@@ -819,6 +841,10 @@ async fn get_reset_credits(
             .into_response();
         },
     };
+    let status = grok_reset_status().await;
+    if !status.is_available() {
+        return unavailable_reset_inventory(status);
+    }
     let Some(inventory) = account
         .upstream_snapshot
         .as_ref()
@@ -836,7 +862,7 @@ async fn get_reset_credits(
         "title": "Grok Build weekly allowance reset", "expires_at": credit.expires_at_ms,
         "granted_at": credit.granted_at_ms,
     })).collect();
-    Json(serde_json::json!({"available_count": inventory.credits.iter().filter(|credit| credit.is_available(now)).count(), "credits": credits})).into_response()
+    Json(serde_json::json!({"reset_service": reset_service_status(status), "available_count": inventory.credits.iter().filter(|credit| credit.is_available(now)).count(), "credits": credits})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -878,6 +904,11 @@ async fn consume_reset_credit(
         }
     }
     let actor = reset_credit_actor_fingerprint(&headers, configured_token.as_deref());
+    let status = grok_reset_status().await;
+    if !status.is_available() {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(reset_service_status(status)))
+            .into_response();
+    }
     match state
         .grok_reset_service
         .consume(&name, &payload.credit_id, payload.idempotency_key, actor)
@@ -886,6 +917,11 @@ async fn consume_reset_credit(
         Ok(result) => Json(result).into_response(),
         Err(error) => {
             tracing::warn!(%error, account_name = %name, "Grok reset could not be completed");
+            let status = grok_reset_status().await;
+            if !status.is_available() {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(reset_service_status(status)))
+                    .into_response();
+            }
             AdminHttpError {
                 status: StatusCode::CONFLICT,
                 message: "Grok reset could not be completed; refresh allowance and card status \
@@ -937,6 +973,73 @@ mod tests {
             .expect("response");
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn disabled_reset_routes_report_state_without_refreshing_an_account() {
+        assert!(
+            !llm_access_cursor_protocol::config::grok_reset_enabled(),
+            "test requires default-off reset configuration"
+        );
+        for path in [
+            "/admin/cursor-gateway/grok-reset/status",
+            "/admin/cursor-gateway/accounts/missing/rate-limit-reset-credits",
+        ] {
+            let response = router(empty_state())
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header("host", "localhost")
+                        .body(Body::empty())
+                        .expect("valid reset-status test fixture"),
+                )
+                .await
+                .expect("valid reset-status test fixture");
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 4096)
+                .await
+                .expect("valid reset-status test fixture");
+            let value: Value =
+                serde_json::from_slice(&bytes).expect("valid reset-status test fixture");
+            let status = value.get("reset_service").unwrap_or(&value);
+            assert_eq!(status["state"], "disabled");
+            assert_eq!(status["callable"], false);
+            if path.ends_with("rate-limit-reset-credits") {
+                assert!(value["available_count"].is_null());
+                assert_eq!(value["credits"], serde_json::json!([]));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_manual_reset_returns_503_before_claiming_or_loading_an_account() {
+        if admin_token().is_some() {
+            return;
+        }
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/admin/cursor-gateway/accounts/missing/rate-limit-reset-credits/consume")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"credit_id":"card","idempotency_key":"request"}"#))
+            .expect("valid reset-status test fixture");
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+            "127.0.0.1:1234"
+                .parse::<std::net::SocketAddr>()
+                .expect("valid reset-status test fixture"),
+        ));
+        let response = router(empty_state())
+            .oneshot(request)
+            .await
+            .expect("valid reset-status test fixture");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let value: Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), 4096)
+                .await
+                .expect("valid reset-status test fixture"),
+        )
+        .expect("valid reset-status test fixture");
+        assert_eq!(value["state"], "disabled");
+        assert_eq!(value["callable"], false);
     }
 
     #[tokio::test]

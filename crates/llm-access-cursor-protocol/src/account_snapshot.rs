@@ -309,17 +309,21 @@ async fn fetch_grok_snapshot(
     let billing_call =
         get_grok(client, &billing_url, access_token, &version, Some(&user_id), email.as_deref());
     let resets_call = async {
+        if !crate::grok_reset::grok_reset_status().await.is_available() {
+            return Ok(None);
+        }
         let reset_client = crate::grok_reset::GrokResetClient::new(credential)?;
         reset_client
             .inventory(access_token)
             .await
+            .map(Some)
             .map_err(anyhow::Error::from)
     };
     let (models_result, billing_result, resets_result) =
         tokio::join!(models_call, billing_call, resets_call);
     let mut warnings = Vec::new();
     let reset_credits = match resets_result {
-        Ok(credits) => Some(credits),
+        Ok(credits) => credits,
         Err(error) => {
             warnings.push(format!("Grok reset-token inventory failed: {error}"));
             None

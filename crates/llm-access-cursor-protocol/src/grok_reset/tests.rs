@@ -61,10 +61,11 @@ async fn inventory_and_redeem_use_verified_wire_fields_and_headers() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (provider, _, solver_task) = clearance::tests::provider().await;
     let client = GrokResetClient {
         client: reqwest::Client::new(),
         base,
-        clearance: None,
+        clearance: Some(provider),
     };
     let credits = client.inventory("fixture").await.unwrap();
     assert_eq!(credits.credits[0], GrokResetCredit {
@@ -73,7 +74,37 @@ async fn inventory_and_redeem_use_verified_wire_fields_and_headers() {
         expires_at_ms: Some(2000)
     });
     client.redeem("fixture", "card").await.unwrap();
+    solver_task.abort();
     task.abort();
+}
+
+#[tokio::test]
+async fn no_solver_means_no_direct_inventory_or_redemption_fallback() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = GrokResetClient {
+        client: reqwest::Client::new(),
+        base: format!("http://{}", listener.local_addr().unwrap()),
+        clearance: None,
+    };
+    assert!(
+        client
+            .inventory("fixture")
+            .await
+            .unwrap_err()
+            .definitely_rejected()
+    );
+    assert!(
+        client
+            .redeem("fixture", "card")
+            .await
+            .unwrap_err()
+            .definitely_rejected()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
 }
 
 #[test]
