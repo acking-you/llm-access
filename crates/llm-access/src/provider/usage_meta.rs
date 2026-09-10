@@ -527,9 +527,9 @@ pub fn strip_codex_stream_request_bodies(
     prepared.request_body = Bytes::new();
     prepared
 }
-pub fn captured_body_json(body: &Option<Bytes>) -> Option<String> {
+pub fn captured_body_json(body: &Option<Bytes>) -> Option<llm_access_core::usage::UsageBody> {
     body.as_ref()
-        .map(|bytes| String::from_utf8_lossy(bytes.as_ref()).into_owned())
+        .map(|bytes| llm_access_core::usage::UsageBody::from_bytes(bytes.clone()))
 }
 pub fn extract_model_from_json_body(body: &Bytes) -> Option<String> {
     serde_json::from_slice::<Value>(body)

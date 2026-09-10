@@ -301,9 +301,12 @@ impl UsageEventRow {
             proxy_config_id_at_event: None,
             proxy_config_name_at_event: None,
             proxy_url_at_event: None,
-            client_request_body_json: event.client_request_body_json.clone(),
-            upstream_request_body_json: event.upstream_request_body_json.clone(),
-            full_request_json: event.full_request_json.clone(),
+            client_request_body_json: event.client_request_body_json.as_deref().map(str::to_owned),
+            upstream_request_body_json: event
+                .upstream_request_body_json
+                .as_deref()
+                .map(str::to_owned),
+            full_request_json: event.full_request_json.as_deref().map(str::to_owned),
             error_message: event.error_message.clone(),
             error_class: event.error_class.clone(),
             session_blocked: event.session_blocked,

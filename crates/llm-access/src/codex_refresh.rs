@@ -1,11 +1,11 @@
 //! Codex OAuth refresh helpers for the standalone provider runtime.
 
-use anyhow::{Context, anyhow, bail};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use anyhow::{anyhow, bail, Context};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
 use llm_access_core::store::{
-    KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED, ProviderCodexAuthUpdate, ProviderCodexRoute,
-    ProviderProxyConfig, ProviderRouteStore, is_terminal_codex_auth_error,
+    is_terminal_codex_auth_error, ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderProxyConfig,
+    ProviderRouteStore, KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -533,8 +533,7 @@ fn optional_string(value: &Value, fields: &[&str]) -> Option<String> {
 pub(crate) fn provider_client(
     proxy: Option<&ProviderProxyConfig>,
 ) -> anyhow::Result<reqwest::Client> {
-    Ok(llm_access_support::provider_http::apply_provider_proxy(reqwest::Client::builder(), proxy)?
-        .build()?)
+    crate::provider::provider_client(proxy)
 }
 
 fn now_ms() -> i64 {
@@ -796,12 +795,10 @@ mod tests {
         assert!(err.to_string().contains("refresh disabled"));
         let updates = store.codex_updates.lock().expect("updates");
         assert_eq!(updates.len(), 1);
-        assert!(
-            updates[0]
-                .last_error
-                .as_deref()
-                .is_some_and(|message| message.contains("refresh disabled"))
-        );
+        assert!(updates[0]
+            .last_error
+            .as_deref()
+            .is_some_and(|message| message.contains("refresh disabled")));
     }
 
     fn codex_route_with_auth(auth_json: String) -> ProviderCodexRoute {

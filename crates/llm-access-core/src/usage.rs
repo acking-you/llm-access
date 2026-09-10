@@ -1,7 +1,9 @@
 //! Provider-neutral usage event contract.
 
+mod body;
 use std::collections::BTreeMap;
 
+pub use body::UsageBody;
 use http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -295,11 +297,11 @@ pub struct UsageEvent {
     /// Last user message content when cheaply extractable.
     pub last_message_content: Option<String>,
     /// Original client request body for diagnostic events.
-    pub client_request_body_json: Option<String>,
+    pub client_request_body_json: Option<UsageBody>,
     /// Upstream request body for diagnostic events.
-    pub upstream_request_body_json: Option<String>,
+    pub upstream_request_body_json: Option<UsageBody>,
     /// Canonical full request body for diagnostic events.
-    pub full_request_json: Option<String>,
+    pub full_request_json: Option<UsageBody>,
     /// Best-effort error message surfaced for failed requests.
     pub error_message: Option<String>,
     /// Stable upstream error class for failed requests (e.g. `cyber_policy`,

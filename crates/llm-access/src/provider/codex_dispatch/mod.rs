@@ -12,6 +12,7 @@
 //!                         -> classify recoverable error -> cooldown/failover
 //! ```
 
+mod cpu;
 mod diagnostics;
 mod dispatch;
 mod response;

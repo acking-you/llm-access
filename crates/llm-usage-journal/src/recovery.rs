@@ -7,15 +7,15 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use fs2::FileExt;
 
 use crate::{
     config::JournalConfig,
-    wire::{BlockHeaderV1, FILE_MAGIC_V1, FileFooterV1, FileHeaderV1},
+    wire::{BlockHeaderV1, FileFooterV1, FileHeaderV1, FILE_MAGIC_V1},
     writer::{
-        BLOCK_TAG, FOOTER_TAG, block_crc32c, parse_sequence_from_file_name, write_file_header,
-        write_record,
+        block_crc32c, parse_sequence_from_file_name, write_file_header, write_record, BLOCK_TAG,
+        FOOTER_TAG,
     },
     writer_state::JournalWriterState,
 };
@@ -660,9 +660,9 @@ mod tests {
             request_headers_json: "{\"user-agent\":\"test\"}".to_string(),
             upstream_request: Default::default(),
             last_message_content: Some("hello".to_string()),
-            client_request_body_json: Some("{\"model\":\"m\"}".to_string()),
-            upstream_request_body_json: Some("{\"upstream\":true}".to_string()),
-            full_request_json: Some("{\"model\":\"m\"}".to_string()),
+            client_request_body_json: Some("{\"model\":\"m\"}".to_string().into()),
+            upstream_request_body_json: Some("{\"upstream\":true}".to_string().into()),
+            full_request_json: Some("{\"model\":\"m\"}".to_string().into()),
             error_message: None,
             error_body: None,
             error_class: None,

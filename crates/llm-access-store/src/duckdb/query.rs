@@ -394,9 +394,9 @@ fn merge_usage_event_detail_payloads(event: &mut UsageEvent, detail: &UsageEvent
     event.request_headers_json = detail.request_headers_json.clone();
     event.routing_diagnostics_json = detail.routing_diagnostics_json.clone();
     event.last_message_content = detail.last_message_content.clone();
-    event.client_request_body_json = detail.client_request_body_json.clone();
-    event.upstream_request_body_json = detail.upstream_request_body_json.clone();
-    event.full_request_json = detail.full_request_json.clone();
+    event.client_request_body_json = detail.client_request_body_json.clone().map(Into::into);
+    event.upstream_request_body_json = detail.upstream_request_body_json.clone().map(Into::into);
+    event.full_request_json = detail.full_request_json.clone().map(Into::into);
     event.error_message = detail.error_message.clone();
     event.error_body = detail.error_body.clone();
     event.response_body = detail.response_body.clone();
@@ -745,9 +745,21 @@ fn decode_usage_event_row(
             UsageUpstreamRequest::default()
         },
         last_message_content: row.get(45)?,
-        client_request_body_json: if include_detail_payload { row.get(47)? } else { None },
-        upstream_request_body_json: if include_detail_payload { row.get(48)? } else { None },
-        full_request_json: if include_detail_payload { row.get(49)? } else { None },
+        client_request_body_json: if include_detail_payload {
+            row.get::<_, Option<String>>(47)?.map(Into::into)
+        } else {
+            None
+        },
+        upstream_request_body_json: if include_detail_payload {
+            row.get::<_, Option<String>>(48)?.map(Into::into)
+        } else {
+            None
+        },
+        full_request_json: if include_detail_payload {
+            row.get::<_, Option<String>>(49)?.map(Into::into)
+        } else {
+            None
+        },
         error_message: if include_detail_payload { row.get(50)? } else { row.get(46)? },
         error_body: if include_detail_payload { row.get(51)? } else { None },
         response_body: if include_detail_payload { row.get(52)? } else { None },

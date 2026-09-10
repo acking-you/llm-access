@@ -231,25 +231,40 @@ pub async fn dispatch_codex_proxy(
     };
     usage_meta =
         usage_meta.with_request_body(&body, clamp_duration_ms(body_read_started.elapsed()));
-    if key.codex_full_request_logging_enabled {
-        capture_client_request_body_json(&mut usage_meta, &body);
+    if key.codex_full_request_logging_enabled && usage_meta.client_request_body_json.is_none() {
+        usage_meta.client_request_body_json = Some(body.clone());
     }
     let parse_started = Instant::now();
-    let mut prepared = match prepare_gateway_request_from_bytes_with_policy(
-        &gateway_path,
-        &query,
-        method,
-        &request_headers,
-        body.clone(),
-        max_request_body_bytes,
-        CodexRequestPolicy {
-            client_version: &runtime_config.client_version,
-            responses_lite_enabled: key.codex_responses_lite_enabled,
-        },
-    ) {
+    let preparation = {
+        let path = gateway_path.clone();
+        let query = query.clone();
+        let headers = request_headers.clone();
+        let body = body.clone();
+        let client_version = runtime_config.client_version.clone();
+        let responses_lite_enabled = key.codex_responses_lite_enabled;
+        super::cpu::run(move || {
+            prepare_gateway_request_from_bytes_with_policy(
+                &path,
+                &query,
+                method,
+                &headers,
+                body,
+                max_request_body_bytes,
+                CodexRequestPolicy {
+                    client_version: &client_version,
+                    responses_lite_enabled,
+                },
+            )
+        })
+        .await
+        .and_then(std::convert::identity)
+    };
+    let mut prepared = match preparation {
         Ok(prepared) => prepared,
         Err(err) => {
-            capture_client_request_body_json(&mut usage_meta, &body);
+            if usage_meta.client_request_body_json.is_none() {
+                usage_meta.client_request_body_json = Some(body.clone());
+            }
             if usage_meta.last_message_content.is_none() {
                 usage_meta.last_message_content =
                     extract_codex_last_message_content(&body).ok().flatten();
@@ -299,26 +314,37 @@ pub async fn dispatch_codex_proxy(
             .to_string(),
         );
     }
-    if let Err(err) =
-        apply_cpa_request_identity(&mut prepared, &cpa_caller_credential, &request_headers)
-    {
-        capture_error_message(&mut usage_meta, &err.to_string());
-        usage_meta.capture_error_class("gateway_preflight");
-        record_codex_preflight_failure(CodexPreflightFailureRecord {
-            control_store: control_store.as_ref(),
-            key: &key,
-            endpoint: &gateway_path,
-            model: prepared.model.clone(),
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            meta: &mut usage_meta,
+    let identity_model = prepared.model.clone();
+    let identity = {
+        let credential = cpa_caller_credential;
+        let headers = request_headers.clone();
+        super::cpu::run(move || {
+            apply_cpa_request_identity(&mut prepared, &credential, &headers).map(|()| prepared)
         })
-        .await;
-        return codex_surface_error_response(
-            &gateway_path,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "failed to derive CPA upstream session identity",
-        );
-    }
+        .await
+        .and_then(std::convert::identity)
+    };
+    let mut prepared = match identity {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            capture_error_message(&mut usage_meta, &err.to_string());
+            usage_meta.capture_error_class("gateway_preflight");
+            record_codex_preflight_failure(CodexPreflightFailureRecord {
+                control_store: control_store.as_ref(),
+                key: &key,
+                endpoint: &gateway_path,
+                model: identity_model,
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                meta: &mut usage_meta,
+            })
+            .await;
+            return codex_surface_error_response(
+                &gateway_path,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to derive CPA upstream session identity",
+            );
+        },
+    };
     if let Some(context) = structured_review_context.as_ref() {
         // CPA normally promotes `prompt_cache_key` to the upstream session id.
         // Guardian does not: descendants retain the root session id while
@@ -437,36 +463,59 @@ pub async fn dispatch_codex_proxy(
         //                                 \-> global keyword/session gate
         // The switch stays on the route; the global gate keeps only keyword/session
         // snapshot state.
-        let ordinary = screen_key_moderation(
-            routes[0].moderation_enabled,
-            &moderation_gate,
-            ModerationRequest {
-                provider: MODERATION_PROVIDER_CODEX,
-                key: &key,
-                session_id: codex_session_id,
-                endpoint: &gateway_path,
-                model: &codex_model,
-                headers: &request_headers,
-                body: &body,
-                client_ip: &usage_meta.client_ip,
+        let screening = {
+            let key = key.clone();
+            let moderation_enabled = routes[0].moderation_enabled;
+            let moderation_gate = Arc::clone(&moderation_gate);
+            let session_id = codex_session_id.map(str::to_owned);
+            let gateway_path = gateway_path.clone();
+            let codex_model = codex_model.clone();
+            let request_headers = request_headers.clone();
+            let body = body.clone();
+            let normalized_body = prepared.request_body.clone();
+            let client_ip = usage_meta.client_ip.clone();
+            super::cpu::run(move || {
+                let codex_session_id = session_id.as_deref();
+                let ordinary = screen_key_moderation(
+                    moderation_enabled,
+                    &moderation_gate,
+                    ModerationRequest {
+                        provider: MODERATION_PROVIDER_CODEX,
+                        key: &key,
+                        session_id: codex_session_id,
+                        endpoint: &gateway_path,
+                        model: &codex_model,
+                        headers: &request_headers,
+                        body: &body,
+                        client_ip: &client_ip,
+                    },
+                    || moderation_text_for_json_body(&body).unwrap_or_default(),
+                );
+                let dynamic = screen_key_codex_dynamic_cyber_moderation(
+                    moderation_enabled,
+                    &moderation_gate,
+                    ModerationRequest {
+                        provider: MODERATION_PROVIDER_CODEX,
+                        key: &key,
+                        session_id: codex_session_id,
+                        endpoint: &gateway_path,
+                        model: &codex_model,
+                        headers: &request_headers,
+                        body: &body,
+                        client_ip: &client_ip,
+                    },
+                    || moderation_text_for_codex_dynamic_body(&normalized_body).unwrap_or_default(),
+                );
+                (ordinary, dynamic)
+            })
+            .await
+        };
+        let (ordinary, dynamic) = match screening {
+            Ok(decisions) => decisions,
+            Err(err) => {
+                return codex_surface_error_response(&gateway_path, err.status, &err.message)
             },
-            || moderation_text_for_json_body(&body).unwrap_or_default(),
-        );
-        let dynamic = screen_key_codex_dynamic_cyber_moderation(
-            routes[0].moderation_enabled,
-            &moderation_gate,
-            ModerationRequest {
-                provider: MODERATION_PROVIDER_CODEX,
-                key: &key,
-                session_id: codex_session_id,
-                endpoint: &gateway_path,
-                model: &codex_model,
-                headers: &request_headers,
-                body: &body,
-                client_ip: &usage_meta.client_ip,
-            },
-            || moderation_text_for_codex_dynamic_body(&prepared.request_body).unwrap_or_default(),
-        );
+        };
         match apply_codex_content_reviews(
             [ordinary, dynamic],
             &moderation_gate,
@@ -559,7 +608,9 @@ pub async fn dispatch_codex_proxy(
                 session = %session_preview(&affinity_id.key),
                 "codex strict session rejection returned before account selection"
             );
-            capture_client_request_body_json(&mut usage_meta, &body);
+            if usage_meta.client_request_body_json.is_none() {
+                usage_meta.client_request_body_json = Some(body.clone());
+            }
             capture_error_message(&mut usage_meta, &message);
             usage_meta.capture_error_class(rejection.error_class.as_str());
             usage_meta.mark_session_blocked();
@@ -855,89 +906,59 @@ pub async fn dispatch_codex_proxy(
                 continue;
             },
         };
-        let prepared = match apply_gpt53_codex_spark_mapping(
-            &recovered_request,
-            route.map_gpt53_codex_to_spark,
-        ) {
-            Ok(prepared) => prepared,
-            Err(err) => return (err.status, err.message).into_response(),
+        let account_preparation = {
+            let mut prepared = recovered_request.clone();
+            let mut usage_meta = usage_meta;
+            let route = route.clone();
+            let request_headers = request_headers.clone();
+            let upstream_base = upstream_base.clone();
+            let owner = key.key_id.clone();
+            let capacity_input = capacity_input.clone();
+            let codex_session_capacity = Arc::clone(&codex_session_capacity);
+            let max_request_body_bytes = runtime_config.max_request_body_bytes;
+            super::cpu::run(move || {
+                let result = (|| {
+                    prepared =
+                        apply_gpt53_codex_spark_mapping(&prepared, route.map_gpt53_codex_to_spark)?;
+                    prepared = apply_codex_fast_policy(&prepared, route.codex_fast_enabled)?;
+                    prepared = align_responses_store_with_upstream(&prepared, &upstream_base)?;
+                    capture_codex_account_installation_id(&mut usage_meta, &route.installation_id);
+                    force_account_installation_id(
+                        &mut prepared,
+                        &request_headers,
+                        &route.installation_id,
+                    )?;
+                    super::super::codex_capacity_routing::project_account_identity(
+                        &mut prepared,
+                        &request_headers,
+                        &route,
+                        &owner,
+                        capacity_input.as_ref(),
+                        &mut usage_meta,
+                        &codex_session_capacity,
+                    )?;
+                    align_responses_lite_prefix_ids(&mut prepared);
+                    apply_route_default_environment(
+                        &mut prepared,
+                        &route,
+                        max_request_body_bytes,
+                        SystemTime::now(),
+                        &mut usage_meta,
+                    )?;
+                    Ok::<_, llm_access_codex::error::CodexGatewayError>(())
+                })();
+                (prepared, usage_meta, result)
+            })
+            .await
         };
-        let prepared = match apply_codex_fast_policy(&prepared, route.codex_fast_enabled) {
-            Ok(prepared) => prepared,
-            Err(err) => return (err.status, err.message).into_response(),
-        };
-        let mut prepared = match align_responses_store_with_upstream(&prepared, &upstream_base) {
-            Ok(prepared) => prepared,
+        let (prepared, updated_usage_meta, result) = match account_preparation {
+            Ok(result) => result,
             Err(err) => {
-                return record_codex_route_preflight_rejection(
-                    CodexRoutePreflightRejection {
-                        control_store: control_store.as_ref(),
-                        key: &key,
-                        endpoint: &gateway_path,
-                        client_body: &body,
-                        prepared: &prepared,
-                        status: err.status,
-                        message: &err.message,
-                    },
-                    &mut usage_meta,
-                )
-                .await;
+                return codex_surface_error_response(&gateway_path, err.status, &err.message)
             },
         };
-        if let Err(err) =
-            force_account_installation_id(&mut prepared, &request_headers, &route.installation_id)
-        {
-            capture_codex_account_installation_id(&mut usage_meta, &route.installation_id);
-            return record_codex_route_preflight_rejection(
-                CodexRoutePreflightRejection {
-                    control_store: control_store.as_ref(),
-                    key: &key,
-                    endpoint: &gateway_path,
-                    client_body: &body,
-                    prepared: &prepared,
-                    status: err.status,
-                    message: &err.message,
-                },
-                &mut usage_meta,
-            )
-            .await;
-        }
-        capture_codex_account_installation_id(&mut usage_meta, &route.installation_id);
-        if let Err(error) = super::super::codex_capacity_routing::project_account_identity(
-            &mut prepared,
-            &request_headers,
-            &route,
-            &key.key_id,
-            capacity_input.as_ref(),
-            &mut usage_meta,
-            &codex_session_capacity,
-        ) {
-            return record_codex_route_preflight_rejection(
-                CodexRoutePreflightRejection {
-                    control_store: control_store.as_ref(),
-                    key: &key,
-                    endpoint: &gateway_path,
-                    client_body: &body,
-                    prepared: &prepared,
-                    status: error.status,
-                    message: &error.message,
-                },
-                &mut usage_meta,
-            )
-            .await;
-        }
-        // Admission -> account identity -> Lite prefix IDs. Generate the
-        // prefix from the final thread, never from a shared cache/root key.
-        align_responses_lite_prefix_ids(&mut prepared);
-        // Apply the environment last among request-body rewrites so its size
-        // and context-window checks cover the final upstream payload.
-        if let Err(err) = apply_route_default_environment(
-            &mut prepared,
-            &route,
-            runtime_config.max_request_body_bytes,
-            SystemTime::now(),
-            &mut usage_meta,
-        ) {
+        usage_meta = updated_usage_meta;
+        if let Err(err) = result {
             return record_codex_route_preflight_rejection(
                 CodexRoutePreflightRejection {
                     control_store: control_store.as_ref(),
@@ -1819,8 +1840,11 @@ async fn send_codex_attempt(
         allow_same_account_retry,
         usage_meta,
     } = context;
-    let wire_body =
-        prepare_codex_http_request_body(prepared).map_err(CodexRequestSendError::Preparation)?;
+    let compression_request = prepared.clone();
+    let wire_body = super::cpu::run(move || prepare_codex_http_request_body(&compression_request))
+        .await
+        .and_then(std::convert::identity)
+        .map_err(CodexRequestSendError::Preparation)?;
     let rpm_scope = format!("codex:{}", route.rpm_identity);
     let reservation = super::super::codex_capacity_routing::reserve_account_rpm(
         rpm_limiter,

@@ -155,11 +155,11 @@ pub struct JournalUsageEventV1 {
     /// Last user message content when cheaply extractable.
     pub last_message_content: Option<String>,
     /// Original client request body for diagnostic events.
-    pub client_request_body_json: Option<String>,
+    pub client_request_body_json: Option<llm_access_core::usage::UsageBody>,
     /// Upstream request body for diagnostic events.
-    pub upstream_request_body_json: Option<String>,
+    pub upstream_request_body_json: Option<llm_access_core::usage::UsageBody>,
     /// Canonical full request body for diagnostic events.
-    pub full_request_json: Option<String>,
+    pub full_request_json: Option<llm_access_core::usage::UsageBody>,
     /// Best-effort error message surfaced for failed requests.
     #[serde(default)]
     pub error_message: Option<String>,
@@ -273,9 +273,9 @@ struct LegacyJournalUsageEventBeforeRouteResolveTimingV1 {
     ip_region: String,
     request_headers_json: String,
     last_message_content: Option<String>,
-    client_request_body_json: Option<String>,
-    upstream_request_body_json: Option<String>,
-    full_request_json: Option<String>,
+    client_request_body_json: Option<llm_access_core::usage::UsageBody>,
+    upstream_request_body_json: Option<llm_access_core::usage::UsageBody>,
+    full_request_json: Option<llm_access_core::usage::UsageBody>,
     #[serde(default)]
     error_message: Option<String>,
     #[serde(default)]
@@ -334,9 +334,9 @@ struct LegacyJournalUsageEventBeforeUpstreamRequestV1 {
     ip_region: String,
     request_headers_json: String,
     last_message_content: Option<String>,
-    client_request_body_json: Option<String>,
-    upstream_request_body_json: Option<String>,
-    full_request_json: Option<String>,
+    client_request_body_json: Option<llm_access_core::usage::UsageBody>,
+    upstream_request_body_json: Option<llm_access_core::usage::UsageBody>,
+    full_request_json: Option<llm_access_core::usage::UsageBody>,
     error_message: Option<String>,
     error_class: Option<String>,
     session_blocked: bool,
@@ -384,9 +384,9 @@ struct LegacyJournalUsageEventV1 {
     ip_region: String,
     request_headers_json: String,
     last_message_content: Option<String>,
-    client_request_body_json: Option<String>,
-    upstream_request_body_json: Option<String>,
-    full_request_json: Option<String>,
+    client_request_body_json: Option<llm_access_core::usage::UsageBody>,
+    upstream_request_body_json: Option<llm_access_core::usage::UsageBody>,
+    full_request_json: Option<llm_access_core::usage::UsageBody>,
     timing: LegacyUsageTimingV1,
     stream: UsageStreamDetails,
 }
@@ -428,9 +428,9 @@ struct LegacyJournalUsageEventWithErrorPayloadsV1 {
     ip_region: String,
     request_headers_json: String,
     last_message_content: Option<String>,
-    client_request_body_json: Option<String>,
-    upstream_request_body_json: Option<String>,
-    full_request_json: Option<String>,
+    client_request_body_json: Option<llm_access_core::usage::UsageBody>,
+    upstream_request_body_json: Option<llm_access_core::usage::UsageBody>,
+    full_request_json: Option<llm_access_core::usage::UsageBody>,
     error_message: Option<String>,
     error_body: Option<String>,
     response_body: Option<String>,
@@ -1303,6 +1303,21 @@ pub fn decode_journal_usage_batch(bytes: &[u8]) -> Result<JournalUsageBatchV1, p
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shared_usage_bodies_keep_the_legacy_postcard_string_encoding() {
+        let text = "request context \u{4e2d}\u{6587}\n\"quoted\"".repeat(4096);
+        let old_bytes =
+            postcard::to_allocvec(&Some(text.clone())).expect("legacy string wire compatibility");
+        let body = Some(llm_access_core::usage::UsageBody::from(text));
+        assert_eq!(
+            postcard::to_allocvec(&body).expect("legacy string wire compatibility"),
+            old_bytes
+        );
+        let restored: Option<String> =
+            postcard::from_bytes(&old_bytes).expect("legacy string wire compatibility");
+        assert_eq!(restored.as_deref(), body.as_deref());
+    }
+
     use llm_access_core::{
         provider::{ProtocolFamily, ProviderType},
         store::{
@@ -1504,9 +1519,9 @@ mod tests {
             ip_region: String,
             request_headers_json: String,
             last_message_content: Option<String>,
-            client_request_body_json: Option<String>,
-            upstream_request_body_json: Option<String>,
-            full_request_json: Option<String>,
+            client_request_body_json: Option<llm_access_core::usage::UsageBody>,
+            upstream_request_body_json: Option<llm_access_core::usage::UsageBody>,
+            full_request_json: Option<llm_access_core::usage::UsageBody>,
             error_message: Option<String>,
             error_body: Option<String>,
             response_body: Option<String>,
@@ -1753,9 +1768,9 @@ mod tests {
                 headers_json: Some(r#"{"authorization":["<redacted>"]}"#.to_string()),
             },
             last_message_content: Some("hello".to_string()),
-            client_request_body_json: Some("{\"model\":\"m\"}".to_string()),
-            upstream_request_body_json: Some("{\"upstream\":true}".to_string()),
-            full_request_json: Some("{\"model\":\"m\"}".to_string()),
+            client_request_body_json: Some("{\"model\":\"m\"}".to_string().into()),
+            upstream_request_body_json: Some("{\"upstream\":true}".to_string().into()),
+            full_request_json: Some("{\"model\":\"m\"}".to_string().into()),
             error_message: None,
             error_body: None,
             error_class: None,

@@ -1149,6 +1149,19 @@ impl UsageAccounting {
         if events.is_empty() {
             return Ok(());
         }
+        let payload_bytes = events.iter().map(estimate_usage_event_bytes).sum::<usize>();
+        if payload_bytes >= 8 * 1024 * 1024 {
+            tracing::info!(
+                events = events.len(),
+                logical_payload_bytes = payload_bytes,
+                largest_request_body_bytes = events
+                    .iter()
+                    .filter_map(|event| event.request_body_bytes)
+                    .max(),
+                queued_batches = self.tx.max_capacity() - self.tx.capacity(),
+                "large usage diagnostics queued with shared request buffers"
+            );
+        }
         self.pending_rollups.add_events(&events)?;
         match self.tx.send(events).await {
             Ok(()) => Ok(()),

@@ -429,7 +429,7 @@ pub(crate) fn usage_event_for_messages_test(
         upstream_request: output.upstream_request.clone(),
         last_message_content: Some("hi".to_string()),
         client_request_body_json: None,
-        upstream_request_body_json: Some(output.upstream_request_body_json.clone()),
+        upstream_request_body_json: Some(output.upstream_request_body_json.clone().into()),
         full_request_json: None,
         error_message: output.error.clone(),
         error_class: output.error_class.clone(),

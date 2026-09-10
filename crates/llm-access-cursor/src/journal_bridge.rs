@@ -303,9 +303,21 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         request_headers_json,
         upstream_request: request.request_metadata.upstream_request.clone(),
         last_message_content: request.request_metadata.last_message_content.clone(),
-        client_request_body_json: request.request_metadata.client_request_body_json.clone(),
-        upstream_request_body_json: request.request_metadata.upstream_request_body_json.clone(),
-        full_request_json: request.request_metadata.full_request_json.clone(),
+        client_request_body_json: request
+            .request_metadata
+            .client_request_body_json
+            .clone()
+            .map(Into::into),
+        upstream_request_body_json: request
+            .request_metadata
+            .upstream_request_body_json
+            .clone()
+            .map(Into::into),
+        full_request_json: request
+            .request_metadata
+            .full_request_json
+            .clone()
+            .map(Into::into),
         routing_diagnostics_json: Some(routing_diagnostics.to_string()),
         error_message: request.error.clone(),
         response_body: request.response_body.clone(),

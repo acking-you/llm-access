@@ -225,9 +225,9 @@ struct AdminUsageEventDetailView {
     event: AdminUsageEventView,
     request_headers_json: String,
     upstream_request: UsageUpstreamRequest,
-    client_request_body_json: Option<String>,
-    upstream_request_body_json: Option<String>,
-    full_request_json: Option<String>,
+    client_request_body_json: Option<llm_access_core::usage::UsageBody>,
+    upstream_request_body_json: Option<llm_access_core::usage::UsageBody>,
+    full_request_json: Option<llm_access_core::usage::UsageBody>,
     error_body: Option<String>,
     response_body: Option<String>,
 }

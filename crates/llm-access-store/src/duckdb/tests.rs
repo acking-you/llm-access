@@ -51,9 +51,9 @@ fn test_usage_event() -> UsageEvent {
             headers_json: Some(r#"{"authorization":["<redacted>"]}"#.to_string()),
         },
         last_message_content: Some("hello".to_string()),
-        client_request_body_json: Some(r#"{"model":"claude-sonnet-4-5"}"#.to_string()),
-        upstream_request_body_json: Some(r#"{"conversationState":{}}"#.to_string()),
-        full_request_json: Some(r#"{"model":"claude-sonnet-4-5"}"#.to_string()),
+        client_request_body_json: Some(r#"{"model":"claude-sonnet-4-5"}"#.to_string().into()),
+        upstream_request_body_json: Some(r#"{"conversationState":{}}"#.to_string().into()),
+        full_request_json: Some(r#"{"model":"claude-sonnet-4-5"}"#.to_string().into()),
         error_message: None,
         error_body: None,
         error_class: None,
@@ -701,9 +701,9 @@ async fn duckdb_repository_separates_detail_payloads_from_usage_fact_rows() {
 
     let mut heavy = event.clone();
     heavy.event_id = "duckdb-test-event-heavy".to_string();
-    heavy.client_request_body_json = Some(r#"{"client":true}"#.to_string());
-    heavy.upstream_request_body_json = Some(r#"{"upstream":true}"#.to_string());
-    heavy.full_request_json = Some(r#"{"full":true}"#.to_string());
+    heavy.client_request_body_json = Some(r#"{"client":true}"#.to_string().into());
+    heavy.upstream_request_body_json = Some(r#"{"upstream":true}"#.to_string().into());
+    heavy.full_request_json = Some(r#"{"full":true}"#.to_string().into());
     repo.append_usage_event(&heavy)
         .await
         .expect("append heavy duckdb usage event");
@@ -748,14 +748,14 @@ async fn duckdb_repository_writes_heavy_detail_payloads_into_shared_pack() {
 
     let mut first = test_usage_event();
     first.event_id = "duckdb-test-pack-first".to_string();
-    first.client_request_body_json = Some(r#"{"client":1}"#.to_string());
-    first.upstream_request_body_json = Some(r#"{"upstream":1}"#.to_string());
-    first.full_request_json = Some(r#"{"full":1}"#.to_string());
+    first.client_request_body_json = Some(r#"{"client":1}"#.to_string().into());
+    first.upstream_request_body_json = Some(r#"{"upstream":1}"#.to_string().into());
+    first.full_request_json = Some(r#"{"full":1}"#.to_string().into());
     let mut second = test_usage_event();
     second.event_id = "duckdb-test-pack-second".to_string();
-    second.client_request_body_json = Some(r#"{"client":2}"#.to_string());
-    second.upstream_request_body_json = Some(r#"{"upstream":2}"#.to_string());
-    second.full_request_json = Some(r#"{"full":2}"#.to_string());
+    second.client_request_body_json = Some(r#"{"client":2}"#.to_string().into());
+    second.upstream_request_body_json = Some(r#"{"upstream":2}"#.to_string().into());
+    second.full_request_json = Some(r#"{"full":2}"#.to_string().into());
 
     repo.append_usage_events(&[first.clone(), second.clone()])
         .await
@@ -843,9 +843,9 @@ async fn duckdb_repository_returns_empty_payloads_when_external_detail_pack_is_m
     .expect("open tiered duckdb usage db");
     let mut event = test_usage_event();
     event.event_id = "duckdb-test-missing-pack".to_string();
-    event.client_request_body_json = Some(r#"{"client":true}"#.to_string());
-    event.upstream_request_body_json = Some(r#"{"upstream":true}"#.to_string());
-    event.full_request_json = Some(r#"{"full":true}"#.to_string());
+    event.client_request_body_json = Some(r#"{"client":true}"#.to_string().into());
+    event.upstream_request_body_json = Some(r#"{"upstream":true}"#.to_string().into());
+    event.full_request_json = Some(r#"{"full":true}"#.to_string().into());
 
     repo.append_usage_event(&event)
         .await
@@ -878,9 +878,9 @@ async fn duckdb_repository_uses_detail_ref_even_when_payload_present_flag_is_fal
     .expect("open tiered duckdb usage db");
     let mut event = test_usage_event();
     event.event_id = "duckdb-test-false-detail-flag".to_string();
-    event.client_request_body_json = Some(r#"{"client":true}"#.to_string());
-    event.upstream_request_body_json = Some(r#"{"upstream":true}"#.to_string());
-    event.full_request_json = Some(r#"{"full":true}"#.to_string());
+    event.client_request_body_json = Some(r#"{"client":true}"#.to_string().into());
+    event.upstream_request_body_json = Some(r#"{"upstream":true}"#.to_string().into());
+    event.full_request_json = Some(r#"{"full":true}"#.to_string().into());
 
     repo.append_usage_event(&event)
         .await
@@ -1002,9 +1002,9 @@ fn usage_detail_store_recomputes_payload_present_from_payloads() {
         .expect("detail store configured");
     let mut event = test_usage_event();
     event.event_id = "duckdb-test-detail-pack-flag-recompute".to_string();
-    event.client_request_body_json = Some(r#"{"client":true}"#.to_string());
-    event.upstream_request_body_json = Some(r#"{"upstream":true}"#.to_string());
-    event.full_request_json = Some(r#"{"full":true}"#.to_string());
+    event.client_request_body_json = Some(r#"{"client":true}"#.to_string().into());
+    event.upstream_request_body_json = Some(r#"{"upstream":true}"#.to_string().into());
+    event.full_request_json = Some(r#"{"full":true}"#.to_string().into());
     let mut row = super::UsageEventRow::from_usage_event(&event);
     row.detail_object_payload_present = false;
 
@@ -1623,9 +1623,9 @@ async fn duckdb_tiered_repository_preserves_heavy_detail_payloads_after_rollover
     let mut first = test_usage_event();
     first.event_id = "tiered-heavy-archived-first".to_string();
     first.created_at_ms = 1_700_000_000_000;
-    first.client_request_body_json = Some(r#"{"client":1}"#.to_string());
-    first.upstream_request_body_json = Some(r#"{"upstream":1}"#.to_string());
-    first.full_request_json = Some(r#"{"full":1}"#.to_string());
+    first.client_request_body_json = Some(r#"{"client":1}"#.to_string().into());
+    first.upstream_request_body_json = Some(r#"{"upstream":1}"#.to_string().into());
+    first.full_request_json = Some(r#"{"full":1}"#.to_string().into());
 
     let mut second = test_usage_event();
     second.event_id = "tiered-heavy-active-second".to_string();

@@ -337,15 +337,14 @@ pub async fn record_codex_usage(
         should_capture_request_details(status, key.codex_full_request_logging_enabled, is_review);
     let client_request_body_json = capture_request_details
         .then(|| {
-            captured_body_json(&meta.client_request_body_json).or_else(|| {
-                non_empty_body_json(prepared.client_request_body_or_upstream().as_ref())
-            })
+            captured_body_json(&meta.client_request_body_json)
+                .or_else(|| non_empty_body_json(prepared.client_request_body_or_upstream()))
         })
         .flatten();
     let upstream_request_body_json = capture_request_details
         .then(|| {
             captured_body_json(&meta.upstream_request_body_json)
-                .or_else(|| non_empty_body_json(prepared.request_body.as_ref()))
+                .or_else(|| non_empty_body_json(&prepared.request_body))
         })
         .flatten();
     let full_request_json = capture_request_details
@@ -484,8 +483,8 @@ fn configured_pre_subtraction_tokens(existing: Option<&str>) -> u64 {
         .unwrap_or(0)
 }
 
-fn non_empty_body_json(body: &[u8]) -> Option<String> {
-    (!body.is_empty()).then(|| String::from_utf8_lossy(body).into_owned())
+fn non_empty_body_json(body: &axum::body::Bytes) -> Option<llm_access_core::usage::UsageBody> {
+    (!body.is_empty()).then(|| llm_access_core::usage::UsageBody::from_bytes(body.clone()))
 }
 pub fn missing_codex_usage() -> UsageBreakdown {
     UsageBreakdown {

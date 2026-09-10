@@ -621,7 +621,8 @@ impl CodexImageGateway {
             .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX))
             .unwrap_or(0);
         let endpoint = format!("/v1/images/{}", ctx.endpoint_name);
-        let request_body_json = image_request_body_json_for_usage(ctx.key, &ctx.image_request);
+        let request_body_json = image_request_body_json_for_usage(ctx.key, &ctx.image_request)
+            .map(llm_access_core::usage::UsageBody::from);
         let event = UsageEvent {
             event_id: format!("llm-usage-{}", ctx.request_id),
             created_at_ms: i64::try_from(now_ms()).unwrap_or(i64::MAX),

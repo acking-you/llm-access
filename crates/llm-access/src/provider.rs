@@ -63,7 +63,7 @@ use axum::{
     http::{header, HeaderMap, Request, StatusCode},
     response::Response,
 };
-pub(crate) use client::anthropic_upstream_client;
+pub(crate) use client::{anthropic_upstream_client, provider_client};
 use client::{
     build_anthropic_upstream_client, build_provider_client, provider_client_cache_capacity,
     provider_client_pool_idle_timeout, provider_client_pool_max_idle_per_host,
