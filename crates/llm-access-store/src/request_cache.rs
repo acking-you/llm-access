@@ -574,7 +574,7 @@ mod codex_image_cache_tests {
             llm_access_core::store::ANTHROPIC_UPSTREAM_POOL_MODE_DISABLED
         );
         assert_eq!(snapshot.upstream_headers_timeout_ms, 30_000);
-        assert_eq!(snapshot.stream_idle_timeout_ms, 90_000);
+        assert_eq!(snapshot.stream_idle_timeout_ms, 300_000);
     }
 }
 
