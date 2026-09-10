@@ -456,6 +456,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "grok_reset_credits",
         sql: include_str!("../migrations/postgres/0086_grok_reset_credits.sql"),
     },
+    SqlMigration {
+        version: 87,
+        name: "global_request_rpm_limit",
+        sql: include_str!("../migrations/postgres/0087_global_request_rpm_limit.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

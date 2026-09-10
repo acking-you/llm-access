@@ -11,13 +11,13 @@ use llm_access_core::{
     provider::ProviderType, routes::provider_route_requirement, store::AuthenticatedKey,
 };
 use llm_access_support::provider_auth::{
-    ProviderAccessRequirement, ProviderAuthError, authenticate_provider_request,
-    key_matches_requirement,
+    authenticate_provider_request, key_matches_requirement, ProviderAccessRequirement,
+    ProviderAuthError,
 };
 
 use super::{
-    ProviderState, codex_auth::normalized_codex_gateway_path,
-    errors::dispatch_cache_not_ready_response, kiro_error::kiro_json_error,
+    codex_auth::normalized_codex_gateway_path, errors::dispatch_cache_not_ready_response,
+    kiro_error::kiro_json_error, ProviderState,
 };
 
 /// Axum entrypoint for provider requests.
@@ -29,6 +29,11 @@ pub async fn provider_entry_handler(
 }
 /// Authenticate a provider request before handing it to provider dispatch.
 pub async fn provider_entry(state: ProviderState, request: Request<Body>) -> Response {
+    if request.method() == axum::http::Method::POST {
+        if let Err(rejection) = state.global_request_limiter.admit().await {
+            return rejection.into_response();
+        }
+    }
     let authenticated = match authenticate_request(
         state.control_store.as_ref(),
         request.headers(),

@@ -36,6 +36,13 @@ pub struct ServeConfig {
     /// Loopback address to bind.
     #[arg(long, default_value = DEFAULT_BIND_ADDR)]
     pub bind: SocketAddr,
+    /// Shared Valkey URL variable; unset means a standalone process-local
+    /// quota.
+    #[arg(long, default_value = "LLM_ACCESS_REQUEST_CACHE_URL")]
+    pub request_cache_url_env: String,
+    /// Must match the main API request-cache prefix in a shared deployment.
+    #[arg(long, default_value = "llma")]
+    pub request_cache_key_prefix: String,
     /// Shared llm-access state root.
     #[arg(long, default_value = DEFAULT_STATE_ROOT)]
     pub state_root: PathBuf,
@@ -72,7 +79,7 @@ mod tests {
 
     use clap::Parser;
 
-    use super::{DEFAULT_REFRESH_INTERVAL_SECONDS, ServeConfig};
+    use super::{ServeConfig, DEFAULT_REFRESH_INTERVAL_SECONDS};
 
     #[test]
     fn explicit_journal_root_is_used_verbatim() {

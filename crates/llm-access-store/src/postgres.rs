@@ -1002,12 +1002,12 @@ mod tests {
             AnthropicUpstreamChannelUsageDelta, CodexResetCreditAttemptState,
             CodexResetCreditClaimOutcome, CodexResetCreditClaimRequest,
             CodexResetCreditFinishOutcome, CodexResetCreditFinishRequest, CodexResetCreditStore,
-            ControlStore, KeyUsageRollupDelta, MODERATION_SESSION_STATUS_UNBANNED,
-            NewAdminAnthropicUpstreamChannel, NewAdminProxyConfig, NewModerationAllowlistKeyword,
-            NewModerationBannedSession, NewModerationCategory, NewModerationKeyword,
-            NewPublicAccountContributionRequest, ProviderRouteStore, ProxyTrafficTotals,
-            PublicSubmissionStore, PublicUsageStore, UsageEventSink, UsageRollupBatch,
-            UsageRollupBatchSink,
+            ControlStore, KeyUsageRollupDelta, NewAdminAnthropicUpstreamChannel,
+            NewAdminProxyConfig, NewModerationAllowlistKeyword, NewModerationBannedSession,
+            NewModerationCategory, NewModerationKeyword, NewPublicAccountContributionRequest,
+            ProviderRouteStore, ProxyTrafficTotals, PublicSubmissionStore, PublicUsageStore,
+            UsageEventSink, UsageRollupBatch, UsageRollupBatchSink,
+            MODERATION_SESSION_STATUS_UNBANNED,
         },
     };
     use serde::Serialize;
@@ -1748,6 +1748,7 @@ mod tests {
             config.codex_client_version.as_str(),
             super::core_store::DEFAULT_CODEX_CLIENT_VERSION
         );
+        assert_eq!(config.global_request_rpm_limit, 240);
 
         let key = repo
             .authenticate_bearer_secret("secret")
@@ -1758,9 +1759,18 @@ mod tests {
 
         // An empty database returns defaults without persisting a config row.
         // Seed that row before exercising an upgrade of existing configuration.
+        let mut config = config;
+        config.global_request_rpm_limit = 317;
         repo.update_admin_runtime_config(config)
             .await
             .expect("persist test configuration");
+        assert_eq!(
+            repo.get_admin_runtime_config()
+                .await
+                .expect("reload config")
+                .global_request_rpm_limit,
+            317,
+        );
         let migration = llm_access_migrations::postgres_migrations()
             .iter()
             .find(|migration| migration.version == 81)

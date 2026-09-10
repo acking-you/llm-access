@@ -38,6 +38,7 @@ mod normalization;
 mod path;
 mod policy;
 mod prepare;
+mod raw_object;
 mod session;
 mod tools;
 mod turn_metadata;

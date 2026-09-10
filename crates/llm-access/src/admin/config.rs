@@ -89,6 +89,11 @@ pub(crate) fn apply_runtime_config_update(
         MAX_RUNTIME_CACHE_TTL_SECONDS,
     )?;
 
+    let global_request_rpm_limit = request
+        .global_request_rpm_limit
+        .unwrap_or(current.global_request_rpm_limit);
+    validate_range("global_request_rpm_limit", global_request_rpm_limit, 1, 1_000_000)?;
+
     let max_request_body_bytes = request
         .max_request_body_bytes
         .unwrap_or(current.max_request_body_bytes);
@@ -597,6 +602,7 @@ pub(crate) fn apply_runtime_config_update(
     )?;
 
     Ok(AdminRuntimeConfig {
+        global_request_rpm_limit,
         auth_cache_ttl_seconds,
         max_request_body_bytes,
         account_failure_retry_limit,

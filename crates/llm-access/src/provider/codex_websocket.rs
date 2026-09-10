@@ -758,6 +758,7 @@ async fn relay_websocket(
         let mut retry_meta = None;
         let mut failed_accounts = HashSet::new();
         loop {
+            let already_admitted = retry_frame.is_some();
             let next = match retry_frame.take() {
                 Some(frame) => Some(Ok(DownstreamMessage::Text(frame))),
                 None => downstream.recv().await,
@@ -771,6 +772,16 @@ async fn relay_websocket(
             };
             match message {
                 DownstreamMessage::Text(text) => {
+                    if !already_admitted {
+                        if let Err(rejection) = review_deps.global_request_limiter.admit().await {
+                            let _ = downstream
+                                .send(DownstreamMessage::Text(
+                                    rejection.websocket_event().to_string().into(),
+                                ))
+                                .await;
+                            return;
+                        }
+                    }
                     let (value, use_responses_lite) = match validate_client_frame(
                         &text,
                         &endpoint,
@@ -1409,6 +1420,10 @@ async fn relay_websocket(
                 };
                 match message {
                     DownstreamMessage::Text(text) => {
+                        if let Err(rejection) = review_deps.global_request_limiter.admit().await {
+                            let _ = downstream_tx.send(DownstreamMessage::Text(rejection.websocket_event().to_string().into())).await;
+                            break;
+                        }
                         let (value, use_responses_lite) = match validate_client_frame(
                             &text,
                             &endpoint,

@@ -46,6 +46,10 @@ use super::{
 pub struct AdminRuntimeConfig {
     /// Auth cache TTL in seconds.
     pub auth_cache_ttl_seconds: u64,
+    /// Maximum admitted inference requests across all data planes per rolling
+    /// minute.
+    #[serde(default = "default_global_request_rpm_limit")]
+    pub global_request_rpm_limit: u64,
     /// Maximum request body size in bytes.
     pub max_request_body_bytes: u64,
     /// Account failure retry limit.
@@ -225,10 +229,16 @@ fn default_codex_usage_pre_subtraction_tokens() -> u64 {
     DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_TOKENS
 }
 
+/// Default deployment-wide inference admission budget.
+pub const fn default_global_request_rpm_limit() -> u64 {
+    240
+}
+
 impl Default for AdminRuntimeConfig {
     fn default() -> Self {
         Self {
             auth_cache_ttl_seconds: DEFAULT_AUTH_CACHE_TTL_SECONDS,
+            global_request_rpm_limit: default_global_request_rpm_limit(),
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
             account_failure_retry_limit: DEFAULT_ACCOUNT_FAILURE_RETRY_LIMIT,
             codex_client_version: DEFAULT_CODEX_CLIENT_VERSION.to_string(),
@@ -325,6 +335,8 @@ pub struct UpdateAdminRuntimeConfig {
     /// Maximum request body size in bytes.
     #[serde(default)]
     pub max_request_body_bytes: Option<u64>,
+    /// Deployment-wide rolling-minute admission budget; takes effect on save.
+    pub global_request_rpm_limit: Option<u64>,
     /// Account failure retry limit.
     #[serde(default)]
     pub account_failure_retry_limit: Option<u64>,

@@ -17,6 +17,8 @@ pub mod cursor_credential_refresh;
 pub mod cursor_snapshot_refresh;
 mod email;
 mod geoip;
+/// Shared early inference admission across API and Cursor/Grok.
+pub mod global_request_limiter;
 pub mod grok_reset_credit;
 /// Local Kiro endpoints.
 pub mod kiro;
@@ -57,13 +59,13 @@ use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Context;
 use axum::{
-    Json, Router,
     body::Body,
-    extract::{State, ws::WebSocketUpgrade},
+    extract::{ws::WebSocketUpgrade, State},
     http::{HeaderMap, HeaderValue, Request, Uri},
     middleware,
     response::Response,
     routing::{any, delete, get, post},
+    Json, Router,
 };
 use config::{CliCommand, ServeConfig, StorageConfig};
 use llm_access_codex_image::{
@@ -286,6 +288,14 @@ fn duckdb_schema_output_path(config: &StorageConfig) -> PathBuf {
 pub fn router_with_simulator(
     runtime: runtime::LlmAccessRuntime,
 ) -> (Router, Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>) {
+    let limiter = global_request_limiter::GlobalRequestLimiter::local(runtime.admin_config_store());
+    router_with_global_limiter(runtime, limiter)
+}
+
+fn router_with_global_limiter(
+    runtime: runtime::LlmAccessRuntime,
+    limiter: Arc<global_request_limiter::GlobalRequestLimiter>,
+) -> (Router, Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>) {
     let oauth_router = runtime
         .oauth_repository
         .clone()
@@ -301,6 +311,7 @@ pub fn router_with_simulator(
         geoip.clone(),
         runtime.kiro_latency_ranker(),
     );
+    provider_state.set_global_request_limiter(limiter);
     let moderation_gate = ModerationGate::new(runtime.admin_moderation_store());
     provider_state.set_moderation_gate(Arc::clone(&moderation_gate));
     provider_state.set_kiro_model_registry(runtime.kiro_model_registry());
@@ -863,6 +874,9 @@ async fn codex_websocket_handler(
 }
 
 async fn codex_image_handler(State(state): State<HttpState>, request: Request<Body>) -> Response {
+    if let Err(rejection) = state.provider_state.global_request_limiter().admit().await {
+        return axum::response::IntoResponse::into_response(rejection);
+    }
     state.codex_image_gateway.handle_request(request).await
 }
 
@@ -901,7 +915,12 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("failed to bind {}", config.bind_addr))?;
     spawn_allocator_collector();
-    let (app, kiro_cache_simulator) = router_with_simulator(service_runtime);
+    let global_limiter = global_request_limiter::GlobalRequestLimiter::connect(
+        config::resolve_request_cache_config(&config.storage)?,
+        admin_config_store.clone(),
+    )
+    .await?;
+    let (app, kiro_cache_simulator) = router_with_global_limiter(service_runtime, global_limiter);
     let snapshot_handle =
         setup_kiro_cache_snapshot(&config.storage, admin_config_store, kiro_cache_simulator).await;
     let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
@@ -1117,9 +1136,9 @@ mod tests {
 
     use async_trait::async_trait;
     use axum::{
-        body::{Body, to_bytes},
+        body::{to_bytes, Body},
         extract::connect_info::ConnectInfo,
-        http::{Request, StatusCode, header},
+        http::{header, Request, StatusCode},
     };
     use llm_access_core::store::{AuthenticatedKey, ControlStore};
     use tower::util::ServiceExt;
@@ -1166,6 +1185,57 @@ mod tests {
     fn test_router() -> axum::Router {
         let runtime = crate::runtime::LlmAccessRuntime::new(Arc::new(EmptyStore));
         super::router(runtime)
+    }
+
+    #[tokio::test]
+    async fn global_admission_rejects_before_authentication_and_body_polling() {
+        let runtime = crate::runtime::LlmAccessRuntime::new(Arc::new(EmptyStore));
+        let limiter = crate::global_request_limiter::GlobalRequestLimiter::local(
+            runtime.admin_config_store(),
+        );
+        for _ in 0..240 {
+            limiter.admit().await.expect("fill admission budget");
+        }
+        let (app, _) = super::router_with_global_limiter(runtime, limiter);
+        for path in
+            ["/v1/responses", "/v1/chat/completions", "/v1/messages", "/v1/images/generations"]
+        {
+            let stream = futures_util::stream::poll_fn(
+                |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+                    panic!("a rejected request must not poll its body")
+                },
+            );
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(path)
+                        .header("content-length", 80 * 1024 * 1024)
+                        .body(Body::from_stream(stream))
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+            let body = to_bytes(response.into_body(), 4096).await.expect("body");
+            let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+            assert_eq!(body["error"]["code"], "global_request_rpm_exceeded");
+        }
+        for path in ["/healthz", "/admin/llm-gateway/moderation/keywords?limit=1"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(header::HOST, "localhost")
+                        .extension(ConnectInfo(
+                            "127.0.0.1:12345".parse::<SocketAddr>().expect("loopback"),
+                        ))
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK, "management stays accessible: {path}");
+        }
     }
 
     #[test]

@@ -23,6 +23,7 @@ interface FieldMetadata { label: string; description?: string; min?: number; max
 const LABELS: Record<string, string> = {
   auth_cache_ttl_seconds: "认证缓存有效期（秒）",
   max_request_body_bytes: "请求体上限（bytes）",
+  global_request_rpm_limit: "全局请求上限（RPM）",
   account_failure_retry_limit: "账号故障重试上限",
   dispatch_cache_max_bytes: "本地选路缓存预算（bytes）",
   codex_client_version: "Codex 客户端版本",
@@ -95,6 +96,7 @@ const LABELS: Record<string, string> = {
   usage_query_base_url: "用量查询服务地址",
 };
 const DETAILS: Record<string, Omit<FieldMetadata, "label">> = {
+  global_request_rpm_limit: { description: "主 API 与 Cursor/Grok 共用滚动 60 秒额度，默认 240。保存后立即生效；HTTP 超限在读取请求体前返回 429；WebSocket 在解析消息前检查。健康检查、管理页面和模型列表不占额度。", min: 1, max: 1000000 },
   max_request_body_bytes: { description: "超限请求直接返回 400；无 Content-Length 时也限制流式读取大小。", min: 1024, max: 256 * 1024 * 1024 },
   dispatch_cache_max_bytes: { description: "单进程选路工作集的内存预算；保存后按 LRU 淘汰账号视图与 token。", min: 8 * 1024 * 1024, max: 1024 * 1024 * 1024 },
   kiro_upstream_headers_timeout_ms: { description: "每次等待上游 HTTP 响应头的时限；同账号重试分别计时。", min: 1000, max: 300000 },

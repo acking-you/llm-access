@@ -61,39 +61,49 @@ pub fn apply_codex_fast_policy(
     prepared: &PreparedGatewayRequest,
     enabled: bool,
 ) -> CodexGatewayResult<PreparedGatewayRequest> {
-    let mut value = serde_json::from_slice::<Value>(&prepared.request_body)
+    let mut root = super::raw_object::RawObject::parse(&prepared.request_body)
         .map_err(|err| internal_error("Failed to parse llm gateway request body", err))?;
-    let Some(root) = value.as_object_mut() else {
-        return Err(internal_error(
-            "Failed to apply llm gateway fast policy",
-            "request body is not a JSON object",
-        ));
-    };
-
+    let mut service_tier = root
+        .value("service_tier")
+        .map_err(|err| internal_error("Failed to decode service tier", err))?;
     let mut changed = false;
-    if let Some(service_tier) = root.get_mut("service_tier") {
-        let normalized_fast = service_tier
+    if let Some(tier) = service_tier.as_mut() {
+        let normalized_fast = tier
             .as_str()
             .is_some_and(|raw| raw.eq_ignore_ascii_case("fast"));
-        let is_priority = service_tier
+        let is_priority = tier
             .as_str()
             .is_some_and(|raw| raw.eq_ignore_ascii_case("priority"));
         if normalized_fast {
-            *service_tier = Value::String("priority".to_string());
+            *tier = Value::String("priority".to_string());
             changed = true;
         }
         if !enabled && (normalized_fast || is_priority) {
             root.remove("service_tier");
+            service_tier = None;
             changed = true;
         }
     }
 
-    let billable_multiplier = resolve_billable_multiplier(Some(&value));
+    let billable_multiplier = if service_tier
+        .as_ref()
+        .and_then(Value::as_str)
+        .is_some_and(|tier| {
+            tier.eq_ignore_ascii_case("priority") || tier.eq_ignore_ascii_case("fast")
+        }) {
+        FAST_BILLABLE_MULTIPLIER
+    } else {
+        1
+    };
     if !changed && prepared.billable_multiplier == billable_multiplier {
         return Ok(prepared.clone());
     }
 
-    let request_body = Bytes::from(serde_json::to_vec(&value).map_err(|err| {
+    if let Some(tier) = service_tier {
+        root.set("service_tier", &tier)
+            .map_err(|err| internal_error("Failed to encode service tier", err))?;
+    }
+    let request_body = Bytes::from(root.encode().map_err(|err| {
         internal_error("Failed to encode llm gateway fast-policy request body", err)
     })?);
 

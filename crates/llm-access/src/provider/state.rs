@@ -126,6 +126,9 @@ impl ProviderState {
             control_store,
             route_store,
             geoip,
+            global_request_limiter: crate::global_request_limiter::GlobalRequestLimiter::local(
+                admin_config_store.clone(),
+            ),
             admin_config_store,
             dispatcher,
             kiro_cache_simulator: Arc::new(KiroCacheSimulator::default()),
@@ -218,6 +221,19 @@ impl ProviderState {
             .snapshot_stats(config, Instant::now())
     }
 
+    pub(crate) fn set_global_request_limiter(
+        &mut self,
+        limiter: Arc<crate::global_request_limiter::GlobalRequestLimiter>,
+    ) {
+        self.global_request_limiter = limiter;
+    }
+
+    pub(crate) fn global_request_limiter(
+        &self,
+    ) -> &crate::global_request_limiter::GlobalRequestLimiter {
+        &self.global_request_limiter
+    }
+
     pub(super) fn dispatch_deps(&self) -> ProviderDispatchDeps {
         ProviderDispatchDeps {
             route_store: Arc::clone(&self.route_store),
@@ -227,6 +243,7 @@ impl ProviderState {
             kiro_cache_simulator: Arc::clone(&self.kiro_cache_simulator),
             request_limiter: Arc::clone(&self.request_limiter),
             rpm_limiter: Arc::clone(&self.rpm_limiter),
+            global_request_limiter: Arc::clone(&self.global_request_limiter),
             codex_session_capacity: Arc::clone(&self.codex_session_capacity),
             codex_account_cooldowns: Arc::clone(&self.codex_account_cooldowns),
             anthropic_channel_cooldowns: Arc::clone(&self.anthropic_channel_cooldowns),

@@ -180,7 +180,7 @@ fn rejection(
         return None;
     }
     let retry_after = starts
-        .front()
+        .get(observed.saturating_sub(limit.max(1)) as usize)
         .map(|started| RPM_WINDOW.saturating_sub(now.saturating_duration_since(started.started_at)))
         .unwrap_or(RPM_WINDOW);
     Some(RpmLimitRejection {
@@ -255,6 +255,22 @@ mod tests {
 
         assert!(limiter.try_reserve("anthropic:a", 2, now).is_err());
         assert!(limiter.try_reserve("anthropic:a", 4, now).is_ok());
+    }
+
+    #[test]
+    fn lowering_the_limit_waits_until_enough_starts_expire() {
+        let limiter = RpmLimiter::default();
+        let now = Instant::now();
+        for seconds in [0, 10, 20] {
+            limiter
+                .try_reserve("global", 3, now + Duration::from_secs(seconds))
+                .expect("admission")
+                .commit();
+        }
+        let rejected = limiter
+            .try_reserve("global", 1, now + Duration::from_secs(30))
+            .expect_err("lowered limit");
+        assert_eq!(rejected.retry_after, Duration::from_secs(50));
     }
 
     #[test]

@@ -17,10 +17,9 @@ use llm_access_core::{
     },
 };
 use llm_access_cursor::{
-    AppState,
     config::{Cli, Command, ServeConfig},
     dispatch_snapshot::{CursorDispatchCache, CursorDispatchSource, MIN_REFRESH_INTERVAL},
-    journal_bridge,
+    journal_bridge, AppState,
 };
 use llm_access_cursor_protocol::monitor::MonitorHandle;
 use llm_access_store::postgres::PostgresControlRepository;
@@ -59,8 +58,16 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         std::env::var(&config.postgres_control_database_url_env).with_context(|| {
             format!("missing control database env `{}`", config.postgres_control_database_url_env)
         })?;
+    let request_cache = match std::env::var(&config.request_cache_url_env) {
+        Ok(url) => Some(llm_access_store::request_cache::RequestCacheConfig {
+            url,
+            key_prefix: config.request_cache_key_prefix.clone(),
+        }),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
     let repository = Arc::new(
-        PostgresControlRepository::connect_without_migrations(&database_url, None)
+        PostgresControlRepository::connect_without_migrations(&database_url, request_cache.clone())
             .await
             .context("connect shared Postgres control repository")?,
     );
@@ -143,7 +150,13 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         Arc::clone(&dispatch),
         refresh_interval,
     ));
+    let global_request_limiter = llm_access::global_request_limiter::GlobalRequestLimiter::connect(
+        request_cache,
+        repository.clone(),
+    )
+    .await?;
     let state = AppState {
+        global_request_limiter,
         admin,
         dispatch,
         credential_refresher,

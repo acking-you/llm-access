@@ -86,6 +86,12 @@ async fn shared_policy_gate(
         return next.run(request).await;
     }
 
+    if request.method() == Method::POST {
+        if let Err(rejection) = state.global_request_limiter.admit().await {
+            return rejection.into_response();
+        }
+    }
+
     let request_started_at = Instant::now();
     let mut phase_ms = BTreeMap::new();
     let auth_started_at = Instant::now();

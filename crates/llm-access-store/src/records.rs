@@ -151,6 +151,9 @@ pub struct RuntimeConfigRecord {
     pub auth_cache_ttl_seconds: i64,
     /// Maximum request body size.
     pub max_request_body_bytes: i64,
+    /// Deployment-wide rolling-minute inference admission budget.
+    #[serde(default = "default_global_request_rpm_limit_record")]
+    pub global_request_rpm_limit: i64,
     /// Account failure retry limit.
     pub account_failure_retry_limit: i64,
     /// Codex client version.
@@ -503,12 +506,17 @@ fn default_codex_upstream_error_cooldown_seconds_i64() -> i64 {
     core_store::DEFAULT_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS as i64
 }
 
+fn default_global_request_rpm_limit_record() -> i64 {
+    core_store::default_global_request_rpm_limit() as i64
+}
+
 impl Default for RuntimeConfigRecord {
     fn default() -> Self {
         Self {
             id: "default".to_string(),
             auth_cache_ttl_seconds: core_store::DEFAULT_AUTH_CACHE_TTL_SECONDS as i64,
             max_request_body_bytes: core_store::DEFAULT_MAX_REQUEST_BODY_BYTES as i64,
+            global_request_rpm_limit: default_global_request_rpm_limit_record(),
             account_failure_retry_limit: core_store::DEFAULT_ACCOUNT_FAILURE_RETRY_LIMIT as i64,
             codex_client_version: core_store::DEFAULT_CODEX_CLIENT_VERSION.to_string(),
             codex_upstream_error_cooldown_seconds:
@@ -627,6 +635,7 @@ impl RuntimeConfigRecord {
         AdminRuntimeConfig {
             auth_cache_ttl_seconds: self.auth_cache_ttl_seconds as u64,
             max_request_body_bytes: self.max_request_body_bytes as u64,
+            global_request_rpm_limit: self.global_request_rpm_limit as u64,
             account_failure_retry_limit: self.account_failure_retry_limit as u64,
             codex_client_version: self.codex_client_version.clone(),
             codex_upstream_error_cooldown_seconds: self.codex_upstream_error_cooldown_seconds
@@ -735,6 +744,7 @@ impl RuntimeConfigRecord {
         self.id = "default".to_string();
         self.auth_cache_ttl_seconds = config.auth_cache_ttl_seconds as i64;
         self.max_request_body_bytes = config.max_request_body_bytes as i64;
+        self.global_request_rpm_limit = config.global_request_rpm_limit as i64;
         self.account_failure_retry_limit = config.account_failure_retry_limit as i64;
         self.codex_client_version = config.codex_client_version.clone();
         self.codex_upstream_error_cooldown_seconds =

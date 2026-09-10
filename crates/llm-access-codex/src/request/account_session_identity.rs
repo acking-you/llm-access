@@ -25,7 +25,10 @@ use http::{HeaderMap, HeaderValue};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::encode_codex_turn_metadata_header;
+use super::{
+    encode_codex_turn_metadata_header,
+    raw_object::{RawFragment, RawObject},
+};
 use crate::{
     error::{bad_request, internal_error, CodexGatewayResult},
     types::PreparedGatewayRequest,
@@ -78,29 +81,56 @@ fn map_node_reference(
 }
 
 fn map_input_turn_references(
-    root: &mut Map<String, Value>,
+    root: &mut RawObject<'_>,
     account: &str,
     owner: &str,
     restore: &mut BTreeMap<String, String>,
-) {
-    let Some(input) = root.get_mut("input").and_then(Value::as_array_mut) else {
-        return;
+) -> CodexGatewayResult<()> {
+    let Some(input) = root
+        .original("input")
+        .filter(|raw| raw.get().starts_with('['))
+    else {
+        return Ok(());
     };
-    for item in input {
+    let input: Vec<&serde_json::value::RawValue> = serde_json::from_str(input.get())
+        .map_err(|error| internal_error("decode Responses input references", error))?;
+    let mut mapped_input = Vec::with_capacity(input.len());
+    let mut changed = false;
+    for raw in input {
         // Only this typed protocol field is an identity reference. Content,
         // tool arguments/results and encrypted checkpoints remain opaque.
-        let Some(turn_id) = item
-            .get_mut("internal_chat_message_metadata_passthrough")
+        if !raw.get().starts_with('{') {
+            mapped_input.push(RawFragment::Borrowed(raw));
+            continue;
+        }
+        let mut item = RawObject::parse(raw.get().as_bytes())
+            .map_err(|error| internal_error("decode Responses input item", error))?;
+        let mut metadata = item
+            .value("internal_chat_message_metadata_passthrough")
+            .map_err(|error| internal_error("decode Responses input metadata", error))?;
+        let Some(turn_id) = metadata
+            .as_mut()
             .and_then(Value::as_object_mut)
             .and_then(|metadata| metadata.get_mut("turn_id"))
         else {
+            mapped_input.push(RawFragment::Borrowed(raw));
             continue;
         };
         if let Some(original) = turn_id.as_str().filter(|id| !id.is_empty()) {
             *turn_id =
                 Value::String(map_node_reference("turn_id", original, account, owner, restore));
+            item.set("internal_chat_message_metadata_passthrough", &metadata)
+                .map_err(|error| internal_error("encode Responses input metadata", error))?;
+            mapped_input.push(RawFragment::Object(item));
+            changed = true;
+        } else {
+            mapped_input.push(RawFragment::Borrowed(raw));
         }
     }
+    if changed {
+        root.set_array("input", mapped_input);
+    }
+    Ok(())
 }
 
 /// Rewrite only protocol identity, preserving the original client routing
@@ -113,18 +143,19 @@ pub fn apply_account_session_identity(
     owner: &str,
 ) -> CodexGatewayResult<()> {
     let compact = prepared.upstream_path.split('?').next() == Some("/v1/responses/compact");
-    let mut body: Value = serde_json::from_slice(&prepared.request_body)
+    let mut root = RawObject::parse(&prepared.request_body)
         .map_err(|_| bad_request("invalid Responses body"))?;
-    let root = body
-        .as_object_mut()
-        .ok_or_else(|| bad_request("Responses body must be an object"))?;
     let original_cache_key = root
-        .get("prompt_cache_key")
+        .value("prompt_cache_key")
+        .map_err(|_| bad_request("invalid Responses prompt cache key"))?
+        .as_ref()
         .and_then(Value::as_str)
         .map(str::to_string);
-    let metadata = root
-        .entry("client_metadata")
-        .or_insert_with(|| Value::Object(Map::new()));
+    let mut metadata_value = root
+        .value("client_metadata")
+        .map_err(|_| bad_request("invalid Responses client metadata"))?
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let metadata = &mut metadata_value;
     let metadata = metadata
         .as_object_mut()
         .ok_or_else(|| bad_request("Responses client_metadata must be an object"))?;
@@ -320,18 +351,27 @@ pub fn apply_account_session_identity(
             .account_identity_restore_map
             .insert(format!("prompt_cache_key:{cache_key}"), original);
     }
-    root.insert("prompt_cache_key".into(), Value::String(cache_key.clone()));
+    root.set("prompt_cache_key", &cache_key)
+        .map_err(|error| internal_error("encode account cache key", error))?;
+    root.set("client_metadata", &metadata_value)
+        .map_err(|error| internal_error("encode account metadata", error))?;
     prepared.thread_anchor = Some(cache_key);
     prepared.upstream_session_id = Some(assignment.session_id.clone());
     prepared.upstream_identity_headers = Some(projected);
-    map_input_turn_references(root, account, owner, &mut prepared.account_identity_restore_map);
+    map_input_turn_references(
+        &mut root,
+        account,
+        owner,
+        &mut prepared.account_identity_restore_map,
+    )?;
     if compact {
         // Compact accepts prompt_cache_key and input references, but its body
         // has no client_metadata field. Commit the body changes as well as the
         // header projection so both transports use the same account identity.
         root.remove("client_metadata");
     }
-    prepared.request_body = serde_json::to_vec(&body)
+    prepared.request_body = root
+        .encode()
         .map_err(|error| internal_error("encode account-scoped Responses request", error))?
         .into();
     Ok(())

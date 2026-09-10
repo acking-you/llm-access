@@ -100,6 +100,7 @@ pub fn decode_runtime_config_row(row: PgRow) -> anyhow::Result<RuntimeConfigReco
         moderation_fallback_base_url: row.get(76),
         moderation_fallback_api_key: row.get(77),
         moderation_fallback_model: row.get(78),
+        global_request_rpm_limit: row.get(79),
     })
 }
 

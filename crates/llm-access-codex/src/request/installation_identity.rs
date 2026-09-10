@@ -34,14 +34,24 @@ pub fn force_account_installation_id(
         return Ok(());
     }
 
-    let mut value = serde_json::from_slice::<Value>(&prepared.request_body)
+    let mut root = super::raw_object::RawObject::parse(&prepared.request_body)
         .map_err(|err| internal_error("failed to decode prepared Codex request", err))?;
-    let root = value.as_object_mut().ok_or_else(|| {
-        internal_error("prepared Codex request is not a JSON object", "invalid shape")
-    })?;
-    force_installation_id_in_responses_object(root, request_headers, installation_id)?;
+    let mut metadata_root = Map::new();
+    if let Some(metadata) = root
+        .value("client_metadata")
+        .map_err(|err| internal_error("failed to decode Codex client metadata", err))?
+    {
+        metadata_root.insert("client_metadata".into(), metadata);
+    }
+    force_installation_id_in_responses_object(
+        &mut metadata_root,
+        request_headers,
+        installation_id,
+    )?;
+    root.set("client_metadata", &metadata_root["client_metadata"])
+        .map_err(|err| internal_error("failed to encode Codex client metadata", err))?;
     prepared.request_body = Bytes::from(
-        serde_json::to_vec(&value)
+        root.encode()
             .map_err(|err| internal_error("failed to encode prepared Codex request", err))?,
     );
     Ok(())

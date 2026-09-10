@@ -53,6 +53,8 @@ pub struct AppState {
     pub request_limiter: Arc<RequestLimiter>,
     /// Shared rolling RPM implementation.
     pub rpm_limiter: Arc<RpmLimiter>,
+    /// Deployment-wide admission before reading or parsing HTTP request bodies.
+    pub global_request_limiter: Arc<llm_access::global_request_limiter::GlobalRequestLimiter>,
     /// Shared moderation gate and durable ban capture.
     pub moderation: Arc<ModerationGate>,
     /// Digest of the global key allowed to attach trusted fallback correlation
