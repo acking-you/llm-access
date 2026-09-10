@@ -12,6 +12,7 @@ anyhow = { workspace = true }
 arc-swap = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
+better_mimalloc_rs = { workspace = true }
 clap = { workspace = true }
 http-body = "1"
 llm-access = { path = "../llm-access", default-features = false }

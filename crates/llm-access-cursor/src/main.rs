@@ -27,8 +27,18 @@ use llm_access_store::postgres::PostgresControlRepository;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
+#[global_allocator]
+static GLOBAL_ALLOCATOR: better_mimalloc_rs::MiMalloc = better_mimalloc_rs::MiMalloc;
+
+fn main() -> anyhow::Result<()> {
+    // Configure before Tokio creates worker threads or loads moderation and
+    // dispatch snapshots; glibc retained those transient allocations in arenas.
+    llm_access::allocator::configure_process_allocator_for_low_rss();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     let _guards = llm_access_support::runtime_logging::init_runtime_logging(
         "llm-access-cursor",
         "warn,llm_access_cursor=info,llm_access_cursor_protocol=info",
@@ -143,6 +153,7 @@ async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         moderation_fallback_key_digest,
         monitor,
     };
+    llm_access::allocator::collect_process_allocator();
     let listener = TcpListener::bind(config.bind)
         .await
         .with_context(|| format!("bind llm-access-cursor on {}", config.bind))?;

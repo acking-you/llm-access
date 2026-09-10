@@ -4,16 +4,17 @@ use better_mimalloc_rs::{MiMalloc, MiMallocConfig};
 
 /// Configure mimalloc for low steady-state RSS.
 ///
-/// The service is control-plane heavy and cost-sensitive; keeping freed pages
-/// committed for throughput is a bad tradeoff here. This should be called as
-/// the first operation in each binary's `main`.
+/// Allow a one-millisecond reuse window before purging freed pages. Immediate
+/// purging repeatedly faults pages back in during short allocation bursts;
+/// a long delay retains too much idle memory on the small production host.
+/// This should be the first operation in each binary's `main`.
 pub fn configure_process_allocator_for_low_rss() {
     let config = MiMallocConfig {
         eager_commit: Some(false),
         eager_commit_delay: Some(0),
         arena_eager_commit: Some(0),
         purge_decommits: Some(true),
-        purge_delay: Some(0),
+        purge_delay: Some(1),
         arena_purge_mult: Some(1),
         purge_extend_delay: Some(0),
         generic_collect: Some(1_000),

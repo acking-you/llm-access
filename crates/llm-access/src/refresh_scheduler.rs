@@ -10,7 +10,7 @@
 //!   +-------+-------+                                |
 //!           | dedupe queued/running                  v
 //!           v                              +--------------------+
-//!   +---------------+                      | 32+ worker tasks    |
+//!   +---------------+                      | bounded workers     |
 //!   | SchedulerState| <------------------- | refresh one account |
 //!   +---------------+   next_due update    +--------------------+
 //! ```
@@ -27,9 +27,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, mpsc};
 
-const DEFAULT_BACKGROUND_REFRESH_WORKERS: usize = 32;
+const DEFAULT_BACKGROUND_REFRESH_WORKERS: usize = 4;
 const MAX_BACKGROUND_REFRESH_WORKERS: usize = 512;
 const DEFAULT_DISPATCH_TICK: Duration = Duration::from_secs(5);
 const DEFAULT_INVENTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -135,8 +135,9 @@ impl RefreshSchedulerConfig {
 
 #[derive(Clone)]
 struct ProviderTaskInventory {
-    tasks: Vec<RefreshTask>,
+    tasks: Arc<[RefreshTask]>,
     refresh_after_ms: i64,
+    next_task: usize,
 }
 
 #[derive(Default)]
@@ -150,6 +151,7 @@ struct SchedulerState {
     // The dispatcher scans this in-memory inventory every five seconds while
     // Neon is consulted only on the inventory refresh cadence.
     inventories: HashMap<&'static str, ProviderTaskInventory>,
+    next_provider: usize,
 }
 
 impl SchedulerState {
@@ -176,7 +178,7 @@ impl SchedulerState {
         self.next_due_at_ms.insert(key.clone(), next_due_at_ms);
     }
 
-    fn cached_inventory(&self, provider: &'static str, now_ms: i64) -> Option<Vec<RefreshTask>> {
+    fn cached_inventory(&self, provider: &'static str, now_ms: i64) -> Option<Arc<[RefreshTask]>> {
         self.inventories
             .get(provider)
             .filter(|inventory| inventory.refresh_after_ms > now_ms)
@@ -197,9 +199,14 @@ impl SchedulerState {
         self.next_due_at_ms.retain(|key, _| {
             key.provider != provider || task_keys.contains(key) || queued_or_running.contains(key)
         });
+        let next_task = self
+            .inventories
+            .get(provider)
+            .map_or(0, |inventory| inventory.next_task);
         self.inventories.insert(provider, ProviderTaskInventory {
-            tasks,
+            tasks: tasks.into(),
             refresh_after_ms,
+            next_task,
         });
     }
 
@@ -207,13 +214,14 @@ impl SchedulerState {
         &mut self,
         provider: &'static str,
         refresh_after_ms: i64,
-    ) -> Vec<RefreshTask> {
+    ) -> Arc<[RefreshTask]> {
         let inventory = self
             .inventories
             .entry(provider)
             .or_insert_with(|| ProviderTaskInventory {
-                tasks: Vec::new(),
+                tasks: Arc::from([]),
                 refresh_after_ms,
+                next_task: 0,
             });
         inventory.refresh_after_ms = refresh_after_ms;
         inventory.tasks.clone()
@@ -285,63 +293,73 @@ async fn dispatch_due_tasks_once_at(
     inventory_refresh_interval: Duration,
     now: i64,
 ) {
+    if providers.is_empty() {
+        return;
+    }
+    // Load each inventory once, then borrow its tasks while dispatching. A busy
+    // provider must not prevent another provider's discovery or enqueue work.
+    let mut inventories = Vec::with_capacity(providers.len());
     for provider in providers {
-        let mut queued_count = 0usize;
-        let mut skipped_count = 0usize;
-        let tasks = provider_tasks(provider, state, inventory_refresh_interval, now).await;
-        let listed_count = tasks.len();
-        for task in tasks {
-            let claimed = {
+        inventories.push(provider_tasks(provider, state, inventory_refresh_interval, now).await);
+    }
+    let (first_provider, mut remaining) = {
+        let state = state.lock().await;
+        let remaining = providers
+            .iter()
+            .zip(&inventories)
+            .map(|(provider, tasks)| {
+                let start = state
+                    .inventories
+                    .get(provider.name())
+                    .map_or(0, |inventory| inventory.next_task % tasks.len().max(1));
+                (start..tasks.len()).chain(0..start)
+            })
+            .collect::<Vec<_>>();
+        (state.next_provider % providers.len(), remaining)
+    };
+    loop {
+        let mut queued_any = false;
+        for offset in 0..providers.len() {
+            let index = (first_provider + offset) % providers.len();
+            let provider = &providers[index];
+            let tasks = &inventories[index];
+            for task_index in remaining[index].by_ref() {
+                let task = &tasks[task_index];
                 let mut state = state.lock().await;
-                state.claim_if_due(&task, now)
-            };
-            if !claimed {
-                skipped_count += 1;
-                continue;
-            }
-            let queued = QueuedRefreshTask {
-                provider: Arc::clone(provider),
-                task,
-            };
-            match sender.try_send(queued) {
-                Ok(()) => {
-                    queued_count += 1;
-                },
-                Err(mpsc::error::TrySendError::Full(queued)) => {
-                    let key = queued.task.key.clone();
-                    let mut state = state.lock().await;
-                    state.release(&key);
-                    skipped_count += 1;
-                    tracing::debug!(
-                        provider = key.provider,
-                        account_name = %key.account_name,
-                        listed_count,
-                        queued_count,
-                        skipped_count,
-                        "background refresh queue reached capacity; remaining due tasks will retry on the next tick"
-                    );
-                    return;
-                },
-                Err(mpsc::error::TrySendError::Closed(queued)) => {
-                    let key = queued.task.key.clone();
-                    let mut state = state.lock().await;
-                    state.release(&key);
-                    tracing::warn!(
-                        provider = key.provider,
-                        account_name = %key.account_name,
-                        "background refresh queue closed; dispatcher cannot enqueue more tasks"
-                    );
-                    return;
-                },
+                if !state.claim_if_due(task, now) {
+                    continue;
+                }
+                let queued = QueuedRefreshTask {
+                    provider: Arc::clone(provider),
+                    task: task.clone(),
+                };
+                match sender.try_send(queued) {
+                    Ok(()) => {
+                        // Resume after the last accepted task/provider, even if
+                        // the queue fills with only one free slot next tick.
+                        state.next_provider = (index + 1) % providers.len();
+                        if let Some(inventory) = state.inventories.get_mut(provider.name()) {
+                            inventory.next_task = (task_index + 1) % tasks.len();
+                        }
+                        queued_any = true;
+                        break;
+                    },
+                    Err(mpsc::error::TrySendError::Full(queued)) => {
+                        state.release(&queued.task.key);
+                        tracing::debug!("background refresh queue at capacity; resume next tick");
+                        return;
+                    },
+                    Err(mpsc::error::TrySendError::Closed(queued)) => {
+                        state.release(&queued.task.key);
+                        tracing::warn!("background refresh queue closed");
+                        return;
+                    },
+                }
             }
         }
-        tracing::debug!(
-            provider = provider.name(),
-            listed_count,
-            queued_count,
-            skipped_count,
-            "background refresh dispatch tick completed for provider"
-        );
+        if !queued_any {
+            return;
+        }
     }
 }
 
@@ -350,7 +368,7 @@ async fn provider_tasks(
     state: &Arc<Mutex<SchedulerState>>,
     inventory_refresh_interval: Duration,
     now_ms: i64,
-) -> Vec<RefreshTask> {
+) -> Arc<[RefreshTask]> {
     let provider_name = provider.name();
     if let Some(tasks) = state.lock().await.cached_inventory(provider_name, now_ms) {
         return tasks;
@@ -364,7 +382,7 @@ async fn provider_tasks(
             state
                 .lock()
                 .await
-                .replace_inventory(provider_name, tasks.clone(), refresh_after_ms);
+                .replace_inventory(provider_name, tasks, refresh_after_ms);
             tracing::info!(
                 provider = provider_name,
                 account_count,
@@ -372,7 +390,7 @@ async fn provider_tasks(
                 refresh_after_ms,
                 "reloaded background refresh task inventory"
             );
-            tasks
+            state.lock().await.inventories[provider_name].tasks.clone()
         },
         Err(err) => {
             let tasks = state
@@ -422,8 +440,7 @@ async fn refresh_worker_loop(
                 FALLBACK_REFRESH_DELAY
             });
         let next_due = now_ms().saturating_add(duration_ms(delay));
-        let mut state = state.lock().await;
-        state.complete(&key, next_due);
+        state.lock().await.complete(&key, next_due);
         tracing::debug!(
             worker_index,
             provider = key.provider,
@@ -432,7 +449,9 @@ async fn refresh_worker_loop(
             next_due_at_ms = next_due,
             "background refresh task completed"
         );
-        crate::allocator::collect_process_allocator();
+        // The process collector and mimalloc's normal purge policy reclaim
+        // unused pages. Forced collection per account evicts reusable pages
+        // and used to run while holding the scheduler's shared state lock.
     }
 }
 
@@ -457,7 +476,7 @@ fn now_ms() -> i64 {
 fn normalize_worker_count(raw: Option<&str>) -> usize {
     raw.and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(DEFAULT_BACKGROUND_REFRESH_WORKERS)
-        .clamp(DEFAULT_BACKGROUND_REFRESH_WORKERS, MAX_BACKGROUND_REFRESH_WORKERS)
+        .clamp(1, MAX_BACKGROUND_REFRESH_WORKERS)
 }
 
 fn normalize_inventory_refresh_interval(raw: Option<&str>) -> Duration {
@@ -483,7 +502,7 @@ mod tests {
     #[async_trait]
     impl RefreshTaskProvider for TestProvider {
         fn name(&self) -> &'static str {
-            "test"
+            self.tasks.first().map_or("test", |task| task.key.provider)
         }
 
         async fn list_tasks(&self) -> anyhow::Result<Vec<RefreshTask>> {
@@ -501,11 +520,15 @@ mod tests {
     }
 
     #[test]
-    fn worker_count_defaults_to_at_least_32() {
-        assert_eq!(normalize_worker_count(None), 32);
-        assert_eq!(normalize_worker_count(Some("4")), 32);
+    fn worker_count_allows_small_budgets_and_remains_bounded() {
+        assert_eq!(normalize_worker_count(None), 4);
+        assert_eq!(normalize_worker_count(Some("4")), 4);
         assert_eq!(normalize_worker_count(Some("32")), 32);
         assert_eq!(normalize_worker_count(Some("64")), 64);
+        assert_eq!(normalize_worker_count(Some("1")), 1);
+        assert_eq!(normalize_worker_count(Some("0")), 1);
+        assert_eq!(normalize_worker_count(Some("invalid")), 4);
+        assert_eq!(normalize_worker_count(Some("9999")), 512);
     }
 
     #[test]
@@ -537,12 +560,14 @@ mod tests {
             list_count: AtomicUsize::new(0),
         });
         let (sender, _receiver) = mpsc::channel(1);
-        assert!(sender
-            .try_send(QueuedRefreshTask {
-                provider: Arc::clone(&provider),
-                task: RefreshTask::new("test", "already-queued"),
-            })
-            .is_ok());
+        assert!(
+            sender
+                .try_send(QueuedRefreshTask {
+                    provider: Arc::clone(&provider),
+                    task: RefreshTask::new("test", "already-queued"),
+                })
+                .is_ok()
+        );
         let state = Arc::new(Mutex::new(SchedulerState::default()));
 
         dispatch_due_tasks_once(&[provider], &sender, &state, DEFAULT_INVENTORY_REFRESH_INTERVAL)
@@ -610,5 +635,171 @@ mod tests {
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[0].key, task.key);
         assert_eq!(state.inventories["kiro"].refresh_after_ms, 120_000);
+    }
+    #[tokio::test]
+    async fn saturated_queue_rotates_providers_and_accounts_even_when_work_is_due_again() {
+        let a = Arc::new(TestProvider {
+            tasks: (0..3)
+                .map(|i| RefreshTask::new("a", format!("a-{i}")))
+                .collect(),
+            list_count: AtomicUsize::new(0),
+        });
+        let b = Arc::new(TestProvider {
+            tasks: (0..3)
+                .map(|i| RefreshTask::new("b", format!("b-{i}")))
+                .collect(),
+            list_count: AtomicUsize::new(0),
+        });
+        let providers: Vec<Arc<dyn RefreshTaskProvider>> = vec![a.clone(), b.clone()];
+        let (sender, mut receiver) = mpsc::channel(1);
+        let state = Arc::new(Mutex::new(SchedulerState::default()));
+        let mut served = Vec::new();
+        for tick in 0..8 {
+            dispatch_due_tasks_once_at(
+                &providers,
+                &sender,
+                &state,
+                DEFAULT_INVENTORY_REFRESH_INTERVAL,
+                1_000 + tick,
+            )
+            .await;
+            let job = receiver.try_recv().expect("one task per tick");
+            served.push(job.task.account_name().to_owned());
+            // Even immediately due accounts cannot starve their neighbours.
+            state.lock().await.complete(&job.task.key, 0);
+        }
+        assert_eq!(served, ["a-0", "b-0", "a-1", "b-1", "a-2", "b-2", "a-0", "b-0"]);
+        assert_eq!(a.list_count.load(Ordering::SeqCst), 1);
+        assert_eq!(b.list_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_skips_empty_and_not_due_providers_without_blocking_work() {
+        let empty: Arc<dyn RefreshTaskProvider> = Arc::new(TestProvider {
+            tasks: vec![],
+            list_count: AtomicUsize::new(0),
+        });
+        let waiting_task = RefreshTask::new("waiting", "later");
+        let waiting: Arc<dyn RefreshTaskProvider> = Arc::new(TestProvider {
+            tasks: vec![waiting_task.clone()],
+            list_count: AtomicUsize::new(0),
+        });
+        let due: Arc<dyn RefreshTaskProvider> = Arc::new(TestProvider {
+            tasks: vec![RefreshTask::new("due", "ready")],
+            list_count: AtomicUsize::new(0),
+        });
+        let state = Arc::new(Mutex::new(SchedulerState::default()));
+        state.lock().await.complete(&waiting_task.key, 10_000);
+        let (sender, mut receiver) = mpsc::channel(4);
+        dispatch_due_tasks_once_at(
+            &[empty, waiting, due],
+            &sender,
+            &state,
+            DEFAULT_INVENTORY_REFRESH_INTERVAL,
+            1_000,
+        )
+        .await;
+        assert_eq!(
+            receiver
+                .try_recv()
+                .expect("due task should be queued")
+                .task
+                .account_name(),
+            "ready"
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn cached_inventory_shares_task_storage_and_keeps_old_snapshot_alive_on_reload() {
+        let mut state = SchedulerState::default();
+        state.replace_inventory("test", vec![RefreshTask::new("test", "old")], 60_000);
+        let first = state
+            .cached_inventory("test", 1_000)
+            .expect("first inventory snapshot");
+        let second = state
+            .cached_inventory("test", 2_000)
+            .expect("cached inventory snapshot");
+        assert!(Arc::ptr_eq(&first, &second));
+        state.replace_inventory("test", vec![RefreshTask::new("test", "new")], 120_000);
+        assert_eq!(first[0].account_name(), "old");
+        assert_eq!(
+            state
+                .cached_inventory("test", 60_000)
+                .expect("replacement inventory snapshot")[0]
+                .account_name(),
+            "new"
+        );
+    }
+    #[tokio::test]
+    async fn worker_budget_bounds_live_refreshes_and_releases_failed_tasks() {
+        struct BlockingProvider {
+            started: mpsc::UnboundedSender<()>,
+            release: tokio::sync::Semaphore,
+        }
+        #[async_trait]
+        impl RefreshTaskProvider for BlockingProvider {
+            fn name(&self) -> &'static str {
+                "blocking"
+            }
+            async fn list_tasks(&self) -> anyhow::Result<Vec<RefreshTask>> {
+                Ok(vec![])
+            }
+            async fn refresh_task(&self, _: &RefreshTask) -> anyhow::Result<()> {
+                self.started.send(()).expect("test receiver remains open");
+                self.release
+                    .acquire()
+                    .await
+                    .expect("test semaphore remains open")
+                    .forget();
+                anyhow::bail!("controlled upstream failure")
+            }
+            async fn next_delay(&self, _: &RefreshTask) -> anyhow::Result<Duration> {
+                anyhow::bail!("controlled config failure")
+            }
+        }
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let provider = Arc::new(BlockingProvider {
+            started,
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let (sender, receiver) = mpsc::channel(4);
+        let receiver = Arc::new(Mutex::new(receiver));
+        let state = Arc::new(Mutex::new(SchedulerState::default()));
+        for i in 0..4 {
+            let task = RefreshTask::new("blocking", format!("account-{i}"));
+            assert!(state.lock().await.claim_if_due(&task, now_ms()));
+            sender
+                .try_send(QueuedRefreshTask {
+                    provider: provider.clone(),
+                    task,
+                })
+                .expect("queue has room for all four tasks");
+        }
+        drop(sender);
+        let workers = (0..2)
+            .map(|i| tokio::spawn(refresh_worker_loop(i, receiver.clone(), state.clone())))
+            .collect::<Vec<_>>();
+        starts.recv().await.expect("worker should start");
+        starts.recv().await.expect("worker should start");
+        assert!(starts.try_recv().is_err());
+        assert_eq!(receiver.lock().await.len(), 2);
+        let before = now_ms();
+        provider.release.add_permits(4);
+        for worker in workers {
+            tokio::time::timeout(Duration::from_secs(2), worker)
+                .await
+                .expect("workers finish within deadline")
+                .expect("worker should not panic");
+        }
+        let state = state.lock().await;
+        assert!(state.queued_or_running.is_empty());
+        assert_eq!(state.next_due_at_ms.len(), 4);
+        assert!(
+            state
+                .next_due_at_ms
+                .values()
+                .all(|due| *due >= before + duration_ms(FALLBACK_REFRESH_DELAY))
+        );
     }
 }
