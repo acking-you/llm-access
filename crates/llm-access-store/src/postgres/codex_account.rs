@@ -17,8 +17,6 @@ use llm_access_core::{
 };
 
 use super::{
-    CodexAccountSettings, CodexAdminAccountListRow, CodexAdminAccountViewContext,
-    PostgresControlRepository,
     codex_routing::codex_cached_error_message,
     decode::{
         decode_codex_account_row, decode_codex_account_settings,
@@ -26,6 +24,8 @@ use super::{
     },
     json::non_negative_i64_to_u64,
     proxy_support::resolve_provider_proxy_config_from_context,
+    CodexAccountSettings, CodexAdminAccountListRow, CodexAdminAccountViewContext,
+    PostgresControlRepository,
 };
 use crate::records::CodexAccountRecord;
 
@@ -154,7 +154,9 @@ impl PostgresControlRepository {
                         THEN (settings_json -> 'default_environment')::text
                         ELSE NULL
                     END,
-                    COALESCE(settings_json -> 'session_capacity', '{}'::jsonb)::text
+                    COALESCE(settings_json -> 'session_capacity', '{}'::jsonb)::text,
+                    COALESCE(auth_json ->> 'id_token', auth_json ->> 'idToken',
+                        auth_json #>> '{tokens,id_token}', auth_json #>> '{tokens,idToken}')
                  FROM llm_codex_accounts
                  ORDER BY created_at_ms DESC, account_name DESC",
                 &[],
@@ -331,7 +333,9 @@ impl PostgresControlRepository {
                         THEN (settings_json -> 'default_environment')::text
                         ELSE NULL
                     END,
-                    COALESCE(settings_json -> 'session_capacity', '{}'::jsonb)::text
+                    COALESCE(settings_json -> 'session_capacity', '{}'::jsonb)::text,
+                    COALESCE(auth_json ->> 'id_token', auth_json ->> 'idToken',
+                        auth_json #>> '{tokens,id_token}', auth_json #>> '{tokens,idToken}')
                  FROM llm_codex_accounts
                  ORDER BY created_at_ms DESC, account_name DESC
                  LIMIT $1 OFFSET $2",
@@ -467,36 +471,12 @@ impl PostgresControlRepository {
                         a.auth_json ->> 'access_token',
                         a.auth_json ->> 'accessToken'
                     ) AS access_token,
-                    CASE
-                        WHEN a.status = 'active' AND COALESCE(sa.status, '') = 'active'
-                        THEN sa.plan_type
-                        ELSE NULL
-                    END AS plan_type,
-                    CASE
-                        WHEN a.status = 'active' AND COALESCE(sa.status, '') = 'active'
-                        THEN sa.primary_remaining_percent
-                        ELSE NULL
-                    END AS primary_remaining_percent,
-                    CASE
-                        WHEN a.status = 'active' AND COALESCE(sa.status, '') = 'active'
-                        THEN sa.secondary_remaining_percent
-                        ELSE NULL
-                    END AS secondary_remaining_percent,
-                    CASE
-                        WHEN a.status = 'active' AND COALESCE(sa.status, '') = 'active'
-                        THEN sa.last_usage_checked_at_ms
-                        ELSE NULL
-                    END AS last_usage_checked_at_ms,
-                    CASE
-                        WHEN a.status = 'active' AND COALESCE(sa.status, '') = 'active'
-                        THEN sa.last_usage_success_at_ms
-                        ELSE NULL
-                    END AS last_usage_success_at_ms,
-                    CASE
-                        WHEN a.status = 'active' AND COALESCE(sa.status, '') = 'active'
-                        THEN sa.usage_error_message
-                        ELSE NULL
-                    END AS usage_error_message,
+                    sa.plan_type AS plan_type,
+                    sa.primary_remaining_percent AS primary_remaining_percent,
+                    sa.secondary_remaining_percent AS secondary_remaining_percent,
+                    sa.last_usage_checked_at_ms AS last_usage_checked_at_ms,
+                    sa.last_usage_success_at_ms AS last_usage_success_at_ms,
+                    sa.usage_error_message AS usage_error_message,
                     COALESCE(
                         CASE
                             WHEN jsonb_typeof(
@@ -526,6 +506,9 @@ impl PostgresControlRepository {
                     END AS default_environment_json,
                     COALESCE(a.settings_json -> 'session_capacity', '{}'::jsonb)::text AS \
                         session_capacity_json,
+                    COALESCE(a.auth_json ->> 'id_token', a.auth_json ->> 'idToken',
+                        a.auth_json #>> '{tokens,id_token}', a.auth_json #>> '{tokens,idToken}') \
+                        AS id_token,
                     a.created_at_ms
                 FROM llm_codex_accounts a
                 LEFT JOIN status_accounts sa ON sa.account_name = a.account_name
@@ -602,7 +585,8 @@ impl PostgresControlRepository {
                 auto_reset_rate_limit_enabled,
                 auto_reset_rate_limit_threshold_percent,
                 default_environment_json,
-                session_capacity_json
+                session_capacity_json,
+                id_token
              FROM account_rows
              {filter_sql}
              ORDER BY {order_by}
@@ -731,6 +715,11 @@ impl PostgresControlRepository {
         let (effective_proxy_source, effective_proxy_url, effective_proxy_config_name) =
             self.resolve_codex_account_proxy_view_with_context(&settings, context);
         AdminCodexAccount {
+            rate_limit_buckets: Vec::new(),
+            subscription: row
+                .id_token
+                .as_deref()
+                .and_then(core_store::codex_id_token_subscription),
             name: row.account_name.clone(),
             installation_id: row.installation_id.clone(),
             status: row.status.clone(),
@@ -781,6 +770,8 @@ impl PostgresControlRepository {
         let (effective_proxy_source, effective_proxy_url, effective_proxy_config_name) =
             self.resolve_codex_account_proxy_view_with_context(&settings, context);
         Ok(AdminCodexAccount {
+            rate_limit_buckets: Vec::new(),
+            subscription: core_store::codex_auth_subscription(&record.auth_json),
             name: record.account_name.clone(),
             installation_id: record.installation_id.clone(),
             status: record.status.clone(),

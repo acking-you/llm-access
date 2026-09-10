@@ -184,6 +184,19 @@ fn virtual_path_contains(root: &str, path: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
+/// Subscription validity from the last upstream ID-token snapshot.
+/// These are entitlement dates, not a billing schedule or token expiry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodexSubscription {
+    /// Current entitlement start, in Unix milliseconds.
+    pub active_start: Option<i64>,
+    /// Current entitlement end, in Unix milliseconds; does not imply
+    /// auto-renewal.
+    pub active_until: Option<i64>,
+    /// When the upstream last checked the subscription, in Unix milliseconds.
+    pub last_checked_at: Option<i64>,
+}
+
 /// Admin-facing Codex account summary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AdminCodexAccount {
@@ -260,6 +273,12 @@ pub struct AdminCodexAccount {
     pub last_usage_success_at: Option<i64>,
     /// Last usage refresh error.
     pub usage_error_message: Option<String>,
+    /// Last successfully captured quota windows, retained while disabled.
+    #[serde(default)]
+    pub rate_limit_buckets: Vec<super::CodexRateLimitBucket>,
+    /// Subscription validity captured in the persisted upstream ID token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<super::CodexSubscription>,
 }
 
 /// Page of admin Codex accounts.
@@ -652,6 +671,8 @@ mod tests {
         auth_refresh_error_message: Option<&str>,
     ) -> super::AdminCodexAccount {
         super::AdminCodexAccount {
+            rate_limit_buckets: Vec::new(),
+            subscription: None,
             name: name.to_string(),
             installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
             status: status.to_string(),

@@ -1356,6 +1356,8 @@ fn proxy_traffic_refresh_query_uses_retained_window_capped_at_30d() {
 #[test]
 fn admin_codex_accounts_include_cached_rate_limits_and_usage_errors() {
     let accounts = vec![core_store::AdminCodexAccount {
+        rate_limit_buckets: Vec::new(),
+        subscription: None,
         name: "alpha".to_string(),
         installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
         status: "active".to_string(),
@@ -1425,8 +1427,10 @@ fn admin_codex_accounts_include_cached_rate_limits_and_usage_errors() {
 }
 
 #[test]
-fn disabled_admin_codex_accounts_do_not_keep_cached_rate_limits() {
+fn disabled_admin_codex_accounts_keep_cached_rate_limits() {
     let accounts = vec![core_store::AdminCodexAccount {
+        rate_limit_buckets: Vec::new(),
+        subscription: None,
         name: "alpha".to_string(),
         installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
         status: "disabled".to_string(),
@@ -1486,14 +1490,17 @@ fn disabled_admin_codex_accounts_do_not_keep_cached_rate_limits() {
     let accounts = apply_cached_codex_status_to_admin_accounts(accounts, Some(status));
 
     assert_eq!(accounts[0].status, "disabled");
-    assert_eq!(accounts[0].plan_type, None);
-    assert_eq!(accounts[0].primary_remaining_percent, None);
-    assert_eq!(accounts[0].secondary_remaining_percent, None);
+    assert_eq!(accounts[0].plan_type.as_deref(), Some("Pro"));
+    assert_eq!(accounts[0].primary_remaining_percent, Some(62.0));
+    assert_eq!(accounts[0].secondary_remaining_percent, Some(39.0));
+    assert_eq!(accounts[0].last_usage_success_at, Some(1100));
 }
 
 #[test]
 fn admin_codex_accounts_keep_newer_local_error_until_status_catches_up() {
     let accounts = vec![core_store::AdminCodexAccount {
+        rate_limit_buckets: Vec::new(),
+        subscription: None,
         name: "alpha".to_string(),
         installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
         status: "active".to_string(),

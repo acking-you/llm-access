@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Public read-only payload for the cached Codex rate-limit snapshot.
+/// Persisted Codex rate-limit snapshot; use `active_only` for anonymous output.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CodexRateLimitStatus {
     /// Snapshot status label.
@@ -21,11 +21,29 @@ pub struct CodexRateLimitStatus {
     /// Per-account public summaries.
     #[serde(default)]
     pub accounts: Vec<CodexPublicAccountStatus>,
-    /// Flattened rate-limit buckets across active accounts.
+    /// Flattened last-known rate-limit buckets, including disabled accounts.
     pub buckets: Vec<CodexRateLimitBucket>,
 }
 
 impl CodexRateLimitStatus {
+    /// Remove inactive account snapshots from the anonymous public response.
+    pub fn active_only(mut self) -> Self {
+        self.accounts
+            .retain(|account| account.status == super::KEY_STATUS_ACTIVE);
+        let active: std::collections::BTreeSet<_> = self
+            .accounts
+            .iter()
+            .map(|account| account.name.as_str())
+            .collect();
+        self.buckets.retain(|bucket| {
+            bucket
+                .account_name
+                .as_deref()
+                .is_some_and(|name| active.contains(name))
+        });
+        self
+    }
+
     /// Construct the same empty loading state used before the status cache
     /// warms.
     pub fn loading(refresh_interval_seconds: u64) -> Self {
@@ -111,7 +129,7 @@ pub struct CodexRateLimitWindow {
     pub remaining_percent: f64,
     /// Window duration in minutes.
     pub window_duration_mins: Option<i64>,
-    /// Reset timestamp in Unix milliseconds.
+    /// Reset timestamp in Unix seconds, matching the upstream usage window.
     pub resets_at: Option<i64>,
 }
 

@@ -3,23 +3,23 @@
 use std::time::Duration;
 
 use axum::{
-    Json,
     body::Body,
     extract::{OriginalUri, Path, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
+    Json,
 };
 use llm_access_core::store::{
     CodexPublicAccountStatus, CodexRateLimitStatus, ProviderCodexRoute, PublicAccessKey,
     PublicAccountContribution, PublicSponsor, PublicUsageLookupKey,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::{
-    HttpState,
     usage_query::{
         AdminUsageEventView, AdminUsageEventsResponse, AdminUsageTotalsView, UsageChartResponse,
     },
+    HttpState,
 };
 
 const MAX_PUBLIC_ACCOUNT_CONTRIBUTIONS: usize = 24;
@@ -465,7 +465,7 @@ fn public_codex_account_cmp(
 
 pub(crate) async fn get_llm_gateway_status(State(state): State<HttpState>) -> Response {
     match state.public_status_store.codex_rate_limit_status().await {
-        Ok(status) => Json(status).into_response(),
+        Ok(status) => Json(status.active_only()).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "public status store error").into_response(),
     }
 }
@@ -743,7 +743,8 @@ pub(crate) async fn get_kiro_gateway_access(
     let auth_cache_ttl_seconds = match state.public_access_store.auth_cache_ttl_seconds().await {
         Ok(value) => value,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "public access store error").into_response();
+            return (StatusCode::INTERNAL_SERVER_ERROR, "public access store error")
+                .into_response();
         },
     };
     let gateway_path = "/api/kiro-gateway".to_string();

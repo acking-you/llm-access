@@ -294,6 +294,10 @@ impl CodexStatusAccount for CodexStatusRefreshTarget {
     }
 }
 
+// Every writer merges a whole persisted snapshot, including manual admin
+// refreshes.
+static CODEX_STATUS_SNAPSHOT_LOCK: Mutex<()> = Mutex::const_new(());
+
 pub(crate) fn refresh_provider(runtime: &LlmAccessRuntime) -> Arc<dyn RefreshTaskProvider> {
     Arc::new(CodexStatusRefreshProvider {
         config_store: runtime.admin_config_store(),
@@ -301,7 +305,7 @@ pub(crate) fn refresh_provider(runtime: &LlmAccessRuntime) -> Arc<dyn RefreshTas
         route_store: runtime.provider_route_store(),
         status_store: runtime.public_status_store(),
         reset_credit_store: runtime.codex_reset_credit_store(),
-        snapshot_lock: Arc::new(Mutex::new(())),
+        snapshot_lock: &CODEX_STATUS_SNAPSHOT_LOCK,
     })
 }
 
@@ -315,13 +319,12 @@ struct CodexStatusRefreshProvider {
     // public status document is a whole-snapshot write. Serialize the read /
     // merge / save section so one worker cannot overwrite another account's
     // freshly persisted buckets.
-    snapshot_lock: Arc<Mutex<()>>,
+    snapshot_lock: &'static Mutex<()>,
 }
 
 #[derive(Clone)]
 struct CodexRefreshTaskPayload {
     account: CodexStatusRefreshTarget,
-    inventory: Arc<Vec<CodexStatusRefreshTarget>>,
 }
 
 #[async_trait]
@@ -331,16 +334,20 @@ impl RefreshTaskProvider for CodexStatusRefreshProvider {
     }
 
     async fn list_tasks(&self) -> anyhow::Result<Vec<RefreshTask>> {
-        let existing = self.status_store.codex_rate_limit_status().await.ok();
+        let snapshot_guard = self.snapshot_lock.lock().await;
+        let latest_status = Some(
+            self.status_store
+                .codex_rate_limit_status()
+                .await
+                .context("read Codex snapshot for reconciliation")?,
+        );
         let accounts = prioritize_codex_refresh_targets(
             self.account_store
                 .list_codex_status_refresh_targets()
                 .await
                 .context("list Codex status refresh targets")?,
-            existing.as_ref(),
+            latest_status.as_ref(),
         );
-        let snapshot_guard = self.snapshot_lock.lock().await;
-        let latest_status = self.status_store.codex_rate_limit_status().await.ok();
         if !codex_inventory_matches_status(&accounts, latest_status.as_ref()) {
             let config = self
                 .config_store
@@ -360,17 +367,15 @@ impl RefreshTaskProvider for CodexStatusRefreshProvider {
         }
         drop(snapshot_guard);
         tracing::debug!(account_count = accounts.len(), "listed Codex refresh targets");
-        let inventory = Arc::new(accounts);
-        Ok(inventory
-            .iter()
-            .cloned()
+        Ok(accounts
+            .into_iter()
+            .filter(|account| account.status == KEY_STATUS_ACTIVE)
             .map(|account| {
                 RefreshTask::with_payload(
                     self.name(),
                     account.name.clone(),
                     CodexRefreshTaskPayload {
                         account,
-                        inventory: Arc::clone(&inventory),
                     },
                 )
             })
@@ -404,12 +409,21 @@ impl RefreshTaskProvider for CodexStatusRefreshProvider {
         };
         let source_url = compute_usage_url(&provider::codex_upstream_base_url());
         let snapshot_guard = self.snapshot_lock.lock().await;
-        let latest_snapshot = self.status_store.codex_rate_limit_status().await.ok();
-        let previous = previous_account_status_from_snapshot(account, latest_snapshot.clone());
-        let refreshed = merge_background_refresh_result(previous, next);
+        let latest_snapshot = Some(
+            self.status_store
+                .codex_rate_limit_status()
+                .await
+                .context("read Codex snapshot before refresh merge")?,
+        );
+        let inventory = self
+            .account_store
+            .list_codex_status_refresh_targets()
+            .await
+            .context("reload Codex inventory before persisting refresh")?;
+        let refreshed = next;
         self.status_store
             .save_codex_rate_limit_status(merge_account_status_refresh(
-                payload.inventory.as_ref(),
+                &inventory,
                 latest_snapshot,
                 account.name(),
                 refreshed,
@@ -600,7 +614,6 @@ fn prioritize_codex_refresh_targets(
                 .collect::<BTreeMap<_, _>>()
         })
         .unwrap_or_default();
-    accounts.retain(|account| account.status == KEY_STATUS_ACTIVE);
     accounts.sort_by(|left, right| {
         let left_status = status_by_name.get(&left.name);
         let right_status = status_by_name.get(&right.name);
@@ -655,10 +668,7 @@ pub(crate) async fn refresh_single_codex_account_usage_only(
         .get_admin_runtime_config()
         .await
         .context("load Codex status refresh config")?;
-    let refresh_targets = account_store
-        .list_codex_status_refresh_targets()
-        .await
-        .context("list Codex status refresh targets")?;
+
     let account = account_store
         .get_admin_codex_account(account_name)
         .await
@@ -672,9 +682,19 @@ pub(crate) async fn refresh_single_codex_account_usage_only(
         &config,
     )
     .await;
+    let _snapshot_guard = CODEX_STATUS_SNAPSHOT_LOCK.lock().await;
+    let refresh_targets = account_store
+        .list_codex_status_refresh_targets()
+        .await
+        .context("list Codex status refresh targets")?;
     let snapshot = merge_account_status_refresh(
         &refresh_targets,
-        status_store.codex_rate_limit_status().await.ok(),
+        Some(
+            status_store
+                .codex_rate_limit_status()
+                .await
+                .context("read Codex snapshot before manual refresh merge")?,
+        ),
         account_name,
         refreshed.clone(),
         &source_url,
@@ -779,11 +799,6 @@ impl PreparedCodexResetCreditUpstream {
     }
 
     async fn refresh_usage(&self) -> anyhow::Result<()> {
-        let refresh_targets = self
-            .account_store
-            .list_codex_status_refresh_targets()
-            .await
-            .context("list Codex status refresh targets after reset-credit consume")?;
         let source_url = compute_usage_url(&provider::codex_upstream_base_url());
         let refreshed =
             refresh_account_status(&self.account, self.route_store.as_ref(), &self.config, false)
@@ -801,9 +816,20 @@ impl PreparedCodexResetCreditUpstream {
                 "Codex usage refresh failed after reset-credit consume",
             );
         }
+        let _snapshot_guard = CODEX_STATUS_SNAPSHOT_LOCK.lock().await;
+        let refresh_targets = self
+            .account_store
+            .list_codex_status_refresh_targets()
+            .await
+            .context("list Codex status refresh targets after reset-credit consume")?;
         let snapshot = merge_account_status_refresh(
             &refresh_targets,
-            self.status_store.codex_rate_limit_status().await.ok(),
+            Some(
+                self.status_store
+                    .codex_rate_limit_status()
+                    .await
+                    .context("read Codex snapshot before manual refresh merge")?,
+            ),
             &self.account.name,
             refreshed,
             &source_url,
@@ -868,10 +894,7 @@ async fn refresh_single_codex_account_status_with_mode(
         .get_admin_runtime_config()
         .await
         .context("load Codex status refresh config")?;
-    let refresh_targets = account_store
-        .list_codex_status_refresh_targets()
-        .await
-        .context("list Codex status refresh targets")?;
+
     let account = account_store
         .get_admin_codex_account(account_name)
         .await
@@ -880,9 +903,19 @@ async fn refresh_single_codex_account_status_with_mode(
     let source_url = compute_usage_url(&provider::codex_upstream_base_url());
     let refreshed =
         refresh_account_status(&account, route_store.as_ref(), &config, force_refresh).await;
+    let _snapshot_guard = CODEX_STATUS_SNAPSHOT_LOCK.lock().await;
+    let refresh_targets = account_store
+        .list_codex_status_refresh_targets()
+        .await
+        .context("list Codex status refresh targets")?;
     let snapshot = merge_account_status_refresh(
         &refresh_targets,
-        status_store.codex_rate_limit_status().await.ok(),
+        Some(
+            status_store
+                .codex_rate_limit_status()
+                .await
+                .context("read Codex snapshot before manual refresh merge")?,
+        ),
         account_name,
         refreshed.clone(),
         &source_url,
@@ -937,17 +970,12 @@ fn seed_full_refresh_statuses<A: CodexStatusAccount>(
     accounts
         .iter()
         .map(|account| {
-            if account.status() != KEY_STATUS_ACTIVE {
-                return initial_account_status(account);
-            }
-            let Some(public_account) = existing_accounts.remove(account.name()) else {
+            let Some(mut public_account) = existing_accounts.remove(account.name()) else {
                 return initial_account_status(account);
             };
-            if public_account.status != account.status() {
-                return initial_account_status(account);
-            }
+            public_account.status = account.status().to_string();
             let buckets = existing_buckets.remove(account.name()).unwrap_or_default();
-            if !buckets.is_empty() {
+            if !buckets.is_empty() || public_account.last_usage_success_at.is_some() {
                 AccountStatusRefresh::Ready {
                     account: public_account,
                     buckets,
@@ -989,7 +1017,7 @@ fn account_status_refresh_from_cached_snapshot<A: CodexStatusAccount>(
         return None;
     }
     let buckets = existing_buckets.remove(account.name()).unwrap_or_default();
-    if !buckets.is_empty() {
+    if !buckets.is_empty() || public_account.last_usage_success_at.is_some() {
         Some(AccountStatusRefresh::Ready {
             account: public_account,
             buckets,
@@ -1179,25 +1207,8 @@ fn merge_background_refresh_result(
                 account: error_account,
             },
         ) => {
-            if error_account
-                .usage_error_message
-                .as_deref()
-                .is_some_and(is_terminal_codex_auth_error)
-            {
-                tracing::warn!(
-                    account_name = %account.name,
-                    last_usage_success_at = account.last_usage_success_at.unwrap_or(0),
-                    error = %error_account
-                        .usage_error_message
-                        .as_deref()
-                        .unwrap_or("unknown Codex usage refresh error"),
-                    "background Codex usage refresh hit terminal auth error; marking account unavailable",
-                );
-                return AccountStatusRefresh::Error {
-                    account: error_account,
-                };
-            }
             account.last_usage_checked_at = error_account.last_usage_checked_at;
+            account.usage_error_message = error_account.usage_error_message.clone();
             tracing::warn!(
                 account_name = %account.name,
                 last_usage_success_at = account.last_usage_success_at.unwrap_or(0),
@@ -1207,6 +1218,21 @@ fn merge_background_refresh_result(
                     .unwrap_or("unknown Codex usage refresh error"),
                 "background Codex usage refresh failed; preserving last known good snapshot",
             );
+            AccountStatusRefresh::Ready {
+                account,
+                buckets,
+            }
+        },
+        (
+            AccountStatusRefresh::Ready {
+                mut account,
+                buckets,
+            },
+            AccountStatusRefresh::Skipped {
+                account: skipped,
+            },
+        ) => {
+            account.status = skipped.status;
             AccountStatusRefresh::Ready {
                 account,
                 buckets,
@@ -1224,58 +1250,28 @@ fn merge_account_status_refresh<A: CodexStatusAccount>(
     source_url: &str,
     refresh_interval_seconds: u64,
 ) -> CodexRateLimitStatus {
-    let mut existing_accounts = existing
-        .as_ref()
-        .map(|status| {
-            status
-                .accounts
-                .iter()
-                .cloned()
-                .map(|account| (account.name.clone(), account))
-                .collect::<BTreeMap<_, _>>()
+    let merged = seed_full_refresh_statuses(accounts, existing)
+        .into_iter()
+        .zip(accounts)
+        .map(|(previous, target)| {
+            if target.name() != refreshed_name {
+                return previous;
+            }
+            let mut result = merge_background_refresh_result(previous, refreshed.clone());
+            match &mut result {
+                AccountStatusRefresh::Ready {
+                    account, ..
+                }
+                | AccountStatusRefresh::Error {
+                    account,
+                }
+                | AccountStatusRefresh::Skipped {
+                    account,
+                } => account.status = target.status().to_string(),
+            }
+            result
         })
-        .unwrap_or_default();
-    let mut existing_buckets = existing
-        .map(|status| {
-            status
-                .buckets
-                .into_iter()
-                .filter_map(|bucket| bucket.account_name.clone().map(|name| (name, bucket)))
-                .fold(
-                    BTreeMap::<String, Vec<CodexRateLimitBucket>>::new(),
-                    |mut grouped, (name, bucket)| {
-                        grouped.entry(name).or_default().push(bucket);
-                        grouped
-                    },
-                )
-        })
-        .unwrap_or_default();
-    let mut merged = Vec::with_capacity(accounts.len());
-    for account in accounts {
-        if account.name() == refreshed_name {
-            merged.push(refreshed.clone());
-            continue;
-        }
-        let Some(public_account) = existing_accounts.remove(account.name()) else {
-            merged.push(initial_account_status(account));
-            continue;
-        };
-        let buckets = existing_buckets.remove(account.name()).unwrap_or_default();
-        if !buckets.is_empty() {
-            merged.push(AccountStatusRefresh::Ready {
-                account: public_account,
-                buckets,
-            });
-        } else if public_account.usage_error_message.is_some() {
-            merged.push(AccountStatusRefresh::Error {
-                account: public_account,
-            });
-        } else {
-            merged.push(AccountStatusRefresh::Skipped {
-                account: public_account,
-            });
-        }
-    }
+        .collect();
     build_status_snapshot(merged, source_url, refresh_interval_seconds)
 }
 
@@ -2037,50 +2033,29 @@ fn build_status_snapshot(
     let checked_at = now_ms();
     let mut accounts = Vec::new();
     let mut buckets = Vec::new();
-    let mut configured_count = 0_usize;
+    let configured_count = refreshed.len();
     let mut active_count = 0_usize;
-    let mut success_count = 0_usize;
     let mut errors = Vec::new();
     for item in refreshed {
-        match item {
-            AccountStatusRefresh::Ready {
-                account,
-                buckets: account_buckets,
-            } => {
-                configured_count += 1;
-                if account.status != KEY_STATUS_ACTIVE {
-                    continue;
-                }
-                active_count += 1;
-                success_count += 1;
-                buckets.extend(account_buckets);
-                accounts.push(account);
-            },
-            AccountStatusRefresh::Error {
-                account,
-            } => {
-                configured_count += 1;
-                if account.status != KEY_STATUS_ACTIVE {
-                    continue;
-                }
-                if account.status == KEY_STATUS_ACTIVE {
-                    active_count += 1;
-                    if let Some(error) = account.usage_error_message.as_ref() {
-                        errors.push(format!("{}: {}", account.name, error));
-                    }
-                }
-                accounts.push(account);
-            },
-            AccountStatusRefresh::Skipped {
-                account,
-            } => {
-                configured_count += 1;
-                if account.status == KEY_STATUS_ACTIVE {
-                    accounts.push(account);
-                }
-            },
+        let account = account_status_from_refresh(&item);
+        if account.status == KEY_STATUS_ACTIVE {
+            active_count += 1;
+            if let Some(error) = account.usage_error_message.as_ref() {
+                errors.push(format!("{}: {}", account.name, error));
+            }
         }
+        if let AccountStatusRefresh::Ready {
+            buckets: account_buckets, ..
+        } = item
+        {
+            buckets.extend(account_buckets);
+        }
+        accounts.push(account);
     }
+    let last_success_at = accounts
+        .iter()
+        .filter_map(|account| account.last_usage_success_at)
+        .max();
 
     let status = if active_count == 0 {
         "error"
@@ -2107,7 +2082,7 @@ fn build_status_snapshot(
         status: status.to_string(),
         refresh_interval_seconds,
         last_checked_at: Some(checked_at),
-        last_success_at: if success_count > 0 { Some(checked_at) } else { None },
+        last_success_at,
         source_url: source_url.to_string(),
         error_message,
         accounts,
@@ -2860,6 +2835,8 @@ mod tests {
 
     fn sample_admin_account(name: &str) -> AdminCodexAccount {
         AdminCodexAccount {
+            rate_limit_buckets: Vec::new(),
+            subscription: None,
             name: name.to_string(),
             installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
             status: KEY_STATUS_ACTIVE.to_string(),
@@ -3019,6 +2996,168 @@ mod tests {
             credits: None,
             account_name: Some(account_name.to_string()),
         }
+    }
+
+    #[tokio::test]
+    async fn scheduled_refresh_reconciles_disabled_inventory_without_erasing_snapshots() {
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            return;
+        };
+        let repo = Arc::new(
+            llm_access_store::postgres::PostgresControlRepository::connect(&url, None)
+                .await
+                .expect("isolated test database"),
+        );
+        let name = "disabled-snapshot-scheduler-fixture";
+        let original = repo
+            .codex_rate_limit_status()
+            .await
+            .expect("original snapshot");
+        repo.create_admin_codex_account(llm_access_core::store::NewAdminCodexAccount {
+            name: name.into(),
+            installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".into(),
+            account_id: Some("fixture-account".into()),
+            auth_json: r#"{"access_token":"fixture"}"#.into(),
+            map_gpt53_codex_to_spark: false,
+            auto_refresh_enabled: true,
+            route_weight_tier: None,
+            default_environment:
+                llm_access_core::store::CodexDefaultEnvironment::virtual_workspace(
+                    "snapshot-fixture",
+                    "UTC",
+                )
+                .expect("environment"),
+            created_at_ms: 1000,
+        })
+        .await
+        .expect("create fixture account");
+        let account = sample_admin_account(name);
+        let bucket = sample_bucket(name, 70.0, 80.0);
+        repo.save_codex_rate_limit_status(build_status_snapshot(
+            vec![AccountStatusRefresh::Ready {
+                account: account_ready_status(&account, 900, std::slice::from_ref(&bucket)),
+                buckets: vec![bucket.clone()],
+            }],
+            "fixture",
+            300,
+        ))
+        .await
+        .expect("persist good snapshot");
+        repo.patch_admin_codex_account(name, llm_access_core::store::AdminCodexAccountPatch {
+            status: Some("disabled".into()),
+            updated_at_ms: 1000,
+            ..Default::default()
+        })
+        .await
+        .expect("disable account");
+        let provider = CodexStatusRefreshProvider {
+            config_store: repo.clone(),
+            account_store: repo.clone(),
+            route_store: repo.clone(),
+            status_store: repo.clone(),
+            reset_credit_store: repo.clone(),
+            snapshot_lock: &CODEX_STATUS_SNAPSHOT_LOCK,
+        };
+        for _ in 0..2 {
+            let tasks = provider.list_tasks().await.expect("scheduled inventory");
+            assert!(tasks.iter().all(|task| task
+                .payload::<CodexRefreshTaskPayload>()
+                .expect("payload")
+                .account
+                .name
+                != name));
+            let stored = repo
+                .codex_rate_limit_status()
+                .await
+                .expect("retained snapshot");
+            let row = stored
+                .accounts
+                .iter()
+                .find(|a| a.name == name)
+                .expect("disabled row");
+            assert_eq!(row.status, "disabled");
+            assert_eq!(row.last_usage_success_at, Some(900));
+            assert!(stored.buckets.contains(&bucket));
+        }
+        repo.delete_admin_codex_account(name)
+            .await
+            .expect("remove fixture");
+        repo.save_codex_rate_limit_status(original)
+            .await
+            .expect("restore test snapshot");
+    }
+
+    #[test]
+    fn disabled_snapshots_survive_reconciliation_manual_failure_and_other_account_refresh() {
+        let mut disabled = sample_admin_account("alpha");
+        let active = sample_admin_account("beta");
+        let bucket = sample_bucket("alpha", 70.0, 80.0);
+        let existing = build_status_snapshot(
+            vec![AccountStatusRefresh::Ready {
+                account: account_ready_status(&disabled, 900, std::slice::from_ref(&bucket)),
+                buckets: vec![bucket.clone()],
+            }],
+            "fixture",
+            300,
+        );
+        disabled.status = "disabled".into();
+        let inventory = vec![disabled.clone(), active.clone()];
+        let reconciled = build_status_snapshot(
+            seed_full_refresh_statuses(&inventory, Some(existing)),
+            "fixture",
+            300,
+        );
+        let disabled_view = reconciled
+            .accounts
+            .iter()
+            .find(|a| a.name == "alpha")
+            .expect("disabled snapshot");
+        assert_eq!(disabled_view.status, "disabled");
+        assert_eq!(disabled_view.last_usage_success_at, Some(900));
+        assert_eq!(reconciled.buckets, vec![bucket.clone()]);
+        let skipped = merge_account_status_refresh(
+            &inventory,
+            Some(reconciled),
+            "alpha",
+            initial_account_status(&disabled),
+            "fixture",
+            300,
+        );
+        assert_eq!(skipped.buckets, vec![bucket.clone()]);
+        let failed = merge_account_status_refresh(
+            &inventory,
+            Some(skipped),
+            "alpha",
+            AccountStatusRefresh::Error {
+                account: account_error_status(&disabled, 1200, "refresh_token_invalidated"),
+            },
+            "fixture",
+            300,
+        );
+        assert_eq!(failed.buckets, vec![bucket.clone()]);
+        let latest = merge_account_status_refresh(
+            &inventory,
+            Some(failed),
+            "beta",
+            AccountStatusRefresh::Error {
+                account: account_error_status(&active, 1300, "timeout"),
+            },
+            "fixture",
+            300,
+        );
+        assert_eq!(latest.buckets, vec![bucket]);
+        let view = latest
+            .accounts
+            .iter()
+            .find(|a| a.name == "alpha")
+            .expect("disabled snapshot");
+        assert_eq!(view.last_usage_success_at, Some(900));
+        assert_eq!(view.last_usage_checked_at, Some(1200));
+        assert_eq!(view.usage_error_message.as_deref(), Some("refresh_token_invalidated"));
+        let public = latest.active_only();
+        assert_eq!(public.accounts.len(), 1);
+        assert_eq!(public.accounts[0].name, "beta");
+        assert!(public.buckets.is_empty());
     }
 
     #[test]
@@ -3520,7 +3659,10 @@ mod tests {
                 assert_eq!(account.secondary_remaining_percent, Some(80.0));
                 assert_eq!(account.last_usage_checked_at, Some(1200));
                 assert_eq!(account.last_usage_success_at, Some(900));
-                assert_eq!(account.usage_error_message, None);
+                assert_eq!(
+                    account.usage_error_message.as_deref(),
+                    Some("request Codex usage status: deadline has elapsed")
+                );
                 assert_eq!(buckets.len(), 1);
                 assert_eq!(buckets[0].account_name.as_deref(), Some("alpha"));
             },
@@ -3562,7 +3704,7 @@ mod tests {
     }
 
     #[test]
-    fn background_refresh_marks_terminal_auth_error_unavailable() {
+    fn background_refresh_keeps_snapshot_and_exposes_terminal_auth_error() {
         let previous_bucket = sample_bucket("alpha", 70.0, 80.0);
         let previous = AccountStatusRefresh::Ready {
             account: account_ready_status(
@@ -3584,11 +3726,13 @@ mod tests {
         let merged = merge_background_refresh_result(previous, refreshed);
 
         match merged {
-            AccountStatusRefresh::Error {
+            AccountStatusRefresh::Ready {
                 account,
+                buckets,
             } => {
+                assert_eq!(buckets.len(), 1);
                 assert_eq!(account.last_usage_checked_at, Some(1200));
-                assert_eq!(account.last_usage_success_at, None);
+                assert_eq!(account.last_usage_success_at, Some(900));
                 assert_eq!(
                     account.usage_error_message.as_deref(),
                     Some(
@@ -3597,12 +3741,12 @@ mod tests {
                     )
                 );
             },
-            _ => panic!("expected terminal auth error to mark account unavailable"),
+            _ => panic!("expected historical quota snapshot with terminal auth error"),
         }
     }
 
     #[test]
-    fn prioritize_codex_refresh_targets_keeps_only_active_and_oldest_first() {
+    fn prioritize_codex_refresh_targets_retains_inventory_and_orders_oldest_first() {
         let existing = CodexRateLimitStatus {
             status: "ready".to_string(),
             refresh_interval_seconds: 300,
@@ -3673,6 +3817,6 @@ mod tests {
             .map(|account| account.name.as_str())
             .collect::<Vec<_>>();
 
-        assert_eq!(names, vec!["never", "stale", "fresh"]);
+        assert_eq!(names, vec!["disabled", "never", "stale", "fresh"]);
     }
 }

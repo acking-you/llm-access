@@ -362,6 +362,28 @@ pub(crate) fn admin_codex_account_page_query(
     }
 }
 
+async fn codex_account_with_cached_status(
+    state: &HttpState,
+    account: core_store::AdminCodexAccount,
+) -> core_store::AdminCodexAccount {
+    apply_cached_codex_status_to_admin_accounts(
+        vec![account],
+        state
+            .public_status_store
+            .codex_rate_limit_status()
+            .await
+            .ok(),
+    )
+    .remove(0)
+}
+
+async fn codex_account_response(
+    state: &HttpState,
+    account: core_store::AdminCodexAccount,
+) -> Response {
+    Json(codex_account_with_cached_status(state, account).await).into_response()
+}
+
 pub(crate) fn apply_cached_codex_status_to_admin_accounts(
     mut accounts: Vec<core_store::AdminCodexAccount>,
     status: Option<core_store::CodexRateLimitStatus>,
@@ -374,7 +396,17 @@ pub(crate) fn apply_cached_codex_status_to_admin_accounts(
         .into_iter()
         .map(|account| (account.name.clone(), account))
         .collect::<BTreeMap<_, _>>();
+    let mut buckets_by_name = BTreeMap::<String, Vec<core_store::CodexRateLimitBucket>>::new();
+    for bucket in status.buckets {
+        if let Some(name) = &bucket.account_name {
+            buckets_by_name
+                .entry(name.clone())
+                .or_default()
+                .push(bucket);
+        }
+    }
     for account in &mut accounts {
+        account.rate_limit_buckets = buckets_by_name.remove(&account.name).unwrap_or_default();
         let Some(status_account) = status_by_name.remove(&account.name) else {
             continue;
         };
@@ -388,16 +420,6 @@ pub(crate) fn apply_codex_public_status_to_admin_account(
     status_account: core_store::CodexPublicAccountStatus,
     _status_last_checked_at: Option<i64>,
 ) {
-    if account.status != KEY_STATUS_ACTIVE || status_account.status != KEY_STATUS_ACTIVE {
-        account.plan_type = None;
-        account.primary_remaining_percent = None;
-        account.secondary_remaining_percent = None;
-        account.rate_limit_reset_credits_available = None;
-        account.last_usage_checked_at = None;
-        account.last_usage_success_at = None;
-        account.usage_error_message = None;
-        return;
-    }
     account.plan_type = status_account.plan_type;
     account.primary_remaining_percent = status_account.primary_remaining_percent;
     account.secondary_remaining_percent = status_account.secondary_remaining_percent;
@@ -439,7 +461,7 @@ pub(crate) async fn import_llm_gateway_account(
         .create_admin_codex_account(account)
         .await
     {
-        Ok(account) => Json(account).into_response(),
+        Ok(account) => codex_account_response(&state, account).await,
         Err(_) => internal_error("Failed to import llm gateway account").into_response(),
     }
 }
@@ -600,7 +622,7 @@ pub(crate) async fn patch_llm_gateway_account(
             state
                 .provider_state
                 .register_codex_account_runtime(std::slice::from_ref(&account));
-            Json(account).into_response()
+            codex_account_response(&state, account).await
         },
         Ok(None) => not_found("LLM gateway account not found").into_response(),
         Err(_) => internal_error("Failed to update llm gateway account").into_response(),
@@ -628,7 +650,7 @@ pub(crate) async fn get_llm_gateway_account(
             state
                 .provider_state
                 .register_codex_account_runtime(std::slice::from_ref(&account));
-            Json(account).into_response()
+            codex_account_response(&state, account).await
         },
         Ok(None) => not_found("LLM gateway account not found").into_response(),
         Err(_) => internal_error("Failed to load llm gateway account").into_response(),
@@ -1536,7 +1558,7 @@ pub(crate) async fn refresh_llm_gateway_account(
     {
         Ok(Some(mut account)) => {
             apply_codex_public_status_to_admin_account(&mut account, refreshed_status, None);
-            Json(account).into_response()
+            codex_account_response(&state, account).await
         },
         Ok(None) => not_found("LLM gateway account not found").into_response(),
         Err(_) => internal_error("Failed to refresh llm gateway account").into_response(),
@@ -1597,7 +1619,7 @@ pub(crate) async fn refresh_llm_gateway_account_auth(
         .get_admin_codex_account(&name)
         .await
     {
-        Ok(Some(account)) => Json(account).into_response(),
+        Ok(Some(account)) => codex_account_response(&state, account).await,
         Ok(None) => not_found("LLM gateway account not found").into_response(),
         Err(_) => internal_error("Failed to load refreshed llm gateway account").into_response(),
     }
@@ -1644,7 +1666,7 @@ pub(crate) async fn refresh_llm_gateway_account_usage(
     {
         Ok(Some(mut account)) => {
             apply_codex_public_status_to_admin_account(&mut account, refreshed_status, None);
-            Json(account).into_response()
+            codex_account_response(&state, account).await
         },
         Ok(None) => not_found("LLM gateway account not found").into_response(),
         Err(_) => internal_error("Failed to refresh llm gateway account usage").into_response(),
@@ -1757,7 +1779,7 @@ pub(crate) async fn consume_llm_gateway_account_rate_limit_reset_credit(
     Json(ConsumeCodexRateLimitResetCreditResponse {
         code: result.code,
         windows_reset: result.windows_reset,
-        account,
+        account: codex_account_with_cached_status(&state, account).await,
         replayed: result.replayed,
     })
     .into_response()

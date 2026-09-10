@@ -22,7 +22,8 @@ pub fn apply_provider_proxy(
         }
         builder = builder.proxy(configured);
     }
-    Ok(builder)
+    Ok(builder
+        .cookie_provider(std::sync::Arc::new(crate::chatgpt_cookies::ChatGptCookies::default())))
 }
 
 #[cfg(test)]
@@ -43,10 +44,8 @@ mod tests {
 
     #[test]
     fn no_resolved_proxy_preserves_the_builder() {
-        assert!(
-            apply_provider_proxy(reqwest::Client::builder(), None)
-                .and_then(|builder| builder.build().map_err(Into::into))
-                .is_ok()
-        );
+        assert!(apply_provider_proxy(reqwest::Client::builder(), None)
+            .and_then(|builder| builder.build().map_err(Into::into))
+            .is_ok());
     }
 }

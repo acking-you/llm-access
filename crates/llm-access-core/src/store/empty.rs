@@ -934,6 +934,8 @@ impl AdminCodexAccountStore for EmptyAdminCodexAccountStore {
         account: NewAdminCodexAccount,
     ) -> anyhow::Result<AdminCodexAccount> {
         Ok(AdminCodexAccount {
+            rate_limit_buckets: Vec::new(),
+            subscription: None,
             name: account.name,
             installation_id: account.installation_id,
             status: KEY_STATUS_ACTIVE.to_string(),

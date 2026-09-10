@@ -3740,6 +3740,41 @@ fn provider_usage_metadata_adopts_cumulative_route_retry_details_without_double_
 }
 
 #[test]
+fn codex_quota_aliases_classify_across_http_and_stream_envelopes() {
+    use super::codex_upstream_error::{
+        classify_codex_sse_event_failure, classify_codex_upstream_failure, CodexUpstreamErrorClass,
+    };
+    for (field, value) in [
+        ("type", "insufficient_quota"),
+        ("code", "credit_balance_exhausted"),
+        ("code", "organization_spend_limit_exceeded"),
+        ("code", "project_spend_limit_exceeded"),
+        ("code", "organization_usage_limit_exceeded"),
+    ] {
+        let body = serde_json::json!({"error": {field: value, "message":"capacity unavailable"}});
+        assert_eq!(
+            super::codex_dispatch::codex_status_from_error_json_value(&body),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+        let error = classify_codex_upstream_failure(
+            StatusCode::TOO_MANY_REQUESTS,
+            &HeaderMap::new(),
+            Bytes::from(body.to_string()),
+        );
+        assert_eq!(error.class, CodexUpstreamErrorClass::QuotaExceeded, "{value}");
+        let event = serde_json::json!({"type":"response.failed", "response":body});
+        let streamed = classify_codex_sse_event_failure(
+            StatusCode::OK,
+            &HeaderMap::new(),
+            Some("response.failed"),
+            &event.to_string(),
+        )
+        .expect("quota stream error");
+        assert_eq!(streamed.class, CodexUpstreamErrorClass::QuotaExceeded, "{value}");
+    }
+}
+
+#[test]
 fn codex_upstream_error_classifier_matches_codex_api_error_codes() {
     use super::{
         codex_error_disposition::{codex_error_disposition, CodexErrorDisposition},

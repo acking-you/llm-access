@@ -421,6 +421,7 @@ pub fn decode_codex_admin_account_list_row(row: PgRow) -> anyhow::Result<CodexAd
         })
         .transpose()?;
     Ok(CodexAdminAccountListRow {
+        id_token: row.get(28),
         account_name: row.get(0),
         installation_id: row.get(1),
         account_id: row.get(2),

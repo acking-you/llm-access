@@ -850,11 +850,19 @@ fn parse_allowed_origins(value: &str) -> Option<Vec<HeaderValue>> {
         .split(',')
         .filter_map(|origin| {
             let origin = origin.trim();
-            if origin.is_empty() { None } else { origin.parse::<HeaderValue>().ok() }
+            if origin.is_empty() {
+                None
+            } else {
+                origin.parse::<HeaderValue>().ok()
+            }
         })
         .collect::<Vec<_>>();
 
-    if origins.is_empty() { None } else { Some(origins) }
+    if origins.is_empty() {
+        None
+    } else {
+        Some(origins)
+    }
 }
 
 async fn provider_entry_handler(
@@ -1288,16 +1296,12 @@ mod tests {
             .expect("response");
 
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(
-            response
-                .headers()
-                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-        );
-        assert!(
-            response
-                .headers()
-                .contains_key(header::ACCESS_CONTROL_ALLOW_HEADERS)
-        );
+        assert!(response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        assert!(response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_HEADERS));
     }
 
     #[tokio::test]
@@ -1336,18 +1340,14 @@ mod tests {
                     )
                     .await
                     .expect("response");
-                assert!(
-                    response
-                        .headers()
-                        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                );
+                assert!(response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
                 if method == "OPTIONS" {
                     assert_eq!(response.status(), StatusCode::OK);
-                    assert!(
-                        response
-                            .headers()
-                            .contains_key(header::ACCESS_CONTROL_ALLOW_HEADERS)
-                    );
+                    assert!(response
+                        .headers()
+                        .contains_key(header::ACCESS_CONTROL_ALLOW_HEADERS));
                 } else {
                     assert_eq!(response.headers()["x-request-id"], "oauth-cors-test");
                     assert!(response.headers().contains_key("x-trace-id"));
@@ -1570,18 +1570,14 @@ mod tests {
         assert_eq!(value["access"]["base_url"], "https://example.test/api/llm-gateway/v1");
         assert_eq!(value["access"]["model_catalog_path"], "/api/llm-gateway/model-catalog.json");
         assert!(value["access"]["keys"].as_array().expect("keys").is_empty());
-        assert!(
-            value["account_contributions"]["contributions"]
-                .as_array()
-                .expect("contributions")
-                .is_empty()
-        );
-        assert!(
-            value["sponsors"]["sponsors"]
-                .as_array()
-                .expect("sponsors")
-                .is_empty()
-        );
+        assert!(value["account_contributions"]["contributions"]
+            .as_array()
+            .expect("contributions")
+            .is_empty());
+        assert!(value["sponsors"]["sponsors"]
+            .as_array()
+            .expect("sponsors")
+            .is_empty());
         assert_eq!(cache_control.as_deref(), Some("public, max-age=10, stale-while-revalidate=30"));
     }
 
@@ -1689,9 +1685,7 @@ mod tests {
         let body = String::from_utf8(body.to_vec()).expect("utf8 body");
         assert!(body.contains(r#""sponsor_title":"Support StaticFlow""#));
         assert!(body.contains(r#""qq_group_number":"123456""#));
-        assert!(
-            body.contains(r#""alipay_qr_url":"/api/llm-gateway/support-assets/alipay_qr.png""#)
-        );
+        assert!(body.contains(r#""alipay_qr_url":"/api/llm-gateway/support-assets/alipay_qr.png""#));
     }
 
     #[tokio::test]
@@ -1844,7 +1838,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         assert_eq!(value["auth_cache_ttl_seconds"], 60);
         assert_eq!(value["max_request_body_bytes"], 8 * 1024 * 1024);
-        assert_eq!(value["codex_client_version"], "0.153.4");
+        assert_eq!(value["codex_client_version"], "0.154.0");
         assert_eq!(value["kiro_prefix_cache_mode"], "prefix_tree");
         assert_eq!(value["kiro_context_usage_min_request_tokens"], 15_000);
     }
@@ -2057,12 +2051,10 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         assert!(value["id"].as_str().expect("id").starts_with("llm-key-"));
         assert_eq!(value["name"], "external codex");
-        assert!(
-            value["secret"]
-                .as_str()
-                .expect("secret")
-                .starts_with("sfk_")
-        );
+        assert!(value["secret"]
+            .as_str()
+            .expect("secret")
+            .starts_with("sfk_"));
         assert_eq!(value["status"], "active");
         assert_eq!(value["provider_type"], "codex");
         assert_eq!(value["public_visible"], true);
@@ -2239,16 +2231,12 @@ mod tests {
             .expect("body");
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         let bindings = value["bindings"].as_array().expect("bindings array");
-        assert!(
-            bindings
-                .iter()
-                .any(|binding| binding["provider_type"] == "codex")
-        );
-        assert!(
-            bindings
-                .iter()
-                .any(|binding| binding["provider_type"] == "kiro")
-        );
+        assert!(bindings
+            .iter()
+            .any(|binding| binding["provider_type"] == "codex"));
+        assert!(bindings
+            .iter()
+            .any(|binding| binding["provider_type"] == "kiro"));
     }
 
     #[tokio::test]
@@ -2497,11 +2485,9 @@ mod tests {
         assert_eq!(value["conflict_count"], 0);
         assert_eq!(value["results"][0]["status"], "pending");
         assert_eq!(value["results"][1]["status"], "pending");
-        assert!(
-            value["results"][0]["request_id"]
-                .as_str()
-                .is_some_and(|value| value.starts_with("llmacct-"))
-        );
+        assert!(value["results"][0]["request_id"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("llmacct-")));
     }
 
     #[tokio::test]

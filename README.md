@@ -67,10 +67,31 @@ can be replayed in subsequent requests.
 ## Codex alignment and Astra pricing
 
 The bundled catalog tracks `openai/codex` commit
-`ac192cd7937b0d73edc6dffe009940ae53782dd4` (released CLI identity `0.153.4`).
+`818f1cca8ccf8899f0f4d59336baebaccf358eed` on upstream main (released CLI
+identity `0.154.0`). This includes mainline changes newer than that release.
+Migration 88 advances only the old default version; runtime-cache v9 prevents
+pre-migration cached settings from masking it after restart.
 GPT-6-Astra uses Responses Lite; local `ultra` resolves to the upstream catalog's
 multi-agent effort (`xhigh` for Astra). Unpublished daybreak models are excluded.
 Account-specific model availability remains controlled by the upstream account.
+
+The mainline catalog retires GPT-5.2 and GPT-5.4-mini. Original image detail is
+normalized according to model capability and removed for Responses Lite.
+Quota handling recognizes upstream credit-balance and organization/project
+limit codes, including `error.type=insufficient_quota`. HTTP clients keep only
+allowlisted ChatGPT infrastructure cookies (including `__oailb`); jars remain
+in memory and follow URL scope, expiry, and the provider client's proxy lifetime.
+
+Admin Codex account responses include `rate_limit_buckets` with primary and
+secondary `resets_at` timestamps in Unix **seconds**, plus `subscription` with
+`active_start`, `active_until`, and `last_checked_at` in Unix **milliseconds**.
+Subscription fields are entitlement metadata from the persisted upstream ID
+token; they do not promise automatic renewal or a next billing date. Missing
+claims remain unknown. The console displays both dates and snapshot timestamps.
+Disabled accounts leave the scheduled refresh queue while retaining the last
+successful quota snapshot and subscription metadata across restarts. Failed
+refreshes retain prior quotas and expose the latest error separately. Anonymous
+public status continues to include active accounts only.
 
 HTTP and WebSocket accept `/v1/guardian` and `/v1/guardian-classifier`, including
 the existing gateway prefixes. They preserve review instructions and

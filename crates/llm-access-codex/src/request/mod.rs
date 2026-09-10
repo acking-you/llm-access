@@ -3166,8 +3166,7 @@ mod tests {
             "gpt-5.6-luna",
             "gpt-5.5",
             "gpt-5.4",
-            "gpt-5.4-mini",
-            "gpt-5.2",
+            "gpt-6-astra",
             "codex-auto-review",
         ];
         let paths =
@@ -3201,7 +3200,7 @@ mod tests {
                         &headers,
                         Bytes::from(body.to_string()),
                         1024 * 1024,
-                        "0.144.1",
+                        llm_access_core::store::DEFAULT_CODEX_CLIENT_VERSION,
                     )
                     .unwrap_or_else(|error| {
                         panic!(

@@ -600,7 +600,15 @@ pub fn codex_status_from_error_json_value(value: &Value) -> Option<StatusCode> {
     for pointer in ["/error/code", "/code", "/response/error/code"] {
         match value.pointer(pointer).and_then(Value::as_str) {
             Some("invalid_api_key") => return Some(StatusCode::UNAUTHORIZED),
-            Some("insufficient_quota" | "quota_exceeded" | "rate_limit_exceeded") => {
+            Some(
+                "insufficient_quota"
+                | "quota_exceeded"
+                | "rate_limit_exceeded"
+                | "credit_balance_exhausted"
+                | "organization_spend_limit_exceeded"
+                | "project_spend_limit_exceeded"
+                | "organization_usage_limit_exceeded",
+            ) => {
                 return Some(StatusCode::TOO_MANY_REQUESTS);
             },
             Some("bad_gateway") => return Some(StatusCode::BAD_GATEWAY),
@@ -614,7 +622,9 @@ pub fn codex_status_from_error_json_value(value: &Value) -> Option<StatusCode> {
             Some("authentication_error") => return Some(StatusCode::UNAUTHORIZED),
             Some("permission_error") => return Some(StatusCode::FORBIDDEN),
             Some("not_found_error") => return Some(StatusCode::NOT_FOUND),
-            Some("rate_limit_error") => return Some(StatusCode::TOO_MANY_REQUESTS),
+            Some("rate_limit_error" | "insufficient_quota") => {
+                return Some(StatusCode::TOO_MANY_REQUESTS)
+            },
             Some("api_error") => return Some(StatusCode::BAD_GATEWAY),
             _ => {},
         }

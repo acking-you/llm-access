@@ -1,3 +1,4 @@
+import { CodexAccountQuota } from "./codex-account-quota";
 import { CodexCapacityDetail } from "./codex-capacity";
 import { GrokBotQuotaSummary } from "./grok-bot-quota";
 import { Activity, Bot, ExternalLink, RefreshCw, RotateCcw, Save, ScanSearch, ShieldCheck } from "lucide-react";
@@ -678,17 +679,7 @@ export function AccountEditor(props: AccountEditorProps) {
 
       {props.provider === "codex" ? (
         <>
-          <section className="console-account-section">
-            <div className="console-section-head"><h3>限额窗口</h3></div>
-            <div className="console-quota-grid">
-              <div><span><b>5H 主窗口</b><strong>{formatPercent(current.primary_remaining_percent)}</strong></span><ProgressBar value={numberValue(current.primary_remaining_percent)} /></div>
-              <div><span><b>WEEK 次窗口</b><strong>{formatPercent(current.secondary_remaining_percent)}</strong></span><ProgressBar value={numberValue(current.secondary_remaining_percent)} tone="info" /></div>
-            </div>
-            <div className="console-inline-metrics">
-              <span>Reset Credits <strong>{compactNumber(current.rate_limit_reset_credits_available)}</strong></span>
-              <span>额度档位 <strong>{text(current.route_weight_tier, "auto")}</strong></span>
-            </div>
-          </section>
+          <CodexAccountQuota account={current} />
 
           <form className="console-account-section" onSubmit={(event) => void saveCodex(event)}>
             <div className="console-section-head"><h3>调度、代理与生图</h3></div>

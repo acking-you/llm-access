@@ -100,6 +100,11 @@ pub fn apply_codex_model_transport_profile(
         return Ok(false);
     };
     normalize_reasoning_for_profile(root, profile)?;
+    normalize_image_details(
+        root,
+        profile.use_responses_lite && responses_lite_enabled,
+        profile.supports_image_detail_original,
+    );
     if path == "/v1/responses" {
         ensure_encrypted_reasoning_content(root);
     }
@@ -118,7 +123,6 @@ pub fn apply_codex_model_transport_profile(
     }
 
     validate_responses_lite_tool_choice(root)?;
-    strip_responses_lite_image_details(root);
     if !matches!(path, "/v1/responses" | "/v1/responses/compact") {
         return Err(bad_request("Responses Lite requires a responses endpoint"));
     }
@@ -259,22 +263,32 @@ fn normalize_reasoning_for_profile(
     Ok(())
 }
 
-fn strip_responses_lite_image_details(root: &mut Map<String, Value>) {
-    fn strip(value: &mut Value) {
+fn normalize_image_details(root: &mut Map<String, Value>, lite: bool, supports_original: bool) {
+    fn strip(value: &mut Value, lite: bool, supports_original: bool) {
         match value {
-            Value::Array(items) => items.iter_mut().for_each(strip),
+            Value::Array(items) => items
+                .iter_mut()
+                .for_each(|item| strip(item, lite, supports_original)),
             Value::Object(object) => {
                 if object.get("type").and_then(Value::as_str) == Some("input_image") {
-                    object.remove("detail");
+                    if lite {
+                        object.remove("detail");
+                    } else if !supports_original
+                        && object.get("detail").and_then(Value::as_str) == Some("original")
+                    {
+                        object.insert("detail".into(), json!("high"));
+                    }
                 }
-                object.values_mut().for_each(strip);
+                object
+                    .values_mut()
+                    .for_each(|child| strip(child, lite, supports_original));
             },
             _ => {},
         }
     }
 
     if let Some(input) = root.get_mut("input") {
-        strip(input);
+        strip(input, lite, supports_original);
     }
 }
 
@@ -990,6 +1004,25 @@ fn retain_native_compact_fields(root: &mut Map<String, Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_image_detail_follows_model_capability_and_lite_transport() {
+        let request = json!({"input":[
+            {"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA==","detail":"original"}]},
+            {"type":"function_call_output","output":[{"type":"input_image","image_url":"data:image/png;base64,AA==","detail":"high"}]}
+        ]});
+        for (lite, supports_original, expected) in
+            [(false, true, Some("original")), (false, false, Some("high")), (true, true, None)]
+        {
+            let mut root = request.as_object().expect("request object").clone();
+            normalize_image_details(&mut root, lite, supports_original);
+            assert_eq!(root["input"][0]["content"][0]["detail"].as_str(), expected);
+            assert_eq!(
+                root["input"][1]["output"][0]["detail"].as_str(),
+                if lite { None } else { Some("high") }
+            );
+        }
+    }
 
     #[test]
     fn long_context_validation_uses_the_model_maximum_override() {

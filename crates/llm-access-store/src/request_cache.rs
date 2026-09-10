@@ -585,9 +585,9 @@ impl RequestCache {
     #[cfg(feature = "duckdb-runtime")]
     // v3: segment totals gained credit_total / credit_missing_events.
     const USAGE_CATALOG_CACHE_NAMESPACE: &str = "usage:catalog:v3";
-    // v8: runtime config gained deployment-wide request admission. An older
-    // cached record must not silently replace a configured limit with 240.
-    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v8";
+    // v9: migration 88 advances the Codex default identity to 0.154.0. A
+    // pre-migration record may otherwise mask it for the six-hour cache TTL.
+    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v9";
     // v4: key route snapshots gained the reviewed-moderation fallback bit.
     const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v4";
 
@@ -1389,7 +1389,7 @@ mod tests {
             "llma:test:usage:catalog:v3:filter-options:start:-:end:-:key:-:provider:-:filters:-"
                 .to_string()
         );
-        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v8".to_string());
+        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v9".to_string());
         assert_eq!(cache.codex_status_key(), "llma:test:status:codex".to_string());
     }
 

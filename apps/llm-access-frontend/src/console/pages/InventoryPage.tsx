@@ -1,3 +1,4 @@
+import { quotaResetTime, quotaWindowLabel, snapshotTime } from "../codex-account-snapshot";
 import { CodexCapacityCell, CapacityFreshness, useCodexAccountRuntime } from "../codex-capacity";
 // Live Codex/Kiro inventory and create-key UI. StaticFlow Yew
 // `/admin/{llm,kiro}-gateway*` pages are handoff-only by default.
@@ -154,7 +155,16 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       nameColumn,
       statusColumn,
       { key: "plan_type", label: "套餐", render: (row) => <Pill tone="info">{text(row.plan_type)}</Pill> },
-      { key: "primary_remaining_percent", label: "主窗口", render: (row) => formatPercent(row.primary_remaining_percent) },
+      { key: "rate_limit_buckets", label: "限额 / 下次重置", render: (row) => {
+        const buckets = listAt(row, "rate_limit_buckets");
+        const bucket = buckets.find((value) => value.is_primary === true);
+        return <div>{(["primary", "secondary"] as const).map((key) => {
+          const window = bucket?.[key];
+          const label = key === "primary" ? "主窗口" : "次窗口";
+          return <div key={key}><span>{isObject(window) ? quotaWindowLabel(window.window_duration_mins, label) : label} {formatPercent(isObject(window) ? window.remaining_percent : row[`${key}_remaining_percent`])}</span><div className="mono small">{snapshotTime(isObject(window) ? quotaResetTime(window) : null)}</div></div>;
+        })}</div>;
+      } },
+      { key: "subscription", label: "订阅有效至", render: (row) => <span className="mono small">{snapshotTime(pathValue(row, "subscription.active_until"))}</span> },
       { key: "route_weight_tier", label: "权重", render: (row) => text(row.route_weight_tier) },
       { key: "runtime", label: "实时容量", render: (row) => <CodexCapacityCell runtime={isObject(row.runtime) ? row.runtime : undefined} /> },
       { key: "effective_proxy_config_name", label: "代理", render: (row) => text(row.effective_proxy_config_name, text(row.effective_proxy_source)) },

@@ -58,7 +58,7 @@ pub use codex_account::{
     AdminAccountsSummary, AdminCodexAccount, AdminCodexAccountPageQuery, AdminCodexAccountPatch,
     AdminCodexAccountSortMode, AdminCodexAccountsPage, AdminCodexImportJobDetail,
     AdminCodexImportJobItem, AdminCodexImportJobItemResult, AdminCodexImportJobSummary,
-    CodexDefaultEnvironment, CodexStatusRefreshTarget, NewAdminCodexAccount,
+    CodexDefaultEnvironment, CodexStatusRefreshTarget, CodexSubscription, NewAdminCodexAccount,
     NewAdminCodexImportJob, NewAdminCodexImportJobItem, CODEX_DEFAULT_ENVIRONMENT_VERSION,
 };
 pub use codex_reset_credit::{
@@ -153,10 +153,11 @@ pub use public::{
 };
 pub use routes::{
     codex_access_token_expires_at_ms, codex_auth_access_token_expires_at_ms,
-    codex_auth_principal_id, is_terminal_codex_auth_error, jwt_expiry_unix_ms, AuthenticatedKey,
-    CodexRouteResolveReport, CodexRouteResolveTiming, DispatchLayerSample, DispatchResolvePass,
-    KiroRouteResolveReport, KiroRouteResolveTiming, ProviderCodexAuthUpdate, ProviderCodexRoute,
-    ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderProxyConfig,
+    codex_auth_principal_id, codex_auth_subscription, codex_id_token_subscription,
+    is_terminal_codex_auth_error, jwt_expiry_unix_ms, AuthenticatedKey, CodexRouteResolveReport,
+    CodexRouteResolveTiming, DispatchLayerSample, DispatchResolvePass, KiroRouteResolveReport,
+    KiroRouteResolveTiming, ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderKiroAuthUpdate,
+    ProviderKiroRoute, ProviderProxyConfig,
 };
 pub use traits::{
     AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
@@ -203,7 +204,7 @@ pub const MAX_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT: u64 = 100;
 /// Default Codex client version sent to upstream requests. Keep this aligned
 /// with the newest released `codex-cli` tag; the upstream development branch
 /// intentionally uses `0.0.0` and is not a wire version.
-pub const DEFAULT_CODEX_CLIENT_VERSION: &str = "0.153.4";
+pub const DEFAULT_CODEX_CLIENT_VERSION: &str = "0.154.0";
 /// Default account cooldown after a real Codex upstream error.
 pub const DEFAULT_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS: u64 = 60;
 /// Default lower bound for randomized Codex status refresh.

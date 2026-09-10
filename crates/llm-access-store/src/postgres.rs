@@ -526,6 +526,7 @@ struct ProxyEndpointCheckRow {
 
 #[derive(Debug, Clone)]
 struct CodexAdminAccountListRow {
+    id_token: Option<String>,
     account_name: String,
     installation_id: String,
     account_id: Option<String>,
@@ -983,6 +984,7 @@ impl ControlStore for PostgresControlRepository {
 #[cfg(test)]
 mod tests {
     mod astra_pricing_tests;
+    mod codex_snapshot_tests;
     mod rpm_exemption_tests;
     mod session_capacity_tests;
     use std::{collections::HashSet, sync::OnceLock};
@@ -1882,11 +1884,9 @@ mod tests {
 
         assert_eq!(report.routes.len(), 1);
         assert_eq!(report.routes[0].account_name, "kiro-a");
-        assert!(
-            !report.routes[0]
-                .model_group_preferred_account_names
-                .contains_key("claude-sonnet-4")
-        );
+        assert!(!report.routes[0]
+            .model_group_preferred_account_names
+            .contains_key("claude-sonnet-4"));
         assert_eq!(report.timing.candidate_count, 1);
     }
 
@@ -2915,12 +2915,11 @@ mod tests {
                 .keyword,
             "timeline vulnerability"
         );
-        assert!(
-            repo.delete_moderation_allowlist_keyword(timeline_id)
-                .await
-                .expect("delete missing allowlist keyword")
-                .is_none()
-        );
+        assert!(repo
+            .delete_moderation_allowlist_keyword(timeline_id)
+            .await
+            .expect("delete missing allowlist keyword")
+            .is_none());
 
         // A referenced category cannot be deleted; an unreferenced one can.
         assert!(repo.delete_moderation_category("weapons").await.is_err());
@@ -2939,12 +2938,11 @@ mod tests {
             .await
             .expect("delete moderation keyword");
         assert_eq!(deleted.expect("deleted row").keyword, "build a bomb");
-        assert!(
-            repo.delete_moderation_keyword(bomb.id)
-                .await
-                .expect("delete missing keyword")
-                .is_none()
-        );
+        assert!(repo
+            .delete_moderation_keyword(bomb.id)
+            .await
+            .expect("delete missing keyword")
+            .is_none());
         assert_eq!(
             repo.list_moderation_keywords()
                 .await
@@ -2981,11 +2979,10 @@ mod tests {
         };
         let mut unconfirmed = record.clone();
         unconfirmed.review_confirmed = false;
-        assert!(
-            repo.record_moderation_banned_session(unconfirmed)
-                .await
-                .expect("record unavailable reviewer")
-        );
+        assert!(repo
+            .record_moderation_banned_session(unconfirmed)
+            .await
+            .expect("record unavailable reviewer"));
         assert!(
             !repo
                 .load_moderation_runtime_snapshot()
@@ -2994,18 +2991,15 @@ mod tests {
                 .banned_sessions[0]
                 .review_confirmed
         );
-        assert!(
-            repo.record_moderation_banned_session(record.clone())
-                .await
-                .expect("confirm existing ban")
-        );
+        assert!(repo
+            .record_moderation_banned_session(record.clone())
+            .await
+            .expect("confirm existing ban"));
         // A duplicate confirmed hit does not insert or update another row.
-        assert!(
-            !repo
-                .record_moderation_banned_session(record.clone())
-                .await
-                .expect("record duplicate banned session")
-        );
+        assert!(!repo
+            .record_moderation_banned_session(record.clone())
+            .await
+            .expect("record duplicate banned session"));
 
         let second = NewModerationBannedSession {
             hit_key: "hit-2".to_string(),
@@ -3014,11 +3008,10 @@ mod tests {
             session_id: "sess-2".to_string(),
             ..record.clone()
         };
-        assert!(
-            repo.record_moderation_banned_session(second)
-                .await
-                .expect("record second banned session")
-        );
+        assert!(repo
+            .record_moderation_banned_session(second)
+            .await
+            .expect("record second banned session"));
 
         let banned = repo
             .list_moderation_banned_sessions(
@@ -3041,12 +3034,10 @@ mod tests {
             .await
             .expect("reload confirmed bans");
         assert_eq!(snapshot.banned_sessions.len(), 2);
-        assert!(
-            snapshot
-                .banned_sessions
-                .iter()
-                .all(|ban| ban.review_confirmed)
-        );
+        assert!(snapshot
+            .banned_sessions
+            .iter()
+            .all(|ban| ban.review_confirmed));
 
         let hit_search = repo
             .list_moderation_banned_sessions(
@@ -3137,11 +3128,10 @@ mod tests {
             banned_at_ms: now + 2,
             ..record.clone()
         };
-        assert!(
-            repo.record_moderation_banned_session(followup_same_session)
-                .await
-                .expect("record follow-up hit for same session")
-        );
+        assert!(repo
+            .record_moderation_banned_session(followup_same_session)
+            .await
+            .expect("record follow-up hit for same session"));
 
         // Runtime snapshot mirrors the in-memory gate contract exactly.
         let snapshot = repo
@@ -3180,11 +3170,10 @@ mod tests {
             banned_at_ms: now + 3,
             ..record.clone()
         };
-        assert!(
-            repo.record_moderation_banned_session(retired_keyword_hit.clone())
-                .await
-                .expect("record hit for keyword retirement")
-        );
+        assert!(repo
+            .record_moderation_banned_session(retired_keyword_hit.clone())
+            .await
+            .expect("record hit for keyword retirement"));
         let reviewed_keyword_hit = NewModerationBannedSession {
             hit_key: "hit-reviewed-keyword".to_string(),
             session_key: "codex:key-1:sess-reviewed-keyword".to_string(),
@@ -3193,11 +3182,10 @@ mod tests {
             banned_at_ms: now + 4,
             ..retired_keyword_hit
         };
-        assert!(
-            repo.record_moderation_banned_session(reviewed_keyword_hit)
-                .await
-                .expect("record reviewed hit for keyword retirement")
-        );
+        assert!(repo
+            .record_moderation_banned_session(reviewed_keyword_hit)
+            .await
+            .expect("record reviewed hit for keyword retirement"));
         let reviewed_before_delete = repo
             .list_moderation_banned_sessions(
                 AdminPageRequest {
@@ -3236,11 +3224,10 @@ mod tests {
             banned_at_ms: now + 6,
             ..record.clone()
         };
-        assert!(
-            repo.record_moderation_banned_session(upstream_policy_hit)
-                .await
-                .expect("record upstream policy hit")
-        );
+        assert!(repo
+            .record_moderation_banned_session(upstream_policy_hit)
+            .await
+            .expect("record upstream policy hit"));
         assert_eq!(
             repo.delete_moderation_keyword(free_id)
                 .await
@@ -3974,7 +3961,7 @@ mod tests {
                 .iter()
                 .map(|account| account.name.as_str())
                 .collect::<Vec<_>>(),
-            ["codex-old", "codex-new"]
+            ["codex-old", "codex-mid"]
         );
         assert_eq!(primary_sorted.accounts[0].plan_type.as_deref(), Some("Plus"));
         assert_eq!(primary_sorted.accounts[0].primary_remaining_percent, Some(20.0));

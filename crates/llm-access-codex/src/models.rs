@@ -17,7 +17,7 @@ use crate::{
 const GATEWAY_MODELS_OWNER: &str = "static-flow";
 const DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT: u64 = 95;
 // Pinned from openai/codex main at
-// ac192cd7937b0d73edc6dffe009940ae53782dd4.
+// 818f1cca8ccf8899f0f4d59336baebaccf358eed.
 // Excludes unpublished daybreak models; Astra is listed for gateway discovery.
 const BUNDLED_CODEX_MODELS_JSON: &str = include_str!("../codex_models.json");
 static DEFAULT_PUBLIC_MODEL_CATALOG: LazyLock<Result<Value, String>> = LazyLock::new(|| {
@@ -38,6 +38,8 @@ pub struct CodexModelTransportProfile {
     pub minimal_client_version: String,
     /// Whether the model requires the Responses Lite wire contract.
     pub use_responses_lite: bool,
+    /// Whether original-resolution image inputs are accepted.
+    pub supports_image_detail_original: bool,
     /// Whether the model advertises support for multiple top-level tool calls.
     /// This is capability metadata; the request's `parallel_tool_calls` value
     /// remains the caller's per-turn choice outside Responses Lite.
@@ -120,6 +122,10 @@ fn parse_bundled_transport_profiles() -> Result<HashMap<String, CodexModelTransp
                 .to_string(),
             use_responses_lite: model
                 .get("use_responses_lite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            supports_image_detail_original: model
+                .get("supports_image_detail_original")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             supports_parallel_tool_calls: model
@@ -714,7 +720,8 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert!(slugs.contains(&"gpt-5.5"));
-        assert!(slugs.contains(&"gpt-5.2"));
+        assert!(!slugs.contains(&"gpt-5.2"));
+        assert!(!slugs.contains(&"gpt-5.4-mini"));
         assert!(slugs.contains(&"gpt-5.6-sol"));
         assert!(slugs.contains(&"gpt-5.6-terra"));
         assert!(slugs.contains(&"gpt-5.6-luna"));

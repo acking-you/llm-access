@@ -419,7 +419,13 @@ fn codex_code_is_context_window(code: &str) -> bool {
 fn codex_code_is_quota(code: &str) -> bool {
     matches!(
         normalized_code(code).as_str(),
-        "insufficient_quota" | "quota_exceeded" | "usage_limit_exceeded"
+        "insufficient_quota"
+            | "quota_exceeded"
+            | "usage_limit_exceeded"
+            | "credit_balance_exhausted"
+            | "organization_spend_limit_exceeded"
+            | "project_spend_limit_exceeded"
+            | "organization_usage_limit_exceeded"
     )
 }
 
@@ -495,7 +501,7 @@ fn codex_type_is_invalid_request(error_type: &str) -> bool {
 }
 
 fn codex_type_is_quota(error_type: &str) -> bool {
-    normalized_code(error_type) == "usage_limit_reached"
+    matches!(normalized_code(error_type).as_str(), "usage_limit_reached" | "insufficient_quota")
 }
 
 fn codex_type_is_usage_not_included(error_type: &str) -> bool {

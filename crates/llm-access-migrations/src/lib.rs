@@ -461,6 +461,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "global_request_rpm_limit",
         sql: include_str!("../migrations/postgres/0087_global_request_rpm_limit.sql"),
     },
+    SqlMigration {
+        version: 88,
+        name: "codex_client_version_0154",
+        sql: include_str!("../migrations/postgres/0088_codex_client_version_0154.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

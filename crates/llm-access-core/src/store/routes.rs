@@ -215,6 +215,38 @@ fn json_string_any(value: &Value, fields: &[&str]) -> Option<String> {
         .map(ToString::to_string)
 }
 
+/// Read subscription validity from a persisted Codex auth bundle.
+pub fn codex_auth_subscription(auth_json: &str) -> Option<super::CodexSubscription> {
+    let value: Value = serde_json::from_str(auth_json).ok()?;
+    let token = json_string_any(&value, &["id_token", "idToken"]).or_else(|| {
+        value
+            .get("tokens")
+            .and_then(|tokens| json_string_any(tokens, &["id_token", "idToken"]))
+    })?;
+    codex_id_token_subscription(&token)
+}
+
+/// Decode upstream subscription claims without treating the JWT expiry as a
+/// subscription renewal date. Decoding provides display metadata only.
+pub fn codex_id_token_subscription(token: &str) -> Option<super::CodexSubscription> {
+    let payload = jwt_payload_json(token)?;
+    let claims = jwt_auth_claims(&payload)?;
+    let timestamp = |name| {
+        chrono::DateTime::parse_from_rfc3339(claims.get(name)?.as_str()?)
+            .ok()
+            .map(|value| value.timestamp_millis())
+    };
+    let subscription = super::CodexSubscription {
+        active_start: timestamp("chatgpt_subscription_active_start"),
+        active_until: timestamp("chatgpt_subscription_active_until"),
+        last_checked_at: timestamp("chatgpt_subscription_last_checked"),
+    };
+    (subscription.active_start.is_some()
+        || subscription.active_until.is_some()
+        || subscription.last_checked_at.is_some())
+    .then_some(subscription)
+}
+
 fn codex_token_principal_id(token: &str) -> Option<String> {
     let value = jwt_payload_json(token)?;
     json_string_any(&value, &["sub"]).or_else(|| {
@@ -792,6 +824,36 @@ mod tests {
         let encoded = URL_SAFE_NO_PAD
             .encode(serde_json::to_vec(&payload).expect("serialize test jwt payload"));
         format!("header.{encoded}.sig")
+    }
+
+    #[test]
+    fn subscription_snapshot_decodes_entitlement_dates_independently_of_token_expiry() {
+        let token = test_jwt(json!({
+            "exp": 1900000000,
+            "https://api.openai.com/auth": {
+                "chatgpt_subscription_active_start": "2026-09-01T08:00:00+08:00",
+                "chatgpt_subscription_active_until": "2026-10-01T00:00:00Z",
+                "chatgpt_subscription_last_checked": "2026-09-11T00:00:00.123Z"
+            }
+        }));
+        let expected = super::super::CodexSubscription {
+            active_start: Some(1788220800000),
+            active_until: Some(1790812800000),
+            last_checked_at: Some(1789084800123),
+        };
+        for auth in [json!({"tokens":{"id_token":token}}), json!({"idToken":token})] {
+            assert_eq!(codex_auth_subscription(&auth.to_string()), Some(expected.clone()));
+        }
+        assert_eq!(codex_id_token_subscription(&test_jwt(json!({"exp":1900000000}))), None);
+        assert_eq!(
+            codex_id_token_subscription(&test_jwt(json!({
+                "https://api.openai.com/auth": {
+                    "chatgpt_subscription_active_until":"invalid", "chatgpt_subscription_active_start":null
+                }
+            }))),
+            None
+        );
+        assert_eq!(codex_id_token_subscription("invalid"), None);
     }
 
     #[test]
