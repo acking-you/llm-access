@@ -1,5 +1,6 @@
-import type { IncomingHttpHeaders, ServerResponse } from "node:http";
-import { gzipSync } from "node:zlib";
+import type { IncomingHttpHeaders } from "node:http";
+import { pipeline } from "node:stream";
+import { createGzip } from "node:zlib";
 import { defineConfig, type ProxyOptions } from "vite";
 import react from "@vitejs/plugin-react";
 
@@ -21,26 +22,6 @@ const HOP_BY_HOP_HEADERS = new Set([
   "transfer-encoding",
   "upgrade",
 ]);
-
-function writeBufferedResponse(
-  response: ServerResponse,
-  statusCode: number,
-  headers: IncomingHttpHeaders,
-  body: Buffer,
-) {
-  response.statusCode = statusCode;
-  for (const [name, value] of Object.entries(headers)) {
-    if (
-      value !== undefined &&
-      name !== "content-length" &&
-      !HOP_BY_HOP_HEADERS.has(name.toLowerCase())
-    ) {
-      response.setHeader(name, value);
-    }
-  }
-  response.setHeader("content-length", String(body.byteLength));
-  response.end(body);
-}
 
 function acceptsGzip(headers: IncomingHttpHeaders): boolean {
   const header = headers["accept-encoding"];
@@ -68,43 +49,10 @@ function addVaryAcceptEncoding(value: string | string[] | undefined): string {
   return names.join(", ");
 }
 
-function compressJsonResponse(
-  requestHeaders: IncomingHttpHeaders,
-  responseHeaders: IncomingHttpHeaders,
-  body: Buffer,
-): { headers: IncomingHttpHeaders; body: Buffer } {
-  const contentTypeHeader = responseHeaders["content-type"];
-  const contentType = Array.isArray(contentTypeHeader)
-    ? contentTypeHeader.join(",")
-    : contentTypeHeader ?? "";
-  const isJson = contentType.includes("application/json");
-  if (
-    body.byteLength < MIN_GZIP_BYTES ||
-    responseHeaders["content-encoding"] !== undefined ||
-    !isJson ||
-    !acceptsGzip(requestHeaders)
-  ) {
-    return { headers: responseHeaders, body };
-  }
-
-  const headers = { ...responseHeaders };
-  headers["content-encoding"] = "gzip";
-  headers.vary = addVaryAcceptEncoding(headers.vary);
-  delete headers.etag;
-  delete headers["content-md5"];
-  delete headers.digest;
-  try {
-    return { headers, body: gzipSync(body, { level: 6 }) };
-  } catch {
-    return { headers: responseHeaders, body };
-  }
-}
-
-// Full-chain proxy checks wait up to 120s in llm-access; keep the preview
-// proxy above that plus gzip/buffering overhead.
+// Full-chain proxy checks wait up to 120s in llm-access.
 const ADMIN_PROXY_TIMEOUT_MS = 180_000;
 
-function bufferedProxy(target: string): ProxyOptions {
+function streamingProxy(target: string): ProxyOptions {
   return {
     target,
     timeout: ADMIN_PROXY_TIMEOUT_MS,
@@ -112,51 +60,48 @@ function bufferedProxy(target: string): ProxyOptions {
     selfHandleResponse: true,
     configure(proxy) {
       proxy.on("proxyRes", (proxyResponse, request, response) => {
-        const chunks: Buffer[] = [];
-        let settled = false;
-
-        const fail = () => {
-          if (settled) return;
-          settled = true;
-          const body = Buffer.from(
-            JSON.stringify({ error: "upstream proxy response interrupted" }),
-          );
-          writeBufferedResponse(
-            response,
-            502,
-            { "content-type": "application/json; charset=utf-8" },
-            body,
-          );
+        const headers = { ...proxyResponse.headers };
+        const contentType = String(headers["content-type"] ?? "");
+        const contentLength = Number(headers["content-length"]);
+        const status = proxyResponse.statusCode ?? 502;
+        const hasBody = request.method !== "HEAD" && status !== 204 && status !== 304;
+        const canCompress = hasBody && contentType.includes("application/json") &&
+          headers["content-encoding"] === undefined &&
+          (!Number.isFinite(contentLength) || contentLength >= MIN_GZIP_BYTES);
+        const gzip = canCompress && acceptsGzip(request.headers);
+        if (canCompress) headers.vary = addVaryAcceptEncoding(headers.vary);
+        if (gzip) {
+          headers["content-encoding"] = "gzip";
+          delete headers["content-length"];
+          delete headers.etag;
+          delete headers["content-md5"];
+          delete headers.digest;
+        }
+        response.statusCode = status;
+        for (const [name, value] of Object.entries(headers)) {
+          if (value !== undefined && !HOP_BY_HOP_HEADERS.has(name.toLowerCase())) {
+            response.setHeader(name, value);
+          }
+        }
+        // pipeline propagates backpressure and destroys the upstream when the
+        // browser disconnects. Compression uses zlib workers, not the event loop.
+        const complete = (error: NodeJS.ErrnoException | null) => {
+          if (error && !response.destroyed) response.destroy(error);
         };
-
-        proxyResponse.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
-        proxyResponse.on("end", () => {
-          if (settled) return;
-          settled = true;
-          const body = Buffer.concat(chunks);
-          const compressed = compressJsonResponse(
-            request.headers,
-            proxyResponse.headers,
-            body,
-          );
-          writeBufferedResponse(
-            response,
-            proxyResponse.statusCode ?? 502,
-            compressed.headers,
-            compressed.body,
-          );
-        });
-        proxyResponse.on("aborted", fail);
-        proxyResponse.on("error", fail);
+        if (gzip) {
+          pipeline(proxyResponse, createGzip({ level: 6 }), response, complete);
+        } else {
+          pipeline(proxyResponse, response, complete);
+        }
       });
     },
   };
 }
 
 const proxy = {
-  "/api/ai-review": bufferedProxy(aiReviewTarget),
-  "/admin/cursor-gateway": bufferedProxy(cursorAdminTarget),
-  "/admin": bufferedProxy(llmAccessAdminTarget),
+  "/api/ai-review": streamingProxy(aiReviewTarget),
+  "/admin/cursor-gateway": streamingProxy(cursorAdminTarget),
+  "/admin": streamingProxy(llmAccessAdminTarget),
   "/healthz": llmAccessTarget,
   "/version": llmAccessTarget,
 };

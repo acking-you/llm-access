@@ -14,7 +14,7 @@ pub(crate) async fn list_llm_gateway_usage_events(
         Ok(permit) => permit,
         Err(response) => return response.into_response(),
     };
-    proxy_usage_list_query(&state, &uri).await
+    hold_usage_query_permit(proxy_usage_list_query(&state, &uri).await, _permit)
 }
 
 pub(crate) async fn get_llm_gateway_usage_filter_options(
@@ -29,7 +29,7 @@ pub(crate) async fn get_llm_gateway_usage_filter_options(
         Ok(permit) => permit,
         Err(response) => return response.into_response(),
     };
-    proxy_usage_query(&state, &uri).await
+    hold_usage_query_permit(proxy_usage_query(&state, &uri).await, _permit)
 }
 
 pub(crate) async fn get_llm_gateway_usage_metrics(
@@ -44,7 +44,7 @@ pub(crate) async fn get_llm_gateway_usage_metrics(
         Ok(permit) => permit,
         Err(response) => return response.into_response(),
     };
-    proxy_usage_query(&state, &uri).await
+    hold_usage_query_permit(proxy_usage_query(&state, &uri).await, _permit)
 }
 
 pub(crate) async fn get_llm_gateway_proxy_traffic(
@@ -59,7 +59,7 @@ pub(crate) async fn get_llm_gateway_proxy_traffic(
         Ok(permit) => permit,
         Err(response) => return response.into_response(),
     };
-    proxy_usage_query(&state, &uri).await
+    hold_usage_query_permit(proxy_usage_query(&state, &uri).await, _permit)
 }
 
 pub(crate) async fn get_llm_gateway_usage_event(
@@ -76,7 +76,7 @@ pub(crate) async fn get_llm_gateway_usage_event(
         Ok(permit) => permit,
         Err(response) => return response.into_response(),
     };
-    proxy_usage_query(&state, &uri).await
+    hold_usage_query_permit(proxy_usage_query(&state, &uri).await, _permit)
 }
 
 pub(crate) async fn get_usage_journal_status(
@@ -258,7 +258,7 @@ pub(crate) async fn list_admin_kiro_usage_events(
         Ok(permit) => permit,
         Err(response) => return response.into_response(),
     };
-    proxy_usage_list_query(&state, &uri).await
+    hold_usage_query_permit(proxy_usage_list_query(&state, &uri).await, _permit)
 }
 
 pub(crate) async fn get_admin_kiro_usage_event(
@@ -275,9 +275,19 @@ pub(crate) async fn get_admin_kiro_usage_event(
         Ok(permit) => permit,
         Err(response) => return response.into_response(),
     };
-    proxy_usage_query(&state, &uri).await
+    hold_usage_query_permit(proxy_usage_query(&state, &uri).await, _permit)
 }
 
+
+fn hold_usage_query_permit(response: Response, permit: OwnedSemaphorePermit) -> Response {
+    use futures_util::StreamExt;
+    let (parts, body) = response.into_parts();
+    let stream = futures_util::stream::unfold(
+        (body.into_data_stream(), permit),
+        |(mut body, permit)| async move { body.next().await.map(|chunk| (chunk, (body, permit))) },
+    );
+    Response::from_parts(parts, Body::from_stream(stream))
+}
 
 pub(crate) async fn acquire_admin_usage_query_permit(
     state: &HttpState,
@@ -725,6 +735,14 @@ pub(crate) async fn proxy_usage_query_with_activity(
                 .into_response();
         },
     };
+    usage_worker_response(response, activity, &url).await
+}
+
+async fn usage_worker_response(
+    response: reqwest::Response,
+    activity: Option<RequestActivitySnapshot>,
+    url: &str,
+) -> Response {
     let status = StatusCode::from_u16(response.status().as_u16())
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let content_type = response
@@ -732,18 +750,23 @@ pub(crate) async fn proxy_usage_query_with_activity(
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let bytes = match response.bytes().await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::warn!(url = %url, "failed to read usage worker response: {err:#}");
-            return internal_error("Failed to read usage worker response").into_response();
-        },
-    };
     let body = match activity.filter(|_| status.is_success()) {
-        Some(activity) => overlay_usage_activity_response_body(bytes.as_ref(), activity)
-            .map(Body::from)
-            .unwrap_or_else(|| Body::from(bytes)),
-        None => Body::from(bytes),
+        Some(activity) => {
+            let bytes = match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    tracing::warn!(url = %url, "failed to read usage worker response: {err:#}");
+                    return internal_error("Failed to read usage worker response").into_response();
+                },
+            };
+            overlay_usage_activity_response_body(bytes.as_ref(), activity)
+                .map(Body::from)
+                .unwrap_or_else(|| Body::from(bytes))
+        },
+        // Detail payloads can contain complete multi-megabyte requests. Let
+        // downstream backpressure drive the worker stream instead of retaining
+        // a second full copy in the API proxy.
+        None => Body::from_stream(response.bytes_stream()),
     };
     let mut builder = Response::builder().status(status);
     if let Some(content_type) = content_type {
@@ -850,4 +873,57 @@ pub(crate) async fn fetch_usage_worker_proxy_traffic_snapshot(
         status: StatusCode::BAD_GATEWAY,
         message: format!("Failed to parse usage worker proxy traffic response: {err}"),
     })
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use futures_util::{stream, StreamExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn usage_detail_streams_before_completion_and_keeps_query_permit() {
+        let (finish, wait) = tokio::sync::oneshot::channel::<()>();
+        let stream = stream::once(async { Ok::<_, std::io::Error>("first") }).chain(stream::once(
+            async move {
+                wait.await.expect("release remainder");
+                Ok("last")
+            },
+        ));
+        let upstream: reqwest::Response = axum::http::Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(reqwest::Body::wrap_stream(stream))
+            .expect("upstream response")
+            .into();
+        let response = tokio::time::timeout(
+            Duration::from_millis(100),
+            usage_worker_response(upstream, None, "test usage worker"),
+        )
+        .await
+        .expect("proxy must not wait for the complete detail");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let gate = std::sync::Arc::new(Semaphore::new(1));
+        let permit = gate.clone().acquire_owned().await.expect("query permit");
+        let mut body = hold_usage_query_permit(response, permit)
+            .into_body()
+            .into_data_stream();
+        assert_eq!(body.next().await.expect("first chunk").expect("body"), "first");
+        assert_eq!(gate.available_permits(), 0);
+        finish.send(()).expect("release remainder");
+        assert_eq!(body.next().await.expect("last chunk").expect("body"), "last");
+        assert!(body.next().await.is_none());
+        assert_eq!(gate.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn disconnected_usage_detail_releases_query_permit() {
+        let gate = std::sync::Arc::new(Semaphore::new(1));
+        let permit = gate.clone().acquire_owned().await.expect("query permit");
+        let response = hold_usage_query_permit(Body::empty().into_response(), permit);
+        assert_eq!(gate.available_permits(), 0);
+        drop(response);
+        assert_eq!(gate.available_permits(), 1);
+    }
 }

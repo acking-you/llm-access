@@ -242,24 +242,35 @@ pub async fn dispatch_codex_proxy(
         let body = body.clone();
         let client_version = runtime_config.client_version.clone();
         let responses_lite_enabled = key.codex_responses_lite_enabled;
+        let check_usage_allowance = runtime_config.usage_pre_subtraction_enabled
+            && runtime_config.usage_pre_subtraction_tokens > 0;
         super::cpu::run(move || {
             prepare_gateway_request_from_bytes_with_policy(
                 &path,
                 &query,
                 method,
                 &headers,
-                body,
+                body.clone(),
                 max_request_body_bytes,
                 CodexRequestPolicy {
                     client_version: &client_version,
                     responses_lite_enabled,
                 },
             )
+            .map(|prepared| {
+                let usage_allowance_eligible = check_usage_allowance
+                    && is_codex_usage_pre_subtraction_candidate(
+                        &path,
+                        &body,
+                        prepared.model.as_deref(),
+                    );
+                (prepared, usage_allowance_eligible)
+            })
         })
         .await
         .and_then(std::convert::identity)
     };
-    let mut prepared = match preparation {
+    let (mut prepared, usage_allowance_eligible) = match preparation {
         Ok(prepared) => prepared,
         Err(err) => {
             if usage_meta.client_request_body_json.is_none() {
@@ -299,10 +310,7 @@ pub async fn dispatch_codex_proxy(
         },
     };
     usage_meta.mark_pre_handler_done(clamp_duration_ms(parse_started.elapsed()));
-    if runtime_config.usage_pre_subtraction_enabled
-        && is_codex_usage_pre_subtraction_candidate(&gateway_path, &body, prepared.model.as_deref())
-        && runtime_config.usage_pre_subtraction_tokens > 0
-    {
+    if usage_allowance_eligible {
         merge_routing_diagnostics_json(
             &mut usage_meta,
             &json!({
