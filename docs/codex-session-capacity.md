@@ -1,5 +1,8 @@
 # Codex account session capacity
 
+For identity mapping, routing precedence, diagrams, and diagnostic examples,
+see [Codex 会话身份映射与账号路由](codex-identity-routing.md).
+
 Configure each account in **Codex accounts → account settings → 会话容量**.
 The default is **five root sessions per 600 seconds**, with bounded subagent
 mounting enabled. Set `max_root_sessions: 0` to explicitly disable admission.

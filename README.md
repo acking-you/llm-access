@@ -66,6 +66,10 @@ can be replayed in subsequent requests.
 
 ## Codex alignment and Astra pricing
 
+See [Codex 会话身份映射与账号路由](docs/codex-identity-routing.md) for the
+source-backed design, seven diagrams, routing calculations, and troubleshooting.
+A [standalone HTML edition](docs/codex-identity-routing.html) includes rendered diagrams.
+
 The bundled catalog tracks `openai/codex` commit
 `818f1cca8ccf8899f0f4d59336baebaccf358eed` on upstream main (released CLI
 identity `0.154.0`). This includes mainline changes newer than that release.
