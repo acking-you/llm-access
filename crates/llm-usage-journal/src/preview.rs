@@ -2,7 +2,7 @@
 
 use std::{
     fs::File,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -25,13 +25,13 @@ pub struct JournalPreviewReport {
     pub file_sequence: u64,
     /// Bytes successfully scanned, including validated block payloads.
     pub bytes_scanned: u64,
-    /// Number of complete blocks decoded.
+    /// Number of complete blocks validated.
     pub complete_blocks: u64,
     /// True when the file ended with a partial trailing record.
     pub truncated_tail: bool,
     /// Most recent events retained by the preview limit.
     pub events: Vec<JournalUsageEventV1>,
-    /// Total decoded events across complete blocks.
+    /// Total events recorded by validated complete block headers.
     pub total_events: usize,
 }
 
@@ -73,7 +73,8 @@ impl JournalPreviewReader {
         let mut bytes_scanned = 8_u64;
         let mut complete_blocks = 0_u64;
         let mut truncated_tail = false;
-        let mut all_events = Vec::new();
+        let mut blocks = Vec::new();
+        let mut total_events = 0usize;
 
         loop {
             match read_record_tag_preview(&mut file)? {
@@ -94,6 +95,7 @@ impl JournalPreviewReader {
                         .saturating_add(header_bytes.len() as u64);
                     let block_header: BlockHeaderV1 = postcard::from_bytes(&header_bytes)
                         .context("failed to decode preview block header")?;
+                    let payload_position = file.stream_position()?;
                     let Some(compressed) =
                         read_exact_bytes_preview(&mut file, block_header.compressed_len as usize)?
                     else {
@@ -109,18 +111,12 @@ impl JournalPreviewReader {
                             actual_crc
                         ));
                     }
-                    let decoded = zstd::stream::decode_all(std::io::Cursor::new(&compressed))
-                        .context("failed to decode preview block payload")?;
-                    if decoded.len() != block_header.uncompressed_len as usize {
-                        return Err(anyhow!(
-                            "usage journal preview block length mismatch: expected {}, got {}",
-                            block_header.uncompressed_len,
-                            decoded.len()
-                        ));
-                    }
-                    let batch: JournalUsageBatchV1 = decode_journal_usage_batch(&decoded)?;
                     complete_blocks = complete_blocks.saturating_add(1);
-                    all_events.extend(batch.events);
+                    let event_start = total_events;
+                    total_events = total_events
+                        .checked_add(block_header.event_count as usize)
+                        .ok_or_else(|| anyhow!("usage journal preview event count overflow"))?;
+                    blocks.push((payload_position, event_start, block_header));
                 },
                 PreviewTag::Tag(tag) => {
                     return Err(anyhow!(
@@ -131,10 +127,42 @@ impl JournalPreviewReader {
             }
         }
 
-        let total_events = all_events.len();
         let end = total_events.saturating_sub(offset);
         let start = end.saturating_sub(event_limit);
-        let events = if start >= end { Vec::new() } else { all_events.drain(start..end).collect() };
+        let mut events = Vec::new();
+        // Scan compressed blocks for integrity/counts first, then decode only
+        // blocks overlapping the requested page. A small compressed journal
+        // can contain gigabytes of repeated full request bodies.
+        for (position, event_start, block_header) in blocks {
+            let event_end = event_start + block_header.event_count as usize;
+            if start >= end || event_end <= start || event_start >= end {
+                continue;
+            }
+            file.seek(SeekFrom::Start(position))?;
+            let compressed =
+                read_exact_bytes_preview(&mut file, usize::try_from(block_header.compressed_len)?)?
+                    .ok_or_else(|| anyhow!("validated preview block disappeared"))?;
+            let decoded = zstd::stream::decode_all(std::io::Cursor::new(&compressed))
+                .context("failed to decode preview block payload")?;
+            if decoded.len() as u64 != block_header.uncompressed_len {
+                return Err(anyhow!(
+                    "usage journal preview block length mismatch: expected {}, got {}",
+                    block_header.uncompressed_len,
+                    decoded.len()
+                ));
+            }
+            let batch: JournalUsageBatchV1 = decode_journal_usage_batch(&decoded)?;
+            if batch.events.len() != block_header.event_count as usize {
+                return Err(anyhow!("usage journal preview block event count mismatch"));
+            }
+            events.extend(
+                batch
+                    .events
+                    .into_iter()
+                    .skip(start.saturating_sub(event_start))
+                    .take(end.min(event_end) - start.max(event_start)),
+            );
+        }
 
         Ok(JournalPreviewReport {
             path: self.path.clone(),
@@ -345,5 +373,41 @@ mod tests {
         assert_eq!(preview.events.len(), 2);
         assert_eq!(preview.events[0].event_id, "evt-2");
         assert_eq!(preview.events[1].event_id, "evt-3");
+    }
+
+    #[test]
+    fn preview_reader_pages_across_blocks_and_handles_empty_ranges() {
+        let root = tempdir().expect("tempdir");
+        let mut writer =
+            JournalWriter::open(JournalConfig::new(root.path().to_path_buf())).expect("writer");
+        for block in 0..8 {
+            writer
+                .append_events(&[
+                    sample_event(&format!("evt-{}", block * 2), block * 2),
+                    sample_event(&format!("evt-{}", block * 2 + 1), block * 2 + 1),
+                ])
+                .expect("append block");
+            writer.flush().expect("flush block");
+        }
+        let reader = super::JournalPreviewReader::open(writer.active_path()).expect("reader");
+        for (limit, offset, expected) in [
+            (3, 1, vec!["evt-12", "evt-13", "evt-14"]),
+            (2, 13, vec!["evt-1", "evt-2"]),
+            (50, 15, vec!["evt-0"]),
+            (0, 0, vec![]),
+            (50, usize::MAX, vec![]),
+        ] {
+            let report = reader.read_recent_events_page(limit, offset).expect("page");
+            assert_eq!(report.total_events, 16);
+            assert_eq!(report.complete_blocks, 8);
+            assert_eq!(
+                report
+                    .events
+                    .iter()
+                    .map(|event| event.event_id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 }

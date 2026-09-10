@@ -592,6 +592,55 @@ impl JournalUsageEventV1 {
         }
     }
 
+    /// Move a runtime event into the wire shape without copying large payloads.
+    pub fn from_owned_usage_event(event: UsageEvent) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION_V1,
+            event_id: event.event_id,
+            created_at_ms: event.created_at_ms,
+            provider_type: event.provider_type,
+            protocol_family: event.protocol_family,
+            key_id: event.key_id,
+            key_name: event.key_name,
+            account_name: event.account_name,
+            account_group_id_at_event: event.account_group_id_at_event,
+            route_strategy_at_event: event.route_strategy_at_event,
+            request_method: event.request_method,
+            request_url: event.request_url,
+            endpoint: event.endpoint,
+            model: event.model,
+            mapped_model: event.mapped_model,
+            status_code: event.status_code,
+            request_body_bytes: event.request_body_bytes,
+            quota_failover_count: event.quota_failover_count,
+            retry: event.retry,
+            routing_diagnostics_json: event.routing_diagnostics_json,
+            input_uncached_tokens: event.input_uncached_tokens,
+            input_cached_tokens: event.input_cached_tokens,
+            output_tokens: event.output_tokens,
+            billable_tokens: event.billable_tokens,
+            credit_usage: event.credit_usage,
+            usage_missing: event.usage_missing,
+            credit_usage_missing: event.credit_usage_missing,
+            client_ip: event.client_ip,
+            ip_region: event.ip_region,
+            request_headers_json: event.request_headers_json,
+            last_message_content: event.last_message_content,
+            client_request_body_json: event.client_request_body_json,
+            upstream_request_body_json: event.upstream_request_body_json,
+            full_request_json: event.full_request_json,
+            error_message: event.error_message,
+            error_class: event.error_class,
+            session_blocked: event.session_blocked,
+            response_image_count: event.response_image_count,
+            error_body: event.error_body,
+            response_body: event.response_body,
+            timing: event.timing,
+            stream: event.stream,
+            upstream_request: event.upstream_request,
+        }
+    }
+
     /// Convert the journal wire shape back into a runtime usage event.
     pub fn into_usage_event(self) -> UsageEvent {
         UsageEvent {
@@ -1276,6 +1325,18 @@ mod tests {
         LegacyJournalUsageEventBeforeUpstreamRequestV1, LegacyJournalUsageEventV1,
         LegacyUsageTimingV1, PreviousJournalRollupBatchBlockV1, PreviousJournalRollupBatchV1,
     };
+
+    #[test]
+    fn owned_usage_event_preserves_wire_bytes_and_payload_allocation() {
+        let mut event = test_usage_event("evt-wire-owned");
+        event.response_body = Some("response data".repeat(1024));
+        let expected = postcard::to_allocvec(&JournalUsageEventV1::from_usage_event(&event))
+            .expect("serialize borrowed event");
+        let payload_ptr = event.response_body.as_ref().expect("response").as_ptr();
+        let journal = JournalUsageEventV1::from_owned_usage_event(event);
+        assert_eq!(journal.response_body.as_ref().expect("response").as_ptr(), payload_ptr);
+        assert_eq!(postcard::to_allocvec(&journal).expect("serialize owned event"), expected);
+    }
 
     #[test]
     fn usage_event_converts_to_versioned_journal_event() {

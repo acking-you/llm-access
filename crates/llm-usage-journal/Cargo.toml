@@ -12,7 +12,7 @@ anyhow = { workspace = true }
 crc32c = "0.6"
 fs2 = "0.4.3"
 llm-access-core = { path = "../llm-access-core" }
-postcard = { version = "1.1", features = ["alloc"] }
+postcard = { version = "1.1", features = ["use-std"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -90,7 +90,7 @@ pub(crate) async fn get_usage_journal_status(
         Ok(config) => config,
         Err(_) => return internal_error("Failed to load llm gateway config").into_response(),
     };
-    let mut journal = match producer_journal_status(&state) {
+    let mut journal = match producer_journal_status(&state).await {
         Ok(status) => status,
         Err(err) => {
             tracing::warn!("failed to load usage journal producer status: {err:#}");
@@ -107,7 +107,7 @@ pub(crate) async fn get_usage_journal_status(
     }
     let activity = state.request_activity.snapshot(None);
     let now = now_ms();
-    let files = match journal_file_lists(&state) {
+    let files = match journal_file_lists(&state).await {
         Ok(files) => files,
         Err(err) => {
             tracing::warn!("failed to load usage journal file lists: {err:#}");
@@ -181,7 +181,7 @@ pub(crate) async fn get_usage_journal_preview(
         Ok(config) => config,
         Err(_) => return internal_error("Failed to load llm gateway config").into_response(),
     };
-    let mut journal = match producer_journal_status(&state) {
+    let mut journal = match producer_journal_status(&state).await {
         Ok(status) => status,
         Err(err) => {
             tracing::warn!("failed to load usage journal producer status: {err:#}");
@@ -196,7 +196,7 @@ pub(crate) async fn get_usage_journal_preview(
             .map(|path| path.display().to_string())
             .unwrap_or_default();
     }
-    let files = match journal_file_lists(&state) {
+    let files = match journal_file_lists(&state).await {
         Ok(files) => files,
         Err(err) => {
             tracing::warn!("failed to load usage journal file lists: {err:#}");
@@ -207,10 +207,17 @@ pub(crate) async fn get_usage_journal_preview(
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0);
     let preview = if let Some(file) = producer_current_file.as_ref() {
-        match JournalPreviewReader::open(FsPath::new(&file.path))
-            .and_then(|reader| reader.read_recent_events_page(limit, offset))
-        {
-            Ok(report) => Some(admin_usage_journal_preview_view(report)),
+        let path = file.path.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            JournalPreviewReader::open(FsPath::new(&path))
+                .and_then(|reader| reader.read_recent_events_page(limit, offset))
+                .map(admin_usage_journal_preview_view)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(std::convert::identity);
+        match result {
+            Ok(preview) => Some(preview),
             Err(err) => {
                 tracing::warn!(
                     path = %file.path,
@@ -314,19 +321,25 @@ pub(crate) async fn append_admin_anthropic_probe_usage_event(
     }
 }
 
-pub(crate) fn producer_journal_status(state: &HttpState) -> anyhow::Result<JournalStatusSnapshot> {
+pub(crate) async fn producer_journal_status(
+    state: &HttpState,
+) -> anyhow::Result<JournalStatusSnapshot> {
     #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
     if let Some(sink) = &state.usage_journal_sink {
-        return sink.status_snapshot();
+        let sink = std::sync::Arc::clone(sink);
+        return tokio::task::spawn_blocking(move || sink.status_snapshot()).await?;
     }
-    inspect_journal_dir(state.usage_journal_dir.as_deref())
+    let root = state.usage_journal_dir.clone();
+    tokio::task::spawn_blocking(move || inspect_journal_dir(root.as_deref())).await?
 }
 
-pub(crate) fn journal_file_lists(state: &HttpState) -> anyhow::Result<JournalFileListsSnapshot> {
-    let Some(root) = state.usage_journal_dir.as_deref() else {
+pub(crate) async fn journal_file_lists(
+    state: &HttpState,
+) -> anyhow::Result<JournalFileListsSnapshot> {
+    let Some(root) = state.usage_journal_dir.clone() else {
         return Ok(JournalFileListsSnapshot::default());
     };
-    collect_journal_file_lists(root)
+    tokio::task::spawn_blocking(move || collect_journal_file_lists(&root)).await?
 }
 
 pub(crate) fn inspect_journal_dir(root: Option<&FsPath>) -> anyhow::Result<JournalStatusSnapshot> {
@@ -692,7 +705,8 @@ pub(crate) async fn proxy_usage_query_with_activity(
         .map(|value| value.as_str())
         .unwrap_or(uri.path());
     let url = format!("{base}{path_and_query}");
-    let response = match reqwest::Client::new()
+    let response = match state
+        .admin_usage_http_client
         .get(&url)
         .timeout(USAGE_WORKER_QUERY_TIMEOUT)
         .send()

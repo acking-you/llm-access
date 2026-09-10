@@ -4,26 +4,31 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
         atomic::{AtomicU64, Ordering},
+        Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, anyhow};
+use anyhow::{anyhow, Context};
 use async_trait::async_trait;
 use llm_access_core::{
     store::{AdminRuntimeConfig, UsageEventSink},
     usage::UsageEvent,
 };
 use llm_usage_journal::{
-    JournalConfig, JournalStatusSnapshot, JournalWriter, recover_orphan_active_files, retention,
+    recover_orphan_active_files, retention, JournalConfig, JournalStatusSnapshot, JournalWriter,
 };
 
 /// Writer abstraction used to keep diagnostic write failures non-fatal.
 pub(crate) trait JournalUsageWriter: Send {
     /// Append a batch of usage events.
     fn append_usage_events(&mut self, events: &[UsageEvent]) -> anyhow::Result<()>;
+
+    /// Consume a batch when the caller already owns its diagnostic payloads.
+    fn append_usage_events_owned(&mut self, events: Vec<UsageEvent>) -> anyhow::Result<()> {
+        self.append_usage_events(&events)
+    }
 
     /// Run timer-driven maintenance such as idle rollover.
     fn maintain(&mut self) -> anyhow::Result<()>;
@@ -106,6 +111,23 @@ impl UsageEventSink for JournalUsageEventSink {
         }
         Ok(())
     }
+
+    async fn append_usage_events_owned(&self, events: Vec<UsageEvent>) -> anyhow::Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let count = events.len();
+        let result = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("usage journal writer mutex poisoned"))
+            .and_then(|mut writer| writer.append_usage_events_owned(events));
+        if let Err(err) = result {
+            self.write_failures_total.fetch_add(1, Ordering::Relaxed);
+            tracing::error!(count, "dropped llm access usage journal events: {err:#}");
+        }
+        Ok(())
+    }
 }
 
 struct DiskJournalUsageWriter {
@@ -162,6 +184,18 @@ impl JournalUsageWriter for DiskJournalUsageWriter {
             return Ok(());
         }
         self.writer.append_events(events)?;
+        self.writer.flush()?;
+        if self.should_seal()? {
+            self.seal_current_writer()?;
+        }
+        Ok(())
+    }
+
+    fn append_usage_events_owned(&mut self, events: Vec<UsageEvent>) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.writer.append_events_owned(events)?;
         self.writer.flush()?;
         if self.should_seal()? {
             self.seal_current_writer()?;

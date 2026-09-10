@@ -76,19 +76,26 @@ export function OverviewPage(props: OverviewPageProps) {
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
+    const loadSection = (key: Exclude<keyof Snapshot, "aiReviewHealthy">, request: Promise<JsonObject>) =>
+      request.then((value) => {
+        setSnapshot((current) => ({ ...current, [key]: value }));
+        return value;
+      });
     const results = await Promise.allSettled([
-      gatewayApi.health(),
-      gatewayApi.keys("codex", "?limit=1&offset=0"),
-      gatewayApi.accounts("codex", "?limit=1&offset=0"),
-      gatewayApi.keys("kiro", "?limit=1&offset=0"),
-      gatewayApi.accounts("kiro", "?limit=1&offset=0"),
-      gatewayApi.metrics("all", "all", "1h"),
-      gatewayApi.cacheStats(),
-      gatewayApi.journalStatus(),
-      gatewayApi.dispatchCache(),
+      loadSection("health", gatewayApi.health()),
+      loadSection("codexKeys", gatewayApi.keys("codex", "?limit=1&offset=0")),
+      loadSection("codexAccounts", gatewayApi.accounts("codex", "?limit=1&offset=0")),
+      loadSection("kiroKeys", gatewayApi.keys("kiro", "?limit=1&offset=0")),
+      loadSection("kiroAccounts", gatewayApi.accounts("kiro", "?limit=1&offset=0")),
+      loadSection("metrics", gatewayApi.metrics("all", "all", "1h")),
+      loadSection("cache", gatewayApi.cacheStats()),
+      loadSection("journal", gatewayApi.journalStatus()),
+      loadSection("dispatchCache", gatewayApi.dispatchCache()),
       fetchWithLifecycle("/api/ai-review/health").then(async (response) => {
         if (!response.ok) throw new Error("AI Review unavailable");
-        return (await response.json()) as JsonObject;
+        const health = (await response.json()) as JsonObject;
+        setSnapshot((current) => ({ ...current, aiReviewHealthy: true }));
+        return health;
       }),
     ]);
     const failures = results.filter((result) => result.status === "rejected");
@@ -202,7 +209,7 @@ export function OverviewPage(props: OverviewPageProps) {
       {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
 
       <StatStrip
-        loading={loading}
+        loading={loading && Object.keys(snapshot.metrics).length === 0}
         items={[
           {
             label: "1 小时请求",

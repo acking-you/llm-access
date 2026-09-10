@@ -2,20 +2,20 @@
 
 use std::{
     fs::{self, File},
-    io::{Cursor, Write},
+    io::Write,
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use fs2::FileExt;
 use llm_access_core::usage::UsageEvent;
 
 use crate::{
     config::JournalConfig,
     wire::{
-        BlockHeaderV1, FILE_MAGIC_V1, FORMAT_VERSION_V1, FileFooterV1, FileHeaderV1,
-        JournalUsageBatchV1, JournalUsageEventV1, SCHEMA_VERSION_V1,
+        BlockHeaderV1, FileFooterV1, FileHeaderV1, JournalUsageBatchV1, JournalUsageEventV1,
+        FILE_MAGIC_V1, FORMAT_VERSION_V1, SCHEMA_VERSION_V1,
     },
     writer_state::JournalWriterState,
 };
@@ -130,14 +130,29 @@ impl JournalWriter {
     /// Append usage events to the active file, flushing blocks as thresholds
     /// are reached.
     pub fn append_events(&mut self, events: &[UsageEvent]) -> Result<()> {
+        self.append_journal_events(events.iter().map(JournalUsageEventV1::from_usage_event))
+    }
+
+    /// Append owned events without duplicating their request/response details.
+    pub fn append_events_owned(&mut self, events: Vec<UsageEvent>) -> Result<()> {
+        self.append_journal_events(
+            events
+                .into_iter()
+                .map(JournalUsageEventV1::from_owned_usage_event),
+        )
+    }
+
+    fn append_journal_events(
+        &mut self,
+        events: impl IntoIterator<Item = JournalUsageEventV1>,
+    ) -> Result<()> {
         for event in events {
             if self.pending_events.len() >= self.config.block_max_events.max(1) {
                 self.flush_pending_block()?;
             }
-            let event = JournalUsageEventV1::from_usage_event(event);
             self.pending_uncompressed_bytes = self
                 .pending_uncompressed_bytes
-                .saturating_add(postcard::to_allocvec(&event)?.len());
+                .saturating_add(postcard::experimental::serialized_size(&event)?);
             self.pending_events.push(event);
             if self.pending_uncompressed_bytes >= self.config.block_target_uncompressed_bytes.max(1)
             {
@@ -231,10 +246,16 @@ impl JournalWriter {
             events: std::mem::take(&mut self.pending_events),
         };
         self.pending_uncompressed_bytes = 0;
-        let uncompressed = postcard::to_allocvec(&batch)?;
-        let compressed =
-            zstd::stream::encode_all(Cursor::new(&uncompressed), self.config.zstd_level)
-                .context("failed to zstd-compress usage journal block")?;
+        let uncompressed_len = postcard::experimental::serialized_size(&batch)?;
+        // Serialize straight into the compressor. A single event may contain
+        // hundreds of MiB of request details; do not allocate another full copy.
+        let encoder = zstd::stream::write::Encoder::new(Vec::new(), self.config.zstd_level)
+            .context("failed to create usage journal compressor")?;
+        let encoder = postcard::to_io(&batch, encoder)
+            .context("failed to serialize usage journal block into compressor")?;
+        let compressed = encoder
+            .finish()
+            .context("failed to finish usage journal compression")?;
         let event_count = batch.events.len() as u32;
         let min_created_at_ms = batch
             .events
@@ -253,7 +274,7 @@ impl JournalWriter {
             event_count,
             min_created_at_ms,
             max_created_at_ms,
-            uncompressed_len: uncompressed.len() as u64,
+            uncompressed_len: uncompressed_len as u64,
             compressed_len: compressed.len() as u64,
             crc32c: 0,
         };
@@ -275,7 +296,7 @@ impl JournalWriter {
         );
         self.uncompressed_bytes = self
             .uncompressed_bytes
-            .saturating_add(uncompressed.len() as u64);
+            .saturating_add(uncompressed_len as u64);
         self.compressed_bytes = self
             .compressed_bytes
             .saturating_add(compressed.len() as u64);
@@ -286,9 +307,8 @@ impl JournalWriter {
 pub(crate) fn block_crc32c(header: &BlockHeaderV1, compressed_payload: &[u8]) -> Result<u32> {
     let mut header_without_crc = header.clone();
     header_without_crc.crc32c = 0;
-    let mut bytes = postcard::to_allocvec(&header_without_crc)?;
-    bytes.extend_from_slice(compressed_payload);
-    Ok(crc32c::crc32c(&bytes))
+    let bytes = postcard::to_allocvec(&header_without_crc)?;
+    Ok(crc32c::crc32c_append(crc32c::crc32c(&bytes), compressed_payload))
 }
 
 pub(crate) fn write_record<T: serde::Serialize>(
@@ -352,7 +372,7 @@ mod tests {
 
     use super::JournalWriter;
     use crate::{
-        JournalConfig, RollupJournalReader, RollupJournalWriter, reader::JournalReader, retention,
+        reader::JournalReader, retention, JournalConfig, RollupJournalReader, RollupJournalWriter,
     };
 
     #[test]
@@ -393,13 +413,11 @@ mod tests {
             .append_batches(&[test_rollup_batch("rollup-batch-1")])
             .expect("append rollup batch");
         let sealed = writer.seal_current_file().expect("seal rollup file");
-        assert!(
-            sealed
-                .file_name()
-                .and_then(|name| name.to_str())
-                .expect("sealed file name")
-                .starts_with("rollup-")
-        );
+        assert!(sealed
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("sealed file name")
+            .starts_with("rollup-"));
 
         let reader = RollupJournalReader::open(&sealed).expect("open rollup reader");
         let summary = reader.scan_summary().expect("scan rollup summary");
@@ -451,11 +469,10 @@ mod tests {
         let report = retention::enforce_retention(&config).expect("retention");
 
         assert_eq!(report.deleted_files, 1);
-        assert!(
-            !dir.path()
-                .join("sealed/usage-000000000001.journal")
-                .exists()
-        );
+        assert!(!dir
+            .path()
+            .join("sealed/usage-000000000001.journal")
+            .exists());
         assert!(dir.path().join("active/usage-000000000003.open").exists());
     }
 
