@@ -301,7 +301,7 @@ impl DuckDbUsageRepository {
         }
         let inner = Arc::clone(&self.inner);
         let mut seen = HashSet::new();
-        let deduped = rows
+        let mut deduped = rows
             .into_iter()
             .filter(|row| seen.insert(row.event_id.clone()))
             .collect::<Vec<_>>();
@@ -347,7 +347,7 @@ impl DuckDbUsageRepository {
                     state,
                     connection_config,
                     catalog_backend,
-                    &deduped,
+                    &mut deduped,
                 )
                 .await
             },

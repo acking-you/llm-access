@@ -124,7 +124,7 @@ pub async fn append_usage_events_to_tiered(
     state: &Mutex<TieredDuckDbUsageState>,
     connection_config: &SharedDuckDbUsageConnectionConfig,
     catalog_backend: &Arc<TieredUsageCatalogBackend>,
-    rows: &[UsageEventRow],
+    rows: &mut [UsageEventRow],
 ) -> anyhow::Result<()> {
     // A no-op empty append must not take the write gate, reopen the writer, or
     // flip `active_has_rows` (which could trigger an empty rollover).

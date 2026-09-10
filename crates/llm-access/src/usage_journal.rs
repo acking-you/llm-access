@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -32,21 +32,21 @@ pub(crate) trait JournalUsageWriter: Send {
 
     /// Run timer-driven maintenance such as idle rollover.
     fn maintain(&mut self) -> anyhow::Result<()>;
-
-    /// Build a status snapshot.
-    fn status_snapshot(&self, write_failures_total: u64) -> anyhow::Result<JournalStatusSnapshot>;
 }
 
 /// Usage-event sink that writes compact local journal files.
 pub struct JournalUsageEventSink {
     writer: Mutex<Box<dyn JournalUsageWriter>>,
+    status: Arc<JournalStatusReadState>,
     write_failures_total: AtomicU64,
 }
 
 impl JournalUsageEventSink {
     /// Open a journal sink using the current runtime settings.
     pub fn open(root_dir: PathBuf, runtime_config: &AdminRuntimeConfig) -> anyhow::Result<Self> {
-        Ok(Self::from_writer(DiskJournalUsageWriter::open(root_dir, runtime_config)?))
+        let writer = DiskJournalUsageWriter::open(root_dir, runtime_config)?;
+        let status = Arc::clone(&writer.status);
+        Ok(Self::from_writer(writer, status))
     }
 
     #[cfg(test)]
@@ -54,23 +54,21 @@ impl JournalUsageEventSink {
         Self::open(root_dir, &AdminRuntimeConfig::default())
     }
 
-    pub(crate) fn from_writer<W>(writer: W) -> Self
+    fn from_writer<W>(writer: W, status: Arc<JournalStatusReadState>) -> Self
     where
         W: JournalUsageWriter + 'static,
     {
         Self {
             writer: Mutex::new(Box::new(writer)),
+            status,
             write_failures_total: AtomicU64::new(0),
         }
     }
 
     /// Return producer-side journal status.
     pub fn status_snapshot(&self) -> anyhow::Result<JournalStatusSnapshot> {
-        let writer = self
-            .writer
-            .lock()
-            .map_err(|_| anyhow!("usage journal writer mutex poisoned"))?;
-        writer.status_snapshot(self.write_failures_total.load(Ordering::Relaxed))
+        self.status
+            .snapshot(self.write_failures_total.load(Ordering::Relaxed))
     }
 
     /// Run producer-side maintenance without requiring new usage events.
@@ -130,8 +128,38 @@ impl UsageEventSink for JournalUsageEventSink {
     }
 }
 
+struct JournalStatusReadState {
+    root_dir: PathBuf,
+    enabled: bool,
+    active_sequence: AtomicU64,
+}
+
+impl JournalStatusReadState {
+    fn snapshot(&self, write_failures_total: u64) -> anyhow::Result<JournalStatusSnapshot> {
+        let sealed = sealed_stats(&self.root_dir)?;
+        let sequence = self.active_sequence.load(Ordering::Acquire);
+        let active_path = self
+            .root_dir
+            .join("active")
+            .join(format!("usage-{sequence:012}.open"));
+        Ok(JournalStatusSnapshot {
+            journal_enabled: self.enabled,
+            journal_root: self.root_dir.display().to_string(),
+            active_file_sequence: Some(sequence),
+            active_file_bytes: fs::metadata(active_path).map(|m| m.len()).unwrap_or(0),
+            sealed_file_count: sealed.file_count,
+            sealed_bytes: sealed.bytes,
+            oldest_sealed_age_ms: sealed.oldest_age_ms,
+            dropped_files_total: 0,
+            dropped_unconsumed_files_total: 0,
+            write_failures_total,
+        })
+    }
+}
+
 struct DiskJournalUsageWriter {
     enabled: bool,
+    status: Arc<JournalStatusReadState>,
     config: JournalConfig,
     writer: JournalWriter,
 }
@@ -151,9 +179,16 @@ impl DiskJournalUsageWriter {
                 "completed orphan active usage journal recovery before opening producer"
             );
         }
+        let writer = JournalWriter::open(config.clone())?;
+        let status = Arc::new(JournalStatusReadState {
+            root_dir: config.root_dir.clone(),
+            enabled: runtime_config.usage_journal_enabled,
+            active_sequence: AtomicU64::new(writer.active_file_sequence()),
+        });
         Ok(Self {
             enabled: runtime_config.usage_journal_enabled,
-            writer: JournalWriter::open(config.clone())?,
+            status,
+            writer,
             config,
         })
     }
@@ -171,6 +206,9 @@ impl DiskJournalUsageWriter {
     fn seal_current_writer(&mut self) -> anyhow::Result<()> {
         let old_writer =
             std::mem::replace(&mut self.writer, JournalWriter::open(self.config.clone())?);
+        self.status
+            .active_sequence
+            .store(self.writer.active_file_sequence(), Ordering::Release);
         let sealed = old_writer.seal_current_file()?;
         tracing::debug!(path = %sealed.display(), "sealed llm access usage journal");
         let _report = retention::enforce_retention(&self.config)?;
@@ -211,22 +249,6 @@ impl JournalUsageWriter for DiskJournalUsageWriter {
             self.seal_current_writer()?;
         }
         Ok(())
-    }
-
-    fn status_snapshot(&self, write_failures_total: u64) -> anyhow::Result<JournalStatusSnapshot> {
-        let sealed = sealed_stats(&self.config.root_dir)?;
-        Ok(JournalStatusSnapshot {
-            journal_enabled: self.enabled,
-            journal_root: self.config.root_dir.display().to_string(),
-            active_file_sequence: Some(self.writer.active_file_sequence()),
-            active_file_bytes: self.writer.active_file_bytes().unwrap_or(0),
-            sealed_file_count: sealed.file_count,
-            sealed_bytes: sealed.bytes,
-            oldest_sealed_age_ms: sealed.oldest_age_ms,
-            dropped_files_total: 0,
-            dropped_unconsumed_files_total: 0,
-            write_failures_total,
-        })
     }
 }
 
@@ -326,7 +348,13 @@ mod tests {
 
     #[tokio::test]
     async fn journal_sink_drops_diagnostic_event_on_write_failure() {
-        let sink = JournalUsageEventSink::from_writer(FailingJournalWriter);
+        let root = tempfile::tempdir().expect("status root");
+        let status = std::sync::Arc::new(super::JournalStatusReadState {
+            root_dir: root.path().to_path_buf(),
+            enabled: false,
+            active_sequence: std::sync::atomic::AtomicU64::new(0),
+        });
+        let sink = JournalUsageEventSink::from_writer(FailingJournalWriter, status);
 
         sink.append_usage_event(&test_usage_event("evt-drop"))
             .await
@@ -409,6 +437,30 @@ mod tests {
         assert_eq!(status.active_file_sequence, Some(1));
     }
 
+    #[tokio::test]
+    async fn status_does_not_wait_for_compression_writer_lock() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let sink = std::sync::Arc::new(
+            JournalUsageEventSink::open_for_tests(root.path().to_path_buf()).expect("sink"),
+        );
+        let guard = sink.writer.lock().expect("hold compressor lock");
+        let reader = std::sync::Arc::clone(&sink);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _ = tx.send(reader.status_snapshot());
+        });
+        let snapshot = rx.recv_timeout(std::time::Duration::from_secs(1));
+        drop(guard);
+        thread.join().expect("join status reader");
+        assert_eq!(
+            snapshot
+                .expect("status must not wait for writer")
+                .expect("status")
+                .active_file_sequence,
+            Some(0)
+        );
+    }
+
     struct FailingJournalWriter;
 
     impl JournalUsageWriter for FailingJournalWriter {
@@ -418,16 +470,6 @@ mod tests {
 
         fn maintain(&mut self) -> anyhow::Result<()> {
             Ok(())
-        }
-
-        fn status_snapshot(
-            &self,
-            write_failures_total: u64,
-        ) -> anyhow::Result<llm_usage_journal::JournalStatusSnapshot> {
-            Ok(llm_usage_journal::JournalStatusSnapshot {
-                write_failures_total,
-                ..llm_usage_journal::JournalStatusSnapshot::default()
-            })
         }
     }
 

@@ -21,48 +21,38 @@ use super::{
 };
 
 #[cfg(feature = "duckdb-runtime")]
-impl UsageEventDetailRow {
-    fn from_usage_event_row(row: &UsageEventRow) -> Self {
-        Self {
-            event_id: row.event_id.clone(),
-            request_headers_json: row.request_headers_json.clone(),
-            routing_diagnostics_json: row.routing_diagnostics_json.clone(),
-            last_message_content: row.last_message_content.clone(),
-            client_request_body_json: row.client_request_body_json.clone(),
-            upstream_request_body_json: row.upstream_request_body_json.clone(),
-            full_request_json: row.full_request_json.clone(),
-            error_message: row.error_message.clone(),
-            error_body: row.error_body.clone(),
-            response_body: row.response_body.clone(),
-        }
-    }
+#[derive(serde::Serialize)]
+struct UsageEventDetailBlobRef<'a> {
+    request_headers_json: &'a str,
+    routing_diagnostics_json: Option<&'a str>,
+    last_message_content: Option<&'a str>,
+    client_request_body_json: Option<&'a str>,
+    upstream_request_body_json: Option<&'a str>,
+    full_request_json: Option<&'a str>,
+    error_message: Option<&'a str>,
+    error_body: Option<&'a str>,
+    response_body: Option<&'a str>,
+}
 
-    fn has_external_payloads(&self) -> bool {
-        has_external_detail_payloads(
-            self.client_request_body_json.as_deref(),
-            self.upstream_request_body_json.as_deref(),
-            self.full_request_json.as_deref(),
-            self.error_body.as_deref(),
-            self.response_body.as_deref(),
-        )
+#[cfg(feature = "duckdb-runtime")]
+impl<'a> From<&'a UsageEventRow> for UsageEventDetailBlobRef<'a> {
+    fn from(row: &'a UsageEventRow) -> Self {
+        Self {
+            request_headers_json: &row.request_headers_json,
+            routing_diagnostics_json: row.routing_diagnostics_json.as_deref(),
+            last_message_content: row.last_message_content.as_deref(),
+            client_request_body_json: row.client_request_body_json.as_deref(),
+            upstream_request_body_json: row.upstream_request_body_json.as_deref(),
+            full_request_json: row.full_request_json.as_deref(),
+            error_message: row.error_message.as_deref(),
+            error_body: row.error_body.as_deref(),
+            response_body: row.response_body.as_deref(),
+        }
     }
 }
+
 #[cfg(feature = "duckdb-runtime")]
 impl UsageEventDetailBlob {
-    fn from_detail_row(row: &UsageEventDetailRow) -> Self {
-        Self {
-            request_headers_json: row.request_headers_json.clone(),
-            routing_diagnostics_json: row.routing_diagnostics_json.clone(),
-            last_message_content: row.last_message_content.clone(),
-            client_request_body_json: row.client_request_body_json.clone(),
-            upstream_request_body_json: row.upstream_request_body_json.clone(),
-            full_request_json: row.full_request_json.clone(),
-            error_message: row.error_message.clone(),
-            error_body: row.error_body.clone(),
-            response_body: row.response_body.clone(),
-        }
-    }
-
     fn into_detail_row(self, event_id: String) -> UsageEventDetailRow {
         UsageEventDetailRow {
             event_id,
@@ -122,8 +112,13 @@ impl UsageEventDetailStore {
         let mut packed = Vec::new();
         let mut seen = BTreeMap::<String, (i64, i64, String)>::new();
         for (index, row) in rows.iter_mut().enumerate() {
-            let detail = UsageEventDetailRow::from_usage_event_row(row);
-            let has_external_payloads = detail.has_external_payloads();
+            let has_external_payloads = has_external_detail_payloads(
+                row.client_request_body_json.as_deref(),
+                row.upstream_request_body_json.as_deref(),
+                row.full_request_json.as_deref(),
+                row.error_body.as_deref(),
+                row.response_body.as_deref(),
+            );
             row.detail_object_payload_present = has_external_payloads;
             if !has_external_payloads {
                 row.detail_object_path = None;
@@ -132,7 +127,9 @@ impl UsageEventDetailStore {
                 row.detail_object_sha256 = None;
                 continue;
             }
-            let blob = UsageEventDetailBlob::from_detail_row(&detail);
+            // Borrow the complete row payloads: a large event must not acquire
+            // two additional owned copies just to serialize its detail pack.
+            let blob = UsageEventDetailBlobRef::from(&*row);
             let encoded = gzip_json_bytes(&blob)
                 .with_context(|| format!("failed to encode usage detail `{}`", row.event_id))?;
             let compressed_sha = sha256_hex(&encoded);
@@ -317,12 +314,11 @@ impl HotUsageWriter {
 
     pub(super) async fn insert_usage_events(
         &mut self,
-        rows: &[UsageEventRow],
+        rows: &mut [UsageEventRow],
     ) -> anyhow::Result<usize> {
         if let Some(detail_store) = &self.detail_store {
-            let mut rows = rows.to_vec();
-            let pack = detail_store.prepare_pack(&mut rows)?;
-            let inserted_count = self.summary.insert_usage_event_summaries(&rows)?;
+            let pack = detail_store.prepare_pack(rows)?;
+            let inserted_count = self.summary.insert_usage_event_summaries(rows)?;
             if let Some(pack) = pack {
                 detail_store.put_pack(pack).await?;
             }
@@ -580,4 +576,41 @@ fn execute_usage_event_detail_insert(
         row.response_body.as_deref(),
     ])?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "duckdb-runtime"))]
+mod borrowed_detail_tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_detail_encoding_matches_the_stored_owned_blob() {
+        let text = "request \"payload\" 中文\n".repeat(4096);
+        let borrowed = UsageEventDetailBlobRef {
+            request_headers_json: "{}",
+            routing_diagnostics_json: None,
+            last_message_content: Some("last"),
+            client_request_body_json: Some(&text),
+            upstream_request_body_json: Some(&text),
+            full_request_json: Some(&text),
+            error_message: None,
+            error_body: None,
+            response_body: Some("response"),
+        };
+        let owned = UsageEventDetailBlob {
+            request_headers_json: "{}".to_string(),
+            routing_diagnostics_json: None,
+            last_message_content: Some("last".to_string()),
+            client_request_body_json: Some(text.clone()),
+            upstream_request_body_json: Some(text.clone()),
+            full_request_json: Some(text.clone()),
+            error_message: None,
+            error_body: None,
+            response_body: Some("response".to_string()),
+        };
+        let borrowed_bytes = gzip_json_bytes(&borrowed).expect("borrowed gzip");
+        assert_eq!(borrowed_bytes, gzip_json_bytes(&owned).expect("owned gzip"));
+        let decoded: UsageEventDetailBlob =
+            gunzip_json_bytes(&borrowed_bytes).expect("legacy decoder");
+        assert_eq!(decoded, owned);
+    }
 }
