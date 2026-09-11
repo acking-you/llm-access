@@ -16,6 +16,7 @@ import {
 import { gatewayApi } from "../gateway-api";
 import { moderationFallback } from "../usage-fallback";
 import { cursorUsageTokens } from "../usage-tokens";
+import { kiroRetrySummary } from "../usage-retry";
 import { UsageFallbackDetail } from "../UsageFallbackDetail";
 import type { JsonObject, JsonValue, Tone } from "../model";
 import {
@@ -1681,6 +1682,7 @@ export function UsagePage() {
   const cacheTraceTotalUs = cacheTraces.reduce((sum, trace) => sum + trace.totalUs, 0);
   const cacheTraceAvgUs = cacheTraceTotalUs / Math.max(1, cacheTraces.length);
   const cacheTraceMaxUs = Math.max(0, ...cacheTraces.map((trace) => trace.totalUs));
+  const kiroRetries = kiroRetrySummary(events);
   const total = numberValue(snapshot.total);
   const modelOptions = optionValues(filterOptions.models);
   const accountOptions = optionValues(filterOptions.accounts);
@@ -1749,6 +1751,18 @@ export function UsagePage() {
         { label: "Billable", value: compactNumber(pathValue(snapshot, "totals.billable_tokens")), hint: "计费 Token" },
         { label: "Credits", value: numberValue(pathValue(snapshot, "totals.credit_total")).toFixed(4), hint: `${compactNumber(pathValue(snapshot, "totals.credit_missing_events"))} missing`, tone: numberValue(pathValue(snapshot, "totals.credit_missing_events")) > 0 ? "warning" : "neutral" },
       ]} />
+
+      {kiroRetries.requests > 0 ? (
+        <Panel title="本页 Kiro 重试与错误" meta={<span>只统计当前页 {events.length} 条 Usage 中可识别的 Kiro 请求</span>}>
+          <StatStrip loading={loading} items={[
+            { label: "重试请求", value: compactNumber(kiroRetries.retryRequests), hint: `共 ${compactNumber(kiroRetries.requests)} 个 Kiro 请求`, tone: kiroRetries.retryRequests > 0 ? "warning" : "success" },
+            { label: "同账号重试", value: compactNumber(kiroRetries.sameAccountRetries), hint: `累计等待 ${formatDuration(kiroRetries.sameAccountDelayMs)}`, tone: kiroRetries.sameAccountRetries > 0 ? "warning" : "neutral" },
+            { label: "上游错误", value: compactNumber(kiroRetries.upstreamErrors), hint: `${compactNumber(kiroRetries.retriedErrors)} 已重试 · ${compactNumber(kiroRetries.terminalErrors)} 终止 · ${compactNumber(kiroRetries.timeoutEvents)} 超时`, tone: kiroRetries.terminalErrors > 0 ? "danger" : "info" },
+            { label: "建议等待", value: kiroRetries.maxRetryAfterMs > 0 ? formatDuration(kiroRetries.maxRetryAfterMs) : "—", hint: "上游 Retry-After 最大值", tone: kiroRetries.maxRetryAfterMs > 0 ? "warning" : "neutral" },
+            { label: "明确停用 403", value: compactNumber(kiroRetries.suspended403), hint: `${compactNumber(kiroRetries.suspendedAccounts)} 个账号 · 仅匹配 suspended 文本`, tone: kiroRetries.suspended403 > 0 ? "danger" : "success" },
+          ]} />
+        </Panel>
+      ) : null}
 
       <Panel title="本页 Dispatch 缓存路径" meta={<span>逐请求读取 routing diagnostics；统计范围仅为当前页 {events.length} 条</span>}>
         <StatStrip loading={loading} items={[
