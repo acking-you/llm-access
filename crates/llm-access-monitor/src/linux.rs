@@ -91,6 +91,7 @@ fn is_external_network_interface(name: &str) -> bool {
     !(name == "lo"
         || name.starts_with("docker")
         || name.starts_with("br-")
+        || name.starts_with("bridge")
         || name.starts_with("veth")
         || name.starts_with("virbr")
         || name.starts_with("cni")
@@ -901,6 +902,7 @@ mod tests {
         assert!(!is_external_network_interface("docker0"));
         assert!(!is_external_network_interface("veth1234"));
         assert!(!is_external_network_interface("br-abcdef"));
+        assert!(!is_external_network_interface("bridge0"));
         assert!(is_external_network_interface("eth0"));
     }
 
