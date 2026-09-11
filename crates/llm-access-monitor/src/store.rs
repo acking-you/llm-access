@@ -95,7 +95,7 @@ impl Store {
         let points = points.clamp(1, 360) as i64;
         let width = (to.saturating_sub(from).saturating_add(1) / points).max(1);
         // The inner query scans the INTEGER PRIMARY KEY only. JSON is fetched
-        // for at most `points` samples, not every 5-second snapshot in 24 hours.
+        // for at most `points` samples, not every 10-second snapshot in 24 hours.
         let mut stmt = conn.prepare(
             "SELECT sampled_at_ms,snapshot FROM samples WHERE sampled_at_ms IN
             (SELECT MAX(sampled_at_ms) FROM samples WHERE sampled_at_ms >= ?1 AND sampled_at_ms <= \

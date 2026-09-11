@@ -30,7 +30,7 @@ struct Args {
         default_value = "/var/lib/llm-access-monitor/history.sqlite3"
     )]
     state: PathBuf,
-    #[arg(long, env = "LLM_ACCESS_MONITOR_INTERVAL_MS", default_value_t = 5000)]
+    #[arg(long, env = "LLM_ACCESS_MONITOR_INTERVAL_MS", default_value_t = 10000)]
     interval_ms: u64,
     #[arg(long, env = "LLM_ACCESS_MONITOR_RETENTION_HOURS", default_value_t = 24)]
     retention_hours: u64,
