@@ -30,8 +30,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `${response.status} ${response.statusText}`);
+    const body = await response.text();
+    let message = body.trim();
+    try {
+      const parsed = JSON.parse(body) as { error?: string; message?: string };
+      message = parsed.error ?? parsed.message ?? message;
+    } catch {
+      // Keep plain-text upstream errors.
+    }
+    throw new Error(message || `${response.status} ${response.statusText}`);
   }
   return (await response.json()) as T;
 }

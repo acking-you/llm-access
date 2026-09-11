@@ -48,6 +48,7 @@ export function ModerationPage() {
   const [keywords, setKeywords] = useState(EMPTY_KEYWORDS);
   const [allowlist, setAllowlist] = useState(EMPTY_ALLOWLIST);
   const [categories, setCategories] = useState(EMPTY_CATEGORIES);
+  const [stats, setStats] = useState(EMPTY_KEYWORDS.stats);
   const [offset, setOffset] = useState(0);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
@@ -65,18 +66,28 @@ export function ModerationPage() {
     setLoading(true);
     setError(null);
     try {
-      const [sessionPage, keywordPage, allowlistPage, categoryPage] = await Promise.all([
-        api.bannedSessions({ status: "banned", search, reviewed: "all", order: "desc", limit: 50, offset: tab === "sessions" ? offset : 0 }),
-        api.moderationKeywords(50, tab === "keywords" ? offset : 0, search),
-        api.moderationAllowlist(50, tab === "allowlist" ? offset : 0, search),
-        api.moderationCategories(),
-      ]);
-      setSessions(sessionPage);
-      setKeywords(keywordPage);
-      setAllowlist(allowlistPage);
-      setCategories(categoryPage);
+      if (tab === "sessions") {
+        const [sessionPage, statsPage] = await Promise.all([
+          api.bannedSessions({ status: "banned", search, reviewed: "all", order: "desc", limit: 50, offset }),
+          api.moderationKeywords(1, 0, ""),
+        ]);
+        setSessions(sessionPage);
+        setStats(statsPage.stats);
+      } else if (tab === "keywords") {
+        const page = await api.moderationKeywords(50, offset, search);
+        setKeywords(page);
+        setStats(page.stats);
+      } else if (tab === "allowlist") {
+        const page = await api.moderationAllowlist(50, offset, search);
+        setAllowlist(page);
+        setStats(page.stats);
+      } else {
+        setCategories(await api.moderationCategories());
+      }
     } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
+      const detail = loadError instanceof Error ? loadError.message : String(loadError);
+      const label = { sessions: "封禁会话", keywords: "关键词", allowlist: "白名单", categories: "分类" }[tab];
+      setError(`${label}加载失败：${detail}`);
     } finally {
       setLoading(false);
     }
@@ -190,15 +201,15 @@ export function ModerationPage() {
         eyebrow="POLICY & MODERATION"
         title="审核策略"
         description="同步关键词门禁、白名单、分类和封禁会话共用同一管理面；AI Review 仍作为独立异步复核能力。"
-        meta={<Pill tone={keywords.stats.loaded ? "success" : "warning"}>{keywords.stats.loaded ? "gate loaded" : "gate unavailable"}</Pill>}
+        meta={<Pill tone={stats.loaded ? "success" : "warning"}>{stats.loaded ? "gate loaded" : "gate unavailable"}</Pill>}
         actions={<><RefreshButton loading={loading} onClick={() => void load()} />{tab !== "sessions" ? <button type="button" className="primary" onClick={() => setImportState({ kind: tab as ImportState["kind"] })}><Plus size={15} />添加</button> : null}</>}
       />
 
       <StatStrip loading={loading} items={[
-        { label: "关键词", value: compactNumber(keywords.stats.keyword_count), hint: `${keywords.total} listed`, tone: "danger" },
-        { label: "白名单", value: compactNumber(keywords.stats.allowlist_keyword_count), hint: `${allowlist.total} listed`, tone: "success" },
-        { label: "封禁会话", value: compactNumber(keywords.stats.banned_session_count), hint: `${sessions.total} matched`, tone: "warning" },
-        { label: "已拦截请求", value: compactNumber(keywords.stats.blocked_requests_total), hint: `${compactNumber(keywords.stats.suppressed_hit_count)} suppressed`, tone: "info" },
+        { label: "关键词", value: compactNumber(stats.keyword_count), hint: `${keywords.total} listed`, tone: "danger" },
+        { label: "白名单", value: compactNumber(stats.allowlist_keyword_count), hint: `${allowlist.total} listed`, tone: "success" },
+        { label: "封禁会话", value: compactNumber(stats.banned_session_count), hint: `${sessions.total} matched`, tone: "warning" },
+        { label: "已拦截请求", value: compactNumber(stats.blocked_requests_total), hint: `${compactNumber(stats.suppressed_hit_count)} suppressed`, tone: "info" },
       ]} />
 
       <Panel flush>
