@@ -44,8 +44,8 @@ function InteractiveChart({ points, series, hoverAt, onHoverAt }: { points: Poin
       {series.map((item, seriesIndex) => { const path = values[seriesIndex].map((v, i) => `${i === 0 ? "M" : "L"}${((points[i].sampled_at_ms - start) / duration) * 100},${96 - ((v - min) / span) * 88}`).join(" "); return <path key={item.metric} fill="none" stroke={item.color} strokeWidth="1.5" d={path}/>; })}
       {hoverX != null ? <line x1={hoverX} x2={hoverX} y1="4" y2="96" stroke="currentColor" strokeDasharray="1.5 1.5" opacity="0.45"/> : null}
       {hover != null ? series.map((item, seriesIndex) => { const value = values[seriesIndex][hover]; return <circle key={item.metric} cx={hoverX ?? 0} cy={96 - ((value - min) / span) * 88} r="2.2" fill={item.color} stroke="var(--card)" strokeWidth="0.8"/>; }) : null}
-      <text x="1" y="99">{min.toFixed(1)}</text><text x="72" y="10">{max.toFixed(1)}</text>
     </svg>
+    <span className="llm-resource-chart-scale min">{min.toFixed(1)}</span><span className="llm-resource-chart-scale max">{max.toFixed(1)}</span>
     <div className="llm-resource-chart-legend">{series.map((item) => <span key={item.metric}><i style={{ background: item.color }}/> {item.label}</span>)}</div>
     {hover != null && timestamp ? <div className="llm-resource-chart-tooltip" style={{ left: `${Math.max(12, Math.min(88, hoverX ?? 50))}%` }}><strong>{timestamp}</strong>{series.map((item, seriesIndex) => <span key={item.metric}><i style={{ background: item.color }}/>{item.label} {item.format?.(values[seriesIndex][hover]) ?? percent(values[seriesIndex][hover])}</span>)}</div> : null}
   </div>;
