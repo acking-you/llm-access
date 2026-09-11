@@ -610,7 +610,10 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const [mutationResult, setMutationResult] = useState<JsonValue | null>(null);
   const [deleteRow, setDeleteRow] = useState<JsonObject | null>(null);
   const [deletePending, setDeletePending] = useState(false);
-  const [activeOnly, setActiveOnly] = useState(() => new URLSearchParams(window.location.search).get("active") === "1");
+  const [activeOnly, setActiveOnly] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("active") === "1" || (props.kind === "codex-accounts" && params.get("active") !== "0");
+  });
   const [unhealthyOnly, setUnhealthyOnly] = useState(() => new URLSearchParams(window.location.search).get("unhealthy") === "1");
   const [sort, setSort] = useState(() => new URLSearchParams(window.location.search).get("sort") ?? "");
   const [issue, setIssue] = useState(() => new URLSearchParams(window.location.search).get("issue") ?? "");
