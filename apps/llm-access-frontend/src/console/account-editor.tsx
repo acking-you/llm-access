@@ -1,7 +1,8 @@
+import "./codex-account-workspace.css";
 import { CodexAccountQuota } from "./codex-account-quota";
 import { CodexCapacityDetail } from "./codex-capacity";
 import { GrokBotQuotaSummary } from "./grok-bot-quota";
-import { Activity, Bot, ExternalLink, RefreshCw, RotateCcw, Save, ScanSearch, ShieldCheck } from "lucide-react";
+import { Activity, ArrowLeft, Bot, Check, ChevronLeft, ChevronRight, ExternalLink, RefreshCw, RotateCcw, Save, ScanSearch, ShieldCheck } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { gatewayApi, providerAdminRoot, type InventoryProvider } from "./gateway-api";
 import type { JsonObject, JsonValue } from "./model";
@@ -18,7 +19,7 @@ import {
   sparsePatch,
   text,
 } from "./model";
-import { ErrorNotice, InlineNotice, JsonInspector, KeyValueGrid, Pill, ProgressBar } from "./components";
+import { ConfirmDialog, ErrorNotice, InlineNotice, JsonInspector, KeyValueGrid, Pill, ProgressBar } from "./components";
 
 interface AccountEditorProps {
   provider: InventoryProvider;
@@ -28,6 +29,13 @@ interface AccountEditorProps {
   onUpdated: (account: JsonObject) => void;
   onReload: () => Promise<void>;
   onOpenResetCredits?: (account: JsonObject) => void;
+  navigation?: {
+    onBack: () => void;
+    onPrevious?: () => void;
+    onNext?: () => void;
+    position: number;
+    total: number;
+  };
 }
 
 interface CodexDraft {
@@ -517,6 +525,20 @@ export function AccountEditor(props: AccountEditorProps) {
   const [oauthError, setOAuthError] = useState<string | null>(null);
   const [oauthOpening, setOAuthOpening] = useState(false);
   const [oauthOpenError, setOAuthOpenError] = useState<string | null>(null);
+  const [leaveAction, setLeaveAction] = useState<(() => void) | null>(null);
+  const codexChanged = props.provider === "codex" && JSON.stringify(codex) !== JSON.stringify(codexDraft(current));
+  const settingsFormId = "codex-account-settings";
+  const leaveWorkspace = (action: () => void) => {
+    if (pending) return;
+    if (codexChanged) setLeaveAction(() => action);
+    else action();
+  };
+  useEffect(() => {
+    if (!codexChanged) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [codexChanged]);
   useEffect(() => {
     let cancelled = false;
     setOAuth(null);
@@ -578,8 +600,10 @@ export function AccountEditor(props: AccountEditorProps) {
       updateAccount(result, fallbackPatch);
       setSuccess(`${label}已完成。`);
       await props.onReload();
+      return true;
     } catch (mutationError) {
       setError(mutationError instanceof Error ? mutationError.message : String(mutationError));
+      return false;
     } finally {
       setPending(null);
     }
@@ -587,13 +611,15 @@ export function AccountEditor(props: AccountEditorProps) {
 
   const saveCodex = async (event: FormEvent) => {
     event.preventDefault();
+    const returnAfterSave = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("data-after-save") === "return";
     try {
       const body = sparsePatch(codexMutationBody(codex), codexMutationBody(codexDraft(current)));
       if (isEmptyObject(body)) {
         setSuccess("没有修改任何字段，未向服务端提交。");
         return;
       }
-      await mutate("保存 Codex 账号设置", `/admin/llm-gateway/accounts/${encodeURIComponent(accountName)}`, "PATCH", body, body);
+      const saved = await mutate("保存 Codex 账号设置", `/admin/llm-gateway/accounts/${encodeURIComponent(accountName)}`, "PATCH", body, body);
+      if (saved && returnAfterSave) props.navigation?.onBack();
     } catch (validationError) {
       setError(validationError instanceof Error ? validationError.message : String(validationError));
     }
@@ -654,8 +680,7 @@ export function AccountEditor(props: AccountEditorProps) {
     } finally { setOAuthOpening(false); }
   };
 
-  return (
-    <div className="console-account-editor">
+  const overview = (<>
       <AccountIdentity provider={props.provider} account={current} />
       {props.provider === "codex" ? <CodexCapacityDetail runtime={props.runtime} /> : null}
       {props.provider !== "kiro" ? (
@@ -676,13 +701,13 @@ export function AccountEditor(props: AccountEditorProps) {
       ) : null}
       {props.provider === "cursor" ? <CursorUpstreamSection account={current} /> : null}
       <AccountUsageSection provider={props.provider} usage={usage} loading={usageLoading} error={usageError} onRefresh={() => void loadUsage()} />
+      {props.provider === "codex" ? <CodexAccountQuota account={current} /> : null}
+  </>);
 
-      {props.provider === "codex" ? (
-        <>
-          <CodexAccountQuota account={current} />
-
-          <form className="console-account-section" onSubmit={(event) => void saveCodex(event)}>
-            <div className="console-section-head"><h3>调度、代理与生图</h3></div>
+  const codexSettings = (
+          <form id={settingsFormId} className="console-account-section codex-settings" onSubmit={(event) => void saveCodex(event)}>
+            <fieldset disabled={busy} className="codex-settings-fields">
+            <div className="console-section-head" id="codex-scheduling"><div><h3>调度、代理与生图</h3><p>调整请求容量与代理，修改后统一保存。</p></div></div>
             <div className="console-form-grid account-config">
               <label className="console-form-field"><span>最大并发</span><input type="number" min="1" max="1024" value={codex.requestMax} placeholder="不限制" onChange={(event) => setCodex({ ...codex, requestMax: event.target.value })} /><small>同时处理的请求数；留空表示 ∞。</small></label>
               <label className="console-form-field"><span>RPM</span><input type="number" min="1" required value={codex.requestRpm} onChange={(event) => setCodex({ ...codex, requestRpm: event.target.value })} /><small>每分钟允许启动的请求数。</small></label>
@@ -705,7 +730,7 @@ export function AccountEditor(props: AccountEditorProps) {
                 }
               }} /><span><b>缺省环境注入</b><small>请求未携带原生 environment context 时使用。</small></span></label>
             </div>
-            <div className="console-section-head"><h3>会话容量</h3></div>
+            <div className="console-section-head" id="codex-sessions"><div><h3>会话容量</h3><p>设置根会话与子线程的分配上限。</p></div></div>
             <div className="console-form-grid account-config">
               <label className="console-form-field"><span>根会话上限</span><input type="number" min="0" max="100000" required value={codex.maxRootSessions} onChange={(event) => setCodex({ ...codex, maxRootSessions: event.target.value })} /><small>默认 600 秒内 5 个根会话，0 关闭。原生子线程共用根容量。</small></label>
               <label className="console-form-field"><span>滚动窗口（秒）</span><input type="number" min="1" max="86400" required value={codex.sessionWindow} onChange={(event) => setCodex({ ...codex, sessionWindow: event.target.value })} /><small>按最近上游请求时间计算。</small></label>
@@ -713,7 +738,7 @@ export function AccountEditor(props: AccountEditorProps) {
               <label className="console-form-field"><span>窗口内新挂载上限</span><input type="number" min="1" max="100000" required value={codex.newChildrenLimit} onChange={(event) => setCodex({ ...codex, newChildrenLimit: event.target.value })} /><small>限制这个账号创建新挂载的速度。</small></label>
             </div>
             <div className="console-toggle-grid"><label><input type="checkbox" checked={codex.subagentFallback} onChange={(event) => setCodex({ ...codex, subagentFallback: event.target.checked })} /><span><b>容量满时允许子线程挂载</b><small>先尝试其他账号，再在同调用方的已有根下分配独立线程；继续遵守 RPM 和并发限制。实际上游限流效果需观察验证。</small></span></label></div>
-            <div className="console-section-head"><h3>默认 Codex 环境</h3><Pill tone={codex.environmentEnabled ? "success" : "neutral"}>{codex.environmentEnabled ? "启用" : "关闭"}</Pill></div>
+            <div className="console-section-head" id="codex-environment"><h3>默认 Codex 环境</h3><Pill tone={codex.environmentEnabled ? "success" : "neutral"}>{codex.environmentEnabled ? "启用" : "关闭"}</Pill></div>
             <InlineNotice tone="info">这里配置的是模型可见的虚拟环境。路径应保持中性，不要写账号名、邮箱或宿主机用户名；网关固定声明 external 权限，不会授予文件访问能力。</InlineNotice>
             <div className="console-form-grid account-config">
               <label className="console-form-field"><span>CWD</span><input disabled={!codex.environmentEnabled} required={codex.environmentEnabled} value={codex.environmentCwd} placeholder="/workspace/ws-..." onChange={(event) => setCodex({ ...codex, environmentCwd: event.target.value })} /><small>Codex 原生 &lt;cwd&gt;；建议使用随机虚拟路径。</small></label>
@@ -721,21 +746,48 @@ export function AccountEditor(props: AccountEditorProps) {
               <label className="console-form-field"><span>Shell</span><input disabled={!codex.environmentEnabled} required={codex.environmentEnabled} value={codex.environmentShell} placeholder="bash" onChange={(event) => setCodex({ ...codex, environmentShell: event.target.value })} /><small>写入 Codex 原生 &lt;shell&gt;。</small></label>
               <label className="console-form-field"><span>IANA 时区</span><input disabled={!codex.environmentEnabled} required={codex.environmentEnabled} value={codex.environmentTimezone} placeholder="Asia/Singapore" onChange={(event) => setCodex({ ...codex, environmentTimezone: event.target.value })} /><small>每次请求据此生成 current_date。</small></label>
             </div>
-            <div className="console-form-actions"><button type="submit" className="primary" disabled={busy}><Save size={15} />{pending === "保存 Codex 账号设置" ? "保存中…" : "保存账号设置"}</button></div>
+            </fieldset>
           </form>
+  );
 
-          <section className="console-account-section">
-            <div className="console-section-head"><h3>账号操作</h3></div>
+  return (
+    <div className={`console-account-editor ${props.provider === "codex" ? "codex-account-editor" : ""}`}>
+      {props.provider === "codex" ? (
+        <>
+          <header className="codex-workspace-head">
+            <div className="codex-workspace-navigation">
+              {props.navigation ? <button type="button" className="ghost" disabled={busy} onClick={() => leaveWorkspace(props.navigation!.onBack)}><ArrowLeft size={15} />返回账号池</button> : null}
+              {props.navigation ? <div className="codex-account-pager"><span>当前列表 {props.navigation.position} / {props.navigation.total}</span>
+                <button type="button" className="ghost icon-btn" aria-label="上一个账号" title="上一个账号" disabled={busy || !props.navigation.onPrevious} onClick={() => leaveWorkspace(props.navigation!.onPrevious!)}><ChevronLeft size={16} /></button>
+                <button type="button" className="ghost icon-btn" aria-label="下一个账号" title="下一个账号" disabled={busy || !props.navigation.onNext} onClick={() => leaveWorkspace(props.navigation!.onNext!)}><ChevronRight size={16} /></button>
+              </div> : null}
+            </div>
+            <div className="codex-workspace-identity"><div><h1 tabIndex={-1}>{accountName}</h1><p>{text(current.email, "Codex 账号配置")}</p></div><Pill tone={statusDisabled ? "neutral" : "success"}>{statusDisabled ? "已停用" : text(current.status) === "active" ? "已启用" : text(current.status)}</Pill><Pill tone="info">{text(current.plan_type, "套餐未知")}</Pill></div>
+            <nav aria-label="账号配置分区" className="codex-section-nav">
+              <a href="#codex-scheduling">调度与代理</a><a href="#codex-sessions">会话容量</a><a href="#codex-environment">默认环境</a><a href="#codex-overview">额度与状态</a><a href="#codex-operations">账号操作</a>
+            </nav>
+          </header>
+          {codexSettings}
+          <details className="codex-overview" id="codex-overview"><summary><strong>额度、身份与用量</strong><span>查看限额、实时容量、OAuth 和历史用量</span></summary><div>{overview}</div></details>
+        </>
+      ) : overview}
+
+      {props.provider === "codex" ? (
+        <>
+
+
+          <section className="console-account-section" id="codex-operations">
+            <div className="console-section-head"><div><h3>账号操作</h3><p>{codexChanged ? "请先保存或撤销修改，再执行账号操作。" : "即时操作，执行后显示结果。"}</p></div></div>
             <div className="console-operation-grid">
-              <button type="button" className="ghost" disabled={busy} onClick={() => void mutate("刷新 Token", `${accountBase}/refresh-auth`, "POST")}><RefreshCw size={15} />刷新 Token</button>
-              <button type="button" className="ghost" disabled={busy} onClick={() => void mutate("刷新 Usage", `${accountBase}/refresh-usage`, "POST")}><Activity size={15} />刷新 Usage</button>
-              <button type="button" className="ghost" disabled={busy} onClick={() => void mutate("同步账号", `${accountBase}/refresh`, "POST")}><RefreshCw size={15} />同步账号</button>
-              <button type="button" className="ghost" disabled={busy} onClick={() => void mutate("测试 Models", `${accountBase}/probe-models`, "POST")}><ScanSearch size={15} />测试 Models</button>
-              <button type="button" className="ghost" disabled={busy} onClick={() => void mutate("更换 Install ID", accountBase, "PATCH", { regenerate_installation_id: true })}><RotateCcw size={15} />更换 Install ID</button>
-              <button type="button" className={boolValue(current.auto_refresh_enabled) ? "primary subtle" : "ghost"} disabled={busy} onClick={() => void mutate("切换 Token 自动刷新", accountBase, "PATCH", { auto_refresh_enabled: !boolValue(current.auto_refresh_enabled) }, { auto_refresh_enabled: !boolValue(current.auto_refresh_enabled) })}><RefreshCw size={15} />Token 自动刷新：{boolValue(current.auto_refresh_enabled) ? "开" : "关"}</button>
-              <button type="button" className={boolValue(current.map_gpt53_codex_to_spark) ? "primary subtle" : "ghost"} disabled={busy} onClick={() => void mutate("切换 Spark 映射", accountBase, "PATCH", { map_gpt53_codex_to_spark: !boolValue(current.map_gpt53_codex_to_spark) }, { map_gpt53_codex_to_spark: !boolValue(current.map_gpt53_codex_to_spark) })}><Bot size={15} />Spark：{boolValue(current.map_gpt53_codex_to_spark) ? "开" : "关"}</button>
-              <button type="button" className="ghost" disabled={busy || numberValue(current.rate_limit_reset_credits_available) <= 0} onClick={() => props.onOpenResetCredits?.(current)}><RotateCcw size={15} />使用 Reset Credit</button>
-              <button type="button" className={statusDisabled ? "primary subtle" : "danger"} disabled={busy} onClick={() => void mutate(statusDisabled ? "启用账号" : "禁用账号", accountBase, "PATCH", { status: statusDisabled ? "active" : "disabled" }, { status: statusDisabled ? "active" : "disabled" })}><ShieldCheck size={15} />{statusDisabled ? "启用账号" : "禁用账号"}</button>
+              <button type="button" className="ghost" disabled={busy || codexChanged} onClick={() => void mutate("刷新 Token", `${accountBase}/refresh-auth`, "POST")}><RefreshCw size={15} />刷新 Token</button>
+              <button type="button" className="ghost" disabled={busy || codexChanged} onClick={() => void mutate("刷新 Usage", `${accountBase}/refresh-usage`, "POST")}><Activity size={15} />刷新 Usage</button>
+              <button type="button" className="ghost" disabled={busy || codexChanged} onClick={() => void mutate("同步账号", `${accountBase}/refresh`, "POST")}><RefreshCw size={15} />同步账号</button>
+              <button type="button" className="ghost" disabled={busy || codexChanged} onClick={() => void mutate("测试 Models", `${accountBase}/probe-models`, "POST")}><ScanSearch size={15} />测试 Models</button>
+              <button type="button" className="ghost" disabled={busy || codexChanged} onClick={() => void mutate("更换 Install ID", accountBase, "PATCH", { regenerate_installation_id: true })}><RotateCcw size={15} />更换 Install ID</button>
+              <button type="button" className={boolValue(current.auto_refresh_enabled) ? "primary subtle" : "ghost"} disabled={busy || codexChanged} onClick={() => void mutate("切换 Token 自动刷新", accountBase, "PATCH", { auto_refresh_enabled: !boolValue(current.auto_refresh_enabled) }, { auto_refresh_enabled: !boolValue(current.auto_refresh_enabled) })}><RefreshCw size={15} />Token 自动刷新：{boolValue(current.auto_refresh_enabled) ? "开" : "关"}</button>
+              <button type="button" className={boolValue(current.map_gpt53_codex_to_spark) ? "primary subtle" : "ghost"} disabled={busy || codexChanged} onClick={() => void mutate("切换 Spark 映射", accountBase, "PATCH", { map_gpt53_codex_to_spark: !boolValue(current.map_gpt53_codex_to_spark) }, { map_gpt53_codex_to_spark: !boolValue(current.map_gpt53_codex_to_spark) })}><Bot size={15} />Spark：{boolValue(current.map_gpt53_codex_to_spark) ? "开" : "关"}</button>
+              <button type="button" className="ghost" disabled={busy || codexChanged || numberValue(current.rate_limit_reset_credits_available) <= 0} onClick={() => props.onOpenResetCredits?.(current)}><RotateCcw size={15} />使用 Reset Credit</button>
+              <button type="button" className={statusDisabled ? "primary subtle" : "danger"} disabled={busy || codexChanged} onClick={() => void mutate(statusDisabled ? "启用账号" : "禁用账号", accountBase, "PATCH", { status: statusDisabled ? "active" : "disabled" }, { status: statusDisabled ? "active" : "disabled" })}><ShieldCheck size={15} />{statusDisabled ? "启用账号" : "禁用账号"}</button>
             </div>
           </section>
         </>
@@ -800,11 +852,11 @@ export function AccountEditor(props: AccountEditorProps) {
         </>
       )}
 
-      {error ? <ErrorNotice error={error} /> : null}
-      {success ? <InlineNotice tone="success">{success}</InlineNotice> : null}
+      {props.provider !== "codex" && error ? <ErrorNotice error={error} /> : null}
+      {props.provider !== "codex" && success ? <InlineNotice tone="success">{success}</InlineNotice> : null}
       {pending ? <div className="console-account-pending"><RefreshCw size={14} className="spin" />{pending}…</div> : null}
       {actionResult ? (
-        <details className="console-usage-raw" open>
+        <details className="console-usage-raw" open={props.provider !== "codex" || undefined}>
           <summary>最近一次操作结果</summary>
           <JsonInspector value={actionResult} title="完整操作结果" />
         </details>
@@ -813,6 +865,18 @@ export function AccountEditor(props: AccountEditorProps) {
         <summary>完整账号服务端字段</summary>
         <JsonInspector value={current} title="完整账号记录（只读）" />
       </details>
+      {props.provider === "codex" ? <div className="codex-savebar">
+        <div className="codex-save-feedback" role={error ? "alert" : "status"} aria-live="polite">
+          {busy ? <RefreshCw size={16} className="spin" /> : codexChanged ? <i /> : <Check size={16} />}
+          <div><strong>{error ? "保存未完成" : busy ? `${pending}…` : codexChanged ? "有未保存的修改" : success ?? "所有修改已保存"}</strong><small>{error ?? (codexChanged ? "仅保存修改项，其他配置保持不变。" : "可返回列表，或继续切换其他账号。")}</small></div>
+        </div>
+        <div className="codex-save-actions">
+          <button type="button" className="ghost" disabled={busy || !codexChanged} onClick={() => { setCodex(codexDraft(current)); setError(null); setSuccess(null); }}>撤销修改</button>
+          {props.navigation ? <button type="submit" form={settingsFormId} data-after-save="return" className="ghost" disabled={busy || !codexChanged}>保存并返回</button> : null}
+          <button type="submit" form={settingsFormId} className="primary" disabled={busy || !codexChanged}><Save size={15} />{busy ? "保存中…" : "保存修改"}</button>
+        </div>
+      </div> : null}
+      <ConfirmDialog open={leaveAction !== null} title="放弃未保存的修改？" description="当前账号仍有未保存的配置。可以取消并保存，或放弃修改后继续。" confirmLabel="放弃修改并继续" onClose={() => setLeaveAction(null)} onConfirm={() => { const action = leaveAction; setLeaveAction(null); action?.(); }} />
     </div>
   );
 }

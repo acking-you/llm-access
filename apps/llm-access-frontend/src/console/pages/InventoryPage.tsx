@@ -3,7 +3,7 @@ import { CodexCapacityCell, CapacityFreshness, useCodexAccountRuntime } from "..
 // Live Codex/Kiro inventory and create-key UI. StaticFlow Yew
 // `/admin/{llm,kiro}-gateway*` pages are handoff-only by default.
 import { Activity, ArrowLeft, ListChecks, Pencil, Plus, RefreshCw, RotateCcw, ScanSearch, Trash2, Upload } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   type Column,
   ConfirmDialog,
@@ -21,6 +21,7 @@ import {
   Pill,
   RefreshButton,
   StatStrip,
+  ProgressBar,
   StatusCell,
   Toolbar,
 } from "../components";
@@ -124,6 +125,21 @@ function kiroKeyColumns(accounts: JsonObject[], groups: JsonObject[]): Column[] 
   ];
 }
 
+function CodexQuotaCell({ account }: { account: JsonObject }) {
+  const bucket = listAt(account, "rate_limit_buckets").find((value) => value.is_primary === true);
+  const windows = (["primary", "secondary"] as const).flatMap((key) => {
+    const window = bucket?.[key];
+    const value = isObject(window) ? window.remaining_percent : account[`${key}_remaining_percent`];
+    if (typeof value !== "number" || !Number.isFinite(value)) return [];
+    return [{ key, value, label: isObject(window) ? quotaWindowLabel(window.window_duration_mins, key === "primary" ? "主窗口" : "次窗口") : key === "primary" ? "主窗口" : "次窗口", reset: isObject(window) ? quotaResetTime(window) : null }];
+  });
+  return <div className="codex-pool-quota">{windows.length ? windows.map((window) => <div key={window.key}>
+    <span>{window.label}<strong>{formatPercent(window.value)}</strong></span>
+    <ProgressBar value={window.value} tone={window.value <= 10 ? "danger" : window.value <= 25 ? "warning" : "success"} />
+    <small title={snapshotTime(window.reset)}>{window.reset ? `${new Date(window.reset).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })} 重置` : "重置时间未提供"}</small>
+  </div>) : <span className="muted">暂无额度快照</span>}</div>;
+}
+
 const configs: Record<InventoryKind, ResourceConfig> = {
   "codex-keys": {
     eyebrow: "CODEX ACCESS",
@@ -157,15 +173,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       nameColumn,
       statusColumn,
       { key: "plan_type", label: "套餐", render: (row) => <Pill tone="info">{text(row.plan_type)}</Pill> },
-      { key: "rate_limit_buckets", label: "限额 / 下次重置", render: (row) => {
-        const buckets = listAt(row, "rate_limit_buckets");
-        const bucket = buckets.find((value) => value.is_primary === true);
-        return <div>{(["primary", "secondary"] as const).map((key) => {
-          const window = bucket?.[key];
-          const label = key === "primary" ? "主窗口" : "次窗口";
-          return <div key={key}><span>{isObject(window) ? quotaWindowLabel(window.window_duration_mins, label) : label} {formatPercent(isObject(window) ? window.remaining_percent : row[`${key}_remaining_percent`])}</span><div className="mono small">{snapshotTime(isObject(window) ? quotaResetTime(window) : null)}</div></div>;
-        })}</div>;
-      } },
+      { key: "rate_limit_buckets", label: "剩余额度", render: (row) => <CodexQuotaCell account={row} /> },
       { key: "subscription", label: "订阅有效至", render: (row) => <span className="mono small">{snapshotTime(pathValue(row, "subscription.active_until"))}</span> },
       { key: "route_weight_tier", label: "权重", render: (row) => text(row.route_weight_tier) },
       { key: "runtime", label: "实时容量", render: (row) => <CodexCapacityCell runtime={isObject(row.runtime) ? row.runtime : undefined} /> },
@@ -558,6 +566,9 @@ async function fetchAllGroups(provider: "codex" | "kiro" | "cursor"): Promise<Js
 
 export function InventoryPage(props: { kind: InventoryKind }) {
   const config = configs[props.kind];
+  const pageRef = useRef<HTMLDivElement>(null);
+  const listPosition = useRef({ top: 0, account: "" });
+  const scrollTarget = useRef<number | null>(null);
   const [snapshot, setSnapshot] = useState<JsonObject>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -571,6 +582,28 @@ export function InventoryPage(props: { kind: InventoryKind }) {
     return Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
   });
   const [selected, setSelected] = useState<JsonObject | null>(null);
+  const openSelected = (row: JsonObject) => {
+    if (props.kind === "codex-accounts") {
+      if (!selected) listPosition.current = { top: pageRef.current?.closest(".console-main")?.scrollTop ?? 0, account: text(row.name) };
+      scrollTarget.current = 0;
+    }
+    setSelected(row);
+  };
+  const returnToAccounts = () => {
+    scrollTarget.current = listPosition.current.top;
+    setSelected(null);
+  };
+  useLayoutEffect(() => {
+    if (scrollTarget.current === null) return;
+    const scroller = pageRef.current?.closest(".console-main");
+    if (scroller) scroller.scrollTop = scrollTarget.current;
+    scrollTarget.current = null;
+    if (selected) pageRef.current?.querySelector<HTMLElement>(".codex-workspace-head h1")?.focus({ preventScroll: true });
+    else {
+      const row = [...(pageRef.current?.querySelectorAll<HTMLElement>(".console-table tbody tr") ?? [])].find((row) => row.querySelector("td")?.textContent === listPosition.current.account);
+      row?.focus({ preventScroll: true });
+    }
+  }, [selected?.name]);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [dialogPending, setDialogPending] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
@@ -666,9 +699,10 @@ export function InventoryPage(props: { kind: InventoryKind }) {
     if (unhealthyOnly) params.set("unhealthy", "1");
     if (sort) params.set("sort", sort);
     if (issue) params.set("issue", issue);
+    if (props.kind === "codex-accounts" && selected) params.set("account", text(selected.name));
     const next = params.toString();
     window.history.replaceState({}, "", `${window.location.pathname}${next ? `?${next}` : ""}`);
-  }, [activeOnly, issue, offset, search, sort, unhealthyOnly]);
+  }, [activeOnly, issue, offset, search, sort, unhealthyOnly, props.kind, selected?.name]);
 
   const loadEditorOptions = useCallback(async (provider: "codex" | "kiro" | "cursor") => {
     try {
@@ -759,6 +793,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const accountWorkspaceOpen = accountProvider !== null && selected !== null;
   const keyWorkspaceOpen = keyProvider !== null && selected !== null;
   const resourceWorkspaceOpen = accountWorkspaceOpen || keyWorkspaceOpen;
+  const codexWorkspaceOpen = props.kind === "codex-accounts" && accountWorkspaceOpen;
+  const selectedAccountIndex = rows.findIndex((row) => row.name === selected?.name);
   const tableColumns = useMemo(
     () => props.kind === "kiro-keys" ? kiroKeyColumns(keyAccountOptions, keyGroupOptions) : config.columns,
     [config.columns, keyAccountOptions, keyGroupOptions, props.kind],
@@ -891,7 +927,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const actions = (row: JsonObject): ReactNode => (
     <>
       {props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "cursor-accounts" ? (
-        <button type="button" className="icon-btn ghost" title="配置账号" aria-label="配置账号" onClick={() => setSelected(row)}>
+        <button type="button" className="icon-btn ghost" title="配置账号" aria-label="配置账号" onClick={() => openSelected(row)}>
           <Pencil size={15} />
         </button>
       ) : config.actions?.slice(0, 2).map((action) => (
@@ -920,12 +956,12 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   );
 
   return (
-    <div className="console-page">
-      <PageHeader
+    <div ref={pageRef} className={`console-page ${props.kind === "codex-accounts" ? "codex-pool" : ""}`} >
+      {!codexWorkspaceOpen ? <PageHeader
         eyebrow={resourceWorkspaceOpen ? `${keyProvider ?? accountProvider} · ${keyWorkspaceOpen ? "Keys" : "账号池"}` : config.eyebrow}
         title={resourceWorkspaceOpen ? text(selected?.[config.idField], config.title) : config.title}
         description={resourceWorkspaceOpen ? (keyWorkspaceOpen ? "Key 的额度、实际启用候选、路由、模型策略与能力配置。" : "账号的完整状态、额度、调度、代理与操作配置。所有区域随页面自然滚动。") : config.description}
-        meta={resourceWorkspaceOpen ? <><Pill tone="info">{keyWorkspaceOpen ? "Key 配置工作区" : "账号工作区"}</Pill><span className="mono">{text(selected?.[config.idField])}</span></> : config.readOnly ? <Pill tone="neutral">read only view</Pill> : <Pill tone="info">server-side validation</Pill>}
+        meta={resourceWorkspaceOpen ? <><Pill tone="info">{keyWorkspaceOpen ? "Key 配置工作区" : "账号工作区"}</Pill><span className="mono">{text(selected?.[config.idField])}</span></> : props.kind === "codex-accounts" ? <span>选择账号编辑配置，返回时保留筛选与位置</span> : config.readOnly ? <Pill tone="neutral">read only view</Pill> : <Pill tone="info">server-side validation</Pill>}
         actions={
           resourceWorkspaceOpen ? (
             <>
@@ -948,14 +984,22 @@ export function InventoryPage(props: { kind: InventoryKind }) {
             </>
           )
         }
-      />
+      /> : null}
 
       {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
-      {props.kind === "codex-accounts" ? <CapacityFreshness generatedAt={capacityRuntime.generatedAt} instanceId={capacityRuntime.instanceId} uptimeMs={capacityRuntime.uptimeMs} error={capacityRuntime.error} /> : null}
+      {props.kind === "codex-accounts" && !codexWorkspaceOpen ? <CapacityFreshness generatedAt={capacityRuntime.generatedAt} instanceId={capacityRuntime.instanceId} uptimeMs={capacityRuntime.uptimeMs} error={capacityRuntime.error} /> : null}
 
       {accountWorkspaceOpen && selected ? (
         <section className="console-account-workspace" aria-label={`${text(selected[config.idField])} 账号配置`}>
           <AccountEditor
+            key={`${accountProvider}:${text(selected.name)}`}
+            navigation={codexWorkspaceOpen ? {
+              onBack: returnToAccounts,
+              onPrevious: selectedAccountIndex > 0 ? () => openSelected(rows[selectedAccountIndex - 1]) : undefined,
+              onNext: selectedAccountIndex >= 0 && selectedAccountIndex < rows.length - 1 ? () => openSelected(rows[selectedAccountIndex + 1]) : undefined,
+              position: selectedAccountIndex + 1,
+              total: rows.length,
+            } : undefined}
             provider={accountProvider}
             account={selected}
             runtime={capacityRuntime.accounts[text(selected.name)]}
@@ -990,9 +1034,9 @@ export function InventoryPage(props: { kind: InventoryKind }) {
               { label: "其中不可用", value: Object.keys(keyAccountSummary).length ? compactNumber(keyAccountSummary.unavailable_count) : "—", hint: "需要检查", tone: numberValue(keyAccountSummary.unavailable_count) > 0 ? "danger" : "neutral" },
             ] : [
               { label: "总数", value: compactNumber(total), hint: `${rows.length} loaded`, tone: "info" },
-              { label: "Active", value: compactNumber(summary?.active_count), hint: "当前可路由", tone: "success" },
-              { label: "Disabled", value: compactNumber(summary?.disabled_count), hint: "已停用", tone: numberValue(summary?.disabled_count) > 0 ? "warning" : "neutral" },
-              { label: "Unavailable", value: compactNumber(summary?.unavailable_count), hint: "不可用", tone: numberValue(summary?.unavailable_count) > 0 ? "danger" : "neutral" },
+              { label: props.kind === "codex-accounts" ? "已启用" : "Active", value: compactNumber(summary?.active_count), hint: "当前可路由", tone: "success" },
+              { label: props.kind === "codex-accounts" ? "已停用" : "Disabled", value: compactNumber(summary?.disabled_count), hint: "已停用", tone: numberValue(summary?.disabled_count) > 0 ? "warning" : "neutral" },
+              { label: props.kind === "codex-accounts" ? "不可用" : "Unavailable", value: compactNumber(summary?.unavailable_count), hint: "不可用", tone: numberValue(summary?.unavailable_count) > 0 ? "danger" : "neutral" },
             ]}
           />
 
@@ -1014,7 +1058,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
             <label className="console-compact-field"><span>问题</span><select value={issue} onChange={(event) => { setIssue(event.target.value); setOffset(0); }}><option value="">全部</option><option value="abnormal">仅异常</option></select></label>
           ) : null}
         </Toolbar>
-        <DataTable rows={displayRows} columns={tableColumns} onSelect={setSelected} rowActions={config.readOnly ? undefined : actions} />
+        <DataTable rows={displayRows} columns={tableColumns} onSelect={openSelected} rowActions={config.readOnly ? undefined : actions} />
         {total > limit ? <Pager offset={offset} limit={limit} total={total} onChange={setOffset} /> : null}
           </Panel>
 
