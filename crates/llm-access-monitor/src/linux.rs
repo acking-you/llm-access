@@ -79,16 +79,27 @@ fn is_monitored_service_unit(name: &str) -> bool {
     (name == "llm-access" || (name.starts_with("llm-access-") && name != "llm-access-monitor"))
         || name == "juicefs-llm-access"
         || name == "juicefs-llm-access-usage"
-        || name == "http-client-cli"
+        || is_http_cli_service(name)
+}
+
+fn is_http_cli_service(name: &str) -> bool {
+    name == "http-client-cli"
         || name.starts_with("http-client-cli-")
         || name.starts_with("http-client-cli@")
+        || name == "http-proxy-cli"
+        || name.starts_with("http-proxy-cli-")
+        || name.starts_with("http-proxy-cli@")
+}
+
+fn is_http_cli_process(name: &str) -> bool {
+    matches!(name, "http-client-cli" | "http-proxy-cli")
 }
 
 fn is_monitored_process(name: &str) -> bool {
     name == "llm-access"
         || (name.starts_with("llm-access-") && name != "llm-access-monitor")
         || name == "juicefs"
-        || name == "http-client-cli"
+        || is_http_cli_process(name)
 }
 
 fn is_external_network_interface(name: &str) -> bool {
@@ -124,7 +135,7 @@ fn service_unit(cgroup: &str) -> Option<String> {
 
 fn service_family(service: &str, process_name: &str) -> Option<&'static str> {
     let service = service.strip_suffix(".service").unwrap_or(service);
-    if process_name == "http-client-cli" || service.starts_with("http-client-cli") {
+    if is_http_cli_process(process_name) || is_http_cli_service(service) {
         return Some("http_client_cli");
     }
     if is_monitored_service_unit(service) && !service.starts_with("juicefs-") {
@@ -909,9 +920,15 @@ mod tests {
             service_family("http-client-cli@proxy.service", "http-client-cli"),
             Some("http_client_cli")
         );
+        assert!(is_http_cli_process("http-proxy-cli"));
+        assert!(is_monitored_process("http-proxy-cli"));
         assert_eq!(
             service_unit("/system.slice/http-client-cli@proxy.service"),
             Some("http-client-cli@proxy.service".to_owned())
+        );
+        assert_eq!(
+            service_unit("/system.slice/http-proxy-cli-aws-sg.service"),
+            Some("http-proxy-cli-aws-sg.service".to_owned())
         );
     }
 

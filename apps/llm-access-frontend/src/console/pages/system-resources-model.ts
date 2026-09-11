@@ -66,7 +66,8 @@ export function chartSegments(points: Point[], key: string, from: number, to: nu
 
 export function processFamily(process: Process): "llm-access" | "juicefs" | "http-client-cli" | "other" {
   if (process.service.startsWith("juicefs-") || process.name === "juicefs") return "juicefs";
-  if (process.name === "http-client-cli" || process.service.startsWith("http-client-cli")) return "http-client-cli";
+  if ((process.name === "http-client-cli" || process.name === "http-proxy-cli")
+    || process.service.startsWith("http-client-cli") || process.service.startsWith("http-proxy-cli")) return "http-client-cli";
   if (process.service.startsWith("llm-access") || process.name.startsWith("llm-access")) return "llm-access";
   return "other";
 }
