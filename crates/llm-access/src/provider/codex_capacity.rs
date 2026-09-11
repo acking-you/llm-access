@@ -94,11 +94,20 @@ pub(crate) struct SessionCapacitySnapshot {
     pub roots_used: u64,
     pub roots_reserved: u64,
     pub mounted_sessions: u64,
+    pub mounted_grandchildren: u64,
     pub native_subagent_threads: u64,
     pub new_children_in_window: u64,
     pub subagent_slots_remaining: u64,
+    pub grandchild_slots_remaining: u64,
     pub in_flight: u64,
     pub next_root_expiry_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MountTarget {
+    session_id: String,
+    parent_thread_id: String,
+    depth: u8,
 }
 
 #[derive(Debug)]
@@ -185,6 +194,25 @@ impl AccountSessions {
                 .is_some_and(|seen| now.saturating_duration_since(seen) < window)
     }
 
+    fn refresh_ancestors(&mut self, owner: &str, parent_thread_id: Option<&str>, now: Instant) {
+        let mut parent_thread_id = parent_thread_id.map(str::to_owned);
+        while let Some(thread_id) = parent_thread_id {
+            let next_parent =
+                self.bindings
+                    .iter_mut()
+                    .find_map(|((class, binding_owner, _), binding)| {
+                        (*class == SessionClass::Ordinary
+                            && binding_owner == owner
+                            && binding.assignment.thread_id == thread_id)
+                            .then(|| {
+                                binding.last_seen = Some(now);
+                                binding.assignment.parent_thread_id.clone()
+                            })
+                    });
+            parent_thread_id = next_parent.flatten();
+        }
+    }
+
     fn snapshot(
         &self,
         policy: CodexSessionCapacityConfig,
@@ -209,6 +237,15 @@ impl AccountSessions {
                 binding.assignment.synthetic_subagent && Self::child_active(binding, window, now)
             })
             .count() as u64;
+        let mounted_grandchildren = self
+            .ordinary_bindings()
+            .filter(|binding| {
+                binding.assignment.synthetic_subagent
+                    && binding.assignment.synthetic_subagent_depth >= 2
+                    && Self::child_active(binding, window, now)
+            })
+            .count() as u64;
+        let mounted_root_children = mounted_sessions.saturating_sub(mounted_grandchildren);
         let new_children_in_window = self
             .new_children
             .iter()
@@ -218,6 +255,7 @@ impl AccountSessions {
             roots_used: active_roots.len() as u64,
             roots_reserved: reserved_roots.len() as u64,
             mounted_sessions,
+            mounted_grandchildren,
             native_subagent_threads: self
                 .ordinary_bindings()
                 .filter(|binding| {
@@ -231,12 +269,33 @@ impl AccountSessions {
                 let per_root_remaining = active_roots
                     .len()
                     .saturating_mul(policy.max_children_per_root as usize)
-                    .saturating_sub(mounted_sessions as usize)
+                    .saturating_sub(mounted_root_children as usize)
                     as u64;
                 let window_remaining = policy
                     .max_new_children_per_window
                     .saturating_sub(new_children_in_window);
                 per_root_remaining.min(window_remaining)
+            } else {
+                0
+            },
+            grandchild_slots_remaining: if policy.subagent_fallback_enabled {
+                let direct_children = self
+                    .ordinary_bindings()
+                    .filter(|binding| {
+                        binding.assignment.synthetic_subagent
+                            && binding.assignment.synthetic_subagent_depth <= 1
+                            && Self::child_active(binding, window, now)
+                    })
+                    .count();
+                direct_children
+                    .saturating_mul(policy.max_children_per_root as usize)
+                    .saturating_sub(mounted_grandchildren as usize)
+                    .min(
+                        policy
+                            .max_new_children_per_window
+                            .saturating_sub(new_children_in_window)
+                            as usize,
+                    ) as u64
             } else {
                 0
             },
@@ -297,6 +356,7 @@ impl AccountSessions {
                         .as_ref()
                         .map(|parent| account_node_id(identity, &input.owner, parent)),
                     synthetic_subagent: false,
+                    synthetic_subagent_depth: 0,
                 }
             });
         if input.class == SessionClass::InternalReview {
@@ -330,15 +390,20 @@ impl AccountSessions {
                 snapshot.new_children_in_window,
                 now,
             ) {
-                Ok(host) => {
+                Ok(target) => {
                     return Ok((
                         SessionAssignment {
-                            session_id: host.to_string(),
+                            session_id: target.session_id,
                             thread_id: normal.thread_id,
-                            parent_thread_id: Some(host.to_string()),
+                            parent_thread_id: Some(target.parent_thread_id),
                             synthetic_subagent: true,
+                            synthetic_subagent_depth: target.depth,
                         },
-                        "subagent_fallback",
+                        if target.depth >= 2 {
+                            "subagent_grandchild_fallback"
+                        } else {
+                            "subagent_fallback"
+                        },
                     ));
                 },
                 // Once this account has exposed a root, standalone requests
@@ -368,6 +433,7 @@ impl AccountSessions {
                     .ordinary_bindings()
                     .filter(|binding| {
                         binding.assignment.synthetic_subagent
+                            && binding.assignment.synthetic_subagent_depth <= 1
                             && binding.assignment.session_id == normal.session_id
                             && Self::child_active(binding, window, now)
                     })
@@ -397,7 +463,7 @@ impl AccountSessions {
         active_roots: &HashSet<String>,
         new_children_in_window: u64,
         now: Instant,
-    ) -> Result<&str, &'static str> {
+    ) -> Result<MountTarget, &'static str> {
         let window = Duration::from_secs(policy.window_seconds);
         let pending_children = self
             .ordinary_bindings()
@@ -421,6 +487,7 @@ impl AccountSessions {
                     .ordinary_bindings()
                     .filter(|binding| {
                         binding.assignment.synthetic_subagent
+                            && binding.assignment.synthetic_subagent_depth <= 1
                             && binding.assignment.session_id == *id
                             && Self::child_active(binding, window, now)
                     })
@@ -433,14 +500,61 @@ impl AccountSessions {
                     .then_with(|| left.2.cmp(&right.2))
                     .then_with(|| left.0.cmp(right.0))
             });
-        let Some((host, _, _)) = host else {
-            return Err(if same_owner_root {
-                "session_subagents_full"
-            } else {
-                "session_no_eligible_host"
+        if let Some((host, _, _)) = host {
+            return Ok(MountTarget {
+                session_id: host.clone(),
+                parent_thread_id: host.clone(),
+                depth: 1,
             });
-        };
-        Ok(host)
+        }
+        if !same_owner_root {
+            return Err("session_no_eligible_host");
+        }
+        // Once every root has consumed its direct child slots, use the
+        // least-loaded direct child as a depth-2 host. This preserves the
+        // root session and prompt-cache affinity while retaining parentage.
+        let grandchild_host = self
+            .bindings
+            .iter()
+            .filter_map(|((class, binding_owner, _), binding)| {
+                if *class != SessionClass::Ordinary
+                    || binding_owner != owner
+                    || !binding.assignment.synthetic_subagent
+                    || binding.assignment.synthetic_subagent_depth > 1
+                    || !active_roots.contains(&binding.assignment.session_id)
+                    || !Self::child_active(binding, window, now)
+                {
+                    return None;
+                }
+                let descendants = self
+                    .ordinary_bindings()
+                    .filter(|candidate| {
+                        candidate.assignment.synthetic_subagent
+                            && candidate.assignment.parent_thread_id.as_deref()
+                                == Some(binding.assignment.thread_id.as_str())
+                            && Self::child_active(candidate, window, now)
+                    })
+                    .count() as u64;
+                (descendants < policy.max_children_per_root).then_some((
+                    binding.assignment.session_id.clone(),
+                    binding.assignment.thread_id.clone(),
+                    descendants,
+                    binding.last_seen,
+                ))
+            })
+            .min_by(|left, right| {
+                left.2
+                    .cmp(&right.2)
+                    .then_with(|| left.3.cmp(&right.3))
+                    .then_with(|| left.1.cmp(&right.1))
+            });
+        grandchild_host
+            .map(|(session_id, parent_thread_id, _, _)| MountTarget {
+                session_id,
+                parent_thread_id,
+                depth: 2,
+            })
+            .ok_or("session_subagents_full")
     }
 }
 
@@ -755,21 +869,27 @@ impl SessionLease {
     pub fn mark_sent(&self, now: Instant) {
         let mut accounts = self.capacity.accounts.lock();
         let account = accounts.get_mut(&self.identity).expect("leased account");
-        let binding = account.bindings.get_mut(&self.key).expect("leased binding");
-        if self.key.0 == SessionClass::Ordinary
-            && binding.last_seen.is_none()
-            && binding.assignment.synthetic_subagent
-        {
+        let (first_synthetic_start, session_id, parent_thread_id) = {
+            let binding = account.bindings.get_mut(&self.key).expect("leased binding");
+            let first_synthetic_start = self.key.0 == SessionClass::Ordinary
+                && binding.last_seen.is_none()
+                && binding.assignment.synthetic_subagent;
+            binding.last_seen = Some(now);
+            (
+                first_synthetic_start,
+                binding.assignment.session_id.clone(),
+                binding.assignment.parent_thread_id.clone(),
+            )
+        };
+        if first_synthetic_start {
             account.new_children.push_back(now);
         }
-        binding.last_seen = Some(now);
         if self.key.0 == SessionClass::Ordinary {
-            account
-                .roots
-                .insert(binding.assignment.session_id.clone(), RootExposure {
-                    owner: self.key.1.clone(),
-                    last_seen: now,
-                });
+            account.refresh_ancestors(&self.key.1, parent_thread_id.as_deref(), now);
+            account.roots.insert(session_id, RootExposure {
+                owner: self.key.1.clone(),
+                last_seen: now,
+            });
         }
     }
 }
@@ -1242,13 +1362,13 @@ mod tests {
 
         // A pending child consumes its host slot before it is sent. The next
         // conversation is rejected instead of opening a new root.
-        assert_eq!(
-            sessions
-                .reserve(&route, &input("next-root"), now)
-                .expect_err("child capacity should reject")
-                .reason,
-            "session_subagents_full"
-        );
+        let grandchild = sessions
+            .reserve(&route, &input("next-root"), now)
+            .expect("grandchild fallback should be admitted")
+            .expect("grandchild lease");
+        assert_eq!(grandchild.decision, "subagent_grandchild_fallback");
+        assert_eq!(grandchild.assignment.synthetic_subagent_depth, 2);
+        drop(grandchild);
         drop(child);
         let retry = sessions
             .reserve(&route, &input("retry"), now)
@@ -1375,18 +1495,17 @@ mod tests {
             .expect("capacity test fixture");
         child.mark_sent(now);
         drop(child);
-        assert_eq!(
-            sessions
-                .reserve(&route, &input("two"), now)
-                .expect_err("capacity must reject")
-                .reason,
-            "session_subagents_full"
-        );
+        let grandchild = sessions
+            .reserve(&route, &input("two"), now)
+            .expect("grandchild fallback should be admitted")
+            .expect("grandchild lease");
+        assert_eq!(grandchild.decision, "subagent_grandchild_fallback");
+        drop(grandchild);
         route.session_capacity.max_children_per_root = 4;
         route.session_capacity.max_new_children_per_window = 1;
         assert_eq!(
             sessions
-                .reserve(&route, &input("two"), now)
+                .reserve(&route, &input("three"), now)
                 .expect_err("capacity must reject")
                 .reason,
             "session_new_children_limit"
@@ -1416,13 +1535,67 @@ mod tests {
             .expect("capacity test fixture")
             .expect("capacity test fixture");
         child.mark_sent(now);
-        assert!(sessions
+        let grandchild = sessions
             .reserve(&route, &input("other"), now + Duration::from_secs(120))
-            .is_err());
+            .expect("pinned root should use a grandchild fallback")
+            .expect("grandchild lease");
+        assert_eq!(grandchild.assignment.synthetic_subagent_depth, 2);
+        drop(grandchild);
         drop(child);
         assert!(sessions
             .reserve(&route, &input("other"), now + Duration::from_secs(120))
             .is_ok());
+    }
+
+    #[test]
+    fn active_grandchild_keeps_its_parent_eligible_as_a_host() {
+        let sessions = Arc::new(CodexSessionCapacity::default());
+        let mut route = route();
+        route.session_capacity.max_children_per_root = 2;
+        route.session_capacity.max_new_children_per_window = 10;
+        let now = Instant::now();
+        let root = sessions
+            .reserve(&route, &input("root"), now)
+            .expect("capacity test fixture")
+            .expect("capacity test fixture");
+        root.mark_sent(now);
+        drop(root);
+        let child = sessions
+            .reserve(&route, &input("child"), now)
+            .expect("capacity test fixture")
+            .expect("capacity test fixture");
+        child.mark_sent(now);
+        drop(child);
+        let second_child = sessions
+            .reserve(&route, &input("second-child"), now)
+            .expect("capacity test fixture")
+            .expect("capacity test fixture");
+        second_child.mark_sent(now);
+        drop(second_child);
+
+        let grandchild_time = now + Duration::from_secs(50);
+        let grandchild = sessions
+            .reserve(&route, &input("grandchild"), grandchild_time)
+            .expect("grandchild fallback should be admitted")
+            .expect("grandchild lease");
+        assert_eq!(grandchild.assignment.synthetic_subagent_depth, 2);
+        grandchild.mark_sent(grandchild_time);
+        drop(grandchild);
+        let second_grandchild = sessions
+            .reserve(&route, &input("second-grandchild"), grandchild_time)
+            .expect("second grandchild fallback should be admitted")
+            .expect("second grandchild lease");
+        assert_eq!(second_grandchild.assignment.synthetic_subagent_depth, 2);
+        second_grandchild.mark_sent(grandchild_time);
+        drop(second_grandchild);
+
+        let later = now + Duration::from_secs(100);
+        let continued = sessions
+            .reserve(&route, &input("continued"), later)
+            .expect("active grandchild host should remain eligible")
+            .expect("continued lease");
+        assert_eq!(continued.decision, "subagent_grandchild_fallback");
+        assert_eq!(continued.assignment.synthetic_subagent_depth, 2);
     }
 
     #[test]

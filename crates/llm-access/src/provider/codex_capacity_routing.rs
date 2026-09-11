@@ -406,10 +406,15 @@ pub(super) fn capacity_rejection_response(
         rejection.reason, rejection.retry_after_ms
     );
     super::usage_meta::capture_error_message(meta, &message);
+    let phase = if rejection.reason == "session_subagents_full" {
+        "subagent_grandchild_fallback"
+    } else {
+        "subagent_fallback"
+    };
     append_routing_diagnostic_event(
         meta,
         "codex_session_events",
-        json!({"decision": "reject", "phase": "subagent_fallback", "reason": rejection.reason, "capacity": rejection}),
+        json!({"decision": "reject", "phase": phase, "reason": rejection.reason, "capacity": rejection}),
     );
     let mut response =
         codex_surface_error_response_with_code(endpoint, status, &message, Some(rejection.reason));
@@ -466,6 +471,7 @@ pub(super) fn project_account_identity(
                     .as_ref()
                     .map(|parent| codex_account_node_id(&route.rpm_identity, owner, parent)),
                 synthetic_subagent: false,
+                synthetic_subagent_depth: 0,
             })
         });
     let Some(assignment) = assignment else {

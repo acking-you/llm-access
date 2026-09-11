@@ -41,7 +41,7 @@ export function CodexCapacityCell({ runtime }: { runtime?: JsonObject }) {
   return <div className="console-capacity-cell">
     <span>RPM <b>{text(rpm.observed)} / {text(rpm.limit)}</b></span>
     <span>并发 <b>{text(concurrency.in_flight)} / {text(concurrency.limit, "∞")}</b></span>
-    <span>根会话 <b>{numberValue(policy.max_root_sessions) ? `${text(sessions.roots_used)} / ${text(policy.max_root_sessions)}` : "未限制"}</b> · 挂载 {text(sessions.mounted_sessions, "0")} · 剩余 {text(sessions.subagent_slots_remaining, "0")}</span>
+    <span>根会话 <b>{numberValue(policy.max_root_sessions) ? `${text(sessions.roots_used)} / ${text(policy.max_root_sessions)}` : "未限制"}</b> · 挂载 {text(sessions.mounted_sessions, "0")}（孙 {text(sessions.mounted_grandchildren, "0")}） · 剩余 {text(sessions.subagent_slots_remaining, "0")}</span>
     {numberValue(runtime.cooldown_ms) > 0 ? <Pill tone="warning">冷却 {formatDuration(runtime.cooldown_ms)}</Pill> : null}
   </div>;
 }
@@ -60,7 +60,9 @@ export function CodexCapacityDetail({ runtime }: { runtime?: JsonObject }) {
       { label: "占用并发", value: `${text(concurrency.in_flight)} / ${text(concurrency.limit, "∞")}` },
       { label: "根会话预占", value: text(sessions.roots_reserved) },
       { label: "挂载会话", value: text(sessions.mounted_sessions) },
+      { label: "其中孙线程挂载", value: text(sessions.mounted_grandchildren) },
       { label: "剩余子线程额度", value: text(sessions.subagent_slots_remaining) },
+      { label: "剩余孙线程额度", value: text(sessions.grandchild_slots_remaining) },
       { label: "原生子线程", value: text(sessions.native_subagent_threads) },
       { label: "窗口内新挂载", value: `${text(sessions.new_children_in_window)} / ${text(policy.max_new_children_per_window)}` },
       { label: "每根挂载上限", value: text(policy.max_children_per_root) },
@@ -74,9 +76,9 @@ export function CodexCapacityDetail({ runtime }: { runtime?: JsonObject }) {
   </section>;
 }
 
-const decisionLabels: Record<string, string> = { identity_projection: "身份转换", retry_account: "尝试其他账号", skip: "跳过账号", reject: "容量拒绝", reuse: "复用会话", new_root: "新建根会话", native_subagent: "原生子线程", subagent_fallback: "子线程挂载", websocket_reuse: "连接内复用" };
+const decisionLabels: Record<string, string> = { identity_projection: "身份转换", retry_account: "尝试其他账号", skip: "跳过账号", reject: "容量拒绝", reuse: "复用会话", new_root: "新建根会话", native_subagent: "原生子线程", subagent_fallback: "子线程挂载", subagent_grandchild_fallback: "孙线程挂载", websocket_reuse: "连接内复用" };
 const reasonLabels: Record<string, string> = { route_hydration: "账号路由加载失败", account_auth: "账号认证准备失败", account_auth_refresh: "账号认证刷新失败", upstream_client: "上游连接准备失败", websocket_upstream_handshake: "WebSocket 握手失败", websocket_send_failed: "WebSocket 首帧发送失败", upstream_transport: "上游传输失败", upstream_auth: "上游认证失败", retryable: "上游可重试错误", server_overloaded: "上游过载", stream: "输出前流失败", session_roots_full: "根会话容量已满", session_children_full: "根下挂载已满", session_subagents_full: "账号子线程额度已用尽", session_new_children_limit: "窗口内新挂载已满", session_no_eligible_host: "没有可用的同调用方宿主", session_identity_required: "缺少稳定的会话标识，请提供 session ID", session_continuation_unbound: "续接缺少原账号绑定，需提供完整历史", session_continuation_account_unavailable: "续接所属账号当前不可用", account_rpm_limit: "RPM 已满", account_rpm_limit_exceeded: "RPM 已满" };
-const phaseLabels: Record<string, string> = { route_preflight: "请求发送前", upstream_precommit: "尚未向客户端输出", normal: "普通选号", subagent_first: "优先挂载子线程", subagent_fallback: "子线程挂载" };
+const phaseLabels: Record<string, string> = { route_preflight: "请求发送前", upstream_precommit: "尚未向客户端输出", normal: "普通选号", subagent_first: "优先挂载子线程", subagent_fallback: "子线程挂载", subagent_grandchild_fallback: "孙线程挂载" };
 
 export function CodexSessionUsage({ diagnostics }: { diagnostics: JsonObject }) {
   const events = listAt(diagnostics, "codex_session_events");
@@ -104,10 +106,10 @@ export function CodexSessionUsage({ diagnostics }: { diagnostics: JsonObject }) 
       const retryMs = capacity.retry_after_ms ?? rpm.retry_after_ms;
       const needsHistory = reason === "session_identity_required" || reason === "session_continuation_unbound";
       // Render recorded phases only: historical events may not include one.
-      const phase = text(event.phase, event.decision === "subagent_fallback" ? "subagent_fallback" : "");
+      const phase = text(event.phase, event.decision === "subagent_fallback" || event.decision === "subagent_grandchild_fallback" ? event.decision : "");
       const identityFields = listAt(event, "fields");
       return <li key={index}><strong>{text(event.account, "请求")} · {decisionLabels[text(event.decision)] ?? text(event.decision)}</strong>
-        {phase ? <Pill tone={phase === "subagent_fallback" ? "warning" : "neutral"}>{phaseLabels[phase] ?? phase}</Pill> : null}
+        {phase ? <Pill tone={phase === "subagent_fallback" || phase === "subagent_grandchild_fallback" ? "warning" : "neutral"}>{phaseLabels[phase] ?? phase}</Pill> : null}
         {boolValue(event.rpm_exempt) ? <Pill tone="info">RPM 豁免</Pill> : null}
         {boolValue(event.turn_state_dropped) ? <span>已移除原账号的 Turn State，避免粘回原路由</span> : null}
         {boolValue(event.account_changed) ? <span>换号：{text(event.previous_account)} → {text(event.account)}</span> : null}
@@ -115,7 +117,8 @@ export function CodexSessionUsage({ diagnostics }: { diagnostics: JsonObject }) 
         {reason ? <span>{reasonLabels[reason] ?? reason}</span> : null}
         {rpm.limit !== undefined ? <span>RPM {text(rpm.observed)} / {text(rpm.limit)}</span> : null}
         {!reason.startsWith("account_rpm_limit") && capacity.roots_used !== undefined && numberValue(rootLimit) > 0 ? <span>根占用 {text(capacity.roots_used)} / {text(rootLimit)}</span> : null}
-        {capacity.mounted_sessions !== undefined ? <span>挂载 {text(capacity.mounted_sessions)}</span> : null}
+        {capacity.mounted_sessions !== undefined ? <span>挂载 {text(capacity.mounted_sessions)}（孙 {text(capacity.mounted_grandchildren, "0")}）</span> : null}
+        {capacity.grandchild_slots_remaining !== undefined ? <span>剩余孙线程额度 {text(capacity.grandchild_slots_remaining)}</span> : null}
         {capacity.new_children_in_window !== undefined ? <span>窗口内新挂载 {text(capacity.new_children_in_window)} / {text(limits.max_new_children_per_window)}</span> : null}
         {!needsHistory && numberValue(retryMs) > 0 ? <span>建议等待 {formatDuration(retryMs)}</span> : null}
         {identityFields.length ? <details><summary>查看身份字段转换（{identityFields.length}）</summary><KeyValueGrid items={identityFields.map((field) => ({ label: text(field.field), value: <span className="mono small">{text(field.client)} → {text(field.upstream)}</span> }))} /><p className="muted small">Installation：{text(event.installation_id)}。响应中的身份字段还原为客户端值。</p></details> : null}
@@ -128,7 +131,7 @@ export function CodexSessionUsage({ diagnostics }: { diagnostics: JsonObject }) 
     {assignment.thread_id ? <KeyValueGrid items={[
       { label: "客户端 session", value: text(selected.client_session_id) }, { label: "客户端 thread", value: text(selected.client_thread_id) },
       { label: "上游根 session", value: text(assignment.session_id) }, { label: "上游 thread", value: text(assignment.thread_id) },
-      { label: "上游 parent", value: text(assignment.parent_thread_id) }, { label: "实际账号", value: text(selected.account) },
+      { label: "上游 parent", value: text(assignment.parent_thread_id) }, { label: "挂载层级", value: numberValue(assignment.synthetic_subagent_depth) >= 2 ? "孙线程" : boolValue(assignment.synthetic_subagent) ? "子线程" : "根线程" }, { label: "实际账号", value: text(selected.account) },
     ]} /> : null}
     <p className="muted small">身份映射摘要独立于完整 Body 日志保存。Headers 与其他请求字段可在下方“消息与 Headers”“完整请求与响应”查看；普通成功请求的完整 Body 需要启用 Key 的完整请求日志。</p>
   </section>;

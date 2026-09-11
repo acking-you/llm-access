@@ -852,7 +852,7 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
   const badges: UsageBadge[] = [];
   const capacity = asObject(diagnostics.codex_session_capacity);
   const assignment = asObject(capacity.assignment);
-  if (boolValue(assignment.synthetic_subagent)) badges.push({ label: "子线程挂载", tone: "warning", title: `${text(capacity.account)} · ${text(assignment.session_id)} → ${text(assignment.thread_id)}` });
+  if (boolValue(assignment.synthetic_subagent)) badges.push({ label: numberValue(assignment.synthetic_subagent_depth) >= 2 ? "孙线程挂载" : "子线程挂载", tone: "warning", title: `${text(capacity.account)} · ${text(assignment.session_id)} → ${text(assignment.thread_id)} · parent ${text(assignment.parent_thread_id)}` });
   else if (text(capacity.decision, "") === "new_root") badges.push({ label: "新根会话", tone: "info" });
   const moderation = moderationFallback(row);
   if (moderation) badges.push({
