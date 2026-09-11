@@ -1518,7 +1518,7 @@ pub(super) fn codex_route_for_account(
 }
 
 #[tokio::test]
-async fn codex_capacity_default_fills_children_then_rejects_without_a_new_root() {
+async fn codex_capacity_default_fills_children_and_grandchildren_before_rate_limit() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("codex upstream env lock");
@@ -1527,7 +1527,11 @@ async fn codex_capacity_default_fills_children_then_rejects_without_a_new_root()
         spawn_codex_test_upstream(captured.clone(), post(fake_codex_responses)).await;
     std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream_base);
     let mut route = codex_route_for_account("default-capacity", "token");
-    route.session_capacity = Default::default();
+    route.session_capacity = llm_access_core::store::CodexSessionCapacityConfig {
+        max_children_per_root: 2,
+        max_new_children_per_window: 3,
+        ..Default::default()
+    };
     let store = Arc::new(RecordingControlStore::default());
     let state = super::ProviderState::new(
         store.clone(),
@@ -1536,7 +1540,7 @@ async fn codex_capacity_default_fills_children_then_rejects_without_a_new_root()
             kiro_route: static_kiro_route(),
         }),
     );
-    for index in 0..9 {
+    for index in 0..4 {
         let response = super::provider_entry(
             state.clone(),
             codex_limit_test_request("gpt-5.5", &format!("default-root-{index}")),
@@ -1557,16 +1561,16 @@ async fn codex_capacity_default_fills_children_then_rejects_without_a_new_root()
         .await
         .expect("read default-capacity rejection");
     assert_eq!(rejected_status, StatusCode::TOO_MANY_REQUESTS);
-    assert!(String::from_utf8_lossy(&rejected_body).contains("session_subagents_full"));
+    assert!(String::from_utf8_lossy(&rejected_body).contains("session_new_children_limit"));
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
     let requests = captured.requests.lock().expect("captured requests");
-    assert_eq!(requests.len(), 9);
+    assert_eq!(requests.len(), 4);
     let first_root = requests[0].session_id.as_ref().expect("first wire root");
     let threads = requests
         .iter()
         .map(|request| request.x_client_request_id.clone().expect("wire thread"))
         .collect::<HashSet<_>>();
-    assert_eq!(threads.len(), 9);
+    assert_eq!(threads.len(), 4);
     for (index, request) in requests.iter().enumerate() {
         let expected_root = first_root;
         assert_eq!(request.session_id.as_ref(), Some(expected_root));
@@ -1578,14 +1582,15 @@ async fn codex_capacity_default_fills_children_then_rejects_without_a_new_root()
         }
     }
     drop(requests);
-    wait_for_usage_event_count(store.as_ref(), 10).await;
+    wait_for_usage_event_count(store.as_ref(), 5).await;
     let runtime = state.codex_accounts_runtime(&["default-capacity".into()]);
     let account = &runtime["accounts"][0];
     assert_eq!(account["sessions"]["roots_used"], 1);
-    assert_eq!(account["sessions"]["mounted_sessions"], 8);
+    assert_eq!(account["sessions"]["mounted_sessions"], 3);
+    assert_eq!(account["sessions"]["mounted_grandchildren"], 1);
     assert_eq!(account["sessions"]["subagent_slots_remaining"], 0);
     assert_eq!(account["session_capacity"]["window_seconds"], 600);
-    assert_eq!(account["rpm"]["observed"], 9);
+    assert_eq!(account["rpm"]["observed"], 4);
 }
 
 #[tokio::test]
