@@ -19,6 +19,7 @@ const KIRO_MAX_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const KIRO_RETRY_AFTER_HINT_MAX_DELAY: Duration = Duration::from_secs(5 * 60);
 const SAME_ACCOUNT_RETRY_MAX_DELAY: Duration = KIRO_RETRY_AFTER_HINT_MAX_DELAY;
 const KIRO_RETRY_AFTER_MILLISECONDS_HEADER: &str = "x-amzn-kiro-ratelimit-retry-after";
+const AWS_RETRY_AFTER_MILLISECONDS_HEADER: &str = "x-amz-retry-after";
 const TRANSPORT_RETRY_MIN_DELAY_MS: u64 = 200;
 const TRANSPORT_RETRY_MAX_DELAY_MS: u64 = 2_000;
 const EMPTY_STREAM_RETRY_MIN_DELAY_MS: u64 = 100;
@@ -106,14 +107,22 @@ pub fn kiro_retry_after_hint_duration(headers: &HeaderMap, body: &str) -> Option
         .map(|duration| duration.min(KIRO_RETRY_AFTER_HINT_MAX_DELAY))
 }
 pub fn retry_after_header_duration(headers: &HeaderMap) -> Option<Duration> {
-    let seconds = headers
-        .get(header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    Some(Duration::from_secs(seconds))
+    if let Some(value) = headers
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+    {
+        let value = value.trim();
+        if let Ok(seconds) = value.parse::<u64>() {
+            return Some(Duration::from_secs(seconds));
+        }
+        let retry_at = httpdate::parse_http_date(value).ok()?;
+        return retry_at.duration_since(std::time::SystemTime::now()).ok();
+    }
+    headers
+        .get(AWS_RETRY_AFTER_MILLISECONDS_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
 }
 pub fn randomized_same_account_retry_delay(reason: SameAccountRetryReason) -> Duration {
     let (min_ms, max_ms) = match reason {

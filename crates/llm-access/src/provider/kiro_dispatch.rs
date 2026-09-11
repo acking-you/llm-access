@@ -2923,7 +2923,11 @@ async fn call_kiro_generate_for_route_inner(
             KiroUpstreamFailureAction::RetryableStatus {
                 retry_after,
             } => {
-                last_failure = Some(failure.with_kind(KiroRouteFailureKind::RetryNext));
+                last_failure = Some(
+                    failure
+                        .with_kind(KiroRouteFailureKind::RetryNext)
+                        .with_retry_after(retry_after),
+                );
                 if attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
                     && record_same_account_retry_and_sleep(
                         usage_meta,
@@ -3103,7 +3107,11 @@ pub async fn call_kiro_mcp_for_route(
             KiroUpstreamFailureAction::RetryableStatus {
                 retry_after,
             } => {
-                last_failure = Some(failure.with_kind(KiroRouteFailureKind::RetryNext));
+                last_failure = Some(
+                    failure
+                        .with_kind(KiroRouteFailureKind::RetryNext)
+                        .with_retry_after(retry_after),
+                );
                 if attempt < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
                     && record_same_account_retry_and_sleep(
                         usage_meta,
