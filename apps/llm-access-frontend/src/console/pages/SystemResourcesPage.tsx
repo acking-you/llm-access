@@ -28,9 +28,9 @@ async function monitorFetch<T>(path: string, signal: AbortSignal): Promise<T> { 
 type ChartSeries = { metric: string; label: string; color: string; format?: (value: number | null) => string };
 
 function InteractiveChart({ points, series, hoverAt, onHoverAt }: { points: Point[]; series: ChartSeries[]; hoverAt: number | null; onHoverAt: (value: number | null) => void }) {
-  const values = series.map((item) => points.map((p) => num(p.metrics, item.metric)));
-  const known = values.flat().filter((v): v is number => v != null);
-  if (known.length < 2) return <div className="console-empty-state">等待两个采样点</div>;
+  const values = series.map((item) => points.map((p) => num(p.metrics, item.metric) ?? 0));
+  const known = values.flat();
+  if (points.length < 2) return <div className="console-empty-state">等待两个采样点</div>;
   const min = Math.min(...known); const max = Math.max(...known); const span = max - min || 1;
   const start = points[0].sampled_at_ms;
   const duration = Math.max(1, points[points.length - 1].sampled_at_ms - start);
@@ -41,9 +41,9 @@ function InteractiveChart({ points, series, hoverAt, onHoverAt }: { points: Poin
     <svg className="llm-resource-chart" viewBox="0 0 100 100" role="img" aria-label={`${series.map((item) => item.label).join(" / ")} history`}
       onPointerMove={(event) => { const rect = event.currentTarget.getBoundingClientRect(); const x = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)); const index = Math.max(0, Math.min(points.length - 1, Math.round(x * (points.length - 1)))); onHoverAt(points[index].sampled_at_ms); }}
       onPointerLeave={() => onHoverAt(null)}>
-      {series.map((item, seriesIndex) => { let connected = false; const path = values[seriesIndex].map((v, i) => { if (v == null) { connected = false; return ""; } const command = connected ? "L" : "M"; connected = true; return `${command}${((points[i].sampled_at_ms - start) / duration) * 100},${96 - ((v - min) / span) * 88}`; }).join(" "); return <path key={item.metric} fill="none" stroke={item.color} strokeWidth="1.5" d={path}/>; })}
+      {series.map((item, seriesIndex) => { const path = values[seriesIndex].map((v, i) => `${i === 0 ? "M" : "L"}${((points[i].sampled_at_ms - start) / duration) * 100},${96 - ((v - min) / span) * 88}`).join(" "); return <path key={item.metric} fill="none" stroke={item.color} strokeWidth="1.5" d={path}/>; })}
       {hoverX != null ? <line x1={hoverX} x2={hoverX} y1="4" y2="96" stroke="currentColor" strokeDasharray="1.5 1.5" opacity="0.45"/> : null}
-      {hover != null ? series.map((item, seriesIndex) => { const value = values[seriesIndex][hover]; return value == null ? null : <circle key={item.metric} cx={hoverX ?? 0} cy={96 - ((value - min) / span) * 88} r="2.2" fill={item.color} stroke="var(--card)" strokeWidth="0.8"/>; }) : null}
+      {hover != null ? series.map((item, seriesIndex) => { const value = values[seriesIndex][hover]; return <circle key={item.metric} cx={hoverX ?? 0} cy={96 - ((value - min) / span) * 88} r="2.2" fill={item.color} stroke="var(--card)" strokeWidth="0.8"/>; }) : null}
       <text x="1" y="99">{min.toFixed(1)}</text><text x="72" y="10">{max.toFixed(1)}</text>
     </svg>
     <div className="llm-resource-chart-legend">{series.map((item) => <span key={item.metric}><i style={{ background: item.color }}/> {item.label}</span>)}</div>
