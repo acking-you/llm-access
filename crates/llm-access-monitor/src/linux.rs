@@ -87,6 +87,16 @@ fn is_monitored_process(name: &str) -> bool {
         || name == "juicefs"
 }
 
+fn is_external_network_interface(name: &str) -> bool {
+    !(name == "lo"
+        || name.starts_with("docker")
+        || name.starts_with("br-")
+        || name.starts_with("veth")
+        || name.starts_with("virbr")
+        || name.starts_with("cni")
+        || name.starts_with("flannel"))
+}
+
 fn process_name(proc_path: &Path, stat: &ProcStat) -> String {
     fs::read_link(proc_path.join("exe"))
         .ok()
@@ -606,6 +616,9 @@ impl Collector {
 
     fn devices(&mut self, snapshot: &mut Snapshot, at: Instant) {
         if let Ok(net) = fs::read_to_string(self.proc.join("net/dev")) {
+            let mut external_rx_bytes = 0_u64;
+            let mut external_tx_bytes = 0_u64;
+            let mut has_external_interface = false;
             for line in net.lines().skip(2) {
                 let Some((name, data)) = line.split_once(':') else { continue };
                 let name = name.trim();
@@ -617,6 +630,11 @@ impl Collector {
                     continue;
                 }
                 let mut metrics = Metrics::new();
+                if is_external_network_interface(name) {
+                    has_external_interface = true;
+                    external_rx_bytes = external_rx_bytes.saturating_add(values[0]);
+                    external_tx_bytes = external_tx_bytes.saturating_add(values[8]);
+                }
                 for (i, key) in [
                     (0, "rx_bytes"),
                     (1, "rx_packets"),
@@ -637,6 +655,24 @@ impl Collector {
                     metrics,
                 });
             }
+            metric(
+                &mut snapshot.metrics,
+                "network_external_rx_bytes_per_second",
+                self.rate(
+                    "net:external:rx_bytes".into(),
+                    has_external_interface.then_some(external_rx_bytes),
+                    at,
+                ),
+            );
+            metric(
+                &mut snapshot.metrics,
+                "network_external_tx_bytes_per_second",
+                self.rate(
+                    "net:external:tx_bytes".into(),
+                    has_external_interface.then_some(external_tx_bytes),
+                    at,
+                ),
+            );
         }
         if let Ok(disks) = fs::read_to_string(self.proc.join("diskstats")) {
             for line in disks.lines() {
@@ -857,6 +893,15 @@ mod tests {
         assert_eq!(service_family("llm-access.service", "llm-access"), Some("llm_access"));
         assert_eq!(service_family("juicefs-llm-access-usage.service", "juicefs"), Some("juicefs"));
         assert_eq!(service_family("llm-access-monitor.service", "llm-access-monitor"), None);
+    }
+
+    #[test]
+    fn external_network_totals_ignore_machine_internal_interfaces() {
+        assert!(!is_external_network_interface("lo"));
+        assert!(!is_external_network_interface("docker0"));
+        assert!(!is_external_network_interface("veth1234"));
+        assert!(!is_external_network_interface("br-abcdef"));
+        assert!(is_external_network_interface("eth0"));
     }
 
     #[test]
