@@ -38,12 +38,12 @@ function InteractiveChart({ points, series, hoverAt, onHoverAt }: { points: Poin
   const hoverX = hover == null ? null : ((points[hover].sampled_at_ms - start) / duration) * 100;
   const timestamp = hover == null ? null : new Date(points[hover].sampled_at_ms).toLocaleTimeString();
   return <div className="llm-resource-chart-wrap">
-    <svg className="llm-resource-chart" viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label={`${series.map((item) => item.label).join(" / ")} history`}
+    <svg className="llm-resource-chart" viewBox="0 0 100 34" role="img" aria-label={`${series.map((item) => item.label).join(" / ")} history`}
       onPointerMove={(event) => { const rect = event.currentTarget.getBoundingClientRect(); const x = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)); const index = Math.max(0, Math.min(points.length - 1, Math.round(x * (points.length - 1)))); onHoverAt(points[index].sampled_at_ms); }}
       onPointerLeave={() => onHoverAt(null)}>
-      {series.map((item, seriesIndex) => { const path = values[seriesIndex].map((v, i) => `${i === 0 ? "M" : "L"}${((points[i].sampled_at_ms - start) / duration) * 100},${96 - ((v - min) / span) * 88}`).join(" "); return <path key={item.metric} fill="none" stroke={item.color} strokeWidth="1.5" d={path}/>; })}
-      {hoverX != null ? <line x1={hoverX} x2={hoverX} y1="4" y2="96" stroke="currentColor" strokeDasharray="1.5 1.5" opacity="0.45"/> : null}
-      {hover != null ? series.map((item, seriesIndex) => { const value = values[seriesIndex][hover]; return <circle key={item.metric} cx={hoverX ?? 0} cy={96 - ((value - min) / span) * 88} r="2.2" fill={item.color} stroke="var(--card)" strokeWidth="0.8"/>; }) : null}
+      {series.map((item, seriesIndex) => { const path = values[seriesIndex].map((v, i) => `${i === 0 ? "M" : "L"}${((points[i].sampled_at_ms - start) / duration) * 100},${30 - ((v - min) / span) * 25}`).join(" "); return <path key={item.metric} fill="none" stroke={item.color} strokeWidth="1.5" vectorEffect="non-scaling-stroke" d={path}/>; })}
+      {hoverX != null ? <line x1={hoverX} x2={hoverX} y1="3" y2="30" stroke="currentColor" strokeDasharray="1.5 1.5" opacity="0.45" vectorEffect="non-scaling-stroke"/> : null}
+      {hover != null ? series.map((item, seriesIndex) => { const value = values[seriesIndex][hover]; return <circle key={item.metric} cx={hoverX ?? 0} cy={30 - ((value - min) / span) * 25} r="2.2" fill={item.color} stroke="var(--card)" strokeWidth="0.8" vectorEffect="non-scaling-stroke"/>; }) : null}
     </svg>
     <span className="llm-resource-chart-scale min">{min.toFixed(1)}</span><span className="llm-resource-chart-scale max">{max.toFixed(1)}</span>
     <div className="llm-resource-chart-legend">{series.map((item) => <span key={item.metric}><i style={{ background: item.color }}/> {item.label}</span>)}</div>
