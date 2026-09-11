@@ -38,7 +38,7 @@ function InteractiveChart({ points, series, hoverAt, onHoverAt }: { points: Poin
   const hoverX = hover == null ? null : ((points[hover].sampled_at_ms - start) / duration) * 100;
   const timestamp = hover == null ? null : new Date(points[hover].sampled_at_ms).toLocaleTimeString();
   return <div className="llm-resource-chart-wrap">
-    <svg className="llm-resource-chart" viewBox="0 0 100 100" role="img" aria-label={`${series.map((item) => item.label).join(" / ")} history`}
+    <svg className="llm-resource-chart" viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label={`${series.map((item) => item.label).join(" / ")} history`}
       onPointerMove={(event) => { const rect = event.currentTarget.getBoundingClientRect(); const x = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)); const index = Math.max(0, Math.min(points.length - 1, Math.round(x * (points.length - 1)))); onHoverAt(points[index].sampled_at_ms); }}
       onPointerLeave={() => onHoverAt(null)}>
       {series.map((item, seriesIndex) => { const path = values[seriesIndex].map((v, i) => `${i === 0 ? "M" : "L"}${((points[i].sampled_at_ms - start) / duration) * 100},${96 - ((v - min) / span) * 88}`).join(" "); return <path key={item.metric} fill="none" stroke={item.color} strokeWidth="1.5" d={path}/>; })}
@@ -69,7 +69,11 @@ export function SystemResourcesPage() {
       ]);
       if (controller.signal.aborted) return;
       if (results[0].status === "fulfilled") setSnapshot(results[0].value);
-      if (results[1].status === "fulfilled") setPoints(results[1].value);
+      if (results[1].status === "fulfilled") {
+        const history = results[1].value;
+        const duration = windows[windowKey] ?? windows["1h"];
+        setPoints(history.length >= 2 ? history : history.length === 1 ? [history[0], { sampled_at_ms: now, metrics: {} }] : [{ sampled_at_ms: now - duration, metrics: {} }, { sampled_at_ms: now, metrics: {} }]);
+      }
       const failure = results.find((r) => r.status === "rejected");
       setError(failure?.status === "rejected" ? String(failure.reason) : null);
     } finally {
