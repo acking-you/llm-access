@@ -79,12 +79,16 @@ fn is_monitored_service_unit(name: &str) -> bool {
     (name == "llm-access" || (name.starts_with("llm-access-") && name != "llm-access-monitor"))
         || name == "juicefs-llm-access"
         || name == "juicefs-llm-access-usage"
+        || name == "http-client-cli"
+        || name.starts_with("http-client-cli-")
+        || name.starts_with("http-client-cli@")
 }
 
 fn is_monitored_process(name: &str) -> bool {
     name == "llm-access"
         || (name.starts_with("llm-access-") && name != "llm-access-monitor")
         || name == "juicefs"
+        || name == "http-client-cli"
 }
 
 fn is_external_network_interface(name: &str) -> bool {
@@ -120,6 +124,9 @@ fn service_unit(cgroup: &str) -> Option<String> {
 
 fn service_family(service: &str, process_name: &str) -> Option<&'static str> {
     let service = service.strip_suffix(".service").unwrap_or(service);
+    if process_name == "http-client-cli" || service.starts_with("http-client-cli") {
+        return Some("http_client_cli");
+    }
     if is_monitored_service_unit(service) && !service.starts_with("juicefs-") {
         return Some("llm_access");
     }
@@ -517,7 +524,11 @@ impl Collector {
                 values.map(|v| v.iter().sum::<f64>()),
             );
         }
-        for (family, prefix) in [("llm_access", "llm_access"), ("juicefs", "juicefs")] {
+        for (family, prefix) in [
+            ("llm_access", "llm_access"),
+            ("juicefs", "juicefs"),
+            ("http_client_cli", "http_client_cli"),
+        ] {
             let members: Vec<_> = snapshot
                 .processes
                 .iter()
@@ -894,6 +905,14 @@ mod tests {
         assert_eq!(service_family("llm-access.service", "llm-access"), Some("llm_access"));
         assert_eq!(service_family("juicefs-llm-access-usage.service", "juicefs"), Some("juicefs"));
         assert_eq!(service_family("llm-access-monitor.service", "llm-access-monitor"), None);
+        assert_eq!(
+            service_family("http-client-cli@proxy.service", "http-client-cli"),
+            Some("http_client_cli")
+        );
+        assert_eq!(
+            service_unit("/system.slice/http-client-cli@proxy.service"),
+            Some("http-client-cli@proxy.service".to_owned())
+        );
     }
 
     #[test]

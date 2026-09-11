@@ -3,6 +3,7 @@
   --resource-memory: #7860bc;
   --resource-llm-cpu: #25806a;
   --resource-juicefs-cpu: #c47c32;
+  --resource-http-client-cpu: #9b59b6;
   --resource-network-rx: #3970d7;
   --resource-network-tx: #25806a;
   --resource-subtle: color-mix(in oklch, var(--muted) 58%, var(--card));
@@ -14,6 +15,7 @@
   --resource-memory: #c1a4f3;
   --resource-llm-cpu: #76cdb2;
   --resource-juicefs-cpu: #e9b26d;
+  --resource-http-client-cpu: #d0a4f3;
   --resource-network-rx: #80acfa;
   --resource-network-tx: #76cdb2;
 }

@@ -246,9 +246,10 @@ export function SystemResourcesPage() {
         <ResourceChart {...chartProps} label="服务 CPU" minimum={10} series={[
           { metric: "llm_access_cpu_percent", label: "llm-access", color: "var(--resource-llm-cpu)" },
           { metric: "juicefs_cpu_percent", label: "JuiceFS", color: "var(--resource-juicefs-cpu)" },
+          { metric: "http_client_cli_cpu_percent", label: "http-client-cli", color: "var(--resource-http-client-cpu)" },
         ]} />
         <div className="llm-resource-service-table"><div className="llm-resource-service-row heading"><span>服务</span><span>CPU</span><span>RSS / PSS</span><span>进程</span></div>
-          {[{ key: "llm_access", label: "llm-access", color: "var(--resource-llm-cpu)" }, { key: "juicefs", label: "JuiceFS", color: "var(--resource-juicefs-cpu)" }].map((service) => <div className="llm-resource-service-row" key={service.key}>
+          {[{ key: "llm_access", label: "llm-access", color: "var(--resource-llm-cpu)" }, { key: "juicefs", label: "JuiceFS", color: "var(--resource-juicefs-cpu)" }, { key: "http_client_cli", label: "http-client-cli", color: "var(--resource-http-client-cpu)" }].map((service) => <div className="llm-resource-service-row" key={service.key}>
             <span><i style={{ background: service.color }} />{service.label}</span><strong>{percent(metric(metrics, `${service.key}_cpu_percent`))}</strong><span>{bytes(metric(metrics, `${service.key}_rss_bytes`))}<small> / {bytes(metric(metrics, `${service.key}_pss_bytes`))}</small></span><span>{integer(metric(metrics, `${service.key}_process_count`))}</span>
           </div>)}
         </div>
@@ -265,7 +266,7 @@ export function SystemResourcesPage() {
     <section className="llm-resource-processes" aria-label="受监视进程">
       <div className="llm-resource-process-toolbar"><div className="llm-resource-section-label"><Cpu size={16} /><h2>受监视进程</h2><span>{processes.length} / {snapshot?.processes.length ?? 0}</span></div><p>展开进程查看内存、I/O 与 cgroup</p></div>
       <div className="llm-resource-filters"><label className="llm-resource-search"><Search size={15} /><input aria-label="搜索进程" placeholder="搜索进程、服务或 PID…" value={query} onChange={(event) => setQuery(event.target.value)} />{query ? <button type="button" aria-label="清空搜索" onClick={() => setQuery("")}><X size={13} /></button> : null}</label>
-        <label className="llm-resource-select"><span>服务</span><select aria-label="筛选服务" value={family} onChange={(event) => setFamily(event.target.value)}><option value="all">全部服务</option><option value="llm-access">llm-access</option><option value="juicefs">JuiceFS</option></select><ChevronDown size={12} /></label>
+        <label className="llm-resource-select"><span>服务</span><select aria-label="筛选服务" value={family} onChange={(event) => setFamily(event.target.value)}><option value="all">全部服务</option><option value="llm-access">llm-access</option><option value="juicefs">JuiceFS</option><option value="http-client-cli">http-client-cli</option></select><ChevronDown size={12} /></label>
         <label className="llm-resource-select"><span>排序</span><select aria-label="进程排序" value={sort} onChange={(event) => setSort(event.target.value as ProcessSort)}><option value="cpu_percent">CPU 从高到低</option><option value="rss_bytes">内存从高到低</option><option value="name">进程名称</option></select><ChevronDown size={12} /></label>
       </div>
       <div className="llm-resource-table-wrap"><table className="llm-resource-process-table"><thead><tr><th scope="col">进程 / PID</th><th scope="col">所属服务</th><th scope="col">CPU <small>单核 100%</small></th><th scope="col">RSS <span>/ PSS</span></th><th scope="col">线程 / FD</th><th scope="col">状态</th></tr></thead>
@@ -283,7 +284,7 @@ export function SystemResourcesPage() {
           </tr>{expanded ? <tr className="llm-resource-detail-row"><td colSpan={6}><ProcessDetail process={process} onClose={() => setSelected(null)} /></td></tr> : null}</Fragment>;
         })}</tbody>
       </table></div>
-      {!processes.length ? <div className="llm-resource-process-empty"><Search size={22} /><strong>{loading && !snapshot ? "正在读取进程…" : query || family !== "all" ? "没有匹配的进程" : "暂无受监视进程"}</strong><span>{query || family !== "all" ? "试试其他关键词，或查看全部服务。" : "发现的 llm-access 与 JuiceFS 进程会显示在这里。"}</span>{query || family !== "all" ? <button type="button" className="ghost" onClick={() => { setQuery(""); setFamily("all"); }}>清除筛选</button> : null}</div> : null}
+      {!processes.length ? <div className="llm-resource-process-empty"><Search size={22} /><strong>{loading && !snapshot ? "正在读取进程…" : query || family !== "all" ? "没有匹配的进程" : "暂无受监视进程"}</strong><span>{query || family !== "all" ? "试试其他关键词，或查看全部服务。" : "发现的 llm-access、JuiceFS 与 http-client-cli 进程会显示在这里。"}</span>{query || family !== "all" ? <button type="button" className="ghost" onClick={() => { setQuery(""); setFamily("all"); }}>清除筛选</button> : null}</div> : null}
     </section>
     <div className="llm-resource-device-grid"><DeviceList kind="disk" items={snapshot?.disks ?? []} /><DeviceList kind="network" items={snapshot?.networks ?? []} /></div>
     <footer className="llm-resource-footer"><span><i />llm-access monitor</span><span>{snapshot ? `采样耗时 ${snapshot.sample_duration_ms} ms` : "等待首次采样"}{autoRefresh ? " · 每 10 秒自动更新" : " · 自动更新已暂停"}</span></footer>
