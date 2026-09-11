@@ -1,5 +1,6 @@
 import {
   Activity,
+  Cpu,
   Bot,
   Boxes,
   BrainCircuit,
@@ -38,11 +39,13 @@ import { ProxiesPage } from "./pages/ProxiesPage";
 import { PricingPage } from "./pages/PricingPage";
 import { RequestsPage } from "./pages/RequestsPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { SystemResourcesPage } from "./pages/SystemResourcesPage";
 import { UsagePage } from "./pages/UsagePage";
 
 type RouteId =
   | "dashboard"
   | "monitor"
+  | "resources"
   | "usage"
   | "journal"
   | "codex-keys"
@@ -77,6 +80,7 @@ interface RouteDefinition {
 const ROUTES: RouteDefinition[] = [
   { id: "dashboard", path: "/console", label: "控制台总览", description: "健康、请求、账号池与后台处理", icon: Gauge, group: "概览" },
   { id: "monitor", path: "/console/observability", label: "流量与故障", description: "延迟、状态码、failover 与代理流量", icon: Activity, group: "可观测性" },
+  { id: "resources", path: "/console/system/resources", label: "主机与进程", description: "整机资源与 llm-access 进程指标", icon: Cpu, group: "可观测性" },
   { id: "usage", path: "/console/usage", label: "Usage 日志", description: "全局请求、Token、Credits 与路由明细", icon: DatabaseZap, group: "可观测性" },
   { id: "journal", path: "/console/journal", label: "Usage Journal", description: "热日志、Worker 与文件预览", icon: Boxes, group: "可观测性" },
   { id: "codex-keys", path: "/console/codex/keys", label: "Keys", description: "额度、路由和能力开关", icon: KeyRound, group: "Codex" },
@@ -286,6 +290,7 @@ function renderRoute(route: RouteId, navigate: (route: string) => void): ReactNo
   switch (route) {
     case "dashboard": return <OverviewPage onNavigate={navigate} />;
     case "monitor": return <MonitorPage />;
+    case "resources": return <SystemResourcesPage />;
     case "usage": return <UsagePage />;
     case "journal": return <JournalPage />;
     case "requests": return <RequestsPage />;

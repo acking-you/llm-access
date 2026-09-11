@@ -4930,6 +4930,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "llm-access-monitor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "llm-access-oauth"
 version = "0.1.0"
 dependencies = [
