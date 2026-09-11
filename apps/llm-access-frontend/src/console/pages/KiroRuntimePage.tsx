@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ErrorNotice,
-  JsonInspector,
   KeyValueGrid,
   PageHeader,
   Panel,
@@ -86,7 +85,16 @@ export function KiroRuntimePage(props: { onNavigate: (route: string) => void }) 
         </Panel>
       </div>
 
-      <JsonInspector value={kiroConfig} title="当前 Kiro 全局配置" />
+      <Panel title="当前 Kiro 配置摘要" meta={<button type="button" className="ghost" onClick={() => props.onNavigate("runtime-settings")}>在运行时配置中编辑</button>}>
+        <KeyValueGrid items={[
+          { label: "Prefix cache mode", value: text(kiroConfig.kiro_prefix_cache_mode, "—") },
+          { label: "Prefix cache max tokens", value: compactNumber(kiroConfig.kiro_prefix_cache_max_tokens) },
+          { label: "Context usage min request tokens", value: compactNumber(kiroConfig.kiro_context_usage_min_request_tokens) },
+          { label: "Compact trigger tokens", value: compactNumber(kiroConfig.kiro_compact_trigger_tokens) },
+          { label: "Auth refresh concurrency", value: compactNumber(kiroConfig.kiro_auth_refresh_max_concurrency) },
+          { label: "Upstream headers timeout", value: `${compactNumber(kiroConfig.kiro_upstream_headers_timeout_ms)} ms` },
+        ]} />
+      </Panel>
     </div>
   );
 }

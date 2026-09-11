@@ -3242,6 +3242,31 @@ html.console-sidebar-collapsed {
   to { background-position: -100% 0; }
 }
 
+.console-disclosure {
+  margin: 14px 0;
+}
+
+.console-disclosure > summary {
+  align-items: center;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--foreground);
+  cursor: pointer;
+  display: flex;
+  font-size: 12px;
+  font-weight: 650;
+  gap: 9px;
+  list-style: none;
+  padding: 13px 15px;
+}
+
+.console-disclosure > summary::-webkit-details-marker { display: none; }
+.console-disclosure > summary::before { content: "▶"; color: var(--muted-foreground); font-size: 9px; transition: transform 160ms ease; }
+.console-disclosure[open] > summary::before { transform: rotate(90deg); }
+.console-disclosure > summary span { color: var(--muted-foreground); font-size: 11px; font-weight: 450; }
+.console-disclosure > .console-panel { margin-top: 10px; }
+
 @media (max-width: 1500px) {
   .console-usage-workspace.with-detail { grid-template-columns: minmax(0, 1fr); }
   .console-usage-inspector { max-height: none; position: static; }
@@ -3389,6 +3414,18 @@ html.console-sidebar-collapsed {
   .console-date-time-panel > button { margin-top: 10px; }
   .console-date-range-presets { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .console-usage-section { padding: 13px; }
+  .console-usage-table { min-width: 0; }
+  .console-usage-table thead { display: none; }
+  .console-usage-table tbody,
+  .console-usage-table tbody tr { display: block; }
+  .console-usage-table tbody tr { border: 1px solid var(--border); border-radius: 9px; margin: 8px 0; padding: 3px 0; }
+  .console-usage-table td { align-items: start; display: grid; gap: 8px; grid-template-columns: 104px minmax(0, 1fr); padding: 9px 11px; }
+  .console-usage-table td::before { color: var(--muted-foreground); content: attr(data-label); font-size: 10px; font-weight: 600; }
+  .console-usage-table td > strong,
+  .console-usage-table td > span { max-width: none; white-space: normal; }
+  .console-usage-table .usage-id { overflow-wrap: anywhere; }
+  .console-disclosure > summary { align-items: flex-start; flex-direction: column; gap: 4px; }
+  .console-disclosure > summary::before { float: left; margin-right: 4px; }
   .console-review-detail-head { align-items: stretch; flex-direction: column; }
   .console-review-detail-head .console-pill { align-self: flex-start; }
   .console-kiro-runtime-errors-head { align-items: stretch; flex-direction: column; }

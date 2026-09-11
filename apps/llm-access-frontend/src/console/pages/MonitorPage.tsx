@@ -76,6 +76,7 @@ export function MonitorPage() {
   const [metrics, setMetrics] = useState<JsonObject>({});
   const [traffic, setTraffic] = useState<JsonObject>({});
   const [dispatchCache, setDispatchCache] = useState<JsonObject>({});
+  const [dispatchLoading, setDispatchLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -95,11 +96,9 @@ export function MonitorPage() {
         bucketMs,
         proxyConfigId: proxyConfigId.trim() || undefined,
       }),
-      gatewayApi.dispatchCache(),
     ]);
     if (results[0].status === "fulfilled") setMetrics(results[0].value);
     if (results[1].status === "fulfilled") setTraffic(results[1].value);
-    if (results[2].status === "fulfilled") setDispatchCache(results[2].value);
     const errors = results.filter((result) => result.status === "rejected");
     if (errors.length > 0) {
       const first = errors[0] as PromiseRejectedResult;
@@ -107,6 +106,17 @@ export function MonitorPage() {
     }
     setLoading(false);
   }, [provider, proxyConfigId, source, windowKey]);
+
+  const loadDispatchCache = useCallback(async () => {
+    setDispatchLoading(true);
+    try {
+      setDispatchCache(await gatewayApi.dispatchCache());
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : String(loadError));
+    } finally {
+      setDispatchLoading(false);
+    }
+  }, []);
 
   useEffect(() => void load(), [load]);
   useEffect(() => {
@@ -182,7 +192,10 @@ export function MonitorPage() {
         ]}
       />
 
-      <DispatchCachePanel payload={dispatchCache} loading={loading} onReload={() => void load()} />
+      <details className="console-disclosure" onToggle={(event) => { if (event.currentTarget.open && Object.keys(dispatchCache).length === 0) void loadDispatchCache(); }}>
+        <summary>Dispatch cache 诊断 <span>缓存命中、LRU、共享层穿透与后台任务</span></summary>
+        <DispatchCachePanel payload={dispatchCache} loading={dispatchLoading} onReload={() => void loadDispatchCache()} />
+      </details>
 
       <div className="console-dashboard-grid wide-left">
         <Panel title="代理流量趋势" meta={`${formatBytes(pathValue(traffic, "totals.total_bytes"))} total · ${compactNumber(pathValue(traffic, "totals.event_count"))} events`}>

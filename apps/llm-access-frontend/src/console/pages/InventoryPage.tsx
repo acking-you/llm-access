@@ -111,7 +111,9 @@ function kiroKeyColumns(accounts: JsonObject[], groups: JsonObject[]): Column[] 
   ...keyColumns.slice(0, 3),
   { key: "kiro_candidate_credit_summary.total_remaining", label: "候选余额", render: (row) => <strong className="tabular">{numberValue(pathValue(row, "kiro_candidate_credit_summary.total_remaining")).toFixed(2)}</strong> },
   { key: "kiro_candidate_credit_summary.enabled_candidate_count", label: "启用 / 候选", render: (row) => {
-    const enabled = keyCandidateAvailability(row, accounts, groups).enabled;
+    const enabled = accounts.length || groups.length
+      ? keyCandidateAvailability(row, accounts, groups).enabled
+      : numberValue(pathValue(row, "kiro_candidate_credit_summary.enabled_candidate_count"));
     const total = numberValue(pathValue(row, "kiro_candidate_credit_summary.candidate_count"));
     return <span className="console-inline-metric"><Pill tone={enabled > 0 ? "success" : "danger"}>{compactNumber(enabled)} 启用</Pill><span className="small">/ {compactNumber(total)}</span></span>;
   } },
@@ -260,7 +262,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
   "kiro-status": {
     eyebrow: "KIRO HEALTH",
     title: "Kiro 账号健康",
-    description: "面向故障定位的账号状态视图，聚合认证、额度、缓存刷新、过期时间和代理证据。",
+    description: "只看认证和缓存检查证据；额度、代理与调度配置请回到 Kiro 账号池。",
     basePath: "/admin/kiro-gateway/accounts/statuses",
     listKey: "accounts",
     idField: "name",
@@ -269,10 +271,8 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     columns: [
       nameColumn,
       { key: "cache.status", label: "状态", render: (row) => <StatusCell value={pathValue(row, "cache.status")} /> },
-      { key: "balance.remaining", label: "余额", render: (row) => numberValue(pathValue(row, "balance.remaining")).toFixed(2) },
       { key: "expires_at", label: "Auth 过期", render: (row) => <span className="mono small">{text(row.expires_at)}</span> },
       { key: "has_refresh_token", label: "Refresh Token", render: (row) => <Pill tone={row.has_refresh_token ? "success" : "danger"}>{row.has_refresh_token ? "present" : "missing"}</Pill> },
-      { key: "effective_proxy_config_name", label: "代理", render: (row) => text(row.effective_proxy_config_name, text(row.effective_proxy_source)) },
       { key: "cache.last_checked_at", label: "最后检查", render: (row) => <span className="mono small">{formatTime(pathValue(row, "cache.last_checked_at"))}</span> },
     ],
   },
@@ -562,10 +562,14 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const linkedAccount = useRef(new URLSearchParams(window.location.search).get("account"));
-  const [search, setSearch] = useState(() =>
-    props.kind === "codex-accounts" || props.kind === "cursor-accounts" ? linkedAccount.current ?? "" : "",
-  );
-  const [offset, setOffset] = useState(0);
+  const [search, setSearch] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("q") ?? ((props.kind === "codex-accounts" || props.kind === "cursor-accounts") ? linkedAccount.current ?? "" : "");
+  });
+  const [offset, setOffset] = useState(() => {
+    const value = Number(new URLSearchParams(window.location.search).get("offset"));
+    return Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+  });
   const [selected, setSelected] = useState<JsonObject | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [dialogPending, setDialogPending] = useState(false);
@@ -573,10 +577,10 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const [mutationResult, setMutationResult] = useState<JsonValue | null>(null);
   const [deleteRow, setDeleteRow] = useState<JsonObject | null>(null);
   const [deletePending, setDeletePending] = useState(false);
-  const [activeOnly, setActiveOnly] = useState(false);
-  const [unhealthyOnly, setUnhealthyOnly] = useState(false);
-  const [sort, setSort] = useState("");
-  const [issue, setIssue] = useState("");
+  const [activeOnly, setActiveOnly] = useState(() => new URLSearchParams(window.location.search).get("active") === "1");
+  const [unhealthyOnly, setUnhealthyOnly] = useState(() => new URLSearchParams(window.location.search).get("unhealthy") === "1");
+  const [sort, setSort] = useState(() => new URLSearchParams(window.location.search).get("sort") ?? "");
+  const [issue, setIssue] = useState(() => new URLSearchParams(window.location.search).get("issue") ?? "");
   const [importJobs, setImportJobs] = useState<JsonObject>({});
   const [selectedImportJob, setSelectedImportJob] = useState<JsonValue | null>(null);
   const [importJobPending, setImportJobPending] = useState(false);
@@ -607,30 +611,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
       const resourceRequest = keyProvider
         ? gatewayApi.keys(keyProvider, query.toString())
         : gatewayApi.request<JsonObject>(`${config.basePath}?${query.toString()}`);
-      if (props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys") {
-        const provider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : "cursor";
-        try {
-          const [groups, accountInventory, models, upstreams] = await Promise.all([
-            fetchAllGroups(provider),
-            fetchAllAccountOptions(provider),
-            provider === "kiro" ? gatewayApi.models() : Promise.resolve({}),
-            provider === "kiro" ? gatewayApi.upstreams() : Promise.resolve({}),
-          ]);
-          setKeyGroupOptions(groups);
-          setKeyAccountOptions(accountInventory.accounts);
-          setKeyAccountSummary(accountInventory.summary);
-          setKeyModelOptions(listAt(models, "models"));
-          setKeyUpstreamOptions(listAt(upstreams, "channels"));
-        } catch (optionError) {
-          setKeyGroupOptions([]);
-          setKeyAccountOptions([]);
-          setKeyAccountSummary({});
-          setKeyModelOptions([]);
-          setKeyUpstreamOptions([]);
-          const detail = optionError instanceof Error ? optionError.message : String(optionError);
-          setError(`Key 库存已加载，但账号与账号组选项暂时不可用：${detail}`);
-        }
-      }
+      // Key editor options are loaded only after an editor is opened. The list
+      // itself only needs the paged Key response and remains fast on large pools.
       if (props.kind === "codex-groups" || props.kind === "kiro-groups" || props.kind === "cursor-groups") {
         const provider = props.kind === "codex-groups" ? "codex" : props.kind === "kiro-groups" ? "kiro" : "cursor";
         try {
@@ -675,6 +657,47 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   }, [activeOnly, config, issue, offset, props.kind, search, sort, unhealthyOnly]);
 
   useEffect(() => void load(), [load]);
+
+  useEffect(() => {
+    const params = new URLSearchParams();
+    if (search.trim()) params.set("q", search.trim());
+    if (offset > 0) params.set("offset", String(offset));
+    if (activeOnly) params.set("active", "1");
+    if (unhealthyOnly) params.set("unhealthy", "1");
+    if (sort) params.set("sort", sort);
+    if (issue) params.set("issue", issue);
+    const next = params.toString();
+    window.history.replaceState({}, "", `${window.location.pathname}${next ? `?${next}` : ""}`);
+  }, [activeOnly, issue, offset, search, sort, unhealthyOnly]);
+
+  const loadEditorOptions = useCallback(async (provider: "codex" | "kiro" | "cursor") => {
+    try {
+      const [groups, accountInventory, models, upstreams] = await Promise.all([
+        fetchAllGroups(provider),
+        fetchAllAccountOptions(provider),
+        provider === "kiro" ? gatewayApi.models() : Promise.resolve({}),
+        provider === "kiro" ? gatewayApi.upstreams() : Promise.resolve({}),
+      ]);
+      setKeyGroupOptions(groups);
+      setKeyAccountOptions(accountInventory.accounts);
+      setKeyAccountSummary(accountInventory.summary);
+      setKeyModelOptions(listAt(models, "models"));
+      setKeyUpstreamOptions(listAt(upstreams, "channels"));
+    } catch (optionError) {
+      setKeyGroupOptions([]);
+      setKeyAccountOptions([]);
+      setKeyAccountSummary({});
+      setKeyModelOptions([]);
+      setKeyUpstreamOptions([]);
+      const detail = optionError instanceof Error ? optionError.message : String(optionError);
+      setError(`编辑选项暂时不可用：${detail}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    const provider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : null;
+    if (provider && selected) void loadEditorOptions(provider);
+  }, [loadEditorOptions, props.kind, selected]);
 
   const rows = useMemo(() => {
     const all = listAt(snapshot, config.listKey);
@@ -760,6 +783,13 @@ export function InventoryPage(props: { kind: InventoryKind }) {
       template: patchTemplate(props.kind, templateRow),
       sparse: true,
     });
+  };
+
+  const openCreateDialog = async () => {
+    if (keyProvider) await loadEditorOptions(keyProvider);
+    const create = config.create;
+    if (!create) return;
+    setDialog({ title: create.label, description: create.description, path: create.path, method: "POST", template: create.template });
   };
 
   const executeDialog = async (body: JsonValue) => {
@@ -911,7 +941,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
                 </button>
               ))}
               {config.create ? (
-                <button type="button" className="primary" onClick={() => setDialog({ title: config.create?.label ?? "创建", description: config.create?.description ?? "", path: config.create?.path ?? config.basePath, method: "POST", template: config.create?.template ?? {} })}>
+                <button type="button" className="primary" onClick={() => void openCreateDialog()}>
                   <Plus size={15} />{config.create.label}
                 </button>
               ) : null}
@@ -955,9 +985,9 @@ export function InventoryPage(props: { kind: InventoryKind }) {
             loading={loading}
             items={props.kind === "kiro-keys" ? [
               { label: "Keys", value: compactNumber(total), hint: `${compactNumber(summary?.active_count)} active`, tone: "info" },
-              { label: "启用账号", value: compactNumber(keyAccountSummary.active_count), hint: `账号池共 ${compactNumber(keyAccountSummary.total)}`, tone: "success" },
-              { label: "非启用账号", value: compactNumber(keyAccountSummary.disabled_count), hint: "停用或不可用", tone: numberValue(keyAccountSummary.disabled_count) > 0 ? "warning" : "neutral" },
-              { label: "其中不可用", value: compactNumber(keyAccountSummary.unavailable_count), hint: "需要检查", tone: numberValue(keyAccountSummary.unavailable_count) > 0 ? "danger" : "neutral" },
+              { label: "启用账号", value: Object.keys(keyAccountSummary).length ? compactNumber(keyAccountSummary.active_count) : "—", hint: Object.keys(keyAccountSummary).length ? `账号池共 ${compactNumber(keyAccountSummary.total)}` : "打开编辑器后加载", tone: "success" },
+              { label: "非启用账号", value: Object.keys(keyAccountSummary).length ? compactNumber(keyAccountSummary.disabled_count) : "—", hint: "停用或不可用", tone: numberValue(keyAccountSummary.disabled_count) > 0 ? "warning" : "neutral" },
+              { label: "其中不可用", value: Object.keys(keyAccountSummary).length ? compactNumber(keyAccountSummary.unavailable_count) : "—", hint: "需要检查", tone: numberValue(keyAccountSummary.unavailable_count) > 0 ? "danger" : "neutral" },
             ] : [
               { label: "总数", value: compactNumber(total), hint: `${rows.length} loaded`, tone: "info" },
               { label: "Active", value: compactNumber(summary?.active_count), hint: "当前可路由", tone: "success" },

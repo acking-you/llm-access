@@ -183,7 +183,7 @@ export function OverviewPage(props: OverviewPageProps) {
     {
       title: "Kiro 运行面",
       description: "学生额度、缓存、账号健康与 Anthropic 上游通道。",
-      route: "kiro-accounts",
+      route: "kiro-runtime",
       icon: Bot,
     },
     {
