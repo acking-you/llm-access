@@ -43,7 +43,8 @@ function InteractiveChart({ points, series, hoverAt, onHoverAt }: { points: Poin
       onPointerLeave={() => onHoverAt(null)}>
       {series.map((item, seriesIndex) => { const path = values[seriesIndex].map((v, i) => `${i === 0 ? "M" : "L"}${((points[i].sampled_at_ms - start) / duration) * 100},${30 - ((v - min) / span) * 25}`).join(" "); return <path key={item.metric} fill="none" stroke={item.color} strokeWidth="1.5" vectorEffect="non-scaling-stroke" d={path}/>; })}
       {hoverX != null ? <line x1={hoverX} x2={hoverX} y1="3" y2="30" stroke="currentColor" strokeDasharray="1.5 1.5" opacity="0.45" vectorEffect="non-scaling-stroke"/> : null}
-      {hover != null ? series.map((item, seriesIndex) => { const value = values[seriesIndex][hover]; return <circle key={item.metric} cx={hoverX ?? 0} cy={30 - ((value - min) / span) * 25} r="2.2" fill={item.color} stroke="var(--card)" strokeWidth="0.8" vectorEffect="non-scaling-stroke"/>; }) : null}
+      {/* A round, non-scaling stroke keeps the marker 6px wide at every chart width. */}
+      {hover != null ? series.map((item, seriesIndex) => { const value = values[seriesIndex][hover]; return <path key={item.metric} className="llm-resource-chart-point" d={`M ${hoverX ?? 0} ${30 - ((value - min) / span) * 25} h 0`} fill="none" stroke={item.color} strokeWidth="6" strokeLinecap="round" vectorEffect="non-scaling-stroke"/>; }) : null}
     </svg>
     <span className="llm-resource-chart-scale min">{min.toFixed(1)}</span><span className="llm-resource-chart-scale max">{max.toFixed(1)}</span>
     <div className="llm-resource-chart-legend">{series.map((item) => <span key={item.metric}><i style={{ background: item.color }}/> {item.label}</span>)}</div>
