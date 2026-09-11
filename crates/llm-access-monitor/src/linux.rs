@@ -74,8 +74,17 @@ fn safe_cgroup(root: &Path, value: &str) -> Option<PathBuf> {
     Some(root.join(relative))
 }
 
-fn is_service(name: &str) -> bool {
-    name == "llm-access" || name.starts_with("llm-access-")
+fn is_monitored_service_unit(name: &str) -> bool {
+    let name = name.strip_suffix(".service").unwrap_or(name);
+    (name == "llm-access" || (name.starts_with("llm-access-") && name != "llm-access-monitor"))
+        || name == "juicefs-llm-access"
+        || name == "juicefs-llm-access-usage"
+}
+
+fn is_monitored_process(name: &str) -> bool {
+    name == "llm-access"
+        || (name.starts_with("llm-access-") && name != "llm-access-monitor")
+        || name == "juicefs"
 }
 
 fn process_name(proc_path: &Path, stat: &ProcStat) -> String {
@@ -94,8 +103,19 @@ fn process_name(proc_path: &Path, stat: &ProcStat) -> String {
 fn service_unit(cgroup: &str) -> Option<String> {
     cgroup
         .split('/')
-        .find(|segment| segment.ends_with(".service") && is_service(segment))
+        .find(|segment| segment.ends_with(".service") && is_monitored_service_unit(segment))
         .map(str::to_owned)
+}
+
+fn service_family(service: &str, process_name: &str) -> Option<&'static str> {
+    let service = service.strip_suffix(".service").unwrap_or(service);
+    if is_monitored_service_unit(service) && !service.starts_with("juicefs-") {
+        return Some("llm_access");
+    }
+    if service.starts_with("juicefs-") || process_name == "juicefs" {
+        return Some("juicefs");
+    }
+    None
 }
 
 /// Counter identity includes boot ID and process start ticks. Rollbacks, first
@@ -303,7 +323,7 @@ impl Collector {
                     .find_map(|line| line.strip_prefix("0::").map(str::to_owned))
             });
             let unit = cgroup.as_deref().and_then(service_unit);
-            if is_service(&name) || self.extras.contains(&name) || unit.is_some() {
+            if is_monitored_process(&name) || self.extras.contains(&name) || unit.is_some() {
                 selected.insert(pid, unit.unwrap_or_else(|| name.clone()));
             }
             raw.insert(pid, (stat, name, cgroup));
@@ -485,6 +505,38 @@ impl Collector {
                 &format!("monitored_{key}"),
                 values.map(|v| v.iter().sum::<f64>()),
             );
+        }
+        for (family, prefix) in [("llm_access", "llm_access"), ("juicefs", "juicefs")] {
+            let members: Vec<_> = snapshot
+                .processes
+                .iter()
+                .filter(|process| service_family(&process.service, &process.name) == Some(family))
+                .collect();
+            metric(&mut snapshot.metrics, &format!("{prefix}_process_count"), members.len() as f64);
+            for key in [
+                "cpu_percent",
+                "cpu_host_percent",
+                "rss_bytes",
+                "pss_bytes",
+                "uss_bytes",
+                "threads",
+                "read_bytes_per_second",
+                "write_bytes_per_second",
+            ] {
+                let values: Option<Vec<f64>> = (!members.is_empty())
+                    .then(|| {
+                        members
+                            .iter()
+                            .map(|process| process.metrics.get(key).copied().flatten())
+                            .collect::<Option<Vec<f64>>>()
+                    })
+                    .flatten();
+                metric(
+                    &mut snapshot.metrics,
+                    &format!("{prefix}_{key}"),
+                    values.map(|v| v.iter().sum::<f64>()),
+                );
+            }
         }
         for name in cgroups {
             if let Some(path) = safe_cgroup(&self.sys.join("fs/cgroup"), &name) {
@@ -790,6 +842,21 @@ mod tests {
             Some(root.join("system.slice/llm-access.service"))
         );
         assert_eq!(numbers("Pss: 12 kB\nwrite_bytes: 4096\n")["Pss"], 12288);
+    }
+
+    #[test]
+    fn monitored_service_families_include_both_juicefs_mounts() {
+        assert_eq!(
+            service_unit("/system.slice/juicefs-llm-access.service"),
+            Some("juicefs-llm-access.service".to_owned())
+        );
+        assert_eq!(
+            service_unit("/system.slice/juicefs-llm-access-usage.service"),
+            Some("juicefs-llm-access-usage.service".to_owned())
+        );
+        assert_eq!(service_family("llm-access.service", "llm-access"), Some("llm_access"));
+        assert_eq!(service_family("juicefs-llm-access-usage.service", "juicefs"), Some("juicefs"));
+        assert_eq!(service_family("llm-access-monitor.service", "llm-access-monitor"), None);
     }
 
     #[test]
