@@ -409,7 +409,7 @@ pub(super) fn capacity_rejection_response(
     append_routing_diagnostic_event(
         meta,
         "codex_session_events",
-        json!({"decision": "reject", "capacity": rejection}),
+        json!({"decision": "reject", "phase": "subagent_fallback", "reason": rejection.reason, "capacity": rejection}),
     );
     let mut response =
         codex_surface_error_response_with_code(endpoint, status, &message, Some(rejection.reason));

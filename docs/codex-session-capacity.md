@@ -36,10 +36,12 @@ aliases use the stricter enabled policy, including the longer rolling window.
 1. Try normal routes, respecting account affinity, health, concurrency, pacing,
    RPM, and the root-session window. An existing root or a native child of it
    consumes no additional root position.
-2. After normal capacity is exhausted, accounts that enabled subagent fallback
-   may attach a **new** conversation beneath an existing root belonging to the
-   same gateway key. Prefer the affinity account; within an account prefer roots
-   with fewer live mounts, then the least recently used root.
+2. New standalone conversations use subagent fallback by default. Within the
+   selected account, attach beneath an existing root belonging to the same
+   gateway key, choosing the root with fewer live mounts, then the least
+   recently used root. Once the account has no child capacity left, return a
+   local 429 with `session_subagents_full` (or the specific rolling child limit)
+   instead of opening another root.
 3. The new conversation gets an independent, stable thread ID and independent
    input/response history. Its root session and default prompt cache key are
    shared with its host. Native descendants keep their immediate parent tree.
@@ -135,9 +137,9 @@ Usage details show the selection sequence and final client/account identities:
   terminal capacity rejection (bounded to 64 steps).
 - `codex_identity_projection`: final identity projection, prior account, whether
   the account changed, and whether foreign turn state was removed.
-- `codex_session_capacity`: the final selected assignment, admission limits, and
-  `session_class` (`ordinary` or `internal_review`). Internal reviews record the
-  `internal_review` admission decision.
+- `codex_session_capacity`: the final selected assignment, admission limits,
+  `session_class` (`ordinary` or `internal_review`), and child-capacity snapshot.
+  Internal reviews record the `internal_review` admission decision.
 - `codex_account_capacity`: account capacity at request start, including the
   current RPM reservation, even when root admission is disabled.
 
@@ -161,7 +163,7 @@ Content-Type: application/json
 
 The admin-authenticated response contains RPM occupancy/limit/wait, account
 concurrency, pacing wait, account cooldown, root occupancy/reservations,
-mounted/native child counts, new mounts in the configured window, the effective
+  mounted/native child counts, remaining subagent slots, new mounts in the configured window, the effective
 policy, a snapshot timestamp, and the process instance ID/uptime. It reads the
 same in-memory state used for admission, without querying usage analytics.
 Load account inventory/details before polling; unknown names are omitted.

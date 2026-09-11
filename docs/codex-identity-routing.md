@@ -265,7 +265,7 @@ flowchart TB
   F -- "无可用候选" --> E["返回容量或健康诊断错误"]
 ```
 
-偏好账号必须同时通过终止认证错误、账号冷却、模型限额冷却、模型过载和并发/节奏检查。容量路径还先预览 RPM 与 session 状态。每个账号在容量准入时先尝试已有 root 的子线程挂载额度，再考虑新建 root；并发/节奏等待或健康错误也可能直接结束/继续选择过程，不能把所有路由失败都解释成容量已满。
+偏好账号必须同时通过终止认证错误、账号冷却、模型限额冷却、模型过载和并发/节奏检查。容量路径还先预览 RPM 与 session 状态。每个账号在容量准入时优先选择已有 root 中挂载最少的宿主；账号子线程额度耗尽后返回带原因的 429，不再为该请求新建 root。并发/节奏等待或健康错误也可能直接结束/继续选择过程，不能把所有路由失败都解释成容量已满。
 
 例如 A、B 都是 rank 3，A 加权额度 4,000、B 为 3,000：
 
@@ -299,7 +299,7 @@ roots_used = active_roots 的去重数量
 
 ### 6.2 挂载的条件与宿主排序
 
-新建普通会话会先检查同账号已有 root 的挂载额度；没有可用挂载位时，才考虑新建 root。目标必须是尚无 binding 的新独立 `/v1/responses` 会话，没有 `previous_response_id`，没有直接父线程，也没有标记成既有子代理；目标账号须启用挂载并满足新子线程限额。
+新建普通会话会先检查同账号已有 root 的挂载额度，并选择挂载最少的宿主。目标必须是尚无 binding 的新独立 `/v1/responses` 会话，没有 `previous_response_id`，没有直接父线程，也没有标记成既有子代理；目标账号须启用挂载并满足子线程总额度和宿主上限。若所有宿主都没有剩余额度，返回 `session_subagents_full` 的 429；滚动新挂载额度耗尽则返回 `session_new_children_limit`。
 
 宿主必须已经真实开始过上游尝试、属于同一个 `K`、仍在有效根集合中，且挂载子线程数量未满。选宿主的顺序是：
 
@@ -449,7 +449,7 @@ flowchart LR
 | 自带 session 仍返回本地 429 | 账号候选数、根/子/RPM计数和具体 rejection code | 检查组范围与配置；session 是标识，不是容量豁免 |
 | ID 相同但缓存命中下降 | 最终 cache key、模型、输入前缀、cached token 用量 | 先定位实际缓存分组和前缀变化；映射一致不能单独证明上游缓存可用 |
 
-`session_identity_required` 为 400，`session_continuation_unbound` 为 409；`session_roots_full`、`session_children_full`、`session_new_children_limit`、`session_no_eligible_host`、`session_continuation_account_unavailable`、`review_sessions_full` 等容量拒绝走 429 与 `Retry-After`。路由层的认证、冷却或服务不可用错误仍有独立响应，不能把全部失败都归为容量拒绝。
+`session_identity_required` 为 400，`session_continuation_unbound` 为 409；`session_roots_full`、`session_children_full`、`session_subagents_full`、`session_new_children_limit`、`session_no_eligible_host`、`session_continuation_account_unavailable`、`review_sessions_full` 等容量拒绝走 429 与 `Retry-After`。路由层的认证、冷却或服务不可用错误仍有独立响应，不能把全部失败都归为容量拒绝。
 
 ### 10.3 设计取舍
 
@@ -457,8 +457,8 @@ flowchart LR
 |---|---|---|
 | 按 A/K 确定性映射 | 同作用域稳定，不同账号/Key 隔离 | 切账号会改变上游 ID 和缓存分组；不能直接沿用其他账号响应 |
 | 父线程与已有 binding 优先 | 减少无必要的账号漂移，保持代理树关联 | 高权重账号不一定承接每次请求 |
-| 已有 root 的挂载先于新 root | 优先消耗账号内子线程额度 | 选择要经过多层过滤；不是一个哈希直接选账号 |
-| 新独立会话挂载同 Key 宿主 | 本地根容量耗尽时仍可采用有界子线程组织 | 不保证增加真实上游配额，也不保证缓存命中改善 |
+| 已有 root 的挂载优先 | 优先消耗账号内子线程额度，并选择挂载最少的宿主 | 选择要经过多层过滤；不是一个哈希直接选账号 |
+| 子线程额度耗尽即拒绝 | 避免容量不足时静默创建新 root；Usage 明确记录 429 原因 | 需要客户端处理容量拒绝并按 Retry-After 重试 |
 | 显式独立缓存命名空间 | Guardian/自定义缓存分组不占用额外根身份 | 缓存分组与 session 不再一一对应 |
 | 内存租约与暴露账本 | 低开销原子准入、取消回滚和运行态观测 | 重启丢失绑定，多进程不共享限制 |
 | 只恢复协议身份字段 | 客户端保持自己的逻辑 ID，模型内容不受替换影响 | 需要持续维护协议字段集合及传输覆盖 |

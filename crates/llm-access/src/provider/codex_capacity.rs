@@ -96,6 +96,7 @@ pub(crate) struct SessionCapacitySnapshot {
     pub mounted_sessions: u64,
     pub native_subagent_threads: u64,
     pub new_children_in_window: u64,
+    pub subagent_slots_remaining: u64,
     pub in_flight: u64,
     pub next_root_expiry_ms: Option<u64>,
 }
@@ -202,16 +203,21 @@ impl AccountSessions {
             })
             .map(|binding| &binding.assignment.session_id)
             .collect();
+        let mounted_sessions = self
+            .ordinary_bindings()
+            .filter(|binding| {
+                binding.assignment.synthetic_subagent && Self::child_active(binding, window, now)
+            })
+            .count() as u64;
+        let new_children_in_window = self
+            .new_children
+            .iter()
+            .filter(|seen| now.saturating_duration_since(**seen) < window)
+            .count() as u64;
         SessionCapacitySnapshot {
             roots_used: active_roots.len() as u64,
             roots_reserved: reserved_roots.len() as u64,
-            mounted_sessions: self
-                .ordinary_bindings()
-                .filter(|binding| {
-                    binding.assignment.synthetic_subagent
-                        && Self::child_active(binding, window, now)
-                })
-                .count() as u64,
+            mounted_sessions,
             native_subagent_threads: self
                 .ordinary_bindings()
                 .filter(|binding| {
@@ -220,11 +226,20 @@ impl AccountSessions {
                         && Self::child_active(binding, window, now)
                 })
                 .count() as u64,
-            new_children_in_window: self
-                .new_children
-                .iter()
-                .filter(|seen| now.saturating_duration_since(**seen) < window)
-                .count() as u64,
+            new_children_in_window,
+            subagent_slots_remaining: if policy.subagent_fallback_enabled {
+                let per_root_remaining = active_roots
+                    .len()
+                    .saturating_mul(policy.max_children_per_root as usize)
+                    .saturating_sub(mounted_sessions as usize)
+                    as u64;
+                let window_remaining = policy
+                    .max_new_children_per_window
+                    .saturating_sub(new_children_in_window);
+                per_root_remaining.min(window_remaining)
+            } else {
+                0
+            },
             in_flight: self.bindings.values().map(|binding| binding.leases).sum(),
             next_root_expiry_ms: self
                 .roots
@@ -326,9 +341,18 @@ impl AccountSessions {
                         "subagent_fallback",
                     ));
                 },
-                // No usable child position (including the rolling creation cap):
-                // a new root is still allowed if this account has room.
-                Err(reason) => mounting_error = reason,
+                // Once this account has exposed a root, standalone requests
+                // stay within its bounded child budget. Do not open another
+                // root after all child positions are exhausted.
+                Err(reason) => {
+                    mounting_error = reason;
+                    if !active_roots.is_empty()
+                        && (reason != "session_no_eligible_host"
+                            || snapshot.roots_used >= policy.max_root_sessions)
+                    {
+                        return Err(reject(reason));
+                    }
+                },
             }
         }
         if active_roots.contains(&normal.session_id)
@@ -384,6 +408,10 @@ impl AccountSessions {
         }
         // A host must have actually been exposed, belong to this caller, and
         // still be inside the window. Never attach another caller's history.
+        let same_owner_root = self
+            .roots
+            .iter()
+            .any(|(id, root)| root.owner == owner && active_roots.contains(id));
         let host = self
             .roots
             .iter()
@@ -406,7 +434,11 @@ impl AccountSessions {
                     .then_with(|| left.0.cmp(right.0))
             });
         let Some((host, _, _)) = host else {
-            return Err("session_no_eligible_host");
+            return Err(if same_owner_root {
+                "session_subagents_full"
+            } else {
+                "session_no_eligible_host"
+            });
         };
         Ok(host)
     }
@@ -1209,20 +1241,14 @@ mod tests {
         );
 
         // A pending child consumes its host slot before it is sent. The next
-        // conversation opens a root rather than overbooking that child slot.
-        let next = sessions
-            .reserve(&route, &input("next-root"), now)
-            .expect("reserve result")
-            .expect("reserve lease");
-        assert_eq!(next.decision, "new_root");
-        assert_ne!(next.assignment.session_id, child.assignment.session_id);
+        // conversation is rejected instead of opening a new root.
         assert_eq!(
             sessions
-                .snapshot(&route.rpm_identity, route.session_capacity, now)
-                .roots_used,
-            2
+                .reserve(&route, &input("next-root"), now)
+                .expect_err("child capacity should reject")
+                .reason,
+            "session_subagents_full"
         );
-        drop(next);
         drop(child);
         let retry = sessions
             .reserve(&route, &input("retry"), now)
@@ -1238,22 +1264,22 @@ mod tests {
     }
 
     #[test]
-    fn child_creation_cap_allows_another_root_but_never_overbooks_either_limit() {
+    fn child_creation_cap_rejects_without_opening_another_root() {
         let sessions = Arc::new(CodexSessionCapacity::default());
         let mut route = route();
         route.session_capacity.max_root_sessions = 2;
         route.session_capacity.max_new_children_per_window = 1;
         let now = Instant::now();
-        for (thread, decision) in
-            [("root", "new_root"), ("child", "subagent_fallback"), ("next-root", "new_root")]
-        {
-            let lease = sessions
-                .reserve(&route, &input(thread), now)
-                .expect("reserve result")
-                .expect("reserve lease");
-            assert_eq!(lease.decision, decision);
-            lease.mark_sent(now);
-        }
+        let root = sessions
+            .reserve(&route, &input("root"), now)
+            .expect("reserve result")
+            .expect("reserve lease");
+        root.mark_sent(now);
+        let child = sessions
+            .reserve(&route, &input("child"), now)
+            .expect("reserve result")
+            .expect("reserve lease");
+        child.mark_sent(now);
         assert_eq!(
             sessions
                 .reserve(&route, &input("overflow"), now)
@@ -1262,8 +1288,9 @@ mod tests {
             "session_new_children_limit"
         );
         let snapshot = sessions.snapshot(&route.rpm_identity, route.session_capacity, now);
-        assert_eq!(snapshot.roots_used, 2);
+        assert_eq!(snapshot.roots_used, 1);
         assert_eq!(snapshot.mounted_sessions, 1);
+        assert_eq!(snapshot.subagent_slots_remaining, 0);
         assert_eq!(snapshot.new_children_in_window, 1);
     }
 
@@ -1291,6 +1318,47 @@ mod tests {
     }
 
     #[test]
+    fn chooses_the_root_with_fewer_subagents_before_considering_recency() {
+        let sessions = Arc::new(CodexSessionCapacity::default());
+        let mut route = route();
+        route.session_capacity.max_root_sessions = 2;
+        route.session_capacity.max_children_per_root = 4;
+        let now = Instant::now();
+        let first = sessions
+            .reserve(&route, &input("first-root"), now)
+            .expect("reserve result")
+            .expect("reserve lease");
+        let first_id = first.assignment.session_id.clone();
+        first.mark_sent(now);
+        let second_input = SessionInput {
+            mountable: false,
+            ..input("second-root")
+        };
+        let second = sessions
+            .reserve(&route, &second_input, now + Duration::from_millis(1))
+            .expect("reserve result")
+            .expect("reserve lease");
+        let second_id = second.assignment.session_id.clone();
+        second.mark_sent(now + Duration::from_millis(1));
+        drop(first);
+        drop(second);
+
+        let first_child = sessions
+            .reserve(&route, &input("first-child"), now + Duration::from_millis(2))
+            .expect("reserve result")
+            .expect("reserve lease");
+        assert_eq!(first_child.assignment.session_id, first_id);
+        first_child.mark_sent(now + Duration::from_millis(2));
+        drop(first_child);
+        let second_child = sessions
+            .reserve(&route, &input("second-child"), now + Duration::from_millis(3))
+            .expect("reserve result")
+            .expect("reserve lease");
+        assert_eq!(second_child.assignment.session_id, second_id);
+        assert!(second_child.assignment.synthetic_subagent);
+    }
+
+    #[test]
     fn overflow_children_and_creation_rate_are_independent_caps() {
         let sessions = Arc::new(CodexSessionCapacity::default());
         let mut route = route();
@@ -1312,7 +1380,7 @@ mod tests {
                 .reserve(&route, &input("two"), now)
                 .expect_err("capacity must reject")
                 .reason,
-            "session_no_eligible_host"
+            "session_subagents_full"
         );
         route.session_capacity.max_children_per_root = 4;
         route.session_capacity.max_new_children_per_window = 1;

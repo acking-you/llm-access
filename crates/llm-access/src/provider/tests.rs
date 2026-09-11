@@ -1518,7 +1518,7 @@ pub(super) fn codex_route_for_account(
 }
 
 #[tokio::test]
-async fn codex_capacity_default_fills_children_before_opening_the_next_root() {
+async fn codex_capacity_default_fills_children_then_rejects_without_a_new_root() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("codex upstream env lock");
@@ -1536,7 +1536,7 @@ async fn codex_capacity_default_fills_children_before_opening_the_next_root() {
             kiro_route: static_kiro_route(),
         }),
     );
-    for index in 0..11 {
+    for index in 0..9 {
         let response = super::provider_entry(
             state.clone(),
             codex_limit_test_request("gpt-5.5", &format!("default-root-{index}")),
@@ -1547,21 +1547,30 @@ async fn codex_capacity_default_fills_children_before_opening_the_next_root() {
             .await
             .expect("read default-capacity response");
     }
+    let rejected = super::provider_entry(
+        state.clone(),
+        codex_limit_test_request("gpt-5.5", "default-root-exhausted"),
+    )
+    .await;
+    let rejected_status = rejected.status();
+    let rejected_body = to_bytes(rejected.into_body(), usize::MAX)
+        .await
+        .expect("read default-capacity rejection");
+    assert_eq!(rejected_status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(String::from_utf8_lossy(&rejected_body).contains("session_subagents_full"));
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
     let requests = captured.requests.lock().expect("captured requests");
-    assert_eq!(requests.len(), 11);
+    assert_eq!(requests.len(), 9);
     let first_root = requests[0].session_id.as_ref().expect("first wire root");
-    let second_root = requests[9].session_id.as_ref().expect("second wire root");
-    assert_ne!(first_root, second_root);
     let threads = requests
         .iter()
         .map(|request| request.x_client_request_id.clone().expect("wire thread"))
         .collect::<HashSet<_>>();
-    assert_eq!(threads.len(), 11);
+    assert_eq!(threads.len(), 9);
     for (index, request) in requests.iter().enumerate() {
-        let expected_root = if index < 9 { first_root } else { second_root };
+        let expected_root = first_root;
         assert_eq!(request.session_id.as_ref(), Some(expected_root));
-        if index == 0 || index == 9 {
+        if index == 0 {
             assert!(request.body["client_metadata"]["x-openai-subagent"].is_null());
         } else {
             assert_eq!(request.body["client_metadata"]["x-openai-subagent"], "collab_spawn");
@@ -1569,13 +1578,14 @@ async fn codex_capacity_default_fills_children_before_opening_the_next_root() {
         }
     }
     drop(requests);
-    wait_for_usage_event_count(store.as_ref(), 11).await;
+    wait_for_usage_event_count(store.as_ref(), 10).await;
     let runtime = state.codex_accounts_runtime(&["default-capacity".into()]);
     let account = &runtime["accounts"][0];
-    assert_eq!(account["sessions"]["roots_used"], 2);
-    assert_eq!(account["sessions"]["mounted_sessions"], 9);
+    assert_eq!(account["sessions"]["roots_used"], 1);
+    assert_eq!(account["sessions"]["mounted_sessions"], 8);
+    assert_eq!(account["sessions"]["subagent_slots_remaining"], 0);
     assert_eq!(account["session_capacity"]["window_seconds"], 600);
-    assert_eq!(account["rpm"]["observed"], 11);
+    assert_eq!(account["rpm"]["observed"], 9);
 }
 
 #[tokio::test]
@@ -1600,12 +1610,12 @@ async fn codex_capacity_child_first_preserves_preferred_account_selection() {
         };
     }
     // Existing child capacity on A must not override a healthy preference for B.
-    // Once A is chosen, its child slot must be consumed before its second root.
+    // Once A is chosen, its child slot must be consumed before rejecting the
+    // next standalone conversation instead of opening another root.
     for (index, preferred, decision) in [
         (0, "capacity-a", "new_root"),
         (1, "capacity-b", "new_root"),
         (2, "capacity-a", "subagent_fallback"),
-        (3, "capacity-a", "new_root"),
     ] {
         let thread = format!("thread-{index}");
         let input = SessionInput {
