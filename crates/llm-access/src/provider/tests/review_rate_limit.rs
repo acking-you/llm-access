@@ -211,6 +211,10 @@ fn fill_ordinary_root_capacity(state: &super::super::ProviderState, include_sour
     for name in ["codex-a", "codex-b"] {
         let mut route = codex_route_for_account(name, name);
         route.session_capacity = Default::default();
+        // This fixture needs five distinct ordinary roots. The production
+        // policy now prefers child mounts, so disable mounting while filling
+        // the root ledger itself.
+        route.session_capacity.subagent_fallback_enabled = false;
         for index in 0..route.session_capacity.max_root_sessions {
             let is_source = include_source && index == 0;
             let thread = if is_source {
@@ -230,7 +234,7 @@ fn fill_ordinary_root_capacity(state: &super::super::ProviderState, include_sour
             };
             let lease = state
                 .codex_session_capacity
-                .reserve(&route, &input, false, Instant::now())
+                .reserve(&route, &input, Instant::now())
                 .expect("fill ordinary capacity")
                 .expect("ordinary lease");
             lease.mark_sent(Instant::now());

@@ -1,4 +1,4 @@
-//! Per-upstream-account Codex root-session and overflow limits.
+//! Per-upstream-account Codex root-session and child-mount limits.
 
 use serde::{Deserialize, Serialize};
 
@@ -11,8 +11,8 @@ pub struct CodexSessionCapacityConfig {
     pub max_root_sessions: u64,
     /// Rolling root exposure and new-child window, in seconds.
     pub window_seconds: u64,
-    /// Allow new conversations beneath an existing root after normal routes
-    /// fill. Enabled by default.
+    /// Allow new standalone conversations to use an existing root's child
+    /// capacity before opening another root. Enabled by default.
     pub subagent_fallback_enabled: bool,
     /// Maximum live gateway-created child bindings beneath each root.
     pub max_children_per_root: u64,

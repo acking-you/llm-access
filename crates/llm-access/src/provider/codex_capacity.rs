@@ -247,7 +247,6 @@ impl AccountSessions {
         identity: &str,
         policy: CodexSessionCapacityConfig,
         input: &SessionInput,
-        overflow: bool,
         now: Instant,
     ) -> Result<(SessionAssignment, &'static str), CapacityRejection> {
         let snapshot = self.snapshot(policy, now);
@@ -298,6 +297,40 @@ impl AccountSessions {
             return Ok((normal, "internal_review"));
         }
         let window = Duration::from_secs(policy.window_seconds);
+        let mut mounting_error = "session_roots_full";
+        // Preserve existing bindings and native families. Only a new standalone
+        // conversation may consume an existing root's child capacity first.
+        if !active_roots.contains(&normal.session_id)
+            && policy.max_root_sessions > 0
+            && existing.is_none()
+            && !input.continuation
+            && input.mountable
+            && input.parent.is_none()
+            && policy.subagent_fallback_enabled
+        {
+            match self.mount_host(
+                policy,
+                &input.owner,
+                &active_roots,
+                snapshot.new_children_in_window,
+                now,
+            ) {
+                Ok(host) => {
+                    return Ok((
+                        SessionAssignment {
+                            session_id: host.to_string(),
+                            thread_id: normal.thread_id,
+                            parent_thread_id: Some(host.to_string()),
+                            synthetic_subagent: true,
+                        },
+                        "subagent_fallback",
+                    ));
+                },
+                // No usable child position (including the rolling creation cap):
+                // a new root is still allowed if this account has room.
+                Err(reason) => mounting_error = reason,
+            }
+        }
         if active_roots.contains(&normal.session_id)
             || policy.max_root_sessions == 0
             || snapshot.roots_used < policy.max_root_sessions
@@ -330,30 +363,31 @@ impl AccountSessions {
                 },
             ));
         }
-        // Existing identities cannot be reparented, even when sent full history.
-        if existing.is_some()
-            || input.continuation
-            || !input.mountable
-            || input.parent.is_some()
-            || !overflow
-            || !policy.subagent_fallback_enabled
-        {
-            return Err(reject("session_roots_full"));
-        }
+        Err(reject(mounting_error))
+    }
+
+    fn mount_host(
+        &self,
+        policy: CodexSessionCapacityConfig,
+        owner: &str,
+        active_roots: &HashSet<String>,
+        new_children_in_window: u64,
+        now: Instant,
+    ) -> Result<&str, &'static str> {
+        let window = Duration::from_secs(policy.window_seconds);
         let pending_children = self
             .ordinary_bindings()
             .filter(|binding| binding.assignment.synthetic_subagent && binding.last_seen.is_none())
             .count() as u64;
-        if snapshot.new_children_in_window + pending_children >= policy.max_new_children_per_window
-        {
-            return Err(reject("session_new_children_limit"));
+        if new_children_in_window + pending_children >= policy.max_new_children_per_window {
+            return Err("session_new_children_limit");
         }
         // A host must have actually been exposed, belong to this caller, and
         // still be inside the window. Never attach another caller's history.
         let host = self
             .roots
             .iter()
-            .filter(|(id, root)| root.owner == input.owner && active_roots.contains(*id))
+            .filter(|(id, root)| root.owner == owner && active_roots.contains(*id))
             .filter_map(|(id, root)| {
                 let children = self
                     .ordinary_bindings()
@@ -372,17 +406,9 @@ impl AccountSessions {
                     .then_with(|| left.0.cmp(right.0))
             });
         let Some((host, _, _)) = host else {
-            return Err(reject("session_no_eligible_host"));
+            return Err("session_no_eligible_host");
         };
-        Ok((
-            SessionAssignment {
-                session_id: host.clone(),
-                thread_id: normal.thread_id,
-                parent_thread_id: Some(host.clone()),
-                synthetic_subagent: true,
-            },
-            "subagent_fallback",
-        ))
+        Ok(host)
     }
 }
 
@@ -522,7 +548,6 @@ impl CodexSessionCapacity {
         &self,
         route: &ProviderCodexRoute,
         input: &SessionInput,
-        overflow: bool,
         now: Instant,
     ) -> Result<(), CapacityRejection> {
         let mut accounts = self.accounts.lock();
@@ -537,7 +562,7 @@ impl CodexSessionCapacity {
             return Ok(());
         }
         account
-            .plan(&route.rpm_identity, route.session_capacity, input, overflow, now)
+            .plan(&route.rpm_identity, route.session_capacity, input, now)
             .map(|_| ())
     }
 
@@ -545,7 +570,6 @@ impl CodexSessionCapacity {
         self: &Arc<Self>,
         route: &ProviderCodexRoute,
         input: &SessionInput,
-        overflow: bool,
         now: Instant,
     ) -> Result<Option<Arc<SessionLease>>, CapacityRejection> {
         // preview ── unlock ── await account permit ── reserve
@@ -563,7 +587,7 @@ impl CodexSessionCapacity {
             return Ok(None);
         }
         let (assignment, decision) =
-            account.plan(&route.rpm_identity, route.session_capacity, input, overflow, now)?;
+            account.plan(&route.rpm_identity, route.session_capacity, input, now)?;
         if input.class == SessionClass::InternalReview
             && !account.bindings.contains_key(&key)
             && account.review_bindings().count() >= MAX_REVIEW_BINDINGS
@@ -780,7 +804,7 @@ mod tests {
         route.session_capacity.max_new_children_per_window = 0;
         let now = Instant::now();
         let root = sessions
-            .reserve(&route, &input("root"), false, now)
+            .reserve(&route, &input("root"), now)
             .expect("admit root")
             .expect("root lease");
         root.mark_sent(now);
@@ -789,10 +813,10 @@ mod tests {
         let before = sessions.snapshot(&route.rpm_identity, route.session_capacity, later);
         let review = review_input("reviewer");
         sessions
-            .preview(&route, &review, false, later)
+            .preview(&route, &review, later)
             .expect("review preview");
         let lease = sessions
-            .reserve(&route, &review, false, later)
+            .reserve(&route, &review, later)
             .expect("review ignores ordinary limits")
             .expect("review lease");
         let after = sessions.snapshot(&route.rpm_identity, route.session_capacity, later);
@@ -819,9 +843,7 @@ mod tests {
         assert_eq!(after.native_subagent_threads, 0);
         assert_eq!(after.mounted_sessions, 0);
         assert_eq!(after.new_children_in_window, 0);
-        assert!(sessions
-            .reserve(&route, &input("another"), true, later)
-            .is_err());
+        assert!(sessions.reserve(&route, &input("another"), later).is_err());
         let expired = later + Duration::from_secs(10);
         assert_eq!(
             sessions
@@ -830,11 +852,9 @@ mod tests {
             0,
             "active review cannot pin the ordinary root after its window expires"
         );
-        assert!(sessions
-            .reserve(&route, &input("another"), false, expired)
-            .is_ok());
+        assert!(sessions.reserve(&route, &input("another"), expired).is_ok());
         let again = sessions
-            .reserve(&route, &review, false, expired)
+            .reserve(&route, &review, expired)
             .expect("reuse review")
             .expect("review lease");
         assert_eq!(again.assignment, lease.assignment);
@@ -846,13 +866,13 @@ mod tests {
         let route = route();
         let now = Instant::now();
         let root = sessions
-            .reserve(&route, &input("occupied"), false, now)
+            .reserve(&route, &input("occupied"), now)
             .expect("admit root")
             .expect("root lease");
         root.mark_sent(now);
         let mut review = review_input("reviewer");
         let lease = sessions
-            .reserve(&route, &review, false, now)
+            .reserve(&route, &review, now)
             .expect("admit review")
             .expect("review lease");
         lease.mark_sent(now);
@@ -868,7 +888,7 @@ mod tests {
         assert!(sessions.continuation_identity(&ordinary).is_none());
         assert_eq!(
             sessions
-                .reserve(&route, &ordinary, true, now)
+                .reserve(&route, &ordinary, now)
                 .expect_err("no cross-class continuation")
                 .reason,
             "session_continuation_unbound"
@@ -877,7 +897,7 @@ mod tests {
         ordinary.previous_response_id = None;
         assert_eq!(
             sessions
-                .reserve(&route, &ordinary, true, now)
+                .reserve(&route, &ordinary, now)
                 .expect_err("no exemption via copied identity")
                 .reason,
             "session_roots_full"
@@ -892,7 +912,7 @@ mod tests {
         let now = Instant::now();
         let review = review_input("reviewer");
         let lease = sessions
-            .reserve(&route, &review, false, now)
+            .reserve(&route, &review, now)
             .expect("admit review")
             .expect("review still gets a lease");
         drop(lease);
@@ -900,14 +920,14 @@ mod tests {
             .bindings
             .is_empty());
         let lease = sessions
-            .reserve(&route, &review, false, now)
+            .reserve(&route, &review, now)
             .expect("admit review")
             .expect("review lease");
         lease.mark_sent(now);
         let assignment = lease.assignment.clone();
         drop(lease);
         let again = sessions
-            .reserve(&route, &review, false, now)
+            .reserve(&route, &review, now)
             .expect("reuse review")
             .expect("review lease");
         assert_eq!(again.assignment, assignment);
@@ -925,7 +945,7 @@ mod tests {
         let route = route();
         let now = Instant::now();
         let ordinary = sessions
-            .reserve(&route, &input("root"), false, now)
+            .reserve(&route, &input("root"), now)
             .expect("admit root")
             .expect("root lease");
         ordinary.mark_sent(now);
@@ -933,7 +953,7 @@ mod tests {
         let mut leases = Vec::new();
         for index in 0..MAX_REVIEW_BINDINGS {
             let lease = sessions
-                .reserve(&route, &review_input(&format!("review-{index}")), false, now)
+                .reserve(&route, &review_input(&format!("review-{index}")), now)
                 .expect("admit review")
                 .expect("review lease");
             lease.mark_sent(now);
@@ -941,16 +961,16 @@ mod tests {
         }
         let extra = review_input("extra");
         sessions
-            .preview(&route, &review_input("review-0"), false, now)
+            .preview(&route, &review_input("review-0"), now)
             .expect("existing active review can reuse");
         let error = sessions
-            .reserve(&route, &extra, true, now)
+            .reserve(&route, &extra, now)
             .expect_err("active reviews cannot be evicted");
         assert_eq!(error.reason, "review_sessions_full");
         assert_eq!(error.retry_after_ms, 1_000);
         drop(leases.pop());
         let extra = sessions
-            .reserve(&route, &extra, false, now)
+            .reserve(&route, &extra, now)
             .expect("evict idle review")
             .expect("review lease");
         extra.mark_sent(now);
@@ -980,7 +1000,7 @@ mod tests {
         let now = Instant::now();
         let review = review_input("reviewer");
         let lease = sessions
-            .reserve(&route, &review, false, now)
+            .reserve(&route, &review, now)
             .expect("admit review")
             .expect("review lease");
         lease.mark_sent(now);
@@ -1029,10 +1049,11 @@ mod tests {
     #[test]
     fn unsent_reservations_rollback_but_exposed_roots_do_not() {
         let sessions = Arc::new(CodexSessionCapacity::default());
-        let route = route();
+        let mut route = route();
+        route.session_capacity.subagent_fallback_enabled = false;
         let now = Instant::now();
         let lease = sessions
-            .reserve(&route, &input("root"), false, now)
+            .reserve(&route, &input("root"), now)
             .expect("capacity test fixture")
             .expect("capacity test fixture");
         assert_eq!(
@@ -1041,9 +1062,7 @@ mod tests {
                 .roots_reserved,
             1
         );
-        assert!(sessions
-            .reserve(&route, &input("other"), false, now)
-            .is_err());
+        assert!(sessions.reserve(&route, &input("other"), now).is_err());
         drop(lease);
         assert_eq!(
             sessions
@@ -1052,16 +1071,14 @@ mod tests {
             0
         );
         let lease = sessions
-            .reserve(&route, &input("root"), false, now)
+            .reserve(&route, &input("root"), now)
             .expect("capacity test fixture")
             .expect("capacity test fixture");
         lease.mark_sent(now);
         drop(lease);
+        assert!(sessions.reserve(&route, &input("other"), now).is_err());
         assert!(sessions
-            .reserve(&route, &input("other"), false, now)
-            .is_err());
-        assert!(sessions
-            .reserve(&route, &input("other"), false, now + Duration::from_secs(60))
+            .reserve(&route, &input("other"), now + Duration::from_secs(60))
             .is_ok());
     }
 
@@ -1070,8 +1087,12 @@ mod tests {
         let sessions = Arc::new(CodexSessionCapacity::default());
         let route = route();
         let now = Instant::now();
+        let other = SessionInput {
+            mountable: false,
+            ..input("other")
+        };
         let root = sessions
-            .reserve(&route, &input("root"), false, now)
+            .reserve(&route, &input("root"), now)
             .expect("capacity test fixture")
             .expect("capacity test fixture");
         root.mark_sent(now);
@@ -1083,7 +1104,7 @@ mod tests {
             ..input("child")
         };
         let lease = sessions
-            .reserve(&route, &child, false, now + Duration::from_secs(50))
+            .reserve(&route, &child, now + Duration::from_secs(50))
             .expect("capacity test fixture")
             .expect("capacity test fixture");
         assert_eq!(lease.assignment.session_id, root_id);
@@ -1092,10 +1113,10 @@ mod tests {
         lease.mark_sent(now + Duration::from_secs(50));
         drop(lease);
         assert!(sessions
-            .reserve(&route, &input("other"), false, now + Duration::from_secs(60))
+            .reserve(&route, &other, now + Duration::from_secs(60))
             .is_err());
         assert!(sessions
-            .reserve(&route, &input("other"), false, now + Duration::from_secs(110))
+            .reserve(&route, &other, now + Duration::from_secs(110))
             .is_ok());
     }
 
@@ -1105,15 +1126,15 @@ mod tests {
         let route = route();
         let now = Instant::now();
         let root = sessions
-            .reserve(&route, &input("root"), false, now)
+            .reserve(&route, &input("root"), now)
             .expect("capacity test fixture")
             .expect("capacity test fixture");
         root.mark_sent(now);
-        assert!(sessions
-            .reserve(&route, &input("extra"), false, now)
-            .is_err());
+        sessions
+            .preview(&route, &input("extra"), now)
+            .expect("child preview");
         let child = sessions
-            .reserve(&route, &input("extra"), true, now)
+            .reserve(&route, &input("extra"), now)
             .expect("capacity test fixture")
             .expect("capacity test fixture");
         child.mark_sent(now);
@@ -1121,7 +1142,7 @@ mod tests {
         assert_ne!(child.assignment.thread_id, root.assignment.thread_id);
         assert!(child.assignment.synthetic_subagent);
         let again = sessions
-            .reserve(&route, &input("extra"), false, now)
+            .reserve(&route, &input("extra"), now)
             .expect("capacity test fixture")
             .expect("capacity test fixture");
         assert_eq!(again.assignment, child.assignment);
@@ -1131,7 +1152,7 @@ mod tests {
             ..input("grandchild")
         };
         let descendant = sessions
-            .reserve(&route, &descendant, false, now)
+            .reserve(&route, &descendant, now)
             .expect("capacity test fixture")
             .expect("capacity test fixture");
         assert_eq!(descendant.assignment.session_id, root.assignment.session_id);
@@ -1145,7 +1166,7 @@ mod tests {
         };
         assert_eq!(
             sessions
-                .reserve(&route, &foreign, true, now)
+                .reserve(&route, &foreign, now)
                 .expect_err("capacity must reject")
                 .reason,
             "session_no_eligible_host"
@@ -1159,25 +1180,136 @@ mod tests {
     }
 
     #[test]
+    fn child_slots_precede_new_roots_and_pending_reservations_roll_back() {
+        let sessions = Arc::new(CodexSessionCapacity::default());
+        let mut route = route();
+        route.session_capacity.max_root_sessions = 2;
+        route.session_capacity.max_children_per_root = 1;
+        let now = Instant::now();
+        let root = sessions
+            .reserve(&route, &input("root"), now)
+            .expect("reserve result")
+            .expect("reserve lease");
+        root.mark_sent(now);
+        drop(root);
+        sessions
+            .preview(&route, &input("child"), now)
+            .expect("child preview");
+        let child = sessions
+            .reserve(&route, &input("child"), now)
+            .expect("reserve result")
+            .expect("reserve lease");
+        assert!(child.assignment.synthetic_subagent);
+        assert_eq!(child.decision, "subagent_fallback");
+        assert_eq!(
+            sessions
+                .snapshot(&route.rpm_identity, route.session_capacity, now)
+                .roots_used,
+            1
+        );
+
+        // A pending child consumes its host slot before it is sent. The next
+        // conversation opens a root rather than overbooking that child slot.
+        let next = sessions
+            .reserve(&route, &input("next-root"), now)
+            .expect("reserve result")
+            .expect("reserve lease");
+        assert_eq!(next.decision, "new_root");
+        assert_ne!(next.assignment.session_id, child.assignment.session_id);
+        assert_eq!(
+            sessions
+                .snapshot(&route.rpm_identity, route.session_capacity, now)
+                .roots_used,
+            2
+        );
+        drop(next);
+        drop(child);
+        let retry = sessions
+            .reserve(&route, &input("retry"), now)
+            .expect("reserve result")
+            .expect("reserve lease");
+        assert!(retry.assignment.synthetic_subagent);
+        assert_eq!(
+            sessions
+                .snapshot(&route.rpm_identity, route.session_capacity, now)
+                .roots_used,
+            1
+        );
+    }
+
+    #[test]
+    fn child_creation_cap_allows_another_root_but_never_overbooks_either_limit() {
+        let sessions = Arc::new(CodexSessionCapacity::default());
+        let mut route = route();
+        route.session_capacity.max_root_sessions = 2;
+        route.session_capacity.max_new_children_per_window = 1;
+        let now = Instant::now();
+        for (thread, decision) in
+            [("root", "new_root"), ("child", "subagent_fallback"), ("next-root", "new_root")]
+        {
+            let lease = sessions
+                .reserve(&route, &input(thread), now)
+                .expect("reserve result")
+                .expect("reserve lease");
+            assert_eq!(lease.decision, decision);
+            lease.mark_sent(now);
+        }
+        assert_eq!(
+            sessions
+                .reserve(&route, &input("overflow"), now)
+                .expect_err("capacity should reject")
+                .reason,
+            "session_new_children_limit"
+        );
+        let snapshot = sessions.snapshot(&route.rpm_identity, route.session_capacity, now);
+        assert_eq!(snapshot.roots_used, 2);
+        assert_eq!(snapshot.mounted_sessions, 1);
+        assert_eq!(snapshot.new_children_in_window, 1);
+    }
+
+    #[test]
+    fn another_caller_opens_its_own_root_instead_of_mounting_foreign_history() {
+        let sessions = Arc::new(CodexSessionCapacity::default());
+        let mut route = route();
+        route.session_capacity.max_root_sessions = 2;
+        let now = Instant::now();
+        let root = sessions
+            .reserve(&route, &input("root"), now)
+            .expect("reserve result")
+            .expect("reserve lease");
+        root.mark_sent(now);
+        let other = SessionInput {
+            owner: "key-b".into(),
+            ..input("other")
+        };
+        let lease = sessions
+            .reserve(&route, &other, now)
+            .expect("reserve result")
+            .expect("reserve lease");
+        assert_eq!(lease.decision, "new_root");
+        assert_ne!(lease.assignment.session_id, root.assignment.session_id);
+    }
+
+    #[test]
     fn overflow_children_and_creation_rate_are_independent_caps() {
         let sessions = Arc::new(CodexSessionCapacity::default());
         let mut route = route();
         route.session_capacity.max_children_per_root = 1;
         let now = Instant::now();
         let root = sessions
-            .reserve(&route, &input("root"), false, now)
+            .reserve(&route, &input("root"), now)
             .expect("capacity test fixture")
             .expect("capacity test fixture");
         root.mark_sent(now);
         let child = sessions
-            .reserve(&route, &input("one"), true, now)
+            .reserve(&route, &input("one"), now)
             .expect("capacity test fixture")
             .expect("capacity test fixture");
         child.mark_sent(now);
         drop(child);
         assert_eq!(
             sessions
-                .reserve(&route, &input("two"), true, now)
+                .reserve(&route, &input("two"), now)
                 .expect_err("capacity must reject")
                 .reason,
             "session_no_eligible_host"
@@ -1186,7 +1318,7 @@ mod tests {
         route.session_capacity.max_new_children_per_window = 1;
         assert_eq!(
             sessions
-                .reserve(&route, &input("two"), true, now)
+                .reserve(&route, &input("two"), now)
                 .expect_err("capacity must reject")
                 .reason,
             "session_new_children_limit"
@@ -1202,25 +1334,26 @@ mod tests {
     #[test]
     fn root_cannot_expire_while_a_child_is_pinned() {
         let sessions = Arc::new(CodexSessionCapacity::default());
-        let route = route();
+        let mut route = route();
+        route.session_capacity.max_children_per_root = 1;
         let now = Instant::now();
         let root = sessions
-            .reserve(&route, &input("root"), false, now)
+            .reserve(&route, &input("root"), now)
             .expect("capacity test fixture")
             .expect("capacity test fixture");
         root.mark_sent(now);
         drop(root);
         let child = sessions
-            .reserve(&route, &input("extra"), true, now)
+            .reserve(&route, &input("extra"), now)
             .expect("capacity test fixture")
             .expect("capacity test fixture");
         child.mark_sent(now);
         assert!(sessions
-            .reserve(&route, &input("other"), false, now + Duration::from_secs(120))
+            .reserve(&route, &input("other"), now + Duration::from_secs(120))
             .is_err());
         drop(child);
         assert!(sessions
-            .reserve(&route, &input("other"), false, now + Duration::from_secs(120))
+            .reserve(&route, &input("other"), now + Duration::from_secs(120))
             .is_ok());
     }
 
@@ -1235,19 +1368,19 @@ mod tests {
         };
         assert_eq!(
             sessions
-                .reserve(&route, &continuation, true, now)
+                .reserve(&route, &continuation, now)
                 .expect_err("capacity must reject")
                 .reason,
             "session_continuation_unbound"
         );
         let root = sessions
-            .reserve(&route, &input("root"), false, now)
+            .reserve(&route, &input("root"), now)
             .expect("capacity test fixture")
             .expect("capacity test fixture");
-        assert!(sessions.reserve(&route, &continuation, true, now).is_err());
+        assert!(sessions.reserve(&route, &continuation, now).is_err());
         root.mark_sent(now);
         let resumed = sessions
-            .reserve(&route, &continuation, true, now)
+            .reserve(&route, &continuation, now)
             .expect("capacity test fixture")
             .expect("capacity test fixture");
         assert_eq!(resumed.assignment, root.assignment);
@@ -1271,7 +1404,6 @@ mod tests {
                     let lease = sessions.reserve(
                         &route,
                         &input(&format!("thread-{index}")),
-                        false,
                         Instant::now(),
                     );
                     let accepted = lease.is_ok();
@@ -1301,7 +1433,7 @@ mod tests {
         sessions.normalize_routes(&mut effective);
         assert_eq!(effective[0].session_capacity.max_root_sessions, 1);
         let lease = sessions
-            .reserve(&narrow, &input("root"), false, Instant::now())
+            .reserve(&narrow, &input("root"), Instant::now())
             .expect("reserve root")
             .expect("enabled policy");
         lease.mark_sent(Instant::now());
@@ -1324,12 +1456,12 @@ mod tests {
         route.session_capacity.max_children_per_root = 1;
         let now = Instant::now();
         let root = sessions
-            .reserve(&route, &input("root"), false, now)
+            .reserve(&route, &input("root"), now)
             .expect("root capacity")
             .expect("root lease");
         root.mark_sent(now);
         let old = sessions
-            .reserve(&route, &input("old"), true, now)
+            .reserve(&route, &input("old"), now)
             .expect("child capacity")
             .expect("child lease");
         let assignment = old.assignment.clone();
@@ -1337,16 +1469,14 @@ mod tests {
         drop(old);
         let later = now + Duration::from_secs(70);
         let new = sessions
-            .reserve(&route, &input("new"), true, later)
+            .reserve(&route, &input("new"), later)
             .expect("expired child position")
             .expect("new lease");
         new.mark_sent(later);
-        assert!(sessions
-            .reserve(&route, &input("old"), false, later)
-            .is_err());
+        assert!(sessions.reserve(&route, &input("old"), later).is_err());
         route.session_capacity.max_root_sessions = 0;
         let resumed = sessions
-            .reserve(&route, &input("old"), false, later)
+            .reserve(&route, &input("old"), later)
             .expect("limits disabled")
             .expect("stable lease");
         assert_eq!(resumed.assignment, assignment);
@@ -1356,9 +1486,10 @@ mod tests {
     fn increasing_window_keeps_prior_exposure_and_disabling_keeps_bindings() {
         let sessions = Arc::new(CodexSessionCapacity::default());
         let mut route = route();
+        route.session_capacity.subagent_fallback_enabled = false;
         let now = Instant::now();
         let root = sessions
-            .reserve(&route, &input("root"), false, now)
+            .reserve(&route, &input("root"), now)
             .expect("capacity test fixture")
             .expect("capacity test fixture");
         root.mark_sent(now);
@@ -1376,16 +1507,16 @@ mod tests {
         );
         route.session_capacity.window_seconds = 120;
         assert!(sessions
-            .reserve(&route, &input("other"), false, now + Duration::from_secs(70))
+            .reserve(&route, &input("other"), now + Duration::from_secs(70))
             .is_err());
         route.session_capacity.max_root_sessions = 0;
         let root = sessions
-            .reserve(&route, &input("root"), false, now + Duration::from_secs(70))
+            .reserve(&route, &input("root"), now + Duration::from_secs(70))
             .expect("capacity test fixture")
             .expect("capacity test fixture");
         assert_eq!(assignment, root.assignment);
         assert!(sessions
-            .reserve(&route, &input("unlimited"), false, now)
+            .reserve(&route, &input("unlimited"), now)
             .expect("capacity test fixture")
             .is_none());
     }

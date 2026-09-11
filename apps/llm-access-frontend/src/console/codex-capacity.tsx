@@ -63,7 +63,7 @@ export function CodexCapacityDetail({ runtime }: { runtime?: JsonObject }) {
       { label: "原生子线程", value: text(sessions.native_subagent_threads) },
       { label: "窗口内新挂载", value: `${text(sessions.new_children_in_window)} / ${text(policy.max_new_children_per_window)}` },
       { label: "每根挂载上限", value: text(policy.max_children_per_root) },
-      { label: "子线程 fallback", value: boolValue(policy.subagent_fallback_enabled) && enabled ? "启用" : "关闭" },
+      { label: "子线程挂载", value: boolValue(policy.subagent_fallback_enabled) && enabled ? "启用" : "关闭" },
       { label: "RPM 等待", value: formatDuration(rpm.retry_after_ms) },
       { label: "起步间隔等待", value: formatDuration(runtime.pacing_wait_ms) },
       { label: "账号冷却", value: formatDuration(runtime.cooldown_ms) },
@@ -75,7 +75,7 @@ export function CodexCapacityDetail({ runtime }: { runtime?: JsonObject }) {
 
 const decisionLabels: Record<string, string> = { identity_projection: "身份转换", retry_account: "尝试其他账号", skip: "跳过账号", reject: "容量拒绝", reuse: "复用会话", new_root: "新建根会话", native_subagent: "原生子线程", subagent_fallback: "子线程挂载", websocket_reuse: "连接内复用" };
 const reasonLabels: Record<string, string> = { route_hydration: "账号路由加载失败", account_auth: "账号认证准备失败", account_auth_refresh: "账号认证刷新失败", upstream_client: "上游连接准备失败", websocket_upstream_handshake: "WebSocket 握手失败", websocket_send_failed: "WebSocket 首帧发送失败", upstream_transport: "上游传输失败", upstream_auth: "上游认证失败", retryable: "上游可重试错误", server_overloaded: "上游过载", stream: "输出前流失败", session_roots_full: "根会话容量已满", session_children_full: "根下挂载已满", session_new_children_limit: "窗口内新挂载已满", session_no_eligible_host: "没有可用的同调用方宿主", session_identity_required: "缺少稳定的会话标识，请提供 session ID", session_continuation_unbound: "续接缺少原账号绑定，需提供完整历史", session_continuation_account_unavailable: "续接所属账号当前不可用", account_rpm_limit: "RPM 已满", account_rpm_limit_exceeded: "RPM 已满" };
-const phaseLabels: Record<string, string> = { route_preflight: "请求发送前", upstream_precommit: "尚未向客户端输出", normal: "普通选号", subagent_fallback: "子线程 fallback" };
+const phaseLabels: Record<string, string> = { route_preflight: "请求发送前", upstream_precommit: "尚未向客户端输出", normal: "普通选号", subagent_first: "优先挂载子线程", subagent_fallback: "子线程挂载" };
 
 export function CodexSessionUsage({ diagnostics }: { diagnostics: JsonObject }) {
   const events = listAt(diagnostics, "codex_session_events");
@@ -89,7 +89,7 @@ export function CodexSessionUsage({ diagnostics }: { diagnostics: JsonObject }) 
   const rejected = events[events.length - 1]?.decision === "reject";
   return <section className="console-account-section">
     <div className="console-section-head"><h3>会话容量与身份转换</h3><Pill tone={rejected ? "danger" : boolValue(assignment.synthetic_subagent) ? "warning" : "info"}>{rejected ? "容量拒绝" : decisionLabels[text(selected.decision)] ?? "准入决策"}</Pill></div>
-    <p className="muted small">先尝试普通选号；可用账号均无根容量时，再尝试启用了子线程挂载的账号。下方记录准入过程，最终请求结果见 HTTP 状态与结束方式。</p>
+    <p className="muted small">优先消耗同账号已有 root 的子线程挂载额度，额度耗尽后才新建 root。下方记录准入过程，最终请求结果见 HTTP 状态与结束方式。</p>
     {routeResolve.candidate_count !== undefined ? <p className="muted small">本 Key 路由范围内候选账号：{text(routeResolve.candidate_count)}。亲和优先使用原账号；容量不足或上游可重试失败时，在允许的候选范围内换号。</p> : null}
     {Object.keys(capacity).length ? <KeyValueGrid items={[
       { label: rpmExempt ? "账号 RPM（本请求豁免，不占用）" : "请求开始时 RPM（含本次预占）", value: `${text(rpm.observed)} / ${text(rpm.limit)}` },

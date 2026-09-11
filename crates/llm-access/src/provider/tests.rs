@@ -1518,7 +1518,7 @@ pub(super) fn codex_route_for_account(
 }
 
 #[tokio::test]
-async fn codex_capacity_default_admits_five_roots_then_mounts_the_sixth() {
+async fn codex_capacity_default_fills_children_before_opening_the_next_root() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("codex upstream env lock");
@@ -1536,7 +1536,7 @@ async fn codex_capacity_default_admits_five_roots_then_mounts_the_sixth() {
             kiro_route: static_kiro_route(),
         }),
     );
-    for index in 0..6 {
+    for index in 0..11 {
         let response = super::provider_entry(
             state.clone(),
             codex_limit_test_request("gpt-5.5", &format!("default-root-{index}")),
@@ -1549,32 +1549,101 @@ async fn codex_capacity_default_admits_five_roots_then_mounts_the_sixth() {
     }
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
     let requests = captured.requests.lock().expect("captured requests");
-    assert_eq!(requests.len(), 6);
-    let roots = requests[..5]
+    assert_eq!(requests.len(), 11);
+    let first_root = requests[0].session_id.as_ref().expect("first wire root");
+    let second_root = requests[9].session_id.as_ref().expect("second wire root");
+    assert_ne!(first_root, second_root);
+    let threads = requests
         .iter()
-        .map(|request| request.session_id.clone().expect("wire root"))
+        .map(|request| request.x_client_request_id.clone().expect("wire thread"))
         .collect::<HashSet<_>>();
-    assert_eq!(roots.len(), 5);
-    assert!(requests[..5]
-        .iter()
-        .all(|request| request.body["client_metadata"]["x-openai-subagent"].is_null()));
-    let mounted = &requests[5];
-    assert!(roots.contains(mounted.session_id.as_ref().expect("mounted root")));
-    assert_eq!(mounted.body["client_metadata"]["x-openai-subagent"], "collab_spawn");
-    assert!(!roots.contains(
-        mounted
-            .x_client_request_id
-            .as_ref()
-            .expect("mounted thread")
-    ));
+    assert_eq!(threads.len(), 11);
+    for (index, request) in requests.iter().enumerate() {
+        let expected_root = if index < 9 { first_root } else { second_root };
+        assert_eq!(request.session_id.as_ref(), Some(expected_root));
+        if index == 0 || index == 9 {
+            assert!(request.body["client_metadata"]["x-openai-subagent"].is_null());
+        } else {
+            assert_eq!(request.body["client_metadata"]["x-openai-subagent"], "collab_spawn");
+            assert_ne!(request.x_client_request_id.as_ref(), Some(expected_root));
+        }
+    }
     drop(requests);
-    wait_for_usage_event_count(store.as_ref(), 6).await;
+    wait_for_usage_event_count(store.as_ref(), 11).await;
     let runtime = state.codex_accounts_runtime(&["default-capacity".into()]);
     let account = &runtime["accounts"][0];
-    assert_eq!(account["sessions"]["roots_used"], 5);
-    assert_eq!(account["sessions"]["mounted_sessions"], 1);
+    assert_eq!(account["sessions"]["roots_used"], 2);
+    assert_eq!(account["sessions"]["mounted_sessions"], 9);
     assert_eq!(account["session_capacity"]["window_seconds"], 600);
-    assert_eq!(account["rpm"]["observed"], 6);
+    assert_eq!(account["rpm"]["observed"], 11);
+}
+
+#[tokio::test]
+async fn codex_capacity_child_first_preserves_preferred_account_selection() {
+    use super::{
+        codex_capacity::{CodexSessionCapacity, SessionClass, SessionInput},
+        codex_capacity_routing::{select_capacity_route, CapacityRoutingContext},
+    };
+    let limiter = Arc::new(RequestLimiter::default());
+    let rpm = super::RpmLimiter::default();
+    let cooldowns = Arc::new(CodexAccountCooldowns::default());
+    let sessions = Arc::new(CodexSessionCapacity::default());
+    let mut routes = vec![
+        codex_route_for_account("capacity-a", "token-a"),
+        codex_route_for_account("capacity-b", "token-b"),
+    ];
+    for route in &mut routes {
+        route.session_capacity = llm_access_core::store::CodexSessionCapacityConfig {
+            max_root_sessions: 2,
+            max_children_per_root: 1,
+            ..Default::default()
+        };
+    }
+    // Existing child capacity on A must not override a healthy preference for B.
+    // Once A is chosen, its child slot must be consumed before its second root.
+    for (index, preferred, decision) in [
+        (0, "capacity-a", "new_root"),
+        (1, "capacity-b", "new_root"),
+        (2, "capacity-a", "subagent_fallback"),
+        (3, "capacity-a", "new_root"),
+    ] {
+        let thread = format!("thread-{index}");
+        let input = SessionInput {
+            class: SessionClass::Ordinary,
+            owner: "key".into(),
+            root: thread.clone(),
+            thread,
+            parent: None,
+            continuation: false,
+            previous_response_id: None,
+            mountable: true,
+        };
+        let mut meta = usage_meta_for_retry_test();
+        let (route, _permit, _) = select_capacity_route(CapacityRoutingContext {
+            limiter: &limiter,
+            rpm: &rpm,
+            rpm_exempt: false,
+            sessions: &sessions,
+            cooldowns: &cooldowns,
+            routes: &routes,
+            failed: &HashSet::new(),
+            preferred: Some(preferred),
+            session_counts: None,
+            selection: CodexRouteSelectionContext {
+                endpoint: "/v1/responses",
+                limit_ids_by_account: &HashMap::new(),
+                requested_model: None,
+            },
+            input: Some(&input),
+            meta: &mut meta,
+        })
+        .await
+        .expect("select account");
+        assert_eq!(route.account_name, preferred);
+        let lease = meta.session_lease.as_ref().expect("session lease");
+        assert_eq!(lease.decision, decision);
+        lease.mark_sent(Instant::now());
+    }
 }
 
 #[tokio::test]
@@ -1606,7 +1675,7 @@ async fn codex_capacity_continuations_use_the_response_owner_after_account_switc
     };
     for (index, route) in routes.iter().enumerate() {
         let lease = sessions
-            .reserve(route, &input, false, Instant::now())
+            .reserve(route, &input, Instant::now())
             .expect("capacity integration fixture")
             .expect("capacity integration fixture");
         lease.mark_sent(Instant::now());
@@ -1767,7 +1836,7 @@ async fn codex_capacity_http_records_streamed_and_collected_response_owners() {
 }
 
 #[tokio::test]
-async fn codex_capacity_http_switches_accounts_before_mounting_and_records_usage() {
+async fn codex_capacity_http_keeps_account_spread_and_records_mounting_usage() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("codex upstream env lock");

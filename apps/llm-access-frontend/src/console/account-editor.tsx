@@ -737,7 +737,7 @@ export function AccountEditor(props: AccountEditorProps) {
               <label className="console-form-field"><span>每个根的挂载上限</span><input type="number" min="1" max="10000" required value={codex.maxChildren} onChange={(event) => setCodex({ ...codex, maxChildren: event.target.value })} /><small>网关派生的活跃子线程数量。</small></label>
               <label className="console-form-field"><span>窗口内新挂载上限</span><input type="number" min="1" max="100000" required value={codex.newChildrenLimit} onChange={(event) => setCodex({ ...codex, newChildrenLimit: event.target.value })} /><small>限制这个账号创建新挂载的速度。</small></label>
             </div>
-            <div className="console-toggle-grid"><label><input type="checkbox" checked={codex.subagentFallback} onChange={(event) => setCodex({ ...codex, subagentFallback: event.target.checked })} /><span><b>容量满时允许子线程挂载</b><small>先尝试其他账号，再在同调用方的已有根下分配独立线程；继续遵守 RPM 和并发限制。实际上游限流效果需观察验证。</small></span></label></div>
+            <div className="console-toggle-grid"><label><input type="checkbox" checked={codex.subagentFallback} onChange={(event) => setCodex({ ...codex, subagentFallback: event.target.checked })} /><span><b>优先使用子线程挂载</b><small>优先消耗同调用方已有 root 的挂载额度，额度耗尽后再新建 root；继续遵守 RPM 和并发限制。</small></span></label></div>
             <div className="console-section-head" id="codex-environment"><h3>默认 Codex 环境</h3><Pill tone={codex.environmentEnabled ? "success" : "neutral"}>{codex.environmentEnabled ? "启用" : "关闭"}</Pill></div>
             <InlineNotice tone="info">这里配置的是模型可见的虚拟环境。路径应保持中性，不要写账号名、邮箱或宿主机用户名；网关固定声明 external 权限，不会授予文件访问能力。</InlineNotice>
             <div className="console-form-grid account-config">

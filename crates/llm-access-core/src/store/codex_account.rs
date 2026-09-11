@@ -235,7 +235,7 @@ pub struct AdminCodexAccount {
     /// Account-owned fallback environment for requests without native context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_environment: Option<CodexDefaultEnvironment>,
-    /// Per-account root-session admission and bounded subagent overflow.
+    /// Per-account root-session admission with child-first subagent mounts.
     #[serde(default)]
     pub session_capacity: super::CodexSessionCapacityConfig,
     /// Per-account request concurrency cap.
