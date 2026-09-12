@@ -2,19 +2,19 @@
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
-use anyhow::{bail, Context};
+use anyhow::{Context, bail};
 use axum::{
+    Json, Router,
     extract::{DefaultBodyLimit, Path, RawQuery, Request, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
-    middleware::{from_fn_with_state, Next},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{Next, from_fn_with_state},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
 };
 use base64::Engine;
 use llm_access_core::store::OAuthProvider;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use url::Url;
@@ -694,7 +694,11 @@ async fn save_completed_login(state: &AppState, id: &str) -> ApiResult {
         entry.view.phase = "saving".into();
         (entry.view.provider, auth)
     };
-    let result = state
+    // The callback worker and the browser retry button can race.  Treat a
+    // successful prior write as idempotent by looking up this exact OAuth id
+    // when the create request reports an error.  This also lets us retry the
+    // account import without exchanging or storing the provider token again.
+    let result = match state
         .gateway
         .request(
             provider,
@@ -702,7 +706,29 @@ async fn save_completed_login(state: &AppState, id: &str) -> ApiResult {
             "/sessions",
             Some(&json!({"id": id, "provider": provider, "auth_json": auth})),
         )
-        .await;
+        .await
+    {
+        Ok(saved) => Ok(saved),
+        Err(create_error) => {
+            let existing = state
+                .gateway
+                .request(provider, Method::GET, "/sessions", None)
+                .await
+                .ok()
+                .and_then(|value| value.get("sessions").and_then(Value::as_array).cloned())
+                .and_then(|sessions| {
+                    sessions
+                        .into_iter()
+                        .find(|session| session.get("id").and_then(Value::as_str) == Some(id))
+                });
+            if let Some(session) = existing {
+                Ok(json!({"session": session}))
+            } else {
+                tracing::warn!(provider = ?provider, flow_id = %id, error = %create_error.1, "failed to save OAuth session");
+                Err(create_error)
+            }
+        },
+    };
     let mut imported_account_name = None;
     let result = match result {
         Ok(saved) if provider == OAuthProvider::Antigravity => {
@@ -765,7 +791,8 @@ async fn save_completed_login(state: &AppState, id: &str) -> ApiResult {
             entry.view.error = None;
             entry.view.account_name = imported_account_name;
         },
-        Err(_) => {
+        Err(error) => {
+            tracing::warn!(provider = ?provider, flow_id = %id, error = %error.1, "failed to finish OAuth save");
             entry.view.phase = "save_failed".into();
             entry.view.error = Some("登录完成，尚未保存到 llm-access。请在此窗口重试保存。".into());
         },
@@ -857,7 +884,7 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use axum::body::{to_bytes, Body};
+    use axum::body::{Body, to_bytes};
     use tower::ServiceExt;
 
     use super::*;
