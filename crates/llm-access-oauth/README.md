@@ -25,7 +25,7 @@ llm-access-oauth \
 
 需要管理 API token 时设置 `LLM_ACCESS_ADMIN_TOKEN`，不要放在命令行或前端配置。两个管理 origin 也可通过 `LLM_OAUTH_CODEX_ADMIN_URL`、`LLM_OAUTH_CURSOR_ADMIN_URL` 设置。若两个网关使用不同管理 token，目前应通过既有受信任本地订阅连接。
 
-binary 可在远程主机运行。管理页面通过 SSH 端口转发访问，或以 `--bind 0.0.0.0:19194 --public-origin https://oauth.example.com` 接入已配置的 HTTPS 反向代理。提供商登录始终使用远程授权，不打开本机浏览器、不监听 OAuth localhost 回调，也不要求复制 access/refresh token。
+binary 可在远程主机运行。管理页面通过 SSH 端口转发访问，或以 `--bind 0.0.0.0:19194 --public-origin https://oauth.example.com` 接入已配置的 HTTPS 反向代理。Antigravity 使用内置 Manager Google OAuth client；在管理页面点击登录后，Google 授权会直接回调 `/oauth-callback`，自动兑换、保存并导入账号，不需要复制 callback 或填写 client 配置。该内置 client 是 Google loopback desktop client，默认直登要求浏览器能访问 manager 的 `127.0.0.1`/`localhost`（远程机器请使用 SSH 端口转发）；公网 HTTPS 域名必须配置自己注册的 Web OAuth client，并覆盖对应的 client 与 redirect 环境变量。
 
 从 llm-access 账号页面点击“打开 OAuth 管理”时，控制台使用现有管理权限取得一次性入口凭证，在新窗口自动建立 OAuth 管理会话。无需先打开终端中的启动地址，程序重启后也可以重新点击入口。入口凭证有效期 60 秒，绑定目标管理 origin，使用一次后失效；管理 token 和程序启动密钥不会写入控制台链接。此入口需要同时更新主 llm-access API、控制台和 OAuth binary。独立运行时仍可使用程序打印的完整启动地址。
 
@@ -36,6 +36,7 @@ binary 可在远程主机运行。管理页面通过 SSH 端口转发访问，�
 | Codex | `auth.openai.com/codex/device` + 登录码 | 用户在网页输入设备码，程序轮询并交换凭据 |
 | Grok Build 设备码 | `auth.x.ai/oauth2/device/code` 返回的链接 + 登录码 | RFC 8628 device grant；遵守 pending、slow_down、拒绝和过期结果 |
 | Grok Build 授权码 | `auth.x.ai/oauth2/authorize` + PKCE | 浏览器授权后粘贴完整 localhost 回调 URL 或授权码；服务校验 state 并通过 `/oauth2/token` 交换，回调只接受一次 |
+| Antigravity | Google OAuth Authorization Code | 管理页面打开 Google 授权，回调由 OAuth manager 自动接收、兑换并导入 Antigravity 路由账号 |
 | Grok Bot | `cursor.com/loginDeepControl`，`redirectTarget=sand` | UUID + PKCE 配对，`/auth/poll` 轮询，保留 selectedTeamId；已关联 Grok 订阅仍使用 Cursor 登录 |
 | Cursor Desktop | `cursor.com/loginDeepControl` 一次性链接 | UUID + PKCE 配对信息随链接传递，程序向 `/auth/poll` 轮询；当前客户端协议不提供独立短码 |
 
@@ -43,7 +44,7 @@ Cursor 的链接可以在其他设备上打开，界面会说明它与独立设�
 
 登录窗口展示完整的只读链接和登录码，各自提供复制按钮，也可以直接打开提供商页面。可将链接复制到其他浏览器或设备登录；等待授权和保存期间持续显示加载状态，完成后保留登录成功提示，可直接查看新 OAuth。剪贴板不可用时会选中文本供手动复制。暂时的状态查询失败会自动重试，登录过期或失败则停止等待并明确提示。
 
-登录完成先保存为**未绑定**，不创建路由账号。保存失败时窗口提供重试，使用同一登录 UUID 防止重复登记；待保存凭据仅保存在进程内存，取消、过期或进程退出会清除。登录有效期最多 15 分钟。
+Cursor/Grok 登录完成先保存为**未绑定**，不创建路由账号。Antigravity 登录完成后会自动创建 `antigravity-<OAuth UUID 前缀>` 路由账号并使用默认并发/RPM 限制，保存失败时窗口提供重试，使用同一登录 UUID 防止重复登记；待保存凭据仅保存在进程内存，取消、过期或进程退出会清除。登录有效期最多 15 分钟。
 
 ## 三种账号操作
 

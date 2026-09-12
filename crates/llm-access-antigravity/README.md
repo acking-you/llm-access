@@ -11,12 +11,19 @@ provider 栈：Postgres 账号池、OAuth session、并发/RPM 限制、代理�
 - `POST /v1/responses`：Responses 兼容接口（由共享协议层转换）。
 - `GET /v1/models`、`GET /healthz`。
 
-启动前设置共享 Postgres 控制库环境变量（见 `llm-access-cursor` 的 ServeConfig），
-以及 `ANTIGRAVITY_OAUTH_CLIENT_ID`、`ANTIGRAVITY_OAUTH_CLIENT_SECRET`。远程部署
-必须把 Google 控制台中完全匹配的 `ANTIGRAVITY_OAUTH_REDIRECT_URI` 设为公网
-HTTPS callback；登录页会生成 URL，用户在任意设备完成登录后把 callback URL
-粘贴回管理页，token 会进入共享 OAuth session/账号表。可选设置
-`LLM_OAUTH_ANTIGRAVITY_ADMIN_URL` 让 OAuth manager 指向独立数据面。
+启动前只需设置共享 Postgres 控制库环境变量（见 `llm-access-cursor` 的
+`ServeConfig`）。OAuth manager 内置 Antigravity Manager 使用的 Google OAuth
+client，默认监听 `127.0.0.1:19194`，所以从浏览器管理页面点击登录后会自动打开
+Google 授权并接收回调、保存 token、同步账号；不需要复制 callback，也不需要手工
+配置 OAuth。使用自有 Google OAuth client 时才需要覆盖
+`ANTIGRAVITY_OAUTH_CLIENT_ID`、`ANTIGRAVITY_OAUTH_CLIENT_SECRET` 和匹配的
+`ANTIGRAVITY_OAUTH_REDIRECT_URI`。可选设置 `LLM_OAUTH_ANTIGRAVITY_ADMIN_URL`
+让 OAuth manager 指向独立数据面。
+
+内置 client 是 Google loopback desktop client，因此免配置登录要求浏览器能访问
+OAuth manager 的 `127.0.0.1:19194` 或 `localhost:19194`；远程部署时使用 SSH 端口转发。
+公网 HTTPS 反向代理不能直接作为内置 client 的回调地址，除非换成已注册的 Web OAuth
+client 并覆盖上述三个环境变量。
 
 ```bash
 llm-access-antigravity serve --bind 127.0.0.1:19095

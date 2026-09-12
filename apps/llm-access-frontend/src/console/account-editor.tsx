@@ -5,6 +5,7 @@ import { GrokBotQuotaSummary } from "./grok-bot-quota";
 import { Activity, ArrowLeft, Bot, Check, ChevronLeft, ChevronRight, ExternalLink, RefreshCw, RotateCcw, Save, ScanSearch, ShieldCheck } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { gatewayApi, providerAdminRoot, type InventoryProvider } from "./gateway-api";
+import { openOAuthManagerWindow } from "./oauth-manager";
 import type { JsonObject, JsonValue } from "./model";
 import {
   boolValue,
@@ -660,27 +661,10 @@ export function AccountEditor(props: AccountEditorProps) {
 
   const openOAuthManager = async () => {
     setOAuthOpenError(null);
-    const popup = window.open("about:blank", "_blank");
-    if (!popup) { setOAuthOpenError("请允许此页面打开新窗口，然后重试。"); return; }
-    popup.opener = null;
-    popup.document.title = "正在打开 OAuth 管理";
-    popup.document.body.textContent = "正在打开 OAuth 管理…";
     setOAuthOpening(true);
     try {
-      const target = new URL(import.meta.env.VITE_LLM_OAUTH_URL || "http://127.0.0.1:19194");
-      target.searchParams.set("account", accountName);
-      target.searchParams.set("provider", props.provider === "antigravity" ? "antigravity" : props.provider);
-      const grant = await gatewayApi.request<JsonObject>(`/admin/${providerAdminRoot(props.provider)}-gateway/oauth/browser-session`, {
-        method: "POST", body: JSON.stringify({ audience: target.origin }),
-      }, { trackRoute: false });
-      if (typeof grant.ticket !== "string" || !grant.ticket) throw new Error("无法取得 OAuth 管理入口，请重试。");
-      target.hash = new URLSearchParams({
-        ticket: grant.ticket,
-        provider: props.provider === "antigravity" ? "antigravity" : props.provider,
-      }).toString();
-      if (!popup.closed) popup.location.replace(target.href);
+      await openOAuthManagerWindow(props.provider, accountName);
     } catch (error) {
-      popup.close();
       setOAuthOpenError(error instanceof Error ? error.message : "无法打开 OAuth 管理，请重试。");
     } finally { setOAuthOpening(false); }
   };

@@ -2,19 +2,19 @@
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
-use anyhow::{Context, bail};
+use anyhow::{bail, Context};
 use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, Path, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
-    middleware::{Next, from_fn_with_state},
+    extract::{DefaultBodyLimit, Path, RawQuery, Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::{from_fn_with_state, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
+    Json, Router,
 };
 use base64::Engine;
 use llm_access_core::store::OAuthProvider;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use url::Url;
@@ -188,6 +188,8 @@ struct FlowView {
     prompt: LoginPrompt,
     phase: String,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_name: Option<String>,
     expires_at_ms: i64,
 }
 
@@ -255,6 +257,7 @@ pub fn application(
         )
         .route("/api/session", post(bootstrap))
         .route("/api/console-session", post(console_bootstrap))
+        .route("/oauth-callback", get(oauth_callback))
         .route("/api/sessions", get(inventory))
         .route("/api/login", post(start_login))
         .route("/api/login/{id}", get(login_status).delete(cancel_login))
@@ -363,6 +366,79 @@ async fn bootstrap(State(state): State<AppState>, Json(body): Json<Bootstrap>) -
         return ApiError(StatusCode::UNAUTHORIZED, "管理界面访问密钥无效".into()).into_response();
     }
     browser_session_cookie(&state)
+}
+
+/// Receive the loopback callback registered by Antigravity Manager's Google
+/// OAuth client.  The browser is redirected here after consent; matching the
+/// state against every in-memory flow lets us submit and persist the login
+/// without copying a callback URL into the UI.
+async fn oauth_callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let query = query.unwrap_or_default();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if host.is_empty() {
+        return callback_page(StatusCode::BAD_REQUEST, "登录回调缺少主机信息");
+    }
+    let callback = format!("{}://{host}/oauth-callback?{query}", state.config.origin.scheme());
+    let mut flows = state.flows.lock().await;
+    let Some((_, entry)) = flows.iter_mut().find(|(_, entry)| {
+        entry.view.phase == "pending"
+            && entry.view.expires_at_ms > now_ms()
+            && entry
+                .callback
+                .as_ref()
+                .is_some_and(|callback_state| callback_state.state_matches(&callback))
+    }) else {
+        return callback_page(
+            StatusCode::BAD_REQUEST,
+            "登录回调无效或已过期，请回到管理页面重新开始登录",
+        );
+    };
+    if callback
+        .split_once('?')
+        .map(|(_, query)| query.split('&').any(|item| item.starts_with("error=")))
+        .unwrap_or(false)
+    {
+        entry.callback.take();
+        entry.view.phase = "error".into();
+        entry.view.error = Some("Google OAuth 授权被拒绝，请重新开始登录。".into());
+        return callback_page(StatusCode::OK, "授权已取消，可以关闭此窗口并返回管理页面。");
+    }
+    let code = match entry
+        .callback
+        .as_ref()
+        .expect("callback matched")
+        .code(&callback)
+    {
+        Ok(code) => code,
+        Err(_) => {
+            return callback_page(StatusCode::BAD_REQUEST, "登录回调无效或已被使用");
+        },
+    };
+    if entry
+        .callback
+        .take()
+        .expect("callback validated")
+        .submit(code)
+        .is_err()
+    {
+        return callback_page(StatusCode::CONFLICT, "登录流程已结束，请重新开始登录");
+    }
+    callback_page(StatusCode::OK, "授权成功，账号正在自动保存。现在可以关闭此窗口。")
+}
+
+fn callback_page(status: StatusCode, message: &str) -> Response {
+    let body = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>Antigravity \
+         OAuth</title><h1>{message}</h1><p>授权结果已送达，请关闭此窗口并返回管理页面。</p>"
+    );
+    (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response()
 }
 
 #[derive(Deserialize)]
@@ -503,14 +579,24 @@ async fn start_login(State(state): State<AppState>, Json(body): Json<StartLogin>
             return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "请先完成或取消已有登录".into()));
         }
     }
-    let mut pending = login::start_with_method(body.provider, body.method)
-        .await
-        .map_err(|_| {
-            ApiError(
-                StatusCode::BAD_GATEWAY,
-                "无法启动远程登录，请检查网络或提供商是否已启用设备授权。".into(),
-            )
-        })?;
+    let redirect_uri = if body.provider == OAuthProvider::Antigravity
+        && std::env::var("ANTIGRAVITY_OAUTH_REDIRECT_URI")
+            .ok()
+            .is_none_or(|value| value.trim().is_empty())
+    {
+        Some(format!("{}oauth-callback", state.config.origin))
+    } else {
+        None
+    };
+    let mut pending =
+        login::start_with_method_and_redirect(body.provider, body.method, redirect_uri)
+            .await
+            .map_err(|_| {
+                ApiError(
+                    StatusCode::BAD_GATEWAY,
+                    "无法启动远程登录，请检查网络或提供商是否已启用设备授权。".into(),
+                )
+            })?;
     let id = uuid::Uuid::new_v4().to_string();
     let view = FlowView {
         id: id.clone(),
@@ -518,6 +604,7 @@ async fn start_login(State(state): State<AppState>, Json(body): Json<StartLogin>
         prompt: pending.prompt.clone(),
         phase: "pending".into(),
         error: None,
+        account_name: None,
         expires_at_ms: now_ms() + pending.expires_in.as_millis().min(i64::MAX as u128) as i64,
     };
     state.flows.lock().await.insert(id.clone(), FlowEntry {
@@ -616,6 +703,57 @@ async fn save_completed_login(state: &AppState, id: &str) -> ApiResult {
             Some(&json!({"id": id, "provider": provider, "auth_json": auth})),
         )
         .await;
+    let mut imported_account_name = None;
+    let result = match result {
+        Ok(saved) if provider == OAuthProvider::Antigravity => {
+            // An Antigravity login is an account import, not just an OAuth
+            // receipt.  Create the routing account immediately so the first
+            // API request works without a second console operation.
+            let account_name = format!("antigravity-{}", id.split('-').next().unwrap_or(id));
+            let metadata = &saved["session"]["metadata"];
+            let account_body = json!({
+                "name": account_name,
+                "label": metadata["email"].as_str().unwrap_or("Antigravity"),
+                "email": metadata["email"],
+                "user_id": metadata["subject"],
+                "request_max_concurrency": 4,
+                "request_rpm_limit": 60,
+            });
+            match state
+                .gateway
+                .request(
+                    provider,
+                    Method::POST,
+                    &format!("/sessions/{id}/cursor-account"),
+                    Some(&account_body),
+                )
+                .await
+            {
+                Ok(_) => {
+                    imported_account_name = Some(account_name);
+                    Ok(saved)
+                },
+                Err(error) => {
+                    // A lost response can cause the browser to retry after
+                    // the account was already committed.  Treat an existing
+                    // deterministic binding as success while preserving
+                    // genuine account-creation failures.
+                    match state
+                        .gateway
+                        .request(provider, Method::GET, &format!("/bindings/{account_name}"), None)
+                        .await
+                    {
+                        Ok(value) if value["session"]["id"].as_str() == Some(id) => {
+                            imported_account_name = Some(account_name);
+                            Ok(saved)
+                        },
+                        _ => Err(error),
+                    }
+                },
+            }
+        },
+        other => other,
+    };
     let mut flows = state.flows.lock().await;
     let entry = flows
         .get_mut(id)
@@ -625,6 +763,7 @@ async fn save_completed_login(state: &AppState, id: &str) -> ApiResult {
             entry.pending_auth = None;
             entry.view.phase = "saved".into();
             entry.view.error = None;
+            entry.view.account_name = imported_account_name;
         },
         Err(_) => {
             entry.view.phase = "save_failed".into();
@@ -718,7 +857,7 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use axum::body::{Body, to_bytes};
+    use axum::body::{to_bytes, Body};
     use tower::ServiceExt;
 
     use super::*;

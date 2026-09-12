@@ -26,6 +26,7 @@ import {
   Toolbar,
 } from "../components";
 import { gatewayApi, type InventoryProvider } from "../gateway-api";
+import { openOAuthManagerWindow } from "../oauth-manager";
 import { AccountEditor } from "../account-editor";
 import { GrokBotQuotaSummary } from "../grok-bot-quota";
 import { KeyEditor, keyCandidateAvailability } from "../key-editor";
@@ -74,6 +75,7 @@ interface CreateAction {
   path: string;
   template: JsonValue;
   description: string;
+  oauthProvider?: InventoryProvider;
 }
 
 interface ResourceConfig {
@@ -437,11 +439,18 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       { key: "updated_at_ms", label: "更新时间", render: (row) => <span className="mono small">{formatTime(row.updated_at_ms)}</span> },
     ],
     create: {
-      label: "导入 Antigravity",
+      label: "Google OAuth 登录",
       path: "/admin/antigravity-gateway/accounts",
-      description: "提交 Google OAuth 完成后的凭据与账号策略；凭据不会回显在列表中。",
-      template: { name: "", upstream_provider: "antigravity", label: null, email: null, user_id: null, auth_json: { access_token: "", refresh_token: "", expires_at_ms: null, project_id: null }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
+      description: "打开 OAuth 管理完成 Google 授权，登录成功后自动保存为 Antigravity 账号。",
+      template: {},
+      oauthProvider: "antigravity",
     },
+    secondaryCreates: [{
+      label: "手动导入凭据",
+      path: "/admin/antigravity-gateway/accounts",
+      description: "仅在已有 Google OAuth 凭据时使用；凭据不会回显在列表中。",
+      template: { name: "", upstream_provider: "antigravity", label: null, email: null, user_id: null, auth_json: { access_token: "", refresh_token: "", expires_at_ms: null, project_id: null }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
+    }],
   },
   "cursor-groups": {
     eyebrow: "CURSOR ROUTING",
@@ -658,6 +667,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const [keyAccountSummary, setKeyAccountSummary] = useState<JsonObject>({});
   const [keyModelOptions, setKeyModelOptions] = useState<JsonObject[]>([]);
   const [keyUpstreamOptions, setKeyUpstreamOptions] = useState<JsonObject[]>([]);
+  const [oauthOpening, setOAuthOpening] = useState(false);
+  const [oauthError, setOAuthError] = useState<string | null>(null);
   const limit = 100;
 
   const load = useCallback(async () => {
@@ -860,6 +871,18 @@ export function InventoryPage(props: { kind: InventoryKind }) {
     setDialog({ title: create.label, description: create.description, path: create.path, method: "POST", template: create.template });
   };
 
+  const openOAuthManager = async (provider: InventoryProvider) => {
+    setOAuthError(null);
+    setOAuthOpening(true);
+    try {
+      await openOAuthManagerWindow(provider, undefined, true);
+    } catch (openError) {
+      setOAuthError(openError instanceof Error ? openError.message : "无法打开 OAuth 管理，请重试。");
+    } finally {
+      setOAuthOpening(false);
+    }
+  };
+
   const executeDialog = async (body: JsonValue) => {
     if (!dialog) return;
     if (dialog.sparse && isEmptyObject(body)) {
@@ -1003,13 +1026,17 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           ) : (
             <>
               <RefreshButton loading={loading} onClick={() => void load()} />
+              {oauthError && props.kind === "antigravity-accounts" ? <InlineNotice tone="warning">{oauthError}</InlineNotice> : null}
               {config.secondaryCreates?.map((action) => (
                 <button key={action.label} type="button" className="ghost" onClick={() => setDialog({ title: action.label, description: action.description, path: action.path, method: "POST", template: action.template })}>
                   <Upload size={15} />{action.label}
                 </button>
               ))}
               {config.create ? (
-                <button type="button" className="primary" onClick={() => void openCreateDialog()}>
+                <button type="button" className="primary" disabled={oauthOpening} onClick={() => {
+                  if (config.create?.oauthProvider) void openOAuthManager(config.create.oauthProvider);
+                  else void openCreateDialog();
+                }}>
                   <Plus size={15} />{config.create.label}
                 </button>
               ) : null}
@@ -1220,7 +1247,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         initialValue={dialog?.template}
         pending={dialogPending}
         error={dialogError}
-        fieldOptions={props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys" || props.kind === "cursor-accounts" || props.kind === "kiro-upstreams" ? dialogFieldOptions : undefined}
+        fieldOptions={props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts" || props.kind === "kiro-upstreams" ? dialogFieldOptions : undefined}
         fieldMultiOptions={props.kind === "codex-groups" || props.kind === "kiro-groups" || props.kind === "cursor-groups" ? dialogFieldMultiOptions : undefined}
         wide={props.kind !== "codex-groups" && props.kind !== "kiro-groups" && props.kind !== "cursor-groups"}
         sparse={dialog?.sparse === true}

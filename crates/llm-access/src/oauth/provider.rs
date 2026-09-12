@@ -9,7 +9,7 @@ pub use llm_access_core::store::CODEX_OAUTH_CLIENT_ID as CODEX_CLIENT_ID;
 use llm_access_core::store::{AdminCursorAccountCredential, CursorUpstream, ProviderProxyConfig};
 use llm_access_cursor_protocol::{account_snapshot, managed_auth};
 use llm_access_store::oauth::{OAuthCredential, OAuthProvider};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 /// Public client registration used by Cursor Desktop 3.18.25.
 pub const CURSOR_DESKTOP_CLIENT_ID: &str = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB";
 
@@ -197,10 +197,7 @@ async fn refresh_antigravity_auth(
     let tokens = root.get("tokens").unwrap_or(&root);
     let refresh = token_string(tokens, &["refresh_token", "refreshToken", "refresh"])
         .context("Antigravity credential has no refresh token")?;
-    let client_id = std::env::var("ANTIGRAVITY_OAUTH_CLIENT_ID")
-        .context("ANTIGRAVITY_OAUTH_CLIENT_ID is required for refresh")?;
-    let client_secret = std::env::var("ANTIGRAVITY_OAUTH_CLIENT_SECRET")
-        .context("ANTIGRAVITY_OAUTH_CLIENT_SECRET is required for refresh")?;
+    let (client_id, client_secret) = llm_access_core::store::antigravity_oauth_client();
     let http = client(proxy)?;
     let value: Value = http
         .post("https://oauth2.googleapis.com/token")

@@ -6,6 +6,29 @@ use serde_json::Value;
 /// Public client registration used by Codex CLI OAuth.
 pub const CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
+/// Antigravity Manager's built-in Google OAuth client.  The Manager ships
+/// this public installed-app client, so browser login works out of the box;
+/// deployments may still override it for a private client registration.
+pub const ANTIGRAVITY_OAUTH_CLIENT_ID: &str =
+    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+/// Secret paired with the built-in Antigravity installed-app client.
+pub const ANTIGRAVITY_OAUTH_CLIENT_SECRET: &str = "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";
+
+/// Return the configured Antigravity OAuth client, falling back to the
+/// desktop client shipped by Antigravity Manager.
+pub fn antigravity_oauth_client() -> (String, String) {
+    (
+        std::env::var("ANTIGRAVITY_OAUTH_CLIENT_ID")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| ANTIGRAVITY_OAUTH_CLIENT_ID.to_owned()),
+        std::env::var("ANTIGRAVITY_OAUTH_CLIENT_SECRET")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| ANTIGRAVITY_OAUTH_CLIENT_SECRET.to_owned()),
+    )
+}
+
 /// Upstream login protocol. Kiro is intentionally outside this registry.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

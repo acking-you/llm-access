@@ -205,13 +205,15 @@ function newLoginDialog() {
   const method = node("select", { "aria-label": "授权方式" }, node("option", {value: "authorization_code"}, "授权码（可远程粘贴回调）"), node("option", {value: "remote"}, "设备码"));
   const methodField = node("label", {hidden: true}, "授权方式", method);
   const hint = node("p", {className: "muted"});
-  const requestedProvider = new URLSearchParams(window.location.search).get("provider");
+  const description = node("p");
+  const requestedProvider = new URLSearchParams(location.search).get("provider");
   if (requestedProvider && Object.hasOwn(names, requestedProvider)) provider.value = requestedProvider;
   provider.onchange = () => {
-    methodField.hidden = provider.value !== "grok" && provider.value !== "antigravity";
+    methodField.hidden = provider.value !== "grok";
+    description.textContent = provider.value === "antigravity" ? "登录完成后会自动创建 Antigravity 账号并加入路由，可直接调用模型。" : "登录完成后独立保存为未绑定状态。你可以随后将它用于替换账号 OAuth。";
     if (provider.value === "antigravity") {
       method.value = "authorization_code";
-      hint.textContent = "Google OAuth 授权：完成后复制浏览器地址栏的完整回调地址并粘贴回来，适用于远程部署。";
+      hint.textContent = "Google OAuth 授权：点击登录链接，在浏览器完成授权后会自动回调并保存账号，无需复制地址或配置 OAuth。";
     } else {
       hint.textContent = provider.value === "grok_bot" ? "使用 Cursor 账号在浏览器授权；已绑定 Grok 订阅的账号也从此登录。无需本机回调，完成后自动获取登录结果。" : provider.value === "grok" ? "授权码模式：浏览器完成授权后，复制地址栏中的完整 localhost 回调地址，即使页面无法打开，也可粘贴回来。" : "在浏览器完成授权后自动获取登录结果。";
     }
@@ -227,7 +229,7 @@ function newLoginDialog() {
     } catch (error) { dialogError(error); submit.disabled = false; cancel.disabled = false; provider.disabled = false; submit.textContent = "开始登录"; }
     finally { state.loginStarting = false; }
   } }, "开始登录");
-  showDialog(node("h2", {}, "登录新的 OAuth"), node("p", {}, "登录完成后独立保存为未绑定状态。你可以随后将它用于替换账号 OAuth。"),
+  showDialog(node("h2", {}, "登录新的 OAuth"), description,
     node("div", { className: "fields" }, node("label", {}, "提供商", provider), methodField), hint, node("div", { className: "dialog-error", role: "alert" }),
     node("div", { className: "dialog-actions" }, cancel, submit));
 }
@@ -259,7 +261,7 @@ function showLogin(flow) {
     pending: ["等待你完成登录", "请保持此窗口打开。在其他浏览器完成授权后，这里会自动更新。"],
     ready: ["授权已完成", "正在保存这份 OAuth，请稍候…"],
     saving: ["授权已完成", "正在保存这份 OAuth，请稍候…"],
-    saved: ["登录成功", `${names[flow.provider]} OAuth 已保存，当前未绑定账号。`],
+    saved: ["登录成功", flow.provider === "antigravity" ? "Antigravity OAuth 已保存并自动导入账号，现在可以直接调用模型。" : `${names[flow.provider]} OAuth 已保存，当前未绑定账号。`],
     save_failed: ["授权已完成，尚未保存", "请重试保存，无需再次登录提供商。"],
     error: ["登录未完成", "本次登录已结束，请关闭后重新发起登录。"],
   };
@@ -276,7 +278,7 @@ function showLogin(flow) {
   }
 
   if (flow.phase === "pending") {
-    children.push(node("p", {}, flow.prompt.user_code ? "复制链接到任意浏览器或其他设备，输入登录码完成授权；也可以直接打开登录页面。" : "复制完整链接到任意浏览器或其他设备完成授权；也可以直接打开。授权码模式需粘贴回调，其他模式会自动取得结果。"));
+    children.push(node("p", {}, flow.prompt.user_code ? "复制链接到任意浏览器或其他设备，输入登录码完成授权；也可以直接打开登录页面。" : flow.prompt.accepts_callback ? "打开下方链接完成授权，然后将浏览器地址栏中的完整回调地址粘贴回来。" : "点击下方链接在浏览器完成授权，授权结果会自动取得并保存。"));
     const feedback = node("p", { className: "copy-feedback", role: "status", "aria-live": "polite" });
     const url = node("textarea", { id: "login-url", className: "login-url", rows: 3, readOnly: true, spellcheck: false, value: flow.prompt.url, onfocus: (event) => event.currentTarget.select() });
     children.push(node("div", { className: "login-field" }, node("label", { htmlFor: "login-url" }, "登录链接"), url,
@@ -294,7 +296,7 @@ function showLogin(flow) {
     node("div", {}, node("strong", {}, heading), node("p", {}, description))));
   if (flow.phase === "pending" && flow.expires_at_ms) children.push(node("p", { className: "login-expiry" }, `有效期至 ${date(flow.expires_at_ms)}`));
   if (saved) {
-    children.push(node("p", {}, "现在可以在列表中选择这份 OAuth，用于替换已有账号的登录。"),
+    children.push(node("p", {}, flow.provider === "antigravity" ? "账号已自动导入并启用路由；可以在 Antigravity 账号页面调整并发、RPM 和代理。" : "现在可以在列表中选择这份 OAuth，用于替换已有账号的登录。"),
       node("div", { className: "mono" }, `OAuth ${flow.id}`),
       node("div", { className: "dialog-actions" }, node("button", { onclick: closeDialog }, "完成"),
         node("button", { className: "primary", onclick: () => {
@@ -329,7 +331,7 @@ function showLogin(flow) {
 async function updateLogin(flow) {
   state.login = flow;
   if (flow.phase === "saved") {
-    sessionStorage.removeItem("oauth_login_id"); state.login = null; showLogin(flow); notice(`${names[flow.provider]} 登录成功，OAuth 已保存为未绑定账号。`, "success"); await load();
+    sessionStorage.removeItem("oauth_login_id"); state.login = null; showLogin(flow); notice(flow.provider === "antigravity" ? "Antigravity 登录成功，账号已自动导入并启用路由。" : `${names[flow.provider]} 登录成功，OAuth 已保存为未绑定账号。`, "success"); await load();
     const session = state.sessions.find((s) => s.id === flow.id); if (session) { await post(`/api/sessions/${session.id}/refresh`, { provider: session.provider }).catch(() => {}); await load(); }
   } else if (flow.phase === "error") { sessionStorage.removeItem("oauth_login_id"); showLogin(flow); }
   else if (!$("dialog").open || flow.phase !== $("dialog").dataset.phase || flow.id !== $("dialog").dataset.loginId) showLogin(flow);
@@ -364,6 +366,9 @@ $("search").value = new URLSearchParams(location.search).get("account") || "";
       }
       else await post("/api/session", { key });
     }
-    await load(); const id = sessionStorage.getItem("oauth_login_id"); if (id) await updateLogin(await api(`/api/login/${id}`));
+    await load();
+    const id = sessionStorage.getItem("oauth_login_id");
+    if (id) await updateLogin(await api(`/api/login/${id}`));
+    else if (new URLSearchParams(location.search).get("action") === "login") newLoginDialog();
   } catch (error) { notice(error.message, "error"); }
 })();

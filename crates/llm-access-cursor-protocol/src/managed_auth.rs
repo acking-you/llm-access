@@ -117,10 +117,7 @@ async fn refresh_antigravity_credential(
     let Some(refresh) = credential.refresh_token.clone() else {
         return Ok(None);
     };
-    let client_id = std::env::var("ANTIGRAVITY_OAUTH_CLIENT_ID")
-        .map_err(|_| anyhow::anyhow!("ANTIGRAVITY_OAUTH_CLIENT_ID is required"))?;
-    let client_secret = std::env::var("ANTIGRAVITY_OAUTH_CLIENT_SECRET")
-        .map_err(|_| anyhow::anyhow!("ANTIGRAVITY_OAUTH_CLIENT_SECRET is required"))?;
+    let (client_id, client_secret) = llm_access_core::store::antigravity_oauth_client();
     let client = llm_access_support::provider_http::apply_provider_proxy(
         reqwest::Client::builder(),
         credential.proxy.as_ref(),

@@ -3,14 +3,14 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::{bail, Context};
 use base64::Engine;
-use llm_access_core::store::{CODEX_OAUTH_CLIENT_ID, OAuthProvider};
+use llm_access_core::store::{antigravity_oauth_client, OAuthProvider, CODEX_OAUTH_CLIENT_ID};
 use llm_access_cursor_protocol::providers::grok::auth::{
     CANONICAL_ISSUER, CLIENT_ID as GROK_CLIENT_ID,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -89,6 +89,23 @@ pub struct CodeCallback {
     sender: tokio::sync::oneshot::Sender<String>,
 }
 impl CodeCallback {
+    /// Check the callback target and OAuth state without consuming the flow.
+    pub fn state_matches(&self, raw: &str) -> bool {
+        Url::parse(raw)
+            .ok()
+            .and_then(|url| {
+                let mut target = url.clone();
+                target.set_query(None);
+                if target.as_str() != self.redirect_uri {
+                    return None;
+                }
+                url.query_pairs()
+                    .find(|(key, _)| key == "state")
+                    .map(|(_, value)| value.into_owned())
+            })
+            .is_some_and(|state| state == self.state)
+    }
+
     /// Validate a callback without consuming the outstanding login.
     pub fn code(&self, raw: &str) -> anyhow::Result<String> {
         let raw = raw.trim();
@@ -160,6 +177,19 @@ pub async fn start_with_method(
     Ok(pending)
 }
 
+/// Start a login with a callback URL owned by the browser service.
+pub async fn start_with_method_and_redirect(
+    provider: OAuthProvider,
+    method: LoginMethod,
+    redirect_uri: Option<String>,
+) -> anyhow::Result<PendingLogin> {
+    let mut pending =
+        start_with_options_and_redirect(provider, method, Endpoints::default(), redirect_uri)
+            .await?;
+    pending.expires_in = pending.expires_in.min(Duration::from_secs(900));
+    Ok(pending)
+}
+
 #[cfg(test)]
 async fn start_with(provider: OAuthProvider, endpoints: Endpoints) -> anyhow::Result<PendingLogin> {
     start_with_options(provider, LoginMethod::Remote, endpoints).await
@@ -169,6 +199,15 @@ async fn start_with_options(
     provider: OAuthProvider,
     method: LoginMethod,
     endpoints: Endpoints,
+) -> anyhow::Result<PendingLogin> {
+    start_with_options_and_redirect(provider, method, endpoints, None).await
+}
+
+async fn start_with_options_and_redirect(
+    provider: OAuthProvider,
+    method: LoginMethod,
+    endpoints: Endpoints,
+    redirect_uri_override: Option<String>,
 ) -> anyhow::Result<PendingLogin> {
     if method == LoginMethod::AuthorizationCode
         && !matches!(provider, OAuthProvider::Grok | OAuthProvider::Antigravity)
@@ -324,12 +363,12 @@ async fn start_with_options(
             )
         },
         OAuthProvider::Antigravity => {
-            let client_id = std::env::var("ANTIGRAVITY_OAUTH_CLIENT_ID")
-                .context("ANTIGRAVITY_OAUTH_CLIENT_ID is required")?;
-            let client_secret = std::env::var("ANTIGRAVITY_OAUTH_CLIENT_SECRET")
-                .context("ANTIGRAVITY_OAUTH_CLIENT_SECRET is required")?;
+            let (client_id, client_secret) = antigravity_oauth_client();
             let redirect_uri = std::env::var("ANTIGRAVITY_OAUTH_REDIRECT_URI")
-                .unwrap_or_else(|_| "http://127.0.0.1:19090/api/login/callback".into());
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .or(redirect_uri_override)
+                .unwrap_or_else(|| "http://127.0.0.1:19194/oauth-callback".into());
             let state = uuid::Uuid::new_v4().to_string();
             let mut url = Url::parse("https://accounts.google.com/o/oauth2/v2/auth")?;
             url.query_pairs_mut().extend_pairs([
@@ -352,7 +391,9 @@ async fn start_with_options(
                 LoginPrompt {
                     url: url.into(),
                     user_code: None,
-                    accepts_callback: true,
+                    // The manager owns the registered loopback callback and
+                    // submits it to this flow automatically.
+                    accepts_callback: false,
                 },
                 Flow::AntigravityCode {
                     client_id,
@@ -588,16 +629,16 @@ mod tests {
     use std::{
         collections::HashMap,
         sync::{
-            Arc,
             atomic::{AtomicUsize, Ordering},
+            Arc,
         },
     };
 
     use axum::{
-        Json, Router,
         extract::{Form, Query, State},
         http::StatusCode,
         routing::{get, post},
+        Json, Router,
     };
 
     use super::*;
@@ -691,12 +732,10 @@ mod tests {
             let auth = login.finish().await.expect("remote authorization");
             if matches!(provider, OAuthProvider::Cursor | OAuthProvider::GrokBot) {
                 let target = if provider == OAuthProvider::GrokBot { "sand" } else { "cli" };
-                assert!(
-                    login
-                        .prompt
-                        .url
-                        .contains(&format!("redirectTarget={target}"))
-                );
+                assert!(login
+                    .prompt
+                    .url
+                    .contains(&format!("redirectTarget={target}")));
                 assert_eq!(
                     auth["oauth_client"],
                     if provider == OAuthProvider::GrokBot { "grok_bot" } else { "cursor_desktop" }
@@ -752,16 +791,12 @@ mod tests {
         );
         assert!(!pending.prompt.url.contains(verifier));
         let callback = pending.callback.take().expect("callback");
-        assert!(
-            callback
-                .code("http://127.0.0.1:1456/callback?code=approved-code&state=wrong")
-                .is_err()
-        );
-        assert!(
-            callback
-                .code("https://evil.invalid/callback?code=approved-code")
-                .is_err()
-        );
+        assert!(callback
+            .code("http://127.0.0.1:1456/callback?code=approved-code&state=wrong")
+            .is_err());
+        assert!(callback
+            .code("https://evil.invalid/callback?code=approved-code")
+            .is_err());
         let code = callback
             .code(&format!(
                 "http://127.0.0.1:1456/callback?code=approved-code&state={}",
@@ -771,6 +806,33 @@ mod tests {
         callback.submit(code).expect("submit once");
         assert_eq!(pending.finish().await.expect("exchange")["refresh_token"], "refresh-fixture");
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn antigravity_authorization_uses_browser_service_callback() {
+        let pending = start_with_method_and_redirect(
+            OAuthProvider::Antigravity,
+            LoginMethod::AuthorizationCode,
+            Some("http://127.0.0.1:19194/oauth-callback".into()),
+        )
+        .await
+        .expect("start antigravity login");
+        let url = Url::parse(&pending.prompt.url).expect("authorization URL");
+        assert_eq!(url.host_str(), Some("accounts.google.com"));
+        assert_eq!(
+            url.query_pairs()
+                .find(|(key, _)| key == "response_type")
+                .map(|(_, value)| value.into_owned()),
+            Some("code".to_string())
+        );
+        assert_eq!(
+            url.query_pairs()
+                .find(|(key, _)| key == "redirect_uri")
+                .map(|(_, value)| value.into_owned()),
+            Some("http://127.0.0.1:19194/oauth-callback".to_string())
+        );
+        assert!(pending.callback.is_some());
+        assert!(!pending.prompt.accepts_callback);
     }
 
     #[test]
