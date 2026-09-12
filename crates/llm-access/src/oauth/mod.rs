@@ -3,11 +3,11 @@
 use std::{collections::HashMap, sync::Arc};
 
 use axum::{
-    Json, Router,
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
+    Json, Router,
 };
 use llm_access_core::store::{
     AdminCodexAccountStore, AdminConfigStore, AdminCursorAccountStore, PublicStatusStore,
@@ -17,7 +17,7 @@ use llm_access_store::{
     postgres::PostgresControlRepository,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 mod availability;
 mod browser_session;
@@ -311,7 +311,8 @@ async fn login(
             now_ms(),
         )
         .await
-        .map_err(|_| {
+        .map_err(|error| {
+            tracing::error!(%error, provider = ?request.provider, id = %request.id, "failed to persist OAuth login");
             ApiError(
                 StatusCode::CONFLICT,
                 "Could not save OAuth login; reload its ID before retrying",
