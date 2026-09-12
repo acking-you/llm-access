@@ -271,9 +271,51 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
         r["systemInstruction"] = json!({"parts":system});
     }
     if let Some(tools) = body.extra.get("tools").and_then(Value::as_array) {
-        let declarations: Vec<_> = tools.iter().filter_map(|t| { let name = t.get("name")?.as_str()?; Some(json!({"name":name,"description":t.get("description").cloned().unwrap_or(Value::String(String::new())),"parameters":t.get("input_schema").cloned().unwrap_or_else(|| json!({"type":"object"}))})) }).collect();
+        let mut declarations = Vec::new();
+        let mut google_search = false;
+        for tool in tools {
+            match tool.get("type").and_then(Value::as_str) {
+                // Anthropic and Responses both use a server-owned web search
+                // tool. Gemini's Code Assist endpoint exposes the equivalent
+                // as Google Search grounding; treating it as a client
+                // function would make the caller execute a tool that should
+                // run inside the provider.
+                Some("web_search_20250305" | "web_search_preview" | "web_search") => {
+                    google_search = true;
+                },
+                Some("web_fetch_20250910" | "web_fetch") => {
+                    // Code Assist has no separate page-fetch declaration. A
+                    // search grounding tool still lets the model retrieve and
+                    // cite the relevant page content.
+                    google_search = true;
+                },
+                _ => {
+                    let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    declarations.push(json!({
+                        "name": name,
+                        "description": tool
+                            .get("description")
+                            .cloned()
+                            .unwrap_or(Value::String(String::new())),
+                        "parameters": tool
+                            .get("input_schema")
+                            .cloned()
+                            .unwrap_or_else(|| json!({"type":"object"}))
+                    }));
+                },
+            }
+        }
+        let mut translated_tools = Vec::new();
+        if google_search {
+            translated_tools.push(json!({"googleSearch": {}}));
+        }
         if !declarations.is_empty() {
-            r["tools"] = json!([{"functionDeclarations":declarations}]);
+            translated_tools.push(json!({"functionDeclarations": declarations}));
+        }
+        if !translated_tools.is_empty() {
+            r["tools"] = Value::Array(translated_tools);
         }
     }
     if let Some(choice) = body.extra.get("tool_choice") {
@@ -282,7 +324,15 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
             .and_then(Value::as_str)
             .or_else(|| choice.as_str());
         if let Some(mode) = mode {
-            r["toolConfig"] = json!({"functionCallingConfig":{"mode":match mode { "none" => "NONE", "any"|"required" => "ANY", _ => "AUTO" }}});
+            // Hosted Google Search is selected by the presence of the
+            // `googleSearch` tool. Gemini does not accept it as a function
+            // name in functionCallingConfig.
+            if choice.get("name").and_then(Value::as_str) == Some("web_search")
+                || choice.get("name").and_then(Value::as_str) == Some("web_fetch")
+            {
+                return r;
+            }
+            r["toolConfig"] = json!({"functionCallingConfig":{"mode":match mode { "none" => "NONE", "any"|"required"|"tool" => "ANY", _ => "AUTO" }}});
         }
     }
     r
@@ -307,6 +357,7 @@ struct Output {
     input: u64,
     output: u64,
     tools: Vec<Value>,
+    citations: Vec<Value>,
 }
 fn extract_output(bytes: &[u8]) -> Output {
     let mut out = Output::default();
@@ -349,6 +400,32 @@ fn extract_output(bytes: &[u8]) -> Output {
         out.output = x["usageMetadata"]["candidatesTokenCount"]
             .as_u64()
             .unwrap_or(out.output);
+        let grounding = x["groundingMetadata"].as_object().or_else(|| {
+            x["candidates"]
+                .as_array()
+                .and_then(|candidates| candidates.first())
+                .and_then(|candidate| candidate["groundingMetadata"].as_object())
+        });
+        if let Some(chunks) = grounding.and_then(|value| value.get("groundingChunks"))
+            .and_then(Value::as_array)
+        {
+            for chunk in chunks {
+                let Some(web) = chunk.get("web") else {
+                    continue;
+                };
+                let Some(url) = web.get("uri").and_then(Value::as_str) else {
+                    continue;
+                };
+                if url.is_empty() || out.citations.iter().any(|item| item["url"] == url) {
+                    continue;
+                }
+                out.citations.push(json!({
+                    "type": "web_search_result_location",
+                    "url": url,
+                    "title": web.get("title").cloned().unwrap_or(Value::Null)
+                }));
+            }
+        }
     }
     out
 }
@@ -358,7 +435,11 @@ fn anthropic_response(model: &str, o: &Output) -> Response {
         content.push(json!({"type":"thinking","thinking":o.thinking}));
     }
     if !o.text.is_empty() {
-        content.push(json!({"type":"text","text":o.text}));
+        let mut text = json!({"type":"text","text":o.text});
+        if !o.citations.is_empty() {
+            text["citations"] = Value::Array(o.citations.clone());
+        }
+        content.push(text);
     }
     for call in &o.tools {
         content.push(json!({"type":"tool_use","id":format!("call_{}",uuid::Uuid::new_v4().simple()),"name":call["name"].as_str().unwrap_or("tool"),"input":call.get("args").cloned().unwrap_or_else(||json!({}))}));
@@ -630,6 +711,44 @@ mod tests {
         assert_eq!(value["generationConfig"]["responseMimeType"], "application/json");
         assert_eq!(value["generationConfig"]["thinkingConfig"]["thinkingBudget"], 128);
         assert_eq!(value["systemInstruction"]["parts"][0]["text"], "Be concise");
+    }
+
+    #[test]
+    fn hosted_web_search_uses_google_grounding_and_keeps_function_tools() {
+        let request: MessagesRequest = serde_json::from_value(json!({
+            "model": "gemini-3-flash",
+            "tools": [
+                {"type":"web_search_20250305","name":"web_search"},
+                {"name":"lookup","description":"Find one item","input_schema":{"type":"object"}}
+            ],
+            "tool_choice": {"type":"tool","name":"web_search"},
+            "messages": [{"role":"user","content":"find current news"}]
+        })).unwrap();
+        let value = messages_to_gemini(&request);
+        assert_eq!(value["tools"][0], json!({"googleSearch": {}}));
+        assert_eq!(value["tools"][1]["functionDeclarations"][0]["name"], "lookup");
+        assert!(value.get("toolConfig").is_none());
+
+        let function_choice: MessagesRequest = serde_json::from_value(json!({
+            "tools": [{"name":"lookup","input_schema":{"type":"object"}}],
+            "tool_choice": {"type":"tool","name":"lookup"},
+            "messages": [{"role":"user","content":"look up one item"}]
+        })).unwrap();
+        assert_eq!(
+            messages_to_gemini(&function_choice)["toolConfig"]["functionCallingConfig"]["mode"],
+            "ANY"
+        );
+    }
+
+    #[test]
+    fn grounding_chunks_become_anthropic_web_citations() {
+        let bytes = br#"{"candidates":[{"content":{"parts":[{"text":"answer"}]},"groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://example.com","title":"Example"}}]}}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2}}"#;
+        let output = extract_output(bytes);
+        assert_eq!(output.citations, vec![json!({
+            "type":"web_search_result_location",
+            "url":"https://example.com",
+            "title":"Example"
+        })]);
     }
 
     #[test]
