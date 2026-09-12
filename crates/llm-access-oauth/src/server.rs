@@ -2,19 +2,19 @@
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
-use anyhow::{bail, Context};
+use anyhow::{Context, bail};
 use axum::{
+    Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
-    middleware::{from_fn_with_state, Next},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{Next, from_fn_with_state},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
 };
 use base64::Engine;
 use llm_access_core::store::OAuthProvider;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use url::Url;
@@ -27,12 +27,26 @@ pub struct GatewayClient {
     client: reqwest::Client,
     codex: Url,
     cursor: Url,
+    antigravity: Option<Url>,
     token: Option<String>,
 }
 
 impl GatewayClient {
     /// Configure trusted origins; redirects and ambient proxies are disabled.
     pub fn new(codex: &str, cursor: &str, token: Option<String>) -> anyhow::Result<Self> {
+        let mut client = Self::new_with_antigravity(codex, cursor, cursor, token)?;
+        client.antigravity = None;
+        Ok(client)
+    }
+
+    /// Configure all gateway planes, including the standalone Antigravity
+    /// account and OAuth registry.
+    pub fn new_with_antigravity(
+        codex: &str,
+        cursor: &str,
+        antigravity: &str,
+        token: Option<String>,
+    ) -> anyhow::Result<Self> {
         Ok(Self {
             client: reqwest::Client::builder()
                 .no_proxy()
@@ -42,6 +56,7 @@ impl GatewayClient {
                 .build()?,
             codex: origin(codex)?,
             cursor: origin(cursor)?,
+            antigravity: Some(origin(antigravity)?),
             token,
         })
     }
@@ -53,10 +68,15 @@ impl GatewayClient {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, ApiError> {
-        let (base, prefix) = if provider == OAuthProvider::Codex {
-            (&self.codex, "/admin/llm-gateway/oauth")
-        } else {
-            (&self.cursor, "/admin/cursor-gateway/oauth")
+        let (base, prefix) = match provider {
+            OAuthProvider::Codex => (&self.codex, "/admin/llm-gateway/oauth"),
+            OAuthProvider::Antigravity => (
+                self.antigravity.as_ref().unwrap_or(&self.cursor),
+                "/admin/antigravity-gateway/oauth",
+            ),
+            OAuthProvider::Cursor | OAuthProvider::Grok | OAuthProvider::GrokBot => {
+                (&self.cursor, "/admin/cursor-gateway/oauth")
+            },
         };
         let url = base
             .join(&format!("{prefix}{path}"))
@@ -90,6 +110,10 @@ impl GatewayClient {
             .json()
             .await
             .map_err(|_| ApiError::internal("Invalid gateway response"))
+    }
+
+    fn has_antigravity(&self) -> bool {
+        self.antigravity.is_some()
     }
 }
 
@@ -345,6 +369,8 @@ async fn bootstrap(State(state): State<AppState>, Json(body): Json<Bootstrap>) -
 #[serde(deny_unknown_fields)]
 struct ConsoleBootstrap {
     ticket: String,
+    #[serde(default)]
+    provider: Option<OAuthProvider>,
 }
 
 async fn console_bootstrap(
@@ -359,10 +385,11 @@ async fn console_bootstrap(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
     let audience = format!("{}://{host}", state.config.origin.scheme());
+    let provider = body.provider.unwrap_or(OAuthProvider::Codex);
     let proof = state
         .gateway
         .request(
-            OAuthProvider::Codex,
+            provider,
             Method::POST,
             "/browser-session/consume",
             Some(&json!({"ticket": body.ticket, "audience": audience})),
@@ -395,6 +422,16 @@ async fn inventory(State(state): State<AppState>) -> ApiResult {
             .gateway
             .request(OAuthProvider::Cursor, Method::GET, "/sessions", None)
     );
+    let antigravity = if state.gateway.has_antigravity() {
+        Some(
+            state
+                .gateway
+                .request(OAuthProvider::Antigravity, Method::GET, "/sessions", None)
+                .await,
+        )
+    } else {
+        None
+    };
     let mut sessions = Vec::new();
     let mut errors = Vec::new();
     for (name, providers, result) in [
@@ -416,6 +453,18 @@ async fn inventory(State(state): State<AppState>) -> ApiResult {
             Err(error) => {
                 errors.push(json!({"provider": name, "providers": providers, "error": error.1}))
             },
+        }
+    }
+    if let Some(result) = antigravity {
+        match result {
+            Ok(response) => {
+                if let Some(values) = response["sessions"].as_array() {
+                    sessions.extend(values.iter().cloned());
+                } else {
+                    errors.push(json!({"provider": "Antigravity", "providers": [OAuthProvider::Antigravity], "error": "管理接口响应格式不正确"}));
+                }
+            }
+            Err(error) => errors.push(json!({"provider": "Antigravity", "providers": [OAuthProvider::Antigravity], "error": error.1})),
         }
     }
     Ok(Json(
@@ -669,7 +718,7 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use axum::body::{to_bytes, Body};
+    use axum::body::{Body, to_bytes};
     use tower::ServiceExt;
 
     use super::*;

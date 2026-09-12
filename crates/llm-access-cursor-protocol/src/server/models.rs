@@ -67,6 +67,11 @@ pub(super) fn resolve_model_route(
             .to_string()
     } else if provider.name() == "grok" {
         model.strip_prefix("grok:").unwrap_or(&model).to_string()
+    } else if provider.name() == "antigravity" {
+        model
+            .strip_prefix("antigravity:")
+            .unwrap_or(&model)
+            .to_string()
     } else {
         model
     };

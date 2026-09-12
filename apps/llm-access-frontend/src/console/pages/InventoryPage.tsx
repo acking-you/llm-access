@@ -25,7 +25,7 @@ import {
   StatusCell,
   Toolbar,
 } from "../components";
-import { gatewayApi } from "../gateway-api";
+import { gatewayApi, type InventoryProvider } from "../gateway-api";
 import { AccountEditor } from "../account-editor";
 import { GrokBotQuotaSummary } from "../grok-bot-quota";
 import { KeyEditor, keyCandidateAvailability } from "../key-editor";
@@ -56,7 +56,8 @@ export type InventoryKind =
   | "kiro-upstreams"
   | "cursor-keys"
   | "cursor-accounts"
-  | "cursor-groups";
+  | "cursor-groups"
+  | "antigravity-accounts";
 
 interface RowAction {
   label: string;
@@ -414,6 +415,34 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       template: { name: "", upstream_provider: "grok", label: null, email: null, user_id: null, auth_json: { access: "", refresh: "", expires_at_ms: null, issuer: "https://auth.x.ai", client_id: "b1a00492-073a-47ea-816f-4c329264a828" }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
     }],
   },
+  "antigravity-accounts": {
+    eyebrow: "ANTIGRAVITY POOL",
+    title: "Antigravity 账号池",
+    description: "统一管理 Google OAuth 账号、Cloud Code 状态、并发、代理与自动路由。",
+    basePath: "/admin/antigravity-gateway/accounts",
+    listKey: "accounts",
+    idField: "name",
+    supportsServerSearch: true,
+    patchable: true,
+    deletable: true,
+    columns: [
+      nameColumn,
+      { key: "upstream_provider", label: "上游", render: (row) => <Pill tone="info">{text(row.upstream_provider, "antigravity")}</Pill> },
+      statusColumn,
+      { key: "email", label: "Email", render: (row) => text(row.email, "—") },
+      { key: "has_access_token", label: "Access Token", render: (row) => <Pill tone={row.has_access_token ? "success" : "danger"}>{row.has_access_token ? "present" : "missing"}</Pill> },
+      { key: "upstream_snapshot_at_ms", label: "上游刷新", render: (row) => <span className="mono small">{formatTime(row.upstream_snapshot_at_ms)}</span> },
+      { key: "request_max_concurrency", label: "并发", render: (row) => text(row.request_max_concurrency, "∞") },
+      { key: "proxy_mode", label: "代理", render: (row) => text(row.proxy_config_id, text(row.proxy_mode, "inherit")) },
+      { key: "updated_at_ms", label: "更新时间", render: (row) => <span className="mono small">{formatTime(row.updated_at_ms)}</span> },
+    ],
+    create: {
+      label: "导入 Antigravity",
+      path: "/admin/antigravity-gateway/accounts",
+      description: "提交 Google OAuth 完成后的凭据与账号策略；凭据不会回显在列表中。",
+      template: { name: "", upstream_provider: "antigravity", label: null, email: null, user_id: null, auth_json: { access_token: "", refresh_token: "", expires_at_ms: null, project_id: null }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
+    },
+  },
   "cursor-groups": {
     eyebrow: "CURSOR ROUTING",
     title: "Cursor 账号组",
@@ -483,7 +512,7 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
   if (kind === "codex-groups" || kind === "kiro-groups" || kind === "cursor-groups") {
     return { name: row.name ?? "", account_names: row.account_names ?? [] };
   }
-  if (kind === "cursor-accounts") {
+  if (kind === "cursor-accounts" || kind === "antigravity-accounts") {
     return {
       label: row.label ?? null,
       email: row.email ?? null,
@@ -536,7 +565,7 @@ interface DialogState {
   sparse?: boolean;
 }
 
-async function fetchAllAccountOptions(provider: "codex" | "kiro" | "cursor"): Promise<{ accounts: JsonObject[]; summary: JsonObject }> {
+async function fetchAllAccountOptions(provider: InventoryProvider): Promise<{ accounts: JsonObject[]; summary: JsonObject }> {
   const accounts: JsonObject[] = [];
   let summary: JsonObject = {};
   let offset = 0;
@@ -551,7 +580,7 @@ async function fetchAllAccountOptions(provider: "codex" | "kiro" | "cursor"): Pr
   return { accounts, summary };
 }
 
-async function fetchAllGroups(provider: "codex" | "kiro" | "cursor"): Promise<JsonObject[]> {
+async function fetchAllGroups(provider: InventoryProvider): Promise<JsonObject[]> {
   const groups: JsonObject[] = [];
   let offset = 0;
   for (;;) {
@@ -575,7 +604,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const linkedAccount = useRef(new URLSearchParams(window.location.search).get("account"));
   const [search, setSearch] = useState(() => {
     const params = new URLSearchParams(window.location.search);
-    return params.get("q") ?? ((props.kind === "codex-accounts" || props.kind === "cursor-accounts") ? linkedAccount.current ?? "" : "");
+    return params.get("q") ?? ((props.kind === "codex-accounts" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts") ? linkedAccount.current ?? "" : "");
   });
   const [offset, setOffset] = useState(() => {
     const value = Number(new URLSearchParams(window.location.search).get("offset"));
@@ -662,7 +691,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           setError(`账号组已加载，但账号选项暂时不可用：${detail}`);
         }
       }
-      if (props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "cursor-accounts" || props.kind === "kiro-upstreams") {
+      if (props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts" || props.kind === "kiro-upstreams") {
         try {
           setProxyConfigs(listAt(await gatewayApi.proxyConfigs(), "proxy_configs"));
         } catch (proxyError) {
@@ -707,7 +736,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
     window.history.replaceState({}, "", `${window.location.pathname}${next ? `?${next}` : ""}`);
   }, [activeOnly, issue, offset, search, sort, unhealthyOnly, props.kind, selected?.name]);
 
-  const loadEditorOptions = useCallback(async (provider: "codex" | "kiro" | "cursor") => {
+  const loadEditorOptions = useCallback(async (provider: InventoryProvider) => {
     try {
       const [groups, accountInventory, models, upstreams] = await Promise.all([
         fetchAllGroups(provider),
@@ -747,7 +776,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const displayRows = props.kind === "codex-accounts" ? rows.map((row) => ({ ...row, runtime: capacityRuntime.accounts[text(row.name)] ?? null })) : rows;
   const total = numberValue(snapshot.total, rows.length);
   useEffect(() => {
-    if (!linkedAccount.current || (props.kind !== "codex-accounts" && props.kind !== "cursor-accounts")) return;
+    if (!linkedAccount.current || (props.kind !== "codex-accounts" && props.kind !== "cursor-accounts" && props.kind !== "antigravity-accounts")) return;
     const account = rows.find((row) => text(row.name) === linkedAccount.current);
     if (account) {
       linkedAccount.current = null;
@@ -791,7 +820,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   }), [keyAccountOptions]);
   const resetCreditRows = resetCredits ? listAt(resetCredits.details, "credits") : [];
   const mutationPath = (row: JsonObject) => `${config.basePath}/${encodeURIComponent(text(row[config.idField]))}`;
-  const accountProvider = props.kind === "codex-accounts" ? "codex" : props.kind === "kiro-accounts" ? "kiro" : props.kind === "cursor-accounts" ? "cursor" : null;
+  const accountProvider: InventoryProvider | null = props.kind === "codex-accounts" ? "codex" : props.kind === "kiro-accounts" ? "kiro" : props.kind === "cursor-accounts" ? "cursor" : props.kind === "antigravity-accounts" ? "antigravity" : null;
   const keyProvider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : null;
   const accountWorkspaceOpen = accountProvider !== null && selected !== null;
   const keyWorkspaceOpen = keyProvider !== null && selected !== null;
@@ -929,7 +958,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
 
   const actions = (row: JsonObject): ReactNode => (
     <>
-      {props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "cursor-accounts" ? (
+      {props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts" ? (
         <button type="button" className="icon-btn ghost" title="配置账号" aria-label="配置账号" onClick={() => openSelected(row)}>
           <Pencil size={15} />
         </button>
@@ -945,7 +974,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           {action.icon === "probe" ? <ScanSearch size={15} /> : <RefreshCw size={15} />}
         </button>
       ))}
-      {config.patchable && props.kind !== "codex-accounts" && props.kind !== "kiro-accounts" && props.kind !== "cursor-accounts" ? (
+      {config.patchable && props.kind !== "codex-accounts" && props.kind !== "kiro-accounts" && props.kind !== "cursor-accounts" && props.kind !== "antigravity-accounts" ? (
         <button type="button" className="icon-btn ghost" title="配置" aria-label="配置" onClick={() => keyProvider ? setSelected(row) : void openPatchDialog(row)}>
           <Pencil size={15} />
         </button>

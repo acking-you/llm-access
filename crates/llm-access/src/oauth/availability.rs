@@ -1,7 +1,7 @@
 //! Project existing llm-access observations; listing never probes an upstream.
 
-use llm_access_core::store::{is_terminal_codex_auth_error, OAuthProvider, OAuthSession};
-use serde_json::{json, Value};
+use llm_access_core::store::{OAuthProvider, OAuthSession, is_terminal_codex_auth_error};
+use serde_json::{Value, json};
 
 pub(super) fn view(session: &OAuthSession, account: Option<&Value>, now: i64) -> Value {
     let (state, reason) = classify(session, account, now);

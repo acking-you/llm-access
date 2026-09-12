@@ -1,7 +1,7 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const state = { sessions: [], errors: [], failedProviders: new Set(), consoleUrl: "", login: null, loginStarting: false, poll: null, loading: false, lastSync: null, syncFailed: false };
-const names = { codex: "Codex", cursor: "Cursor", grok: "Grok Build", grok_bot: "Grok Bot" };
+const names = { codex: "Codex", cursor: "Cursor", grok: "Grok Build", grok_bot: "Grok Bot", antigravity: "Antigravity (Google)" };
 const availabilityNames = { available: "可用", unavailable: "不可用", disabled: "已停用", unknown: "待确认" };
 const availabilityReasons = {
   account_active: "llm-access 账号当前可用", account_disabled: "llm-access 已停用此账号", account_unavailable: "llm-access 标记账号不可用",
@@ -79,7 +79,8 @@ function quota(session) {
 }
 function accountLink(session, previous = false) {
   const account = previous ? session.last_account_name : session.binding?.account_name;
-  const url = new URL(`/console/${session.provider === "codex" ? "codex" : "cursor"}/accounts`, state.consoleUrl);
+  const section = session.provider === "codex" ? "codex" : session.provider === "antigravity" ? "antigravity" : "cursor";
+  const url = new URL(`/console/${section}/accounts`, state.consoleUrl);
   url.searchParams.set("account", account);
   return node("a", { className: "account-link", href: url.href, target: "_blank", rel: "noreferrer" }, previous ? `原账号：${account}` : account);
 }
@@ -204,9 +205,16 @@ function newLoginDialog() {
   const method = node("select", { "aria-label": "授权方式" }, node("option", {value: "authorization_code"}, "授权码（可远程粘贴回调）"), node("option", {value: "remote"}, "设备码"));
   const methodField = node("label", {hidden: true}, "授权方式", method);
   const hint = node("p", {className: "muted"});
+  const requestedProvider = new URLSearchParams(window.location.search).get("provider");
+  if (requestedProvider && Object.hasOwn(names, requestedProvider)) provider.value = requestedProvider;
   provider.onchange = () => {
-    methodField.hidden = provider.value !== "grok";
-    hint.textContent = provider.value === "grok_bot" ? "使用 Cursor 账号在浏览器授权；已绑定 Grok 订阅的账号也从此登录。无需本机回调，完成后自动获取登录结果。" : provider.value === "grok" ? "授权码模式：浏览器完成授权后，复制地址栏中的完整 localhost 回调地址，即使页面无法打开，也可粘贴回来。" : "在浏览器完成授权后自动获取登录结果。";
+    methodField.hidden = provider.value !== "grok" && provider.value !== "antigravity";
+    if (provider.value === "antigravity") {
+      method.value = "authorization_code";
+      hint.textContent = "Google OAuth 授权：完成后复制浏览器地址栏的完整回调地址并粘贴回来，适用于远程部署。";
+    } else {
+      hint.textContent = provider.value === "grok_bot" ? "使用 Cursor 账号在浏览器授权；已绑定 Grok 订阅的账号也从此登录。无需本机回调，完成后自动获取登录结果。" : provider.value === "grok" ? "授权码模式：浏览器完成授权后，复制地址栏中的完整 localhost 回调地址，即使页面无法打开，也可粘贴回来。" : "在浏览器完成授权后自动获取登录结果。";
+    }
   };
   provider.onchange();
   const cancel = node("button", { onclick: closeDialog }, "取消");
@@ -214,7 +222,7 @@ function newLoginDialog() {
     state.loginStarting = true; submit.disabled = true; cancel.disabled = true; provider.disabled = true;
     submit.replaceChildren(node("span", { className: "login-spinner", "aria-hidden": "true" }), "准备登录…"); dialogError("");
     try {
-      const flow = await post("/api/login", { provider: provider.value, method: provider.value === "grok" ? method.value : "remote" });
+      const flow = await post("/api/login", { provider: provider.value, method: (provider.value === "grok" || provider.value === "antigravity") ? method.value : "remote" });
       sessionStorage.setItem("oauth_login_id", flow.id); await updateLogin(flow);
     } catch (error) { dialogError(error); submit.disabled = false; cancel.disabled = false; provider.disabled = false; submit.textContent = "开始登录"; }
     finally { state.loginStarting = false; }
@@ -350,7 +358,10 @@ $("search").value = new URLSearchParams(location.search).get("account") || "";
     const params = new URLSearchParams(location.hash.slice(1)), key = params.get("key"), ticket = params.get("ticket");
     if (ticket || key) {
       history.replaceState(null, "", location.pathname + location.search);
-      if (ticket) await post("/api/console-session", { ticket });
+      if (ticket) {
+        const provider = params.get("provider");
+        await post("/api/console-session", { ticket, ...(provider ? { provider } : {}) });
+      }
       else await post("/api/session", { key });
     }
     await load(); const id = sessionStorage.getItem("oauth_login_id"); if (id) await updateLogin(await api(`/api/login/${id}`));

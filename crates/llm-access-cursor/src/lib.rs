@@ -32,6 +32,8 @@ pub mod error;
 pub mod http;
 /// Protocol completion to shared usage-event conversion.
 pub mod journal_bridge;
+/// Shared service bootstrap used by Cursor and Antigravity binaries.
+pub mod service;
 
 use std::sync::Arc;
 

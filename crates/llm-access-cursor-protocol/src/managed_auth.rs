@@ -91,6 +91,9 @@ pub fn credential_needs_refresh(credential: &CursorCredential) -> bool {
             cursor_credential_needs_refresh(credential)
         },
         CursorUpstream::Grok => grok_credential_needs_refresh(credential),
+        CursorUpstream::Antigravity => credential
+            .expires_at_ms
+            .is_some_and(|expiry| expiry <= now_ms().saturating_add(300_000)),
     }
 }
 
@@ -104,7 +107,56 @@ pub async fn refresh_managed_credential(
         CursorUpstream::GrokBot => {
             crate::providers::cursor::auth::refresh_desktop_cursor_credential(credential).await
         },
+        CursorUpstream::Antigravity => refresh_antigravity_credential(credential).await,
     }
+}
+
+async fn refresh_antigravity_credential(
+    mut credential: CursorCredential,
+) -> anyhow::Result<Option<CursorCredential>> {
+    let Some(refresh) = credential.refresh_token.clone() else {
+        return Ok(None);
+    };
+    let client_id = std::env::var("ANTIGRAVITY_OAUTH_CLIENT_ID")
+        .map_err(|_| anyhow::anyhow!("ANTIGRAVITY_OAUTH_CLIENT_ID is required"))?;
+    let client_secret = std::env::var("ANTIGRAVITY_OAUTH_CLIENT_SECRET")
+        .map_err(|_| anyhow::anyhow!("ANTIGRAVITY_OAUTH_CLIENT_SECRET is required"))?;
+    let client = llm_access_support::provider_http::apply_provider_proxy(
+        reqwest::Client::builder(),
+        credential.proxy.as_ref(),
+    )?
+    .build()?;
+    let value: serde_json::Value = client
+        .post("https://oauth2.googleapis.com/token")
+        .form(&[
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+            ("refresh_token", refresh.as_str()),
+            ("grant_type", "refresh_token"),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let Some(access) = value
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Ok(None);
+    };
+    credential.access_token = access.to_string();
+    if let Some(seconds) = value.get("expires_in").and_then(serde_json::Value::as_u64) {
+        credential.expires_at_ms = Some(now_ms().saturating_add(seconds.saturating_mul(1000)));
+    }
+    Ok(Some(credential))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 /// Refresh according to the credential's explicit upstream client contract.
@@ -136,6 +188,7 @@ pub fn encode_refreshed_auth_json(
     let access_default = match refreshed.upstream {
         CursorUpstream::Cursor | CursorUpstream::GrokBot => "accessToken",
         CursorUpstream::Grok => "access",
+        CursorUpstream::Antigravity => "access_token",
     };
     replace_string_aliases(
         object,
@@ -147,6 +200,7 @@ pub fn encode_refreshed_auth_json(
         let refresh_default = match refreshed.upstream {
             CursorUpstream::Cursor | CursorUpstream::GrokBot => "refreshToken",
             CursorUpstream::Grok => "refresh",
+            CursorUpstream::Antigravity => "refresh_token",
         };
         replace_string_aliases(
             object,

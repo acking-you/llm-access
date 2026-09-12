@@ -3,14 +3,14 @@
 
 use std::time::Duration;
 
-use anyhow::{bail, Context};
+use anyhow::{Context, bail};
 use base64::Engine;
-use llm_access_core::store::{OAuthProvider, CODEX_OAUTH_CLIENT_ID};
+use llm_access_core::store::{CODEX_OAUTH_CLIENT_ID, OAuthProvider};
 use llm_access_cursor_protocol::providers::grok::auth::{
     CANONICAL_ISSUER, CLIENT_ID as GROK_CLIENT_ID,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -59,6 +59,12 @@ enum Flow {
     },
     GrokCode {
         verifier: String,
+        redirect_uri: String,
+        receiver: tokio::sync::oneshot::Receiver<String>,
+    },
+    AntigravityCode {
+        client_id: String,
+        client_secret: String,
         redirect_uri: String,
         receiver: tokio::sync::oneshot::Receiver<String>,
     },
@@ -164,8 +170,10 @@ async fn start_with_options(
     method: LoginMethod,
     endpoints: Endpoints,
 ) -> anyhow::Result<PendingLogin> {
-    if method == LoginMethod::AuthorizationCode && provider != OAuthProvider::Grok {
-        bail!("authorization_code is supported only by Grok Build; Bot uses PKCE pairing");
+    if method == LoginMethod::AuthorizationCode
+        && !matches!(provider, OAuthProvider::Grok | OAuthProvider::Antigravity)
+    {
+        bail!("authorization_code is supported only by Grok Build and Antigravity Google OAuth");
     }
     let mut callback = None;
     let client = reqwest::Client::builder()
@@ -315,6 +323,46 @@ async fn start_with_options(
                 Duration::from_secs(900),
             )
         },
+        OAuthProvider::Antigravity => {
+            let client_id = std::env::var("ANTIGRAVITY_OAUTH_CLIENT_ID")
+                .context("ANTIGRAVITY_OAUTH_CLIENT_ID is required")?;
+            let client_secret = std::env::var("ANTIGRAVITY_OAUTH_CLIENT_SECRET")
+                .context("ANTIGRAVITY_OAUTH_CLIENT_SECRET is required")?;
+            let redirect_uri = std::env::var("ANTIGRAVITY_OAUTH_REDIRECT_URI")
+                .unwrap_or_else(|_| "http://127.0.0.1:19090/api/login/callback".into());
+            let state = uuid::Uuid::new_v4().to_string();
+            let mut url = Url::parse("https://accounts.google.com/o/oauth2/v2/auth")?;
+            url.query_pairs_mut().extend_pairs([
+                ("client_id", client_id.as_str()),
+                ("redirect_uri", redirect_uri.as_str()),
+                ("response_type", "code"),
+                ("access_type", "offline"),
+                ("prompt", "consent"),
+                ("include_granted_scopes", "true"),
+                ("state", state.as_str()),
+                ("scope", "openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode"),
+            ]);
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            callback = Some(CodeCallback {
+                state,
+                redirect_uri: redirect_uri.clone(),
+                sender,
+            });
+            (
+                LoginPrompt {
+                    url: url.into(),
+                    user_code: None,
+                    accepts_callback: true,
+                },
+                Flow::AntigravityCode {
+                    client_id,
+                    client_secret,
+                    redirect_uri,
+                    receiver,
+                },
+                Duration::from_secs(900),
+            )
+        },
     };
     Ok(PendingLogin {
         prompt,
@@ -351,6 +399,27 @@ impl PendingLogin {
                     .send()
                     .await?;
                 normalized_tokens(OAuthProvider::Grok, checked_json(response).await?)
+            },
+            Flow::AntigravityCode {
+                client_id,
+                client_secret,
+                redirect_uri,
+                receiver,
+            } => {
+                let code = receiver.await.context("callback cancelled")?;
+                let response = self
+                    .client
+                    .post("https://oauth2.googleapis.com/token")
+                    .form(&[
+                        ("grant_type", "authorization_code"),
+                        ("client_id", client_id.as_str()),
+                        ("client_secret", client_secret.as_str()),
+                        ("code", code.as_str()),
+                        ("redirect_uri", redirect_uri.as_str()),
+                    ])
+                    .send()
+                    .await?;
+                normalized_tokens(OAuthProvider::Antigravity, checked_json(response).await?)
             },
             Flow::Codex {
                 id,
@@ -519,16 +588,16 @@ mod tests {
     use std::{
         collections::HashMap,
         sync::{
-            atomic::{AtomicUsize, Ordering},
             Arc,
+            atomic::{AtomicUsize, Ordering},
         },
     };
 
     use axum::{
+        Json, Router,
         extract::{Form, Query, State},
         http::StatusCode,
         routing::{get, post},
-        Json, Router,
     };
 
     use super::*;
@@ -622,10 +691,12 @@ mod tests {
             let auth = login.finish().await.expect("remote authorization");
             if matches!(provider, OAuthProvider::Cursor | OAuthProvider::GrokBot) {
                 let target = if provider == OAuthProvider::GrokBot { "sand" } else { "cli" };
-                assert!(login
-                    .prompt
-                    .url
-                    .contains(&format!("redirectTarget={target}")));
+                assert!(
+                    login
+                        .prompt
+                        .url
+                        .contains(&format!("redirectTarget={target}"))
+                );
                 assert_eq!(
                     auth["oauth_client"],
                     if provider == OAuthProvider::GrokBot { "grok_bot" } else { "cursor_desktop" }
@@ -681,12 +752,16 @@ mod tests {
         );
         assert!(!pending.prompt.url.contains(verifier));
         let callback = pending.callback.take().expect("callback");
-        assert!(callback
-            .code("http://127.0.0.1:1456/callback?code=approved-code&state=wrong")
-            .is_err());
-        assert!(callback
-            .code("https://evil.invalid/callback?code=approved-code")
-            .is_err());
+        assert!(
+            callback
+                .code("http://127.0.0.1:1456/callback?code=approved-code&state=wrong")
+                .is_err()
+        );
+        assert!(
+            callback
+                .code("https://evil.invalid/callback?code=approved-code")
+                .is_err()
+        );
         let code = callback
             .code(&format!(
                 "http://127.0.0.1:1456/callback?code=approved-code&state={}",

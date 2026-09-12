@@ -29,6 +29,9 @@ pub const CURSOR_PREFIXES: &[&str] = &["cursor:", "cursor-agent:", "cursor-plan:
 
 /// Grok models implemented by the xAI transport.
 pub(crate) const GROK_MODELS: &[&str] = &["grok-composer-2.5-fast", "grok-4.5", "grok-4.6"];
+/// Gemini models implemented by the Antigravity Cloud Code transport.
+pub(crate) const ANTIGRAVITY_MODELS: &[&str] =
+    &["gemini-3-flash", "gemini-3-pro-high", "gemini-3.1-pro-high", "gemini-3.1-flash"];
 
 /// Provider registry used by the HTTP protocol surface.
 pub struct Registry {
@@ -57,6 +60,13 @@ impl Registry {
             "grok-bot:grok-4.5".into(),
             "grok-bot:claude-fable-5-1".into(),
         ]);
+        models.insert(
+            "antigravity".into(),
+            ANTIGRAVITY_MODELS
+                .iter()
+                .map(|model| (*model).to_string())
+                .collect(),
+        );
         let mut handlers = BTreeMap::new();
         handlers.insert(
             "grok_bot".into(),
@@ -69,6 +79,11 @@ impl Registry {
         handlers.insert(
             "grok".into(),
             Arc::new(crate::providers::grok::GrokProvider::new()) as Arc<dyn Provider>,
+        );
+        handlers.insert(
+            "antigravity".into(),
+            Arc::new(crate::providers::antigravity::AntigravityProvider::new())
+                as Arc<dyn Provider>,
         );
         Self {
             models,
@@ -139,6 +154,24 @@ impl Registry {
                 .then(|| self.provider("grok"))
                 .flatten();
         }
+        if let Some(model) = normalized.strip_prefix("antigravity:") {
+            return is_antigravity_model(model)
+                .then(|| self.provider("antigravity"))
+                .flatten();
+        }
+        if self
+            .models
+            .get("antigravity")
+            .is_some_and(|models| models.iter().any(|candidate| candidate == &normalized))
+        {
+            return self.provider("antigravity");
+        }
+        // Physical Gemini ids are discovered from each account's
+        // fetchAvailableModels snapshot. Keep the provider resolvable between
+        // refreshes as long as the id has the upstream's namespace shape.
+        if is_antigravity_model(&normalized) {
+            return self.provider("antigravity");
+        }
         if self
             .models
             .get("grok")
@@ -167,6 +200,14 @@ impl Registry {
         managed: Option<&ManagedCursorContext>,
         session_id: &str,
     ) -> Option<Arc<dyn Provider>> {
+        let normalized = normalize_incoming_model(raw_model);
+        if !normalized.contains(':')
+            && is_antigravity_model(&normalized)
+            && let Some(managed) = managed
+            && !managed.candidates(CursorUpstream::Antigravity).is_empty()
+        {
+            return self.provider("antigravity");
+        }
         if !raw_model.contains(':')
             && let Some(managed) = managed
             && !managed.candidates(CursorUpstream::GrokBot).is_empty()
@@ -208,6 +249,7 @@ impl Registry {
         let (other, upstream) = match current {
             "cursor" if GROK_MODELS.contains(&model) => ("grok", CursorUpstream::Grok),
             "grok" => ("cursor", CursorUpstream::Cursor),
+            "antigravity" => return None,
             _ => return None,
         };
         managed
@@ -225,6 +267,10 @@ impl Registry {
             .collect::<Vec<_>>();
         format!("Supported: {}.", parts.join("; "))
     }
+}
+
+fn is_antigravity_model(model: &str) -> bool {
+    ANTIGRAVITY_MODELS.contains(&model) || model.starts_with("gemini-")
 }
 
 fn shared_grok_transport(
@@ -444,6 +490,7 @@ mod tests {
     fn registry_contains_cursor_grok_and_grok_bot() {
         let registry = Registry::new();
         assert_eq!(registry.list_provider_names(), vec![
+            "antigravity".to_string(),
             "cursor".to_string(),
             "grok".to_string(),
             "grok_bot".to_string()

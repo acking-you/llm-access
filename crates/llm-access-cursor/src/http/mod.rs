@@ -9,17 +9,17 @@ use std::{
 };
 
 use axum::{
-    body::{to_bytes, Body, Bytes},
+    Router,
+    body::{Body, Bytes, to_bytes},
     extract::{Request, State},
     http::{HeaderMap, Method},
-    middleware::{from_fn_with_state, Next},
+    middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
-    Router,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use llm_access::{
     moderation::{
-        enforce_key_moderation, moderation_blocked_message, ModerationDecision, ModerationRequest,
+        ModerationDecision, ModerationRequest, enforce_key_moderation, moderation_blocked_message,
     },
     provider::LimitRejection,
 };
@@ -30,10 +30,10 @@ use llm_access_core::{
     provider::{ProtocolFamily, ProviderType},
     store::AuthenticatedKey,
     usage::{
-        ModerationFallbackTrace, MODERATION_FALLBACK_CURSOR_USAGE_HEADER,
-        MODERATION_FALLBACK_HOP_HEADER, MODERATION_FALLBACK_INVOCATION_HEADER,
-        MODERATION_FALLBACK_REVIEW_HEADER, MODERATION_FALLBACK_SOURCE_KEY_HEADER,
-        MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER, MODERATION_FALLBACK_SOURCE_USAGE_HEADER,
+        MODERATION_FALLBACK_CURSOR_USAGE_HEADER, MODERATION_FALLBACK_HOP_HEADER,
+        MODERATION_FALLBACK_INVOCATION_HEADER, MODERATION_FALLBACK_REVIEW_HEADER,
+        MODERATION_FALLBACK_SOURCE_KEY_HEADER, MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER,
+        MODERATION_FALLBACK_SOURCE_USAGE_HEADER, ModerationFallbackTrace,
     },
 };
 use llm_access_cursor_protocol::{
@@ -45,14 +45,14 @@ use llm_access_cursor_protocol::{
     server::{responses_session_id_from_body, session_id_from_headers},
 };
 use llm_access_support::provider_auth::{
-    presented_secret, ProviderAccessRequirement, ProviderAuthError,
+    ProviderAccessRequirement, ProviderAuthError, presented_secret,
 };
 use sha2::{Digest, Sha256};
 
 use crate::{
-    account_pool::SharedCursorAccountPool,
-    error::{duration_secs_ceil, CursorGatewayError},
     AppState,
+    account_pool::SharedCursorAccountPool,
+    error::{CursorGatewayError, duration_secs_ceil},
 };
 
 const REQUEST_BODY_LIMIT: usize = 64 * 1024 * 1024;
@@ -66,6 +66,7 @@ pub fn router(state: AppState) -> Router {
 /// refresh.
 pub fn router_with_admin(state: AppState, additional_admin: Router) -> Router {
     let admin = llm_access::cursor_admin_router(state.admin.clone())
+        .merge(llm_access::antigravity_admin_router(state.admin.clone()))
         .merge(additional_admin)
         .layer(from_fn_with_state(state.clone(), refresh_after_admin_mutation));
     let protocol = llm_access_cursor_protocol::server::app_with_monitor(

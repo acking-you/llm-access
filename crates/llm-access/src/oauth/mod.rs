@@ -3,11 +3,11 @@
 use std::{collections::HashMap, sync::Arc};
 
 use axum::{
+    Json, Router,
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
 };
 use llm_access_core::store::{
     AdminCodexAccountStore, AdminConfigStore, AdminCursorAccountStore, PublicStatusStore,
@@ -17,7 +17,7 @@ use llm_access_store::{
     postgres::PostgresControlRepository,
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 mod availability;
 mod browser_session;
@@ -31,6 +31,8 @@ pub enum OAuthAdminPlane {
     Codex,
     /// Cursor/Grok gateway and its dispatch cache.
     Cursor,
+    /// Antigravity gateway and its dispatch cache.
+    Antigravity,
 }
 
 impl OAuthAdminPlane {
@@ -42,6 +44,7 @@ impl OAuthAdminPlane {
                     Self::Cursor,
                     OAuthProvider::Cursor | OAuthProvider::Grok | OAuthProvider::GrokBot
                 )
+                | (Self::Antigravity, OAuthProvider::Antigravity)
         )
     }
 }
@@ -73,6 +76,7 @@ pub fn router(repository: Arc<PostgresControlRepository>, plane: OAuthAdminPlane
     let prefix = match plane {
         OAuthAdminPlane::Codex => "/admin/llm-gateway/oauth",
         OAuthAdminPlane::Cursor => "/admin/cursor-gateway/oauth",
+        OAuthAdminPlane::Antigravity => "/admin/antigravity-gateway/oauth",
     };
     Router::new()
         .nest(
@@ -188,7 +192,7 @@ async fn list(State(state): State<AdminState>, headers: HeaderMap) -> ApiResult 
                 );
             }
         },
-        OAuthAdminPlane::Cursor => {
+        OAuthAdminPlane::Cursor | OAuthAdminPlane::Antigravity => {
             for account in state
                 .repository
                 .list_admin_cursor_accounts()

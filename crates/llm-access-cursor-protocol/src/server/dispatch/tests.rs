@@ -38,6 +38,7 @@ impl CursorAccountPool for Pool {
             CursorUpstream::Cursor => "cursor-a",
             CursorUpstream::Grok => "grok-a",
             CursorUpstream::GrokBot => "grok-bot-a",
+            CursorUpstream::Antigravity => "antigravity-a",
         };
         vec![CursorCredential {
             selected_team_id: None,

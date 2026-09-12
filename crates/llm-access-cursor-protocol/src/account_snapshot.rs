@@ -16,6 +16,17 @@ use llm_access_core::store::{
 use serde_json::{Value, json};
 
 const CURSOR_CONNECT_USER_AGENT: &str = "connect-es/1.6.1";
+const ANTIGRAVITY_USER_AGENT: &str = "antigravity/1.0";
+const ANTIGRAVITY_LOAD_PROJECT_ENDPOINTS: &[&str] = &[
+    "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist",
+];
+const ANTIGRAVITY_MODELS_ENDPOINTS: &[&str] = &[
+    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels",
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+    "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+];
 
 #[derive(Debug)]
 struct SnapshotUpstreamStatus {
@@ -77,6 +88,7 @@ pub async fn fetch_admin_cursor_snapshot(
         CursorUpstream::Cursor => fetch_cursor_snapshot(&client, &access_token).await,
         CursorUpstream::Grok => fetch_grok_snapshot(&client, &access_token, credential).await,
         CursorUpstream::GrokBot => fetch_grok_bot_snapshot(&client, &access_token, &auth).await,
+        CursorUpstream::Antigravity => fetch_antigravity_snapshot(&client, &access_token).await,
     }
 }
 
@@ -280,6 +292,213 @@ async fn fetch_cursor_snapshot(
             warnings,
         },
     })
+}
+
+/// Fetch the same project and physical model catalog used by Antigravity's
+/// Manager.  Keeping this in the account snapshot path means model discovery
+/// is persisted in the shared control plane and `/v1/models` does not need to
+/// perform an upstream request for every call.
+async fn fetch_antigravity_snapshot(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> anyhow::Result<RefreshedAdminCursorSnapshot> {
+    let user = fetch_google_userinfo(client, access_token).await?;
+    let (project_id, subscription_tier, mut warnings) =
+        match fetch_antigravity_project(client, access_token).await {
+            Ok(value) => value,
+            Err(error) => {
+                (None, None, vec![format!("Antigravity project refresh failed: {error}")])
+            },
+        };
+
+    let mut models = Vec::new();
+    let mut last_error = None;
+    let mut payload = project_id
+        .as_deref()
+        .map(|project| json!({"project": project}))
+        .unwrap_or_else(|| json!({}));
+    for endpoint in ANTIGRAVITY_MODELS_ENDPOINTS {
+        let mut retried_without_project = false;
+        loop {
+            match post_antigravity_json(client, endpoint, access_token, &payload).await {
+                Ok(value) => {
+                    models = parse_antigravity_models(&value);
+                    if models.is_empty() {
+                        warnings.push("Antigravity returned an empty model catalog".to_string());
+                    }
+                    last_error = None;
+                    break;
+                },
+                Err(error) => {
+                    let status = snapshot_http_status(&error);
+                    if status == Some(403)
+                        && !retried_without_project
+                        && payload.get("project").is_some()
+                    {
+                        payload = json!({});
+                        retried_without_project = true;
+                        continue;
+                    }
+                    last_error = Some(error);
+                    if matches!(status, Some(429) | Some(500..=599)) {
+                        break;
+                    }
+                    break;
+                },
+            }
+        }
+        if last_error.is_none() || !models.is_empty() {
+            break;
+        }
+    }
+    if let Some(error) = last_error {
+        warnings.push(format!("Antigravity model catalog refresh failed: {error}"));
+    }
+
+    let identity = AdminCursorUpstreamIdentity {
+        email: value_string(&user, "email"),
+        user_id: value_string(&user, "id"),
+        first_name: value_string(&user, "given_name"),
+        last_name: value_string(&user, "family_name"),
+        subscription_tier: subscription_tier.clone(),
+    };
+    Ok(RefreshedAdminCursorSnapshot {
+        email: identity.email.clone(),
+        user_id: identity.user_id.clone(),
+        snapshot: AdminCursorUpstreamSnapshot {
+            identity,
+            plan: Some(AdminCursorUpstreamPlan {
+                name: subscription_tier,
+                ..Default::default()
+            }),
+            usage: None,
+            models,
+            model_billed_usage: Vec::new(),
+            cost_source: None,
+            warnings,
+            reset_credits: None,
+        },
+    })
+}
+
+async fn fetch_google_userinfo(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> anyhow::Result<Value> {
+    let response = client
+        .get("https://www.googleapis.com/oauth2/v2/userinfo")
+        .bearer_auth(access_token)
+        .header("user-agent", ANTIGRAVITY_USER_AGENT)
+        .send()
+        .await
+        .context("send Google userinfo request")?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(SnapshotUpstreamStatus {
+            provider: "Antigravity",
+            status: status.as_u16(),
+        }
+        .into());
+    }
+    response
+        .json()
+        .await
+        .context("decode Google userinfo response")
+}
+
+async fn fetch_antigravity_project(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> anyhow::Result<(Option<String>, Option<String>, Vec<String>)> {
+    let body = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
+    let mut warnings = Vec::new();
+    let mut last_error = None;
+    for endpoint in ANTIGRAVITY_LOAD_PROJECT_ENDPOINTS {
+        match post_antigravity_json(client, endpoint, access_token, &body).await {
+            Ok(value) => {
+                let project = value_string(&value, "cloudaicompanionProject")
+                    .or_else(|| value_string(&value, "projectId"));
+                let tier = value
+                    .get("paidTier")
+                    .and_then(|tier| {
+                        value_string(tier, "name").or_else(|| value_string(tier, "id"))
+                    })
+                    .or_else(|| {
+                        value.get("currentTier").and_then(|tier| {
+                            value_string(tier, "name").or_else(|| value_string(tier, "id"))
+                        })
+                    });
+                if project.is_none() && tier.is_none() {
+                    warnings.push(
+                        "Antigravity project response did not include a project or tier"
+                            .to_string(),
+                    );
+                }
+                return Ok((project, tier, warnings));
+            },
+            Err(error) => {
+                let status = snapshot_http_status(&error);
+                last_error = Some(error);
+                if !matches!(status, Some(429) | Some(500..=599)) {
+                    break;
+                }
+            },
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("Antigravity project lookup failed")))
+}
+
+async fn post_antigravity_json(
+    client: &reqwest::Client,
+    endpoint: &str,
+    access_token: &str,
+    body: &Value,
+) -> anyhow::Result<Value> {
+    let response = client
+        .post(endpoint)
+        .bearer_auth(access_token)
+        .header("user-agent", ANTIGRAVITY_USER_AGENT)
+        .header("content-type", "application/json")
+        .json(body)
+        .send()
+        .await
+        .context("send Antigravity account request")?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(SnapshotUpstreamStatus {
+            provider: "Antigravity",
+            status: status.as_u16(),
+        }
+        .into());
+    }
+    response
+        .json()
+        .await
+        .context("decode Antigravity account response")
+}
+
+fn parse_antigravity_models(value: &Value) -> Vec<AdminCursorUpstreamModel> {
+    value
+        .get("models")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, model)| {
+            let model_id = id.strip_prefix("models/").unwrap_or(id).trim();
+            if model_id.is_empty() {
+                return None;
+            }
+            Some(AdminCursorUpstreamModel {
+                model_id: model_id.to_string(),
+                display_model_id: Some(model_id.to_string()),
+                display_name: value_string(model, "displayName"),
+                max_mode: None,
+                aliases: Vec::new(),
+                context_window: value_u64(model, "maxTokens"),
+                max_completion_tokens: value_u64(model, "maxOutputTokens"),
+            })
+        })
+        .collect()
 }
 
 async fn fetch_grok_snapshot(

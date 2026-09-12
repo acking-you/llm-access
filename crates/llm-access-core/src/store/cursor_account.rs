@@ -29,6 +29,8 @@ pub enum CursorUpstream {
     Grok,
     /// Grok Bot InferenceService, authenticated by a Cursor OAuth session.
     GrokBot,
+    /// Google Antigravity Cloud Code / Gemini transport.
+    Antigravity,
 }
 
 impl CursorUpstream {
@@ -38,6 +40,7 @@ impl CursorUpstream {
             Self::Cursor => "cursor",
             Self::Grok => "grok",
             Self::GrokBot => "grok_bot",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -47,6 +50,7 @@ impl CursorUpstream {
             "cursor" => Some(Self::Cursor),
             "grok" => Some(Self::Grok),
             "grok_bot" => Some(Self::GrokBot),
+            "antigravity" => Some(Self::Antigravity),
             _ => None,
         }
     }

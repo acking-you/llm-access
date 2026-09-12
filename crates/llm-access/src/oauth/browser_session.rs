@@ -7,11 +7,11 @@ use std::{
 };
 
 use axum::{
+    Json, Router,
     extract::State,
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
-    Json, Router,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 use url::{Host, Url};
 use uuid::Uuid;
 
-use super::{authorize, AdminState, ApiError, ApiResult};
+use super::{AdminState, ApiError, ApiResult, authorize};
 
 const LIFETIME: Duration = Duration::from_secs(60);
 const MAX_TICKETS: usize = 128;
@@ -149,10 +149,12 @@ mod tests {
             .issue(origin.into(), now)
             .await
             .unwrap_or_else(|_| panic!("issue"));
-        assert!(sessions
-            .consume(&id.to_string(), "https://other.example", now)
-            .await
-            .is_err());
+        assert!(
+            sessions
+                .consume(&id.to_string(), "https://other.example", now)
+                .await
+                .is_err()
+        );
         let ticket = id.to_string();
         let (first, second) = tokio::join!(
             sessions.consume(&ticket, origin, now),
@@ -163,10 +165,12 @@ mod tests {
             .issue(origin.into(), now)
             .await
             .unwrap_or_else(|_| panic!("issue"));
-        assert!(sessions
-            .consume(&id.to_string(), origin, now + LIFETIME)
-            .await
-            .is_err());
+        assert!(
+            sessions
+                .consume(&id.to_string(), origin, now + LIFETIME)
+                .await
+                .is_err()
+        );
         assert!(sessions.consume("invalid", origin, now).await.is_err());
     }
 
@@ -175,19 +179,25 @@ mod tests {
         let sessions = BrowserSessions::default();
         let now = Instant::now();
         for _ in 0..MAX_TICKETS {
-            assert!(sessions
+            assert!(
+                sessions
+                    .issue("https://oauth.example".into(), now)
+                    .await
+                    .is_ok()
+            );
+        }
+        assert!(
+            sessions
                 .issue("https://oauth.example".into(), now)
                 .await
-                .is_ok());
-        }
-        assert!(sessions
-            .issue("https://oauth.example".into(), now)
-            .await
-            .is_err());
-        assert!(sessions
-            .issue("https://oauth.example".into(), now + LIFETIME)
-            .await
-            .is_ok());
+                .is_err()
+        );
+        assert!(
+            sessions
+                .issue("https://oauth.example".into(), now + LIFETIME)
+                .await
+                .is_ok()
+        );
         for raw in [
             "https://user:secret@oauth.example",
             "http://public.example",

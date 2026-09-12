@@ -647,7 +647,8 @@ export function AccountEditor(props: AccountEditorProps) {
         setSuccess("没有修改任何字段，未向服务端提交。");
         return;
       }
-      await mutate("保存 Cursor/Grok 账号设置", `/admin/cursor-gateway/accounts/${encodeURIComponent(accountName)}`, "PATCH", body, body);
+      const providerLabel = props.provider === "antigravity" ? "Antigravity" : "Cursor/Grok";
+      await mutate(`保存 ${providerLabel} 账号设置`, `/admin/${providerAdminRoot(props.provider)}-gateway/accounts/${encodeURIComponent(accountName)}`, "PATCH", body, body);
     } catch (validationError) {
       setError(validationError instanceof Error ? validationError.message : String(validationError));
     }
@@ -668,11 +669,15 @@ export function AccountEditor(props: AccountEditorProps) {
     try {
       const target = new URL(import.meta.env.VITE_LLM_OAUTH_URL || "http://127.0.0.1:19194");
       target.searchParams.set("account", accountName);
-      const grant = await gatewayApi.request<JsonObject>("/admin/llm-gateway/oauth/browser-session", {
+      target.searchParams.set("provider", props.provider === "antigravity" ? "antigravity" : props.provider);
+      const grant = await gatewayApi.request<JsonObject>(`/admin/${providerAdminRoot(props.provider)}-gateway/oauth/browser-session`, {
         method: "POST", body: JSON.stringify({ audience: target.origin }),
       }, { trackRoute: false });
       if (typeof grant.ticket !== "string" || !grant.ticket) throw new Error("无法取得 OAuth 管理入口，请重试。");
-      target.hash = new URLSearchParams({ ticket: grant.ticket }).toString();
+      target.hash = new URLSearchParams({
+        ticket: grant.ticket,
+        provider: props.provider === "antigravity" ? "antigravity" : props.provider,
+      }).toString();
       if (!popup.closed) popup.location.replace(target.href);
     } catch (error) {
       popup.close();
@@ -838,7 +843,7 @@ export function AccountEditor(props: AccountEditorProps) {
               <label><input type="checkbox" checked={cursor.autoResetEnabled} onChange={(event) => setCursor({ ...cursor, autoResetEnabled: event.target.checked })} /><span><b>自动使用 Reset Credit</b><small>定期检查 Grok Build 周额度，优先使用最早过期的可用重置卡。</small></span></label>
               <label className="threshold"><span><b>自动 Reset 阈值</b><small>剩余额度低于此百分比时触发。</small></span><input type="number" min="1" max="100" required value={cursor.autoResetThreshold} onChange={(event) => setCursor({ ...cursor, autoResetThreshold: event.target.value })} /><em>%</em></label>
             </div> : null}
-            <div className="console-form-actions"><button type="submit" className="primary" disabled={busy}><Save size={15} />{pending === "保存 Cursor/Grok 账号设置" ? "保存中…" : "保存账号设置"}</button></div>
+            <div className="console-form-actions"><button type="submit" className="primary" disabled={busy}><Save size={15} />{pending === `保存 ${props.provider === "antigravity" ? "Antigravity" : "Cursor/Grok"} 账号设置` ? "保存中…" : "保存账号设置"}</button></div>
           </form>
 
           <section className="console-account-section">

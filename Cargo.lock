@@ -4770,16 +4770,13 @@ name = "llm-access-antigravity"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "axum",
+ "better_mimalloc_rs",
  "clap",
- "llm-access-cursor-protocol",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
+ "llm-access",
+ "llm-access-cursor",
+ "llm-access-oauth",
+ "llm-access-support",
  "tokio",
- "tracing",
- "url",
- "uuid",
 ]
 
 [[package]]

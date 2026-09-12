@@ -8,8 +8,8 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -17,10 +17,10 @@ use std::{
 use arc_swap::ArcSwap;
 use llm_access_core::store::{
     AdminCursorAccountStore, AdminKey, AdminKeyStore, AuthenticatedKey, CursorUpstream,
-    ProviderCursorRoute, ProviderRouteStore, PROTOCOL_ANTHROPIC, PROVIDER_CURSOR,
+    PROTOCOL_ANTHROPIC, PROVIDER_CURSOR, ProviderCursorRoute, ProviderRouteStore,
 };
 use llm_access_support::provider_auth::{
-    validate_provider_key, ProviderAccessRequirement, ProviderAuthError,
+    ProviderAccessRequirement, ProviderAuthError, validate_provider_key,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -112,6 +112,7 @@ impl CursorDispatchSource {
                 CursorUpstream::Cursor => "cursor",
                 CursorUpstream::Grok => "grok",
                 CursorUpstream::GrokBot => "grok_bot",
+                CursorUpstream::Antigravity => "antigravity",
             };
             if let Some(upstream) = account.upstream_snapshot {
                 snapshot.account_models.insert(

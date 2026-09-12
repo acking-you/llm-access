@@ -4,7 +4,7 @@
 //! module, but the router is mounted only by the standalone Cursor binary.
 
 use llm_access_core::store::{AdminCursorAccountPatch, NewAdminCursorAccount};
-use llm_access_cursor_protocol::grok_reset::{grok_reset_status, GrokResetStatus};
+use llm_access_cursor_protocol::grok_reset::{GrokResetStatus, grok_reset_status};
 use serde_json::Value;
 
 use super::*;
@@ -127,6 +127,30 @@ pub(super) fn router(state: CursorAdminState) -> axum::Router {
         .route(
             "/admin/cursor-gateway/accounts/{name}/rate-limit-reset-credits/consume",
             axum::routing::post(consume_reset_credit),
+        )
+        .with_state(state)
+}
+
+/// Antigravity account administration uses the same shared account policy,
+/// proxy, concurrency, and usage records as Cursor while keeping a distinct
+/// operator-facing route namespace.
+pub(super) fn antigravity_router(state: CursorAdminState) -> axum::Router {
+    axum::Router::new()
+        .route(
+            "/admin/antigravity-gateway/accounts",
+            axum::routing::get(list_accounts).post(create_account),
+        )
+        .route(
+            "/admin/antigravity-gateway/accounts/{name}",
+            axum::routing::patch(patch_account).delete(delete_account),
+        )
+        .route(
+            "/admin/antigravity-gateway/accounts/{name}/usage-rollup",
+            axum::routing::get(get_account_usage),
+        )
+        .route(
+            "/admin/antigravity-gateway/accounts/{name}/refresh-upstream",
+            axum::routing::post(refresh_account_upstream),
         )
         .with_state(state)
 }
@@ -334,6 +358,7 @@ async fn delete_account_group(
 async fn list_accounts(
     State(state): State<CursorAdminState>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Query(query): Query<AdminCursorAccountListQuery>,
 ) -> Response {
     if let Err(response) = ensure_admin_access(&headers) {
@@ -347,6 +372,10 @@ async fn list_accounts(
         Ok(accounts) => accounts,
         Err(_) => return internal_error("Failed to list Cursor accounts").into_response(),
     };
+    if uri.path().starts_with("/admin/antigravity-gateway/") {
+        accounts
+            .retain(|account| account.upstream_provider == core_store::CursorUpstream::Antigravity);
+    }
     let summary = summarize_accounts(&accounts);
     if let Some(search) = query
         .q
@@ -391,10 +420,15 @@ async fn list_accounts(
 async fn create_account(
     State(state): State<CursorAdminState>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Json(request): Json<CreateAdminCursorAccountRequest>,
 ) -> Response {
     if let Err(response) = ensure_admin_access(&headers) {
         return response.into_response();
+    }
+    let mut request = request;
+    if uri.path().starts_with("/admin/antigravity-gateway/") {
+        request.upstream_provider = Some("antigravity".into());
     }
     let account = match normalize_new_account(request) {
         Ok(account) => account,
@@ -416,6 +450,7 @@ async fn create_account(
 async fn patch_account(
     State(state): State<CursorAdminState>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Path(name): Path<String>,
     Json(request): Json<PatchAdminCursorAccountRequest>,
 ) -> Response {
@@ -437,6 +472,11 @@ async fn patch_account(
             return internal_error("Failed to load Cursor account").into_response();
         },
     };
+    if uri.path().starts_with("/admin/antigravity-gateway/")
+        && upstream_provider != core_store::CursorUpstream::Antigravity
+    {
+        return not_found("Antigravity account not found").into_response();
+    }
     let patch = match normalize_account_patch(request, upstream_provider) {
         Ok(patch) => patch,
         Err(response) => return response.into_response(),
@@ -480,10 +520,28 @@ async fn refresh_changed_account(
 async fn delete_account(
     State(state): State<CursorAdminState>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Path(name): Path<String>,
 ) -> Response {
     if let Err(response) = ensure_admin_access(&headers) {
         return response.into_response();
+    }
+    if uri.path().starts_with("/admin/antigravity-gateway/") {
+        match state
+            .admin_cursor_account_store
+            .get_admin_cursor_account(&name)
+            .await
+        {
+            Ok(Some(account))
+                if account.upstream_provider == core_store::CursorUpstream::Antigravity => {},
+            Ok(Some(_)) | Ok(None) => {
+                return not_found("Antigravity account not found").into_response();
+            },
+            Err(error) => {
+                tracing::warn!(%error, account_name = %name, "failed to load Antigravity account");
+                return internal_error("Failed to load Antigravity account").into_response();
+            },
+        }
     }
     match state
         .admin_cursor_account_store
@@ -506,8 +564,26 @@ async fn delete_account(
 async fn get_account_usage(
     State(state): State<CursorAdminState>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Path(name): Path<String>,
 ) -> Response {
+    if uri.path().starts_with("/admin/antigravity-gateway/") {
+        match state
+            .admin_cursor_account_store
+            .get_admin_cursor_account(&name)
+            .await
+        {
+            Ok(Some(account))
+                if account.upstream_provider == core_store::CursorUpstream::Antigravity => {},
+            Ok(Some(_)) | Ok(None) => {
+                return not_found("Antigravity account not found").into_response();
+            },
+            Err(error) => {
+                tracing::warn!(%error, account_name = %name, "failed to load Antigravity account");
+                return internal_error("Failed to load Antigravity account").into_response();
+            },
+        }
+    }
     get_admin_account_usage(
         state.admin_account_usage_store.as_ref(),
         headers,
@@ -520,6 +596,7 @@ async fn get_account_usage(
 async fn refresh_account_upstream(
     State(state): State<CursorAdminState>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Path(name): Path<String>,
 ) -> Response {
     if let Err(response) = ensure_admin_access(&headers) {
@@ -530,6 +607,12 @@ async fn refresh_account_upstream(
         .get_admin_cursor_account(&name)
         .await
     {
+        Ok(Some(account))
+            if uri.path().starts_with("/admin/antigravity-gateway/")
+                && account.upstream_provider != core_store::CursorUpstream::Antigravity =>
+        {
+            return not_found("Antigravity account not found").into_response();
+        },
         Ok(Some(_)) => {},
         Ok(None) => return not_found("Cursor account not found").into_response(),
         Err(error) => {
@@ -708,8 +791,9 @@ fn validate_account_limits(
 }
 
 fn normalize_upstream(value: &str) -> Result<core_store::CursorUpstream, AdminHttpError> {
-    core_store::CursorUpstream::from_storage_str(value)
-        .ok_or_else(|| bad_request("upstream_provider must be one of: cursor, grok, grok_bot"))
+    core_store::CursorUpstream::from_storage_str(value).ok_or_else(|| {
+        bad_request("upstream_provider must be one of: cursor, grok, grok_bot, antigravity")
+    })
 }
 
 fn normalize_auth_json(

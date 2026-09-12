@@ -341,6 +341,10 @@ impl ManagedCursorContext {
             },
             CursorUpstream::GrokBot => return None,
             CursorUpstream::Grok => model.strip_prefix("grok:").unwrap_or(&model).to_string(),
+            CursorUpstream::Antigravity => {
+                let model = model.strip_prefix("antigravity:").unwrap_or(&model);
+                model.strip_prefix("models/").unwrap_or(model).to_string()
+            },
         };
         Some(catalog.iter().any(|id| id == &wire))
     }

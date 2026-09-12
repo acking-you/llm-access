@@ -1,14 +1,14 @@
 //! Atomic OAuth/account transitions; account policy and routing keys stay put.
 
-use anyhow::{bail, Context};
+use anyhow::{Context, bail};
 use llm_access_core::store::{AdminCursorAccount, AdminCursorAccountStore, NewAdminCursorAccount};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx_core::{query::query, row::Row, transaction::Transaction};
 use sqlx_postgres::{PgRow, Postgres};
 
 use super::{
-    decode::decode_codex_account_settings,
-    proxy_support::resolve_provider_proxy_config_from_context, PostgresControlRepository,
+    PostgresControlRepository, decode::decode_codex_account_settings,
+    proxy_support::resolve_provider_proxy_config_from_context,
 };
 use crate::{
     local_dispatch_cache::TokenApply,
@@ -143,7 +143,10 @@ impl PostgresControlRepository {
                         &context,
                     )?
                 },
-                OAuthProvider::Cursor | OAuthProvider::Grok | OAuthProvider::GrokBot => self
+                OAuthProvider::Cursor
+                | OAuthProvider::Grok
+                | OAuthProvider::GrokBot
+                | OAuthProvider::Antigravity => self
                     .get_admin_cursor_account_credential(&binding.account_name)
                     .await?
                     .and_then(|credential| credential.proxy),
@@ -656,7 +659,10 @@ async fn lock_bound_auth(
             .fetch_optional(&mut **tx)
             .await?
         },
-        OAuthProvider::Cursor | OAuthProvider::Grok | OAuthProvider::GrokBot => {
+        OAuthProvider::Cursor
+        | OAuthProvider::Grok
+        | OAuthProvider::GrokBot
+        | OAuthProvider::Antigravity => {
             query(
                 "SELECT auth_json::text FROM llm_cursor_accounts WHERE account_id = $1 AND \
                  upstream_provider = $2 FOR UPDATE",
@@ -745,7 +751,10 @@ async fn write_bound_auth(
                 account_id: row.try_get("account_id")?,
             }));
         },
-        OAuthProvider::Cursor | OAuthProvider::Grok | OAuthProvider::GrokBot => {
+        OAuthProvider::Cursor
+        | OAuthProvider::Grok
+        | OAuthProvider::GrokBot
+        | OAuthProvider::Antigravity => {
             query(
                 "UPDATE llm_cursor_accounts SET auth_json = $2::jsonb,
                 user_id = CASE WHEN $5 OR $8 THEN user_id ELSE $3 END,

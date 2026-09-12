@@ -22,7 +22,7 @@ function isProxyCheckPath(path: string): boolean {
 }
 
 function includesCursorAccountRefresh(path: string, init?: RequestInit): boolean {
-  return path.startsWith("/admin/cursor-gateway/accounts") && (
+  return (path.startsWith("/admin/cursor-gateway/accounts") || path.startsWith("/admin/antigravity-gateway/accounts")) && (
     path.includes("/rate-limit-reset-credits") || init?.method === "POST" || init?.method === "PATCH"
   );
 }
@@ -85,7 +85,7 @@ export interface UsageQuery {
   end_ms?: number;
 }
 
-export type InventoryProvider = "codex" | "kiro" | "cursor";
+export type InventoryProvider = "codex" | "kiro" | "cursor" | "antigravity";
 
 export function providerAdminRoot(provider: InventoryProvider): string {
   if (provider === "codex") return "llm";

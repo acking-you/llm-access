@@ -18,6 +18,8 @@ pub enum OAuthProvider {
     Grok,
     /// Grok Bot browser pairing, including accounts with linked Grok usage.
     GrokBot,
+    /// Google Antigravity Cloud Code OAuth.
+    Antigravity,
 }
 
 impl OAuthProvider {
@@ -28,6 +30,7 @@ impl OAuthProvider {
             Self::Cursor => "cursor",
             Self::Grok => "grok",
             Self::GrokBot => "grok_bot",
+            Self::Antigravity => "antigravity",
         }
     }
 }

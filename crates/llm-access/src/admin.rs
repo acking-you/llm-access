@@ -15,11 +15,11 @@ use std::{
 
 use anyhow::Context;
 use axum::{
-    body::{to_bytes, Body},
-    extract::{OriginalUri, Path, Query, State},
-    http::{header, HeaderMap, Method, Request, StatusCode, Uri},
-    response::{IntoResponse, Response},
     Json,
+    body::{Body, to_bytes},
+    extract::{OriginalUri, Path, Query, State},
+    http::{HeaderMap, Method, Request, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
 };
 use llm_access_anthropic_pool::is_private_or_loopback_ip;
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
@@ -30,28 +30,29 @@ use llm_access_core::{
     store::{
         self as core_store, AdminAccountContributionRequest, AdminAccountGroupPatch,
         AdminCodexAccountPatch, AdminCodexImportJobItemResult, AdminKeyPatch,
-        AdminProxyConfigPatch, AdminReviewQueueAction, AdminRuntimeConfig, NewAdminAccountGroup,
-        NewAdminCodexAccount, NewAdminCodexImportJob, NewAdminCodexImportJobItem, NewAdminKey,
-        NewAdminKiroAccount, NewAdminProxyConfig, UpdateAdminRuntimeConfig,
-        UpsertAdminKiroModelProfile, UpsertAdminModelTokenPrice,
+        AdminProxyConfigPatch, AdminReviewQueueAction, AdminRuntimeConfig,
         DEFAULT_KIRO_SYSTEM_PROMPT_TOKEN_OFFSET, KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED,
         KIRO_MODEL_PROFILE_KIND_BUILTIN_OVERRIDE, KIRO_MODEL_PROFILE_KIND_CUSTOM,
-        KIRO_PREFIX_CACHE_MODE_FORMULA, PROTOCOL_ANTHROPIC, PROTOCOL_OPENAI, PROVIDER_CODEX,
-        PROVIDER_CURSOR, PROVIDER_KIRO,
+        KIRO_PREFIX_CACHE_MODE_FORMULA, NewAdminAccountGroup, NewAdminCodexAccount,
+        NewAdminCodexImportJob, NewAdminCodexImportJobItem, NewAdminKey, NewAdminKiroAccount,
+        NewAdminProxyConfig, PROTOCOL_ANTHROPIC, PROTOCOL_OPENAI, PROVIDER_CODEX, PROVIDER_CURSOR,
+        PROVIDER_KIRO, UpdateAdminRuntimeConfig, UpsertAdminKiroModelProfile,
+        UpsertAdminModelTokenPrice,
     },
 };
 use llm_access_kiro::{
     auth_file::KiroAuthRecord,
     cache_policy::{
-        parse_kiro_cache_policy_override_json, resolve_effective_kiro_cache_policy,
-        uses_global_kiro_cache_policy, validate_kiro_cache_policy, KiroCachePolicy,
+        KiroCachePolicy, parse_kiro_cache_policy_override_json,
+        resolve_effective_kiro_cache_policy, uses_global_kiro_cache_policy,
+        validate_kiro_cache_policy,
     },
     cache_sim::{KiroCacheRuntimeStats, KiroCacheSimulationConfig, KiroCacheSimulationMode},
     local_import,
 };
 use llm_usage_journal::{
-    collect_journal_file_lists, JournalFileListsSnapshot, JournalFileSnapshot,
-    JournalPreviewReader, JournalPreviewReport, JournalStatusSnapshot, WorkerProgressSnapshot,
+    JournalFileListsSnapshot, JournalFileSnapshot, JournalPreviewReader, JournalPreviewReport,
+    JournalStatusSnapshot, WorkerProgressSnapshot, collect_journal_file_lists,
 };
 use lru::LruCache;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -59,16 +60,16 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
+    CursorAdminState, HttpState,
     activity::RequestActivitySnapshot,
     anthropic_upstream_probe, codex_refresh,
     codex_reset_credit::{
         self, ResetCreditAuditContext, ResetCreditConsumeRequest, ResetCreditConsumeServiceError,
     },
     codex_status, kiro_refresh, kiro_status,
-    process_memory::{read_current_process_memory_stats, ProcessMemoryStats},
+    process_memory::{ProcessMemoryStats, read_current_process_memory_stats},
     provider,
     request_context::RequestAuditContext,
-    CursorAdminState, HttpState,
 };
 
 mod admin_moderation;
@@ -77,7 +78,7 @@ mod common;
 mod config;
 mod cursor;
 pub(crate) use cursor::{
-    normalize_new_account as normalize_new_cursor_account, CreateAdminCursorAccountRequest,
+    CreateAdminCursorAccountRequest, normalize_new_account as normalize_new_cursor_account,
 };
 mod kiro;
 mod models;
@@ -1150,6 +1151,10 @@ impl IntoResponse for AdminHttpError {
 
 pub(crate) fn cursor_admin_router(state: CursorAdminState) -> axum::Router {
     cursor::router(state)
+}
+
+pub(crate) fn antigravity_admin_router(state: CursorAdminState) -> axum::Router {
+    cursor::antigravity_router(state)
 }
 
 #[cfg(test)]
