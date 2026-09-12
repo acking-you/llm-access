@@ -4766,6 +4766,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "llm-access-antigravity"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "llm-access-cursor-protocol",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "llm-access-codex"
 version = "0.1.0"
 dependencies = [

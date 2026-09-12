@@ -1,0 +1,19 @@
+[package]
+name = "llm-access-antigravity"
+version = "0.1.0"
+edition = "2021"
+publish = false
+[lints]
+workspace = true
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+clap = { workspace = true, features = ["env"] }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = "2.5"
+uuid = { version = "1.24", features = ["v4"] }
+llm-access-cursor-protocol = { path = "../llm-access-cursor-protocol" }
