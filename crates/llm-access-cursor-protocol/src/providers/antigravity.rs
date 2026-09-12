@@ -116,7 +116,10 @@ impl AntigravityProvider {
                 "https://daily-cloudcode-pa.googleapis.com/v1internal",
             ] {
                 let mut req = client
-                    .post(format!("{base}/{path}"))
+                    // Code Assist's internal RPC uses a colon directly after
+                    // the `/v1internal` prefix (`.../v1internal:generateContent`).
+                    // A slash here is a different, nonexistent resource.
+                    .post(internal_endpoint(base, path))
                     .bearer_auth(&credential.access_token)
                     .header("content-type", "application/json")
                     .header("user-agent", "antigravity");
@@ -369,8 +372,13 @@ fn stream_response(upstream: reqwest::Response, model: &str) -> Response {
         id: format!("msg_{}", uuid::Uuid::new_v4().simple()),
         buffer: String::new(),
         started: false,
-        text_started: false,
         tool_started: false,
+        text_index: None,
+        thinking_index: None,
+        tool_index: None,
+        next_index: 0,
+        tool_args: String::new(),
+        stop_reason: "end_turn",
         input_tokens: 0,
         output_tokens: 0,
         done: false,
@@ -393,8 +401,13 @@ struct StreamState<S> {
     id: String,
     buffer: String,
     started: bool,
-    text_started: bool,
     tool_started: bool,
+    text_index: Option<usize>,
+    thinking_index: Option<usize>,
+    tool_index: Option<usize>,
+    next_index: usize,
+    tool_args: String,
+    stop_reason: &'static str,
     input_tokens: u64,
     output_tokens: u64,
     done: bool,
@@ -440,36 +453,70 @@ where
                             .pointer("/usageMetadata/candidatesTokenCount")
                             .and_then(Value::as_u64)
                             .unwrap_or(self.output_tokens);
-                        if let Some(call) =
-                            root.pointer("/candidates/0/content/parts/0/functionCall")
-                        {
-                            let name = call.get("name").and_then(Value::as_str).unwrap_or("tool");
-                            let args = call
-                                .get("args")
-                                .cloned()
-                                .unwrap_or_else(|| json!({}))
-                                .to_string();
-                            if !self.tool_started {
-                                self.tool_started = true;
-                                output.push_str(&String::from_utf8_lossy(&sse("content_block_start", json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":format!("call_{}", uuid::Uuid::new_v4().simple()),"name":name,"input":{}}}))));
-                            }
-                            output.push_str(&String::from_utf8_lossy(&sse("content_block_delta", json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":args}}))));
-                            continue;
-                        }
-                        let Some(text) = root
-                            .pointer("/candidates/0/content/parts/0/text")
-                            .and_then(Value::as_str)
+                        let Some(parts) = root
+                            .pointer("/candidates/0/content/parts")
+                            .and_then(Value::as_array)
                         else {
                             continue;
                         };
-                        if text.is_empty() {
-                            continue;
+                        for part in parts {
+                            if let Some(call) = part.get("functionCall") {
+                                let name =
+                                    call.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                let args = call
+                                    .get("args")
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({}))
+                                    .to_string();
+                                if !self.tool_started {
+                                    self.tool_started = true;
+                                    self.stop_reason = "tool_use";
+                                    let index = self.next_index;
+                                    self.next_index += 1;
+                                    self.tool_index = Some(index);
+                                    output.push_str(&String::from_utf8_lossy(&sse("content_block_start", json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":format!("call_{}", uuid::Uuid::new_v4().simple()),"name":name,"input":{}}}))));
+                                }
+                                let delta = if args.starts_with(&self.tool_args) {
+                                    args[self.tool_args.len()..].to_string()
+                                } else {
+                                    args.clone()
+                                };
+                                self.tool_args = args;
+                                if !delta.is_empty() {
+                                    output.push_str(&String::from_utf8_lossy(&sse("content_block_delta", json!({"type":"content_block_delta","index":self.tool_index.unwrap_or(0),"delta":{"type":"input_json_delta","partial_json":delta}}))));
+                                }
+                                continue;
+                            }
+                            let Some(text) = part.get("text").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            if text.is_empty() {
+                                continue;
+                            }
+                            let thought = part
+                                .get("thought")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if thought {
+                                let index = self.thinking_index.unwrap_or_else(|| {
+                                    let index = self.next_index;
+                                    self.next_index += 1;
+                                    self.thinking_index = Some(index);
+                                    output.push_str(&String::from_utf8_lossy(&sse("content_block_start", json!({"type":"content_block_start","index":index,"content_block":{"type":"thinking","thinking":""}}))));
+                                    index
+                                });
+                                output.push_str(&String::from_utf8_lossy(&sse("content_block_delta", json!({"type":"content_block_delta","index":index,"delta":{"type":"thinking_delta","thinking":text}}))));
+                            } else {
+                                let index = self.text_index.unwrap_or_else(|| {
+                                    let index = self.next_index;
+                                    self.next_index += 1;
+                                    self.text_index = Some(index);
+                                    output.push_str(&String::from_utf8_lossy(&sse("content_block_start", json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}}))));
+                                    index
+                                });
+                                output.push_str(&String::from_utf8_lossy(&sse("content_block_delta", json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}}))));
+                            }
                         }
-                        if !self.text_started {
-                            self.text_started = true;
-                            output.push_str(&String::from_utf8_lossy(&sse("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}))));
-                        }
-                        output.push_str(&String::from_utf8_lossy(&sse("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}))));
                     }
                     if !output.is_empty() {
                         return Some(Bytes::from(output));
@@ -484,21 +531,27 @@ where
                 Ok(None) => {
                     self.done = true;
                     let mut bytes = Vec::new();
-                    if self.text_started {
+                    if let Some(index) = self.thinking_index {
                         bytes.extend_from_slice(&sse(
                             "content_block_stop",
-                            json!({"type":"content_block_stop","index":0}),
+                            json!({"type":"content_block_stop","index":index}),
                         ));
                     }
-                    if self.tool_started {
+                    if let Some(index) = self.text_index {
                         bytes.extend_from_slice(&sse(
                             "content_block_stop",
-                            json!({"type":"content_block_stop","index":1}),
+                            json!({"type":"content_block_stop","index":index}),
+                        ));
+                    }
+                    if let Some(index) = self.tool_index {
+                        bytes.extend_from_slice(&sse(
+                            "content_block_stop",
+                            json!({"type":"content_block_stop","index":index}),
                         ));
                     }
                     let delta = sse(
                         "message_delta",
-                        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":self.input_tokens,"output_tokens":self.output_tokens}}),
+                        json!({"type":"message_delta","delta":{"stop_reason":self.stop_reason},"usage":{"input_tokens":self.input_tokens,"output_tokens":self.output_tokens}}),
                     );
                     let stop = sse("message_stop", json!({"type":"message_stop"}));
                     bytes.extend_from_slice(&delta);
@@ -513,25 +566,43 @@ fn sse(event: &str, value: Value) -> Bytes {
     Bytes::from(format!("event: {event}\ndata: {value}\n\n"))
 }
 async fn fetch_project(c: &reqwest::Client, token: &str) -> anyhow::Result<Option<String>> {
-    let r = c
-        .post("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
-        .bearer_auth(token)
-        .header("user-agent", "antigravity")
-        .json(&json!({"metadata":{"ideType":"ANTIGRAVITY"}}))
-        .send()
-        .await?;
-    if !r.status().is_success() {
-        return Ok(None);
+    let body = json!({"metadata":{"ideType":"ANTIGRAVITY"}});
+    for endpoint in [
+        "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+        "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist",
+    ] {
+        let response = c
+            .post(endpoint)
+            .bearer_auth(token)
+            .header("user-agent", "antigravity/1.0")
+            .header("content-type", "application/json")
+            .json(&body)
+            .send()
+            .await?;
+        if response.status().is_success() {
+            let value = response.json::<Value>().await?;
+            return Ok(value
+                .get("cloudaicompanionProject")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("projectId").and_then(Value::as_str))
+                .map(str::to_string));
+        }
+        if !matches!(response.status().as_u16(), 429 | 500..=599) {
+            break;
+        }
     }
-    Ok(r.json::<Value>().await?["cloudaicompanionProject"]
-        .as_str()
-        .map(str::to_string))
+    Ok(None)
 }
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+fn internal_endpoint(base: &str, action: &str) -> String {
+    format!("{}{}", base.trim_end_matches('/'), action)
 }
 
 #[cfg(test)]
@@ -576,5 +647,20 @@ data: {"candidates":[{"content":{"parts":[{"text":"b","thought":true}]}}]}
         let output = extract_output(bytes);
         assert_eq!(output.text, "a");
         assert_eq!(output.thinking, "b");
+    }
+
+    #[test]
+    fn internal_endpoint_uses_code_assist_colon_rpc_shape() {
+        assert_eq!(
+            internal_endpoint("https://cloudcode-pa.googleapis.com/v1internal", ":generateContent"),
+            "https://cloudcode-pa.googleapis.com/v1internal:generateContent"
+        );
+        assert_eq!(
+            internal_endpoint(
+                "https://cloudcode-pa.googleapis.com/v1internal/",
+                ":streamGenerateContent?alt=sse"
+            ),
+            "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
+        );
     }
 }

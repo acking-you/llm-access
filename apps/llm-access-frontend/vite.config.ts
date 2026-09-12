@@ -9,6 +9,11 @@ const llmAccessAdminTarget =
   process.env.LLM_ACCESS_ADMIN_TARGET || llmAccessTarget;
 const cursorAdminTarget =
   process.env.LLM_ACCESS_CURSOR_ADMIN_TARGET || "http://127.0.0.1:19183";
+// Antigravity has its own data-plane process and OAuth registry. Keeping this
+// route explicit prevents the generic /admin proxy from sending requests to
+// the main Codex service, which returns a misleading 404.
+const antigravityAdminTarget =
+  process.env.LLM_ACCESS_ANTIGRAVITY_ADMIN_TARGET || "http://127.0.0.1:19195";
 const aiReviewTarget = process.env.AI_REVIEW_TARGET || "http://127.0.0.1:19190";
 const monitorTarget = process.env.LLM_ACCESS_MONITOR_TARGET || "http://127.0.0.1:19092";
 const MIN_GZIP_BYTES = 1_024;
@@ -103,6 +108,7 @@ const proxy = {
   "/api/ai-review": streamingProxy(aiReviewTarget),
   "/admin/host-monitor": streamingProxy(monitorTarget),
   "/admin/cursor-gateway": streamingProxy(cursorAdminTarget),
+  "/admin/antigravity-gateway": streamingProxy(antigravityAdminTarget),
   "/admin": streamingProxy(llmAccessAdminTarget),
   "/healthz": llmAccessTarget,
   "/version": llmAccessTarget,
