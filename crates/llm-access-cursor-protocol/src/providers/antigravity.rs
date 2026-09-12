@@ -308,11 +308,14 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
             }
         }
         let mut translated_tools = Vec::new();
-        if google_search {
-            translated_tools.push(json!({"googleSearch": {}}));
-        }
+        // The v1internal Code Assist endpoint rejects a Google Search
+        // grounding declaration when function declarations are present. This
+        // is also how Antigravity Manager's request mapper behaves: custom
+        // functions win, otherwise the hosted search tool is injected.
         if !declarations.is_empty() {
             translated_tools.push(json!({"functionDeclarations": declarations}));
+        } else if google_search {
+            translated_tools.push(json!({"googleSearch": {}}));
         }
         if !translated_tools.is_empty() {
             r["tools"] = Value::Array(translated_tools);
@@ -714,20 +717,28 @@ mod tests {
     }
 
     #[test]
-    fn hosted_web_search_uses_google_grounding_and_keeps_function_tools() {
+    fn hosted_web_search_uses_google_grounding_without_function_tools() {
         let request: MessagesRequest = serde_json::from_value(json!({
             "model": "gemini-3-flash",
-            "tools": [
-                {"type":"web_search_20250305","name":"web_search"},
-                {"name":"lookup","description":"Find one item","input_schema":{"type":"object"}}
-            ],
+            "tools": [{"type":"web_search_20250305","name":"web_search"}],
             "tool_choice": {"type":"tool","name":"web_search"},
             "messages": [{"role":"user","content":"find current news"}]
         })).unwrap();
         let value = messages_to_gemini(&request);
         assert_eq!(value["tools"][0], json!({"googleSearch": {}}));
-        assert_eq!(value["tools"][1]["functionDeclarations"][0]["name"], "lookup");
         assert!(value.get("toolConfig").is_none());
+
+        let mixed_tools: MessagesRequest = serde_json::from_value(json!({
+            "model": "gemini-3-flash",
+            "tools": [
+                {"type":"web_search_20250305","name":"web_search"},
+                {"name":"lookup","description":"Find one item","input_schema":{"type":"object"}}
+            ],
+            "messages": [{"role":"user","content":"find current news"}]
+        })).unwrap();
+        let mixed_value = messages_to_gemini(&mixed_tools);
+        assert!(mixed_value["tools"][0].get("googleSearch").is_none());
+        assert_eq!(mixed_value["tools"][0]["functionDeclarations"][0]["name"], "lookup");
 
         let function_choice: MessagesRequest = serde_json::from_value(json!({
             "tools": [{"name":"lookup","input_schema":{"type":"object"}}],

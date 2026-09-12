@@ -7,13 +7,13 @@
 
 use std::{fmt, time::Duration};
 
-use anyhow::{Context, anyhow};
+use anyhow::{anyhow, Context};
 use llm_access_core::store::{
     AdminCursorAccountCredential, AdminCursorModelBilledUsage, AdminCursorUpstreamIdentity,
     AdminCursorUpstreamModel, AdminCursorUpstreamPlan, AdminCursorUpstreamSnapshot,
     AdminCursorUpstreamUsage, CursorUpstream,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 const CURSOR_CONNECT_USER_AGENT: &str = "connect-es/1.6.1";
 const ANTIGRAVITY_USER_AGENT: &str = "antigravity/1.0";
@@ -428,7 +428,8 @@ async fn fetch_antigravity_project(
                             value_string(tier, "name").or_else(|| value_string(tier, "id"))
                         })
                     });
-                if project.is_none() && tier.is_none() {
+                warnings.extend(antigravity_ineligible_tier_warnings(&value));
+                if project.is_none() && tier.is_none() && warnings.is_empty() {
                     warnings.push(
                         "Antigravity project response did not include a project or tier"
                             .to_string(),
@@ -497,6 +498,29 @@ fn parse_antigravity_models(value: &Value) -> Vec<AdminCursorUpstreamModel> {
                 context_window: value_u64(model, "maxTokens"),
                 max_completion_tokens: value_u64(model, "maxOutputTokens"),
             })
+        })
+        .collect()
+}
+
+fn antigravity_ineligible_tier_warnings(value: &Value) -> Vec<String> {
+    value
+        .get("ineligibleTiers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|ineligible| {
+            let tier_name = value_string(ineligible, "tierName")
+                .or_else(|| value_string(ineligible, "tierId"))
+                .unwrap_or_else(|| "unknown".to_string());
+            let reason_code = value_string(ineligible, "reasonCode");
+            let reason_message = value_string(ineligible, "reasonMessage");
+            let reason = match (reason_code, reason_message) {
+                (Some(code), Some(message)) => format!("{code} — {message}"),
+                (Some(code), None) => code,
+                (None, Some(message)) => message,
+                (None, None) => "no reason provided".to_string(),
+            };
+            format!("Antigravity tier '{tier_name}' is unavailable: {reason}")
         })
         .collect()
 }
@@ -917,11 +941,27 @@ mod tests {
         assert_eq!(usage.prepaid_balance_cents, Some(125));
         assert_eq!(usage.period_end.as_deref(), Some("2026-10-01T00:00:00Z"));
     }
+
+    #[test]
+    fn antigravity_snapshot_preserves_ineligible_tier_reason() {
+        let warnings = antigravity_ineligible_tier_warnings(&json!({
+            "ineligibleTiers": [{
+                "tierId": "free-tier",
+                "tierName": "Antigravity",
+                "reasonCode": "UNSUPPORTED_LOCATION",
+                "reasonMessage": "Your current account is not eligible in this location."
+            }]
+        }));
+        assert_eq!(warnings, vec![
+            "Antigravity tier 'Antigravity' is unavailable: UNSUPPORTED_LOCATION — Your current \
+             account is not eligible in this location."
+        ]);
+    }
 }
 
 #[cfg(test)]
 mod grok_bot_snapshot_tests {
-    use axum::{Json, Router, http::HeaderMap, routing::post};
+    use axum::{http::HeaderMap, routing::post, Json, Router};
 
     use super::*;
 
