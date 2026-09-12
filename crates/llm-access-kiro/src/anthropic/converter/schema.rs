@@ -55,6 +55,132 @@ pub fn normalize_json_schema(schema: serde_json::Value) -> serde_json::Value {
     serde_json::Value::Object(obj)
 }
 
+/// Bedrock's custom-tool dialect rejects composition keywords at the root of
+/// `inputSchema`, even though Anthropic clients commonly use a root union for
+/// tool arguments.  Preserve the useful object shape by merging the object
+/// branches into one permissive object.  Nested composition remains intact.
+pub fn normalize_tool_input_schema(schema: serde_json::Value) -> serde_json::Value {
+    let mut schema = normalize_json_schema(schema);
+    let serde_json::Value::Object(obj) = &mut schema else {
+        return schema;
+    };
+    let keyword = ["anyOf", "oneOf", "allOf"]
+        .into_iter()
+        .find(|key| obj.contains_key(*key));
+    let Some(keyword) = keyword else {
+        return schema;
+    };
+    let Some(serde_json::Value::Array(branches)) = obj.remove(keyword) else {
+        return schema;
+    };
+    let definitions = obj
+        .get("$defs")
+        .cloned()
+        .or_else(|| obj.get("definitions").cloned());
+    let mut merged_properties = obj
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let existing_required = obj
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut branch_required = Vec::new();
+    let mut all_object_branches = true;
+    for branch in branches
+        .into_iter()
+        .flat_map(|branch| expand_schema_branches(branch, definitions.as_ref()))
+    {
+        let Some(branch) = branch.as_object() else {
+            all_object_branches = false;
+            continue;
+        };
+        if let Some(properties) = branch
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+        {
+            merged_properties.extend(properties.clone());
+        }
+        branch_required.push(
+            branch
+                .get("required")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        );
+    }
+    if !all_object_branches {
+        return schema;
+    }
+    let mut required = existing_required;
+    if keyword == "allOf" {
+        for items in &branch_required {
+            required.extend(items.iter().cloned());
+        }
+    } else if let Some(first) = branch_required.first() {
+        required.extend(
+            first
+                .iter()
+                .filter(|candidate| {
+                    branch_required
+                        .iter()
+                        .all(|items| items.contains(candidate))
+                })
+                .cloned(),
+        );
+    }
+    required.sort_by_key(|value| value.to_string());
+    required.dedup();
+    obj.insert("type".to_string(), serde_json::json!("object"));
+    obj.insert("properties".to_string(), serde_json::Value::Object(merged_properties));
+    obj.insert("required".to_string(), serde_json::Value::Array(required));
+    // A union branch may set this to false while another branch has different
+    // fields.  The merged object must accept fields from every branch.
+    obj.insert("additionalProperties".to_string(), serde_json::json!(true));
+    schema
+}
+
+fn resolve_local_schema_ref(
+    value: serde_json::Value,
+    definitions: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let Some(reference) = value.get("$ref").and_then(serde_json::Value::as_str) else {
+        return value;
+    };
+    let Some(definitions) = definitions.and_then(serde_json::Value::as_object) else {
+        return value;
+    };
+    let Some(name) = reference
+        .strip_prefix("#/$defs/")
+        .or_else(|| reference.strip_prefix("#/definitions/"))
+    else {
+        return value;
+    };
+    definitions.get(name).cloned().unwrap_or(value)
+}
+
+fn expand_schema_branches(
+    value: serde_json::Value,
+    definitions: Option<&serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    let value = resolve_local_schema_ref(value, definitions);
+    let Some(object) = value.as_object() else {
+        return vec![value];
+    };
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        if let Some(serde_json::Value::Array(branches)) = object.get(keyword) {
+            return branches
+                .iter()
+                .cloned()
+                .flat_map(|branch| expand_schema_branches(branch, definitions))
+                .collect();
+        }
+    }
+    vec![value]
+}
+
 pub fn collect_schema_keywords(value: &serde_json::Value, counts: &mut BTreeMap<String, usize>) {
     match value {
         serde_json::Value::Object(map) => {
@@ -140,5 +266,37 @@ mod tests {
         assert_eq!(normalized["properties"], serde_json::json!({}));
         assert_eq!(normalized["required"], serde_json::json!([]));
         assert_eq!(normalized["additionalProperties"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn normalize_tool_input_schema_merges_root_union_object_branches() {
+        let normalized = normalize_tool_input_schema(serde_json::json!({
+            "anyOf": [
+                {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+                {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}
+            ]
+        }));
+
+        assert_eq!(normalized["type"], "object");
+        assert!(normalized["properties"].get("command").is_some());
+        assert!(normalized["properties"].get("cmd").is_some());
+        assert!(normalized.get("anyOf").is_none());
+        assert_eq!(normalized["required"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn normalize_tool_input_schema_resolves_root_refs_before_merging() {
+        let normalized = normalize_tool_input_schema(serde_json::json!({
+            "$defs": {
+                "a": {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+                "b": {"oneOf": [{"type": "object", "properties": {"b": {"type": "string"}}}, {"type": "object", "properties": {"c": {"type": "string"}}}]}
+            },
+            "oneOf": [{"$ref": "#/$defs/a"}, {"$ref": "#/$defs/b"}]
+        }));
+
+        assert!(normalized["properties"].get("a").is_some());
+        assert!(normalized["properties"].get("b").is_some());
+        assert!(normalized["properties"].get("c").is_some());
+        assert!(normalized.get("oneOf").is_none());
     }
 }

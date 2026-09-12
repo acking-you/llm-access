@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::{
     invalid_request,
-    schema::{collect_schema_keywords, normalize_json_schema},
+    schema::{collect_schema_keywords, normalize_json_schema, normalize_tool_input_schema},
     tool_name::map_tool_name,
     ConversionError, ToolNormalizationEvent, ToolNormalizationResult, ToolValidationSummary,
     EDIT_TOOL_DESCRIPTION_SUFFIX, STRUCTURED_OUTPUT_TOOL_DESCRIPTION,
@@ -97,9 +97,9 @@ pub fn convert_tools(
                 tool_specification: ToolSpecification {
                     name: map_tool_name(&tool.name, tool_name_map),
                     description,
-                    input_schema: InputSchema::from_json(normalize_json_schema(serde_json::json!(
-                        tool.input_schema
-                    ))),
+                    input_schema: InputSchema::from_json(normalize_tool_input_schema(
+                        serde_json::json!(tool.input_schema),
+                    )),
                 },
             }
         })
@@ -142,7 +142,7 @@ pub fn append_structured_output_tool(
     req: &MessagesRequest,
     tools: &mut Vec<Tool>,
 ) -> Option<String> {
-    let schema = extract_structured_output_schema(req)?;
+    let schema = normalize_tool_input_schema(extract_structured_output_schema(req)?);
     let tool_name = make_structured_output_tool_name(tools);
     tools.push(Tool {
         tool_specification: ToolSpecification {
