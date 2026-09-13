@@ -115,43 +115,57 @@ impl AntigravityProvider {
                 "https://cloudcode-pa.googleapis.com/v1internal",
                 "https://daily-cloudcode-pa.googleapis.com/v1internal",
             ] {
-                let mut req = client
-                    // Code Assist's internal RPC uses a colon directly after
-                    // the `/v1internal` prefix (`.../v1internal:generateContent`).
-                    // A slash here is a different, nonexistent resource.
-                    .post(internal_endpoint(base, path))
-                    .bearer_auth(&credential.access_token)
-                    .header("content-type", "application/json")
-                    .header("user-agent", "antigravity");
-                if let Some(project) = project.as_deref() {
-                    req = req.header("x-goog-user-project", project);
-                }
-                match req.json(&envelope).send().await {
-                    Ok(r) if r.status().is_success() => return Ok(r),
-                    Ok(r) => {
-                        let status = r.status();
-                        let text = r.text().await.unwrap_or_default();
-                        last = Some((
-                            status,
-                            if text.is_empty() {
-                                "Antigravity upstream rejected request".into()
-                            } else {
-                                text
-                            },
-                        ));
-                        // A token may expire between the preflight check and
-                        // the request. Refresh once on the same account before
-                        // allowing the normal account failover path to run.
-                        if status == StatusCode::UNAUTHORIZED
-                            && credential.refresh_token.is_some()
-                            && let Ok(Some(refreshed)) =
-                                managed.refresh_current(&credential.access_token).await
-                        {
-                            credential = refreshed;
-                            continue;
+                // The project returned by loadCodeAssist is an envelope field.
+                // Sending it as x-goog-user-project can make Google treat the
+                // consumer project as a caller-owned quota project and reject
+                // an otherwise valid OAuth token with USER_PROJECT_DENIED.
+                // Match AntigravityManager: retry one 403 without that header.
+                let attempts = usize::from(project.is_some()) + 1;
+                for attempt in 0..attempts {
+                    let mut req = client
+                        // Code Assist's internal RPC uses a colon directly after
+                        // the `/v1internal` prefix (`.../v1internal:generateContent`).
+                        // A slash here is a different, nonexistent resource.
+                        .post(internal_endpoint(base, path))
+                        .bearer_auth(&credential.access_token)
+                        .header("content-type", "application/json")
+                        .header("user-agent", "antigravity");
+                    if attempt == 0 {
+                        if let Some(project) = project.as_deref() {
+                            req = req.header("x-goog-user-project", project);
                         }
-                    },
-                    Err(e) => last = Some((StatusCode::BAD_GATEWAY, e.to_string())),
+                    }
+                    match req.json(&envelope).send().await {
+                        Ok(r) if r.status().is_success() => return Ok(r),
+                        Ok(r) => {
+                            let status = r.status();
+                            let text = r.text().await.unwrap_or_default();
+                            if status == StatusCode::FORBIDDEN && attempt == 0 && project.is_some()
+                            {
+                                continue;
+                            }
+                            last = Some((
+                                status,
+                                if text.is_empty() {
+                                    "Antigravity upstream rejected request".into()
+                                } else {
+                                    text
+                                },
+                            ));
+                            // A token may expire between the preflight check and
+                            // the request. Refresh once on the same account before
+                            // allowing the normal account failover path to run.
+                            if status == StatusCode::UNAUTHORIZED
+                                && credential.refresh_token.is_some()
+                                && let Ok(Some(refreshed)) =
+                                    managed.refresh_current(&credential.access_token).await
+                            {
+                                credential = refreshed;
+                                continue;
+                            }
+                        },
+                        Err(e) => last = Some((StatusCode::BAD_GATEWAY, e.to_string())),
+                    }
                 }
             }
         }
@@ -409,7 +423,8 @@ fn extract_output(bytes: &[u8]) -> Output {
                 .and_then(|candidates| candidates.first())
                 .and_then(|candidate| candidate["groundingMetadata"].as_object())
         });
-        if let Some(chunks) = grounding.and_then(|value| value.get("groundingChunks"))
+        if let Some(chunks) = grounding
+            .and_then(|value| value.get("groundingChunks"))
             .and_then(Value::as_array)
         {
             for chunk in chunks {
@@ -723,7 +738,8 @@ mod tests {
             "tools": [{"type":"web_search_20250305","name":"web_search"}],
             "tool_choice": {"type":"tool","name":"web_search"},
             "messages": [{"role":"user","content":"find current news"}]
-        })).unwrap();
+        }))
+        .unwrap();
         let value = messages_to_gemini(&request);
         assert_eq!(value["tools"][0], json!({"googleSearch": {}}));
         assert!(value.get("toolConfig").is_none());
@@ -735,7 +751,8 @@ mod tests {
                 {"name":"lookup","description":"Find one item","input_schema":{"type":"object"}}
             ],
             "messages": [{"role":"user","content":"find current news"}]
-        })).unwrap();
+        }))
+        .unwrap();
         let mixed_value = messages_to_gemini(&mixed_tools);
         assert!(mixed_value["tools"][0].get("googleSearch").is_none());
         assert_eq!(mixed_value["tools"][0]["functionDeclarations"][0]["name"], "lookup");
@@ -744,7 +761,8 @@ mod tests {
             "tools": [{"name":"lookup","input_schema":{"type":"object"}}],
             "tool_choice": {"type":"tool","name":"lookup"},
             "messages": [{"role":"user","content":"look up one item"}]
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(
             messages_to_gemini(&function_choice)["toolConfig"]["functionCallingConfig"]["mode"],
             "ANY"
