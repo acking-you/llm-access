@@ -31,9 +31,6 @@ pub struct AppState {
     pub global_request_limiter: Arc<crate::global_request_limiter::GlobalRequestLimiter>,
     /// Shared moderation gate and durable ban capture.
     pub moderation: Arc<ModerationGate>,
-    /// Digest of the global key allowed to attach trusted fallback correlation
-    /// metadata.
-    pub moderation_fallback_key_digest: Option<[u8; 32]>,
     /// Provider lifecycle events used to construct usage records.
     pub monitor: MonitorHandle,
 }

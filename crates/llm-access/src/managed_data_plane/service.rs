@@ -11,7 +11,6 @@ use llm_access_core::{
 };
 use llm_access_managed_protocol::monitor::MonitorHandle;
 use llm_access_store::postgres::PostgresControlRepository;
-use sha2::{Digest, Sha256};
 
 use super::{
     config::ServeConfig,
@@ -61,10 +60,6 @@ pub async fn initialize(
         .get_admin_runtime_config()
         .await
         .context("load shared runtime configuration")?;
-    let moderation_fallback_key_digest =
-        (!runtime_config.moderation_fallback_api_key.trim().is_empty()).then(|| {
-            Sha256::digest(runtime_config.moderation_fallback_api_key.trim().as_bytes()).into()
-        });
 
     let moderation_store: Arc<dyn AdminModerationStore> = repository.clone();
     let moderation = ModerationGate::new(moderation_store);
@@ -137,7 +132,6 @@ pub async fn initialize(
         request_limiter: Arc::new(RequestLimiter::default()),
         rpm_limiter: Arc::new(RpmLimiter::default()),
         moderation,
-        moderation_fallback_key_digest,
         monitor,
     };
 

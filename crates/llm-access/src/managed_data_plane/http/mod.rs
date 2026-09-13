@@ -22,7 +22,7 @@ use llm_access_codex::request::{
 };
 use llm_access_core::{
     provider::{ProtocolFamily, ProviderType},
-    store::AuthenticatedKey,
+    store::{AdminConfigStore, AuthenticatedKey},
     usage::{
         ModerationFallbackTrace, MODERATION_FALLBACK_CURSOR_USAGE_HEADER,
         MODERATION_FALLBACK_HOP_HEADER, MODERATION_FALLBACK_INVOCATION_HEADER,
@@ -90,9 +90,6 @@ async fn shared_policy_gate(
     let Some(secret) = presented_secret(request.headers(), true) else {
         return auth_error(ProviderAuthError::MissingSecret).into_response();
     };
-    let trusted_fallback = state
-        .moderation_fallback_key_digest
-        .is_some_and(|expected| expected == secret_digest(secret));
     let key = match state
         .dispatch
         .authenticate(secret, managed_access_requirement(state.admin.scope().provider_type()))
@@ -144,9 +141,23 @@ async fn shared_policy_gate(
     let key_admit_ms = elapsed_ms(key_admit_started_at);
     phase_ms.insert("key_limit_admit".to_string(), key_admit_ms);
     let key_lease: Arc<dyn ManagedRequestLease> = Arc::new(key_permit);
-    let moderation_fallback = trusted_fallback
-        .then(|| moderation_fallback_trace(request.headers()))
-        .flatten();
+    let moderation_fallback = match trusted_moderation_fallback_trace(
+        state.admin.admin_config_store.as_ref(),
+        state.admin.scope().provider_type(),
+        secret,
+        request.headers(),
+    )
+    .await
+    {
+        Ok(trace) => trace,
+        Err(error) => {
+            tracing::error!(%error, "load trusted moderation fallback configuration");
+            return ManagedGatewayError::unavailable(
+                "fallback correlation configuration unavailable",
+            )
+            .into_response();
+        },
+    };
     let request_metadata = ManagedRequestMetadata {
         usage_event_id: moderation_fallback
             .as_ref()
@@ -189,6 +200,35 @@ async fn shared_policy_gate(
     };
     request.extensions_mut().insert(context.clone());
     attach_context(next.run(request).await, context)
+}
+
+// Read the shared current config only for a complete internal trace, after key
+// authentication. This includes additional provider keys and follows rotations
+// without keeping a stale startup-only trust list in an independent service.
+async fn trusted_moderation_fallback_trace(
+    config_store: &dyn AdminConfigStore,
+    provider: ProviderType,
+    secret: &str,
+    headers: &HeaderMap,
+) -> anyhow::Result<Option<ModerationFallbackTrace>> {
+    let Some(trace) = moderation_fallback_trace(headers) else {
+        return Ok(None);
+    };
+    let config = config_store.get_admin_runtime_config().await?;
+    let digest = secret_digest(secret);
+    let matches_key = |key: &str| {
+        let key = key.trim();
+        !key.is_empty() && secret_digest(key) == digest
+    };
+    let trusted = (provider == ProviderType::Cursor
+        && matches_key(&config.moderation_fallback_api_key))
+        || config
+            .moderation_fallback_additional_targets
+            .iter()
+            .any(|target| {
+                target.provider_type == provider.as_storage_str() && matches_key(&target.api_key)
+            });
+    Ok(trusted.then_some(trace))
 }
 
 fn secret_digest(secret: &str) -> [u8; 32] {
@@ -487,7 +527,7 @@ impl HttpBody for ContextBody {
 mod tests {
     use axum::http::{HeaderMap, HeaderValue};
     use llm_access_core::{
-        store::AuthenticatedKey,
+        store::{AdminConfigStore, AdminRuntimeConfig, AuthenticatedKey, ModerationFallbackTarget},
         usage::{
             MODERATION_FALLBACK_CURSOR_USAGE_HEADER, MODERATION_FALLBACK_HOP_HEADER,
             MODERATION_FALLBACK_INVOCATION_HEADER, MODERATION_FALLBACK_REVIEW_HEADER,
@@ -499,7 +539,7 @@ mod tests {
 
     use super::{
         last_user_message_content, managed_access_requirement, moderation_fallback_trace,
-        ProviderType,
+        trusted_moderation_fallback_trace, ProviderType,
     };
 
     #[test]
@@ -540,8 +580,7 @@ mod tests {
         assert_eq!(last_user_message_content(&responses).as_deref(), Some("search"));
     }
 
-    #[test]
-    fn fallback_trace_requires_every_internal_header() {
+    fn fallback_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
         for (name, value) in [
             (MODERATION_FALLBACK_HOP_HEADER, "1"),
@@ -555,9 +594,107 @@ mod tests {
             headers.insert(name, HeaderValue::from_static(value));
         }
 
+        headers
+    }
+
+    #[test]
+    fn fallback_trace_requires_every_internal_header() {
+        let mut headers = fallback_headers();
         let trace = moderation_fallback_trace(&headers).expect("complete trace");
         assert_eq!(trace.cursor_usage_event_id, "llm-usage-cursor");
         headers.remove(MODERATION_FALLBACK_REVIEW_HEADER);
         assert!(moderation_fallback_trace(&headers).is_none());
+    }
+
+    #[derive(Default)]
+    struct ConfigStore(std::sync::Mutex<Option<AdminRuntimeConfig>>);
+
+    #[async_trait::async_trait]
+    impl AdminConfigStore for ConfigStore {
+        async fn get_admin_runtime_config(&self) -> anyhow::Result<AdminRuntimeConfig> {
+            self.0
+                .lock()
+                .expect("config lock")
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("offline"))
+        }
+
+        async fn update_admin_runtime_config(
+            &self,
+            config: AdminRuntimeConfig,
+        ) -> anyhow::Result<AdminRuntimeConfig> {
+            *self.0.lock().expect("config lock") = Some(config.clone());
+            Ok(config)
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_trust_is_provider_scoped_and_tracks_key_rotation() {
+        let store = ConfigStore::default();
+        let mut config = AdminRuntimeConfig {
+            moderation_fallback_api_key: "grok-secret".into(),
+            moderation_fallback_additional_targets: vec![ModerationFallbackTarget {
+                provider_type: "antigravity".into(),
+                base_url: "http://127.0.0.1:19095".into(),
+                api_key: "ag-secret".into(),
+                model: "gemini-3.8-flash-tiered".into(),
+            }],
+            ..Default::default()
+        };
+        store
+            .update_admin_runtime_config(config.clone())
+            .await
+            .expect("save config");
+        let headers = fallback_headers();
+        for (provider, key, expected) in [
+            (ProviderType::Cursor, "grok-secret", true),
+            (ProviderType::Antigravity, "ag-secret", true),
+            (ProviderType::Antigravity, "grok-secret", false),
+            (ProviderType::Cursor, "ag-secret", false),
+            (ProviderType::Antigravity, "ordinary-user-key", false),
+            (ProviderType::Antigravity, "", false),
+        ] {
+            let trace = trusted_moderation_fallback_trace(&store, provider, key, &headers)
+                .await
+                .expect("load trust config");
+            assert_eq!(trace.is_some(), expected);
+            if let Some(trace) = trace {
+                assert_eq!(trace.cursor_usage_event_id, "llm-usage-cursor");
+            }
+        }
+        config.moderation_fallback_additional_targets[0].api_key = "rotated-ag-secret".into();
+        store
+            .update_admin_runtime_config(config)
+            .await
+            .expect("rotate key");
+        for (key, expected) in [("ag-secret", false), ("rotated-ag-secret", true)] {
+            let trace =
+                trusted_moderation_fallback_trace(&store, ProviderType::Antigravity, key, &headers)
+                    .await
+                    .expect("load rotated config");
+            assert_eq!(trace.is_some(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_trust_does_not_read_config_for_ordinary_requests_and_fails_closed() {
+        let store = ConfigStore::default();
+        assert!(trusted_moderation_fallback_trace(
+            &store,
+            ProviderType::Antigravity,
+            "secret",
+            &HeaderMap::new(),
+        )
+        .await
+        .expect("ordinary request bypasses config")
+        .is_none());
+        assert!(trusted_moderation_fallback_trace(
+            &store,
+            ProviderType::Antigravity,
+            "secret",
+            &fallback_headers(),
+        )
+        .await
+        .is_err());
     }
 }
