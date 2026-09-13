@@ -11,6 +11,10 @@ pub(crate) struct UsageTracker {
     monitor: Option<MonitorHandle>,
     request_id: String,
     candidates: Option<u64>,
+    current: UsageProvenance,
+    completed: Option<UsageProvenance>,
+    call_metadata: Value,
+    completed_metadata: Vec<Value>,
 }
 
 impl UsageTracker {
@@ -20,6 +24,10 @@ impl UsageTracker {
             monitor,
             request_id,
             candidates: None,
+            current: UsageProvenance::default(),
+            completed: None,
+            call_metadata: Value::Null,
+            completed_metadata: Vec::new(),
         }
     }
 
@@ -30,7 +38,7 @@ impl UsageTracker {
         else {
             return;
         };
-        let mut usage = self.handle.snapshot();
+        let mut usage = self.current.clone();
         self.candidates = metadata["candidatesTokenCount"]
             .as_u64()
             .or(self.candidates);
@@ -53,11 +61,53 @@ impl UsageTracker {
             Some(0),
             Some(reasoning),
         );
+        self.current = usage;
+        self.call_metadata = metadata.clone();
+        let usage = self.aggregate();
         if let Some(monitor) = &self.monitor {
             monitor.usage_provenance_updated(&self.request_id, usage.clone());
-            monitor.provider_usage_details_updated(&self.request_id, metadata.clone());
+            let mut details = metadata.clone();
+            if !self.completed_metadata.is_empty() {
+                let mut calls = self.completed_metadata.clone();
+                calls.push(details);
+                details = serde_json::json!({
+                    "promptTokenCount":usage.input_tokens,
+                    "candidatesTokenCount":usage.output_tokens.zip(usage.reasoning_tokens).and_then(|(output, reasoning)|output.checked_sub(reasoning)),
+                    "thoughtsTokenCount":usage.reasoning_tokens,
+                    "cachedContentTokenCount":usage.cache_read_tokens,
+                    "antigravity_requests":calls,
+                });
+            }
+            monitor.provider_usage_details_updated(&self.request_id, details);
         }
         self.handle.set(usage);
+    }
+
+    fn aggregate(&self) -> UsageProvenance {
+        let Some(previous) = &self.completed else { return self.current.clone() };
+        let add = |a: Option<u64>, b: Option<u64>| a.zip(b).and_then(|(a, b)| a.checked_add(b));
+        UsageProvenance {
+            input_tokens: add(previous.input_tokens, self.current.input_tokens),
+            output_tokens: add(previous.output_tokens, self.current.output_tokens),
+            cache_read_tokens: add(previous.cache_read_tokens, self.current.cache_read_tokens),
+            cache_write_tokens: add(previous.cache_write_tokens, self.current.cache_write_tokens),
+            reasoning_tokens: add(previous.reasoning_tokens, self.current.reasoning_tokens),
+            ..Default::default()
+        }
+    }
+
+    /// Commit one successful RPC. Missing usage remains unknown in the total.
+    pub fn finish_call(&mut self) {
+        let total = self.aggregate();
+        self.handle.set(total.clone());
+        if let Some(monitor) = &self.monitor {
+            monitor.usage_provenance_updated(&self.request_id, total.clone());
+        }
+        self.completed = Some(total);
+        self.completed_metadata
+            .push(std::mem::take(&mut self.call_metadata));
+        self.current = UsageProvenance::default();
+        self.candidates = None;
     }
 
     pub fn snapshot(&self) -> UsageProvenance {
@@ -76,6 +126,24 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn rpc_totals_do_not_double_count_stream_snapshots_or_hide_missing_usage() {
+        let mut tracker = UsageTracker::new(None, "rounds".into());
+        let metadata = json!({"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"cachedContentTokenCount":2}});
+        tracker.observe(&metadata);
+        tracker.observe(&metadata);
+        tracker.finish_call();
+        tracker.observe(&metadata);
+        tracker.observe(&metadata);
+        tracker.finish_call();
+        assert_eq!(tracker.snapshot().input_tokens, Some(20));
+        assert_eq!(tracker.snapshot().output_tokens, Some(8));
+        tracker.observe(&json!({"candidates":[]}));
+        tracker.finish_call();
+        assert_eq!(tracker.snapshot().input_tokens, None);
+        assert!(!tracker.snapshot().complete());
+    }
 
     #[tokio::test]
     async fn provider_counts_reach_completion_without_double_counting_cache_or_thoughts() {

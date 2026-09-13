@@ -7,6 +7,10 @@ use crate::provider::{ManagedRequestContext, Provider};
 
 /// Model discovery and transport selection owned by one data plane.
 pub trait ProviderRegistry: Send + Sync {
+    /// Optional data-plane default for clients that do not select a model.
+    fn default_model(&self) -> Option<&'static str> {
+        None
+    }
     fn provider(&self, name: &str) -> Option<Arc<dyn Provider>>;
     fn all_supported_models(&self) -> Vec<(String, String)>;
     fn provider_for_model(&self, model: &str) -> Option<Arc<dyn Provider>>;

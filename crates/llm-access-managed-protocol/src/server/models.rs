@@ -35,7 +35,7 @@ pub(super) fn resolve_model_route(
     managed: Option<&crate::provider::ManagedRequestContext>,
     session_id: &str,
 ) -> Result<ModelRoute, ModelRouteError> {
-    let Some(model) = model else {
+    let Some(model) = model.or_else(|| registry.default_model()) else {
         return Err(ModelRouteError {
             response: Box::new(json_error(
                 StatusCode::BAD_REQUEST,
@@ -112,10 +112,7 @@ pub(super) async fn handler_models(
                 Some(state.registry.catalog_model(&surface, provider.name()))
             })
             .collect();
-        return Json(json!({
-            "object": "list",
-            "data": data,
-        }));
+        return model_list(state.registry.as_ref(), data);
     }
 
     let mut seen = std::collections::BTreeSet::new();
@@ -145,8 +142,51 @@ pub(super) async fn handler_models(
         }
     }
 
-    Json(json!({
-        "object": "list",
-        "data": data,
-    }))
+    model_list(state.registry.as_ref(), data)
+}
+
+fn model_list(registry: &dyn ProviderRegistry, mut data: Vec<Value>) -> Json<Value> {
+    let default = registry.default_model().filter(|id| {
+        if let Some(index) = data.iter().position(|entry| entry["id"] == *id) {
+            data[..=index].rotate_right(1);
+            true
+        } else {
+            false
+        }
+    });
+    let mut response = json!({"object": "list", "data": data});
+    if let Some(default) = default {
+        response["default_model"] = json!(default);
+    }
+    Json(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoDefault;
+    impl ProviderRegistry for NoDefault {
+        fn provider(&self, _: &str) -> Option<Arc<dyn Provider>> {
+            None
+        }
+        fn all_supported_models(&self) -> Vec<(String, String)> {
+            vec![]
+        }
+        fn provider_for_model(&self, _: &str) -> Option<Arc<dyn Provider>> {
+            None
+        }
+    }
+
+    #[test]
+    fn registries_without_a_default_still_require_an_explicit_model() {
+        let error = resolve_model_route(&NoDefault, None, None, "")
+            .err()
+            .unwrap();
+        assert_eq!(error.response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error.monitor_message, "Missing model");
+        let entries = vec![json!({"id":"b"}), json!({"id":"a"})];
+        let catalog = model_list(&NoDefault, entries.clone()).0;
+        assert_eq!(catalog, json!({"object":"list", "data":entries}));
+    }
 }

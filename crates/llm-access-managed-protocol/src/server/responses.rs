@@ -54,6 +54,23 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         Err(response) => return *response,
     };
     let value = prepared_json.value;
+    if !value.is_object() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "request body must be a JSON object",
+        );
+    }
+    if value
+        .get("model")
+        .is_some_and(|model| !model.is_null() && !model.is_string())
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "model must be a string",
+        );
+    }
     let converted = crate::openai::responses_to_messages(&value);
     let resolved_session = resolve_responses_session_id(&headers, &value, converted.as_ref().ok());
     // Read effort independently of tool lowering: namespace/custom requests

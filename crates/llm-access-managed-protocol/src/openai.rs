@@ -132,10 +132,13 @@ fn convert_tools(tools: &Value) -> anyhow::Result<Value> {
             .and_then(Value::as_str)
             .unwrap_or("function");
         match kind {
-            "web_search" | "web_search_preview" => out.push(json!({
-                "type": "web_search_20250305",
-                "name": "web_search"
-            })),
+            "web_search" | "web_search_preview" => {
+                let mut search = json!({"type":"web_search_20250305","name":"web_search"});
+                if let Some(domains) = tool.pointer("/filters/allowed_domains") { search["allowed_domains"] = domains.clone(); }
+                if let Some(location) = tool.get("user_location") { search["user_location"] = location.clone(); }
+                if let Some(limit) = tool.get("max_uses") { search["max_uses"] = limit.clone(); }
+                out.push(search);
+            },
             "web_fetch" => out.push(json!({
                 "type": "web_fetch_20250910",
                 "name": "web_fetch"

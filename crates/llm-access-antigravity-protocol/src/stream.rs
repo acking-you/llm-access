@@ -48,6 +48,7 @@ struct State<S> {
     has_tools: bool,
     stop_reason: &'static str,
     usage: UsageTracker,
+    grounding: super::Output,
 }
 impl<S> State<S> {
     fn new(upstream: S, model: &str, usage: UsageTracker) -> Self {
@@ -63,6 +64,7 @@ impl<S> State<S> {
             has_tools: false,
             stop_reason: "end_turn",
             usage,
+            grounding: super::Output::default(),
         }
     }
     fn close(&mut self, out: &mut Vec<u8>) {
@@ -159,7 +161,16 @@ impl<S> State<S> {
         }
         // Grounding metadata may arrive after text. Keep citations on the same
         // text block so both Messages and Responses consumers see them.
-        let parsed = super::extract_output(value.to_string().as_bytes());
+        let mut parsed = super::extract_output(value.to_string().as_bytes());
+        for query in parsed.queries {
+            if !self.grounding.queries.contains(&query) {
+                self.grounding.queries.push(query);
+            }
+        }
+        parsed
+            .citations
+            .retain(|citation| !self.grounding.citations.contains(citation));
+        self.grounding.citations.extend(parsed.citations.clone());
         if !parsed.citations.is_empty() {
             let index = if let Some((index, false)) = self.open {
                 index
@@ -211,13 +222,25 @@ where
                     self.done = true;
                     let mut out = Vec::new();
                     self.close(&mut out);
+                    for block in super::search::grounding_blocks(&self.grounding) {
+                        let delta = (block["type"] == "server_tool_use").then(|| json!({"type":"input_json_delta","partial_json":block["input"].to_string()}));
+                        let mut block = block;
+                        if delta.is_some() {
+                            block["input"] = json!({});
+                        }
+                        self.block(&mut out, block, delta);
+                    }
                     let reason = if self.has_tools && self.stop_reason != "max_tokens" {
                         "tool_use"
                     } else {
                         self.stop_reason
                     };
                     let (input, output, read, write) = self.usage.snapshot().messages_counts();
-                    out.extend(event("message_delta",json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"input_tokens":input,"output_tokens":output,"cache_read_input_tokens":read,"cache_creation_input_tokens":write}})));
+                    let mut usage = json!({"input_tokens":input,"output_tokens":output,"cache_read_input_tokens":read,"cache_creation_input_tokens":write});
+                    if !self.grounding.queries.is_empty() {
+                        usage["server_tool_use"] = json!({"web_search_requests":1});
+                    }
+                    out.extend(event("message_delta",json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":usage})));
                     out.extend(event("message_stop", json!({"type":"message_stop"})));
                     return Some(Bytes::from(out));
                 },
