@@ -13,7 +13,7 @@ use llm_access_core::{
         AdminKeyStore, AdminModerationStore, ProviderRouteStore, UsageRollupBatchSink,
     },
 };
-use llm_access_cursor_protocol::monitor::MonitorHandle;
+use llm_access_cursor_protocol::{monitor::MonitorHandle, registry::Registry};
 use llm_access_store::postgres::PostgresControlRepository;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
@@ -25,12 +25,44 @@ use crate::{
     journal_bridge,
 };
 
+/// Provider set owned by one data-plane process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewayProfile {
+    /// Cursor, Grok, and Grok Bot transports.
+    Cursor,
+    /// Google Antigravity transport only.
+    Antigravity,
+}
+
+impl GatewayProfile {
+    fn allowed_upstreams(self) -> &'static [llm_access_core::store::CursorUpstream] {
+        match self {
+            Self::Cursor => &[
+                llm_access_core::store::CursorUpstream::Cursor,
+                llm_access_core::store::CursorUpstream::Grok,
+                llm_access_core::store::CursorUpstream::GrokBot,
+            ],
+            Self::Antigravity => &[llm_access_core::store::CursorUpstream::Antigravity],
+        }
+    }
+}
+
 /// Start the shared managed data plane with the selected OAuth administration
 /// namespace.
 pub async fn serve(
     config: ServeConfig,
     oauth_plane: llm_access::oauth::OAuthAdminPlane,
 ) -> anyhow::Result<()> {
+    serve_with_profile(config, oauth_plane, GatewayProfile::Cursor).await
+}
+
+/// Start a data plane scoped to one provider family.
+pub async fn serve_with_profile(
+    config: ServeConfig,
+    oauth_plane: llm_access::oauth::OAuthAdminPlane,
+    profile: GatewayProfile,
+) -> anyhow::Result<()> {
+    let allowed_upstreams = profile.allowed_upstreams();
     std::fs::create_dir_all(&config.state_root)
         .with_context(|| format!("create Cursor state root `{}`", config.state_root.display()))?;
     let journal_dir = config.journal_dir();
@@ -97,10 +129,11 @@ pub async fn serve(
 
     let (monitor, completions) = MonitorHandle::with_completion_channel();
 
-    let dispatch = CursorDispatchCache::initialize(CursorDispatchSource::new(
+    let dispatch = CursorDispatchCache::initialize(CursorDispatchSource::new_for_upstreams(
         repository.clone() as Arc<dyn AdminKeyStore>,
         repository.clone() as Arc<dyn ProviderRouteStore>,
         repository.clone() as Arc<dyn AdminCursorAccountStore>,
+        allowed_upstreams,
     ))
     .await
     .context("load initial local Cursor dispatch snapshot")?;
@@ -124,7 +157,12 @@ pub async fn serve(
     );
     let admin = admin.with_grok_reset_store(repository.clone());
     let grok_resets = admin.grok_reset_service();
-    tokio::spawn(run_grok_auto_reset_loop(Arc::clone(&account_store), Arc::clone(&grok_resets)));
+    if profile == GatewayProfile::Cursor {
+        tokio::spawn(run_grok_auto_reset_loop(
+            Arc::clone(&account_store),
+            Arc::clone(&grok_resets),
+        ));
+    }
     let credential_refresher = admin.credential_refresher();
     tokio::spawn(run_account_snapshot_refresh_loop(
         grok_resets,
@@ -132,6 +170,7 @@ pub async fn serve(
         Arc::clone(&credential_refresher),
         Arc::clone(&dispatch),
         refresh_interval,
+        allowed_upstreams,
     ));
     let global_request_limiter = llm_access::global_request_limiter::GlobalRequestLimiter::connect(
         request_cache,
@@ -161,8 +200,17 @@ pub async fn serve(
     let oauth = llm_access::oauth::router(Arc::clone(&repository), oauth_plane);
     axum::serve(
         listener,
-        crate::http::router_with_admin(state, oauth)
-            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        crate::http::router_with_registry(
+            state,
+            oauth,
+            Arc::new(match profile {
+                GatewayProfile::Cursor => Registry::new(),
+                GatewayProfile::Antigravity => Registry::antigravity_only(),
+            }),
+            profile == GatewayProfile::Cursor,
+            profile == GatewayProfile::Antigravity,
+        )
+        .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await
@@ -217,13 +265,15 @@ async fn run_account_snapshot_refresh_loop(
     credential_refresher: Arc<llm_access::cursor_credential_refresh::CursorCredentialRefresher>,
     dispatch: Arc<CursorDispatchCache>,
     interval: Duration,
+    allowed_upstreams: &'static [llm_access_core::store::CursorUpstream],
 ) {
     loop {
         tokio::time::sleep(interval).await;
-        let report = match llm_access::cursor_snapshot_refresh::refresh_active_accounts(
+        let report = match llm_access::cursor_snapshot_refresh::refresh_active_accounts_for(
             accounts.as_ref(),
             credential_refresher.as_ref(),
             Some(grok_resets.as_ref()),
+            allowed_upstreams,
         )
         .await
         {

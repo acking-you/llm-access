@@ -7,13 +7,13 @@
 
 use std::{fmt, time::Duration};
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use llm_access_core::store::{
     AdminCursorAccountCredential, AdminCursorModelBilledUsage, AdminCursorUpstreamIdentity,
     AdminCursorUpstreamModel, AdminCursorUpstreamPlan, AdminCursorUpstreamSnapshot,
     AdminCursorUpstreamUsage, CursorUpstream,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const CURSOR_CONNECT_USER_AGENT: &str = "connect-es/1.6.1";
 const ANTIGRAVITY_USER_AGENT: &str = "antigravity/1.0";
@@ -428,7 +428,19 @@ async fn fetch_antigravity_project(
                             value_string(tier, "name").or_else(|| value_string(tier, "id"))
                         })
                     });
-                warnings.extend(antigravity_ineligible_tier_warnings(&value));
+                // Google may return the unavailable free Antigravity tier next
+                // to an eligible paid Google AI tier. Once a paid tier is
+                // selected, that unrelated capability warning must not mark
+                // the account as unavailable.
+                if !value
+                    .get("paidTier")
+                    .and_then(|tier| {
+                        value_string(tier, "name").or_else(|| value_string(tier, "id"))
+                    })
+                    .is_some()
+                {
+                    warnings.extend(antigravity_ineligible_tier_warnings(&value));
+                }
                 if project.is_none() && tier.is_none() && warnings.is_empty() {
                     warnings.push(
                         "Antigravity project response did not include a project or tier"
@@ -961,7 +973,7 @@ mod tests {
 
 #[cfg(test)]
 mod grok_bot_snapshot_tests {
-    use axum::{http::HeaderMap, routing::post, Json, Router};
+    use axum::{Json, Router, http::HeaderMap, routing::post};
 
     use super::*;
 

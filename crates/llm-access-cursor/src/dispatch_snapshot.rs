@@ -64,6 +64,7 @@ pub struct CursorDispatchSource {
     keys: Arc<dyn AdminKeyStore>,
     routes: Arc<dyn ProviderRouteStore>,
     accounts: Arc<dyn AdminCursorAccountStore>,
+    allowed_upstreams: Arc<[CursorUpstream]>,
 }
 
 impl CursorDispatchSource {
@@ -77,6 +78,27 @@ impl CursorDispatchSource {
             keys,
             routes,
             accounts,
+            allowed_upstreams: Arc::from([
+                CursorUpstream::Cursor,
+                CursorUpstream::Grok,
+                CursorUpstream::GrokBot,
+                CursorUpstream::Antigravity,
+            ]),
+        }
+    }
+
+    /// Assemble a source scoped to one binary's provider set.
+    pub fn new_for_upstreams(
+        keys: Arc<dyn AdminKeyStore>,
+        routes: Arc<dyn ProviderRouteStore>,
+        accounts: Arc<dyn AdminCursorAccountStore>,
+        allowed_upstreams: &[CursorUpstream],
+    ) -> Self {
+        Self {
+            keys,
+            routes,
+            accounts,
+            allowed_upstreams: allowed_upstreams.to_vec().into(),
         }
     }
 
@@ -92,7 +114,13 @@ impl CursorDispatchSource {
         {
             let key_hash = admin_key.key_hash.clone();
             let key = authenticated_key(admin_key);
-            let routes = self.routes.resolve_cursor_route_candidates(&key).await?;
+            let routes = self
+                .routes
+                .resolve_cursor_route_candidates(&key)
+                .await?
+                .into_iter()
+                .filter(|route| self.allowed_upstreams.contains(&route.upstream_provider))
+                .collect::<Vec<_>>();
             let entry = Arc::new(DispatchEntry {
                 key: key.clone(),
                 routes: routes.into(),
@@ -106,7 +134,10 @@ impl CursorDispatchSource {
             .list_admin_cursor_accounts()
             .await?
             .into_iter()
-            .filter(|account| account.status == "active")
+            .filter(|account| {
+                account.status == "active"
+                    && self.allowed_upstreams.contains(&account.upstream_provider)
+            })
         {
             let provider = match account.upstream_provider {
                 CursorUpstream::Cursor => "cursor",

@@ -65,14 +65,31 @@ pub fn router(state: AppState) -> Router {
 /// Mount additional shared administration routes with synchronous dispatch
 /// refresh.
 pub fn router_with_admin(state: AppState, additional_admin: Router) -> Router {
-    let admin = llm_access::cursor_admin_router(state.admin.clone())
-        .merge(llm_access::antigravity_admin_router(state.admin.clone()))
+    router_with_registry(state, additional_admin, Arc::new(Registry::new()), true, true)
+}
+
+/// Build a data-plane router with an explicit provider registry and admin
+/// surface. Standalone binaries use this to avoid mounting unrelated
+/// providers and account-management routes.
+pub fn router_with_registry(
+    state: AppState,
+    additional_admin: Router,
+    registry: Arc<Registry>,
+    include_cursor_admin: bool,
+    include_antigravity_admin: bool,
+) -> Router {
+    let mut admin = Router::new();
+    if include_cursor_admin {
+        admin = admin.merge(llm_access::cursor_admin_router(state.admin.clone()));
+    }
+    if include_antigravity_admin {
+        admin = admin.merge(llm_access::antigravity_admin_router(state.admin.clone()));
+    }
+    let admin = admin
         .merge(additional_admin)
         .layer(from_fn_with_state(state.clone(), refresh_after_admin_mutation));
-    let protocol = llm_access_cursor_protocol::server::app_with_monitor(
-        Arc::new(Registry::new()),
-        Some(state.monitor.clone()),
-    );
+    let protocol =
+        llm_access_cursor_protocol::server::app_with_monitor(registry, Some(state.monitor.clone()));
     protocol
         .layer(from_fn_with_state(state, shared_policy_gate))
         .merge(admin)

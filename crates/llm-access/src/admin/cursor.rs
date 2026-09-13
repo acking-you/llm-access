@@ -375,6 +375,11 @@ async fn list_accounts(
     if uri.path().starts_with("/admin/antigravity-gateway/") {
         accounts
             .retain(|account| account.upstream_provider == core_store::CursorUpstream::Antigravity);
+    } else if uri.path().starts_with("/admin/cursor-gateway/") {
+        // The storage table is shared with Antigravity, but the Cursor
+        // inventory must never expose or select Antigravity accounts.
+        accounts
+            .retain(|account| account.upstream_provider != core_store::CursorUpstream::Antigravity);
     }
     let summary = summarize_accounts(&accounts);
     if let Some(search) = query

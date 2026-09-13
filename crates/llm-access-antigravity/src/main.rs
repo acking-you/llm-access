@@ -28,7 +28,12 @@ async fn run() -> anyhow::Result<()> {
             if !explicit_bind {
                 config.bind = "127.0.0.1:19095".parse().expect("valid Antigravity bind");
             }
-            service::serve(config, llm_access::oauth::OAuthAdminPlane::Antigravity).await
+            service::serve_with_profile(
+                config,
+                llm_access::oauth::OAuthAdminPlane::Antigravity,
+                service::GatewayProfile::Antigravity,
+            )
+            .await
         },
     }
 }

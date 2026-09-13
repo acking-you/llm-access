@@ -112,12 +112,27 @@ pub async fn refresh_active_accounts(
     credential_refresher: &CursorCredentialRefresher,
     grok_resets: Option<&crate::grok_reset_credit::GrokResetService>,
 ) -> anyhow::Result<CursorSnapshotRefreshReport> {
+    refresh_active_accounts_for(store, credential_refresher, grok_resets, &[
+        llm_access_core::store::CursorUpstream::Cursor,
+        llm_access_core::store::CursorUpstream::Grok,
+        llm_access_core::store::CursorUpstream::GrokBot,
+        llm_access_core::store::CursorUpstream::Antigravity,
+    ])
+    .await
+}
+
+/// Refresh only the provider accounts owned by one data-plane binary.
+pub async fn refresh_active_accounts_for(
+    store: &dyn AdminCursorAccountStore,
+    credential_refresher: &CursorCredentialRefresher,
+    grok_resets: Option<&crate::grok_reset_credit::GrokResetService>,
+    allowed_upstreams: &[llm_access_core::store::CursorUpstream],
+) -> anyhow::Result<CursorSnapshotRefreshReport> {
     let accounts = store.list_admin_cursor_accounts().await?;
     let mut report = CursorSnapshotRefreshReport::default();
-    for account in accounts
-        .into_iter()
-        .filter(|account| account.status == "active")
-    {
+    for account in accounts.into_iter().filter(|account| {
+        account.status == "active" && allowed_upstreams.contains(&account.upstream_provider)
+    }) {
         report.attempted = report.attempted.saturating_add(1);
         let refreshed = if let Some(resets) = grok_resets
             .filter(|_| account.upstream_provider == llm_access_core::store::CursorUpstream::Grok)
@@ -174,7 +189,7 @@ mod tests {
 
     use llm_access_core::store::EmptyAdminCursorAccountStore;
 
-    use super::{refresh_active_accounts, CursorSnapshotRefreshReport};
+    use super::{CursorSnapshotRefreshReport, refresh_active_accounts};
     use crate::cursor_credential_refresh::CursorCredentialRefresher;
 
     #[tokio::test]
