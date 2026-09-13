@@ -91,6 +91,27 @@ impl Registry {
         }
     }
 
+    /// Build the minimal registry used by the standalone Antigravity binary.
+    /// Keeping Cursor, Grok, and Grok Bot handlers out of that process avoids
+    /// cross-provider model resolution and unnecessary runtime state.
+    pub fn antigravity_only() -> Self {
+        let mut models = BTreeMap::new();
+        models.insert(
+            "antigravity".into(),
+            ANTIGRAVITY_MODELS
+                .iter()
+                .map(|model| (*model).to_string())
+                .collect(),
+        );
+        let mut handlers = BTreeMap::new();
+        handlers.insert(
+            "antigravity".into(),
+            Arc::new(crate::providers::antigravity::AntigravityProvider::new())
+                as Arc<dyn Provider>,
+        );
+        Self { models, handlers }
+    }
+
     /// Return registered provider names.
     pub fn list_provider_names(&self) -> Vec<String> {
         self.handlers.keys().cloned().collect()
