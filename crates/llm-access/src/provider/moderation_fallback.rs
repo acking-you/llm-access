@@ -1,6 +1,8 @@
 //! Protocol-preserving fallback after an explicit structured moderation
 //! rejection.
 
+mod chain;
+
 use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
 
 use async_stream::stream;
@@ -21,7 +23,7 @@ use llm_access_codex::{
 };
 use llm_access_core::{
     provider::{ProtocolFamily, ProviderType},
-    store::{AdminRuntimeConfig, AuthenticatedKey, ControlStore},
+    store::{AdminRuntimeConfig, AuthenticatedKey, ControlStore, ModerationFallbackTarget},
     usage::{
         ModerationFallbackTrace, UsageEvent, MODERATION_FALLBACK_CURSOR_USAGE_HEADER,
         MODERATION_FALLBACK_HOP_HEADER, MODERATION_FALLBACK_INVOCATION_HEADER,
@@ -45,13 +47,14 @@ use super::{
     LimitPermit, ProviderUsageMetadata,
 };
 
-const FALLBACK_ACCOUNT_LABEL: &str = "moderation-fallback/cursor";
 const MAX_FALLBACK_RESPONSE_BYTES: usize = super::MAX_PROVIDER_PROXY_BODY_BYTES;
 const MAX_FALLBACK_USAGE_DETAIL_BYTES: usize = 8 * 1024 * 1024;
 const FALLBACK_HEADERS_TIMEOUT: Duration = Duration::from_secs(30);
+const FALLBACK_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 static FALLBACK_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
     reqwest::Client::builder()
+        .read_timeout(FALLBACK_BODY_IDLE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .pool_idle_timeout(std::time::Duration::from_secs(600))
         .pool_max_idle_per_host(4)
@@ -60,6 +63,7 @@ static FALLBACK_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLo
         .expect("moderation fallback client should build")
 });
 
+#[derive(Clone)]
 pub(super) struct ModerationFallbackInput {
     pub key: AuthenticatedKey,
     pub provider_type: ProviderType,
@@ -71,7 +75,7 @@ pub(super) struct ModerationFallbackInput {
     pub body: Bytes,
     pub response_adapter: ModerationFallbackResponseAdapter,
     pub config: ModerationFallbackConfig,
-    pub permit: LimitPermit,
+    pub permit: Arc<LimitPermit>,
     pub usage_meta: ProviderUsageMetadata,
     pub control_store: Arc<dyn ControlStore>,
     pub review_id: String,
@@ -83,6 +87,8 @@ pub(super) struct ModerationFallbackConfig {
     base_url: String,
     api_key: String,
     model: String,
+    provider_type: String,
+    additional_targets: Vec<ModerationFallbackTarget>,
 }
 
 impl From<&AdminRuntimeConfig> for ModerationFallbackConfig {
@@ -91,10 +97,13 @@ impl From<&AdminRuntimeConfig> for ModerationFallbackConfig {
             base_url: config.moderation_fallback_base_url.clone(),
             api_key: config.moderation_fallback_api_key.clone(),
             model: config.moderation_fallback_model.clone(),
+            provider_type: "cursor".into(),
+            additional_targets: config.moderation_fallback_additional_targets.clone(),
         }
     }
 }
 
+#[derive(Clone)]
 pub(super) enum ModerationFallbackResponseAdapter {
     Passthrough,
     ResponsesToChat { tool_name_restore_map: BTreeMap<String, String> },
@@ -129,8 +138,42 @@ fn new_moderation_fallback_trace(input: &ModerationFallbackInput) -> ModerationF
     }
 }
 
-pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackInput) -> Response {
-    let trace = new_moderation_fallback_trace(&input);
+pub(super) async fn dispatch_moderation_fallback(input: ModerationFallbackInput) -> Response {
+    chain::dispatch(input).await
+}
+
+fn invalid_completed_response(body: &[u8]) -> bool {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(value)) => {
+            value.get("error").is_some_and(|error| !error.is_null())
+                || value
+                    .get("type")
+                    .is_some_and(|kind| kind == "error" || kind == "response.failed")
+                || value.get("status").is_some_and(|status| status == "failed")
+        },
+        _ => true,
+    }
+}
+
+fn fallback_account_label(meta: &ProviderUsageMetadata) -> String {
+    let provider = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| {
+            value
+                .pointer("/moderation_fallback/target_provider")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "cursor".to_string());
+    format!("moderation-fallback/{provider}")
+}
+
+async fn dispatch_fallback_attempt(
+    mut input: ModerationFallbackInput,
+    trace: ModerationFallbackTrace,
+) -> Response {
     let protocol_family = resolved_protocol_family(input.provider_type, &input.endpoint);
     let api_key = input.config.api_key.trim();
     if api_key.is_empty() {
@@ -187,6 +230,7 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
         input.review_diagnostics.as_deref(),
         &upstream_url,
         &target_model,
+        &input.config.provider_type,
         &trace,
     );
 
@@ -247,7 +291,7 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
     };
     input.usage_meta.mark_upstream_headers();
 
-    let status = response.status();
+    let mut status = response.status();
     let response_headers = response.headers().clone();
     if response_headers
         .get("x-llm-access-context-incomplete")
@@ -288,6 +332,9 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
             .await;
         },
     };
+    if status.is_success() && invalid_completed_response(&response_body) {
+        status = StatusCode::BAD_GATEWAY;
+    }
     let usage = NormalizedFallbackUsage::from_body(protocol_family, &response_body);
     let downstream_body = if status.is_success() {
         match adapt_completed_response(&response_body, &input.response_adapter) {
@@ -576,7 +623,7 @@ struct ModerationFallbackStreamGuard {
     internal_failure: bool,
     terminal_observed: bool,
     record_committed: bool,
-    _permit: LimitPermit,
+    _permit: Arc<LimitPermit>,
 }
 
 impl ModerationFallbackStreamGuard {
@@ -728,6 +775,7 @@ async fn fallback_preflight_failure(
         input.review_diagnostics.as_deref(),
         &input.config.base_url,
         input.config.model.trim(),
+        &input.config.provider_type,
         trace,
     );
     record_fallback_usage(
@@ -749,6 +797,7 @@ fn merge_fallback_diagnostics(
     review_diagnostics: Option<&str>,
     upstream_url: &str,
     target_model: &str,
+    target_provider: &str,
     trace: &ModerationFallbackTrace,
 ) {
     if let Some(diagnostics) = review_diagnostics {
@@ -764,6 +813,7 @@ fn merge_fallback_diagnostics(
                 "review_id": review_id,
                 "target_origin": redact_url_to_origin(upstream_url),
                 "target_model": target_model,
+                "target_provider": target_provider,
                 "trace": trace,
             }
         })
@@ -902,7 +952,10 @@ async fn read_limited_body(response: reqwest::Response) -> Result<Bytes, String>
     }
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = tokio::time::timeout(FALLBACK_BODY_IDLE_TIMEOUT, stream.next())
+        .await
+        .map_err(|_| "moderation fallback response body timed out".to_string())?
+    {
         let chunk =
             chunk.map_err(|error| format!("moderation fallback response failed: {error}"))?;
         if body.len().saturating_add(chunk.len()) > MAX_FALLBACK_RESPONSE_BYTES {
@@ -1066,7 +1119,7 @@ fn build_fallback_usage_event(record: ModerationFallbackUsageRecord<'_>) -> Usag
         protocol_family: resolved_protocol_family(record.provider_type, record.endpoint),
         key_id: record.key.key_id.clone(),
         key_name: record.key.key_name.clone(),
-        account_name: Some(FALLBACK_ACCOUNT_LABEL.to_string()),
+        account_name: Some(fallback_account_label(record.meta)),
         account_group_id_at_event: None,
         route_strategy_at_event: None,
         request_method: record.meta.request_method.clone(),
@@ -1308,8 +1361,8 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct RecordingStore {
-        events: Mutex<Vec<UsageEvent>>,
+    pub(super) struct RecordingStore {
+        pub(super) events: Mutex<Vec<UsageEvent>>,
     }
 
     #[async_trait]
@@ -1406,7 +1459,7 @@ mod tests {
             .expect("response")
     }
 
-    fn test_key() -> AuthenticatedKey {
+    pub(super) fn test_key() -> AuthenticatedKey {
         AuthenticatedKey {
             key_id: "kiro-key".to_string(),
             key_name: "Kiro key".to_string(),
@@ -1488,8 +1541,10 @@ mod tests {
                 base_url: "http://127.0.0.1:19090".into(),
                 api_key: "test".into(),
                 model: "grok-4.6".into(),
+                provider_type: "cursor".into(),
+                additional_targets: Vec::new(),
             },
-            permit,
+            permit: Arc::new(permit),
             usage_meta: ProviderUsageMetadata::synthetic_request("POST", "/v1/messages"),
             control_store: store.clone(),
             review_id: "review-drop".into(),
@@ -1634,7 +1689,7 @@ mod tests {
             body: original_body.clone(),
             response_adapter: ModerationFallbackResponseAdapter::Passthrough,
             config: ModerationFallbackConfig::from(&runtime_config),
-            permit,
+            permit: Arc::new(permit),
             usage_meta,
             control_store: store.clone(),
             review_id: "review-1".to_string(),
@@ -1820,7 +1875,7 @@ mod tests {
                 tool_name_restore_map: BTreeMap::new(),
             },
             config: ModerationFallbackConfig::from(&runtime_config),
-            permit,
+            permit: Arc::new(permit),
             usage_meta,
             control_store: store.clone(),
             review_id: "review-chat".to_string(),

@@ -11,6 +11,9 @@ export interface ModerationFallback {
   sourceKeyId: string;
   sourceProvider: string;
   transport: string;
+  attempt: number;
+  targetCount: number;
+  previousAttempts: { model: string; provider: string; status: string; error: string; sourceEventId: string; providerEventId: string }[];
 }
 
 function object(value: unknown): JsonObject {
@@ -35,6 +38,7 @@ export function moderationFallback(row: JsonObject): ModerationFallback | null {
   const role = kind === "moderation_fallback" ? "source" : "provider";
   const fallback = object(diagnostics.moderation_fallback);
   const trace = role === "source" ? object(fallback.trace) : fallback;
+  const chain = object(diagnostics.moderation_fallback_chain);
   const targetModel = string(fallback.target_model) || string(row.mapped_model)
     || (role === "provider" ? string(row.model) : "");
   return {
@@ -49,5 +53,11 @@ export function moderationFallback(row: JsonObject): ModerationFallback | null {
     sourceProvider: string(trace.source_provider),
     // The outer account name identifies the gateway hop, not a credential type.
     transport: role === "provider" ? string(diagnostics.transport) : "",
+    attempt: typeof chain.attempt === "number" ? chain.attempt : 1,
+    targetCount: typeof chain.target_count === "number" ? chain.target_count : 1,
+    previousAttempts: Array.isArray(chain.previous_attempts) ? chain.previous_attempts.map(item => {
+      const attempt = object(item);
+      return { model: string(attempt.model), provider: string(attempt.provider_type), status: String(attempt.status_code ?? ""), error: string(attempt.error), sourceEventId: string(attempt.source_usage_event_id), providerEventId: string(attempt.provider_usage_event_id) };
+    }) : [],
   };
 }

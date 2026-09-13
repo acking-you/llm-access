@@ -521,7 +521,7 @@ pub async fn dispatch_codex_proxy(
         let (ordinary, dynamic) = match screening {
             Ok(decisions) => decisions,
             Err(err) => {
-                return codex_surface_error_response(&gateway_path, err.status, &err.message)
+                return codex_surface_error_response(&gateway_path, err.status, &err.message);
             },
         };
         match apply_codex_content_reviews(
@@ -962,7 +962,7 @@ pub async fn dispatch_codex_proxy(
         let (prepared, updated_usage_meta, result) = match account_preparation {
             Ok(result) => result,
             Err(err) => {
-                return codex_surface_error_response(&gateway_path, err.status, &err.message)
+                return codex_surface_error_response(&gateway_path, err.status, &err.message);
             },
         };
         usage_meta = updated_usage_meta;
@@ -1803,7 +1803,7 @@ async fn dispatch_codex_review_fallback(input: CodexReviewFallbackInput<'_>) -> 
         body: fallback_body,
         response_adapter,
         config: fallback_config,
-        permit,
+        permit: Arc::new(permit),
         usage_meta,
         control_store: Arc::clone(&deps.control_store),
         review_id: review_id.to_string(),

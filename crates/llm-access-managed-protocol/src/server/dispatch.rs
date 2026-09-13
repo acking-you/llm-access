@@ -16,7 +16,7 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use llm_access_support::sse::{SseDecoder, SseEvent};
 use parking_lot::Mutex;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -325,25 +325,33 @@ async fn inspect_error(response: Response) -> (Response, u16, String) {
     }
 }
 
-enum Decision {
+/// Whether a speculative SSE event can still be discarded for a provider
+/// switch.
+pub enum SsePreludeDecision {
     Prelude,
     Commit,
     Failure(u16, String),
 }
 
-fn classify(event: &SseEvent, policy: crate::error_policy::ErrorPolicy) -> Decision {
+/// Classify an event before any response text or tool call has been forwarded.
+pub fn classify_sse_prelude(
+    event: &SseEvent,
+    policy: crate::error_policy::ErrorPolicy,
+) -> SsePreludeDecision {
     if event.data.trim().is_empty() {
-        return Decision::Prelude;
+        return SsePreludeDecision::Prelude;
     }
     let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
-        return Decision::Commit;
+        return SsePreludeDecision::Commit;
     };
     let kind = value
         .get("type")
         .and_then(Value::as_str)
         .or(event.event.as_deref())
         .unwrap_or("");
-    if matches!(kind, "error" | "response.failed") {
+    if matches!(kind, "error" | "response.failed")
+        || value.get("error").is_some_and(|error| !error.is_null())
+    {
         let error = value
             .pointer("/response/error")
             .or_else(|| value.get("error"))
@@ -367,7 +375,27 @@ fn classify(event: &SseEvent, policy: crate::error_policy::ErrorPolicy) -> Decis
             "api_error" | "server_error" => 502,
             _ => 409, // Unknown failure semantics must not create a new Run.
         };
-        return Decision::Failure(policy.classify(status, message), message.to_string());
+        return SsePreludeDecision::Failure(policy.classify(status, message), message.to_string());
+    }
+    // Chat Completions can carry an initial role/reasoning-only delta before
+    // the first text or function call, including when adapted from Responses.
+    if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+        return if choices.iter().all(|choice| {
+            let delta = &choice["delta"];
+            delta.is_object()
+                && choice.get("finish_reason").is_none_or(Value::is_null)
+                && delta
+                    .get("content")
+                    .is_none_or(|content| content.is_null() || content.as_str() == Some(""))
+                && delta.get("tool_calls").is_none_or(|calls| {
+                    calls.is_null() || calls.as_array().is_some_and(Vec::is_empty)
+                })
+                && delta.get("function_call").is_none_or(Value::is_null)
+        }) {
+            SsePreludeDecision::Prelude
+        } else {
+            SsePreludeDecision::Commit
+        };
     }
     let prelude = match kind {
         // Reached only while deciding a speculative prelude: any earlier
@@ -402,7 +430,11 @@ fn classify(event: &SseEvent, policy: crate::error_policy::ErrorPolicy) -> Decis
         },
         _ => kind.starts_with("response.reasoning"),
     };
-    if prelude { Decision::Prelude } else { Decision::Commit }
+    if prelude {
+        SsePreludeDecision::Prelude
+    } else {
+        SsePreludeDecision::Commit
+    }
 }
 
 async fn pump(
@@ -456,7 +488,8 @@ async fn pump(
         if committed {
             if let Ok(events) = decoder.push(&chunk) {
                 for event in events {
-                    if let Decision::Failure(status, message) = classify(&event, state.error_policy)
+                    if let SsePreludeDecision::Failure(status, message) =
+                        classify_sse_prelude(&event, state.error_policy)
                         && let Some(monitor) = &state.context.monitor
                     {
                         monitor.provider_attempt_failed(
@@ -477,12 +510,12 @@ async fn pump(
         match decoder.push(&chunk) {
             Ok(events) => {
                 for event in events {
-                    match classify(&event, state.error_policy) {
-                        Decision::Prelude => {},
-                        Decision::Commit => {
+                    match classify_sse_prelude(&event, state.error_policy) {
+                        SsePreludeDecision::Prelude => {},
+                        SsePreludeDecision::Commit => {
                             committed = true;
                         },
-                        Decision::Failure(status, message) => {
+                        SsePreludeDecision::Failure(status, message) => {
                             failure = Some((status, message));
                             break;
                         },

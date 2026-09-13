@@ -92,3 +92,16 @@ test("subsequent sticky requests reuse the review ID with distinct invocation an
   assert.equal(second.providerEventId, "provider-2");
   assert.equal(second.invocationId, "invocation-2");
 });
+
+test("Antigravity fallback retains preceding failed attempts and their usage links", () => {
+  const row = { ...source, mapped_model: "claude-sonnet-4-6", routing_diagnostics_json: {
+    special_request_type: "moderation_fallback",
+    moderation_fallback: { trace, target_model: "claude-sonnet-4-6", target_provider: "antigravity" },
+    moderation_fallback_chain: { attempt: 3, target_count: 3, previous_attempts: [{ model: "grok-4.6", provider_type: "cursor", status_code: 429, error: "quota exhausted", source_usage_event_id: "first-source", provider_usage_event_id: "first-provider" }] },
+  } };
+  const result = moderationFallback(row);
+  assert.equal(result.attempt, 3); assert.equal(result.targetCount, 3);
+  assert.equal(result.previousAttempts[0].sourceEventId, "first-source");
+  assert.equal(result.previousAttempts[0].status, "429");
+  assert.equal(result.targetModel, "claude-sonnet-4-6");
+});

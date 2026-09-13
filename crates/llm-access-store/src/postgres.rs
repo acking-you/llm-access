@@ -1784,6 +1784,13 @@ mod tests {
         // Seed that row before exercising an upgrade of existing configuration.
         let mut config = config;
         config.global_request_rpm_limit = 317;
+        let fallback_targets = vec![super::core_store::ModerationFallbackTarget {
+            provider_type: "antigravity".into(),
+            base_url: "http://127.0.0.1:19095".into(),
+            api_key: "test-fallback-secret".into(),
+            model: "gemini-3.8-flash-tiered".into(),
+        }];
+        config.moderation_fallback_additional_targets = fallback_targets.clone();
         repo.update_admin_runtime_config(config)
             .await
             .expect("persist test configuration");
@@ -1793,6 +1800,17 @@ mod tests {
                 .expect("reload config")
                 .global_request_rpm_limit,
             317,
+        );
+        let reconnected = super::PostgresControlRepository::connect(&database_url, None)
+            .await
+            .expect("reconnect config repository");
+        assert_eq!(
+            reconnected
+                .get_admin_runtime_config()
+                .await
+                .expect("reload runtime fallback configuration")
+                .moderation_fallback_additional_targets,
+            fallback_targets
         );
         let migration = llm_access_migrations::postgres_migrations()
             .iter()

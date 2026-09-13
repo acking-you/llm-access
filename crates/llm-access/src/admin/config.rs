@@ -9,15 +9,19 @@ struct RuntimeConfigResponse {
     #[serde(flatten)]
     config: AdminRuntimeConfig,
     moderation_fallback_api_key: String,
+    moderation_fallback_additional_targets: Vec<llm_access_core::store::ModerationFallbackTarget>,
 }
 
 fn runtime_config_response(config: AdminRuntimeConfig) -> Response {
     let moderation_fallback_api_key = config.moderation_fallback_api_key.clone();
+    let moderation_fallback_additional_targets =
+        config.moderation_fallback_additional_targets.clone();
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(RuntimeConfigResponse {
             config,
             moderation_fallback_api_key,
+            moderation_fallback_additional_targets,
         }),
     )
         .into_response()
@@ -559,6 +563,27 @@ pub(crate) fn apply_runtime_config_update(
     if moderation_fallback_model.is_empty() || moderation_fallback_model.len() > 128 {
         return Err(bad_request("moderation_fallback_model must contain 1 to 128 bytes"));
     }
+    let mut moderation_fallback_additional_targets = request
+        .moderation_fallback_additional_targets
+        .unwrap_or(current.moderation_fallback_additional_targets);
+    if moderation_fallback_additional_targets.len() > 8 {
+        return Err(bad_request("moderation fallback supports at most 8 additional targets"));
+    }
+    for target in &mut moderation_fallback_additional_targets {
+        target.provider_type = target.provider_type.trim().to_string();
+        if !matches!(target.provider_type.as_str(), "cursor" | "antigravity") {
+            return Err(bad_request("fallback target provider_type must be cursor or antigravity"));
+        }
+        target.base_url = normalize_moderation_fallback_base_url(&target.base_url)?;
+        target.model = target.model.trim().to_string();
+        if target.model.is_empty() || target.model.len() > 128 {
+            return Err(bad_request("fallback target model must contain 1 to 128 bytes"));
+        }
+        target.api_key = target.api_key.trim().to_string();
+        if target.api_key.is_empty() || target.api_key.len() > 4096 {
+            return Err(bad_request("fallback target API key must contain 1 to 4096 bytes"));
+        }
+    }
     let kiro_thinking_guard_keywords = request
         .kiro_thinking_guard_keywords
         .unwrap_or(current.kiro_thinking_guard_keywords);
@@ -670,6 +695,7 @@ pub(crate) fn apply_runtime_config_update(
         moderation_fallback_api_key_configured: !moderation_fallback_api_key.is_empty(),
         moderation_fallback_api_key,
         moderation_fallback_model,
+        moderation_fallback_additional_targets,
         kiro_thinking_guard_keywords,
         kiro_thinking_guard_timeout_ms,
         kiro_thinking_guard_identity_response_zh,
@@ -764,17 +790,28 @@ pub(crate) fn normalize_usage_query_base_url(value: &str) -> Result<String, Admi
 mod runtime_response_tests {
     use super::*;
 
+    fn additional_target() -> llm_access_core::store::ModerationFallbackTarget {
+        llm_access_core::store::ModerationFallbackTarget {
+            provider_type: "antigravity".into(),
+            base_url: "http://127.0.0.1:19095".into(),
+            model: "gemini-3.8-flash-tiered".into(),
+            api_key: "additional-secret".into(),
+        }
+    }
+
     #[tokio::test]
     async fn admin_runtime_response_returns_current_secret_and_disables_caching() {
         for secret in ["runtime-test-secret", ""] {
             let config = AdminRuntimeConfig {
                 moderation_fallback_api_key: secret.to_string(),
                 moderation_fallback_api_key_configured: !secret.is_empty(),
+                moderation_fallback_additional_targets: vec![additional_target()],
                 ..Default::default()
             };
             // Ordinary serialization remains redacted outside this admin response.
             let ordinary = serde_json::to_value(&config).expect("serialize shared config");
             assert!(ordinary.get("moderation_fallback_api_key").is_none());
+            assert!(!ordinary.to_string().contains("additional-secret"));
             let response = runtime_config_response(config);
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
             let body = to_bytes(response.into_body(), 1024 * 1024)
@@ -784,9 +821,67 @@ mod runtime_response_tests {
                 serde_json::from_slice(&body).expect("decode admin response");
             assert_eq!(value["moderation_fallback_api_key"], secret);
             assert_eq!(value["moderation_fallback_api_key_configured"], !secret.is_empty());
+            assert_eq!(
+                value["moderation_fallback_additional_targets"][0]["api_key"],
+                "additional-secret"
+            );
             assert!(value.get("codex_client_version").is_some());
             assert!(value.get("config").is_none());
         }
+    }
+
+    #[test]
+    fn fallback_chain_is_validated_and_preserved_by_sparse_updates() {
+        let targets = vec![additional_target(), llm_access_core::store::ModerationFallbackTarget {
+            model: "claude-sonnet-4-6".into(),
+            ..additional_target()
+        }];
+        let config =
+            apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
+                moderation_fallback_additional_targets: Some(targets.clone()),
+                ..Default::default()
+            })
+            .expect("valid runtime fallback configuration");
+        let config = apply_runtime_config_update(config, UpdateAdminRuntimeConfig {
+            codex_client_version: Some("0.154.0".into()),
+            ..Default::default()
+        })
+        .expect("valid runtime fallback configuration");
+        assert_eq!(config.moderation_fallback_additional_targets, targets);
+        for target in [
+            llm_access_core::store::ModerationFallbackTarget {
+                base_url: "http://host/v1".into(),
+                ..additional_target()
+            },
+            llm_access_core::store::ModerationFallbackTarget {
+                base_url: "http://user:pass@host".into(),
+                ..additional_target()
+            },
+            llm_access_core::store::ModerationFallbackTarget {
+                api_key: "".into(),
+                ..additional_target()
+            },
+            llm_access_core::store::ModerationFallbackTarget {
+                model: "".into(),
+                ..additional_target()
+            },
+            llm_access_core::store::ModerationFallbackTarget {
+                provider_type: "codex".into(),
+                ..additional_target()
+            },
+        ] {
+            assert!(apply_runtime_config_update(config.clone(), UpdateAdminRuntimeConfig {
+                moderation_fallback_additional_targets: Some(vec![target]),
+                ..Default::default()
+            })
+            .is_err());
+        }
+        let cleared = apply_runtime_config_update(config, UpdateAdminRuntimeConfig {
+            moderation_fallback_additional_targets: Some(Vec::new()),
+            ..Default::default()
+        })
+        .expect("valid runtime fallback configuration");
+        assert!(cleared.moderation_fallback_additional_targets.is_empty());
     }
 
     #[test]

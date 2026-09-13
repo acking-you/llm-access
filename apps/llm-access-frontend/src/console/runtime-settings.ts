@@ -76,6 +76,7 @@ const LABELS: Record<string, string> = {
   moderation_fallback_base_url: "Fallback 服务地址",
   moderation_fallback_model: "Fallback 模型",
   moderation_fallback_api_key: "Fallback API Key",
+  moderation_fallback_additional_targets: "后续回退目标（按顺序执行）",
   usage_event_flush_batch_size: "用量写入批量（条）",
   usage_event_flush_interval_seconds: "用量写入间隔（秒）",
   usage_event_flush_max_buffer_bytes: "用量缓冲上限（bytes）",
@@ -108,6 +109,7 @@ const DETAILS: Record<string, Omit<FieldMetadata, "label">> = {
   moderation_fallback_base_url: { description: "从 API 服务端访问的 Cursor-compatible origin，仅填写协议、主机与端口。" },
   moderation_fallback_model: { description: "审核明确拒绝后使用的目标模型；需要被 Fallback 服务支持。" },
   moderation_fallback_api_key: { description: "目标 Cursor API 服务的密钥，默认显示当前值；留空保存会清除。" },
+  moderation_fallback_additional_targets: { description: "首个 Fallback 失败后依次尝试这些服务和模型。支持错误、额度不足及输出前的流式失败；全部失败时返回错误。已经输出正文或工具调用后不再切换。" },
   codex_usage_pre_subtraction_enabled: { description: "只调整符合条件请求的客户端 usage 展示，不改变上游提示词和内部真实用量。" },
   codex_usage_pre_subtraction_tokens: { description: "默认 3560；Usage 日志与账号成本仍使用上游原始 token。", min: 0, max: 1000000 },
   codex_fallback_affinity_enabled: { description: "没有会话 ID 时，通过请求体前缀保持账号绑定。" },
@@ -168,6 +170,19 @@ export function fieldError(key: string, value: JsonValue, original: JsonValue | 
     const phrases = Object.values(keywordLists(value)).flat();
     if (phrases.length < 1 || phrases.length > 512) return "关键词总数必须在 1–512 条之间。";
     if (phrases.some(phrase => [...phrase].length < 2 || [...phrase].length > 128)) return "每条关键词必须包含 2–128 个字符。";
+  }
+  if (key === "moderation_fallback_additional_targets") {
+    if (!Array.isArray(value) || value.length > 8) return "最多配置 8 个后续回退目标。";
+    for (const item of value) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return "回退目标必须是对象。";
+      if (!["cursor", "antigravity"].includes(String(item.provider_type))) return "请选择 Cursor / Grok 或 Antigravity。";
+      if (typeof item.model !== "string" || !item.model.trim() || new TextEncoder().encode(item.model.trim()).length > 128) return "模型 ID 必须包含 1–128 bytes。";
+      if (typeof item.api_key !== "string" || !item.api_key.trim() || new TextEncoder().encode(item.api_key.trim()).length > 4096) return "每个回退目标都需要有效的 API Key。";
+      try {
+        const url = new URL(String(item.base_url));
+        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.pathname !== "/" || url.search || url.hash) return "服务地址仅填写 HTTP(S) 协议、主机与端口。";
+      } catch { return "请输入有效的服务地址。"; }
+    }
   }
   return null;
 }

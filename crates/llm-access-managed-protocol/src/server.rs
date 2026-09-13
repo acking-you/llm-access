@@ -4,12 +4,12 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
     body::Body,
     extract::State,
     http::{Request, StatusCode},
     response::Response,
     routing::{get, post},
+    Json, Router,
 };
 use serde_json::json;
 
@@ -71,6 +71,7 @@ async fn healthz() -> Json<serde_json::Value> {
 
 
 mod dispatch;
+pub use dispatch::{classify_sse_prelude, SsePreludeDecision};
 mod http;
 pub mod models;
 pub mod responses;
@@ -79,8 +80,8 @@ pub mod telemetry;
 mod tool_recovery;
 
 use http::{
-    RequestContextParts, claude_code_headers_from, header_text, read_json_request, redacted_query,
-    request_context,
+    claude_code_headers_from, header_text, read_json_request, redacted_query, request_context,
+    RequestContextParts,
 };
 use models::{handler_models, resolve_model_route};
 use responses::handler_responses;
@@ -89,8 +90,8 @@ use session::{
 };
 pub use session::{responses_session_id_from_body, session_id_from_headers};
 use telemetry::{
-    FailedResponseLogContext, RequestMonitorGuard, finish_failed_request, finish_provider_response,
-    provider_selected, start_request_monitor,
+    finish_failed_request, finish_provider_response, provider_selected, start_request_monitor,
+    FailedResponseLogContext, RequestMonitorGuard,
 };
 
 async fn handler_messages(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {

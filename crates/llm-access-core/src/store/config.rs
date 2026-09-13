@@ -194,6 +194,10 @@ pub struct AdminRuntimeConfig {
     /// Model sent to the moderation fallback service.
     #[serde(default = "default_moderation_fallback_model")]
     pub moderation_fallback_model: String,
+    /// Ordered targets attempted after the primary moderation fallback fails.
+    /// Contains credentials; only authenticated admin serialization exposes it.
+    #[serde(default, skip_serializing)]
+    pub moderation_fallback_additional_targets: Vec<ModerationFallbackTarget>,
     /// Classified phrases which trigger Kiro thinking-guard review.
     #[serde(default = "default_kiro_thinking_guard_keywords")]
     pub kiro_thinking_guard_keywords: BTreeMap<String, Vec<String>>,
@@ -311,6 +315,7 @@ impl Default for AdminRuntimeConfig {
             moderation_fallback_api_key: String::new(),
             moderation_fallback_api_key_configured: false,
             moderation_fallback_model: default_moderation_fallback_model(),
+            moderation_fallback_additional_targets: Vec::new(),
             kiro_thinking_guard_keywords: default_kiro_thinking_guard_keywords(),
             kiro_thinking_guard_timeout_ms: default_kiro_thinking_guard_timeout_ms(),
             kiro_thinking_guard_identity_response_zh:
@@ -526,6 +531,9 @@ pub struct UpdateAdminRuntimeConfig {
     /// Model sent to the moderation fallback service.
     #[serde(default)]
     pub moderation_fallback_model: Option<String>,
+    /// Replace the ordered targets after the primary moderation fallback.
+    #[serde(default)]
+    pub moderation_fallback_additional_targets: Option<Vec<ModerationFallbackTarget>>,
     /// Classified phrases which trigger Kiro thinking-guard review.
     #[serde(default)]
     pub kiro_thinking_guard_keywords: Option<BTreeMap<String, Vec<String>>>,
@@ -547,6 +555,31 @@ pub struct UpdateAdminRuntimeConfig {
     /// In-process dispatch replica budget in bytes.
     #[serde(default)]
     pub dispatch_cache_max_bytes: Option<u64>,
+}
+
+/// One authenticated managed-provider target in the moderation fallback chain.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModerationFallbackTarget {
+    /// Managed gateway identity, currently `cursor` or `antigravity`.
+    pub provider_type: String,
+    /// HTTP(S) origin reachable from the API service.
+    pub base_url: String,
+    /// API key used only for this target.
+    pub api_key: String,
+    /// Exact model requested at this target.
+    pub model: String,
+}
+
+impl std::fmt::Debug for ModerationFallbackTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModerationFallbackTarget")
+            .field("provider_type", &self.provider_type)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .field("model", &self.model)
+            .finish()
+    }
 }
 
 /// Default Kiro thinking-guard review timeout.
@@ -986,6 +1019,12 @@ mod tests {
         let config = super::AdminRuntimeConfig {
             moderation_fallback_api_key: "cursor-secret".to_string(),
             moderation_fallback_api_key_configured: true,
+            moderation_fallback_additional_targets: vec![super::ModerationFallbackTarget {
+                provider_type: "antigravity".into(),
+                base_url: "http://127.0.0.1:19095".into(),
+                api_key: "additional-secret".into(),
+                model: "gemini-3.8-flash-tiered".into(),
+            }],
             ..Default::default()
         };
 
@@ -993,6 +1032,10 @@ mod tests {
         assert_eq!(value["moderation_fallback_api_key_configured"], true);
         assert!(value.get("moderation_fallback_api_key").is_none());
         assert!(!value.to_string().contains("cursor-secret"));
+        assert!(!value.to_string().contains("additional-secret"));
+        assert!(value
+            .get("moderation_fallback_additional_targets")
+            .is_none());
     }
 
     #[test]

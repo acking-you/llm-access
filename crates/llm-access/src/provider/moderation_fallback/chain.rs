@@ -1,0 +1,695 @@
+//! Ordered model failover for an explicitly blocked, fallback-enabled request.
+//! Every attempt retains its own usage pair and shares the invocation identity.
+
+use llm_access_managed_protocol::{
+    error_policy::ErrorPolicy,
+    server::{classify_sse_prelude, SsePreludeDecision},
+};
+
+use super::*;
+
+const MAX_PRELUDE_BYTES: usize = 1024 * 1024;
+const HEARTBEAT: Duration = Duration::from_secs(10);
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+struct Chain {
+    input: ModerationFallbackInput,
+    targets: Vec<ModerationFallbackTarget>,
+    invocation_id: String,
+    next_index: usize,
+    trace: Option<ModerationFallbackTrace>,
+    failures: Vec<Value>,
+}
+
+impl Chain {
+    fn new(input: ModerationFallbackInput) -> Self {
+        let mut targets = vec![ModerationFallbackTarget {
+            provider_type: input.config.provider_type.clone(),
+            base_url: input.config.base_url.clone(),
+            api_key: input.config.api_key.clone(),
+            model: input.config.model.clone(),
+        }];
+        targets.extend(input.config.additional_targets.clone());
+        Self {
+            input,
+            targets,
+            invocation_id: uuid::Uuid::new_v4().to_string(),
+            next_index: 0,
+            trace: None,
+            failures: Vec::new(),
+        }
+    }
+
+    fn has_next(&self) -> bool {
+        self.next_index < self.targets.len()
+    }
+
+    async fn next(&mut self) -> Response {
+        let target = &self.targets[self.next_index];
+        let mut input = self.input.clone();
+        input.config = ModerationFallbackConfig {
+            base_url: target.base_url.clone(),
+            api_key: target.api_key.clone(),
+            model: target.model.clone(),
+            provider_type: target.provider_type.clone(),
+            additional_targets: Vec::new(),
+        };
+        let mut trace = new_moderation_fallback_trace(&input);
+        trace.invocation_id.clone_from(&self.invocation_id);
+        self.next_index += 1;
+        merge_routing_diagnostics_json(
+            &mut input.usage_meta,
+            &json!({
+                "moderation_fallback_chain": {
+                    "attempt": self.next_index,
+                    "target_count": self.targets.len(),
+                    "previous_attempts": self.failures,
+                }
+            })
+            .to_string(),
+        );
+        self.trace = Some(trace.clone());
+        dispatch_fallback_attempt(input, trace).await
+    }
+
+    fn failed(&mut self, status: u16, message: String) {
+        let target = &self.targets[self.next_index - 1];
+        let trace = self.trace.as_ref().expect("attempt has trace");
+        self.failures.push(json!({
+            "attempt": self.next_index,
+            "provider_type": target.provider_type,
+            "model": target.model,
+            "status_code": status,
+            "error": message.chars().take(2048).collect::<String>(),
+            "source_usage_event_id": trace.source_usage_event_id,
+            "provider_usage_event_id": trace.cursor_usage_event_id,
+        }));
+    }
+}
+
+pub(super) async fn dispatch(input: ModerationFallbackInput) -> Response {
+    let mut chain = Chain::new(input);
+    loop {
+        let response = chain.next().await;
+        if response.status().is_success() {
+            return if is_event_stream(response.headers()) {
+                streaming_chain(response, chain)
+            } else {
+                response
+            };
+        }
+        if !chain.has_next() {
+            return response;
+        }
+        let (status, message) = rejection(response).await;
+        chain.failed(status, message);
+    }
+}
+
+async fn rejection(response: Response) -> (u16, String) {
+    let status = response.status().as_u16();
+    let body = tokio::time::timeout(
+        STREAM_IDLE_TIMEOUT,
+        axum::body::to_bytes(response.into_body(), MAX_FALLBACK_RESPONSE_BYTES),
+    )
+    .await;
+    let message = match body {
+        Ok(Ok(body)) => serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .pointer("/error/message")
+                    .or_else(|| value.get("message"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned()),
+        Ok(Err(error)) => format!("fallback error body failed: {error}"),
+        Err(_) => "fallback error body timed out".to_string(),
+    };
+    (status, message)
+}
+
+fn terminal_error(input: &ModerationFallbackInput, status: u16, message: &str) -> Bytes {
+    let protocol = resolved_protocol_family(input.provider_type, &input.endpoint);
+    let error_type = match status {
+        400 => "invalid_request_error",
+        401 => "authentication_error",
+        403 => "permission_error",
+        429 => "rate_limit_error",
+        503 => "overloaded_error",
+        _ => "api_error",
+    };
+    let value = match protocol {
+        ProtocolFamily::Anthropic => {
+            json!({"type":"error","error":{"type":error_type,"message":message}})
+        },
+        ProtocolFamily::OpenAi => {
+            json!({"type":"error","error":{"type":error_type,"message":message},"message":message,"code":error_type})
+        },
+    };
+    Bytes::from(format!("event: error\ndata: {value}\n\n"))
+}
+
+fn streaming_chain(response: Response, mut chain: Chain) -> Response {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = stream! {
+        let mut response = response;
+        'attempt: loop {
+            let mut chunks = response.into_body().into_data_stream();
+            let mut decoder = SseDecoder::new(MAX_PRELUDE_BYTES);
+            let mut prelude = Vec::new();
+            let mut committed = false;
+            let mut failure = None;
+            let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
+            loop {
+                let item = tokio::select! {
+                    item = chunks.next() => item,
+                    _ = heartbeat.tick(), if !committed => {
+                        yield Ok::<Bytes, io::Error>(Bytes::from_static(b": keepalive\n\n"));
+                        continue;
+                    },
+                };
+                let chunk = match item {
+                    Some(Ok(chunk)) => chunk,
+                    Some(Err(error)) => { failure = Some((502, error.to_string())); break; },
+                    None => break,
+                };
+                if committed { yield Ok(chunk); continue; }
+                // Once the bounded speculative buffer is full, commit it as the
+                // existing managed transport dispatcher does. Never mix models.
+                if prelude.len().saturating_add(chunk.len()) > MAX_PRELUDE_BYTES {
+                    committed = true;
+                } else {
+                    match decoder.push(&chunk) {
+                        Ok(events) => for event in events {
+                            match classify_sse_prelude(&event, ErrorPolicy::default()) {
+                                SsePreludeDecision::Prelude => {},
+                                SsePreludeDecision::Commit => { committed = true; break; },
+                                SsePreludeDecision::Failure(status, message) => {
+                                    failure = Some((status, message)); break;
+                                },
+                            }
+                        },
+                        Err(_) => committed = true,
+                    }
+                }
+                if failure.is_some() { break; }
+                prelude.extend_from_slice(&chunk);
+                if committed {
+                    yield Ok(Bytes::from(std::mem::take(&mut prelude)));
+                }
+            }
+            // Dropping the owned upstream stream also finalizes that attempt's
+            // usage guard. An observed error remains an error, not a disconnect.
+            drop(chunks);
+            if committed {
+                if let Some((status, message)) = failure {
+                    yield Ok(terminal_error(&chain.input, status, &message));
+                }
+                return;
+            }
+            let (status, message) = failure.unwrap_or((502, "moderation fallback stream ended before output".to_string()));
+            chain.failed(status, message.clone());
+            while chain.has_next() {
+                let mut next = Box::pin(chain.next());
+                response = loop {
+                    tokio::select! {
+                        response = &mut next => break response,
+                        _ = heartbeat.tick() => {
+                            yield Ok(Bytes::from_static(b": keepalive\n\n"));
+                        }
+                    }
+                };
+                drop(next);
+                if response.status().is_success() && is_event_stream(response.headers()) {
+                    continue 'attempt;
+                }
+                let (status, message) = rejection(response).await;
+                let status = if (200..300).contains(&status) { 502 } else { status };
+                chain.failed(status, message.clone());
+                if !chain.has_next() {
+                    yield Ok(terminal_error(&chain.input, status, &message));
+                    return;
+                }
+            }
+            yield Ok(terminal_error(&chain.input, status, &message));
+            return;
+        }
+    };
+    build_downstream_response(status, &headers, Body::from_stream(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use axum::{extract::State, routing::post, Router};
+
+    use super::{
+        super::tests::{test_key, RecordingStore},
+        *,
+    };
+
+    const MODELS: [&str; 3] = ["grok-4.6", "gemini-3.8-flash-tiered", "claude-sonnet-4-6"];
+
+    #[derive(Clone)]
+    enum Reply {
+        Http(u16),
+        JsonError,
+        BrokenBody,
+        Success,
+        EarlyError,
+        LateError,
+        EmptyStream,
+    }
+
+    #[derive(Clone)]
+    struct Upstream {
+        replies: Vec<Reply>,
+        seen: Arc<Mutex<Vec<(HeaderMap, Value)>>>,
+        responses: bool,
+        streaming: bool,
+    }
+
+    fn event(kind: &str, value: Value) -> String {
+        format!("event: {kind}\ndata: {value}\n\n")
+    }
+
+    async fn handler(State(state): State<Upstream>, headers: HeaderMap, body: Bytes) -> Response {
+        let body: Value = serde_json::from_slice(&body).expect("valid fallback chain fixture");
+        let index = MODELS
+            .iter()
+            .position(|m| body["model"] == *m)
+            .expect("valid fallback chain fixture");
+        state
+            .seen
+            .lock()
+            .expect("lock recorded fallback attempts")
+            .push((headers, body));
+        let reply = &state.replies[index];
+        if let Reply::Http(status) = reply {
+            return Response::builder().status(*status).header("content-type", "application/json")
+                .header("retry-after", "19")
+                .body(Body::from(json!({"error":{"type":"rate_limit_error","message":format!("{} exhausted", MODELS[index])}}).to_string())).expect("valid fallback chain fixture");
+        }
+        if matches!(reply, Reply::JsonError) {
+            return Response::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"status":"failed","error":{"message":"logical failure"}}).to_string(),
+                ))
+                .expect("valid fallback chain fixture");
+        }
+        if matches!(reply, Reply::BrokenBody) {
+            let broken = futures_util::stream::once(async {
+                Err::<Bytes, io::Error>(io::Error::other("test body disconnected"))
+            });
+            return Response::builder()
+                .header("content-type", "application/json")
+                .body(Body::from_stream(broken))
+                .expect("valid fallback chain fixture");
+        }
+        if !state.streaming {
+            let value = if state.responses {
+                json!({"id":"final","object":"response","status":"completed","model":MODELS[index],"output":[],"usage":{"input_tokens":11,"output_tokens":5}})
+            } else {
+                json!({"id":"final","type":"message","role":"assistant","model":MODELS[index],"content":[{"type":"text","text":"final answer"}],"stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":5}})
+            };
+            return Response::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(value.to_string()))
+                .expect("valid fallback chain fixture");
+        }
+        let mut frames = if state.responses {
+            event(
+                "response.created",
+                json!({"type":"response.created","response":{"id":format!("attempt-{index}"),"output":[]}}),
+            )
+        } else {
+            event(
+                "message_start",
+                json!({"type":"message_start","message":{"id":format!("attempt-{index}"),"content":[],"usage":{"input_tokens":11}}}),
+            )
+        };
+        if matches!(reply, Reply::Success | Reply::LateError) {
+            frames += &if state.responses {
+                event(
+                    "response.output_text.delta",
+                    json!({"type":"response.output_text.delta","delta":"final answer"}),
+                )
+            } else {
+                event(
+                    "content_block_delta",
+                    json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"final answer"}}),
+                )
+            };
+        }
+        if matches!(reply, Reply::EarlyError | Reply::LateError) {
+            frames += &if state.responses {
+                event(
+                    "response.failed",
+                    json!({"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"stream quota exhausted"},"usage":{"input_tokens":11,"output_tokens":2}}}),
+                )
+            } else {
+                event(
+                    "error",
+                    json!({"type":"error","error":{"type":"rate_limit_error","message":"stream quota exhausted"}}),
+                )
+            };
+        } else if matches!(reply, Reply::Success) {
+            frames += &if state.responses {
+                event(
+                    "response.completed",
+                    json!({"type":"response.completed","response":{"id":"final","model":MODELS[index],"output":[],"usage":{"input_tokens":11,"output_tokens":5}}}),
+                )
+            } else {
+                event("message_delta", json!({"type":"message_delta","usage":{"output_tokens":5}}))
+                    + &event("message_stop", json!({"type":"message_stop"}))
+            };
+        }
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from(frames))
+            .expect("valid fallback chain fixture")
+    }
+
+    async fn exercise(
+        replies: Vec<Reply>,
+        responses: bool,
+        streaming: bool,
+    ) -> (StatusCode, HeaderMap, String, Vec<Value>, Vec<UsageEvent>) {
+        exercise_mode(replies, responses, streaming, true).await
+    }
+
+    async fn exercise_mode(
+        replies: Vec<Reply>,
+        responses: bool,
+        streaming: bool,
+        consume: bool,
+    ) -> (StatusCode, HeaderMap, String, Vec<Value>, Vec<UsageEvent>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("valid fallback chain fixture");
+        let url =
+            format!("http://{}", listener.local_addr().expect("valid fallback chain fixture"));
+        let state = Upstream {
+            replies,
+            seen: seen.clone(),
+            responses,
+            streaming,
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/responses", post(handler))
+                    .route("/v1/messages", post(handler))
+                    .with_state(state),
+            )
+            .await
+            .expect("valid fallback chain fixture");
+        });
+        let store = Arc::new(RecordingStore::default());
+        let limiter = Arc::new(crate::provider::RequestLimiter::default());
+        let permit = limiter
+            .try_acquire("chain".into(), None, None)
+            .expect("valid fallback chain fixture");
+        let endpoint = if responses { "/v1/responses" } else { "/v1/messages" };
+        let body = Bytes::from(json!({"model":"original","stream":streaming,"input":"hello","messages":[{"role":"user","content":"hello"}]}).to_string());
+        let config = AdminRuntimeConfig {
+            moderation_fallback_base_url: url.clone(),
+            moderation_fallback_api_key: "first-secret".into(),
+            moderation_fallback_additional_targets: MODELS[1..]
+                .iter()
+                .map(|model| ModerationFallbackTarget {
+                    provider_type: "antigravity".into(),
+                    base_url: url.clone(),
+                    api_key: "antigravity-secret".into(),
+                    model: (*model).into(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let response = dispatch(ModerationFallbackInput {
+            key: test_key(),
+            provider_type: if responses { ProviderType::Codex } else { ProviderType::Kiro },
+            endpoint: endpoint.into(),
+            query: None,
+            original_model: Some("original".into()),
+            request_headers: HeaderMap::new(),
+            client_body: body.clone(),
+            body: body.clone(),
+            response_adapter: ModerationFallbackResponseAdapter::Passthrough,
+            config: ModerationFallbackConfig::from(&config),
+            permit: Arc::new(permit),
+            usage_meta: ProviderUsageMetadata::synthetic_request("POST", endpoint)
+                .with_request_body(&body, 1),
+            control_store: store.clone(),
+            review_id: "blocked-review".into(),
+            review_diagnostics: None,
+        })
+        .await;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = if consume {
+            axum::body::to_bytes(response.into_body(), MAX_FALLBACK_RESPONSE_BYTES)
+                .await
+                .expect("valid fallback chain fixture")
+        } else {
+            drop(response);
+            Bytes::new()
+        };
+        let requests = seen
+            .lock()
+            .expect("lock recorded fallback attempts")
+            .clone();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while store
+                .events
+                .lock()
+                .expect("lock recorded fallback attempts")
+                .len()
+                < requests.len()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("valid fallback chain fixture");
+        let events = store
+            .events
+            .lock()
+            .expect("lock recorded fallback attempts")
+            .clone();
+        let mut invocation = None;
+        let mut ids = std::collections::HashSet::new();
+        for (index, (headers, _)) in requests.iter().enumerate() {
+            let secret =
+                if index == 0 { "Bearer first-secret" } else { "Bearer antigravity-secret" };
+            assert_eq!(headers[header::AUTHORIZATION], secret);
+            let current = headers[MODERATION_FALLBACK_INVOCATION_HEADER]
+                .to_str()
+                .expect("valid fallback chain fixture");
+            if let Some(expected) = invocation {
+                assert_eq!(current, expected);
+            } else {
+                invocation = Some(current);
+            }
+            let source = headers[MODERATION_FALLBACK_SOURCE_USAGE_HEADER]
+                .to_str()
+                .expect("valid fallback chain fixture");
+            assert!(ids.insert(source));
+            assert!(events.iter().any(|e| e.event_id == source));
+        }
+        server.abort();
+        (
+            status,
+            headers,
+            String::from_utf8(bytes.to_vec()).expect("valid fallback chain fixture"),
+            requests.into_iter().map(|(_, body)| body).collect(),
+            events,
+        )
+    }
+
+    #[tokio::test]
+    async fn http_quota_and_provider_errors_visit_targets_in_order() {
+        for responses in [false, true] {
+            for successful in 0..3 {
+                let replies = (0..3)
+                    .map(
+                        |index| if index == successful { Reply::Success } else { Reply::Http(429) },
+                    )
+                    .collect();
+                let (status, _, _, seen, events) = exercise(replies, responses, false).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(
+                    seen.iter()
+                        .map(|body| body["model"]
+                            .as_str()
+                            .expect("valid fallback chain fixture"))
+                        .collect::<Vec<_>>(),
+                    MODELS[..=successful]
+                );
+                let success = events
+                    .iter()
+                    .find(|e| e.status_code == 200)
+                    .expect("valid fallback chain fixture");
+                assert_eq!(success.mapped_model.as_deref(), Some(MODELS[successful]));
+                assert_eq!(
+                    success.account_name.as_deref(),
+                    Some(if successful == 0 {
+                        "moderation-fallback/cursor"
+                    } else {
+                        "moderation-fallback/antigravity"
+                    })
+                );
+                assert_eq!(success.input_uncached_tokens, 11);
+                assert_eq!(success.output_tokens, 5);
+                assert!(events
+                    .iter()
+                    .filter(|e| e.status_code != 200)
+                    .all(|e| e.billable_tokens == 0));
+                let diag: Value = serde_json::from_str(
+                    success
+                        .routing_diagnostics_json
+                        .as_ref()
+                        .expect("valid fallback chain fixture"),
+                )
+                .expect("valid fallback chain fixture");
+                assert_eq!(diag["moderation_fallback_chain"]["attempt"], successful + 1);
+                assert_eq!(
+                    diag["moderation_fallback_chain"]["previous_attempts"]
+                        .as_array()
+                        .expect("valid fallback chain fixture")
+                        .len(),
+                    successful
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn all_failed_exposes_last_error_and_retry_after() {
+        for responses in [false, true] {
+            let (status, headers, body, seen, events) = exercise(
+                vec![Reply::Http(503), Reply::Http(429), Reply::Http(402)],
+                responses,
+                false,
+            )
+            .await;
+            assert_eq!(status.as_u16(), 402);
+            assert_eq!(headers["retry-after"], "19");
+            assert!(body.contains("claude-sonnet-4-6 exhausted"));
+            assert_eq!(seen.len(), 3);
+            assert_eq!(events.len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn logical_json_failure_also_advances_the_chain() {
+        let (_, _, _, seen, events) =
+            exercise(vec![Reply::JsonError, Reply::Success, Reply::Success], true, false).await;
+        assert_eq!(seen.len(), 2);
+        assert!(events.iter().any(|e| e.status_code == 502));
+    }
+
+    #[tokio::test]
+    async fn transport_failure_continues_and_client_disconnect_does_not() {
+        let (_, _, _, seen, events) =
+            exercise(vec![Reply::BrokenBody, Reply::Success, Reply::Success], true, false).await;
+        assert_eq!(seen.len(), 2);
+        assert!(events.iter().any(|e| e.status_code == 502));
+        let (_, _, _, seen, events) = exercise_mode(
+            vec![Reply::EarlyError, Reply::Success, Reply::Success],
+            true,
+            true,
+            false,
+        )
+        .await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status_code, 499);
+    }
+
+    #[tokio::test]
+    async fn early_stream_failure_discards_prelude_and_survives_next_http_failure() {
+        for responses in [false, true] {
+            let (_, _, body, seen, events) = exercise(
+                vec![Reply::EarlyError, Reply::Http(429), Reply::Success],
+                responses,
+                true,
+            )
+            .await;
+            assert_eq!(seen.len(), 3);
+            assert!(body.contains("final answer"));
+            assert!(!body.contains("attempt-0"));
+            assert!(!body.contains("quota exhausted"));
+            let failed = events
+                .iter()
+                .find(|e| e.mapped_model.as_deref() == Some(MODELS[0]))
+                .expect("valid fallback chain fixture");
+            assert_eq!(failed.status_code, 502);
+            assert_eq!(failed.stream.downstream_disconnect, Some(false));
+            assert!(failed
+                .response_body
+                .as_deref()
+                .expect("valid fallback chain fixture")
+                .contains("quota exhausted"));
+            assert_eq!(failed.input_uncached_tokens, 11);
+        }
+    }
+
+    #[tokio::test]
+    async fn late_failure_is_exposed_without_mixing_models() {
+        for responses in [false, true] {
+            let (_, _, body, seen, events) =
+                exercise(vec![Reply::LateError, Reply::Success, Reply::Success], responses, true)
+                    .await;
+            assert_eq!(seen.len(), 1);
+            assert_eq!(events.len(), 1);
+            assert!(body.contains("final answer"));
+            assert!(body.contains("quota exhausted"));
+            assert_eq!(events[0].status_code, 502);
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_without_output_or_terminal_event_moves_to_next_model() {
+        for responses in [false, true] {
+            let (_, _, body, seen, _) =
+                exercise(vec![Reply::EmptyStream, Reply::Success, Reply::Success], responses, true)
+                    .await;
+            assert_eq!(seen.len(), 2);
+            assert!(body.contains("final answer"));
+            assert!(!body.contains("attempt-0"));
+        }
+    }
+
+    #[tokio::test]
+    async fn final_error_after_streaming_started_remains_a_protocol_error() {
+        for responses in [false, true] {
+            let (_, _, body, seen, _) = exercise(
+                vec![Reply::EarlyError, Reply::Http(429), Reply::Http(503)],
+                responses,
+                true,
+            )
+            .await;
+            assert_eq!(seen.len(), 3);
+            assert!(body.contains("event: error"));
+            assert!(body.contains("claude-sonnet-4-6 exhausted"));
+            assert!(!body.contains("attempt-0"));
+            let (_, _, body, seen, _) = exercise(
+                vec![Reply::Http(503), Reply::Http(429), Reply::EmptyStream],
+                responses,
+                true,
+            )
+            .await;
+            assert_eq!(seen.len(), 3);
+            assert!(body.contains("event: error"));
+            assert!(body.contains("ended before output"));
+        }
+    }
+}

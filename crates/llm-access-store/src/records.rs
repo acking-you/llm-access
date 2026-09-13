@@ -309,6 +309,9 @@ pub struct RuntimeConfigRecord {
     /// Model sent to the moderation fallback service.
     #[serde(default = "core_store::default_moderation_fallback_model")]
     pub moderation_fallback_model: String,
+    /// Ordered follow-up targets, including their service credentials.
+    #[serde(default)]
+    pub moderation_fallback_additional_targets: Vec<core_store::ModerationFallbackTarget>,
     /// Classified Kiro thinking-guard phrases as JSON.
     #[serde(default = "default_kiro_thinking_guard_keywords_json")]
     pub kiro_thinking_guard_keywords_json: String,
@@ -611,6 +614,7 @@ impl Default for RuntimeConfigRecord {
             moderation_fallback_base_url: core_store::default_moderation_fallback_base_url(),
             moderation_fallback_api_key: String::new(),
             moderation_fallback_model: core_store::default_moderation_fallback_model(),
+            moderation_fallback_additional_targets: Vec::new(),
             kiro_thinking_guard_keywords_json: default_kiro_thinking_guard_keywords_json(),
             kiro_thinking_guard_timeout_ms: default_kiro_thinking_guard_timeout_ms_i64(),
             kiro_thinking_guard_identity_response_zh:
@@ -715,6 +719,9 @@ impl RuntimeConfigRecord {
             moderation_fallback_api_key: self.moderation_fallback_api_key.clone(),
             moderation_fallback_api_key_configured: !self.moderation_fallback_api_key.is_empty(),
             moderation_fallback_model: self.moderation_fallback_model.clone(),
+            moderation_fallback_additional_targets: self
+                .moderation_fallback_additional_targets
+                .clone(),
             kiro_thinking_guard_keywords: serde_json::from_str(
                 &self.kiro_thinking_guard_keywords_json,
             )
@@ -826,6 +833,8 @@ impl RuntimeConfigRecord {
         self.moderation_fallback_base_url = config.moderation_fallback_base_url.clone();
         self.moderation_fallback_api_key = config.moderation_fallback_api_key.clone();
         self.moderation_fallback_model = config.moderation_fallback_model.clone();
+        self.moderation_fallback_additional_targets =
+            config.moderation_fallback_additional_targets.clone();
         self.kiro_thinking_guard_keywords_json =
             serde_json::to_string(&config.kiro_thinking_guard_keywords)
                 .expect("Kiro thinking-guard keywords should serialize");

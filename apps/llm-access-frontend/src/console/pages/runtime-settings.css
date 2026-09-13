@@ -101,3 +101,9 @@
   .runtime-section { animation: none; }
   .runtime-settings *, .runtime-settings *::before { transition: none !important; }
 }
+
+.runtime-fallback-targets { display: grid; gap: 1rem; }
+.runtime-fallback-target { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; border: 1px solid var(--border); border-radius: .5rem; padding: 1rem; }
+.runtime-fallback-target label { display: grid; gap: .35rem; min-width: 0; }
+.runtime-fallback-actions { display: flex; flex-wrap: wrap; gap: .5rem; grid-column: 1 / -1; }
+@media (max-width: 640px) { .runtime-fallback-target { grid-template-columns: 1fr; } }

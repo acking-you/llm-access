@@ -56,14 +56,22 @@ export function UsageFallbackDetail(props: {
         <h3>审核 Fallback 溯源</h3>
         <Pill tone={fallback.role === "source" ? "warning" : "info"}>{fallback.role === "source" ? "原始请求" : "内部调用"}</Pill>
       </div>
-      <p className="console-muted">这两条 Usage 属于同一次调用：源请求记录用户侧计费，内部调用记录上游成本。是否执行成功请结合 HTTP 状态和流结束状态。</p>
+      <p className="console-muted">每次尝试都有源请求与内部调用两条 Usage，分别记录用户侧计费和上游成本；同一回退链共享 Invocation ID。是否执行成功请结合 HTTP 状态和流结束状态。</p>
       <KeyValueGrid items={[
         { label: "目标模型", value: fallback.targetModel || "未记录" },
+        { label: "回退步骤", value: `${fallback.attempt} / ${fallback.targetCount}` },
         { label: "来源 Provider", value: fallback.sourceProvider || "未记录" },
         { label: "来源 Key ID", value: fallback.sourceKeyId || "未记录" },
         { label: "凭证通道", value: fallback.transport || (fallback.role === "source" ? "查看内部调用" : "未记录") },
         { label: "Invocation ID", value: fallback.invocationId || "未记录" },
       ]} />
+      {fallback.previousAttempts.length ? <div className="console-fallback-event-links" aria-label="此前失败的回退尝试">
+        {fallback.previousAttempts.map((attempt, index) => <div key={attempt.sourceEventId || index}>
+          <span>第 {index + 1} 步 · {attempt.provider} · {attempt.model} · 错误状态 {attempt.status}</span>
+          <p>{attempt.error}</p>
+          {attempt.sourceEventId ? <button type="button" onClick={() => props.onOpenEvent(attempt.sourceEventId)}>查看此次用量与错误</button> : null}
+        </div>)}
+      </div> : null}
       <div className="console-fallback-review-id">
         <span>Review ID</span>
         <code>{fallback.reviewId || "未记录"}</code>

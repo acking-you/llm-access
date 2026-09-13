@@ -1,8 +1,8 @@
 use std::{
     collections::HashMap,
     sync::{
-        Mutex,
         atomic::{AtomicUsize, Ordering},
+        Mutex,
     },
 };
 
@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use llm_access_core::{store::ManagedAccountProvider, usage::ModerationFallbackTrace};
 
 use super::*;
-fn classify(event: &SseEvent) -> Decision {
-    super::classify(event, Default::default())
+fn classify(event: &SseEvent) -> SsePreludeDecision {
+    super::classify_sse_prelude(event, Default::default())
 }
 
 use crate::{
@@ -20,7 +20,7 @@ use crate::{
         ClaudeCodeAgentHeaders, ManagedAccountPool, ManagedAccountPoolError, ManagedCredential,
         ManagedRequestContext, ManagedRequestLease, ManagedRequestMetadata, ManagedRouteMetadata,
     },
-    server::telemetry::{RequestMonitorGuard, monitor_response_body},
+    server::telemetry::{monitor_response_body, RequestMonitorGuard},
 };
 
 struct Lease(Arc<AtomicUsize>);
@@ -359,12 +359,10 @@ async fn http_rejections_switch_both_directions_and_preserve_payload_trace_and_l
             assert_eq!(calls[0].body, calls[1].body);
             assert_eq!(calls[0].provider, first);
             assert_eq!(calls[1].provider, second);
-            assert!(
-                calls
-                    .iter()
-                    .all(|call| call.session.as_deref() == Some("same-session")
-                        && call.review.as_deref() == Some("review-id"))
-            );
+            assert!(calls
+                .iter()
+                .all(|call| call.session.as_deref() == Some("same-session")
+                    && call.review.as_deref() == Some("review-id")));
         }
     }
 }
@@ -519,7 +517,7 @@ fn reasoning_lifecycle_stays_speculative_and_specific_error_codes_win() {
                 event: None,
                 data: value.to_string()
             }),
-            Decision::Prelude
+            SsePreludeDecision::Prelude
         ));
     }
     let value = json!({"type":"response.failed","response":{"error":{"type":"server_error","code":"context_length_exceeded","message":"too many tokens"}}});
@@ -528,7 +526,32 @@ fn reasoning_lifecycle_stays_speculative_and_specific_error_codes_win() {
             event: None,
             data: value.to_string()
         }),
-        Decision::Failure(400, _)
+        SsePreludeDecision::Failure(400, _)
+    ));
+}
+
+#[test]
+fn chat_prelude_commits_text_tools_and_completed_messages() {
+    for (choice, speculative) in [
+        (json!({"delta":{"role":"assistant","content":""}}), true),
+        (json!({"delta":{"reasoning_content":"working"}}), true),
+        (json!({"delta":{"content":"answer"}}), false),
+        (json!({"delta":{"tool_calls":[{"id":"call"}]}}), false),
+        (json!({"delta":{},"finish_reason":"stop"}), false),
+        (json!({"message":{"content":"answer"}}), false),
+    ] {
+        let decision = classify(&SseEvent {
+            event: None,
+            data: json!({"choices":[choice]}).to_string(),
+        });
+        assert_eq!(matches!(decision, SsePreludeDecision::Prelude), speculative);
+    }
+    assert!(matches!(
+        classify(&SseEvent {
+            event: None,
+            data: json!({"error":{"type":"rate_limit_error","message":"quota"}}).to_string(),
+        }),
+        SsePreludeDecision::Failure(429, _)
     ));
 }
 
@@ -550,14 +573,12 @@ async fn two_failed_transports_stop_and_return_last_http_error() {
     );
     let response = dispatch(first, Some(second), "grok-4.6".into(), ctx, request(false)).await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert!(
-        String::from_utf8_lossy(
-            &axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap()
-        )
-        .contains("second rejection")
-    );
+    assert!(String::from_utf8_lossy(
+        &axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap()
+    )
+    .contains("second rejection"));
     assert_eq!(calls.lock().unwrap().len(), 2);
     assert_eq!(leases.load(Ordering::SeqCst), 0);
 }
@@ -573,13 +594,11 @@ fn opaque_or_server_only_continuations_are_not_silently_replayed() {
         json!({"input":[{"type":"reasoning","encrypted_content":"opaque"}]}),
         json!({"input":[{"type":"function_call_output","call_id":"missing","output":"ok"}]}),
     ] {
-        assert!(
-            !ProviderRequest::Responses {
-                body,
-                headers: HeaderMap::new()
-            }
-            .portable()
-        );
+        assert!(!ProviderRequest::Responses {
+            body,
+            headers: HeaderMap::new()
+        }
+        .portable());
     }
     assert!(ProviderRequest::Responses {
         body:json!({"input":[{"type":"function_call","call_id":"call","name":"Read","arguments":"{}"},{"type":"function_call_output","call_id":"call","output":"ok"}]}),
@@ -697,12 +716,10 @@ async fn real_http_endpoints_switch_both_directions_and_restore_namespaced_custo
                 assert_eq!(records.len(), 2);
                 assert_eq!(records[0].body, records[1].body);
                 assert_eq!(records[0].session, records[1].session);
-                assert!(
-                    !records[1]
-                        .body
-                        .to_string()
-                        .contains("opaque-moderation-history")
-                );
+                assert!(!records[1]
+                    .body
+                    .to_string()
+                    .contains("opaque-moderation-history"));
             }
             server.abort();
             let _ = server.await;
@@ -732,11 +749,9 @@ async fn raw_body_failure_never_switches_and_downstream_drop_releases_permit() {
     let response = dispatch(primary, Some(fallback), "grok-4.6".into(), ctx, request(true)).await;
     let response =
         monitor_response_body(response, RequestMonitorGuard::new(Some(monitor), "request".into()));
-    assert!(
-        axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .is_err()
-    );
+    assert!(axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .is_err());
     assert_eq!(completions.try_recv().unwrap().status, RequestStatus::Failed);
     assert_eq!(calls.lock().unwrap().len(), 1);
     assert_eq!(leases.load(Ordering::SeqCst), 0);

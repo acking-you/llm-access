@@ -52,3 +52,15 @@ test("malformed JSON is rejected and structured JSON is accepted", () => {
   assert.ok(fieldError("kiro_cache_policy_json", "{bad", "{}"));
   assert.equal(fieldError("kiro_cache_policy_json", '{"mode":"formula"}', "{}"), null);
 });
+
+test("ordered fallback targets preserve credentials on unrelated edits and validate each destination", () => {
+  const key = "moderation_fallback_additional_targets";
+  const targets = ["gemini-3.8-flash-tiered", "claude-sonnet-4-6"].map(model => ({ provider_type: "antigravity", base_url: "http://127.0.0.1:19095", api_key: "fixture-secret", model }));
+  const source = { [key]: targets, codex_client_version: "old" };
+  assert.equal(fieldError(key, targets, targets), null);
+  assert.deepEqual(settingsPatch(source, { ...source, codex_client_version: "new" }), { codex_client_version: "new" });
+  assert.deepEqual(settingsPatch(source, { ...source, [key]: [...targets].reverse() })[key].map(x => x.model), ["claude-sonnet-4-6", "gemini-3.8-flash-tiered"]);
+  for (const patch of [{ model: "" }, { api_key: "" }, { provider_type: "invalid" }, { base_url: "http://host/v1" }, { base_url: "http://user:pass@host" }]) {
+    assert.ok(fieldError(key, [{ ...targets[0], ...patch }], targets));
+  }
+});

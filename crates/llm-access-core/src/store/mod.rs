@@ -82,7 +82,7 @@ pub use config::{
     default_kiro_upstream_headers_timeout_ms, default_moderation_fallback_base_url,
     default_moderation_fallback_model, is_kiro_billable_model_family,
     parse_kiro_billable_model_multipliers_with_defaults, AdminRuntimeConfig,
-    UpdateAdminRuntimeConfig, KIRO_BILLABLE_MODEL_FAMILIES,
+    ModerationFallbackTarget, UpdateAdminRuntimeConfig, KIRO_BILLABLE_MODEL_FAMILIES,
 };
 pub use empty::{
     EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore,

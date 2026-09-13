@@ -246,7 +246,7 @@ async fn dispatch_model_channel_preference_before_kiro(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "request body is too large",
-            ))
+            ));
         },
     };
     let replay = ReplayableRequest {
@@ -385,7 +385,7 @@ async fn dispatch_anthropic_upstream_routes(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "request body is too large",
-            ))
+            ));
         },
     };
     let mut replay = ReplayableRequest {
@@ -464,7 +464,7 @@ async fn dispatch_anthropic_upstream_routes(
     {
         DirectAnthropicModerationOutcome::Allow(meta) => *meta,
         DirectAnthropicModerationOutcome::Handled(response) => {
-            return AnthropicUpstreamDispatchOutcome::Handled(response)
+            return AnthropicUpstreamDispatchOutcome::Handled(response);
         },
     };
     let preflight_stats = direct_anthropic_preflight_stats(&preflight);
@@ -851,7 +851,7 @@ async fn enforce_direct_anthropic_moderation(
                     Err(rejection) => {
                         return DirectAnthropicModerationOutcome::Handled(kiro_key_limit_response(
                             &rejection,
-                        ))
+                        ));
                     },
                 };
                 let response = dispatch_moderation_fallback(ModerationFallbackInput {
@@ -865,7 +865,7 @@ async fn enforce_direct_anthropic_moderation(
                     body: input.body.clone(),
                     response_adapter: ModerationFallbackResponseAdapter::Passthrough,
                     config: ModerationFallbackConfig::from(&runtime_config),
-                    permit,
+                    permit: Arc::new(permit),
                     usage_meta,
                     control_store: Arc::clone(&deps.control_store),
                     review_id,

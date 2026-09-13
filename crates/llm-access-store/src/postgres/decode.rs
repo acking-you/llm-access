@@ -101,6 +101,8 @@ pub fn decode_runtime_config_row(row: PgRow) -> anyhow::Result<RuntimeConfigReco
         moderation_fallback_api_key: row.get(77),
         moderation_fallback_model: row.get(78),
         global_request_rpm_limit: row.get(79),
+        moderation_fallback_additional_targets: serde_json::from_str(row.get::<_, &str>(80))
+            .context("decode moderation fallback targets")?,
     })
 }
 

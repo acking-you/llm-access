@@ -2,6 +2,7 @@ import { Check, CheckCheck, Copy, Eye, EyeOff, RotateCcw, Save, Search, X } from
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { ConfirmDialog, ErrorNotice, StructuredValueEditor } from "../components";
 import { gatewayApi } from "../gateway-api";
+import { ModerationFallbackTargets } from "../ModerationFallbackTargets";
 import type { JsonObject, JsonValue } from "../model";
 import { isObject, text } from "../model";
 import {
@@ -116,6 +117,7 @@ export function SettingsPage() {
     requestAnimationFrame(() => document.getElementById(`runtime-${key}`)?.scrollIntoView({ block: "center" }));
   };
 
+  const fallbackOrder = ["moderation_fallback_base_url", "moderation_fallback_model", FALLBACK_SECRET, "moderation_fallback_additional_targets"];
   const renderField = ([key, value]: [string, JsonValue]) => {
     const metadata = fieldMetadata(key);
     const id = `runtime-${key}`;
@@ -129,7 +131,7 @@ export function SettingsPage() {
       </div>
       <code className="runtime-field-key">{key}</code>
       {metadata.description ? <p id={`${id}-hint`} className="runtime-field-hint">{metadata.description}</p> : null}
-      {key === KEYWORDS_KEY ? <div id={id}>
+      {key === "moderation_fallback_additional_targets" ? <div id={id}><ModerationFallbackTargets value={value} onChange={value => update(key, value)} /></div> : key === KEYWORDS_KEY ? <div id={id}>
         <button className="ghost runtime-keyword-toggle" type="button" aria-expanded={keywordsOpen || Boolean(query.trim()) || Boolean(errors[key])} onClick={() => setKeywordsOpen(current => !current)}>
           {keywordsOpen ? "收起关键词" : "编辑关键词"}<span>{guardCount} 条 · 3 个分类</span>
         </button>
@@ -182,7 +184,7 @@ export function SettingsPage() {
             }
             return <section className="runtime-section" key={item.id} aria-label={item.title}>
               <header><div><h2>{item.title}</h2><p>{item.description}</p></div><span>{fields.length} 项</span></header>
-              {fallbackFields.length ? <div className="runtime-subsection"><div className="runtime-subsection-title"><h3>审核拒绝后转发</h3><span>{text(draft[FALLBACK_SECRET], "") ? "密钥已配置" : "尚未配置密钥"}</span></div><p className="runtime-section-note">仅在原 Key 同时开启审核和 Fallback、且审核明确拒绝时生效。此密钥用于转发，不用于执行审核。</p><div className="runtime-fields">{fallbackFields.sort(([a], [b]) => (a === FALLBACK_SECRET ? 1 : b === FALLBACK_SECRET ? -1 : a.localeCompare(b))).map(renderField)}</div></div> : null}
+              {fallbackFields.length ? <div className="runtime-subsection"><div className="runtime-subsection-title"><h3>审核拒绝后转发</h3><span>{text(draft[FALLBACK_SECRET], "") ? "密钥已配置" : "尚未配置密钥"}</span></div><p className="runtime-section-note">仅在原 Key 同时开启审核和 Fallback、且审核明确拒绝时生效。此密钥用于转发，不用于执行审核。</p><div className="runtime-fields">{fallbackFields.sort(([a], [b]) => fallbackOrder.indexOf(a) - fallbackOrder.indexOf(b)).map(renderField)}</div></div> : null}
               {otherFields.length ? <div className="runtime-subsection">{item.id === "review" ? <div className="runtime-subsection-title"><h3>审核与响应策略</h3><a href="/console/policy/moderation">Codex 关键词管理 ↗</a></div> : null}<div className="runtime-fields">{otherFields.map(renderField)}</div></div> : null}
               {templates.length ? <div className="runtime-subsection"><button type="button" className="ghost runtime-template-toggle" aria-expanded={templatesOpen || searching} onClick={() => setTemplatesOpen(current => !current)}>{templatesOpen || searching ? "收起响应模板" : "编辑响应模板"}<span>{templates.length} 项 · 身份与拒绝文案</span></button>{templatesOpen || searching ? <div className="runtime-fields runtime-template-fields">{templates.map(renderField)}</div> : null}</div> : null}
             </section>;
@@ -201,7 +203,7 @@ export function SettingsPage() {
     </div>
     {notice && dirty ? <p className="runtime-notice" role="status"><Check size={14} />{notice}</p> : null}
     <ConfirmDialog open={confirmation !== null} title={confirmation === "clear-secret" ? "清除 Fallback API Key？" : "放弃未保存的修改？"}
-      description={confirmation === "clear-secret" ? "保存空值会清除当前密钥，审核拒绝后的 Fallback 将无法正常认证。其他修改也会一并保存。" : `当前有 ${changedKeys.length} 项修改，${confirmation === "reload" ? "重新加载" : "撤销"}后将丢弃这些修改。`}
+      description={confirmation === "clear-secret" ? "保存空值会清除首个回退目标的密钥，该目标将无法认证；后续目标仍会依次尝试。其他修改也会一并保存。" : `当前有 ${changedKeys.length} 项修改，${confirmation === "reload" ? "重新加载" : "撤销"}后将丢弃这些修改。`}
       confirmLabel={confirmation === "clear-secret" ? "清除并保存" : "放弃修改"} onClose={() => setConfirmation(null)} onConfirm={() => {
         const action = confirmation; setConfirmation(null);
         if (action === "clear-secret") void persist();
