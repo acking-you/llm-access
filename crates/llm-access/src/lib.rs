@@ -126,12 +126,72 @@ struct HttpState {
     email_notifier: Option<Arc<email::EmailNotifier>>,
 }
 
-/// Minimal shared state for the Cursor-specific administration surface.
+/// Provider scope for managed account administration.
+///
+/// The durable account table is intentionally shared because keys, groups,
+/// OAuth sessions, and usage rows reference one stable account identity.  The
+/// HTTP/admin state is still provider-scoped so an account can never leak from
+/// one gateway inventory into another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedAccountScope {
+    /// Cursor, Grok, and Grok Bot account namespace.
+    Cursor,
+    /// Google Antigravity account namespace.
+    Antigravity,
+}
+
+impl ManagedAccountScope {
+    /// Test whether a persisted account belongs to this gateway namespace.
+    pub const fn allows(self, upstream: llm_access_core::store::CursorUpstream) -> bool {
+        match self {
+            Self::Cursor => matches!(
+                upstream,
+                llm_access_core::store::CursorUpstream::Cursor
+                    | llm_access_core::store::CursorUpstream::Grok
+                    | llm_access_core::store::CursorUpstream::GrokBot
+            ),
+            Self::Antigravity => {
+                matches!(upstream, llm_access_core::store::CursorUpstream::Antigravity)
+            },
+        }
+    }
+
+    /// Return the persisted upstream discriminator for this scope.
+    pub const fn upstream(self) -> llm_access_core::store::CursorUpstream {
+        match self {
+            Self::Cursor => llm_access_core::store::CursorUpstream::Cursor,
+            Self::Antigravity => llm_access_core::store::CursorUpstream::Antigravity,
+        }
+    }
+}
+
+#[cfg(test)]
+mod managed_account_scope_tests {
+    use llm_access_core::store::CursorUpstream;
+
+    use super::ManagedAccountScope;
+
+    #[test]
+    fn scopes_map_to_disjoint_upstreams() {
+        assert_eq!(ManagedAccountScope::Cursor.upstream(), CursorUpstream::Cursor);
+        assert_eq!(ManagedAccountScope::Antigravity.upstream(), CursorUpstream::Antigravity);
+        assert!(ManagedAccountScope::Cursor.allows(CursorUpstream::Grok));
+        assert!(ManagedAccountScope::Cursor.allows(CursorUpstream::GrokBot));
+        assert!(!ManagedAccountScope::Cursor.allows(CursorUpstream::Antigravity));
+        assert!(!ManagedAccountScope::Antigravity.allows(CursorUpstream::Cursor));
+        assert_ne!(
+            ManagedAccountScope::Cursor.upstream(),
+            ManagedAccountScope::Antigravity.upstream()
+        );
+    }
+}
+
+/// Provider-scoped managed-account administration state.
 ///
 /// The main API and the Cursor data plane share the same durable control
 /// repository, but only `llm-access-cursor` mounts this HTTP router.
 #[derive(Clone)]
-pub struct CursorAdminState {
+pub struct ManagedAccountAdminState {
     admin_config_store: Arc<dyn AdminConfigStore>,
     admin_key_store: Arc<dyn AdminKeyStore>,
     admin_account_group_store: Arc<dyn AdminAccountGroupStore>,
@@ -139,9 +199,10 @@ pub struct CursorAdminState {
     admin_cursor_account_store: Arc<dyn AdminCursorAccountStore>,
     cursor_credential_refresher: Arc<cursor_credential_refresh::CursorCredentialRefresher>,
     grok_reset_service: Arc<grok_reset_credit::GrokResetService>,
+    scope: ManagedAccountScope,
 }
 
-impl CursorAdminState {
+impl ManagedAccountAdminState {
     /// Assemble the Cursor administration surface from shared store traits.
     pub fn new(
         admin_config_store: Arc<dyn AdminConfigStore>,
@@ -166,7 +227,18 @@ impl CursorAdminState {
             admin_account_usage_store,
             admin_cursor_account_store,
             cursor_credential_refresher,
+            scope: ManagedAccountScope::Cursor,
         }
+    }
+
+    /// Restrict this state to one gateway's account namespace.
+    pub fn with_scope(mut self, scope: ManagedAccountScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    pub(crate) fn scope(&self) -> ManagedAccountScope {
+        self.scope
     }
 
     /// Enable Grok reset mutations with durable claim storage.
@@ -195,6 +267,11 @@ impl CursorAdminState {
     }
 }
 
+/// Compatibility name for existing Cursor callers.
+pub type CursorAdminState = ManagedAccountAdminState;
+/// Explicit name used by the standalone Antigravity gateway.
+pub type AntigravityAdminState = ManagedAccountAdminState;
+
 /// Build the local-only Cursor administration router.
 pub fn cursor_admin_router(state: CursorAdminState) -> Router {
     admin::cursor_admin_router(state)
@@ -203,7 +280,7 @@ pub fn cursor_admin_router(state: CursorAdminState) -> Router {
 /// Build the Antigravity account administration router.  It intentionally
 /// reuses the Cursor account store and policy implementation while exposing a
 /// provider-specific namespace for the standalone Antigravity binary.
-pub fn antigravity_admin_router(state: CursorAdminState) -> Router {
+pub fn antigravity_admin_router(state: AntigravityAdminState) -> Router {
     admin::antigravity_admin_router(state)
 }
 

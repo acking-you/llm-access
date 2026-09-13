@@ -148,13 +148,18 @@ pub async fn serve_with_profile(
         Duration::from_secs(config.refresh_interval_seconds).max(MIN_REFRESH_INTERVAL);
     let account_store = repository.clone() as Arc<dyn AdminCursorAccountStore>;
 
-    let admin = llm_access::CursorAdminState::new(
+    let admin_scope = match profile {
+        GatewayProfile::Cursor => llm_access::ManagedAccountScope::Cursor,
+        GatewayProfile::Antigravity => llm_access::ManagedAccountScope::Antigravity,
+    };
+    let admin = llm_access::ManagedAccountAdminState::new(
         repository.clone() as Arc<dyn AdminConfigStore>,
         repository.clone() as Arc<dyn AdminKeyStore>,
         repository.clone() as Arc<dyn AdminAccountGroupStore>,
         repository.clone() as Arc<dyn AdminAccountUsageStore>,
         repository.clone() as Arc<dyn AdminCursorAccountStore>,
-    );
+    )
+    .with_scope(admin_scope);
     let admin = admin.with_grok_reset_store(repository.clone());
     let grok_resets = admin.grok_reset_service();
     if profile == GatewayProfile::Cursor {

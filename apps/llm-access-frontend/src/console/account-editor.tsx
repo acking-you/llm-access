@@ -411,7 +411,7 @@ function formatDateLike(value: unknown): string {
   return Number.isFinite(timestamp) ? formatTime(timestamp) : value;
 }
 
-function CursorUpstreamSection(props: { account: JsonObject }) {
+function ManagedUpstreamSection(props: { account: JsonObject }) {
   const snapshot = isObject(props.account.upstream_snapshot) ? props.account.upstream_snapshot : null;
   if (!snapshot) {
     return (
@@ -439,7 +439,16 @@ function CursorUpstreamSection(props: { account: JsonObject }) {
         <div><h3>上游额度、模型与实际账单</h3><small>读取并保存当前账号的上游额度、重置时间和实际账单。</small></div>
         <Pill tone="info">{provider === "antigravity" ? "Antigravity 模型目录" : provider === "grok" ? "Grok Billing" : provider === "grok_bot" ? "Grok Bot 额度" : "Cursor Dashboard"}</Pill>
       </div>
-      {provider === "cursor" ? (
+      {provider === "antigravity" ? (
+        <>
+          <div className="console-inline-metrics">
+            <span>订阅套餐 <strong>{text(plan.name, text((isObject(snapshot.identity) ? snapshot.identity : {}).subscription_tier, "—"))}</strong></span>
+            <span>账号可用模型 <strong>{compactNumber(models.length)}</strong></span>
+            <span>上游身份 <strong>{text((isObject(snapshot.identity) ? snapshot.identity : {}).email, "—")}</strong></span>
+          </div>
+          <InlineNotice tone="info">模型目录来自当前 Google OAuth 账号的 Cloud Code 上游能力探测；请求只会进入 Antigravity 网关。</InlineNotice>
+        </>
+      ) : provider === "cursor" ? (
         <>
           <div className="console-quota-grid">
             <div><span><b>总额度剩余</b><strong>{formatPercent(totalRemaining)}</strong></span><ProgressBar value={totalRemaining ?? 0} /></div>
@@ -688,7 +697,7 @@ export function AccountEditor(props: AccountEditorProps) {
           ) : <p className="muted">{oauthLoading ? "正在读取 OAuth 绑定关系…" : "此账号尚无 OAuth 登记。"}</p>}
         </section>
       ) : null}
-      {props.provider === "cursor" ? <CursorUpstreamSection account={current} /> : null}
+      {(props.provider === "cursor" || props.provider === "antigravity") ? <ManagedUpstreamSection account={current} /> : null}
       <AccountUsageSection provider={props.provider} usage={usage} loading={usageLoading} error={usageError} onRefresh={() => void loadUsage()} />
       {props.provider === "codex" ? <CodexAccountQuota account={current} /> : null}
   </>);

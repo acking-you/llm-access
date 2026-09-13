@@ -358,7 +358,6 @@ async fn delete_account_group(
 async fn list_accounts(
     State(state): State<CursorAdminState>,
     headers: HeaderMap,
-    uri: axum::http::Uri,
     Query(query): Query<AdminCursorAccountListQuery>,
 ) -> Response {
     if let Err(response) = ensure_admin_access(&headers) {
@@ -372,15 +371,7 @@ async fn list_accounts(
         Ok(accounts) => accounts,
         Err(_) => return internal_error("Failed to list Cursor accounts").into_response(),
     };
-    if uri.path().starts_with("/admin/antigravity-gateway/") {
-        accounts
-            .retain(|account| account.upstream_provider == core_store::CursorUpstream::Antigravity);
-    } else if uri.path().starts_with("/admin/cursor-gateway/") {
-        // The storage table is shared with Antigravity, but the Cursor
-        // inventory must never expose or select Antigravity accounts.
-        accounts
-            .retain(|account| account.upstream_provider != core_store::CursorUpstream::Antigravity);
-    }
+    accounts.retain(|account| state.scope().allows(account.upstream_provider));
     let summary = summarize_accounts(&accounts);
     if let Some(search) = query
         .q
@@ -425,20 +416,22 @@ async fn list_accounts(
 async fn create_account(
     State(state): State<CursorAdminState>,
     headers: HeaderMap,
-    uri: axum::http::Uri,
     Json(request): Json<CreateAdminCursorAccountRequest>,
 ) -> Response {
     if let Err(response) = ensure_admin_access(&headers) {
         return response.into_response();
     }
     let mut request = request;
-    if uri.path().starts_with("/admin/antigravity-gateway/") {
+    if state.scope() == crate::ManagedAccountScope::Antigravity {
         request.upstream_provider = Some("antigravity".into());
     }
     let account = match normalize_new_account(request) {
         Ok(account) => account,
         Err(response) => return response.into_response(),
     };
+    if !state.scope().allows(account.upstream_provider) {
+        return bad_request("account provider does not belong to this gateway").into_response();
+    }
     match state
         .admin_cursor_account_store
         .create_admin_cursor_account(account)
@@ -455,7 +448,6 @@ async fn create_account(
 async fn patch_account(
     State(state): State<CursorAdminState>,
     headers: HeaderMap,
-    uri: axum::http::Uri,
     Path(name): Path<String>,
     Json(request): Json<PatchAdminCursorAccountRequest>,
 ) -> Response {
@@ -477,10 +469,8 @@ async fn patch_account(
             return internal_error("Failed to load Cursor account").into_response();
         },
     };
-    if uri.path().starts_with("/admin/antigravity-gateway/")
-        && upstream_provider != core_store::CursorUpstream::Antigravity
-    {
-        return not_found("Antigravity account not found").into_response();
+    if !state.scope().allows(upstream_provider) {
+        return not_found("Managed account not found").into_response();
     }
     let patch = match normalize_account_patch(request, upstream_provider) {
         Ok(patch) => patch,
@@ -525,28 +515,22 @@ async fn refresh_changed_account(
 async fn delete_account(
     State(state): State<CursorAdminState>,
     headers: HeaderMap,
-    uri: axum::http::Uri,
     Path(name): Path<String>,
 ) -> Response {
     if let Err(response) = ensure_admin_access(&headers) {
         return response.into_response();
     }
-    if uri.path().starts_with("/admin/antigravity-gateway/") {
-        match state
-            .admin_cursor_account_store
-            .get_admin_cursor_account(&name)
-            .await
-        {
-            Ok(Some(account))
-                if account.upstream_provider == core_store::CursorUpstream::Antigravity => {},
-            Ok(Some(_)) | Ok(None) => {
-                return not_found("Antigravity account not found").into_response();
-            },
-            Err(error) => {
-                tracing::warn!(%error, account_name = %name, "failed to load Antigravity account");
-                return internal_error("Failed to load Antigravity account").into_response();
-            },
-        }
+    match state
+        .admin_cursor_account_store
+        .get_admin_cursor_account(&name)
+        .await
+    {
+        Ok(Some(account)) if state.scope().allows(account.upstream_provider) => {},
+        Ok(Some(_)) | Ok(None) => return not_found("Managed account not found").into_response(),
+        Err(error) => {
+            tracing::warn!(%error, account_name = %name, "failed to load managed account");
+            return internal_error("Failed to load managed account").into_response();
+        },
     }
     match state
         .admin_cursor_account_store
@@ -558,10 +542,10 @@ async fn delete_account(
             id: account.name,
         })
         .into_response(),
-        Ok(None) => not_found("Cursor account not found").into_response(),
+        Ok(None) => not_found("Managed account not found").into_response(),
         Err(error) => {
-            tracing::warn!(%error, account_name = %name, "failed to delete Cursor account");
-            internal_error("Failed to delete Cursor account").into_response()
+            tracing::warn!(%error, account_name = %name, "failed to delete managed account");
+            internal_error("Failed to delete managed account").into_response()
         },
     }
 }
@@ -569,25 +553,19 @@ async fn delete_account(
 async fn get_account_usage(
     State(state): State<CursorAdminState>,
     headers: HeaderMap,
-    uri: axum::http::Uri,
     Path(name): Path<String>,
 ) -> Response {
-    if uri.path().starts_with("/admin/antigravity-gateway/") {
-        match state
-            .admin_cursor_account_store
-            .get_admin_cursor_account(&name)
-            .await
-        {
-            Ok(Some(account))
-                if account.upstream_provider == core_store::CursorUpstream::Antigravity => {},
-            Ok(Some(_)) | Ok(None) => {
-                return not_found("Antigravity account not found").into_response();
-            },
-            Err(error) => {
-                tracing::warn!(%error, account_name = %name, "failed to load Antigravity account");
-                return internal_error("Failed to load Antigravity account").into_response();
-            },
-        }
+    match state
+        .admin_cursor_account_store
+        .get_admin_cursor_account(&name)
+        .await
+    {
+        Ok(Some(account)) if state.scope().allows(account.upstream_provider) => {},
+        Ok(Some(_)) | Ok(None) => return not_found("Managed account not found").into_response(),
+        Err(error) => {
+            tracing::warn!(%error, account_name = %name, "failed to load managed account usage target");
+            return internal_error("Failed to load managed account").into_response();
+        },
     }
     get_admin_account_usage(
         state.admin_account_usage_store.as_ref(),
@@ -601,7 +579,6 @@ async fn get_account_usage(
 async fn refresh_account_upstream(
     State(state): State<CursorAdminState>,
     headers: HeaderMap,
-    uri: axum::http::Uri,
     Path(name): Path<String>,
 ) -> Response {
     if let Err(response) = ensure_admin_access(&headers) {
@@ -612,17 +589,11 @@ async fn refresh_account_upstream(
         .get_admin_cursor_account(&name)
         .await
     {
-        Ok(Some(account))
-            if uri.path().starts_with("/admin/antigravity-gateway/")
-                && account.upstream_provider != core_store::CursorUpstream::Antigravity =>
-        {
-            return not_found("Antigravity account not found").into_response();
-        },
-        Ok(Some(_)) => {},
-        Ok(None) => return not_found("Cursor account not found").into_response(),
+        Ok(Some(account)) if state.scope().allows(account.upstream_provider) => {},
+        Ok(Some(_)) | Ok(None) => return not_found("Managed account not found").into_response(),
         Err(error) => {
-            tracing::warn!(%error, account_name = %name, "failed to load Cursor account");
-            return internal_error("Failed to load Cursor account").into_response();
+            tracing::warn!(%error, account_name = %name, "failed to load managed account");
+            return internal_error("Failed to load managed account").into_response();
         },
     }
     match refresh_with_auto_reset(&state, &name).await {
