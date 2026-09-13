@@ -56,10 +56,10 @@ export function UsageFallbackDetail(props: {
         <h3>审核 Fallback 溯源</h3>
         <Pill tone={fallback.role === "source" ? "warning" : "info"}>{fallback.role === "source" ? "原始请求" : "内部调用"}</Pill>
       </div>
-      <p className="console-muted">每次尝试都有源请求与内部调用两条 Usage，分别记录用户侧计费和上游成本；同一回退链共享 Invocation ID。是否执行成功请结合 HTTP 状态和流结束状态。</p>
+      <p className="console-muted">源请求 Usage 记录用户侧计费，关联的内部调用 Usage 记录上游成本；同一回退链共享 Invocation ID。连接失败等未进入目标服务的尝试可能只有源记录。是否执行成功请结合 HTTP 状态和流结束状态。</p>
       <KeyValueGrid items={[
         { label: "目标模型", value: fallback.targetModel || "未记录" },
-        { label: "回退步骤", value: `${fallback.attempt} / ${fallback.targetCount}` },
+        ...(fallback.role === "source" ? [{ label: "回退步骤", value: `${fallback.attempt} / ${fallback.targetCount}` }] : []),
         { label: "来源 Provider", value: fallback.sourceProvider || "未记录" },
         { label: "来源 Key ID", value: fallback.sourceKeyId || "未记录" },
         { label: "凭证通道", value: fallback.transport || (fallback.role === "source" ? "查看内部调用" : "未记录") },
