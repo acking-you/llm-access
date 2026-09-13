@@ -597,8 +597,10 @@ pub(crate) fn normalize_route_strategy_input(raw: &str) -> Result<Option<String>
 
 pub(crate) fn validate_provider_type(provider_type: &str) -> Result<(), AdminHttpError> {
     match provider_type {
-        PROVIDER_CODEX | PROVIDER_KIRO | PROVIDER_CURSOR => Ok(()),
-        _ => Err(bad_request("provider_type must be `codex`, `kiro`, or `cursor`")),
+        PROVIDER_CODEX | PROVIDER_KIRO | PROVIDER_CURSOR | core_store::PROVIDER_ANTIGRAVITY => {
+            Ok(())
+        },
+        _ => Err(bad_request("provider_type must be `codex`, `kiro`, `cursor`, or `antigravity`")),
     }
 }
 

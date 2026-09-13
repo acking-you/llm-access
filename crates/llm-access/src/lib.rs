@@ -138,14 +138,11 @@ pub use llm_access_core::store::AccountScope;
 /// Provider-scoped managed-account administration state.
 ///
 /// The main API and the Cursor data plane share the same durable control
-/// repository, but only `llm-access-cursor` mounts this HTTP router.
+/// repository; each standalone binary mounts its provider-scoped HTTP router.
 #[derive(Clone)]
 pub struct ManagedAccountAdminState {
-    #[cfg(feature = "cursor-providers")]
     admin_config_store: Arc<dyn AdminConfigStore>,
-    #[cfg(feature = "cursor-providers")]
     admin_key_store: Arc<dyn AdminKeyStore>,
-    #[cfg(feature = "cursor-providers")]
     admin_account_group_store: Arc<dyn AdminAccountGroupStore>,
     admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
     managed_account_store: Arc<dyn ManagedAccountStore>,
@@ -168,16 +165,11 @@ impl ManagedAccountAdminState {
             managed_credential_refresh::ManagedCredentialRefresher::new(Arc::clone(
                 &managed_account_store,
             ));
-        #[cfg(not(feature = "cursor-providers"))]
-        let _ = (admin_config_store, admin_key_store, admin_account_group_store);
         Self {
             #[cfg(feature = "cursor-providers")]
             grok_reset_service: None,
-            #[cfg(feature = "cursor-providers")]
             admin_config_store,
-            #[cfg(feature = "cursor-providers")]
             admin_key_store,
-            #[cfg(feature = "cursor-providers")]
             admin_account_group_store,
             admin_account_usage_store,
             managed_account_store,

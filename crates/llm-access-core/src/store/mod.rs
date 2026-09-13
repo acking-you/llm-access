@@ -121,10 +121,10 @@ pub use kiro_model_routing::{
 };
 pub use managed_account::{
     default_grok_auto_reset_threshold_percent, AccountScope, ManagedAccount,
-    ManagedAccountCredential, ManagedAccountIdentity, ManagedAccountModel, ManagedAccountPatch,
-    ManagedAccountPlan, ManagedAccountProvider, ManagedAccountRoute, ManagedAccountSnapshot,
-    ManagedAccountUsage, ManagedModelBilledUsage, NewManagedAccount,
-    DEFAULT_CURSOR_REQUEST_RPM_LIMIT,
+    ManagedAccountCredential, ManagedAccountIdentity, ManagedAccountModel,
+    ManagedAccountModelQuota, ManagedAccountPatch, ManagedAccountPlan, ManagedAccountProvider,
+    ManagedAccountRoute, ManagedAccountSnapshot, ManagedAccountUsage, ManagedModelBilledUsage,
+    NewManagedAccount, DEFAULT_CURSOR_REQUEST_RPM_LIMIT,
 };
 pub use moderation::{
     page_moderation_allowlist_keywords, page_moderation_keywords,
@@ -367,6 +367,8 @@ pub const PROVIDER_CODEX: &str = "codex";
 pub const PROVIDER_KIRO: &str = "kiro";
 /// Cursor provider string used by managed key and account records.
 pub const PROVIDER_CURSOR: &str = "cursor";
+/// Google Antigravity control-plane provider.
+pub const PROVIDER_ANTIGRAVITY: &str = "antigravity";
 /// OpenAI-compatible protocol family.
 pub const PROTOCOL_OPENAI: &str = "openai";
 /// Anthropic-compatible protocol family.

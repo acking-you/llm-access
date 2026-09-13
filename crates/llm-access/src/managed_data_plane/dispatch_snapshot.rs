@@ -16,8 +16,9 @@ use std::{
 
 use arc_swap::ArcSwap;
 use llm_access_core::store::{
-    AdminKey, AdminKeyStore, AuthenticatedKey, ManagedAccountProvider, ManagedAccountRoute,
-    ManagedAccountStore, ProviderRouteStore, PROTOCOL_ANTHROPIC, PROVIDER_CURSOR,
+    AccountScope, AdminKey, AdminKeyStore, AuthenticatedKey, ManagedAccountProvider,
+    ManagedAccountRoute, ManagedAccountStore, ProviderRouteStore, PROTOCOL_ANTHROPIC,
+    PROVIDER_CURSOR,
 };
 use llm_access_support::provider_auth::{
     validate_provider_key, ProviderAccessRequirement, ProviderAuthError,
@@ -65,6 +66,7 @@ pub struct ManagedDispatchSource {
     routes: Arc<dyn ProviderRouteStore>,
     accounts: Arc<dyn ManagedAccountStore>,
     allowed_upstreams: Arc<[ManagedAccountProvider]>,
+    provider_type: &'static str,
 }
 
 impl ManagedDispatchSource {
@@ -78,27 +80,28 @@ impl ManagedDispatchSource {
             keys,
             routes,
             accounts,
+            provider_type: PROVIDER_CURSOR,
             allowed_upstreams: Arc::from([
                 ManagedAccountProvider::Cursor,
                 ManagedAccountProvider::Grok,
                 ManagedAccountProvider::GrokBot,
-                ManagedAccountProvider::Antigravity,
             ]),
         }
     }
 
     /// Assemble a source scoped to one binary's provider set.
-    pub fn new_for_upstreams(
+    pub fn new_for_scope(
         keys: Arc<dyn AdminKeyStore>,
         routes: Arc<dyn ProviderRouteStore>,
         accounts: Arc<dyn ManagedAccountStore>,
-        allowed_upstreams: &[ManagedAccountProvider],
+        scope: AccountScope,
     ) -> Self {
         Self {
             keys,
             routes,
             accounts,
-            allowed_upstreams: allowed_upstreams.to_vec().into(),
+            provider_type: scope.provider_type().as_storage_str(),
+            allowed_upstreams: scope.allowed_upstreams().to_vec().into(),
         }
     }
 
@@ -110,17 +113,20 @@ impl ManagedDispatchSource {
         };
         for admin_key in keys
             .into_iter()
-            .filter(|key| key.provider_type == PROVIDER_CURSOR)
+            .filter(|key| key.provider_type == self.provider_type)
         {
             let key_hash = admin_key.key_hash.clone();
             let key = authenticated_key(admin_key);
-            let routes = self
-                .routes
-                .resolve_cursor_route_candidates(&key)
-                .await?
-                .into_iter()
-                .filter(|route| self.allowed_upstreams.contains(&route.upstream_provider))
-                .collect::<Vec<_>>();
+            let routes = if key.status == "active" {
+                self.routes
+                    .resolve_cursor_route_candidates(&key)
+                    .await?
+                    .into_iter()
+                    .filter(|route| self.allowed_upstreams.contains(&route.upstream_provider))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             let entry = Arc::new(DispatchEntry {
                 key: key.clone(),
                 routes: routes.into(),
@@ -206,6 +212,25 @@ impl ManagedDispatchCache {
         self.snapshot.store(Arc::new(replacement));
         self.generation.fetch_add(1, Ordering::Relaxed);
         Ok(self.stats())
+    }
+
+    /// A committed policy mutation must never keep accepting an old key or
+    /// route. Failed refresh suspends dispatch until a successful reload
+    /// restores it.
+    pub async fn refresh_after_admin_change(&self) -> anyhow::Result<ManagedDispatchSnapshotStats> {
+        let _refresh_guard = self.refresh_lock.lock().await;
+        match self.source.load().await {
+            Ok(replacement) => {
+                self.snapshot.store(Arc::new(replacement));
+                self.generation.fetch_add(1, Ordering::Relaxed);
+                Ok(self.stats())
+            },
+            Err(error) => {
+                self.snapshot.store(Arc::new(DispatchSnapshot::default()));
+                self.generation.fetch_add(1, Ordering::Relaxed);
+                Err(error)
+            },
+        }
     }
 
     /// Publish a committed OAuth change. If its reload fails, erase that
@@ -450,6 +475,30 @@ mod tests {
             account_models: HashMap::new(),
             loaded_at_ms: 1,
         }
+    }
+
+    #[test]
+    fn cursor_and_antigravity_keys_cannot_cross_gateway_authentication() {
+        let mut ag = snapshot("secret", "active", 20);
+        let original = ag.by_key_id.get("key-1").expect("key");
+        let mut entry = (**original).clone();
+        entry.key.provider_type = llm_access_core::store::PROVIDER_ANTIGRAVITY.into();
+        let entry = Arc::new(entry);
+        ag.by_hash.insert(sha256_hex(b"secret"), Arc::clone(&entry));
+        ag.by_key_id.insert("key-1".into(), entry);
+        let ag_requirement = ProviderAccessRequirement {
+            provider_type: Some(ProviderType::Antigravity),
+            ..requirement()
+        };
+        assert!(authenticate_snapshot(&ag, "secret", ag_requirement).is_ok());
+        assert!(matches!(
+            authenticate_snapshot(&ag, "secret", requirement()),
+            Err(ProviderAuthError::RouteMismatch)
+        ));
+        assert!(matches!(
+            authenticate_snapshot(&snapshot("secret", "active", 20), "secret", ag_requirement),
+            Err(ProviderAuthError::RouteMismatch)
+        ));
     }
 
     #[test]

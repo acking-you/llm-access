@@ -10,7 +10,10 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use llm_access_core::store::{ManagedAccountProvider, ProviderProxyConfig};
+use llm_access_core::{
+    store::{ManagedAccountProvider, ProviderProxyConfig},
+    usage::UsageUpstreamRequest,
+};
 use llm_access_managed_protocol::{
     anthropic::{
         error::json_error,
@@ -130,7 +133,31 @@ impl AntigravityProvider {
                     {
                         req = req.header("x-goog-user-project", project);
                     }
-                    match req.json(&envelope).send().await {
+                    let request = match req.json(&envelope).build() {
+                        Ok(request) => request,
+                        Err(error) => {
+                            last = Some((StatusCode::BAD_GATEWAY, error.to_string()));
+                            continue;
+                        },
+                    };
+                    if let Some(monitor) = &ctx.monitor {
+                        monitor.upstream_request_resolved(
+                            &ctx.req_id,
+                            UsageUpstreamRequest::from_http_request(
+                                request.method().as_str(),
+                                request.url(),
+                                request.headers(),
+                            ),
+                            request.body().and_then(reqwest::Body::as_bytes),
+                        );
+                    }
+                    let response = client.execute(request).await;
+                    if response.is_ok()
+                        && let Some(monitor) = &ctx.monitor
+                    {
+                        monitor.upstream_headers_received(&ctx.req_id);
+                    }
+                    match response {
                         Ok(r) if r.status().is_success() => return Ok(r),
                         Ok(r) => {
                             let status = r.status();

@@ -797,7 +797,9 @@ fn merge_fallback_usage_diagnostics(
 fn resolved_protocol_family(provider_type: ProviderType, endpoint: &str) -> ProtocolFamily {
     match provider_type {
         ProviderType::Codex => codex_protocol_family_for_endpoint(endpoint),
-        ProviderType::Kiro | ProviderType::Cursor => ProtocolFamily::Anthropic,
+        ProviderType::Kiro | ProviderType::Cursor | ProviderType::Antigravity => {
+            ProtocolFamily::Anthropic
+        },
     }
 }
 

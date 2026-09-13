@@ -330,8 +330,9 @@ fn normalize_admin_kiro_system_prompt_token_offset(value: u64) -> Result<u64, Ad
 
 
 pub(crate) fn normalize_model_price_provider(value: &str) -> Result<ProviderType, AdminHttpError> {
-    ProviderType::from_storage_str(value.trim())
-        .ok_or_else(|| bad_request("provider_type must be `codex`, `kiro`, or `cursor`"))
+    ProviderType::from_storage_str(value.trim()).ok_or_else(|| {
+        bad_request("provider_type must be `codex`, `kiro`, `cursor`, or `antigravity`")
+    })
 }
 
 pub(crate) fn normalize_model_price_model(value: &str) -> Result<String, AdminHttpError> {

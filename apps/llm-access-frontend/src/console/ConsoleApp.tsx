@@ -62,6 +62,8 @@ type RouteId =
   | "cursor-keys"
   | "cursor-accounts"
   | "cursor-groups"
+  | "antigravity-keys"
+  | "antigravity-groups"
   | "antigravity-accounts"
   | "moderation"
   | "ai-review"
@@ -98,6 +100,8 @@ const ROUTES: RouteDefinition[] = [
   { id: "cursor-keys", path: "/console/cursor/keys", label: "Cursor Keys", description: "额度、路由和审核开关", icon: KeyRound, group: "Cursor" },
   { id: "cursor-accounts", path: "/console/cursor/accounts", label: "Cursor 账号池", description: "凭据、限流与共享代理", icon: Bot, group: "Cursor" },
   { id: "cursor-groups", path: "/console/cursor/groups", label: "Cursor 账号组", description: "Cursor 路由候选集合", icon: Boxes, group: "Cursor" },
+  { id: "antigravity-keys", path: "/console/antigravity/keys", label: "Antigravity Keys", description: "额度、账号绑定和日志开关", icon: KeyRound, group: "Antigravity" },
+  { id: "antigravity-groups", path: "/console/antigravity/groups", label: "Antigravity 账号组", description: "Antigravity 路由候选集合", icon: Boxes, group: "Antigravity" },
   { id: "antigravity-accounts", path: "/console/antigravity/accounts", label: "Antigravity 账号池", description: "Google OAuth、额度与自动路由", icon: Bot, group: "Antigravity" },
   { id: "moderation", path: "/console/policy/moderation", label: "审核策略", description: "封禁、关键词、白名单与分类", icon: ShieldCheck, group: "策略" },
   { id: "ai-review", path: "/console/policy/ai-review", label: "AI Reviewer", description: "模型复核、Runs、Prompts 和事件", icon: BrainCircuit, group: "策略" },
@@ -110,7 +114,7 @@ const GROUPS: RouteDefinition["group"][] = ["概览", "可观测性", "Codex", "
 
 function routeFromPath(pathname: string): RouteId {
   const normalized = pathname === "/" ? "/console" : pathname.replace(/\/+$/, "");
-  if (normalized === "/console/usage/codex" || normalized === "/console/usage/kiro" || normalized === "/console/usage/cursor") return "usage";
+  if (normalized === "/console/usage/codex" || normalized === "/console/usage/kiro" || normalized === "/console/usage/cursor" || normalized === "/console/usage/antigravity") return "usage";
   return ROUTES.find((route) => route.path === normalized)?.id ?? "dashboard";
 }
 
@@ -122,7 +126,7 @@ function inventoryKind(route: RouteId): InventoryKind | null {
   const inventoryRoutes: InventoryKind[] = [
     "codex-keys", "codex-accounts", "codex-groups", "kiro-keys", "kiro-accounts",
     "kiro-status", "kiro-groups", "kiro-models", "kiro-upstreams", "cursor-keys",
-    "cursor-accounts", "cursor-groups", "antigravity-accounts",
+    "cursor-accounts", "cursor-groups", "antigravity-keys", "antigravity-groups", "antigravity-accounts",
   ];
   return inventoryRoutes.includes(route as InventoryKind) ? (route as InventoryKind) : null;
 }

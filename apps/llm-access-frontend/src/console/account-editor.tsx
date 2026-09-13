@@ -1,3 +1,4 @@
+import { AntigravityModelQuota, antigravityQuotaReset } from "./antigravity-quota";
 import "./codex-account-workspace.css";
 import { CodexAccountQuota } from "./codex-account-quota";
 import { CodexCapacityDetail } from "./codex-capacity";
@@ -428,9 +429,9 @@ function AntigravityUpstreamSection({ account }: { account: JsonObject }) {
     {warnings.map((warning) => <InlineNotice key={warning} tone="warning">{warning}</InlineNotice>)}
     <details className="console-usage-raw" open><summary>当前账号可用模型（{models.length}）</summary>
       <div className="console-table-wrap"><table className="console-table console-account-usage-table">
-        <thead><tr><th>模型 ID</th><th>显示名称</th><th>Context</th><th>最大输出</th></tr></thead>
-        <tbody>{models.map((row) => <tr key={text(row.model_id)}><td className="strong mono">{text(row.model_id)}</td><td>{text(row.display_name, text(row.display_model_id))}</td><td className="tabular">{row.context_window == null ? "—" : compactNumber(row.context_window)}</td><td className="tabular">{row.max_completion_tokens == null ? "—" : compactNumber(row.max_completion_tokens)}</td></tr>)}
-        {models.length === 0 ? <tr><td colSpan={4}>上游未返回模型目录。</td></tr> : null}</tbody>
+        <thead><tr><th>模型 ID</th><th>显示名称</th><th>Context</th><th>最大输出</th><th>剩余额度</th><th>重置时间</th></tr></thead>
+        <tbody>{models.map((row) => <tr key={text(row.model_id)}><td className="strong mono">{text(row.model_id)}</td><td>{text(row.display_name, text(row.display_model_id))}</td><td className="tabular">{row.context_window == null ? "—" : compactNumber(row.context_window)}</td><td className="tabular">{row.max_completion_tokens == null ? "—" : compactNumber(row.max_completion_tokens)}</td><td><AntigravityModelQuota model={row} /></td><td>{antigravityQuotaReset(row)}</td></tr>)}
+        {models.length === 0 ? <tr><td colSpan={6}>上游未返回模型目录。</td></tr> : null}</tbody>
       </table></div>
     </details>
   </section>;

@@ -485,6 +485,7 @@ fn parse_cursor_models(value: &Value) -> Vec<ManagedAccountModel> {
                     .collect(),
                 context_window: None,
                 max_completion_tokens: None,
+                quota: None,
             })
         })
         .collect()
@@ -540,6 +541,7 @@ fn parse_grok_models(value: &Value) -> Vec<ManagedAccountModel> {
                     .or_else(|| value_u64(model, "context_window")),
                 max_completion_tokens: value_u64(model, "maxCompletionTokens")
                     .or_else(|| value_u64(model, "max_completion_tokens")),
+                quota: None,
             })
         })
         .collect()

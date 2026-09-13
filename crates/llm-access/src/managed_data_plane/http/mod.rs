@@ -95,7 +95,7 @@ async fn shared_policy_gate(
         .is_some_and(|expected| expected == secret_digest(secret));
     let key = match state
         .dispatch
-        .authenticate(secret, cursor_access_requirement())
+        .authenticate(secret, managed_access_requirement(state.admin.scope().provider_type()))
     {
         Ok(key) => key,
         Err(error) => return auth_error(error).into_response(),
@@ -253,11 +253,13 @@ async fn refresh_after_admin_mutation(
                 axum::Json(serde_json::json!({"error": "OAuth change saved; account dispatch suspended because reload failed"}))).into_response();
         }
     } else if should_refresh && response.status().is_success() {
-        if let Err(error) = state.dispatch.refresh_now().await {
+        if let Err(error) = state.dispatch.refresh_after_admin_change().await {
             tracing::warn!(
                 %error,
-                "managed admin mutation succeeded but local dispatch refresh failed; retaining last-good view"
+                "managed admin mutation saved; dispatch suspended because refresh failed"
             );
+            return (axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({"error": "Change saved; dispatch suspended because reload failed"}))).into_response();
         }
     }
     response
@@ -362,9 +364,9 @@ async fn prepare_request(
     Ok((request, context))
 }
 
-fn cursor_access_requirement() -> ProviderAccessRequirement {
+fn managed_access_requirement(provider: ProviderType) -> ProviderAccessRequirement {
     ProviderAccessRequirement {
-        provider_type: Some(ProviderType::Cursor),
+        provider_type: Some(provider),
         protocol_family: Some(ProtocolFamily::Anthropic),
         allow_x_api_key: true,
     }
@@ -495,7 +497,10 @@ mod tests {
     };
     use llm_access_support::provider_auth::validate_provider_key;
 
-    use super::{cursor_access_requirement, last_user_message_content, moderation_fallback_trace};
+    use super::{
+        last_user_message_content, managed_access_requirement, moderation_fallback_trace,
+        ProviderType,
+    };
 
     #[test]
     fn rejects_non_cursor_keys() {
@@ -513,7 +518,9 @@ mod tests {
             codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
         };
-        assert!(validate_provider_key(&key, cursor_access_requirement()).is_err());
+        assert!(
+            validate_provider_key(&key, managed_access_requirement(ProviderType::Cursor)).is_err()
+        );
     }
 
     #[test]

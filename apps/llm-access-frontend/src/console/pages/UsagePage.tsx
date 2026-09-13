@@ -36,7 +36,7 @@ import {
 } from "../model";
 
 interface UsageFilters {
-  provider: "" | "codex" | "kiro" | "cursor";
+  provider: "" | "codex" | "kiro" | "cursor" | "antigravity";
   keyId: string;
   model: string;
   account: string;
@@ -1074,7 +1074,7 @@ const CURSOR_REQUEST_PHASE_LABELS: Record<string, string> = {
 const CURSOR_REQUEST_PHASE_ORDER = Object.keys(CURSOR_REQUEST_PHASE_LABELS);
 
 function CursorRequestChainBreakdown(props: { detail: JsonObject; diagnostics: JsonObject }) {
-  if (text(props.diagnostics.protocol, "") !== "cursor-agent-run") return null;
+  if (!["cursor-agent-run", "antigravity-cloud-code"].includes(text(props.diagnostics.protocol, ""))) return null;
   const phases = asObject(props.diagnostics.timing_phases_ms);
   const keys = [
     ...CURSOR_REQUEST_PHASE_ORDER.filter((key) => typeof phases[key] === "number" && Number.isFinite(phases[key])),
@@ -1086,7 +1086,7 @@ function CursorRequestChainBreakdown(props: { detail: JsonObject; diagnostics: J
   const total = Math.max(1, numberValue(props.detail.latency_ms));
   return (
     <section className="console-usage-section">
-      <div className="console-section-head"><h3>Cursor / Grok 请求链路</h3></div>
+      <div className="console-section-head"><h3>{props.detail.provider_type === "antigravity" ? "Antigravity 请求链路" : "Cursor / Grok 请求链路"}</h3></div>
       <p className="console-muted">从本地鉴权、Snapshot 路由、账号准入到上游首包和下游完成的逐段耗时；全程不查询请求路径上的 PostgreSQL 或 Valkey。</p>
       <div className="console-timing-list">
         {keys.map((key) => {
@@ -1574,7 +1574,7 @@ function initialUsageFilters(): UsageFilters {
   const provider = params.get("provider") ?? window.location.pathname.split("/")[3];
   return {
     ...DEFAULT_FILTERS,
-    provider: provider === "codex" || provider === "kiro" || provider === "cursor" ? provider : "",
+    provider: provider === "codex" || provider === "kiro" || provider === "cursor" || provider === "antigravity" ? provider : "",
     keyId: params.get("key") ?? "",
     model: params.get("model") ?? "",
     account: params.get("account") ?? "",
@@ -1650,7 +1650,7 @@ export function UsagePage() {
     window.history.replaceState({}, "", `${window.location.pathname}${next ? `?${next}` : ""}`);
   }, [applied, offset]);
 
-  const loadKeys = useCallback(async (providers: Array<"codex" | "kiro" | "cursor">) => {
+  const loadKeys = useCallback(async (providers: Array<"codex" | "kiro" | "cursor" | "antigravity">) => {
     const missing = providers.filter((provider) => !keyCache.current[provider]);
     if (!missing.length) return;
     const snapshots = await Promise.all(missing.map(async (provider) => [provider, await gatewayApi.keys(provider, "?limit=200&offset=0").catch(() => ({}))] as const));
@@ -1684,7 +1684,7 @@ export function UsagePage() {
     setDetailLoading(true);
     try {
       const next = await gatewayApi.usageDetail(
-        (text(row.provider_type) || applied.provider) as "codex" | "kiro" | "cursor" | "",
+        (text(row.provider_type) || applied.provider) as "codex" | "kiro" | "cursor" | "antigravity" | "",
         text(row.id, ""),
       );
       if (detailRequest.current === requestId) setDetail(next);
@@ -1808,8 +1808,8 @@ export function UsagePage() {
         <form className="console-usage-filter" onSubmit={applyFilters}>
           <div className="console-usage-filter-primary">
             <DateTimeRangeFilter start={draft.start} end={draft.end} onChange={(range) => updateDraft(range)} />
-            <div className="console-usage-compact-field"><select aria-label="Provider" value={draft.provider} onChange={(event) => updateDraft({ provider: event.target.value as UsageFilters["provider"], keyId: "", model: "", account: "", endpoint: "" })}><option value="">全部 Provider</option><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option></select></div>
-            <div className="console-usage-compact-field"><select aria-label="Key" value={draft.keyId} onFocus={() => { if (!draft.provider) void loadKeys(["codex", "kiro", "cursor"]); }} onChange={(event) => updateDraft({ keyId: event.target.value })}><option value="">全部 Key</option>{keys.filter((key) => !draft.provider || key.provider_type === draft.provider).map((key) => <option key={text(key.id)} value={text(key.id)}>{text(key.name)} · {text(key.id)}</option>)}</select></div>
+            <div className="console-usage-compact-field"><select aria-label="Provider" value={draft.provider} onChange={(event) => updateDraft({ provider: event.target.value as UsageFilters["provider"], keyId: "", model: "", account: "", endpoint: "" })}><option value="">全部 Provider</option><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option><option value="antigravity">Antigravity</option></select></div>
+            <div className="console-usage-compact-field"><select aria-label="Key" value={draft.keyId} onFocus={() => { if (!draft.provider) void loadKeys(["codex", "kiro", "cursor", "antigravity"]); }} onChange={(event) => updateDraft({ keyId: event.target.value })}><option value="">全部 Key</option>{keys.filter((key) => !draft.provider || key.provider_type === draft.provider).map((key) => <option key={text(key.id)} value={text(key.id)}>{text(key.name)} · {text(key.id)}</option>)}</select></div>
             <div className="console-usage-compact-field"><input aria-label="账号" list="usage-accounts" value={draft.account} onChange={(event) => updateDraft({ account: event.target.value })} placeholder="全部账号" /></div>
             <div className="console-usage-compact-field"><input aria-label="模型" list="usage-models" value={draft.model} onChange={(event) => updateDraft({ model: event.target.value })} placeholder="全部模型" /></div>
             <button type="button" className={`console-usage-filter-expand ${advancedFiltersOpen ? "open" : ""}`} aria-expanded={advancedFiltersOpen} onClick={() => setAdvancedFiltersOpen((current) => !current)}>

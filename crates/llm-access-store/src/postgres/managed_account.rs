@@ -184,7 +184,13 @@ impl ManagedAccountStore for PostgresControlRepository {
             return Ok(None);
         };
         let proxy_context = self
-            .load_provider_proxy_resolution_context(core_store::PROVIDER_CURSOR)
+            .load_provider_proxy_resolution_context(
+                if record.upstream_provider == ManagedAccountProvider::Antigravity {
+                    core_store::PROVIDER_ANTIGRAVITY
+                } else {
+                    core_store::PROVIDER_CURSOR
+                },
+            )
             .await?;
         let proxy = resolve_provider_proxy_config_from_context(
             &record.proxy_mode,
@@ -389,7 +395,11 @@ impl PostgresControlRepository {
         &self,
         key: &AuthenticatedKey,
     ) -> anyhow::Result<Vec<ManagedAccountRoute>> {
-        if key.provider_type != core_store::PROVIDER_CURSOR {
+        if ![core_store::PROVIDER_CURSOR, core_store::PROVIDER_ANTIGRAVITY]
+            .contains(&key.provider_type.as_str())
+            || (self.managed_account_scope != core_store::AccountScope::All
+                && key.provider_type != self.managed_account_scope.provider_type().as_storage_str())
+        {
             return Ok(Vec::new());
         }
         let Some(bundle) = self.load_key_bundle_by_id(&key.key_id).await? else {
@@ -399,21 +409,26 @@ impl PostgresControlRepository {
             .list_managed_account_records()
             .await?
             .into_iter()
-            .filter(|account| account.status == core_store::KEY_STATUS_ACTIVE)
+            .filter(|account| {
+                account.status == core_store::KEY_STATUS_ACTIVE
+                    && (account.upstream_provider
+                        == core_store::ManagedAccountProvider::Antigravity)
+                        == (key.provider_type == core_store::PROVIDER_ANTIGRAVITY)
+            })
             .collect::<Vec<_>>();
         let defaults = records
             .iter()
             .map(|account| account.name.clone())
             .collect::<Vec<_>>();
         let selected = self
-            .resolve_route_account_names(core_store::PROVIDER_CURSOR, &bundle.route, defaults)
+            .resolve_route_account_names(&key.provider_type, &bundle.route, defaults)
             .await?;
         let route_strategy_at_event = match bundle.route.route_strategy.as_deref() {
             Some("fixed") => RouteStrategy::Fixed,
             _ => RouteStrategy::Auto,
         };
         let proxy_context = self
-            .load_provider_proxy_resolution_context(core_store::PROVIDER_CURSOR)
+            .load_provider_proxy_resolution_context(&key.provider_type)
             .await?;
         let by_name = records
             .into_iter()

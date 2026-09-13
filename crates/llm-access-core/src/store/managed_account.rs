@@ -16,7 +16,7 @@ pub const fn default_grok_auto_reset_threshold_percent() -> u64 {
 /// Provider-specific transport served by a managed data plane.
 ///
 /// Keys, groups, account policy, proxies, and usage all use the shared
-/// `cursor` control-plane provider. This discriminator is deliberately kept
+/// control-plane policy. This discriminator is deliberately kept
 /// on the account so the Cursor and Grok adapters can retain independent
 /// credential, selection, and request behavior.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -127,7 +127,7 @@ pub struct ManagedAccountIdentity {
 }
 
 /// One model exposed to the selected upstream account.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ManagedAccountModel {
     /// Exact model id accepted by the upstream request API.
     pub model_id: String,
@@ -144,6 +144,19 @@ pub struct ManagedAccountModel {
     pub context_window: Option<u64>,
     /// Provider-advertised output-token limit when available.
     pub max_completion_tokens: Option<u64>,
+    /// Provider-reported model allowance, absent when the upstream omits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<ManagedAccountModelQuota>,
+}
+
+/// A model's upstream allowance; independent model pools must not be summed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ManagedAccountModelQuota {
+    /// Remaining share in [0, 1]. Missing is unknown, not an exhausted
+    /// allowance.
+    pub remaining_fraction: Option<f64>,
+    /// Upstream RFC 3339 reset timestamp, when provided.
+    pub reset_at: Option<String>,
 }
 
 /// Subscription metadata reported by Cursor's current Dashboard API.
@@ -372,6 +385,14 @@ pub enum AccountScope {
 }
 
 impl AccountScope {
+    /// Key/group and usage provider owned by this data plane.
+    pub const fn provider_type(self) -> crate::provider::ProviderType {
+        match self {
+            Self::All | Self::Cursor => crate::provider::ProviderType::Cursor,
+            Self::Antigravity => crate::provider::ProviderType::Antigravity,
+        }
+    }
+
     /// Providers that may be queried and mutated by this data plane.
     pub const fn allowed_upstreams(self) -> &'static [crate::store::ManagedAccountProvider] {
         use crate::store::ManagedAccountProvider;

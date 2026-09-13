@@ -26,8 +26,13 @@ impl PostgresControlRepository {
             ProviderType::Kiro => {
                 "SELECT EXISTS(SELECT 1 FROM llm_kiro_accounts WHERE account_name = $1) AS exists"
             },
+            ProviderType::Antigravity => {
+                "SELECT EXISTS(SELECT 1 FROM llm_managed_accounts WHERE account_id = $1 AND \
+                 upstream_provider = 'antigravity') AS exists"
+            },
             ProviderType::Cursor => {
-                "SELECT EXISTS(SELECT 1 FROM llm_managed_accounts WHERE account_id = $1) AS exists"
+                "SELECT EXISTS(SELECT 1 FROM llm_managed_accounts WHERE account_id = $1 AND \
+                 upstream_provider <> 'antigravity') AS exists"
             },
         };
         let row = query(sql)

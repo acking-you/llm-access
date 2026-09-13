@@ -3,7 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{usage::ProxyTrafficTotals, PROVIDER_CODEX, PROVIDER_CURSOR, PROVIDER_KIRO};
+use super::{
+    usage::ProxyTrafficTotals, PROVIDER_ANTIGRAVITY, PROVIDER_CODEX, PROVIDER_CURSOR, PROVIDER_KIRO,
+};
 
 /// Admin-facing projection of one reusable upstream proxy config.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -162,7 +164,7 @@ pub struct AdminProxyBinding {
 
 /// Return the default unbound proxy binding views for supported providers.
 pub fn default_proxy_bindings() -> Vec<AdminProxyBinding> {
-    [PROVIDER_CODEX, PROVIDER_KIRO, PROVIDER_CURSOR]
+    [PROVIDER_CODEX, PROVIDER_KIRO, PROVIDER_CURSOR, PROVIDER_ANTIGRAVITY]
         .into_iter()
         .map(default_proxy_binding)
         .collect()

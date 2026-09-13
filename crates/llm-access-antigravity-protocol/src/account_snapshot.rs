@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use llm_access_core::store::{
-    ManagedAccountCredential, ManagedAccountIdentity, ManagedAccountModel, ManagedAccountPlan,
-    ManagedAccountSnapshot,
+    ManagedAccountCredential, ManagedAccountIdentity, ManagedAccountModel,
+    ManagedAccountModelQuota, ManagedAccountPlan, ManagedAccountSnapshot,
 };
 use llm_access_managed_protocol::account_snapshot::{
     RefreshedManagedAccountSnapshot, SnapshotUpstreamStatus, snapshot_http_status,
@@ -246,6 +246,18 @@ fn parse_antigravity_models(value: &Value) -> Vec<ManagedAccountModel> {
                 aliases: Vec::new(),
                 context_window: value_u64(model, "maxTokens"),
                 max_completion_tokens: value_u64(model, "maxOutputTokens"),
+                quota: model
+                    .get("quotaInfo")
+                    .filter(|quota| quota.is_object())
+                    .map(|quota| ManagedAccountModelQuota {
+                        remaining_fraction: quota
+                            .get("remainingFraction")
+                            .and_then(Value::as_f64)
+                            .filter(|fraction| {
+                                fraction.is_finite() && (0.0..=1.0).contains(fraction)
+                            }),
+                        reset_at: value_string(quota, "resetTime"),
+                    }),
             })
         })
         .collect()
@@ -303,6 +315,39 @@ fn value_u64(value: &Value, field: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn model_quota_preserves_zero_unknown_reset_and_fraction_precision() {
+        let models = parse_antigravity_models(&json!({"models": {
+            "gemini-full": {"quotaInfo": {"remainingFraction": 0.9593925, "resetTime": "2026-09-13T13:28:23Z"}},
+            "gemini-empty": {"quotaInfo": {"remainingFraction": 0}},
+            "gemini-unknown": {},
+            "gemini-invalid": {"quotaInfo": {"remainingFraction": 1.5}},
+            "gemini-unreported": {"quotaInfo": {"resetTime": "2026-09-13T13:28:23Z"}}
+        }}));
+        let quota = |id: &str| {
+            models
+                .iter()
+                .find(|model| model.model_id == id)
+                .expect("model")
+                .quota
+                .as_ref()
+        };
+        assert_eq!(quota("gemini-full").expect("quota").remaining_fraction, Some(0.9593925));
+        assert_eq!(
+            quota("gemini-full").expect("quota").reset_at.as_deref(),
+            Some("2026-09-13T13:28:23Z")
+        );
+        assert_eq!(quota("gemini-empty").expect("quota").remaining_fraction, Some(0.0));
+        assert!(quota("gemini-unknown").is_none());
+        assert_eq!(quota("gemini-invalid").expect("quota").remaining_fraction, None);
+        assert_eq!(
+            quota("gemini-unreported")
+                .expect("quota")
+                .remaining_fraction,
+            None
+        );
+    }
+
     #[test]
     fn antigravity_snapshot_preserves_ineligible_tier_reason() {
         let warnings = antigravity_ineligible_tier_warnings(&json!({

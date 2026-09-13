@@ -138,7 +138,10 @@ fn codex_usage_diagnostics(event: &UsageEvent) -> Option<serde_json::Value> {
 fn account_input_tokens(event: &UsageEvent) -> (i64, i64, i64) {
     let uncached = event.input_uncached_tokens.max(0);
     let cached = event.input_cached_tokens.max(0);
-    if event.provider_type != crate::provider::ProviderType::Cursor {
+    if !matches!(
+        event.provider_type,
+        crate::provider::ProviderType::Cursor | crate::provider::ProviderType::Antigravity
+    ) {
         return (uncached, cached, codex_cache_write_input_tokens(event));
     }
     let write = event
@@ -167,6 +170,22 @@ fn codex_cache_write_input_tokens(event: &UsageEvent) -> i64 {
 }
 
 fn account_usage_pricing_tier(event: &UsageEvent, model: &str) -> String {
+    if event.provider_type == crate::provider::ProviderType::Antigravity
+        && matches!(
+            model,
+            "gemini-2.5-pro" | "gemini-3.1-pro-high" | "gemini-3.1-pro-low" | "gemini-pro-agent"
+        )
+    {
+        return if event
+            .input_uncached_tokens
+            .saturating_add(event.input_cached_tokens)
+            > 200_000
+        {
+            "long_context_standard".to_string()
+        } else {
+            standard_pricing_tier()
+        };
+    }
     // Exact published model policy, not a prefix guess or a Key quota multiplier.
     // https://developers.openai.com/api/docs/models/gpt-6-astra
     if event.provider_type != crate::provider::ProviderType::Codex || model != "gpt-6-astra" {

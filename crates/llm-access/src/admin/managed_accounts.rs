@@ -1,7 +1,6 @@
-//! Scoped managed account administration and Cursor key/group adapters.
+//! Scoped account, key, and group administration for managed gateways.
 //!
-//! The handlers reuse the shared admin policy and store traits from the parent
-//! module, but the router is mounted only by the standalone Cursor binary.
+//! Cursor and Antigravity mount separate routers over shared policy stores.
 
 use llm_access_core::store::{ManagedAccountPatch, NewManagedAccount};
 #[cfg(feature = "cursor-providers")]
@@ -139,6 +138,23 @@ pub(super) fn router(state: ManagedAccountAdminState) -> axum::Router {
 /// operator-facing route namespace.
 pub(super) fn antigravity_router(state: ManagedAccountAdminState) -> axum::Router {
     axum::Router::new()
+        .route("/admin/antigravity-gateway/keys", axum::routing::get(list_keys).post(create_key))
+        .route(
+            "/admin/antigravity-gateway/keys/{key_id}",
+            axum::routing::patch(patch_key).delete(delete_key),
+        )
+        .route(
+            "/admin/antigravity-gateway/account-groups",
+            axum::routing::get(list_account_groups).post(create_account_group),
+        )
+        .route(
+            "/admin/antigravity-gateway/account-group-options",
+            axum::routing::get(list_account_group_options),
+        )
+        .route(
+            "/admin/antigravity-gateway/account-groups/{group_id}",
+            axum::routing::patch(patch_account_group).delete(delete_account_group),
+        )
         .route(
             "/admin/antigravity-gateway/accounts",
             axum::routing::get(list_accounts).post(create_account),
@@ -158,7 +174,6 @@ pub(super) fn antigravity_router(state: ManagedAccountAdminState) -> axum::Route
         .with_state(state)
 }
 
-#[cfg(feature = "cursor-providers")]
 async fn list_keys(
     State(state): State<ManagedAccountAdminState>,
     headers: HeaderMap,
@@ -174,11 +189,15 @@ async fn list_keys(
     let filter = admin_key_page_query(&query);
     let page = match state
         .admin_key_store
-        .list_admin_keys_filtered_page(Some(PROVIDER_CURSOR), &filter, page_request)
+        .list_admin_keys_filtered_page(
+            Some(state.scope().provider_type().as_storage_str()),
+            &filter,
+            page_request,
+        )
         .await
     {
         Ok(page) => page,
-        Err(_) => return internal_error("Failed to list Cursor gateway keys").into_response(),
+        Err(_) => return internal_error("Failed to list managed gateway keys").into_response(),
     };
     let config = match state.admin_config_store.get_admin_runtime_config().await {
         Ok(config) => config,
@@ -197,7 +216,6 @@ async fn list_keys(
     .into_response()
 }
 
-#[cfg(feature = "cursor-providers")]
 async fn create_key(
     State(state): State<ManagedAccountAdminState>,
     headers: HeaderMap,
@@ -223,11 +241,11 @@ async fn create_key(
     }
     let secret = generate_secret();
     let key = NewAdminKey {
-        id: generate_id("cursor-key"),
+        id: generate_id(&format!("{}-key", state.scope().provider_type().as_storage_str())),
         name,
         key_hash: sha256_hex(secret.as_bytes()),
         secret,
-        provider_type: PROVIDER_CURSOR.to_string(),
+        provider_type: state.scope().provider_type().as_storage_str().to_string(),
         protocol_family: PROTOCOL_ANTHROPIC.to_string(),
         public_visible: false,
         quota_billable_limit: request.quota_billable_limit,
@@ -237,11 +255,10 @@ async fn create_key(
     };
     match state.admin_key_store.create_admin_key(key).await {
         Ok(key) => Json(key).into_response(),
-        Err(_) => internal_error("Failed to create Cursor gateway key").into_response(),
+        Err(_) => internal_error("Failed to create managed gateway key").into_response(),
     }
 }
 
-#[cfg(feature = "cursor-providers")]
 async fn patch_key(
     State(state): State<ManagedAccountAdminState>,
     headers: HeaderMap,
@@ -251,21 +268,31 @@ async fn patch_key(
     if let Err(response) = ensure_admin_access(&headers) {
         return response.into_response();
     }
-    if !admin_key_matches_provider(state.admin_key_store.as_ref(), &key_id, PROVIDER_CURSOR).await {
-        return not_found("Cursor gateway key not found").into_response();
+    if !admin_key_matches_provider(
+        state.admin_key_store.as_ref(),
+        &key_id,
+        state.scope().provider_type().as_storage_str(),
+    )
+    .await
+    {
+        return not_found("managed gateway key not found").into_response();
     }
-    let patch = match normalize_key_patch_for_cursor(request) {
+    let patch = match normalize_key_patch_for_managed(request) {
         Ok(patch) => patch,
         Err(response) => return response.into_response(),
     };
+    if let Err(error) = validate_managed_key_route(&state, &key_id, &patch).await {
+        return error.into_response();
+    }
     match state.admin_key_store.patch_admin_key(&key_id, patch).await {
-        Ok(Some(key)) if key.provider_type == PROVIDER_CURSOR => Json(key).into_response(),
-        Ok(_) => not_found("Cursor gateway key not found").into_response(),
-        Err(_) => internal_error("Failed to update Cursor gateway key").into_response(),
+        Ok(Some(key)) if key.provider_type == state.scope().provider_type().as_storage_str() => {
+            Json(key).into_response()
+        },
+        Ok(_) => not_found("managed gateway key not found").into_response(),
+        Err(_) => internal_error("Failed to update managed gateway key").into_response(),
     }
 }
 
-#[cfg(feature = "cursor-providers")]
 async fn delete_key(
     State(state): State<ManagedAccountAdminState>,
     headers: HeaderMap,
@@ -274,8 +301,14 @@ async fn delete_key(
     if let Err(response) = ensure_admin_access(&headers) {
         return response.into_response();
     }
-    if !admin_key_matches_provider(state.admin_key_store.as_ref(), &key_id, PROVIDER_CURSOR).await {
-        return not_found("Cursor gateway key not found").into_response();
+    if !admin_key_matches_provider(
+        state.admin_key_store.as_ref(),
+        &key_id,
+        state.scope().provider_type().as_storage_str(),
+    )
+    .await
+    {
+        return not_found("managed gateway key not found").into_response();
     }
     match state.admin_key_store.delete_admin_key(&key_id).await {
         Ok(Some(key)) => Json(DeleteResponse {
@@ -283,12 +316,11 @@ async fn delete_key(
             id: key.id,
         })
         .into_response(),
-        Ok(None) => not_found("Cursor gateway key not found").into_response(),
-        Err(_) => internal_error("Failed to delete Cursor gateway key").into_response(),
+        Ok(None) => not_found("managed gateway key not found").into_response(),
+        Err(_) => internal_error("Failed to delete managed gateway key").into_response(),
     }
 }
 
-#[cfg(feature = "cursor-providers")]
 async fn list_account_groups(
     State(state): State<ManagedAccountAdminState>,
     headers: HeaderMap,
@@ -298,13 +330,12 @@ async fn list_account_groups(
         state.admin_account_group_store.as_ref(),
         headers,
         query,
-        PROVIDER_CURSOR,
-        "Cursor gateway",
+        state.scope().provider_type().as_storage_str(),
+        "managed gateway",
     )
     .await
 }
 
-#[cfg(feature = "cursor-providers")]
 async fn list_account_group_options(
     State(state): State<ManagedAccountAdminState>,
     headers: HeaderMap,
@@ -312,46 +343,84 @@ async fn list_account_group_options(
     list_account_group_options_for_provider(
         state.admin_account_group_store.as_ref(),
         headers,
-        PROVIDER_CURSOR,
-        "Cursor gateway",
+        state.scope().provider_type().as_storage_str(),
+        "managed gateway",
     )
     .await
 }
 
-#[cfg(feature = "cursor-providers")]
 async fn create_account_group(
     State(state): State<ManagedAccountAdminState>,
     headers: HeaderMap,
     Json(request): Json<CreateLlmGatewayAccountGroupRequest>,
 ) -> Response {
+    if let Err(error) = ensure_admin_access(&headers) {
+        return error.into_response();
+    }
+    if let Err(error) = validate_managed_account_names(&state, &request.account_names).await {
+        return error.into_response();
+    }
     create_account_group_for_provider(
         state.admin_account_group_store.as_ref(),
         headers,
         request,
-        PROVIDER_CURSOR,
-        "cursor-group",
+        state.scope().provider_type().as_storage_str(),
+        &format!("{}-group", state.scope().provider_type().as_storage_str()),
     )
     .await
 }
 
-#[cfg(feature = "cursor-providers")]
 async fn patch_account_group(
     State(state): State<ManagedAccountAdminState>,
     headers: HeaderMap,
     Path(group_id): Path<String>,
     Json(request): Json<PatchLlmGatewayAccountGroupRequest>,
 ) -> Response {
+    if let Err(error) = ensure_admin_access(&headers) {
+        return error.into_response();
+    }
+    if let Err(error) =
+        validate_managed_account_names(&state, request.account_names.as_deref().unwrap_or(&[]))
+            .await
+    {
+        return error.into_response();
+    }
+    if let Some(names) = &request.account_names {
+        let count = names
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        if count != 1 {
+            let keys = match state.admin_key_store.list_admin_keys().await {
+                Ok(keys) => keys,
+                Err(_) => {
+                    return internal_error("Failed to validate group key bindings").into_response()
+                },
+            };
+            if keys.iter().any(|key| {
+                key.provider_type == state.scope().provider_type().as_storage_str()
+                    && key.account_group_id.as_deref() == Some(&group_id)
+                    && key.route_strategy.as_deref() == Some("fixed")
+            }) {
+                return bad_request(
+                    "a group used by fixed routing must retain exactly one account",
+                )
+                .into_response();
+            }
+        }
+    }
     patch_account_group_for_provider(
         state.admin_account_group_store.as_ref(),
         headers,
         group_id,
         request,
-        PROVIDER_CURSOR,
+        state.scope().provider_type().as_storage_str(),
     )
     .await
 }
 
-#[cfg(feature = "cursor-providers")]
 async fn delete_account_group(
     State(state): State<ManagedAccountAdminState>,
     headers: HeaderMap,
@@ -362,7 +431,7 @@ async fn delete_account_group(
         state.admin_key_store.as_ref(),
         headers,
         group_id,
-        PROVIDER_CURSOR,
+        state.scope().provider_type().as_storage_str(),
     )
     .await
 }
@@ -566,7 +635,7 @@ async fn get_account_usage(
     get_admin_account_usage(
         state.admin_account_usage_store.as_ref(),
         headers,
-        ProviderType::Cursor,
+        state.scope().provider_type(),
         name,
     )
     .await
@@ -601,11 +670,89 @@ async fn refresh_account_upstream(
     }
 }
 
-#[cfg(feature = "cursor-providers")]
-fn normalize_key_patch_for_cursor(
+async fn validate_managed_account_names(
+    state: &ManagedAccountAdminState,
+    names: &[String],
+) -> Result<(), AdminHttpError> {
+    for name in names {
+        if state
+            .managed_account_store
+            .get_managed_account(name.trim())
+            .await
+            .map_err(|_| internal_error("Failed to validate account binding"))?
+            .is_none()
+        {
+            return Err(bad_request("account binding must belong to this gateway account pool"));
+        }
+    }
+    Ok(())
+}
+
+async fn validate_managed_key_route(
+    state: &ManagedAccountAdminState,
+    key_id: &str,
+    patch: &AdminKeyPatch,
+) -> Result<(), AdminHttpError> {
+    // Status/quota edits must remain usable even if an old route needs repair.
+    if patch.route_strategy.is_none()
+        && patch.account_group_id.is_none()
+        && patch.fixed_account_name.is_none()
+        && patch.auto_account_names.is_none()
+        && patch.status.as_deref() != Some("active")
+    {
+        return Ok(());
+    }
+    let key = state
+        .admin_key_store
+        .get_admin_key(key_id)
+        .await
+        .map_err(|_| internal_error("Failed to load key route"))?
+        .ok_or_else(|| not_found("managed gateway key not found"))?;
+    let strategy = patch
+        .route_strategy
+        .as_ref()
+        .unwrap_or(&key.route_strategy)
+        .as_deref()
+        .unwrap_or("auto");
+    let group_id = patch
+        .account_group_id
+        .as_ref()
+        .unwrap_or(&key.account_group_id);
+    if let Some(id) = group_id {
+        let groups = state
+            .admin_account_group_store
+            .list_admin_account_groups(state.scope().provider_type().as_storage_str())
+            .await
+            .map_err(|_| internal_error("Failed to validate account group"))?;
+        let group = groups
+            .iter()
+            .find(|group| &group.id == id)
+            .ok_or_else(|| bad_request("account group must belong to this gateway"))?;
+        if strategy == "fixed" && group.account_names.len() != 1 {
+            return Err(bad_request("fixed routing requires exactly one account in the group"));
+        }
+    } else if strategy == "fixed" {
+        let fixed = patch
+            .fixed_account_name
+            .as_ref()
+            .unwrap_or(&key.fixed_account_name)
+            .as_ref()
+            .ok_or_else(|| bad_request("fixed routing requires an account or account group"))?;
+        validate_managed_account_names(state, std::slice::from_ref(fixed)).await?;
+    }
+    if let Some(Some(names)) = &patch.auto_account_names {
+        validate_managed_account_names(state, names).await?;
+    }
+    if let Some(Some(name)) = &patch.fixed_account_name {
+        validate_managed_account_names(state, std::slice::from_ref(name)).await?;
+    }
+    Ok(())
+}
+
+fn normalize_key_patch_for_managed(
     mut request: PatchLlmGatewayKeyRequest,
 ) -> Result<AdminKeyPatch, AdminHttpError> {
-    // Cursor shares the common key route, quota, limits, moderation, and full
+    // Managed gateways share key route, quota, limits, moderation, and full
     // request logging fields. Other Codex/Kiro-only switches are intentionally
     // ignored instead of creating a parallel key schema for this adapter.
     request.public_visible = None;
@@ -1166,7 +1313,7 @@ mod tests {
             "codex_fast_enabled": true
         }))
         .expect("request");
-        let patch = normalize_key_patch_for_cursor(request).expect("Cursor key patch");
+        let patch = normalize_key_patch_for_managed(request).expect("Cursor key patch");
 
         assert_eq!(patch.codex_full_request_logging_enabled, Some(true));
         assert_eq!(patch.codex_fast_enabled, None);

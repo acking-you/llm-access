@@ -29,7 +29,6 @@ pub async fn initialize(
     scope: crate::AccountScope,
     process_name: &str,
 ) -> anyhow::Result<(AppState, Arc<PostgresControlRepository>, Duration)> {
-    let allowed_upstreams = scope.allowed_upstreams();
     std::fs::create_dir_all(&config.state_root)
         .with_context(|| format!("create managed state root `{}`", config.state_root.display()))?;
     let journal_dir = config.journal_dir();
@@ -97,11 +96,11 @@ pub async fn initialize(
 
     let (monitor, completions) = MonitorHandle::with_completion_channel();
 
-    let dispatch = ManagedDispatchCache::initialize(ManagedDispatchSource::new_for_upstreams(
+    let dispatch = ManagedDispatchCache::initialize(ManagedDispatchSource::new_for_scope(
         repository.clone() as Arc<dyn AdminKeyStore>,
         repository.clone() as Arc<dyn ProviderRouteStore>,
         repository.clone() as Arc<dyn ManagedAccountStore>,
-        allowed_upstreams,
+        scope,
     ))
     .await
     .context("load initial local managed dispatch snapshot")?;

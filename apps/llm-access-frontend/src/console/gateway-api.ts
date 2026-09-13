@@ -71,7 +71,7 @@ function json(method: string, body?: JsonValue): RequestInit {
 }
 
 export interface UsageQuery {
-  provider?: "codex" | "kiro" | "cursor" | "";
+  provider?: "codex" | "kiro" | "cursor" | "antigravity" | "";
   limit?: number;
   offset?: number;
   key_id?: string;
@@ -148,7 +148,7 @@ export const gatewayApi = {
       })}`,
     );
   },
-  usageDetail: (_provider: "codex" | "kiro" | "cursor" | "" | undefined, id: string) =>
+  usageDetail: (_provider: "codex" | "kiro" | "cursor" | "antigravity" | "" | undefined, id: string) =>
     request<JsonObject>(`/admin/llm-gateway/usage/${encodeURIComponent(id)}`),
   moderationSessionsByReviewId: (reviewId: string) =>
     request<JsonObject>(`/admin/llm-gateway/moderation/banned-sessions${queryString({ q: reviewId, status: "all", limit: 5 })}`),

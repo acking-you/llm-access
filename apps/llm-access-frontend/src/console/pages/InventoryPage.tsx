@@ -1,3 +1,4 @@
+import { AntigravityQuotaSummary } from "../antigravity-quota";
 import { quotaResetTime, quotaWindowLabel, snapshotTime } from "../codex-account-snapshot";
 import { CodexCapacityCell, CapacityFreshness, useCodexAccountRuntime } from "../codex-capacity";
 // Live Codex/Kiro inventory and create-key UI. StaticFlow Yew
@@ -58,6 +59,8 @@ export type InventoryKind =
   | "cursor-keys"
   | "cursor-accounts"
   | "cursor-groups"
+  | "antigravity-keys"
+  | "antigravity-groups"
   | "antigravity-accounts";
 
 interface RowAction {
@@ -417,6 +420,23 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       template: { name: "", upstream_provider: "grok", label: null, email: null, user_id: null, auth_json: { access: "", refresh: "", expires_at_ms: null, issuer: "https://auth.x.ai", client_id: "b1a00492-073a-47ea-816f-4c329264a828" }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
     }],
   },
+  "antigravity-keys": {
+    eyebrow: "ANTIGRAVITY ACCESS", title: "Antigravity Keys",
+    description: "管理 Antigravity Key 的配额、账号绑定、并发、审核与完整请求日志。",
+    basePath: "/admin/antigravity-gateway/keys", listKey: "keys", idField: "id",
+    columns: keyColumns, supportsServerSearch: true, patchable: true, deletable: true,
+    create: { label: "创建 Key", path: "/admin/antigravity-gateway/keys",
+      description: "服务端生成 Antigravity Key，可用于 Messages 和 Responses；创建后可配置账号绑定。",
+      template: { name: "", quota_billable_limit: 0, request_max_concurrency: null, request_min_start_interval_ms: null } },
+  },
+  "antigravity-groups": {
+    eyebrow: "ANTIGRAVITY ROUTING", title: "Antigravity 账号组",
+    description: "将 Antigravity 账号集合绑定到 Key。",
+    basePath: "/admin/antigravity-gateway/account-groups", listKey: "groups", idField: "id",
+    patchable: true, deletable: true, columns: configsPlaceholderGroups(),
+    create: { label: "创建账号组", path: "/admin/antigravity-gateway/account-groups",
+      description: "选择 Antigravity 账号池中的账号。", template: { name: "", account_names: [] } },
+  },
   "antigravity-accounts": {
     eyebrow: "ANTIGRAVITY POOL",
     title: "Antigravity 账号池",
@@ -431,6 +451,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       nameColumn,
       { key: "upstream_provider", label: "上游", render: (row) => <Pill tone="info">{text(row.upstream_provider, "antigravity")}</Pill> },
       statusColumn,
+      { key: "upstream_snapshot.models", label: "上游剩余额度", render: (row) => <AntigravityQuotaSummary account={row} /> },
       { key: "email", label: "Email", render: (row) => text(row.email, "—") },
       { key: "has_access_token", label: "Access Token", render: (row) => <Pill tone={row.has_access_token ? "success" : "danger"}>{row.has_access_token ? "present" : "missing"}</Pill> },
       { key: "upstream_snapshot_at_ms", label: "上游刷新", render: (row) => <span className="mono small">{formatTime(row.upstream_snapshot_at_ms)}</span> },
@@ -476,7 +497,7 @@ function configsPlaceholderGroups(): Column[] {
 }
 
 function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
-  if (kind === "codex-keys" || kind === "kiro-keys" || kind === "cursor-keys") {
+  if (kind === "codex-keys" || kind === "kiro-keys" || kind === "cursor-keys" || kind === "antigravity-keys") {
     return {
       name: row.name ?? "",
       status: row.status ?? "active",
@@ -518,7 +539,7 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
       kiro_billable_model_multipliers_override_json: row.kiro_billable_model_multipliers_override_json ?? null,
     };
   }
-  if (kind === "codex-groups" || kind === "kiro-groups" || kind === "cursor-groups") {
+  if (kind === "codex-groups" || kind === "kiro-groups" || kind === "cursor-groups" || kind === "antigravity-groups") {
     return { name: row.name ?? "", account_names: row.account_names ?? [] };
   }
   if (kind === "cursor-accounts" || kind === "antigravity-accounts") {
@@ -683,14 +704,14 @@ export function InventoryPage(props: { kind: InventoryKind }) {
       }
       if (props.kind === "codex-accounts" && unhealthyOnly) query.set("unhealthy_only", "true");
       if (props.kind === "kiro-status" && issue) query.set("issue", issue);
-      const keyProvider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : null;
+      const keyProvider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : props.kind === "antigravity-keys" ? "antigravity" : null;
       const resourceRequest = keyProvider
         ? gatewayApi.keys(keyProvider, query.toString())
         : gatewayApi.request<JsonObject>(`${config.basePath}?${query.toString()}`);
       // Key editor options are loaded only after an editor is opened. The list
       // itself only needs the paged Key response and remains fast on large pools.
-      if (props.kind === "codex-groups" || props.kind === "kiro-groups" || props.kind === "cursor-groups") {
-        const provider = props.kind === "codex-groups" ? "codex" : props.kind === "kiro-groups" ? "kiro" : "cursor";
+      if (props.kind === "codex-groups" || props.kind === "kiro-groups" || props.kind === "cursor-groups" || props.kind === "antigravity-groups") {
+        const provider = props.kind === "codex-groups" ? "codex" : props.kind === "kiro-groups" ? "kiro" : props.kind === "antigravity-groups" ? "antigravity" : "cursor";
         try {
           const accountInventory = await fetchAllAccountOptions(provider);
           setKeyAccountOptions(accountInventory.accounts);
@@ -772,7 +793,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   }, []);
 
   useEffect(() => {
-    const provider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : null;
+    const provider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : props.kind === "antigravity-keys" ? "antigravity" : null;
     if (provider && selected) void loadEditorOptions(provider);
   }, [loadEditorOptions, props.kind, selected]);
 
@@ -832,7 +853,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const resetCreditRows = resetCredits ? listAt(resetCredits.details, "credits") : [];
   const mutationPath = (row: JsonObject) => `${config.basePath}/${encodeURIComponent(text(row[config.idField]))}`;
   const accountProvider: InventoryProvider | null = props.kind === "codex-accounts" ? "codex" : props.kind === "kiro-accounts" ? "kiro" : props.kind === "cursor-accounts" ? "cursor" : props.kind === "antigravity-accounts" ? "antigravity" : null;
-  const keyProvider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : null;
+  const keyProvider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : props.kind === "antigravity-keys" ? "antigravity" : null;
   const accountWorkspaceOpen = accountProvider !== null && selected !== null;
   const keyWorkspaceOpen = keyProvider !== null && selected !== null;
   const resourceWorkspaceOpen = accountWorkspaceOpen || keyWorkspaceOpen;
@@ -1159,7 +1180,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
                 ))}
               </div>
             ) : null}
-            {props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys" ? (
+            {props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys" || props.kind === "antigravity-keys" ? (
               <section className="console-account-section">
                 <div className="console-section-head">
                   <h3>完整 Key</h3>
@@ -1247,9 +1268,9 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         initialValue={dialog?.template}
         pending={dialogPending}
         error={dialogError}
-        fieldOptions={props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts" || props.kind === "kiro-upstreams" ? dialogFieldOptions : undefined}
-        fieldMultiOptions={props.kind === "codex-groups" || props.kind === "kiro-groups" || props.kind === "cursor-groups" ? dialogFieldMultiOptions : undefined}
-        wide={props.kind !== "codex-groups" && props.kind !== "kiro-groups" && props.kind !== "cursor-groups"}
+        fieldOptions={props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys" || props.kind === "antigravity-keys" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts" || props.kind === "kiro-upstreams" ? dialogFieldOptions : undefined}
+        fieldMultiOptions={props.kind === "codex-groups" || props.kind === "kiro-groups" || props.kind === "cursor-groups" || props.kind === "antigravity-groups" ? dialogFieldMultiOptions : undefined}
+        wide={props.kind !== "codex-groups" && props.kind !== "kiro-groups" && props.kind !== "cursor-groups" && props.kind !== "antigravity-groups"}
         sparse={dialog?.sparse === true}
         onClose={() => { if (!dialogPending) setDialog(null); }}
         onSubmit={(value) => void executeDialog(value)}

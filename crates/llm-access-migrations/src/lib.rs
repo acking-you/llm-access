@@ -481,6 +481,16 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "managed_accounts",
         sql: include_str!("../migrations/postgres/0091_managed_accounts.sql"),
     },
+    SqlMigration {
+        version: 92,
+        name: "antigravity_control_plane",
+        sql: include_str!("../migrations/postgres/0092_antigravity_control_plane.sql"),
+    },
+    SqlMigration {
+        version: 93,
+        name: "antigravity_model_prices",
+        sql: include_str!("../migrations/postgres/0093_antigravity_model_prices.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

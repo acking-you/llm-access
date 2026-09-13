@@ -14,7 +14,7 @@ function counter(value: unknown): number | null {
 /** Read explicit accounting metadata, not model/account name heuristics. */
 export function cursorUsageTokens(row: ObjectValue) {
   const diagnostics = object(row.routing_diagnostics_json);
-  if (diagnostics.protocol !== "cursor-agent-run") return null;
+  if (diagnostics.protocol !== "cursor-agent-run" && diagnostics.protocol !== "antigravity-cloud-code") return null;
   const observation = object(diagnostics.cursor_usage);
   const hasObservation = Object.keys(observation).length > 0;
   const input = counter(observation.input_tokens);

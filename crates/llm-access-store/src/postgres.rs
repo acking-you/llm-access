@@ -1003,6 +1003,7 @@ impl ControlStore for PostgresControlRepository {
 
 #[cfg(test)]
 mod tests {
+    mod antigravity_control_tests;
     mod astra_pricing_tests;
     mod codex_snapshot_tests;
     mod rpm_exemption_tests;

@@ -569,7 +569,7 @@ fn normalize_usage_query(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     if provider_type.is_some_and(|value| ProviderType::from_storage_str(value).is_none()) {
-        return Err("provider_type must be `codex`, `kiro`, or `cursor`");
+        return Err("provider_type must be `codex`, `kiro`, `cursor`, or `antigravity`");
     }
     let (start_ms, end_ms) = normalize_usage_time_range(request.start_ms, request.end_ms);
     let source = match request
@@ -1065,7 +1065,7 @@ mod tests {
 
     #[test]
     fn shared_usage_queries_preserve_provider_filter_and_fixed_routes_keep_their_scope() {
-        for provider in ["codex", "kiro", "cursor"] {
+        for provider in ["codex", "kiro", "cursor", "antigravity"] {
             let request = || ListUsageEventsRequest {
                 provider_type: Some(format!(" {provider} ")),
                 ..ListUsageEventsRequest::default()

@@ -13,6 +13,8 @@ pub enum ProviderType {
     Kiro,
     /// Cursor AgentService/Run Anthropic adapter (`llm-access-cursor`).
     Cursor,
+    /// Google Antigravity managed gateway.
+    Antigravity,
 }
 
 impl ProviderType {
@@ -22,6 +24,7 @@ impl ProviderType {
             "codex" => Some(Self::Codex),
             "kiro" => Some(Self::Kiro),
             "cursor" => Some(Self::Cursor),
+            "antigravity" => Some(Self::Antigravity),
             _ => None,
         }
     }
@@ -32,6 +35,7 @@ impl ProviderType {
             Self::Codex => "codex",
             Self::Kiro => "kiro",
             Self::Cursor => "cursor",
+            Self::Antigravity => "antigravity",
         }
     }
 }
