@@ -10,19 +10,28 @@ use futures_util::{Stream, StreamExt};
 use llm_access_support::sse::SseDecoder;
 use serde_json::{Value, json};
 
-pub(super) fn stream_response(upstream: reqwest::Response, model: &str) -> Response {
-    let state = State::new(upstream.bytes_stream(), model);
+use crate::usage::UsageTracker;
+
+pub(super) fn stream_response(
+    upstream: reqwest::Response,
+    model: &str,
+    usage: UsageTracker,
+) -> Response {
+    let handle = usage.handle.clone();
+    let state = State::new(upstream.bytes_stream(), model, usage);
     let stream = futures_util::stream::unfold(state, |mut state| async move {
         state
             .next()
             .await
             .map(|bytes| (Ok::<_, Infallible>(bytes), state))
     });
-    (
+    let mut response = (
         [("content-type", "text/event-stream"), ("cache-control", "no-cache")],
         Body::from_stream(stream),
     )
-        .into_response()
+        .into_response();
+    response.extensions_mut().insert(handle);
+    response
 }
 fn event(kind: &str, value: Value) -> Bytes {
     Bytes::from(format!("event: {kind}\ndata: {value}\n\n"))
@@ -38,11 +47,10 @@ struct State<S> {
     saw_finish: bool,
     has_tools: bool,
     stop_reason: &'static str,
-    input: u64,
-    output: u64,
+    usage: UsageTracker,
 }
 impl<S> State<S> {
-    fn new(upstream: S, model: &str) -> Self {
+    fn new(upstream: S, model: &str, usage: UsageTracker) -> Self {
         Self {
             upstream,
             decoder: SseDecoder::default(),
@@ -54,8 +62,7 @@ impl<S> State<S> {
             saw_finish: false,
             has_tools: false,
             stop_reason: "end_turn",
-            input: 0,
-            output: 0,
+            usage,
         }
     }
     fn close(&mut self, out: &mut Vec<u8>) {
@@ -87,12 +94,7 @@ impl<S> State<S> {
         if root.get("error").is_some() {
             anyhow::bail!("Cloud Code rejected the streaming request");
         }
-        self.input = root["usageMetadata"]["promptTokenCount"]
-            .as_u64()
-            .unwrap_or(self.input);
-        self.output = root["usageMetadata"]["candidatesTokenCount"]
-            .as_u64()
-            .unwrap_or(self.output);
+        self.usage.observe(root);
         let Some(candidate) = root["candidates"].as_array().and_then(|c| c.first()) else {
             return Ok(());
         };
@@ -214,7 +216,8 @@ where
                     } else {
                         self.stop_reason
                     };
-                    out.extend(event("message_delta",json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"input_tokens":self.input,"output_tokens":self.output}})));
+                    let (input, output, read, write) = self.usage.snapshot().messages_counts();
+                    out.extend(event("message_delta",json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"input_tokens":input,"output_tokens":output,"cache_read_input_tokens":read,"cache_creation_input_tokens":write}})));
                     out.extend(event("message_stop", json!({"type":"message_stop"})));
                     return Some(Bytes::from(out));
                 },
@@ -258,11 +261,24 @@ mod tests {
             .chunks(1)
             .map(|b| Ok::<_, std::io::Error>(Bytes::copy_from_slice(b)))
             .collect::<Vec<_>>();
-        let mut state = State::new(futures_util::stream::iter(chunks), "gemini-fixture");
+        let (monitor, mut completions) =
+            llm_access_managed_protocol::monitor::MonitorHandle::with_completion_channel();
+        monitor.request_started(
+            "stream-usage",
+            None,
+            llm_access_managed_protocol::monitor::EndpointKind::Responses,
+        );
+        let tracker = UsageTracker::new(Some(monitor.clone()), "stream-usage".into());
+        let mut state = State::new(futures_util::stream::iter(chunks), "gemini-fixture", tracker);
         let mut all = Vec::new();
         while let Some(chunk) = state.next().await {
             all.extend(chunk);
         }
+        monitor.request_completed("stream-usage", 200, None, None);
+        let completion = completions.recv().await.expect("monitored completion");
+        assert_eq!(completion.input_tokens, Some(12));
+        assert_eq!(completion.output_tokens, Some(8));
+        assert!(completion.usage_provenance.expect("usage").complete());
         let mut converter = llm_access_managed_protocol::openai::AnthropicToResponses::new(
             "response-fixture".into(),
             "gemini-fixture".into(),
@@ -328,7 +344,11 @@ mod tests {
         for input in [vec![Err(std::io::Error::other("lost stream"))], vec![Ok(
             Bytes::from_static(b"data: {\"candidates\":[]}"),
         )]] {
-            let mut state = State::new(futures_util::stream::iter(input), "gemini-fixture");
+            let mut state = State::new(
+                futures_util::stream::iter(input),
+                "gemini-fixture",
+                UsageTracker::new(None, "broken".into()),
+            );
             let mut all = Vec::new();
             while let Some(chunk) = state.next().await {
                 all.extend(chunk);

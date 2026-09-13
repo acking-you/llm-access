@@ -213,8 +213,9 @@ impl Provider for AntigravityProvider {
             Ok(r) => r,
             Err((s, m)) => return json_error(s, "upstream_error", m),
         };
+        let mut usage = crate::usage::UsageTracker::new(ctx.monitor.clone(), ctx.req_id.clone());
         if body.stream {
-            return stream_response(upstream, &model);
+            return stream_response(upstream, &model, usage);
         }
         let bytes = match upstream.bytes().await {
             Ok(b) => b,
@@ -231,6 +232,7 @@ impl Provider for AntigravityProvider {
             },
         };
         let root = value.get("response").unwrap_or(&value);
+        usage.observe(root);
         let reason = root
             .pointer("/candidates/0/finishReason")
             .and_then(Value::as_str);
@@ -246,7 +248,7 @@ impl Provider for AntigravityProvider {
         }
         let mut output = extract_output(&bytes);
         output.max_tokens = reason == Some("MAX_TOKENS");
-        anthropic_response(&model, &output)
+        usage.attach(anthropic_response(&model, &output, &usage.snapshot()))
     }
 }
 fn normalize_model(model: &str) -> String {
@@ -513,8 +515,6 @@ fn image_part(v: &Value) -> Option<Value> {
 struct Output {
     text: String,
     thinking: String,
-    input: u64,
-    output: u64,
     tools: Vec<Value>,
     citations: Vec<Value>,
     max_tokens: bool,
@@ -557,12 +557,6 @@ fn extract_output(bytes: &[u8]) -> Output {
                 }
             }
         }
-        out.input = x["usageMetadata"]["promptTokenCount"]
-            .as_u64()
-            .unwrap_or(out.input);
-        out.output = x["usageMetadata"]["candidatesTokenCount"]
-            .as_u64()
-            .unwrap_or(out.output);
         let grounding = x["groundingMetadata"].as_object().or_else(|| {
             x["candidates"]
                 .as_array()
@@ -593,7 +587,11 @@ fn extract_output(bytes: &[u8]) -> Output {
     }
     out
 }
-fn anthropic_response(model: &str, o: &Output) -> Response {
+fn anthropic_response(
+    model: &str,
+    o: &Output,
+    usage: &llm_access_managed_protocol::usage::UsageProvenance,
+) -> Response {
     let mut content = Vec::new();
     if !o.thinking.is_empty() {
         content.push(json!({"type":"thinking","thinking":o.thinking}));
@@ -615,7 +613,8 @@ fn anthropic_response(model: &str, o: &Output) -> Response {
         }
         content.push(json!({"type":"tool_use","id":id,"name":call["name"].as_str().unwrap_or("tool"),"input":call.get("args").cloned().unwrap_or_else(||json!({}))}));
     }
-    Json(json!({"id":format!("msg_{}",uuid::Uuid::new_v4().simple()),"type":"message","role":"assistant","model":model,"content":content,"stop_reason":if o.max_tokens{"max_tokens"}else if o.tools.is_empty(){"end_turn"}else{"tool_use"},"usage":{"input_tokens":o.input,"output_tokens":o.output}})).into_response()
+    let (input, output, read, write) = usage.messages_counts();
+    Json(json!({"id":format!("msg_{}",uuid::Uuid::new_v4().simple()),"type":"message","role":"assistant","model":model,"content":content,"stop_reason":if o.max_tokens{"max_tokens"}else if o.tools.is_empty(){"end_turn"}else{"tool_use"},"usage":{"input_tokens":input,"output_tokens":output,"cache_read_input_tokens":read,"cache_creation_input_tokens":write}})).into_response()
 }
 #[path = "stream.rs"]
 mod stream;
@@ -728,8 +727,11 @@ mod tests {
     #[tokio::test]
     async fn buffered_response_preserves_function_signature_for_next_turn() {
         let upstream = json!({"candidates":[{"content":{"parts":[{"functionCall":{"id":"up-buffered","name":"read_file","args":{"path":"file"}},"thoughtSignature":"opaque-buffered"}]},"finishReason":"STOP"}]});
-        let messages =
-            anthropic_response("gemini-fixture", &extract_output(upstream.to_string().as_bytes()));
+        let messages = anthropic_response(
+            "gemini-fixture",
+            &extract_output(upstream.to_string().as_bytes()),
+            &Default::default(),
+        );
         let bytes = axum::body::to_bytes(messages.into_body(), usize::MAX)
             .await
             .unwrap();
