@@ -432,15 +432,7 @@ async fn fetch_antigravity_project(
                 // to an eligible paid Google AI tier. Once a paid tier is
                 // selected, that unrelated capability warning must not mark
                 // the account as unavailable.
-                if !value
-                    .get("paidTier")
-                    .and_then(|tier| {
-                        value_string(tier, "name").or_else(|| value_string(tier, "id"))
-                    })
-                    .is_some()
-                {
-                    warnings.extend(antigravity_ineligible_tier_warnings(&value));
-                }
+                warnings.extend(antigravity_project_warnings(&value, tier.as_deref()));
                 if project.is_none() && tier.is_none() && warnings.is_empty() {
                     warnings.push(
                         "Antigravity project response did not include a project or tier"
@@ -535,6 +527,10 @@ fn antigravity_ineligible_tier_warnings(value: &Value) -> Vec<String> {
             format!("Antigravity tier '{tier_name}' is unavailable: {reason}")
         })
         .collect()
+}
+
+fn antigravity_project_warnings(value: &Value, selected_tier: Option<&str>) -> Vec<String> {
+    if selected_tier.is_some() { Vec::new() } else { antigravity_ineligible_tier_warnings(value) }
 }
 
 async fn fetch_grok_snapshot(
@@ -968,6 +964,21 @@ mod tests {
             "Antigravity tier 'Antigravity' is unavailable: UNSUPPORTED_LOCATION — Your current \
              account is not eligible in this location."
         ]);
+    }
+
+    #[test]
+    fn antigravity_paid_current_tier_suppresses_free_location_warning() {
+        let value = json!({
+            "currentTier": {"name": "Google AI Pro"},
+            "ineligibleTiers": [{
+                "tierName": "Antigravity",
+                "reasonCode": "UNSUPPORTED_LOCATION"
+            }]
+        });
+        let tier = value
+            .get("currentTier")
+            .and_then(|tier| value_string(tier, "name").or_else(|| value_string(tier, "id")));
+        assert_eq!(antigravity_project_warnings(&value, tier.as_deref()), Vec::<String>::new());
     }
 }
 
