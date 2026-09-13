@@ -437,7 +437,7 @@ function CursorUpstreamSection(props: { account: JsonObject }) {
     <section className="console-account-section">
       <div className="console-section-head">
         <div><h3>上游额度、模型与实际账单</h3><small>读取并保存当前账号的上游额度、重置时间和实际账单。</small></div>
-        <Pill tone="info">{provider === "grok" ? "Grok Billing" : provider === "grok_bot" ? "Grok Bot 额度" : "Cursor Dashboard"}</Pill>
+        <Pill tone="info">{provider === "antigravity" ? "Antigravity 模型目录" : provider === "grok" ? "Grok Billing" : provider === "grok_bot" ? "Grok Bot 额度" : "Cursor Dashboard"}</Pill>
       </div>
       {provider === "cursor" ? (
         <>

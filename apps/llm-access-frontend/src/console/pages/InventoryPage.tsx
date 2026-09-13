@@ -432,12 +432,6 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       { key: "upstream_provider", label: "上游", render: (row) => <Pill tone="info">{text(row.upstream_provider, "antigravity")}</Pill> },
       statusColumn,
       { key: "email", label: "Email", render: (row) => text(row.email, "—") },
-      { key: "upstream_snapshot.models", label: "可用模型", render: (row) => {
-        const models = listAt(row.upstream_snapshot, "models");
-        const labels = models.map((model) => text(model.display_name, text(model.model_id, text(model.display_model_id)))).filter(Boolean);
-        const full = labels.join(", ");
-        return <span className="mono small" title={full || "上游尚未返回模型目录"}>{labels.length > 0 ? labels.join(", ") : "—"}</span>;
-      } },
       { key: "has_access_token", label: "Access Token", render: (row) => <Pill tone={row.has_access_token ? "success" : "danger"}>{row.has_access_token ? "present" : "missing"}</Pill> },
       { key: "upstream_snapshot_at_ms", label: "上游刷新", render: (row) => <span className="mono small">{formatTime(row.upstream_snapshot_at_ms)}</span> },
       { key: "request_max_concurrency", label: "并发", render: (row) => text(row.request_max_concurrency, "∞") },
