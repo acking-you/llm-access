@@ -127,5 +127,48 @@ async fn antigravity_migration_keeps_secrets_totals_and_disjoint_routes() {
         .any(|p| p.provider_type == ProviderType::Antigravity
             && p.model == "gemini-3-flash"
             && p.output_price_per_million_usd == 3.0));
+    let batch = llm_access_core::store::UsageRollupBatch::from_usage_events(
+        "ag-control-batch".into(),
+        None,
+        500,
+        &[llm_access_core::usage::UsageEvent {
+            provider_type: ProviderType::Antigravity,
+            key_id: "ag-owned".into(),
+            account_name: Some("ag-control-fixture".into()),
+            mapped_model: Some("gemini-3-flash".into()),
+            input_uncached_tokens: 2,
+            input_cached_tokens: 3,
+            output_tokens: 4,
+            billable_tokens: 9,
+            created_at_ms: 500,
+            usage_missing: false,
+            ..Default::default()
+        }],
+    )
+    .expect("batch");
+    for _ in 0..2 {
+        repo.apply_usage_rollup_batches(std::slice::from_ref(&batch))
+            .await
+            .expect("AG account rollup");
+    }
+    let account = repo
+        .get_admin_account_usage(ProviderType::Antigravity, "ag-control-fixture")
+        .await
+        .expect("account usage")
+        .expect("account");
+    assert_eq!(account.billable_tokens, 9);
+    assert_eq!(
+        (account.input_uncached_tokens, account.input_cached_tokens, account.output_tokens),
+        (2, 3, 4)
+    );
+    assert_eq!(account.unpriced_model_count, 0);
+    assert_eq!(
+        repo.get_admin_key("ag-owned")
+            .await
+            .expect("key")
+            .expect("key")
+            .remaining_billable,
+        954
+    );
     client.close().await;
 }

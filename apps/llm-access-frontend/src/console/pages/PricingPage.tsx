@@ -86,7 +86,7 @@ export function PricingPage() {
           offset += accounts.length;
         }
       }
-      for (const model of listAt(await gatewayApi.models(), "models")) entries.push({ provider: "kiro", model: text(model.model_id, "") });
+      for (const model of listAt(await gatewayApi.models(), "models")) entries.push({ provider: "kiro", model: text(model.target_model_id, text(model.model_id, "")) });
       setCatalog([...new Map(entries.filter((entry) => entry.model).map((entry) => [`${entry.provider}:${entry.model}`, entry])).values()]);
       setCoverageChecked(true);
     } catch (error) {
@@ -178,7 +178,7 @@ export function PricingPage() {
 
       <InlineNotice tone="info">Antigravity 金额按公开 Token 参考价估算，不代表订阅实际扣款。Gemini Pro 输入超过 200,000 Token 时，整次请求输入 ×2、输出 ×1.5；Gemini 3.6 / 3.7 / 3.8 当前促销参考价截至 2026-12-31。未知单价保持未定价。</InlineNotice>
       {coverageChecked ? <Panel title={`当前账号目录中 ${missingPrices.length} 项未定价`}>
-        <p className="muted">检查 Antigravity、Cursor 账号快照和 Kiro 模型目录。自动选模按实际返回的模型计价；内部模型需要自定义价格，图像模型需要区分文本与图像输出单价。</p>
+        <p className="muted">检查 Antigravity、Cursor 账号快照和 Kiro 实际路由目标。自动选模按实际返回的模型计价；内部模型需要自定义价格，图像模型需要区分文本与图像输出单价。</p>
         {missingPrices.length === 0 ? <InlineNotice tone="success">当前目录全部已配置价格。</InlineNotice> : <div className="console-table-wrap"><table className="console-table"><thead><tr><th>Provider</th><th>模型</th><th>状态</th><th>操作</th></tr></thead><tbody>{missingPrices.map((entry) => <tr key={`${entry.provider}:${entry.model}`}><td>{entry.provider}</td><td className="mono">{entry.model}</td><td>待定价</td><td><button type="button" className="ghost" onClick={() => { setEditingKey(null); setDraft({ ...EMPTY_DRAFT, provider: entry.provider, model: entry.model }); }}>配置价格</button></td></tr>)}</tbody></table></div>}
       </Panel> : null}
 
