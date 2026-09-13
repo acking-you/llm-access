@@ -1,20 +1,18 @@
 //! Cursor AgentService/Run protocol and native-tool bridge.
 
 pub mod account_snapshot;
-pub mod anthropic;
+pub use llm_access_managed_protocol::anthropic;
 pub mod config;
 pub mod grok_reset;
-pub mod logging;
+pub use llm_access_managed_protocol::logging;
 pub mod managed_auth;
-pub mod monitor;
-pub mod openai;
+pub use llm_access_managed_protocol::{monitor, openai};
 pub mod paths;
-pub mod project;
-pub mod provider;
+pub use llm_access_managed_protocol::{project, provider};
 pub mod providers;
 pub mod registry;
 pub mod retry;
-pub mod server;
+pub use llm_access_managed_protocol::server;
 
 pub use crate::{
     anthropic::{
@@ -24,3 +22,8 @@ pub use crate::{
     provider::{Provider, RequestContext},
     registry::Registry,
 };
+
+pub mod catalog;
+
+#[cfg(test)]
+mod protocol_integration_tests;

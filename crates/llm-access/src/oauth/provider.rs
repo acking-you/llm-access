@@ -6,8 +6,10 @@ use anyhow::Context;
 use base64::Engine;
 /// Public client registration used by the current Codex login implementation.
 pub use llm_access_core::store::CODEX_OAUTH_CLIENT_ID as CODEX_CLIENT_ID;
-use llm_access_core::store::{AdminCursorAccountCredential, CursorUpstream, ProviderProxyConfig};
-use llm_access_cursor_protocol::{account_snapshot, managed_auth};
+use llm_access_core::store::{
+    ManagedAccountCredential, ManagedAccountProvider, ProviderProxyConfig,
+};
+use llm_access_managed_protocol::{account_snapshot, managed_auth};
 use llm_access_store::oauth::{OAuthCredential, OAuthProvider};
 use serde_json::{json, Value};
 /// Public client registration used by Cursor Desktop 3.18.25.
@@ -62,7 +64,9 @@ pub fn credential_metadata(provider: OAuthProvider, raw: &str) -> anyhow::Result
             .and_then(|value| value.get("chatgpt_account_id"))
             .and_then(Value::as_str)
     });
-    let subject = if provider == OAuthProvider::Codex {
+    let subject = if provider == OAuthProvider::Antigravity {
+        token_string(&identity, &["sub", "id"]).map(str::to_string)
+    } else if provider == OAuthProvider::Codex {
         llm_access_core::store::codex_auth_principal_id(raw)
     } else {
         token_string(&claims, &["sub", "principal_id"]).map(str::to_string)
@@ -115,15 +119,19 @@ pub(super) async fn refreshed_auth(credential: &OAuthCredential) -> anyhow::Resu
             .await
         },
         OAuthProvider::Cursor | OAuthProvider::Grok | OAuthProvider::GrokBot => {
-            let admin = cursor_credential(credential, &credential.auth_json);
+            let admin = managed_credential(credential, &credential.auth_json);
             let decoded = managed_auth::decode_admin_credential(&admin)?;
-            let refreshed = managed_auth::refresh_managed_auth_json(&credential.auth_json, decoded)
+            let refreshed = refresh_family_auth(&credential.auth_json, decoded)
                 .await?
                 .context("OAuth refresh token was rejected or is missing")?;
             managed_auth::encode_refreshed_auth_json(&credential.auth_json, &refreshed)
         },
         OAuthProvider::Antigravity => {
-            refresh_antigravity_auth(&credential.auth_json, credential.proxy.as_ref()).await
+            llm_access_antigravity_protocol::oauth::refresh_auth(
+                &credential.auth_json,
+                credential.proxy.as_ref(),
+            )
+            .await
         },
     }
 }
@@ -150,9 +158,10 @@ pub(super) async fn inspect(
             metadata["quota"] = quota;
         },
         OAuthProvider::Cursor | OAuthProvider::Grok | OAuthProvider::GrokBot => {
-            let snapshot =
-                account_snapshot::fetch_admin_cursor_snapshot(&cursor_credential(credential, auth))
-                    .await?;
+            let snapshot = crate::managed_snapshot_refresh::fetch_snapshot(&managed_credential(
+                credential, auth,
+            ))
+            .await?;
             metadata["email"] = json!(snapshot.email);
             if credential.session.provider == OAuthProvider::GrokBot {
                 // Dashboard ids and OAuth subjects are separate namespaces.
@@ -166,100 +175,24 @@ pub(super) async fn inspect(
             metadata["quota"] = serde_json::to_value(snapshot.snapshot)?;
         },
         OAuthProvider::Antigravity => {
-            let root: Value = serde_json::from_str(auth)?;
-            let tokens = root.get("tokens").unwrap_or(&root);
-            let access = token_string(tokens, &["access_token", "accessToken", "access"])
-                .context("Antigravity credential has no access token")?;
-            let http = client(credential.proxy.as_ref())?;
-            let identity: Value = http
-                .get("https://www.googleapis.com/oauth2/v2/userinfo")
-                .bearer_auth(access)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            metadata["email"] = identity.get("email").cloned().unwrap_or(Value::Null);
-            metadata["subject"] = identity.get("id").cloned().unwrap_or(Value::Null);
-            metadata["project_id"] = fetch_antigravity_project(&http, access)
-                .await?
-                .map_or(Value::Null, Value::String);
+            let snapshot = llm_access_antigravity_protocol::account_snapshot::fetch_snapshot(
+                &managed_credential(credential, auth),
+            )
+            .await?;
+            metadata["email"] = json!(snapshot.email);
+            metadata["subject"] = json!(snapshot.user_id);
+            metadata["plan"] = json!(snapshot.snapshot.identity.subscription_tier);
+            metadata["quota"] = serde_json::to_value(snapshot.snapshot)?;
         },
     }
     Ok(metadata)
 }
 
-async fn refresh_antigravity_auth(
-    auth: &str,
-    proxy: Option<&ProviderProxyConfig>,
-) -> anyhow::Result<String> {
-    let root: Value = serde_json::from_str(auth)?;
-    let tokens = root.get("tokens").unwrap_or(&root);
-    let refresh = token_string(tokens, &["refresh_token", "refreshToken", "refresh"])
-        .context("Antigravity credential has no refresh token")?;
-    let (client_id, client_secret) = llm_access_core::store::antigravity_oauth_client();
-    let http = client(proxy)?;
-    let value: Value = http
-        .post("https://oauth2.googleapis.com/token")
-        .form(&[
-            ("client_id", client_id.as_str()),
-            ("client_secret", client_secret.as_str()),
-            ("refresh_token", refresh),
-            ("grant_type", "refresh_token"),
-        ])
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let access = required_json_string(&value, "access_token")?;
-    let mut updated = root;
-    let target = updated
-        .as_object_mut()
-        .context("Antigravity auth must be a JSON object")?;
-    target.insert("access_token".into(), Value::String(access));
-    if let Some(seconds) = value.get("expires_in").and_then(Value::as_u64) {
-        target.insert(
-            "expires_at_ms".into(),
-            json!(super::now_ms().saturating_add((seconds as i64).saturating_mul(1000))),
-        );
-    }
-    Ok(serde_json::to_string(&updated)?)
-}
-
-async fn fetch_antigravity_project(
-    client: &reqwest::Client,
-    access: &str,
-) -> anyhow::Result<Option<String>> {
-    let response = client
-        .post("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
-        .bearer_auth(access)
-        .header("user-agent", "antigravity")
-        .json(&json!({"metadata":{"ideType":"ANTIGRAVITY"}}))
-        .send()
-        .await?;
-    if !response.status().is_success() {
-        return Ok(None);
-    }
-    Ok(response.json::<Value>().await?["cloudaicompanionProject"]
-        .as_str()
-        .map(str::to_string))
-}
-
-fn required_json_string(value: &Value, field: &str) -> anyhow::Result<String> {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty())
-        .map(str::to_string)
-        .context(format!("response has no {field}"))
-}
-
-pub(super) fn cursor_credential(
+pub(super) fn managed_credential(
     credential: &OAuthCredential,
     auth: &str,
-) -> AdminCursorAccountCredential {
-    AdminCursorAccountCredential {
+) -> ManagedAccountCredential {
+    ManagedAccountCredential {
         name: credential
             .session
             .binding
@@ -268,13 +201,13 @@ pub(super) fn cursor_credential(
             .unwrap_or(&credential.session.id)
             .clone(),
         upstream_provider: if credential.session.provider == OAuthProvider::Grok {
-            CursorUpstream::Grok
+            ManagedAccountProvider::Grok
         } else if credential.session.provider == OAuthProvider::GrokBot {
-            CursorUpstream::GrokBot
+            ManagedAccountProvider::GrokBot
         } else if credential.session.provider == OAuthProvider::Antigravity {
-            CursorUpstream::Antigravity
+            ManagedAccountProvider::Antigravity
         } else {
-            CursorUpstream::Cursor
+            ManagedAccountProvider::Cursor
         },
         auth_json: auth.into(),
         proxy: credential.proxy.clone(),
@@ -318,16 +251,13 @@ pub(super) async fn revoke(credential: &OAuthCredential) -> anyhow::Result<&'sta
                 .send()
                 .await?
         },
+        #[cfg(feature = "cursor-providers")]
         OAuthProvider::Cursor | OAuthProvider::GrokBot => {
             let Some(access) = access else {
                 return Ok("local_only");
             };
             client
-                .post(format!(
-                    "{}/auth/logout",
-                    llm_access_cursor_protocol::config::cursor_auth_base_url()
-                        .trim_end_matches('/')
-                ))
+                .post(format!("{}/auth/logout", cursor_auth_base_url().trim_end_matches('/')))
                 .header(
                     "x-cursor-client-type",
                     if credential.session.provider == OAuthProvider::GrokBot {
@@ -340,6 +270,10 @@ pub(super) async fn revoke(credential: &OAuthCredential) -> anyhow::Result<&'sta
                 .send()
                 .await?
         },
+        #[cfg(not(feature = "cursor-providers"))]
+        OAuthProvider::Cursor | OAuthProvider::GrokBot => {
+            anyhow::bail!("OAuth provider is not enabled in this data plane")
+        },
         OAuthProvider::Grok => unreachable!("handled above"),
         OAuthProvider::Antigravity => return Ok("local_only"),
     };
@@ -347,6 +281,25 @@ pub(super) async fn revoke(credential: &OAuthCredential) -> anyhow::Result<&'sta
         anyhow::bail!("upstream revocation returned HTTP {}", response.status().as_u16());
     }
     Ok("revoked")
+}
+
+async fn refresh_family_auth(
+    auth: &str,
+    credential: llm_access_managed_protocol::provider::ManagedCredential,
+) -> anyhow::Result<Option<llm_access_managed_protocol::provider::ManagedCredential>> {
+    #[cfg(feature = "cursor-providers")]
+    {
+        llm_access_cursor_protocol::managed_auth::refresh_managed_auth_json(auth, credential).await
+    }
+    #[cfg(not(feature = "cursor-providers"))]
+    {
+        let _ = (auth, credential);
+        anyhow::bail!("OAuth provider is not enabled in this data plane")
+    }
+}
+#[cfg(feature = "cursor-providers")]
+fn cursor_auth_base_url() -> String {
+    llm_access_cursor_protocol::config::cursor_auth_base_url()
 }
 
 #[cfg(test)]

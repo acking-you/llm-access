@@ -2,19 +2,19 @@
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
-use anyhow::{Context, bail};
+use anyhow::{bail, Context};
 use axum::{
-    Json, Router,
     extract::{DefaultBodyLimit, Path, RawQuery, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
-    middleware::{Next, from_fn_with_state},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::{from_fn_with_state, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
+    Json, Router,
 };
 use base64::Engine;
 use llm_access_core::store::OAuthProvider;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use url::Url;
@@ -731,52 +731,22 @@ async fn save_completed_login(state: &AppState, id: &str) -> ApiResult {
     };
     let mut imported_account_name = None;
     let result = match result {
-        Ok(saved) if provider == OAuthProvider::Antigravity => {
-            // An Antigravity login is an account import, not just an OAuth
-            // receipt.  Create the routing account immediately so the first
-            // API request works without a second console operation.
-            let account_name = format!("antigravity-{}", id.split('-').next().unwrap_or(id));
-            let metadata = &saved["session"]["metadata"];
-            let account_body = json!({
-                "name": account_name,
-                "label": metadata["email"].as_str().unwrap_or("Antigravity"),
-                "email": metadata["email"],
-                "user_id": metadata["subject"],
-                "request_max_concurrency": 4,
-                "request_rpm_limit": 60,
-            });
-            match state
-                .gateway
-                .request(
-                    provider,
-                    Method::POST,
-                    &format!("/sessions/{id}/cursor-account"),
-                    Some(&account_body),
-                )
-                .await
-            {
-                Ok(_) => {
-                    imported_account_name = Some(account_name);
-                    Ok(saved)
-                },
-                Err(error) => {
-                    // A lost response can cause the browser to retry after
-                    // the account was already committed.  Treat an existing
-                    // deterministic binding as success while preserving
-                    // genuine account-creation failures.
-                    match state
-                        .gateway
-                        .request(provider, Method::GET, &format!("/bindings/{account_name}"), None)
-                        .await
-                    {
-                        Ok(value) if value["session"]["id"].as_str() == Some(id) => {
-                            imported_account_name = Some(account_name);
-                            Ok(saved)
-                        },
-                        _ => Err(error),
-                    }
-                },
-            }
+        Ok(saved)
+            if provider == OAuthProvider::Antigravity
+                && saved
+                    .pointer("/session/binding/account_name")
+                    .and_then(Value::as_str)
+                    .is_some() =>
+        {
+            imported_account_name = saved
+                .pointer("/session/binding/account_name")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Ok(saved)
+        },
+
+        Ok(_) if provider == OAuthProvider::Antigravity => {
+            Err(ApiError(StatusCode::CONFLICT, "OAuth account binding is not saved".into()))
         },
         other => other,
     };
@@ -807,7 +777,10 @@ async fn retry_save(State(state): State<AppState>, Path(id): Path<String>) -> Ap
 async fn login_status(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let flows = state.flows.lock().await;
     let entry = flows.get(&id).ok_or_else(|| {
-        ApiError(StatusCode::NOT_FOUND, "登录不存在或程序已重启，请重新登录".into())
+        ApiError(
+            StatusCode::NOT_FOUND,
+            "登录进度已过期；已保存的 OAuth 可在列表中继续创建账号".into(),
+        )
     })?;
     Ok(Json(json!(entry.view)))
 }
@@ -834,6 +807,7 @@ struct Mutation {
     provider: OAuthProvider,
     new_oauth_id: Option<String>,
     renewal_credential: Option<String>,
+    account_name: Option<String>,
 }
 async fn mutate(
     State(state): State<AppState>,
@@ -842,10 +816,25 @@ async fn mutate(
 ) -> ApiResult {
     uuid::Uuid::parse_str(&id)
         .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "无效的 OAuth ID".into()))?;
-    if !matches!(action.as_str(), "logout" | "replace" | "refresh" | "inference-credential") {
+    if !matches!(
+        action.as_str(),
+        "logout" | "replace" | "refresh" | "inference-credential" | "managed-account"
+    ) {
         return Err(ApiError(StatusCode::NOT_FOUND, "Unknown OAuth operation".into()));
     }
-    let payload = if action == "replace" {
+    let payload = if action == "managed-account" {
+        if body.provider != OAuthProvider::Antigravity {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "This account operation requires Antigravity".into(),
+            ));
+        }
+        let name = body
+            .account_name
+            .filter(|name| !name.trim().is_empty() && name.len() <= 128)
+            .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "请输入账号名".into()))?;
+        json!({"name":name,"request_max_concurrency":4,"request_rpm_limit":60,"proxy_mode":"inherit"})
+    } else if action == "replace" {
         let replacement = body
             .new_oauth_id
             .context("replacement is missing")
@@ -884,7 +873,7 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use axum::body::{Body, to_bytes};
+    use axum::body::{to_bytes, Body};
     use tower::ServiceExt;
 
     use super::*;

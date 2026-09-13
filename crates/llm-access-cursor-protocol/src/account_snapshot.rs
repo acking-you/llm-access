@@ -5,71 +5,25 @@
 //! last-good result so account list rendering never performs an upstream N+1
 //! request and transient failures do not erase useful state.
 
-use std::{fmt, time::Duration};
+use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use llm_access_core::store::{
-    AdminCursorAccountCredential, AdminCursorModelBilledUsage, AdminCursorUpstreamIdentity,
-    AdminCursorUpstreamModel, AdminCursorUpstreamPlan, AdminCursorUpstreamSnapshot,
-    AdminCursorUpstreamUsage, CursorUpstream,
+    ManagedAccountCredential, ManagedAccountIdentity, ManagedAccountModel, ManagedAccountPlan,
+    ManagedAccountProvider, ManagedAccountSnapshot, ManagedAccountUsage, ManagedModelBilledUsage,
 };
 use serde_json::{Value, json};
 
 const CURSOR_CONNECT_USER_AGENT: &str = "connect-es/1.6.1";
-const ANTIGRAVITY_USER_AGENT: &str = "antigravity/1.0";
-const ANTIGRAVITY_LOAD_PROJECT_ENDPOINTS: &[&str] = &[
-    "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
-    "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
-    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist",
-];
-const ANTIGRAVITY_MODELS_ENDPOINTS: &[&str] = &[
-    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels",
-    "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
-    "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
-];
-
-#[derive(Debug)]
-struct SnapshotUpstreamStatus {
-    provider: &'static str,
-    status: u16,
-}
-
-impl fmt::Display for SnapshotUpstreamStatus {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} upstream returned HTTP {}", self.provider, self.status)
-    }
-}
-
-impl std::error::Error for SnapshotUpstreamStatus {}
-
-/// Whether a metadata snapshot failed because its bearer was rejected.
-pub fn is_snapshot_authentication_error(error: &anyhow::Error) -> bool {
-    snapshot_http_status(error) == Some(401)
-}
-
-/// HTTP status retained through snapshot error context, without its response
-/// body.
-pub fn snapshot_http_status(error: &anyhow::Error) -> Option<u16> {
-    error.chain().find_map(|cause| {
-        cause
-            .downcast_ref::<SnapshotUpstreamStatus>()
-            .map(|status| status.status)
-    })
-}
-
-/// Snapshot together with identity fields promoted onto the account row for
-/// search and compact inventory rendering.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RefreshedAdminCursorSnapshot {
-    pub email: Option<String>,
-    pub user_id: Option<String>,
-    pub snapshot: AdminCursorUpstreamSnapshot,
-}
+use llm_access_managed_protocol::account_snapshot::SnapshotUpstreamStatus;
+pub use llm_access_managed_protocol::account_snapshot::{
+    RefreshedManagedAccountSnapshot, is_snapshot_authentication_error, snapshot_http_status,
+};
 
 /// Query the upstream APIs owned by the credential's provider.
-pub async fn fetch_admin_cursor_snapshot(
-    credential: &AdminCursorAccountCredential,
-) -> anyhow::Result<RefreshedAdminCursorSnapshot> {
+pub async fn fetch_snapshot(
+    credential: &ManagedAccountCredential,
+) -> anyhow::Result<RefreshedManagedAccountSnapshot> {
     let auth: Value = serde_json::from_str(&credential.auth_json)
         .context("managed Cursor account auth is not valid JSON")?;
     let access_token = json_string(&auth, &["accessToken", "access_token", "access"])
@@ -85,10 +39,14 @@ pub async fn fetch_admin_cursor_snapshot(
     .context("build Cursor account snapshot client")?;
 
     match credential.upstream_provider {
-        CursorUpstream::Cursor => fetch_cursor_snapshot(&client, &access_token).await,
-        CursorUpstream::Grok => fetch_grok_snapshot(&client, &access_token, credential).await,
-        CursorUpstream::GrokBot => fetch_grok_bot_snapshot(&client, &access_token, &auth).await,
-        CursorUpstream::Antigravity => fetch_antigravity_snapshot(&client, &access_token).await,
+        ManagedAccountProvider::Cursor => fetch_cursor_snapshot(&client, &access_token).await,
+        ManagedAccountProvider::Grok => {
+            fetch_grok_snapshot(&client, &access_token, credential).await
+        },
+        ManagedAccountProvider::GrokBot => {
+            fetch_grok_bot_snapshot(&client, &access_token, &auth).await
+        },
+        _ => anyhow::bail!("account provider is outside the Cursor/Grok scope"),
     }
 }
 
@@ -96,7 +54,7 @@ async fn fetch_grok_bot_snapshot(
     client: &reqwest::Client,
     token: &str,
     auth: &Value,
-) -> anyhow::Result<RefreshedAdminCursorSnapshot> {
+) -> anyhow::Result<RefreshedManagedAccountSnapshot> {
     fetch_grok_bot_snapshot_at(client, token, auth, &crate::config::cursor_auth_base_url()).await
 }
 
@@ -105,7 +63,7 @@ async fn fetch_grok_bot_snapshot_at(
     token: &str,
     auth: &Value,
     base: &str,
-) -> anyhow::Result<RefreshedAdminCursorSnapshot> {
+) -> anyhow::Result<RefreshedManagedAccountSnapshot> {
     let call = |service: &'static str, method: &'static str| {
         let mut request = client
             .post(format!("{}/{service}/{method}", base.trim_end_matches('/')))
@@ -153,7 +111,7 @@ async fn fetch_grok_bot_snapshot_at(
             Vec::new()
         },
     };
-    let identity = AdminCursorUpstreamIdentity {
+    let identity = ManagedAccountIdentity {
         email: value_string(&me, "email"),
         user_id: value_string(&me, "userId")
             .or_else(|| value_i64(&me, "userId").map(|v| v.to_string())),
@@ -162,14 +120,14 @@ async fn fetch_grok_bot_snapshot_at(
         subscription_tier: value_string(&status, "grokPlanLabel")
             .or_else(|| value_string(&status, "includedUsageSuperGrokPlan")),
     };
-    Ok(RefreshedAdminCursorSnapshot {
+    Ok(RefreshedManagedAccountSnapshot {
         email: identity.email.clone(),
         user_id: identity.user_id.clone(),
-        snapshot: AdminCursorUpstreamSnapshot {
+        snapshot: ManagedAccountSnapshot {
             reset_credits: None,
             identity,
             plan: None,
-            usage: Some(AdminCursorUpstreamUsage {
+            usage: Some(ManagedAccountUsage {
                 total_percent_used: status.get("usagePercent").and_then(Value::as_f64),
                 // These are proto3 booleans: omitted fields decode to false in
                 // the official client. Older stored snapshots retain None.
@@ -196,7 +154,7 @@ async fn fetch_grok_bot_snapshot_at(
 async fn fetch_cursor_snapshot(
     client: &reqwest::Client,
     access_token: &str,
-) -> anyhow::Result<RefreshedAdminCursorSnapshot> {
+) -> anyhow::Result<RefreshedManagedAccountSnapshot> {
     let base = crate::config::cursor_auth_base_url();
     let me_call = post_cursor_dashboard(client, &base, access_token, "GetMe", json!({}));
     let plan_call = post_cursor_dashboard(client, &base, access_token, "GetPlanInfo", json!({}));
@@ -221,7 +179,7 @@ async fn fetch_cursor_snapshot(
             Vec::new()
         },
     };
-    let identity = AdminCursorUpstreamIdentity {
+    let identity = ManagedAccountIdentity {
         email: value_string(&me, "email"),
         user_id: value_i64(&me, "userId").map(|value| value.to_string()),
         first_name: value_string(&me, "firstName"),
@@ -240,7 +198,7 @@ async fn fetch_cursor_snapshot(
             None
         },
     };
-    let mut usage = current_usage.as_ref().map(parse_cursor_usage);
+    let mut usage = current_usage.as_ref().map(parse_usage_provenance);
     let mut model_billed_usage = Vec::new();
     let mut cost_source = None;
     if let (Some(user_id), Some(start), Some(end)) = (
@@ -278,10 +236,10 @@ async fn fetch_cursor_snapshot(
         }
     }
 
-    Ok(RefreshedAdminCursorSnapshot {
+    Ok(RefreshedManagedAccountSnapshot {
         email: identity.email.clone(),
         user_id: identity.user_id.clone(),
-        snapshot: AdminCursorUpstreamSnapshot {
+        snapshot: ManagedAccountSnapshot {
             reset_credits: None,
             identity,
             plan,
@@ -294,250 +252,11 @@ async fn fetch_cursor_snapshot(
     })
 }
 
-/// Fetch the same project and physical model catalog used by Antigravity's
-/// Manager.  Keeping this in the account snapshot path means model discovery
-/// is persisted in the shared control plane and `/v1/models` does not need to
-/// perform an upstream request for every call.
-async fn fetch_antigravity_snapshot(
-    client: &reqwest::Client,
-    access_token: &str,
-) -> anyhow::Result<RefreshedAdminCursorSnapshot> {
-    let user = fetch_google_userinfo(client, access_token).await?;
-    let (project_id, subscription_tier, mut warnings) =
-        match fetch_antigravity_project(client, access_token).await {
-            Ok(value) => value,
-            Err(error) => {
-                (None, None, vec![format!("Antigravity project refresh failed: {error}")])
-            },
-        };
-
-    let mut models = Vec::new();
-    let mut last_error = None;
-    let mut payload = project_id
-        .as_deref()
-        .map(|project| json!({"project": project}))
-        .unwrap_or_else(|| json!({}));
-    for endpoint in ANTIGRAVITY_MODELS_ENDPOINTS {
-        let mut retried_without_project = false;
-        loop {
-            match post_antigravity_json(client, endpoint, access_token, &payload).await {
-                Ok(value) => {
-                    models = parse_antigravity_models(&value);
-                    if models.is_empty() {
-                        warnings.push("Antigravity returned an empty model catalog".to_string());
-                    }
-                    last_error = None;
-                    break;
-                },
-                Err(error) => {
-                    let status = snapshot_http_status(&error);
-                    if status == Some(403)
-                        && !retried_without_project
-                        && payload.get("project").is_some()
-                    {
-                        payload = json!({});
-                        retried_without_project = true;
-                        continue;
-                    }
-                    last_error = Some(error);
-                    if matches!(status, Some(429) | Some(500..=599)) {
-                        break;
-                    }
-                    break;
-                },
-            }
-        }
-        if last_error.is_none() || !models.is_empty() {
-            break;
-        }
-    }
-    if let Some(error) = last_error {
-        warnings.push(format!("Antigravity model catalog refresh failed: {error}"));
-    }
-
-    let identity = AdminCursorUpstreamIdentity {
-        email: value_string(&user, "email"),
-        user_id: value_string(&user, "id"),
-        first_name: value_string(&user, "given_name"),
-        last_name: value_string(&user, "family_name"),
-        subscription_tier: subscription_tier.clone(),
-    };
-    Ok(RefreshedAdminCursorSnapshot {
-        email: identity.email.clone(),
-        user_id: identity.user_id.clone(),
-        snapshot: AdminCursorUpstreamSnapshot {
-            identity,
-            plan: Some(AdminCursorUpstreamPlan {
-                name: subscription_tier,
-                ..Default::default()
-            }),
-            usage: None,
-            models,
-            model_billed_usage: Vec::new(),
-            cost_source: None,
-            warnings,
-            reset_credits: None,
-        },
-    })
-}
-
-async fn fetch_google_userinfo(
-    client: &reqwest::Client,
-    access_token: &str,
-) -> anyhow::Result<Value> {
-    let response = client
-        .get("https://www.googleapis.com/oauth2/v2/userinfo")
-        .bearer_auth(access_token)
-        .header("user-agent", ANTIGRAVITY_USER_AGENT)
-        .send()
-        .await
-        .context("send Google userinfo request")?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(SnapshotUpstreamStatus {
-            provider: "Antigravity",
-            status: status.as_u16(),
-        }
-        .into());
-    }
-    response
-        .json()
-        .await
-        .context("decode Google userinfo response")
-}
-
-async fn fetch_antigravity_project(
-    client: &reqwest::Client,
-    access_token: &str,
-) -> anyhow::Result<(Option<String>, Option<String>, Vec<String>)> {
-    let body = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
-    let mut warnings = Vec::new();
-    let mut last_error = None;
-    for endpoint in ANTIGRAVITY_LOAD_PROJECT_ENDPOINTS {
-        match post_antigravity_json(client, endpoint, access_token, &body).await {
-            Ok(value) => {
-                let project = value_string(&value, "cloudaicompanionProject")
-                    .or_else(|| value_string(&value, "projectId"));
-                let tier = value
-                    .get("paidTier")
-                    .and_then(|tier| {
-                        value_string(tier, "name").or_else(|| value_string(tier, "id"))
-                    })
-                    .or_else(|| {
-                        value.get("currentTier").and_then(|tier| {
-                            value_string(tier, "name").or_else(|| value_string(tier, "id"))
-                        })
-                    });
-                // Google may return the unavailable free Antigravity tier next
-                // to an eligible paid Google AI tier. Once a paid tier is
-                // selected, that unrelated capability warning must not mark
-                // the account as unavailable.
-                warnings.extend(antigravity_project_warnings(&value, tier.as_deref()));
-                if project.is_none() && tier.is_none() && warnings.is_empty() {
-                    warnings.push(
-                        "Antigravity project response did not include a project or tier"
-                            .to_string(),
-                    );
-                }
-                return Ok((project, tier, warnings));
-            },
-            Err(error) => {
-                let status = snapshot_http_status(&error);
-                last_error = Some(error);
-                if !matches!(status, Some(429) | Some(500..=599)) {
-                    break;
-                }
-            },
-        }
-    }
-    Err(last_error.unwrap_or_else(|| anyhow!("Antigravity project lookup failed")))
-}
-
-async fn post_antigravity_json(
-    client: &reqwest::Client,
-    endpoint: &str,
-    access_token: &str,
-    body: &Value,
-) -> anyhow::Result<Value> {
-    let response = client
-        .post(endpoint)
-        .bearer_auth(access_token)
-        .header("user-agent", ANTIGRAVITY_USER_AGENT)
-        .header("content-type", "application/json")
-        .json(body)
-        .send()
-        .await
-        .context("send Antigravity account request")?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(SnapshotUpstreamStatus {
-            provider: "Antigravity",
-            status: status.as_u16(),
-        }
-        .into());
-    }
-    response
-        .json()
-        .await
-        .context("decode Antigravity account response")
-}
-
-fn parse_antigravity_models(value: &Value) -> Vec<AdminCursorUpstreamModel> {
-    value
-        .get("models")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .filter_map(|(id, model)| {
-            let model_id = id.strip_prefix("models/").unwrap_or(id).trim();
-            if model_id.is_empty() {
-                return None;
-            }
-            Some(AdminCursorUpstreamModel {
-                model_id: model_id.to_string(),
-                display_model_id: Some(model_id.to_string()),
-                display_name: value_string(model, "displayName"),
-                max_mode: None,
-                aliases: Vec::new(),
-                context_window: value_u64(model, "maxTokens"),
-                max_completion_tokens: value_u64(model, "maxOutputTokens"),
-            })
-        })
-        .collect()
-}
-
-fn antigravity_ineligible_tier_warnings(value: &Value) -> Vec<String> {
-    value
-        .get("ineligibleTiers")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|ineligible| {
-            let tier_name = value_string(ineligible, "tierName")
-                .or_else(|| value_string(ineligible, "tierId"))
-                .unwrap_or_else(|| "unknown".to_string());
-            let reason_code = value_string(ineligible, "reasonCode");
-            let reason_message = value_string(ineligible, "reasonMessage");
-            let reason = match (reason_code, reason_message) {
-                (Some(code), Some(message)) => format!("{code} — {message}"),
-                (Some(code), None) => code,
-                (None, Some(message)) => message,
-                (None, None) => "no reason provided".to_string(),
-            };
-            format!("Antigravity tier '{tier_name}' is unavailable: {reason}")
-        })
-        .collect()
-}
-
-fn antigravity_project_warnings(value: &Value, selected_tier: Option<&str>) -> Vec<String> {
-    if selected_tier.is_some() { Vec::new() } else { antigravity_ineligible_tier_warnings(value) }
-}
-
 async fn fetch_grok_snapshot(
     client: &reqwest::Client,
     access_token: &str,
-    credential: &AdminCursorAccountCredential,
-) -> anyhow::Result<RefreshedAdminCursorSnapshot> {
+    credential: &ManagedAccountCredential,
+) -> anyhow::Result<RefreshedManagedAccountSnapshot> {
     let base = crate::config::grok_base_url();
     let version = crate::config::grok_client_version();
     let user = get_grok(
@@ -595,7 +314,7 @@ async fn fetch_grok_snapshot(
         },
     };
     let subscription_tier = value_string(&user, "subscriptionTier");
-    let identity = AdminCursorUpstreamIdentity {
+    let identity = ManagedAccountIdentity {
         email: email.clone(),
         user_id: Some(user_id.clone()),
         first_name: value_string(&user, "firstName"),
@@ -603,15 +322,15 @@ async fn fetch_grok_snapshot(
         subscription_tier: subscription_tier.clone(),
     };
 
-    Ok(RefreshedAdminCursorSnapshot {
+    Ok(RefreshedManagedAccountSnapshot {
         email,
         user_id: Some(user_id),
-        snapshot: AdminCursorUpstreamSnapshot {
+        snapshot: ManagedAccountSnapshot {
             reset_credits,
             identity,
-            plan: Some(AdminCursorUpstreamPlan {
+            plan: Some(ManagedAccountPlan {
                 name: subscription_tier,
-                ..AdminCursorUpstreamPlan::default()
+                ..ManagedAccountPlan::default()
             }),
             usage,
             models,
@@ -720,9 +439,9 @@ async fn get_grok(
         .context("decode Grok account response")
 }
 
-fn parse_cursor_plan(plan: &Value, current_usage: &Value) -> AdminCursorUpstreamPlan {
+fn parse_cursor_plan(plan: &Value, current_usage: &Value) -> ManagedAccountPlan {
     let value = plan.get("planInfo").unwrap_or(plan);
-    AdminCursorUpstreamPlan {
+    ManagedAccountPlan {
         name: value_string(value, "planName"),
         price_label: value_string(value, "price"),
         included_amount_cents: value_i64(value, "includedAmountCents"),
@@ -732,17 +451,17 @@ fn parse_cursor_plan(plan: &Value, current_usage: &Value) -> AdminCursorUpstream
     }
 }
 
-fn parse_cursor_usage(value: &Value) -> AdminCursorUpstreamUsage {
+fn parse_usage_provenance(value: &Value) -> ManagedAccountUsage {
     let usage = value.get("planUsage").unwrap_or(&Value::Null);
-    AdminCursorUpstreamUsage {
+    ManagedAccountUsage {
         total_percent_used: value_f64(usage, "totalPercentUsed"),
         auto_percent_used: value_f64(usage, "autoPercentUsed"),
         api_percent_used: value_f64(usage, "apiPercentUsed"),
-        ..AdminCursorUpstreamUsage::default()
+        ..ManagedAccountUsage::default()
     }
 }
 
-fn parse_cursor_models(value: &Value) -> Vec<AdminCursorUpstreamModel> {
+fn parse_cursor_models(value: &Value) -> Vec<ManagedAccountModel> {
     value
         .get("models")
         .and_then(Value::as_array)
@@ -750,7 +469,7 @@ fn parse_cursor_models(value: &Value) -> Vec<AdminCursorUpstreamModel> {
         .flatten()
         .filter_map(|model| {
             let model_id = value_string(model, "modelId")?;
-            Some(AdminCursorUpstreamModel {
+            Some(ManagedAccountModel {
                 model_id,
                 display_model_id: value_string(model, "displayModelId"),
                 display_name: value_string(model, "displayName")
@@ -771,14 +490,14 @@ fn parse_cursor_models(value: &Value) -> Vec<AdminCursorUpstreamModel> {
         .collect()
 }
 
-fn parse_cursor_billed_usage(value: &Value) -> Vec<AdminCursorModelBilledUsage> {
+fn parse_cursor_billed_usage(value: &Value) -> Vec<ManagedModelBilledUsage> {
     let mut usage = value
         .get("aggregations")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|model| {
-            Some(AdminCursorModelBilledUsage {
+            Some(ManagedModelBilledUsage {
                 model: value_string(model, "modelIntent")?,
                 input_tokens: value_u64(model, "inputTokens").unwrap_or(0),
                 output_tokens: value_u64(model, "outputTokens").unwrap_or(0),
@@ -801,7 +520,7 @@ fn cursor_total_cost_cents(value: &Value) -> Option<f64> {
     value_f64(value, "totalCents").or_else(|| value_f64(value, "totalCostCents"))
 }
 
-fn parse_grok_models(value: &Value) -> Vec<AdminCursorUpstreamModel> {
+fn parse_grok_models(value: &Value) -> Vec<ManagedAccountModel> {
     value
         .get("data")
         .and_then(Value::as_array)
@@ -811,7 +530,7 @@ fn parse_grok_models(value: &Value) -> Vec<AdminCursorUpstreamModel> {
             let model_id = value_string(model, "model")
                 .or_else(|| value_string(model, "modelId"))
                 .or_else(|| value_string(model, "id"))?;
-            Some(AdminCursorUpstreamModel {
+            Some(ManagedAccountModel {
                 model_id,
                 display_model_id: value_string(model, "id"),
                 display_name: value_string(model, "name"),
@@ -826,10 +545,10 @@ fn parse_grok_models(value: &Value) -> Vec<AdminCursorUpstreamModel> {
         .collect()
 }
 
-fn parse_grok_usage(value: &Value) -> AdminCursorUpstreamUsage {
+fn parse_grok_usage(value: &Value) -> ManagedAccountUsage {
     let config = value.get("config").unwrap_or(&Value::Null);
     let current_period = config.get("currentPeriod").unwrap_or(&Value::Null);
-    AdminCursorUpstreamUsage {
+    ManagedAccountUsage {
         credit_usage_percent: value_f64(config, "creditUsagePercent"),
         included_limit_cents: nested_cent(config, "monthlyLimit"),
         included_used_cents: nested_cent(config, "used"),
@@ -840,7 +559,7 @@ fn parse_grok_usage(value: &Value) -> AdminCursorUpstreamUsage {
             .or_else(|| value_string(config, "billingPeriodStart")),
         period_end: value_string(current_period, "end")
             .or_else(|| value_string(config, "billingPeriodEnd")),
-        ..AdminCursorUpstreamUsage::default()
+        ..ManagedAccountUsage::default()
     }
 }
 
@@ -950,46 +669,9 @@ mod tests {
         assert_eq!(usage.period_end.as_deref(), Some("2026-10-01T00:00:00Z"));
     }
 
-    #[test]
-    fn antigravity_snapshot_preserves_ineligible_tier_reason() {
-        let warnings = antigravity_ineligible_tier_warnings(&json!({
-            "ineligibleTiers": [{
-                "tierId": "free-tier",
-                "tierName": "Antigravity",
-                "reasonCode": "UNSUPPORTED_LOCATION",
-                "reasonMessage": "Your current account is not eligible in this location."
-            }]
-        }));
-        assert_eq!(warnings, vec![
-            "Antigravity tier 'Antigravity' is unavailable: UNSUPPORTED_LOCATION — Your current \
-             account is not eligible in this location."
-        ]);
-    }
-
-    #[test]
-    fn antigravity_paid_current_tier_suppresses_free_location_warning() {
-        let value = json!({
-            "currentTier": {"name": "Google AI Pro"},
-            "ineligibleTiers": [{
-                "tierName": "Antigravity",
-                "reasonCode": "UNSUPPORTED_LOCATION"
-            }]
-        });
-        let tier = value
-            .get("currentTier")
-            .and_then(|tier| value_string(tier, "name").or_else(|| value_string(tier, "id")));
-        assert_eq!(antigravity_project_warnings(&value, tier.as_deref()), Vec::<String>::new());
-    }
-}
-
-#[cfg(test)]
-mod grok_bot_snapshot_tests {
-    use axum::{Json, Router, http::HeaderMap, routing::post};
-
-    use super::*;
-
     #[tokio::test]
     async fn bot_allowance_uses_sand_status_and_keeps_catalog_advisory() {
+        use axum::{Json, Router, http::HeaderMap, routing::post};
         async fn allowance(headers: HeaderMap) -> Json<Value> {
             assert_eq!(headers["x-cursor-client-type"], "sand");
             assert_eq!(headers["x-cursor-team-id"], "42");

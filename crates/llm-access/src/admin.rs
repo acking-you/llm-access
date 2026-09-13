@@ -15,11 +15,11 @@ use std::{
 
 use anyhow::Context;
 use axum::{
-    Json,
-    body::{Body, to_bytes},
+    body::{to_bytes, Body},
     extract::{OriginalUri, Path, Query, State},
-    http::{HeaderMap, Method, Request, StatusCode, Uri, header},
+    http::{header, HeaderMap, Method, Request, StatusCode, Uri},
     response::{IntoResponse, Response},
+    Json,
 };
 use llm_access_anthropic_pool::is_private_or_loopback_ip;
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
@@ -30,29 +30,28 @@ use llm_access_core::{
     store::{
         self as core_store, AdminAccountContributionRequest, AdminAccountGroupPatch,
         AdminCodexAccountPatch, AdminCodexImportJobItemResult, AdminKeyPatch,
-        AdminProxyConfigPatch, AdminReviewQueueAction, AdminRuntimeConfig,
+        AdminProxyConfigPatch, AdminReviewQueueAction, AdminRuntimeConfig, NewAdminAccountGroup,
+        NewAdminCodexAccount, NewAdminCodexImportJob, NewAdminCodexImportJobItem, NewAdminKey,
+        NewAdminKiroAccount, NewAdminProxyConfig, UpdateAdminRuntimeConfig,
+        UpsertAdminKiroModelProfile, UpsertAdminModelTokenPrice,
         DEFAULT_KIRO_SYSTEM_PROMPT_TOKEN_OFFSET, KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED,
         KIRO_MODEL_PROFILE_KIND_BUILTIN_OVERRIDE, KIRO_MODEL_PROFILE_KIND_CUSTOM,
-        KIRO_PREFIX_CACHE_MODE_FORMULA, NewAdminAccountGroup, NewAdminCodexAccount,
-        NewAdminCodexImportJob, NewAdminCodexImportJobItem, NewAdminKey, NewAdminKiroAccount,
-        NewAdminProxyConfig, PROTOCOL_ANTHROPIC, PROTOCOL_OPENAI, PROVIDER_CODEX, PROVIDER_CURSOR,
-        PROVIDER_KIRO, UpdateAdminRuntimeConfig, UpsertAdminKiroModelProfile,
-        UpsertAdminModelTokenPrice,
+        KIRO_PREFIX_CACHE_MODE_FORMULA, PROTOCOL_ANTHROPIC, PROTOCOL_OPENAI, PROVIDER_CODEX,
+        PROVIDER_CURSOR, PROVIDER_KIRO,
     },
 };
 use llm_access_kiro::{
     auth_file::KiroAuthRecord,
     cache_policy::{
-        KiroCachePolicy, parse_kiro_cache_policy_override_json,
-        resolve_effective_kiro_cache_policy, uses_global_kiro_cache_policy,
-        validate_kiro_cache_policy,
+        parse_kiro_cache_policy_override_json, resolve_effective_kiro_cache_policy,
+        uses_global_kiro_cache_policy, validate_kiro_cache_policy, KiroCachePolicy,
     },
     cache_sim::{KiroCacheRuntimeStats, KiroCacheSimulationConfig, KiroCacheSimulationMode},
     local_import,
 };
 use llm_usage_journal::{
-    JournalFileListsSnapshot, JournalFileSnapshot, JournalPreviewReader, JournalPreviewReport,
-    JournalStatusSnapshot, WorkerProgressSnapshot, collect_journal_file_lists,
+    collect_journal_file_lists, JournalFileListsSnapshot, JournalFileSnapshot,
+    JournalPreviewReader, JournalPreviewReport, JournalStatusSnapshot, WorkerProgressSnapshot,
 };
 use lru::LruCache;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -60,25 +59,25 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
-    CursorAdminState, HttpState,
     activity::RequestActivitySnapshot,
     anthropic_upstream_probe, codex_refresh,
     codex_reset_credit::{
         self, ResetCreditAuditContext, ResetCreditConsumeRequest, ResetCreditConsumeServiceError,
     },
     codex_status, kiro_refresh, kiro_status,
-    process_memory::{ProcessMemoryStats, read_current_process_memory_stats},
+    process_memory::{read_current_process_memory_stats, ProcessMemoryStats},
     provider,
     request_context::RequestAuditContext,
+    HttpState, ManagedAccountAdminState,
 };
 
 mod admin_moderation;
 mod codex;
 mod common;
 mod config;
-mod cursor;
-pub(crate) use cursor::{
-    CreateAdminCursorAccountRequest, normalize_new_account as normalize_new_cursor_account,
+mod managed_accounts;
+pub(crate) use managed_accounts::{
+    normalize_new_account as normalize_new_managed_account, CreateManagedAccountRequest,
 };
 mod kiro;
 mod models;
@@ -375,8 +374,8 @@ pub(crate) struct AdminKiroAccountsResponse {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct AdminCursorAccountsResponse {
-    accounts: Vec<core_store::AdminCursorAccount>,
+pub(crate) struct ManagedAccountsResponse {
+    accounts: Vec<core_store::ManagedAccount>,
     summary: core_store::AdminAccountsSummary,
     total: usize,
     limit: usize,
@@ -1149,12 +1148,13 @@ impl IntoResponse for AdminHttpError {
     }
 }
 
-pub(crate) fn cursor_admin_router(state: CursorAdminState) -> axum::Router {
-    cursor::router(state)
+#[cfg(feature = "cursor-providers")]
+pub(crate) fn cursor_admin_router(state: ManagedAccountAdminState) -> axum::Router {
+    managed_accounts::router(state)
 }
 
-pub(crate) fn antigravity_admin_router(state: CursorAdminState) -> axum::Router {
-    cursor::antigravity_router(state)
+pub(crate) fn antigravity_admin_router(state: ManagedAccountAdminState) -> axum::Router {
+    managed_accounts::antigravity_router(state)
 }
 
 #[cfg(test)]

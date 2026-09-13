@@ -8,12 +8,12 @@ use std::{
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use llm_access_core::{store::CursorUpstream, usage::UsageUpstreamRequest};
+use llm_access_core::{store::ManagedAccountProvider, usage::UsageUpstreamRequest};
 use prost::Message;
 use serde_json::{Value, json};
 
 use crate::{
-    provider::{CursorCredential, RequestContext},
+    provider::{ManagedCredential, RequestContext},
     providers::cursor::{auth, connect},
 };
 
@@ -25,7 +25,7 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub struct Client {
     client: reqwest::Client,
     base: String,
-    pub credential: CursorCredential,
+    pub credential: ManagedCredential,
 }
 
 impl Client {
@@ -34,7 +34,7 @@ impl Client {
         Ok(())
     }
 
-    pub fn new(base: &str, credential: CursorCredential) -> anyhow::Result<Self> {
+    pub fn new(base: &str, credential: ManagedCredential) -> anyhow::Result<Self> {
         let builder = reqwest::Client::builder()
             .http1_only()
             .redirect(reqwest::redirect::Policy::none())
@@ -148,10 +148,10 @@ pub async fn open(
     ctx: &RequestContext,
 ) -> anyhow::Result<(Client, reqwest::Response)> {
     let managed = ctx
-        .managed_cursor
+        .managed_context
         .as_ref()
         .context("Grok Bot requires a managed OAuth account")?;
-    let mut candidates = managed.candidates(CursorUpstream::GrokBot);
+    let mut candidates = managed.candidates(ManagedAccountProvider::GrokBot);
     if candidates.len() > 1 {
         let offset = NEXT_ACCOUNT.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
         candidates.rotate_left(offset);
@@ -261,7 +261,7 @@ pub struct UpstreamStatus {
     pub message: String,
     pub retry_after: Option<http::HeaderValue>,
 }
-fn pool_error(error: crate::provider::CursorAccountPoolError) -> anyhow::Error {
+fn pool_error(error: crate::provider::ManagedAccountPoolError) -> anyhow::Error {
     anyhow::Error::new(UpstreamStatus {
         status: error.status,
         message: error.message,
@@ -294,7 +294,7 @@ pub async fn limited_bytes(response: reqwest::Response, limit: usize) -> anyhow:
 }
 
 pub fn usage_details(
-    usage: &crate::providers::cursor::usage::CursorUsage,
+    usage: &crate::providers::cursor::usage::UsageProvenance,
     searches: u64,
     fetches: u64,
 ) -> Value {

@@ -11439,7 +11439,7 @@ fn update_live_usage(
     encoder: &CursorSseEncoder,
 ) {
     if let Some((handle, req_id)) = monitor {
-        handle.cursor_usage_updated(req_id, encoder.usage_observation());
+        handle.usage_provenance_updated(req_id, encoder.usage_observation());
     }
 }
 
@@ -11465,7 +11465,7 @@ fn publish_live_usage(
         return;
     }
     if force {
-        handle.cursor_usage_updated(req_id, encoder.usage_observation());
+        handle.usage_provenance_updated(req_id, encoder.usage_observation());
     }
     let (input, cache_read, cache_write, output) = current_live_usage(encoder);
     let published = if force {

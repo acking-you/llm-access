@@ -1,9 +1,8 @@
-//! Standalone Antigravity data plane using the shared Cursor-compatible stack.
-use clap::Parser;
-use llm_access_cursor::{
-    config::{Cli, Command},
-    service,
-};
+//! Standalone Antigravity data plane with its own Cloud Code protocol.
+use clap::{CommandFactory, FromArgMatches};
+mod config;
+mod service;
+use config::{Cli, Command};
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: better_mimalloc_rs::MiMalloc = better_mimalloc_rs::MiMalloc;
@@ -17,23 +16,14 @@ fn main() -> anyhow::Result<()> {
 async fn run() -> anyhow::Result<()> {
     let _guards = llm_access_support::runtime_logging::init_runtime_logging(
         "llm-access-antigravity",
-        "warn,llm_access_cursor=info,llm_access_cursor_protocol=info",
+        "warn,llm_access_antigravity=info,llm_access_antigravity_protocol=info",
     )?;
-    let explicit_bind = std::env::args_os().any(|arg| arg == "--bind");
-    match Cli::parse().command {
-        Command::Serve(mut config) => {
-            // Keep the standalone Antigravity process independently
-            // deployable beside the Cursor gateway. Operators can still
-            // override this with the shared `--bind` flag.
-            if !explicit_bind {
-                config.bind = "127.0.0.1:19095".parse().expect("valid Antigravity bind");
-            }
-            service::serve_with_profile(
-                config,
-                llm_access::oauth::OAuthAdminPlane::Antigravity,
-                service::GatewayProfile::Antigravity,
-            )
-            .await
-        },
+    let matches = Cli::command()
+        .mut_subcommand("serve", |command| {
+            command.mut_arg("bind", |arg| arg.default_value("127.0.0.1:19095"))
+        })
+        .get_matches();
+    match Cli::from_arg_matches(&matches)?.command {
+        Command::Serve(config) => service::serve(config).await,
     }
 }

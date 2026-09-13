@@ -11,14 +11,11 @@ mod codex_reset_credit;
 mod codex_status;
 /// Command-line and environment configuration.
 pub mod config;
-/// Account-scoped Cursor and Grok OAuth refresh coordination.
-pub mod cursor_credential_refresh;
-/// Low-frequency Cursor and Grok account metadata snapshots.
-pub mod cursor_snapshot_refresh;
 mod email;
 mod geoip;
 /// Shared early inference admission across API and Cursor/Grok.
 pub mod global_request_limiter;
+#[cfg(feature = "cursor-providers")]
 pub mod grok_reset_credit;
 /// Local Kiro endpoints.
 pub mod kiro;
@@ -28,6 +25,10 @@ mod kiro_latency;
 mod kiro_models;
 mod kiro_refresh;
 mod kiro_status;
+/// Account-scoped managed OAuth refresh coordination.
+pub mod managed_credential_refresh;
+/// Low-frequency managed account metadata snapshots.
+pub mod managed_snapshot_refresh;
 /// Keyword moderation gate.
 pub mod moderation;
 /// Unified OAuth management, independent of account routing policy.
@@ -59,13 +60,13 @@ use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Context;
 use axum::{
-    Json, Router,
     body::Body,
-    extract::{State, ws::WebSocketUpgrade},
+    extract::{ws::WebSocketUpgrade, State},
     http::{HeaderMap, HeaderValue, Request, Uri},
     middleware,
     response::Response,
     routing::{any, delete, get, post},
+    Json, Router,
 };
 use config::{CliCommand, ServeConfig, StorageConfig};
 use llm_access_codex_image::{
@@ -75,9 +76,9 @@ use llm_access_codex_image::{
 };
 use llm_access_core::store::{
     AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
-    AdminCodexAccountStore, AdminConfigStore, AdminCursorAccountStore, AdminKeyStore,
-    AdminKiroAccountStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
-    CodexResetCreditStore, PublicAccessStore, PublicCommunityStore, PublicStatusStore,
+    AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
+    AdminModerationStore, AdminProxyStore, AdminReviewQueueStore, CodexResetCreditStore,
+    ManagedAccountStore, PublicAccessStore, PublicCommunityStore, PublicStatusStore,
     PublicSubmissionStore, PublicUsageStore,
 };
 use moderation::ModerationGate;
@@ -132,59 +133,7 @@ struct HttpState {
 /// OAuth sessions, and usage rows reference one stable account identity.  The
 /// HTTP/admin state is still provider-scoped so an account can never leak from
 /// one gateway inventory into another.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ManagedAccountScope {
-    /// Cursor, Grok, and Grok Bot account namespace.
-    Cursor,
-    /// Google Antigravity account namespace.
-    Antigravity,
-}
-
-impl ManagedAccountScope {
-    /// Test whether a persisted account belongs to this gateway namespace.
-    pub const fn allows(self, upstream: llm_access_core::store::CursorUpstream) -> bool {
-        match self {
-            Self::Cursor => matches!(
-                upstream,
-                llm_access_core::store::CursorUpstream::Cursor
-                    | llm_access_core::store::CursorUpstream::Grok
-                    | llm_access_core::store::CursorUpstream::GrokBot
-            ),
-            Self::Antigravity => {
-                matches!(upstream, llm_access_core::store::CursorUpstream::Antigravity)
-            },
-        }
-    }
-
-    /// Return the persisted upstream discriminator for this scope.
-    pub const fn upstream(self) -> llm_access_core::store::CursorUpstream {
-        match self {
-            Self::Cursor => llm_access_core::store::CursorUpstream::Cursor,
-            Self::Antigravity => llm_access_core::store::CursorUpstream::Antigravity,
-        }
-    }
-}
-
-#[cfg(test)]
-mod managed_account_scope_tests {
-    use llm_access_core::store::CursorUpstream;
-
-    use super::ManagedAccountScope;
-
-    #[test]
-    fn scopes_map_to_disjoint_upstreams() {
-        assert_eq!(ManagedAccountScope::Cursor.upstream(), CursorUpstream::Cursor);
-        assert_eq!(ManagedAccountScope::Antigravity.upstream(), CursorUpstream::Antigravity);
-        assert!(ManagedAccountScope::Cursor.allows(CursorUpstream::Grok));
-        assert!(ManagedAccountScope::Cursor.allows(CursorUpstream::GrokBot));
-        assert!(!ManagedAccountScope::Cursor.allows(CursorUpstream::Antigravity));
-        assert!(!ManagedAccountScope::Antigravity.allows(CursorUpstream::Cursor));
-        assert_ne!(
-            ManagedAccountScope::Cursor.upstream(),
-            ManagedAccountScope::Antigravity.upstream()
-        );
-    }
-}
+pub use llm_access_core::store::AccountScope;
 
 /// Provider-scoped managed-account administration state.
 ///
@@ -192,14 +141,18 @@ mod managed_account_scope_tests {
 /// repository, but only `llm-access-cursor` mounts this HTTP router.
 #[derive(Clone)]
 pub struct ManagedAccountAdminState {
+    #[cfg(feature = "cursor-providers")]
     admin_config_store: Arc<dyn AdminConfigStore>,
+    #[cfg(feature = "cursor-providers")]
     admin_key_store: Arc<dyn AdminKeyStore>,
+    #[cfg(feature = "cursor-providers")]
     admin_account_group_store: Arc<dyn AdminAccountGroupStore>,
     admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
-    admin_cursor_account_store: Arc<dyn AdminCursorAccountStore>,
-    cursor_credential_refresher: Arc<cursor_credential_refresh::CursorCredentialRefresher>,
-    grok_reset_service: Arc<grok_reset_credit::GrokResetService>,
-    scope: ManagedAccountScope,
+    managed_account_store: Arc<dyn ManagedAccountStore>,
+    managed_credential_refresher: Arc<managed_credential_refresh::ManagedCredentialRefresher>,
+    #[cfg(feature = "cursor-providers")]
+    grok_reset_service: Option<Arc<grok_reset_credit::GrokResetService>>,
+    scope: AccountScope,
 }
 
 impl ManagedAccountAdminState {
@@ -209,78 +162,79 @@ impl ManagedAccountAdminState {
         admin_key_store: Arc<dyn AdminKeyStore>,
         admin_account_group_store: Arc<dyn AdminAccountGroupStore>,
         admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
-        admin_cursor_account_store: Arc<dyn AdminCursorAccountStore>,
+        managed_account_store: Arc<dyn ManagedAccountStore>,
     ) -> Self {
-        let cursor_credential_refresher = cursor_credential_refresh::CursorCredentialRefresher::new(
-            Arc::clone(&admin_cursor_account_store),
-        );
-        let grok_reset_service = grok_reset_credit::GrokResetService::new(
-            admin_cursor_account_store.clone(),
-            cursor_credential_refresher.clone(),
-            Arc::new(llm_access_core::store::EmptyGrokResetCreditStore),
-        );
+        let managed_credential_refresher =
+            managed_credential_refresh::ManagedCredentialRefresher::new(Arc::clone(
+                &managed_account_store,
+            ));
+        #[cfg(not(feature = "cursor-providers"))]
+        let _ = (admin_config_store, admin_key_store, admin_account_group_store);
         Self {
-            grok_reset_service,
+            #[cfg(feature = "cursor-providers")]
+            grok_reset_service: None,
+            #[cfg(feature = "cursor-providers")]
             admin_config_store,
+            #[cfg(feature = "cursor-providers")]
             admin_key_store,
+            #[cfg(feature = "cursor-providers")]
             admin_account_group_store,
             admin_account_usage_store,
-            admin_cursor_account_store,
-            cursor_credential_refresher,
-            scope: ManagedAccountScope::Cursor,
+            managed_account_store,
+            managed_credential_refresher,
+            scope: AccountScope::Cursor,
         }
     }
 
     /// Restrict this state to one gateway's account namespace.
-    pub fn with_scope(mut self, scope: ManagedAccountScope) -> Self {
+    pub fn with_scope(mut self, scope: AccountScope) -> Self {
         self.scope = scope;
         self
     }
 
-    pub(crate) fn scope(&self) -> ManagedAccountScope {
+    pub(crate) fn scope(&self) -> AccountScope {
         self.scope
     }
 
     /// Enable Grok reset mutations with durable claim storage.
+    #[cfg(feature = "cursor-providers")]
     pub fn with_grok_reset_store(
         mut self,
         store: Arc<dyn llm_access_core::store::GrokResetCreditStore>,
     ) -> Self {
-        self.grok_reset_service = grok_reset_credit::GrokResetService::new(
-            self.admin_cursor_account_store.clone(),
-            self.cursor_credential_refresher.clone(),
+        self.grok_reset_service = Some(grok_reset_credit::GrokResetService::new(
+            self.managed_account_store.clone(),
+            self.managed_credential_refresher.clone(),
             store,
-        );
+        ));
         self
     }
 
     /// Share Grok reset coordination with the maintenance loop.
-    pub fn grok_reset_service(&self) -> Arc<grok_reset_credit::GrokResetService> {
-        Arc::clone(&self.grok_reset_service)
+    #[cfg(feature = "cursor-providers")]
+    pub fn grok_reset_service(&self) -> Option<Arc<grok_reset_credit::GrokResetService>> {
+        self.grok_reset_service.clone()
     }
 
     /// Share the account-scoped refresh coordinator with the Cursor data plane.
     pub fn credential_refresher(
         &self,
-    ) -> Arc<cursor_credential_refresh::CursorCredentialRefresher> {
-        Arc::clone(&self.cursor_credential_refresher)
+    ) -> Arc<managed_credential_refresh::ManagedCredentialRefresher> {
+        Arc::clone(&self.managed_credential_refresher)
     }
 }
 
-/// Compatibility name for existing Cursor callers.
-pub type CursorAdminState = ManagedAccountAdminState;
-/// Explicit name used by the standalone Antigravity gateway.
-pub type AntigravityAdminState = ManagedAccountAdminState;
-
 /// Build the local-only Cursor administration router.
-pub fn cursor_admin_router(state: CursorAdminState) -> Router {
+#[cfg(feature = "cursor-providers")]
+pub fn cursor_admin_router(state: ManagedAccountAdminState) -> Router {
     admin::cursor_admin_router(state)
 }
 
 /// Build the Antigravity account administration router.  It intentionally
-/// reuses the Cursor account store and policy implementation while exposing a
-/// provider-specific namespace for the standalone Antigravity binary.
-pub fn antigravity_admin_router(state: AntigravityAdminState) -> Router {
+/// uses the scoped managed account store and shared policy implementation while
+/// exposing a provider-specific namespace for the standalone Antigravity
+/// binary.
+pub fn antigravity_admin_router(state: ManagedAccountAdminState) -> Router {
     admin::antigravity_admin_router(state)
 }
 
@@ -934,11 +888,19 @@ fn parse_allowed_origins(value: &str) -> Option<Vec<HeaderValue>> {
         .split(',')
         .filter_map(|origin| {
             let origin = origin.trim();
-            if origin.is_empty() { None } else { origin.parse::<HeaderValue>().ok() }
+            if origin.is_empty() {
+                None
+            } else {
+                origin.parse::<HeaderValue>().ok()
+            }
         })
         .collect::<Vec<_>>();
 
-    if origins.is_empty() { None } else { Some(origins) }
+    if origins.is_empty() {
+        None
+    } else {
+        Some(origins)
+    }
 }
 
 async fn provider_entry_handler(
@@ -1220,9 +1182,9 @@ mod tests {
 
     use async_trait::async_trait;
     use axum::{
-        body::{Body, to_bytes},
+        body::{to_bytes, Body},
         extract::connect_info::ConnectInfo,
-        http::{Request, StatusCode, header},
+        http::{header, Request, StatusCode},
     };
     use llm_access_core::store::{AuthenticatedKey, ControlStore};
     use tower::util::ServiceExt;
@@ -1372,16 +1334,12 @@ mod tests {
             .expect("response");
 
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(
-            response
-                .headers()
-                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-        );
-        assert!(
-            response
-                .headers()
-                .contains_key(header::ACCESS_CONTROL_ALLOW_HEADERS)
-        );
+        assert!(response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        assert!(response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_HEADERS));
     }
 
     #[tokio::test]
@@ -1420,18 +1378,14 @@ mod tests {
                     )
                     .await
                     .expect("response");
-                assert!(
-                    response
-                        .headers()
-                        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                );
+                assert!(response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
                 if method == "OPTIONS" {
                     assert_eq!(response.status(), StatusCode::OK);
-                    assert!(
-                        response
-                            .headers()
-                            .contains_key(header::ACCESS_CONTROL_ALLOW_HEADERS)
-                    );
+                    assert!(response
+                        .headers()
+                        .contains_key(header::ACCESS_CONTROL_ALLOW_HEADERS));
                 } else {
                     assert_eq!(response.headers()["x-request-id"], "oauth-cors-test");
                     assert!(response.headers().contains_key("x-trace-id"));
@@ -1654,18 +1608,14 @@ mod tests {
         assert_eq!(value["access"]["base_url"], "https://example.test/api/llm-gateway/v1");
         assert_eq!(value["access"]["model_catalog_path"], "/api/llm-gateway/model-catalog.json");
         assert!(value["access"]["keys"].as_array().expect("keys").is_empty());
-        assert!(
-            value["account_contributions"]["contributions"]
-                .as_array()
-                .expect("contributions")
-                .is_empty()
-        );
-        assert!(
-            value["sponsors"]["sponsors"]
-                .as_array()
-                .expect("sponsors")
-                .is_empty()
-        );
+        assert!(value["account_contributions"]["contributions"]
+            .as_array()
+            .expect("contributions")
+            .is_empty());
+        assert!(value["sponsors"]["sponsors"]
+            .as_array()
+            .expect("sponsors")
+            .is_empty());
         assert_eq!(cache_control.as_deref(), Some("public, max-age=10, stale-while-revalidate=30"));
     }
 
@@ -1773,9 +1723,7 @@ mod tests {
         let body = String::from_utf8(body.to_vec()).expect("utf8 body");
         assert!(body.contains(r#""sponsor_title":"Support StaticFlow""#));
         assert!(body.contains(r#""qq_group_number":"123456""#));
-        assert!(
-            body.contains(r#""alipay_qr_url":"/api/llm-gateway/support-assets/alipay_qr.png""#)
-        );
+        assert!(body.contains(r#""alipay_qr_url":"/api/llm-gateway/support-assets/alipay_qr.png""#));
     }
 
     #[tokio::test]
@@ -2141,12 +2089,10 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         assert!(value["id"].as_str().expect("id").starts_with("llm-key-"));
         assert_eq!(value["name"], "external codex");
-        assert!(
-            value["secret"]
-                .as_str()
-                .expect("secret")
-                .starts_with("sfk_")
-        );
+        assert!(value["secret"]
+            .as_str()
+            .expect("secret")
+            .starts_with("sfk_"));
         assert_eq!(value["status"], "active");
         assert_eq!(value["provider_type"], "codex");
         assert_eq!(value["public_visible"], true);
@@ -2323,16 +2269,12 @@ mod tests {
             .expect("body");
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         let bindings = value["bindings"].as_array().expect("bindings array");
-        assert!(
-            bindings
-                .iter()
-                .any(|binding| binding["provider_type"] == "codex")
-        );
-        assert!(
-            bindings
-                .iter()
-                .any(|binding| binding["provider_type"] == "kiro")
-        );
+        assert!(bindings
+            .iter()
+            .any(|binding| binding["provider_type"] == "codex"));
+        assert!(bindings
+            .iter()
+            .any(|binding| binding["provider_type"] == "kiro"));
     }
 
     #[tokio::test]
@@ -2581,11 +2523,9 @@ mod tests {
         assert_eq!(value["conflict_count"], 0);
         assert_eq!(value["results"][0]["status"], "pending");
         assert_eq!(value["results"][1]["status"], "pending");
-        assert!(
-            value["results"][0]["request_id"]
-                .as_str()
-                .is_some_and(|value| value.starts_with("llmacct-"))
-        );
+        assert!(value["results"][0]["request_id"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("llmacct-")));
     }
 
     #[tokio::test]
@@ -2667,3 +2607,6 @@ mod tests {
         assert!(body.contains(r#""payment_email_sent":false"#));
     }
 }
+
+/// Shared managed data-plane policy and runtime primitives.
+pub mod managed_data_plane;

@@ -411,7 +411,32 @@ function formatDateLike(value: unknown): string {
   return Number.isFinite(timestamp) ? formatTime(timestamp) : value;
 }
 
-function ManagedUpstreamSection(props: { account: JsonObject }) {
+function AntigravityUpstreamSection({ account }: { account: JsonObject }) {
+  const snapshot = isObject(account.upstream_snapshot) ? account.upstream_snapshot : null;
+  if (!snapshot) return <section className="console-account-section"><div className="console-section-head"><h3>Antigravity 账号与模型</h3></div><InlineNotice tone="info">尚无账号快照。点击“刷新上游信息”读取 Google 身份、套餐和模型目录。</InlineNotice></section>;
+  const identity = isObject(snapshot.identity) ? snapshot.identity : {};
+  const plan = isObject(snapshot.plan) ? snapshot.plan : {};
+  const models = listAt(snapshot, "models");
+  const warnings = Array.isArray(snapshot.warnings) ? snapshot.warnings.filter((value): value is string => typeof value === "string") : [];
+  return <section className="console-account-section">
+    <div className="console-section-head"><h3>Antigravity 账号与模型</h3><Pill tone="info">Google Cloud Code</Pill></div>
+    <div className="console-inline-metrics">
+      <span>订阅套餐 <strong>{text(plan.name, text(identity.subscription_tier, "—"))}</strong></span>
+      <span>可用模型 <strong>{compactNumber(models.length)}</strong></span>
+      <span>Google 账号 <strong>{text(identity.email, "—")}</strong></span>
+    </div>
+    {warnings.map((warning) => <InlineNotice key={warning} tone="warning">{warning}</InlineNotice>)}
+    <details className="console-usage-raw" open><summary>当前账号可用模型（{models.length}）</summary>
+      <div className="console-table-wrap"><table className="console-table console-account-usage-table">
+        <thead><tr><th>模型 ID</th><th>显示名称</th><th>Context</th><th>最大输出</th></tr></thead>
+        <tbody>{models.map((row) => <tr key={text(row.model_id)}><td className="strong mono">{text(row.model_id)}</td><td>{text(row.display_name, text(row.display_model_id))}</td><td className="tabular">{row.context_window == null ? "—" : compactNumber(row.context_window)}</td><td className="tabular">{row.max_completion_tokens == null ? "—" : compactNumber(row.max_completion_tokens)}</td></tr>)}
+        {models.length === 0 ? <tr><td colSpan={4}>上游未返回模型目录。</td></tr> : null}</tbody>
+      </table></div>
+    </details>
+  </section>;
+}
+
+function CursorUpstreamSection(props: { account: JsonObject }) {
   const snapshot = isObject(props.account.upstream_snapshot) ? props.account.upstream_snapshot : null;
   if (!snapshot) {
     return (
@@ -437,18 +462,9 @@ function ManagedUpstreamSection(props: { account: JsonObject }) {
     <section className="console-account-section">
       <div className="console-section-head">
         <div><h3>上游额度、模型与实际账单</h3><small>读取并保存当前账号的上游额度、重置时间和实际账单。</small></div>
-        <Pill tone="info">{provider === "antigravity" ? "Antigravity 模型目录" : provider === "grok" ? "Grok Billing" : provider === "grok_bot" ? "Grok Bot 额度" : "Cursor Dashboard"}</Pill>
+        <Pill tone="info">{provider === "grok" ? "Grok Billing" : provider === "grok_bot" ? "Grok Bot 额度" : "Cursor Dashboard"}</Pill>
       </div>
-      {provider === "antigravity" ? (
-        <>
-          <div className="console-inline-metrics">
-            <span>订阅套餐 <strong>{text(plan.name, text((isObject(snapshot.identity) ? snapshot.identity : {}).subscription_tier, "—"))}</strong></span>
-            <span>账号可用模型 <strong>{compactNumber(models.length)}</strong></span>
-            <span>上游身份 <strong>{text((isObject(snapshot.identity) ? snapshot.identity : {}).email, "—")}</strong></span>
-          </div>
-          <InlineNotice tone="info">模型目录来自当前 Google OAuth 账号的 Cloud Code 上游能力探测；请求只会进入 Antigravity 网关。</InlineNotice>
-        </>
-      ) : provider === "cursor" ? (
+      {provider === "cursor" ? (
         <>
           <div className="console-quota-grid">
             <div><span><b>总额度剩余</b><strong>{formatPercent(totalRemaining)}</strong></span><ProgressBar value={totalRemaining ?? 0} /></div>
@@ -697,7 +713,7 @@ export function AccountEditor(props: AccountEditorProps) {
           ) : <p className="muted">{oauthLoading ? "正在读取 OAuth 绑定关系…" : "此账号尚无 OAuth 登记。"}</p>}
         </section>
       ) : null}
-      {(props.provider === "cursor" || props.provider === "antigravity") ? <ManagedUpstreamSection account={current} /> : null}
+      {props.provider === "cursor" ? <CursorUpstreamSection account={current} /> : props.provider === "antigravity" ? <AntigravityUpstreamSection account={current} /> : null}
       <AccountUsageSection provider={props.provider} usage={usage} loading={usageLoading} error={usageError} onRefresh={() => void loadUsage()} />
       {props.provider === "codex" ? <CodexAccountQuota account={current} /> : null}
   </>);

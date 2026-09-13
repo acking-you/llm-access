@@ -100,3 +100,5 @@ node --test crates/llm-access-oauth/tests/inventory.test.mjs
 ```
 
 测试覆盖四类提供商的远程授权传输及 Grok Build 授权码 PKCE/state、浏览器会话边界、真实 HTTP API 与隔离 Postgres 的绑定/替换/登出链路、并发替换、凭据轮换竞争、手动停用状态保留和凭据不进入浏览器响应。模拟提供商的传输测试不等于已完成真实账号的交互授权；线上登录和额度最终仍由提供商及目标服务的运行状态决定。
+
+Antigravity 授权使用 provider-owned Google PKCE，成功保存会在同一数据库事务中创建 `llm_managed_accounts` 账号并绑定 OAuth。账号保存失败时保留未绑定 OAuth 和 `metadata.account_save.state=failed`；当前登录窗口可以重试，管理程序重启后也可从 OAuth 列表点击“创建账号”，无需再次授权。对应 API 为 `POST /admin/antigravity-gateway/oauth/sessions/{id}/managed-account`，凭据只从已保存 OAuth 读取。

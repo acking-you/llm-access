@@ -25,10 +25,6 @@ use super::{
         default_kiro_billable_model_multipliers_json, default_kiro_cache_policy_json,
         AdminRuntimeConfig,
     },
-    cursor_account::{
-        AdminCursorAccount, AdminCursorAccountCredential, AdminCursorAccountPatch,
-        NewAdminCursorAccount,
-    },
     default_kiro_pool_strategy,
     groups::{AdminAccountGroup, AdminAccountGroupPatch, NewAdminAccountGroup},
     keys::{
@@ -38,6 +34,9 @@ use super::{
         AdminKiroAccount, AdminKiroAccountPageQuery, AdminKiroAccountPatch, AdminKiroAccountsPage,
         AdminKiroBalanceView, AdminKiroCacheView, AdminKiroStatusCacheUpdate,
         KiroStatusRefreshTarget, NewAdminKiroAccount,
+    },
+    managed_account::{
+        ManagedAccount, ManagedAccountCredential, ManagedAccountPatch, NewManagedAccount,
     },
     moderation::{
         AdminModerationBannedSessionPageQuery, AdminModerationKeywordPageQuery,
@@ -64,9 +63,9 @@ use super::{
     },
     traits::{
         AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
-        AdminCodexAccountStore, AdminConfigStore, AdminCursorAccountStore, AdminKeyStore,
-        AdminKiroAccountStore, AdminKiroModelStore, AdminModerationStore, AdminProxyStore,
-        AdminReviewQueueStore, CodexResetCreditStore, ProviderRouteStore, PublicAccessStore,
+        AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
+        AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
+        CodexResetCreditStore, ManagedAccountStore, ProviderRouteStore, PublicAccessStore,
         PublicCommunityStore, PublicStatusStore, PublicSubmissionStore, PublicUsageStore,
         UsageAnalyticsStore, UsageEventSink, UsageRollupBatchSink,
     },
@@ -96,47 +95,41 @@ pub struct EmptyCodexResetCreditStore;
 pub struct EmptyAdminAccountUsageStore;
 
 /// Empty Cursor account store used by isolated tests.
-pub struct EmptyAdminCursorAccountStore;
+pub struct EmptyManagedAccountStore;
 
 #[async_trait]
-impl AdminCursorAccountStore for EmptyAdminCursorAccountStore {
-    async fn list_admin_cursor_accounts(&self) -> anyhow::Result<Vec<AdminCursorAccount>> {
+impl ManagedAccountStore for EmptyManagedAccountStore {
+    async fn list_managed_accounts(&self) -> anyhow::Result<Vec<ManagedAccount>> {
         Ok(Vec::new())
     }
 
-    async fn get_admin_cursor_account(
-        &self,
-        _name: &str,
-    ) -> anyhow::Result<Option<AdminCursorAccount>> {
+    async fn get_managed_account(&self, _name: &str) -> anyhow::Result<Option<ManagedAccount>> {
         Ok(None)
     }
 
-    async fn get_admin_cursor_account_credential(
+    async fn get_managed_account_credential(
         &self,
         _name: &str,
-    ) -> anyhow::Result<Option<AdminCursorAccountCredential>> {
+    ) -> anyhow::Result<Option<ManagedAccountCredential>> {
         Ok(None)
     }
 
-    async fn create_admin_cursor_account(
+    async fn create_managed_account(
         &self,
-        _account: NewAdminCursorAccount,
-    ) -> anyhow::Result<AdminCursorAccount> {
+        _account: NewManagedAccount,
+    ) -> anyhow::Result<ManagedAccount> {
         anyhow::bail!("Cursor account store is not configured")
     }
 
-    async fn patch_admin_cursor_account(
+    async fn patch_managed_account(
         &self,
         _name: &str,
-        _patch: AdminCursorAccountPatch,
-    ) -> anyhow::Result<Option<AdminCursorAccount>> {
+        _patch: ManagedAccountPatch,
+    ) -> anyhow::Result<Option<ManagedAccount>> {
         Ok(None)
     }
 
-    async fn delete_admin_cursor_account(
-        &self,
-        _name: &str,
-    ) -> anyhow::Result<Option<AdminCursorAccount>> {
+    async fn delete_managed_account(&self, _name: &str) -> anyhow::Result<Option<ManagedAccount>> {
         Ok(None)
     }
 }

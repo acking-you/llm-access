@@ -7,7 +7,7 @@
 use std::{fmt, time::Duration};
 
 use futures_util::StreamExt;
-use llm_access_core::store::{AdminCursorAccountCredential, GrokResetCredit, GrokResetCredits};
+use llm_access_core::store::{GrokResetCredit, GrokResetCredits, ManagedAccountCredential};
 use prost::Message;
 
 mod availability;
@@ -137,7 +137,7 @@ struct RedeemReset {
 impl GrokResetClient {
     /// Construct a bounded client. Browser verification uses the same resolved
     /// account proxy as billing RPCs, or direct egress when none is configured.
-    pub fn new(credential: &AdminCursorAccountCredential) -> anyhow::Result<Self> {
+    pub fn new(credential: &ManagedAccountCredential) -> anyhow::Result<Self> {
         let client = llm_access_support::provider_http::apply_provider_proxy(
             reqwest::Client::builder()
                 .no_proxy()

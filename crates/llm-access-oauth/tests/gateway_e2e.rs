@@ -3,19 +3,19 @@
 use std::sync::Arc;
 
 use axum::{
-    Router,
-    body::{Body, to_bytes},
+    body::{to_bytes, Body},
     http::{Method, Request},
+    Router,
 };
-use llm_access::oauth::{OAuthAdminPlane, router};
+use llm_access::oauth::{router, OAuthAdminPlane};
 use llm_access_core::store::{
-    AdminCodexAccountStore, AdminCursorAccountPatch, AdminCursorAccountStore,
-    CodexDefaultEnvironment, CodexRateLimitStatus, CursorUpstream, NewAdminCodexAccount,
-    NewAdminCursorAccount, OAuthProvider, PublicStatusStore,
+    AdminCodexAccountStore, CodexDefaultEnvironment, CodexRateLimitStatus, ManagedAccountPatch,
+    ManagedAccountProvider, ManagedAccountStore, NewAdminCodexAccount, NewManagedAccount,
+    OAuthProvider, PublicStatusStore,
 };
-use llm_access_oauth::server::{GatewayClient, ServerConfig, application};
+use llm_access_oauth::server::{application, GatewayClient, ServerConfig};
 use llm_access_store::postgres::PostgresControlRepository;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tower::ServiceExt;
 
 async fn assert_console_handoff_survives_manager_restart(
@@ -189,9 +189,9 @@ async fn standalone_manager_lists_replaces_and_logs_out_via_the_real_gateway_api
             .expect("isolated control database"),
     );
     let name = format!("oauth-http-test-{}", uuid::Uuid::new_v4());
-    repo.create_admin_cursor_account(NewAdminCursorAccount {
+    repo.create_managed_account(NewManagedAccount {
         name: name.clone(),
-        upstream_provider: CursorUpstream::Grok,
+        upstream_provider: ManagedAccountProvider::Grok,
         label: Some("preserved label".into()),
         email: Some("old@example.test".into()),
         user_id: Some("old-user".into()),
@@ -258,16 +258,12 @@ async fn standalone_manager_lists_replaces_and_logs_out_via_the_real_gateway_api
         call(&app, Method::GET, "/api/sessions", Some(&cookie), json!({})).await;
     assert_eq!(inventory["errors"], json!([]));
     let sessions = inventory["sessions"].as_array().expect("sessions");
-    assert!(
-        sessions
-            .iter()
-            .any(|s| s["id"] == old && s["binding"]["account_name"] == name)
-    );
-    assert!(
-        sessions
-            .iter()
-            .any(|s| s["id"] == new_id && s["binding"].is_null())
-    );
+    assert!(sessions
+        .iter()
+        .any(|s| s["id"] == old && s["binding"]["account_name"] == name));
+    assert!(sessions
+        .iter()
+        .any(|s| s["id"] == new_id && s["binding"].is_null()));
     assert_eq!(
         sessions
             .iter()
@@ -291,7 +287,7 @@ async fn standalone_manager_lists_replaces_and_logs_out_via_the_real_gateway_api
         ("active", None, Some("snapshot secret-refresh"), "unknown"),
         ("active", None, None, "available"),
     ] {
-        repo.patch_admin_cursor_account(&name, AdminCursorAccountPatch {
+        repo.patch_managed_account(&name, ManagedAccountPatch {
             status: Some(status.into()),
             last_error: Some(error.map(str::to_owned)),
             upstream_snapshot_error: Some(snapshot_error.map(str::to_owned)),
@@ -342,7 +338,7 @@ async fn standalone_manager_lists_replaces_and_logs_out_via_the_real_gateway_api
         assert_eq!(observed["metadata"]["availability"]["state"], expected);
         assert_eq!(observed["last_error"], error);
     }
-    repo.patch_admin_cursor_account(&name, AdminCursorAccountPatch {
+    repo.patch_managed_account(&name, ManagedAccountPatch {
         upstream_snapshot_at_ms: Some(Some(60)),
         updated_at_ms: 60,
         ..Default::default()
@@ -369,21 +365,20 @@ async fn standalone_manager_lists_replaces_and_logs_out_via_the_real_gateway_api
     .await;
     assert_eq!(status, 200);
     let account = repo
-        .get_admin_cursor_account(&name)
+        .get_managed_account(&name)
         .await
         .expect("account")
         .expect("present");
     assert_eq!(account.label.as_deref(), Some("preserved label"));
     assert_eq!(account.request_rpm_limit, 17);
     assert_eq!(account.request_max_concurrency, Some(3));
-    assert!(
-        repo.oauth_credential(&old)
-            .await
-            .expect("old login")
-            .session
-            .binding
-            .is_none()
-    );
+    assert!(repo
+        .oauth_credential(&old)
+        .await
+        .expect("old login")
+        .session
+        .binding
+        .is_none());
     let (status, outcome, _) = call(
         &app,
         Method::POST,
@@ -395,7 +390,7 @@ async fn standalone_manager_lists_replaces_and_logs_out_via_the_real_gateway_api
     assert_eq!(status, 200);
     assert_eq!(outcome["revocation"], "local_only");
     let account = repo
-        .get_admin_cursor_account(&name)
+        .get_managed_account(&name)
         .await
         .expect("account")
         .expect("preserved");
@@ -423,7 +418,7 @@ async fn standalone_manager_lists_replaces_and_logs_out_via_the_real_gateway_api
     .await;
     assert_eq!(status, 200, "a displaced unbound login can be switched back");
     assert_eq!(
-        repo.get_admin_cursor_account(&name)
+        repo.get_managed_account(&name)
             .await
             .expect("account")
             .expect("reactivated")
@@ -438,7 +433,7 @@ async fn standalone_manager_lists_replaces_and_logs_out_via_the_real_gateway_api
         json!({"provider":"grok"}),
     )
     .await;
-    repo.delete_admin_cursor_account(&name)
+    repo.delete_managed_account(&name)
         .await
         .expect("delete test account");
     task.abort();

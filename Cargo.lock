@@ -4677,6 +4677,7 @@ name = "llm-access"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "async-stream",
  "async-trait",
  "axum",
@@ -4684,17 +4685,21 @@ dependencies = [
  "better_mimalloc_rs",
  "better_mimalloc_sys",
  "chrono",
+ "clap",
  "eventsource-stream",
  "flate2",
  "futures-util",
  "hashbrown 0.17.1",
+ "http-body",
  "httpdate",
  "llm-access-anthropic-pool",
+ "llm-access-antigravity-protocol",
  "llm-access-codex",
  "llm-access-codex-image",
  "llm-access-core",
  "llm-access-cursor-protocol",
  "llm-access-kiro",
+ "llm-access-managed-protocol",
  "llm-access-store",
  "llm-access-support",
  "llm-usage-journal",
@@ -4770,13 +4775,37 @@ name = "llm-access-antigravity"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "better_mimalloc_rs",
  "clap",
  "llm-access",
- "llm-access-cursor",
- "llm-access-oauth",
+ "llm-access-antigravity-protocol",
+ "llm-access-core",
  "llm-access-support",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "llm-access-antigravity-protocol"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "llm-access-core",
+ "llm-access-managed-protocol",
+ "llm-access-support",
+ "rand 0.8.8",
+ "reqwest 0.12.28",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -4889,6 +4918,7 @@ dependencies = [
  "http-body-util",
  "jiff",
  "llm-access-core",
+ "llm-access-managed-protocol",
  "llm-access-support",
  "once_cell",
  "parking_lot",
@@ -4935,6 +4965,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "llm-access-managed-protocol"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "jiff",
+ "llm-access-core",
+ "llm-access-support",
+ "parking_lot",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "time",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "llm-access-migrations"
 version = "0.1.0"
 dependencies = [
@@ -4970,6 +5026,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "llm-access",
+ "llm-access-antigravity-protocol",
  "llm-access-core",
  "llm-access-cursor-protocol",
  "llm-access-store",

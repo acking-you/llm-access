@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::client::{UpstreamStatus, limited_bytes};
-use crate::provider::CursorCredential;
+use crate::provider::ManagedCredential;
 
 const RENEWAL_PATH: &str = "/sand-box/inference-credential";
 const REFRESH_LEEWAY_MS: u64 = 120_000;
@@ -50,7 +50,7 @@ static CACHE: LazyLock<Mutex<HashMap<Key, Flight>>> = LazyLock::new(|| Mutex::ne
 pub(super) async fn tokens(
     client: &reqwest::Client,
     base: &str,
-    credential: &CursorCredential,
+    credential: &ManagedCredential,
     force: bool,
 ) -> anyhow::Result<Tokens> {
     let renewal = credential
@@ -230,7 +230,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
-        let mut credential = crate::managed_auth::decode_route_credential("fixture",llm_access_core::store::CursorUpstream::GrokBot,
+        let mut credential = crate::managed_auth::decode_route_credential("fixture",llm_access_core::store::ManagedAccountProvider::GrokBot,
             &json!({"accessToken":jwt("a"),"grok_bot_inference_renewal_credential":"fixture-renewal"}).to_string(),None).unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let (a, b) = tokio::join!(

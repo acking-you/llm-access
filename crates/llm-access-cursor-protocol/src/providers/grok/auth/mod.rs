@@ -2,11 +2,11 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use llm_access_core::store::CursorUpstream;
+use llm_access_core::store::ManagedAccountProvider;
 use serde::Deserialize;
 use url::Url;
 
-use crate::provider::CursorCredential;
+use crate::provider::ManagedCredential;
 
 pub const CANONICAL_ISSUER: &str = "https://auth.x.ai";
 pub const CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
@@ -27,7 +27,7 @@ struct RefreshResponse {
 }
 
 /// Whether a managed Grok credential should be refreshed before dispatch.
-pub fn grok_credential_needs_refresh(credential: &CursorCredential) -> bool {
+pub fn grok_credential_needs_refresh(credential: &ManagedCredential) -> bool {
     credential
         .expires_at_ms
         .is_some_and(|expires| expires <= now_ms().saturating_add(REFRESH_SKEW_MS))
@@ -36,11 +36,11 @@ pub fn grok_credential_needs_refresh(credential: &CursorCredential) -> bool {
 /// Refresh one Grok credential without owning or persisting account state.
 ///
 /// The caller single-flights refresh and writes the returned credential back
-/// through the shared `AdminCursorAccountStore`.
+/// through the shared `ManagedAccountStore`.
 pub async fn refresh_managed_grok_credential(
-    credential: CursorCredential,
-) -> anyhow::Result<Option<CursorCredential>> {
-    if credential.upstream != CursorUpstream::Grok {
+    credential: ManagedCredential,
+) -> anyhow::Result<Option<ManagedCredential>> {
+    if credential.upstream != ManagedAccountProvider::Grok {
         anyhow::bail!("attempted Grok refresh for a non-Grok account");
     }
     let Some(refresh_token) = credential
@@ -98,9 +98,9 @@ pub async fn refresh_managed_grok_credential(
         anyhow::bail!("invalid Grok token refresh response");
     }
 
-    Ok(Some(CursorCredential {
+    Ok(Some(ManagedCredential {
         selected_team_id: None,
-        upstream: CursorUpstream::Grok,
+        upstream: ManagedAccountProvider::Grok,
         account_name: credential.account_name,
         access_token: refreshed.access_token,
         refresh_token: refreshed
@@ -130,9 +130,9 @@ mod tests {
 
     #[test]
     fn expiry_refresh_uses_skew() {
-        let mut credential = CursorCredential {
+        let mut credential = ManagedCredential {
             selected_team_id: None,
-            upstream: CursorUpstream::Grok,
+            upstream: ManagedAccountProvider::Grok,
             account_name: "grok-a".into(),
             access_token: "access".into(),
             refresh_token: Some("refresh".into()),

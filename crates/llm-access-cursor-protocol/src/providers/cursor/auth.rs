@@ -7,10 +7,10 @@
 use std::{fmt, time::Duration};
 
 use base64::Engine;
-use llm_access_core::store::{CursorUpstream, ProviderProxyConfig};
+use llm_access_core::store::{ManagedAccountProvider, ProviderProxyConfig};
 use sha2::{Digest, Sha256};
 
-use crate::{config, provider::CursorCredential};
+use crate::{config, provider::ManagedCredential};
 
 const REFRESH_SKEW_MS: u64 = 60 * 1_000;
 
@@ -45,7 +45,7 @@ impl fmt::Debug for CursorAuth {
 
 impl CursorAuth {
     /// Convert a credential already authenticated and admitted by llm-access.
-    pub fn from_managed(credential: CursorCredential) -> Self {
+    pub fn from_managed(credential: ManagedCredential) -> Self {
         let claims = parse_jwt_claims(&credential.access_token);
         Self {
             expires: credential
@@ -63,7 +63,7 @@ impl CursorAuth {
 }
 
 /// Whether a managed Cursor credential should be refreshed before dispatch.
-pub fn cursor_credential_needs_refresh(credential: &CursorCredential) -> bool {
+pub fn cursor_credential_needs_refresh(credential: &ManagedCredential) -> bool {
     credential
         .expires_at_ms
         .is_some_and(|expires| expires <= now_ms().saturating_add(REFRESH_SKEW_MS))
@@ -74,9 +74,9 @@ pub fn cursor_credential_needs_refresh(credential: &CursorCredential) -> bool {
 /// `None` represents a rejected or absent refresh token. Persistence remains
 /// the caller's responsibility so this provider module never owns accounts.
 pub async fn refresh_managed_cursor_credential(
-    credential: CursorCredential,
-) -> anyhow::Result<Option<CursorCredential>> {
-    if credential.upstream != CursorUpstream::Cursor {
+    credential: ManagedCredential,
+) -> anyhow::Result<Option<ManagedCredential>> {
+    if credential.upstream != ManagedAccountProvider::Cursor {
         anyhow::bail!("attempted Cursor refresh for a non-Cursor account");
     }
     let Some(refresh_token) = credential
@@ -111,7 +111,7 @@ pub async fn refresh_managed_cursor_credential(
     let rotated_refresh =
         json_string(&value, &["refreshToken", "refresh_token"]).or(credential.refresh_token);
     let expires_at_ms = token_expiry_ms(&access_token);
-    Ok(Some(CursorCredential {
+    Ok(Some(ManagedCredential {
         selected_team_id: credential.selected_team_id,
         upstream: credential.upstream,
         account_name: credential.account_name,
@@ -137,16 +137,19 @@ fn is_definitive_cursor_refresh_rejection(status: reqwest::StatusCode) -> bool {
 
 /// Cursor Desktop 3.18.25's `_performAccessTokenRefresh` wire contract.
 pub async fn refresh_desktop_cursor_credential(
-    credential: CursorCredential,
-) -> anyhow::Result<Option<CursorCredential>> {
+    credential: ManagedCredential,
+) -> anyhow::Result<Option<ManagedCredential>> {
     refresh_desktop_cursor_credential_at(credential, &config::cursor_auth_base_url()).await
 }
 
 async fn refresh_desktop_cursor_credential_at(
-    mut credential: CursorCredential,
+    mut credential: ManagedCredential,
     base: &str,
-) -> anyhow::Result<Option<CursorCredential>> {
-    if !matches!(credential.upstream, CursorUpstream::Cursor | CursorUpstream::GrokBot) {
+) -> anyhow::Result<Option<ManagedCredential>> {
+    if !matches!(
+        credential.upstream,
+        ManagedAccountProvider::Cursor | ManagedAccountProvider::GrokBot
+    ) {
         anyhow::bail!("attempted Cursor Desktop refresh for a non-Cursor account");
     }
     let Some(refresh) = credential
@@ -167,7 +170,7 @@ async fn refresh_desktop_cursor_credential_at(
         .post(format!("{}/oauth/token", base.trim_end_matches('/')))
         .header(
             "x-cursor-client-type",
-            if credential.upstream == CursorUpstream::GrokBot { "sand" } else { "ide" },
+            if credential.upstream == ManagedAccountProvider::GrokBot { "sand" } else { "ide" },
         )
         .json(&serde_json::json!({
             "grant_type": "refresh_token", "client_id": "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB",
@@ -190,7 +193,7 @@ async fn refresh_desktop_cursor_credential_at(
         .ok_or_else(|| anyhow::anyhow!("Cursor Desktop refresh returned no access token"))?;
     credential.expires_at_ms = token_expiry_ms(&access);
     // Desktop explicitly calls storeAccessRefreshToken(access_token, access_token).
-    credential.refresh_token = if credential.upstream == CursorUpstream::GrokBot {
+    credential.refresh_token = if credential.upstream == ManagedAccountProvider::GrokBot {
         json_string(&response, &["refresh_token"]).or(credential.refresh_token)
     } else {
         Some(access.clone())
@@ -285,13 +288,13 @@ fn parse_jwt_claims(token: &str) -> Option<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use llm_access_core::store::CursorUpstream;
+    use llm_access_core::store::ManagedAccountProvider;
 
     use super::{
         cursor_account_digest, is_definitive_cursor_refresh_rejection,
         refresh_managed_cursor_credential,
     };
-    use crate::provider::CursorCredential;
+    use crate::provider::ManagedCredential;
 
     #[test]
     fn opaque_tokens_have_distinct_stable_digests() {
@@ -301,9 +304,9 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_rejects_non_cursor_credentials_before_network_io() {
-        let result = refresh_managed_cursor_credential(CursorCredential {
+        let result = refresh_managed_cursor_credential(ManagedCredential {
             selected_team_id: None,
-            upstream: CursorUpstream::Grok,
+            upstream: ManagedAccountProvider::Grok,
             account_name: "grok-account".into(),
             access_token: "access".into(),
             refresh_token: Some("refresh".into()),
@@ -365,8 +368,8 @@ mod bot_refresh_tests {
                 .await
                 .unwrap();
             });
-            for upstream in [CursorUpstream::GrokBot, CursorUpstream::Cursor] {
-                let credential = CursorCredential {
+            for upstream in [ManagedAccountProvider::GrokBot, ManagedAccountProvider::Cursor] {
+                let credential = ManagedCredential {
                     upstream,
                     account_name: "refresh-test".into(),
                     access_token: "old-access".into(),
@@ -384,7 +387,7 @@ mod bot_refresh_tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(refreshed.selected_team_id, Some(42));
-                let expected = if upstream == CursorUpstream::Cursor {
+                let expected = if upstream == ManagedAccountProvider::Cursor {
                     "new-access"
                 } else if rotate {
                     "new-refresh"

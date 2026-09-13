@@ -131,7 +131,7 @@ pub fn start_cursor_tool_bridge(
     let mut framer = CursorSseFramer::new(&mut sse, message_id, model);
     // The buffered response is already complete; retain its terminal usage
     // before the first tool pause finalizes the downstream message.
-    let usage = super::usage::CursorUsage::from_events(events, 0);
+    let usage = super::usage::from_events(events, 0);
     framer.record_usage(
         usage.input_tokens,
         usage.output_tokens,

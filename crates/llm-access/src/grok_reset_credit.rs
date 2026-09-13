@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use llm_access_core::store::{
-    AdminCursorAccount, AdminCursorAccountCredential, AdminCursorAccountStore, CursorUpstream,
     GrokResetClaim, GrokResetClaimResult, GrokResetCredit, GrokResetCreditStore, GrokResetOutcome,
-    GrokResetUsage,
+    GrokResetUsage, ManagedAccount, ManagedAccountCredential, ManagedAccountProvider,
+    ManagedAccountStore,
 };
 use llm_access_cursor_protocol::{
     grok_reset::{grok_reset_status, GrokResetClient},
@@ -15,14 +15,14 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::{
-    cursor_credential_refresh::CursorCredentialRefresher,
-    cursor_snapshot_refresh::refresh_account_with_credential,
+    managed_credential_refresh::ManagedCredentialRefresher,
+    managed_snapshot_refresh::refresh_account_with_credential,
 };
 
 /// Coordinates fresh account reads and durable single-use redemption.
 pub struct GrokResetService {
-    accounts: Arc<dyn AdminCursorAccountStore>,
-    refresher: Arc<CursorCredentialRefresher>,
+    accounts: Arc<dyn ManagedAccountStore>,
+    refresher: Arc<ManagedCredentialRefresher>,
     claims: Arc<dyn GrokResetCreditStore>,
     // Maintenance is already serial. Share this lock with manual operations so
     // their snapshots and redemption observations cannot overtake each other.
@@ -39,14 +39,14 @@ pub struct GrokResetResult {
     /// Sanitized outcome summary.
     pub message: String,
     /// Latest available account snapshot.
-    pub account: AdminCursorAccount,
+    pub account: ManagedAccount,
 }
 
 impl GrokResetService {
     /// Assemble the shared coordinator with durable claim storage.
     pub fn new(
-        accounts: Arc<dyn AdminCursorAccountStore>,
-        refresher: Arc<CursorCredentialRefresher>,
+        accounts: Arc<dyn ManagedAccountStore>,
+        refresher: Arc<ManagedCredentialRefresher>,
         claims: Arc<dyn GrokResetCreditStore>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -57,14 +57,14 @@ impl GrokResetService {
         })
     }
 
-    async fn ensure_grok(&self, name: &str) -> anyhow::Result<AdminCursorAccount> {
+    async fn ensure_grok(&self, name: &str) -> anyhow::Result<ManagedAccount> {
         let account = self
             .accounts
-            .get_admin_cursor_account(name)
+            .get_managed_account(name)
             .await?
             .ok_or_else(|| anyhow::anyhow!("Grok account not found"))?;
         anyhow::ensure!(
-            account.upstream_provider == CursorUpstream::Grok,
+            account.upstream_provider == ManagedAccountProvider::Grok,
             "Reset credits are only supported for Grok Build accounts"
         );
         Ok(account)
@@ -72,7 +72,7 @@ impl GrokResetService {
 
     /// Read fresh inventory and allowance. Automatic use is limited to an
     /// explicitly enabled, active Grok Build account and a complete snapshot.
-    pub async fn refresh(&self, name: &str, automatic: bool) -> anyhow::Result<AdminCursorAccount> {
+    pub async fn refresh(&self, name: &str, automatic: bool) -> anyhow::Result<ManagedAccount> {
         self.ensure_grok(name).await?;
         let _lock = self.operation.lock().await;
         let started = now_ms();
@@ -163,8 +163,8 @@ impl GrokResetService {
     )]
     async fn consume_fresh(
         &self,
-        account: AdminCursorAccount,
-        credential: AdminCursorAccountCredential,
+        account: ManagedAccount,
+        credential: ManagedAccountCredential,
         usage: GrokResetUsage,
         credit_id: &str,
         idempotency_key: String,
@@ -188,7 +188,7 @@ impl GrokResetService {
         let current = self.ensure_grok(&account.name).await?;
         let current_credential = self
             .accounts
-            .get_admin_cursor_account_credential(&account.name)
+            .get_managed_account_credential(&account.name)
             .await?
             .ok_or_else(|| anyhow::anyhow!("Grok account removed during reset preparation"))?;
         anyhow::ensure!(
@@ -289,7 +289,7 @@ impl GrokResetService {
     }
 }
 
-fn upstream_user_id(account: &AdminCursorAccount) -> Option<&str> {
+fn upstream_user_id(account: &ManagedAccount) -> Option<&str> {
     account
         .upstream_snapshot
         .as_ref()?
@@ -299,8 +299,8 @@ fn upstream_user_id(account: &AdminCursorAccount) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-fn reset_usage(account: &AdminCursorAccount, observed_at_ms: i64) -> Option<GrokResetUsage> {
-    if account.upstream_provider != CursorUpstream::Grok
+fn reset_usage(account: &ManagedAccount, observed_at_ms: i64) -> Option<GrokResetUsage> {
+    if account.upstream_provider != ManagedAccountProvider::Grok
         || account.upstream_snapshot_error.is_some()
     {
         return None;
@@ -326,7 +326,7 @@ fn below_threshold(usage: &GrokResetUsage, threshold: u64) -> bool {
         && 100.0 - usage.used_percent < threshold as f64
 }
 
-fn automatic_credit(account: &AdminCursorAccount, now: i64) -> Option<&GrokResetCredit> {
+fn automatic_credit(account: &ManagedAccount, now: i64) -> Option<&GrokResetCredit> {
     if account.status != "active" || !account.auto_reset_rate_limit_enabled {
         return None;
     }
@@ -360,3 +360,14 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests;
+
+#[async_trait::async_trait]
+impl crate::managed_snapshot_refresh::AccountSnapshotRefresh for GrokResetService {
+    async fn refresh(
+        &self,
+        name: &str,
+        automatic: bool,
+    ) -> anyhow::Result<llm_access_core::store::ManagedAccount> {
+        self.refresh(name, automatic).await
+    }
+}

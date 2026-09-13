@@ -2,10 +2,10 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use llm_access_core::store::CursorUpstream;
+use llm_access_core::store::ManagedAccountProvider;
 use sha2::{Digest, Sha256};
 
-use crate::provider::{ManagedCursorContext, Provider};
+use crate::provider::{ManagedRequestContext, Provider};
 
 /// Anthropic-style aliases served by Cursor.
 pub const ANTHROPIC_STYLE_ALIASES: &[&str] = &[
@@ -29,9 +29,6 @@ pub const CURSOR_PREFIXES: &[&str] = &["cursor:", "cursor-agent:", "cursor-plan:
 
 /// Grok models implemented by the xAI transport.
 pub(crate) const GROK_MODELS: &[&str] = &["grok-composer-2.5-fast", "grok-4.5", "grok-4.6"];
-/// Gemini models implemented by the Antigravity Cloud Code transport.
-pub(crate) const ANTIGRAVITY_MODELS: &[&str] =
-    &["gemini-3-flash", "gemini-3-pro-high", "gemini-3.1-pro-high", "gemini-3.1-flash"];
 
 /// Provider registry used by the HTTP protocol surface.
 pub struct Registry {
@@ -60,13 +57,6 @@ impl Registry {
             "grok-bot:grok-4.5".into(),
             "grok-bot:claude-fable-5-1".into(),
         ]);
-        models.insert(
-            "antigravity".into(),
-            ANTIGRAVITY_MODELS
-                .iter()
-                .map(|model| (*model).to_string())
-                .collect(),
-        );
         let mut handlers = BTreeMap::new();
         handlers.insert(
             "grok_bot".into(),
@@ -80,36 +70,10 @@ impl Registry {
             "grok".into(),
             Arc::new(crate::providers::grok::GrokProvider::new()) as Arc<dyn Provider>,
         );
-        handlers.insert(
-            "antigravity".into(),
-            Arc::new(crate::providers::antigravity::AntigravityProvider::new())
-                as Arc<dyn Provider>,
-        );
         Self {
             models,
             handlers,
         }
-    }
-
-    /// Build the minimal registry used by the standalone Antigravity binary.
-    /// Keeping Cursor, Grok, and Grok Bot handlers out of that process avoids
-    /// cross-provider model resolution and unnecessary runtime state.
-    pub fn antigravity_only() -> Self {
-        let mut models = BTreeMap::new();
-        models.insert(
-            "antigravity".into(),
-            ANTIGRAVITY_MODELS
-                .iter()
-                .map(|model| (*model).to_string())
-                .collect(),
-        );
-        let mut handlers = BTreeMap::new();
-        handlers.insert(
-            "antigravity".into(),
-            Arc::new(crate::providers::antigravity::AntigravityProvider::new())
-                as Arc<dyn Provider>,
-        );
-        Self { models, handlers }
     }
 
     /// Return registered provider names.
@@ -175,24 +139,6 @@ impl Registry {
                 .then(|| self.provider("grok"))
                 .flatten();
         }
-        if let Some(model) = normalized.strip_prefix("antigravity:") {
-            return is_antigravity_model(model)
-                .then(|| self.provider("antigravity"))
-                .flatten();
-        }
-        if self
-            .models
-            .get("antigravity")
-            .is_some_and(|models| models.iter().any(|candidate| candidate == &normalized))
-        {
-            return self.provider("antigravity");
-        }
-        // Physical Gemini ids are discovered from each account's
-        // fetchAvailableModels snapshot. Keep the provider resolvable between
-        // refreshes as long as the id has the upstream's namespace shape.
-        if is_antigravity_model(&normalized) {
-            return self.provider("antigravity");
-        }
         if self
             .models
             .get("grok")
@@ -218,22 +164,18 @@ impl Registry {
     pub fn provider_for_request(
         &self,
         raw_model: &str,
-        managed: Option<&ManagedCursorContext>,
+        managed: Option<&ManagedRequestContext>,
         session_id: &str,
     ) -> Option<Arc<dyn Provider>> {
-        let normalized = normalize_incoming_model(raw_model);
-        if !normalized.contains(':')
-            && is_antigravity_model(&normalized)
-            && let Some(managed) = managed
-            && !managed.candidates(CursorUpstream::Antigravity).is_empty()
-        {
-            return self.provider("antigravity");
-        }
         if !raw_model.contains(':')
             && let Some(managed) = managed
-            && !managed.candidates(CursorUpstream::GrokBot).is_empty()
-            && managed.candidates(CursorUpstream::Cursor).is_empty()
-            && managed.candidates(CursorUpstream::Grok).is_empty()
+            && !managed
+                .candidates(ManagedAccountProvider::GrokBot)
+                .is_empty()
+            && managed
+                .candidates(ManagedAccountProvider::Cursor)
+                .is_empty()
+            && managed.candidates(ManagedAccountProvider::Grok).is_empty()
             && crate::providers::grok_bot::request::valid_model(raw_model)
         {
             return self.provider("grok_bot");
@@ -241,8 +183,8 @@ impl Registry {
         if normalize_incoming_model(raw_model) == "grok-4.6"
             && let Some(managed) = managed
         {
-            let cursor = managed.candidates(CursorUpstream::Cursor).len();
-            let grok = managed.candidates(CursorUpstream::Grok).len();
+            let cursor = managed.candidates(ManagedAccountProvider::Cursor).len();
+            let grok = managed.candidates(ManagedAccountProvider::Grok).len();
             let provider = shared_grok_transport(cursor, grok, &managed.route.key_id, session_id);
             return self.provider(provider);
         }
@@ -252,11 +194,11 @@ impl Registry {
     /// Explicit transport prefixes remain a pin. Otherwise a failover may
     /// only use an implemented transport with a positively advertised model
     /// in this key's authorized account pool.
-    pub(crate) fn failover_provider(
+    pub fn failover_provider(
         &self,
         model: &str,
         current: &str,
-        managed: &ManagedCursorContext,
+        managed: &ManagedRequestContext,
     ) -> Option<Arc<dyn Provider>> {
         if model.starts_with("grok-bot:")
             || current == "grok_bot"
@@ -268,9 +210,8 @@ impl Registry {
             return None;
         }
         let (other, upstream) = match current {
-            "cursor" if GROK_MODELS.contains(&model) => ("grok", CursorUpstream::Grok),
-            "grok" => ("cursor", CursorUpstream::Cursor),
-            "antigravity" => return None,
+            "cursor" if GROK_MODELS.contains(&model) => ("grok", ManagedAccountProvider::Grok),
+            "grok" => ("cursor", ManagedAccountProvider::Cursor),
             _ => return None,
         };
         managed
@@ -290,9 +231,6 @@ impl Registry {
     }
 }
 
-fn is_antigravity_model(model: &str) -> bool {
-    ANTIGRAVITY_MODELS.contains(&model) || model.starts_with("gemini-")
-}
 
 fn shared_grok_transport(
     cursor: usize,
@@ -363,18 +301,93 @@ fn build_cursor_models() -> Vec<String> {
     models
 }
 
+impl llm_access_managed_protocol::registry::ProviderRegistry for Registry {
+    fn provider(&self, name: &str) -> Option<Arc<dyn Provider>> {
+        self.provider(name)
+    }
+    fn all_supported_models(&self) -> Vec<(String, String)> {
+        let mut models = self.all_supported_models();
+        models.push(("claude-fable-5-1".into(), "cursor".into()));
+        models
+    }
+    fn provider_for_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
+        self.provider_for_model(model)
+    }
+    fn provider_for_request(
+        &self,
+        model: &str,
+        managed: Option<&ManagedRequestContext>,
+        session: &str,
+    ) -> Option<Arc<dyn Provider>> {
+        self.provider_for_request(model, managed, session)
+    }
+    fn failover_provider(
+        &self,
+        model: &str,
+        current: &str,
+        managed: &ManagedRequestContext,
+    ) -> Option<Arc<dyn Provider>> {
+        self.failover_provider(model, current, managed)
+    }
+    fn catalog_model_id(
+        &self,
+        upstream: ManagedAccountProvider,
+        model: &str,
+        effort: Option<&str>,
+    ) -> Option<String> {
+        let model = normalize_incoming_model(model);
+        match upstream {
+            ManagedAccountProvider::Cursor => {
+                let model =
+                    crate::providers::cursor::model::apply_effort_to_cursor_model(&model, effort);
+                crate::providers::cursor::model::resolve_cursor_model(&model)
+                    .ok()
+                    .map(|model| model.model_id)
+            },
+            ManagedAccountProvider::Grok => {
+                Some(model.strip_prefix("grok:").unwrap_or(&model).to_string())
+            },
+            _ => None,
+        }
+    }
+    fn wire_model(&self, provider: &str, model: &str) -> String {
+        match provider {
+            "grok" => model.strip_prefix("grok:").unwrap_or(model),
+            "grok_bot" => model.strip_prefix("grok-bot:").unwrap_or(model),
+            _ => model,
+        }
+        .to_string()
+    }
+    fn advertised_surface_model(&self, provider: &str, model: &str) -> String {
+        if provider == "cursor" {
+            crate::providers::cursor::model::anthropic_list_model_id(model)
+        } else {
+            model.to_string()
+        }
+    }
+    fn catalog_model(&self, id: &str, provider: &str) -> serde_json::Value {
+        crate::catalog::catalog_model(id, provider)
+    }
+    fn client_type(&self, provider: &str, model: &str) -> Option<String> {
+        (provider == "cursor").then(|| crate::config::cursor_client_type_for_model(model))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    struct Pool(Vec<crate::provider::CursorCredential>);
+    struct Pool(Vec<crate::provider::ManagedCredential>);
 
     #[async_trait::async_trait]
-    impl crate::provider::CursorAccountPool for Pool {
+    impl crate::provider::ManagedAccountPool for Pool {
         fn model_catalog(&self, _: &str) -> Option<Arc<[String]>> {
             None
         }
-        fn candidates(&self, upstream: CursorUpstream) -> Vec<crate::provider::CursorCredential> {
+        fn candidates(
+            &self,
+            upstream: ManagedAccountProvider,
+        ) -> Vec<crate::provider::ManagedCredential> {
             self.0
                 .iter()
                 .filter(|c| c.upstream == upstream)
@@ -386,8 +399,8 @@ mod tests {
             &self,
             _: &str,
         ) -> Result<
-            Arc<dyn crate::provider::CursorRequestLease>,
-            crate::provider::CursorAccountPoolError,
+            Arc<dyn crate::provider::ManagedRequestLease>,
+            crate::provider::ManagedAccountPoolError,
         > {
             panic!("transport resolution must not bypass provider admission or consume a permit")
         }
@@ -397,19 +410,19 @@ mod tests {
             _: &str,
             _: &str,
         ) -> Result<
-            Option<crate::provider::CursorCredential>,
-            crate::provider::CursorAccountPoolError,
+            Option<crate::provider::ManagedCredential>,
+            crate::provider::ManagedAccountPoolError,
         > {
             panic!("routing must not refresh credentials")
         }
     }
 
-    fn managed(upstreams: &[CursorUpstream]) -> ManagedCursorContext {
-        use crate::provider::{CursorCredential, ManagedRequestMetadata, ManagedRouteMetadata};
+    fn managed(upstreams: &[ManagedAccountProvider]) -> ManagedRequestContext {
+        use crate::provider::{ManagedCredential, ManagedRequestMetadata, ManagedRouteMetadata};
         let candidates = upstreams
             .iter()
             .enumerate()
-            .map(|(i, upstream)| CursorCredential {
+            .map(|(i, upstream)| ManagedCredential {
                 selected_team_id: None,
                 upstream: *upstream,
                 account_name: format!("account-{i}"),
@@ -423,7 +436,7 @@ mod tests {
                 proxy: None,
             })
             .collect();
-        ManagedCursorContext::new(
+        ManagedRequestContext::new(
             ManagedRouteMetadata {
                 key_id: "key-only-eligible-group-members".into(),
                 key_name: "fixture".into(),
@@ -441,7 +454,7 @@ mod tests {
     fn shared_grok_alias_uses_only_key_eligible_transports() {
         let registry = Registry::new();
         for (upstream, expected) in
-            [(CursorUpstream::Cursor, "cursor"), (CursorUpstream::Grok, "grok")]
+            [(ManagedAccountProvider::Cursor, "cursor"), (ManagedAccountProvider::Grok, "grok")]
         {
             let managed = managed(&[upstream]);
             for session in ["first", "second"] {
@@ -459,7 +472,7 @@ mod tests {
     #[test]
     fn mixed_grok_routes_are_session_stable_and_both_transports_are_reachable() {
         let registry = Registry::new();
-        let managed = managed(&[CursorUpstream::Cursor, CursorUpstream::Grok]);
+        let managed = managed(&[ManagedAccountProvider::Cursor, ManagedAccountProvider::Grok]);
         let mut seen = std::collections::BTreeSet::new();
         for i in 0..64 {
             let session = format!("session-{i}");
@@ -481,7 +494,7 @@ mod tests {
     #[test]
     fn explicit_transport_aliases_do_not_switch_even_when_the_key_lacks_that_upstream() {
         let registry = Registry::new();
-        for upstream in [CursorUpstream::Cursor, CursorUpstream::Grok] {
+        for upstream in [ManagedAccountProvider::Cursor, ManagedAccountProvider::Grok] {
             let managed = managed(&[upstream]);
             for (model, expected) in [
                 ("cursor:grok-4.6", "cursor"),
@@ -511,7 +524,6 @@ mod tests {
     fn registry_contains_cursor_grok_and_grok_bot() {
         let registry = Registry::new();
         assert_eq!(registry.list_provider_names(), vec![
-            "antigravity".to_string(),
             "cursor".to_string(),
             "grok".to_string(),
             "grok_bot".to_string()

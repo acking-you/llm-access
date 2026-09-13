@@ -20,9 +20,9 @@ use sqlx_core::{query::query, query_builder::QueryBuilder, row::Row};
 use sqlx_postgres::Postgres;
 
 use super::{
-    PostgresControlRepository, USAGE_ROLLUP_BATCH_ROW_LIMIT, UsageProxyAttribution,
     aggregate_usage_rollup_deltas, decode::decode_codex_account_settings,
-    json::optional_json_string_any, now_ms,
+    json::optional_json_string_any, now_ms, PostgresControlRepository, UsageProxyAttribution,
+    USAGE_ROLLUP_BATCH_ROW_LIMIT,
 };
 
 impl PostgresControlRepository {
@@ -825,7 +825,7 @@ fn account_model_usage_upsert_builder(
             ))
             OR
             (v.provider_type = 'cursor' AND EXISTS (
-                SELECT 1 FROM llm_cursor_accounts a WHERE a.account_id = v.account_name
+                SELECT 1 FROM llm_managed_accounts a WHERE a.account_id = v.account_name
             ))
          ON CONFLICT (provider_type, account_name, model) DO UPDATE SET
             pricing_usage = \
@@ -941,7 +941,7 @@ impl UsageRollupBatchSink for PostgresControlRepository {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccountModelUsageRollupDelta, account_model_usage_upsert_builder};
+    use super::{account_model_usage_upsert_builder, AccountModelUsageRollupDelta};
 
     #[test]
     fn cursor_account_rollup_matches_the_account_id_column() {

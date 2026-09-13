@@ -30,7 +30,7 @@ use crate::{
 ///
 /// Contains the raw response bytes (or body bytes for streaming) and the
 /// HTTP status.
-pub struct CursorUpstreamResponse {
+pub struct ManagedAccountProviderResponse {
     pub status: u16,
     pub body: Vec<u8>,
     pub error_detail: Option<String>,
@@ -169,7 +169,7 @@ pub(crate) fn continuation_binding_changed(
     expected_conversation_id.is_some_and(|expected| actual_conversation_id != Some(expected))
 }
 
-impl CursorUpstreamResponse {
+impl ManagedAccountProviderResponse {
     pub fn is_success(&self) -> bool {
         self.status >= 200 && self.status < 300
     }
@@ -439,7 +439,7 @@ impl CursorHttpClient {
         model: &str,
         images: &[CursorSelectedImage],
         custom_system_prompt: Option<&str>,
-    ) -> Result<CursorUpstreamResponse, CursorError> {
+    ) -> Result<ManagedAccountProviderResponse, CursorError> {
         self.run_agent_with_session(token, prompt, model, images, custom_system_prompt, None)
             .await
     }
@@ -452,7 +452,7 @@ impl CursorHttpClient {
         images: &[CursorSelectedImage],
         custom_system_prompt: Option<&str>,
         session_id: Option<&str>,
-    ) -> Result<CursorUpstreamResponse, CursorError> {
+    ) -> Result<ManagedAccountProviderResponse, CursorError> {
         let client_type = config::cursor_client_type_for_model(model);
         self.run_agent_with_session_profile(
             token,
@@ -482,7 +482,7 @@ impl CursorHttpClient {
         images: &[CursorSelectedImage],
         custom_system_prompt: Option<&str>,
         options: CursorRunOptions<'_>,
-    ) -> Result<CursorUpstreamResponse, CursorError> {
+    ) -> Result<ManagedAccountProviderResponse, CursorError> {
         let resolved = super::model::resolve_cursor_model(model)
             .map_err(|e| CursorError::internal(format!("model resolution: {e}")))?;
 
@@ -1139,7 +1139,7 @@ impl CursorHttpClient {
             return Err(CursorError::new(502, "Cursor upstream returned empty body", error_detail));
         }
 
-        Ok(CursorUpstreamResponse {
+        Ok(ManagedAccountProviderResponse {
             status,
             body: body_bytes,
             error_detail,

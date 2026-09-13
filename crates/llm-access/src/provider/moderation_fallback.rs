@@ -305,7 +305,7 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
                 );
                 merge_fallback_usage_diagnostics(
                     &mut input.usage_meta,
-                    llm_access_cursor_protocol::monitor::provider_usage_details(&response_body),
+                    llm_access_managed_protocol::monitor::provider_usage_details(&response_body),
                     false,
                 );
                 record_fallback_usage(
@@ -334,7 +334,7 @@ pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackIn
     capture_response_body(&mut input.usage_meta, &String::from_utf8_lossy(&downstream_body));
     merge_fallback_usage_diagnostics(
         &mut input.usage_meta,
-        llm_access_cursor_protocol::monitor::provider_usage_details(&response_body),
+        llm_access_managed_protocol::monitor::provider_usage_details(&response_body),
         false,
     );
     if !status.is_success() {

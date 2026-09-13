@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use crate::{
     anthropic::schema::MessagesRequest,
     providers::cursor::{
-        client::{CursorUpstreamResponse, decode_frame_payload, decode_upstream_frames},
+        client::{ManagedAccountProviderResponse, decode_frame_payload, decode_upstream_frames},
         connect::{ConnectEndError, FLAG_END, parse_connect_error},
         native_tools::adapt_tool_input_for_client,
         proto::AgentServerMessage,
@@ -429,7 +429,7 @@ pub struct AnthropicJsonAcc {
     tools: Vec<(String, String, serde_json::Value)>,
     hosted_searches: Vec<(String, String, Option<serde_json::Value>)>,
     hosted_fetches: Vec<(String, String, Option<serde_json::Value>)>,
-    usage: super::usage::CursorUsage,
+    usage: super::usage::UsageProvenance,
 }
 
 impl AnthropicJsonAcc {
@@ -449,7 +449,7 @@ impl AnthropicJsonAcc {
             tools: Vec::new(),
             hosted_searches: Vec::new(),
             hosted_fetches: Vec::new(),
-            usage: super::usage::CursorUsage {
+            usage: super::usage::UsageProvenance {
                 estimated_input_tokens: estimated_input,
                 ..Default::default()
             },
@@ -597,7 +597,7 @@ impl AnthropicJsonAcc {
         self.usage.messages_counts()
     }
 
-    pub fn usage_observation(&self) -> super::usage::CursorUsage {
+    pub fn usage_observation(&self) -> super::usage::UsageProvenance {
         self.usage.clone()
     }
 
@@ -721,7 +721,7 @@ static EMPTY_TOOL_NAMES: std::sync::LazyLock<BTreeSet<String>> =
 /// truth. The input estimate is derived from the downstream request, never
 /// from Cursor's output text.
 pub fn decode_cursor_upstream(
-    upstream: &CursorUpstreamResponse,
+    upstream: &ManagedAccountProviderResponse,
     message_id: &str,
     model: &str,
     options: AnthropicDecodeOptions<'_>,
@@ -1438,7 +1438,7 @@ mod tests {
         assert!(matches!(events.last(), Some(CursorStreamEvent::End)));
 
         body.extend_from_slice(&test_frames::end_frame());
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body,
             error_detail: None,
@@ -1545,7 +1545,7 @@ mod tests {
         body.extend_from_slice(&test_frames::usage_frame(15, 3));
         body.extend_from_slice(&test_frames::end_frame());
 
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body,
             error_detail: None,
@@ -1569,7 +1569,7 @@ mod tests {
 
     #[test]
     fn buffered_json_uses_request_input_estimate_when_upstream_omits_usage() {
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body: test_frames::text_frame("short output"),
             error_detail: None,
@@ -1590,7 +1590,7 @@ mod tests {
     fn compaction_json_promotes_thinking_summary_to_text() {
         let mut body = test_frames::thinking_frame("summary from reasoning");
         body.extend_from_slice(&test_frames::end_frame());
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body,
             error_detail: None,
@@ -1614,7 +1614,7 @@ mod tests {
         body.extend_from_slice(&test_frames::text_frame("actual summary"));
         body.extend_from_slice(&test_frames::thinking_frame("later private reasoning"));
         body.extend_from_slice(&test_frames::end_frame());
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body,
             error_detail: None,
@@ -1847,7 +1847,7 @@ mod tests {
 
     #[test]
     fn empty_upstream_produces_empty_response() {
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body: Vec::new(),
             error_detail: None,
@@ -1894,7 +1894,7 @@ mod tests {
         msg.encode(&mut payload).unwrap();
         let mut body = encode_connect_frame(&payload, 0).to_vec();
         body.extend_from_slice(&test_frames::end_frame());
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body,
             error_detail: None,
@@ -1965,7 +1965,7 @@ mod tests {
         msg.encode(&mut payload).unwrap();
         let body = encode_connect_frame(&payload, 0).to_vec();
         let allowed = BTreeSet::from(["str_replace_based_edit_tool".to_string()]);
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body,
             error_detail: None,

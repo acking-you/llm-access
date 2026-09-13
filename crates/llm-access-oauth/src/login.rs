@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use base64::Engine;
-use llm_access_core::store::{antigravity_oauth_client, OAuthProvider, CODEX_OAUTH_CLIENT_ID};
+use llm_access_core::store::{OAuthProvider, CODEX_OAUTH_CLIENT_ID};
 use llm_access_cursor_protocol::providers::grok::auth::{
     CANONICAL_ISSUER, CLIENT_ID as GROK_CLIENT_ID,
 };
@@ -63,9 +63,7 @@ enum Flow {
         receiver: tokio::sync::oneshot::Receiver<String>,
     },
     AntigravityCode {
-        client_id: String,
-        client_secret: String,
-        redirect_uri: String,
+        authorization: llm_access_antigravity_protocol::oauth::Authorization,
         receiver: tokio::sync::oneshot::Receiver<String>,
     },
 }
@@ -363,24 +361,15 @@ async fn start_with_options_and_redirect(
             )
         },
         OAuthProvider::Antigravity => {
-            let (client_id, client_secret) = antigravity_oauth_client();
             let redirect_uri = std::env::var("ANTIGRAVITY_OAUTH_REDIRECT_URI")
                 .ok()
                 .filter(|value| !value.trim().is_empty())
                 .or(redirect_uri_override)
                 .unwrap_or_else(|| "http://127.0.0.1:19194/oauth-callback".into());
             let state = uuid::Uuid::new_v4().to_string();
-            let mut url = Url::parse("https://accounts.google.com/o/oauth2/v2/auth")?;
-            url.query_pairs_mut().extend_pairs([
-                ("client_id", client_id.as_str()),
-                ("redirect_uri", redirect_uri.as_str()),
-                ("response_type", "code"),
-                ("access_type", "offline"),
-                ("prompt", "consent"),
-                ("include_granted_scopes", "true"),
-                ("state", state.as_str()),
-                ("scope", "openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode"),
-            ]);
+            let authorization =
+                llm_access_antigravity_protocol::oauth::Authorization::new(redirect_uri.clone());
+            let url = authorization.url(&state)?;
             let (sender, receiver) = tokio::sync::oneshot::channel();
             callback = Some(CodeCallback {
                 state,
@@ -396,9 +385,7 @@ async fn start_with_options_and_redirect(
                     accepts_callback: false,
                 },
                 Flow::AntigravityCode {
-                    client_id,
-                    client_secret,
-                    redirect_uri,
+                    authorization,
                     receiver,
                 },
                 Duration::from_secs(900),
@@ -442,25 +429,14 @@ impl PendingLogin {
                 normalized_tokens(OAuthProvider::Grok, checked_json(response).await?)
             },
             Flow::AntigravityCode {
-                client_id,
-                client_secret,
-                redirect_uri,
+                authorization,
                 receiver,
             } => {
                 let code = receiver.await.context("callback cancelled")?;
-                let response = self
-                    .client
-                    .post("https://oauth2.googleapis.com/token")
-                    .form(&[
-                        ("grant_type", "authorization_code"),
-                        ("client_id", client_id.as_str()),
-                        ("client_secret", client_secret.as_str()),
-                        ("code", code.as_str()),
-                        ("redirect_uri", redirect_uri.as_str()),
-                    ])
-                    .send()
-                    .await?;
-                normalized_tokens(OAuthProvider::Antigravity, checked_json(response).await?)
+                normalized_tokens(
+                    OAuthProvider::Antigravity,
+                    authorization.exchange(&self.client, &code).await?,
+                )
             },
             Flow::Codex {
                 id,

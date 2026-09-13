@@ -8,12 +8,18 @@ publish = false
 workspace = true
 
 [features]
-default = ["duckdb-prebuilt"]
+default = ["duckdb-prebuilt", "cursor-providers"]
+cursor-providers = ["dep:llm-access-cursor-protocol"]
 duckdb-prebuilt = ["duckdb-runtime"]
 duckdb-runtime = ["llm-access-store/duckdb-runtime"]
 duckdb-bundled = ["llm-access-store/duckdb-bundled"]
 
 [dependencies]
+arc-swap = { workspace = true }
+clap = { workspace = true }
+http-body = "1"
+llm-access-antigravity-protocol = { path = "../llm-access-antigravity-protocol" }
+llm-access-managed-protocol = { path = "../llm-access-managed-protocol" }
 anyhow = { workspace = true }
 async-stream = "0.3"
 async-trait = { workspace = true }
@@ -29,7 +35,7 @@ hashbrown = { workspace = true }
 httpdate = "1"
 llm-access-codex = { path = "../llm-access-codex" }
 llm-access-codex-image = { path = "../llm-access-codex-image" }
-llm-access-cursor-protocol = { path = "../llm-access-cursor-protocol" }
+llm-access-cursor-protocol = { path = "../llm-access-cursor-protocol", optional = true }
 llm-access-anthropic-pool = { path = "../llm-access-anthropic-pool" }
 llm-access-core = { path = "../llm-access-core" }
 llm-access-kiro = { path = "../llm-access-kiro" }

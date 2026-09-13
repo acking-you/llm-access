@@ -15,7 +15,7 @@ axum = { workspace = true }
 better_mimalloc_rs = { workspace = true }
 clap = { workspace = true }
 http-body = "1"
-llm-access = { path = "../llm-access", default-features = false }
+llm-access = { path = "../llm-access", default-features = false, features = ["cursor-providers"] }
 llm-access-codex = { path = "../llm-access-codex" }
 llm-access-core = { path = "../llm-access-core" }
 llm-access-cursor-protocol = { path = "../llm-access-cursor-protocol" }

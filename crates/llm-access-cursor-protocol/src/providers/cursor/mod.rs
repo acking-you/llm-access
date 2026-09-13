@@ -41,7 +41,7 @@ use axum::{
 };
 use futures_util::FutureExt;
 use http::{HeaderMap, HeaderValue, StatusCode};
-use llm_access_core::{store::CursorUpstream, usage::UsageUpstreamRequest};
+use llm_access_core::{store::ManagedAccountProvider, usage::UsageUpstreamRequest};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -50,7 +50,7 @@ use crate::{
         schema::{CountTokensResponse, MessagesRequest},
     },
     logging::create_logger,
-    provider::{CursorCredential, ManagedCursorContext, Provider, RequestContext},
+    provider::{ManagedCredential, ManagedRequestContext, Provider, RequestContext},
     providers::cursor::{
         auth::{CursorAuth, cursor_account_digest, expired_auth_message},
         client::{CursorError, CursorHttpClient, CursorRunOptions},
@@ -1813,23 +1813,23 @@ fn is_account_failover_policy_error(message: &str) -> bool {
 struct AccountFailoverState {
     swaps: u32,
     attempted_accounts: BTreeSet<String>,
-    managed_cursor: Option<ManagedCursorContext>,
+    managed_context: Option<ManagedRequestContext>,
     monitor: Option<(crate::monitor::MonitorHandle, String)>,
 }
 
 impl AccountFailoverState {
     fn new(
         current_token: &str,
-        managed_cursor: Option<ManagedCursorContext>,
+        managed_context: Option<ManagedRequestContext>,
         monitor: Option<(crate::monitor::MonitorHandle, String)>,
     ) -> Self {
         let mut state = Self {
             swaps: 0,
-            attempted_accounts: managed_cursor
+            attempted_accounts: managed_context
                 .as_ref()
-                .map(ManagedCursorContext::attempted_accounts)
+                .map(ManagedRequestContext::attempted_accounts)
                 .unwrap_or_default(),
-            managed_cursor,
+            managed_context,
             monitor,
         };
         state
@@ -1849,12 +1849,12 @@ type SharedAccountFailoverState = Arc<Mutex<AccountFailoverState>>;
 /// source, which keeps selection behavior unit-testable without touching the
 /// user's registry.
 fn account_failover_candidates(
-    candidates: &[CursorCredential],
+    candidates: &[ManagedCredential],
     current_token: &str,
     model: &str,
     client_type: &str,
     attempted_accounts: &BTreeSet<String>,
-) -> Vec<CursorCredential> {
+) -> Vec<ManagedCredential> {
     let current_digest = cursor_account_digest(current_token);
     let mut candidates = candidates
         .iter()
@@ -1888,16 +1888,16 @@ fn account_failover_replacement_token(
     model: &str,
     client_type: &str,
     state: &SharedAccountFailoverState,
-) -> Option<CursorCredential> {
+) -> Option<ManagedCredential> {
     let (managed, swaps, attempted) = {
         let state = state.lock().unwrap_or_else(|poison| poison.into_inner());
-        (state.managed_cursor.clone()?, state.swaps, state.attempted_accounts.clone())
+        (state.managed_context.clone()?, state.swaps, state.attempted_accounts.clone())
     };
     if swaps >= MAX_ACCOUNT_FAILOVER_SWAPS {
         return None;
     }
     for candidate in account_failover_candidates(
-        &managed.candidates(CursorUpstream::Cursor),
+        &managed.candidates(ManagedAccountProvider::Cursor),
         current_token,
         model,
         client_type,
@@ -1940,13 +1940,13 @@ fn account_failover_replacement_token(
 /// Refresh the selected managed credential after a 401. The service-side
 /// account pool provides process-wide account-scoped single-flight.
 async fn force_refresh_cursor_auth_async(
-    managed_cursor: Option<&ManagedCursorContext>,
+    managed_context: Option<&ManagedRequestContext>,
     failed_access_token: String,
 ) -> anyhow::Result<Option<CursorAuth>> {
-    let Some(managed_cursor) = managed_cursor else {
+    let Some(managed_context) = managed_context else {
         return Ok(None);
     };
-    managed_cursor
+    managed_context
         .refresh_current(&failed_access_token)
         .await
         .map(|credential| credential.map(CursorAuth::from_managed))
@@ -2498,10 +2498,10 @@ async fn start_live_events_with_retries_with_client_type(
                 // stable account key; a genuine account switch resolves to a
                 // different key.
                 drop(probe_admission.take());
-                let managed_cursor = account_failover_state
+                let managed_context = account_failover_state
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner())
-                    .managed_cursor
+                    .managed_context
                     .clone();
                 if let Some((monitor, request_id)) = account_failover_state
                     .lock()
@@ -2511,7 +2511,7 @@ async fn start_live_events_with_retries_with_client_type(
                 {
                     monitor.same_account_retry(request_id, "oauth_401_refresh");
                 }
-                match force_refresh_cursor_auth_async(managed_cursor.as_ref(), token.clone()).await
+                match force_refresh_cursor_auth_async(managed_context.as_ref(), token.clone()).await
                 {
                     Ok(Some(refreshed)) => {
                         let conversation_key = live_retry_conversation_key_for_account(
@@ -3746,7 +3746,7 @@ async fn collect_live_events_to_json(
     model: &str,
     estimated_input: u64,
     compaction_mode: bool,
-) -> Result<(serde_json::Value, usage::CursorUsage), String> {
+) -> Result<(serde_json::Value, usage::UsageProvenance), String> {
     let mut acc = AnthropicJsonAcc::new_mode(estimated_input, compaction_mode);
     let mut saw_end = false;
     let mut tool_handoff = false;
@@ -3801,9 +3801,9 @@ async fn live_json_recording_usage(
         Ok((json, usage)) => {
             remember_input_tokens(Some(session_id), usage.input_tokens);
             if let Some((handle, req_id)) = monitor.as_ref() {
-                handle.cursor_usage_updated(req_id, usage.clone());
+                handle.usage_provenance_updated(req_id, usage.clone());
             }
-            let usage_handle = usage::CursorUsageHandle::default();
+            let usage_handle = usage::UsageProvenanceHandle::default();
             usage_handle.set(usage);
             let mut response = (StatusCode::OK, Json(json)).into_response();
             response.extensions_mut().insert(usage_handle);
@@ -4168,6 +4168,11 @@ impl CursorProvider {
 
 #[async_trait]
 impl Provider for CursorProvider {
+    fn error_policy(&self) -> llm_access_managed_protocol::error_policy::ErrorPolicy {
+        llm_access_managed_protocol::error_policy::ErrorPolicy(
+            crate::retry::classify_proxy_error_status,
+        )
+    }
     fn name(&self) -> &'static str {
         "cursor"
     }
@@ -4238,15 +4243,15 @@ impl Provider for CursorProvider {
         // breaker can return a real HTTP 429. If this check runs after
         // `live_sse_response`, Claude Code sees HTTP 200 plus an error event
         // and immediately fans out another retry wave.
-        let Some(managed_cursor) = ctx.managed_cursor.as_ref() else {
+        let Some(managed_context) = ctx.managed_context.as_ref() else {
             return json_error(
                 StatusCode::UNAUTHORIZED,
                 "authentication_error",
                 "Cursor requests require an llm-access managed key and account route.",
             );
         };
-        let mut candidates = managed_cursor.candidates(CursorUpstream::Cursor);
-        if candidates.len() > 1 && managed_cursor.route.route_strategy_at_event == "auto" {
+        let mut candidates = managed_context.candidates(ManagedAccountProvider::Cursor);
+        if candidates.len() > 1 && managed_context.route.route_strategy_at_event == "auto" {
             let offset =
                 CURSOR_ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
             candidates.rotate_left(offset);
@@ -4260,7 +4265,7 @@ impl Provider for CursorProvider {
                 last_policy_error = Some(policy_rate_limit_breaker_error(model, &state));
                 continue;
             }
-            match managed_cursor.select_initial(candidate) {
+            match managed_context.select_initial(candidate) {
                 Ok(selected) => {
                     selection = Some(selected);
                     break;
@@ -4295,7 +4300,7 @@ impl Provider for CursorProvider {
         }
 
         if matches!(auth.expires, Some(expires) if expires <= now_ms() + 60_000) {
-            match force_refresh_cursor_auth_async(Some(managed_cursor), auth.access_token.clone())
+            match force_refresh_cursor_auth_async(Some(managed_context), auth.access_token.clone())
                 .await
             {
                 Ok(Some(refreshed)) => auth = refreshed,
@@ -4647,7 +4652,7 @@ impl Provider for CursorProvider {
         let mut account_key = account_key;
         let account_failover_state = Arc::new(Mutex::new(AccountFailoverState::new(
             &token,
-            ctx.managed_cursor.clone(),
+            ctx.managed_context.clone(),
             ctx.monitor
                 .clone()
                 .map(|monitor| (monitor, ctx.req_id.clone())),
@@ -4890,7 +4895,7 @@ impl Provider for CursorProvider {
                 Err(e) if e.status == 401 && !refreshed_once && auth.refresh_token.is_some() => {
                     drop(probe_admission);
                     match force_refresh_cursor_auth_async(
-                        ctx.managed_cursor.as_ref(),
+                        ctx.managed_context.as_ref(),
                         token.clone(),
                     )
                     .await
@@ -5088,12 +5093,12 @@ impl Provider for CursorProvider {
             Ok(events) => events,
             Err(error) => return map_cursor_decode_error_to_response(&error),
         };
-        let usage = usage::CursorUsage::from_events(&events, estimated_input);
+        let usage = usage::from_events(&events, estimated_input);
         remember_input_tokens(session_id, usage.input_tokens);
         if let Some(monitor) = ctx.monitor.as_ref() {
-            monitor.cursor_usage_updated(&ctx.req_id, usage.clone());
+            monitor.usage_provenance_updated(&ctx.req_id, usage.clone());
         }
-        let usage_handle = usage::CursorUsageHandle::default();
+        let usage_handle = usage::UsageProvenanceHandle::default();
         usage_handle.set(usage.clone());
         let mut response = if want_stream {
             let bytes = if bridge_eligible {
@@ -5318,7 +5323,7 @@ mod tests {
     static POLICY_RATE_LIMIT_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     #[test]
-    fn cursor_usage_request_keeps_protocol_metadata_and_redacts_auth() {
+    fn usage_provenance_request_keeps_protocol_metadata_and_redacts_auth() {
         let request = cursor_agent_run_usage_request("sand");
 
         assert_eq!(request.method.as_deref(), Some("POST"));
@@ -5439,7 +5444,7 @@ mod tests {
             session_id: Some("compact-test-session".into()),
             provider: "cursor".into(),
             monitor: None,
-            managed_cursor: None,
+            managed_context: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders::default(),
             hold_http_until_live_open: false,
         }
@@ -5453,7 +5458,7 @@ mod tests {
             session_id: session_id.map(str::to_owned),
             provider: "cursor".into(),
             monitor: None,
-            managed_cursor: None,
+            managed_context: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders::default(),
             hold_http_until_live_open: false,
         }
@@ -8009,7 +8014,7 @@ mod tests {
             session_id: Some("parent-session".into()),
             provider: "cursor".into(),
             monitor: None,
-            managed_cursor: None,
+            managed_context: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders {
                 agent_id: Some("agent%2Fchild".into()),
                 parent_agent_id: Some("agent%2Fparent".into()),
@@ -8033,7 +8038,7 @@ mod tests {
             session_id: Some("shared-session".into()),
             provider: "cursor".into(),
             monitor: None,
-            managed_cursor: None,
+            managed_context: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders::default(),
             hold_http_until_live_open: false,
         };
@@ -8044,7 +8049,7 @@ mod tests {
             session_id: Some("shared-session".into()),
             provider: "cursor".into(),
             monitor: None,
-            managed_cursor: None,
+            managed_context: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders {
                 agent_id: Some("agent%2Fchild".into()),
                 parent_agent_id: Some("agent%2Fparent".into()),
@@ -8082,7 +8087,7 @@ mod tests {
             session_id: Some(session.clone()),
             provider: "cursor".into(),
             monitor: None,
-            managed_cursor: None,
+            managed_context: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders {
                 agent_id: Some("agent%2Fchild".into()),
                 parent_agent_id: Some("agent%2Fparent".into()),
@@ -8103,7 +8108,7 @@ mod tests {
             session_id: Some(session.clone()),
             provider: "cursor".into(),
             monitor: None,
-            managed_cursor: None,
+            managed_context: None,
             claude_code: crate::provider::ClaudeCodeAgentHeaders {
                 agent_id: None,
                 parent_agent_id: None,

@@ -26,10 +26,10 @@ pub struct GrokBotProvider {
 /// Check the official renewal exchange and ensure its subject matches the
 /// managed OAuth identity before saving the separate box credential.
 pub async fn validate_inference_credential(
-    credential: &llm_access_core::store::AdminCursorAccountCredential,
+    credential: &llm_access_core::store::ManagedAccountCredential,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        credential.upstream_provider == llm_access_core::store::CursorUpstream::GrokBot,
+        credential.upstream_provider == llm_access_core::store::ManagedAccountProvider::GrokBot,
         "Grok Bot credential required"
     );
     client::Client::new(
@@ -51,6 +51,11 @@ impl Default for GrokBotProvider {
 
 #[async_trait]
 impl Provider for GrokBotProvider {
+    fn error_policy(&self) -> llm_access_managed_protocol::error_policy::ErrorPolicy {
+        llm_access_managed_protocol::error_policy::ErrorPolicy(
+            crate::retry::classify_proxy_error_status,
+        )
+    }
     fn name(&self) -> &'static str {
         "grok_bot"
     }
@@ -80,7 +85,7 @@ impl Provider for GrokBotProvider {
             };
         if let Some(monitor) = &ctx.monitor {
             monitor.model_resolved(&ctx.req_id, &model);
-            monitor.cursor_usage_updated(&ctx.req_id, Default::default());
+            monitor.usage_provenance_updated(&ctx.req_id, Default::default());
         }
         let (client, upstream) = match client::open(&self.base, &request.wire, &ctx).await {
             Ok(opened) => opened,

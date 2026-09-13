@@ -174,7 +174,7 @@ async fn definite_rejection_can_retry_with_a_new_key_but_same_key_replays() {
 #[tokio::test]
 async fn grok_auto_reset_settings_default_off_and_survive_credential_reimport() {
     use llm_access_core::store::{
-        AdminCursorAccountPatch, AdminCursorAccountStore, CursorUpstream, NewAdminCursorAccount,
+        ManagedAccountPatch, ManagedAccountProvider, ManagedAccountStore, NewManagedAccount,
     };
     let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
         eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
@@ -185,9 +185,9 @@ async fn grok_auto_reset_settings_default_off_and_survive_credential_reimport() 
         .await
         .expect("reset storage operation succeeds");
     let name = format!("reset-test-{}", uuid::Uuid::new_v4());
-    let input = NewAdminCursorAccount {
+    let input = NewManagedAccount {
         name: name.clone(),
-        upstream_provider: CursorUpstream::Grok,
+        upstream_provider: ManagedAccountProvider::Grok,
         label: None,
         email: None,
         user_id: None,
@@ -201,36 +201,35 @@ async fn grok_auto_reset_settings_default_off_and_survive_credential_reimport() 
         created_at_ms: 1,
     };
     let account = repo
-        .create_admin_cursor_account(input.clone())
+        .create_managed_account(input.clone())
         .await
         .expect("reset storage operation succeeds");
     assert!(!account.auto_reset_rate_limit_enabled);
     assert_eq!(account.auto_reset_rate_limit_threshold_percent, 3);
-    let patch = AdminCursorAccountPatch {
+    let patch = ManagedAccountPatch {
         auto_reset_rate_limit_enabled: Some(true),
         auto_reset_rate_limit_threshold_percent: Some(1),
         updated_at_ms: 2,
         ..Default::default()
     };
-    repo.patch_admin_cursor_account(&name, patch)
+    repo.patch_managed_account(&name, patch)
         .await
         .expect("reset storage operation succeeds")
         .expect("reset storage operation succeeds");
     let reimported = repo
-        .create_admin_cursor_account(input)
+        .create_managed_account(input)
         .await
         .expect("reset storage operation succeeds");
     assert!(reimported.auto_reset_rate_limit_enabled);
     assert_eq!(reimported.auto_reset_rate_limit_threshold_percent, 1);
-    assert!(
-        repo.patch_admin_cursor_account(&name, AdminCursorAccountPatch {
+    assert!(repo
+        .patch_managed_account(&name, ManagedAccountPatch {
             auto_reset_rate_limit_threshold_percent: Some(0),
             ..Default::default()
         })
         .await
-        .is_err()
-    );
-    repo.delete_admin_cursor_account(&name)
+        .is_err());
+    repo.delete_managed_account(&name)
         .await
         .expect("reset storage operation succeeds");
 }

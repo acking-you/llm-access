@@ -24,7 +24,7 @@ use crate::{
         request::json_to_prost_struct,
         response::CursorStreamEvent,
         sse::CursorSseEncoder,
-        usage::CursorUsage,
+        usage::UsageProvenance,
     },
 };
 
@@ -40,7 +40,7 @@ struct Call {
 struct Turn {
     history: proto::CoreMessage,
     calls: Vec<Call>,
-    usage: CursorUsage,
+    usage: UsageProvenance,
     limited: bool,
 }
 
@@ -53,7 +53,7 @@ pub async fn run(
     tx: Sender<Output>,
 ) -> anyhow::Result<()> {
     let mut response = response;
-    let mut total: Option<CursorUsage> = None;
+    let mut total: Option<UsageProvenance> = None;
     let (mut searches, mut fetches) = (0, 0);
     for iteration in 0..9 {
         let turn =
@@ -161,7 +161,7 @@ async fn read_turn(
     encoder: &mut CursorSseEncoder,
     ctx: &RequestContext,
     tx: &Sender<Output>,
-    previous: Option<&CursorUsage>,
+    previous: Option<&UsageProvenance>,
     tool_counts: (u64, u64),
 ) -> anyhow::Result<Turn> {
     let mut stream = response.bytes_stream();
@@ -169,7 +169,7 @@ async fn read_turn(
     let mut ended = false;
     let mut extended = false;
     let mut response_messages = false;
-    let mut usage = CursorUsage::default();
+    let mut usage = UsageProvenance::default();
     let mut calls: BTreeMap<String, Call> = BTreeMap::new();
     let mut order = Vec::new();
     let mut history = proto::CoreMessage {
@@ -359,12 +359,12 @@ fn counter(value: i32) -> anyhow::Result<u64> {
     u64::try_from(value).context("Negative Grok Bot token count")
 }
 
-fn combine(previous: Option<&CursorUsage>, current: &CursorUsage) -> CursorUsage {
+fn combine(previous: Option<&UsageProvenance>, current: &UsageProvenance) -> UsageProvenance {
     let Some(previous) = previous else {
         return current.clone();
     };
     let sum = |a: Option<u64>, b: Option<u64>| a?.checked_add(b?);
-    CursorUsage {
+    UsageProvenance {
         input_tokens: sum(previous.input_tokens, current.input_tokens),
         output_tokens: sum(previous.output_tokens, current.output_tokens),
         cache_read_tokens: sum(previous.cache_read_tokens, current.cache_read_tokens),
@@ -377,13 +377,13 @@ fn combine(previous: Option<&CursorUsage>, current: &CursorUsage) -> CursorUsage
 fn observe(
     encoder: &mut CursorSseEncoder,
     ctx: &RequestContext,
-    usage: &CursorUsage,
+    usage: &UsageProvenance,
     searches: u64,
     fetches: u64,
 ) {
     encoder.replace_usage(usage.clone());
     if let Some(monitor) = &ctx.monitor {
-        monitor.cursor_usage_updated(&ctx.req_id, usage.clone());
+        monitor.usage_provenance_updated(&ctx.req_id, usage.clone());
         monitor.provider_usage_details_updated(
             &ctx.req_id,
             client::usage_details(usage, searches, fetches),

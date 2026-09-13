@@ -1,6 +1,6 @@
 use super::*;
 
-fn account() -> AdminCursorAccount {
+fn account() -> ManagedAccount {
     serde_json::from_value(serde_json::json!({
         "name":"grok-test", "upstream_provider":"grok", "status":"active", "source":"test", "has_access_token":true,
         "request_rpm_limit":30, "proxy_mode":"inherit", "created_at_ms":1, "updated_at_ms":1,
@@ -61,7 +61,7 @@ fn missing_stale_disabled_wrong_provider_and_invalid_usage_never_reset() {
     a.auto_reset_rate_limit_enabled = false;
     cases.push(a);
     let mut a = fixture.clone();
-    a.upstream_provider = CursorUpstream::GrokBot;
+    a.upstream_provider = ManagedAccountProvider::GrokBot;
     cases.push(a);
     let mut a = fixture.clone();
     a.upstream_snapshot_error = Some("failed".into());

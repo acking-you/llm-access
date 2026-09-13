@@ -4,14 +4,14 @@ use std::{
 };
 
 use crate::providers::cursor::{
-    client::CursorUpstreamResponse,
+    client::ManagedAccountProviderResponse,
     connect::anthropic_error_type_from_live_error,
     native_tools::adapt_tool_input_for_client,
     response::{
         CursorStreamEvent, decode_upstream_response, decode_upstream_response_with_allowed,
     },
     tool_catalog::resolve_advertised_name,
-    usage::{CursorUsage, CursorUsageHandle},
+    usage::{UsageProvenance, UsageProvenanceHandle},
 };
 
 /// SSE event name constants.
@@ -86,7 +86,7 @@ fn trailing_marker_prefix_len(value: &str, marker: &str) -> usize {
 /// 6. message_delta (final usage and stop_reason)
 /// 7. message_stop
 pub fn frame_cursor_stream(
-    upstream: &CursorUpstreamResponse,
+    upstream: &ManagedAccountProviderResponse,
     message_id: &str,
     model: &str,
 ) -> Vec<u8> {
@@ -100,7 +100,7 @@ pub fn frame_cursor_stream(
 /// [`frame_cursor_stream`]. Request handlers should pass `Some(&allowed)`;
 /// passing an empty set suppresses every native tool call.
 pub fn frame_cursor_stream_with_allowed(
-    upstream: &CursorUpstreamResponse,
+    upstream: &ManagedAccountProviderResponse,
     message_id: &str,
     model: &str,
     allowed_tool_names: Option<&BTreeSet<String>>,
@@ -114,7 +114,7 @@ pub fn frame_cursor_stream_with_allowed(
 /// `text_delta` content is authoritative; reasoning is promoted only when the
 /// compaction stream ends without any text summary.
 pub fn frame_cursor_stream_compaction(
-    upstream: &CursorUpstreamResponse,
+    upstream: &ManagedAccountProviderResponse,
     message_id: &str,
     model: &str,
 ) -> Vec<u8> {
@@ -123,7 +123,7 @@ pub fn frame_cursor_stream_compaction(
 }
 
 fn frame_cursor_stream_with_allowed_mode(
-    upstream: &CursorUpstreamResponse,
+    upstream: &ManagedAccountProviderResponse,
     message_id: &str,
     model: &str,
     allowed_tool_names: Option<&BTreeSet<String>>,
@@ -342,7 +342,8 @@ pub(crate) fn format_sse_event_bytes(event: &str, data: &serde_json::Value) -> V
 /// (observed: input ≈ read + write). Anthropic clients such as Claude Code
 /// then treat usage as `input + cache_read + cache_creation`, which inflates
 /// the context meter to ~2× and can show **100% context used**.
-pub(crate) fn normalize_cursor_usage_for_anthropic(
+#[cfg(test)]
+pub(crate) fn normalize_usage_provenance_for_anthropic(
     input_tokens: u64,
     output_tokens: u64,
     cache_read_tokens: u64,
@@ -372,8 +373,8 @@ struct CursorSseState {
     thinking_index: i32,
     thinking_signature: Option<String>,
     text_index: i32,
-    usage: CursorUsage,
-    usage_handle: CursorUsageHandle,
+    usage: UsageProvenance,
+    usage_handle: UsageProvenanceHandle,
     output_token_deltas: u64,
     hosted_web_search_requests: u64,
     hosted_web_fetch_requests: u64,
@@ -413,8 +414,8 @@ impl Default for CursorSseState {
             thinking_index: -1,
             thinking_signature: None,
             text_index: -1,
-            usage: CursorUsage::default(),
-            usage_handle: CursorUsageHandle::default(),
+            usage: UsageProvenance::default(),
+            usage_handle: UsageProvenanceHandle::default(),
             output_token_deltas: 0,
             hosted_web_search_requests: 0,
             hosted_web_fetch_requests: 0,
@@ -1426,7 +1427,7 @@ impl CursorSseEncoder {
 
     /// Replace the authoritative snapshot, including fields that became
     /// unknown.
-    pub fn replace_usage(&mut self, usage: CursorUsage) {
+    pub fn replace_usage(&mut self, usage: UsageProvenance) {
         self.state.usage = usage;
         self.state.usage_handle.set(self.state.usage.clone());
     }
@@ -1496,7 +1497,7 @@ impl CursorSseEncoder {
         (input, output, read.unwrap_or(0), write.unwrap_or(0))
     }
 
-    pub fn usage_observation(&self) -> CursorUsage {
+    pub fn usage_observation(&self) -> UsageProvenance {
         let mut usage = self.state.usage.clone();
         usage.estimated_output_tokens = usage
             .estimated_output_tokens
@@ -1504,7 +1505,7 @@ impl CursorSseEncoder {
         usage
     }
 
-    pub fn usage_handle(&self) -> CursorUsageHandle {
+    pub fn usage_handle(&self) -> UsageProvenanceHandle {
         self.state.usage_handle.clone()
     }
 
@@ -1558,14 +1559,14 @@ impl CursorSseEncoder {
 mod tests {
     use super::*;
     use crate::providers::cursor::{
-        client::CursorUpstreamResponse, response::CursorStreamEvent, test_frames,
+        client::ManagedAccountProviderResponse, response::CursorStreamEvent, test_frames,
     };
 
     #[test]
     fn normalize_splits_cursor_total_into_anthropic_parts() {
         // Observed live shape: input ≈ cache_read + cache_write.
         assert_eq!(
-            normalize_cursor_usage_for_anthropic(53_037, 573, 25_980, 27_053),
+            normalize_usage_provenance_for_anthropic(53_037, 573, 25_980, 27_053),
             (4, 573, 25_980, 27_053)
         );
     }
@@ -1620,14 +1621,14 @@ mod tests {
         // input == cache_read (and no write) → treat input as already including
         // the cache portion, leaving uncached=0 + cache_read=total.
         assert_eq!(
-            normalize_cursor_usage_for_anthropic(1_200_000, 1400, 1_200_000, 0),
+            normalize_usage_provenance_for_anthropic(1_200_000, 1400, 1_200_000, 0),
             (0, 1400, 1_200_000, 0)
         );
     }
 
     #[test]
     fn normalize_leaves_plain_usage_alone() {
-        assert_eq!(normalize_cursor_usage_for_anthropic(100, 10, 0, 0), (100, 10, 0, 0));
+        assert_eq!(normalize_usage_provenance_for_anthropic(100, 10, 0, 0), (100, 10, 0, 0));
     }
 
     #[test]
@@ -1637,7 +1638,7 @@ mod tests {
         body.extend_from_slice(&test_frames::usage_frame(10, 5));
         body.extend_from_slice(&test_frames::end_frame());
 
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body,
             error_detail: None,
@@ -1672,7 +1673,7 @@ mod tests {
         body.extend_from_slice(&test_frames::text_frame("hi"));
         body.extend_from_slice(&test_frames::end_frame());
 
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body,
             error_detail: None,
@@ -1695,7 +1696,7 @@ mod tests {
         body.extend_from_slice(&test_frames::usage_frame(10, 2));
         body.extend_from_slice(&test_frames::end_frame());
 
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body,
             error_detail: None,
@@ -1720,7 +1721,7 @@ mod tests {
         body.extend_from_slice(&test_frames::usage_frame(25, 7));
         body.extend_from_slice(&test_frames::end_frame());
 
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body,
             error_detail: None,
@@ -1744,7 +1745,7 @@ mod tests {
 
     #[test]
     fn sse_handles_empty_upstream() {
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body: Vec::new(),
             error_detail: None,
@@ -1768,7 +1769,7 @@ mod tests {
         body.extend_from_slice(&test_frames::usage_frame(10, 5));
         body.extend_from_slice(&test_frames::end_frame());
 
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body,
             error_detail: None,
@@ -1797,7 +1798,7 @@ mod tests {
     fn compaction_sse_promotes_thinking_to_output_text() {
         let mut body = test_frames::thinking_frame("summary from reasoning");
         body.extend_from_slice(&test_frames::end_frame());
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body,
             error_detail: None,
@@ -1830,7 +1831,7 @@ mod tests {
         body.extend_from_slice(&test_frames::text_frame("actual summary"));
         body.extend_from_slice(&test_frames::thinking_frame("later private reasoning"));
         body.extend_from_slice(&test_frames::end_frame());
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body,
             error_detail: None,
@@ -2080,7 +2081,7 @@ mod tests {
         let mut body =
             crate::providers::cursor::connect::encode_connect_frame(&payload, 0).to_vec();
         body.extend_from_slice(&test_frames::end_frame());
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body,
             error_detail: None,
@@ -2151,7 +2152,7 @@ mod tests {
         let mut body =
             crate::providers::cursor::connect::encode_connect_frame(&payload, 0).to_vec();
         body.extend_from_slice(&test_frames::end_frame());
-        let upstream = CursorUpstreamResponse {
+        let upstream = ManagedAccountProviderResponse {
             status: 200,
             body,
             error_detail: None,

@@ -107,6 +107,7 @@ function render() {
       node("div", { className: "muted" }, off ? (session.binding ? "账号记录保留" : "登录记录保留") : `到期 ${m.expires_at_ms ? date(m.expires_at_ms) : "未提供"}`),
       node("div", { className: "muted" }, off ? ({ revoked: "上游已确认撤销", local_only: "管理凭据已清除", failed: "上游撤销失败", pending: "上游撤销待确认" }[session.revocation] || "") : (m.has_refresh_token ? "含刷新凭据" : "无刷新凭据")));
     const actions = node("div", { className: "actions" });
+    if (session.provider === "antigravity" && !session.binding && !off && !missing) actions.append(node("button", { onclick: () => createManagedAccountDialog(session) }, "创建账号"));
     if (session.provider === "grok_bot" && !off && !missing) actions.append(node("button", { onclick: () => inferenceCredentialDialog(session) }, "绑定推理凭据"));
     if (session.binding || (!off && !missing)) actions.append(node("button", { onclick: () => replaceDialog(session) }, "替换 OAuth"));
     if (!off) actions.append(node("button", { className: "link-button", onclick: () => logoutDialog(session) }, "登出"));
@@ -247,6 +248,16 @@ function loginCopyButton(field, label, feedback) {
     }
   } }, `复制${label}`);
   return button;
+}
+function createManagedAccountDialog(session) {
+  const name = node("input", { value: `antigravity-${session.id}`, "aria-label": "账号名", autocomplete: "off" });
+  const submit = node("button", { className: "primary", onclick: async () => {
+    submit.disabled = true;
+    try { await post(`/api/sessions/${session.id}/managed-account`, {provider: "antigravity", account_name: name.value}); await load(); closeDialog(); }
+    catch (error) { dialogError(error); submit.disabled = false; }
+  } }, "保存账号");
+  showDialog(node("h2", {}, "使用已保存的 OAuth 创建账号"), node("p", {}, "无需再次登录。账号将使用并发 4、每分钟 60 次请求和继承代理；保存后可在账号页调整。"), name,
+    node("div", { className: "dialog-error", role: "alert" }), node("div", { className: "dialog-actions" }, node("button", {onclick: closeDialog}, "取消"), submit));
 }
 function waitingForLogin(flow) { return ["pending", "ready", "saving"].includes(flow.phase); }
 function scheduleLoginPoll(flow, delay = 1000) {

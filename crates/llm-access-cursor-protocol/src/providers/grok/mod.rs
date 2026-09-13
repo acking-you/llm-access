@@ -18,7 +18,7 @@ use axum::{
 };
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use llm_access_core::store::CursorUpstream;
+use llm_access_core::store::ManagedAccountProvider;
 
 use self::translate::{
     accumulate::accumulate_response,
@@ -32,7 +32,7 @@ use crate::{
         schema::{CountTokensResponse, MessagesRequest},
     },
     monitor::{MonitorHandle, OpenAiResponsesUsageTracker, provider_usage_details},
-    provider::{CursorAccountPoolError, CursorAccountSelection, Provider, RequestContext},
+    provider::{ManagedAccountPoolError, ManagedAccountSelection, Provider, RequestContext},
     registry::GROK_MODELS,
 };
 
@@ -58,12 +58,12 @@ impl GrokProvider {
         extra_headers: &[(String, String)],
         ctx: &RequestContext,
     ) -> Result<client::GrokResponse, client::GrokError> {
-        let Some(managed) = ctx.managed_cursor.as_ref() else {
+        let Some(managed) = ctx.managed_context.as_ref() else {
             return Err(client::GrokError::authentication(
                 "Grok requests require an llm-access managed key and account route",
             ));
         };
-        let mut candidates = managed.candidates(CursorUpstream::Grok);
+        let mut candidates = managed.candidates(ManagedAccountProvider::Grok);
         if candidates.len() > 1 {
             let offset =
                 GROK_ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
@@ -116,13 +116,13 @@ impl GrokProvider {
 
     async fn post_selected(
         &self,
-        selection: CursorAccountSelection,
+        selection: ManagedAccountSelection,
         body: &[u8],
         extra_headers: &[(String, String)],
         ctx: &RequestContext,
     ) -> Result<client::GrokResponse, client::GrokError> {
         let managed = ctx
-            .managed_cursor
+            .managed_context
             .as_ref()
             .expect("managed Grok selection requires managed context");
         let mut credential = selection.credential;
@@ -293,6 +293,11 @@ impl Default for GrokProvider {
 
 #[async_trait]
 impl Provider for GrokProvider {
+    fn error_policy(&self) -> llm_access_managed_protocol::error_policy::ErrorPolicy {
+        llm_access_managed_protocol::error_policy::ErrorPolicy(
+            crate::retry::classify_proxy_error_status,
+        )
+    }
     async fn handle_responses(
         &self,
         body: serde_json::Value,
@@ -849,7 +854,7 @@ fn map_upstream_failure(code: &str, message: &str) -> Response {
     json_error(StatusCode::BAD_GATEWAY, "api_error", message)
 }
 
-fn pool_error(error: CursorAccountPoolError) -> client::GrokError {
+fn pool_error(error: ManagedAccountPoolError) -> client::GrokError {
     client::GrokError {
         status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
         retry_after: error.retry_after_secs.map(|seconds| seconds.to_string()),

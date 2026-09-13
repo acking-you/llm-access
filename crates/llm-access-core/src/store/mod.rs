@@ -14,7 +14,6 @@ pub use codex_session_capacity::CodexSessionCapacityConfig;
 mod codex_reset_credit;
 mod codex_status;
 mod config;
-mod cursor_account;
 mod empty;
 mod grok_reset_credit;
 mod groups;
@@ -22,6 +21,7 @@ mod keys;
 mod kiro_account;
 mod kiro_model_profile;
 mod kiro_model_routing;
+mod managed_account;
 mod moderation;
 mod proxy;
 mod public;
@@ -84,19 +84,12 @@ pub use config::{
     parse_kiro_billable_model_multipliers_with_defaults, AdminRuntimeConfig,
     UpdateAdminRuntimeConfig, KIRO_BILLABLE_MODEL_FAMILIES,
 };
-pub use cursor_account::{
-    default_grok_auto_reset_threshold_percent, AdminCursorAccount, AdminCursorAccountCredential,
-    AdminCursorAccountPatch, AdminCursorModelBilledUsage, AdminCursorUpstreamIdentity,
-    AdminCursorUpstreamModel, AdminCursorUpstreamPlan, AdminCursorUpstreamSnapshot,
-    AdminCursorUpstreamUsage, CursorUpstream, NewAdminCursorAccount, ProviderCursorRoute,
-    DEFAULT_CURSOR_REQUEST_RPM_LIMIT,
-};
 pub use empty::{
     EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore,
-    EmptyAdminCodexAccountStore, EmptyAdminConfigStore, EmptyAdminCursorAccountStore,
-    EmptyAdminKeyStore, EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore,
-    EmptyAdminModerationStore, EmptyAdminProxyStore, EmptyAdminReviewQueueStore,
-    EmptyCodexResetCreditStore, EmptyProviderRouteStore, EmptyPublicAccessStore,
+    EmptyAdminCodexAccountStore, EmptyAdminConfigStore, EmptyAdminKeyStore,
+    EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore, EmptyAdminModerationStore,
+    EmptyAdminProxyStore, EmptyAdminReviewQueueStore, EmptyCodexResetCreditStore,
+    EmptyManagedAccountStore, EmptyProviderRouteStore, EmptyPublicAccessStore,
     EmptyPublicCommunityStore, EmptyPublicStatusStore, EmptyPublicSubmissionStore,
     EmptyPublicUsageStore, EmptyUsageAnalyticsStore, NoopUsageEventSink, NoopUsageRollupBatchSink,
 };
@@ -125,6 +118,13 @@ pub use kiro_model_routing::{
     kiro_model_channel_preference, kiro_model_group_preference,
     normalize_kiro_model_channel_preferences, normalize_kiro_model_group_preferences,
     KiroModelChannelPreferences, KiroModelGroupPreferences,
+};
+pub use managed_account::{
+    default_grok_auto_reset_threshold_percent, AccountScope, ManagedAccount,
+    ManagedAccountCredential, ManagedAccountIdentity, ManagedAccountModel, ManagedAccountPatch,
+    ManagedAccountPlan, ManagedAccountProvider, ManagedAccountRoute, ManagedAccountSnapshot,
+    ManagedAccountUsage, ManagedModelBilledUsage, NewManagedAccount,
+    DEFAULT_CURSOR_REQUEST_RPM_LIMIT,
 };
 pub use moderation::{
     page_moderation_allowlist_keywords, page_moderation_keywords,
@@ -161,9 +161,9 @@ pub use routes::{
 };
 pub use traits::{
     AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
-    AdminCodexAccountStore, AdminConfigStore, AdminCursorAccountStore, AdminKeyStore,
-    AdminKiroAccountStore, AdminKiroModelStore, AdminModerationStore, AdminProxyStore,
-    AdminReviewQueueStore, CodexResetCreditStore, ControlStore, ProviderRouteStore,
+    AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
+    AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
+    CodexResetCreditStore, ControlStore, ManagedAccountStore, ProviderRouteStore,
     PublicAccessStore, PublicCommunityStore, PublicStatusStore, PublicSubmissionStore,
     PublicUsageStore, UsageAnalyticsStore, UsageEventSink, UsageRollupBatchSink,
 };

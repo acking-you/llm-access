@@ -7,6 +7,7 @@ publish = false
 description = "Cursor AgentService/Run protocol used by llm-access-cursor"
 
 [dependencies]
+llm-access-managed-protocol = { path = "../llm-access-managed-protocol" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }

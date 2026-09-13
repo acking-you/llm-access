@@ -25,10 +25,6 @@ use super::{
     },
     codex_status::CodexRateLimitStatus,
     config::AdminRuntimeConfig,
-    cursor_account::{
-        AdminCursorAccount, AdminCursorAccountCredential, AdminCursorAccountPatch,
-        NewAdminCursorAccount, ProviderCursorRoute,
-    },
     groups::{
         AdminAccountGroup, AdminAccountGroupOption, AdminAccountGroupPatch, AdminAccountGroupsPage,
         NewAdminAccountGroup,
@@ -43,6 +39,10 @@ use super::{
         NewAdminKiroAccount,
     },
     kiro_model_profile::{AdminKiroModelProfile, UpsertAdminKiroModelProfile},
+    managed_account::{
+        ManagedAccount, ManagedAccountCredential, ManagedAccountPatch, ManagedAccountRoute,
+        NewManagedAccount,
+    },
     moderation::{
         AdminModerationBannedSessionPageQuery, AdminModerationKeywordPageQuery,
         ModerationAllowlistKeyword, ModerationAllowlistKeywordsPage, ModerationBannedSession,
@@ -241,7 +241,7 @@ pub trait ProviderRouteStore: Send + Sync {
     async fn resolve_cursor_route_candidates(
         &self,
         _key: &AuthenticatedKey,
-    ) -> anyhow::Result<Vec<ProviderCursorRoute>> {
+    ) -> anyhow::Result<Vec<ManagedAccountRoute>> {
         Ok(Vec::new())
     }
 
@@ -341,41 +341,35 @@ pub trait ProviderRouteStore: Send + Sync {
 
 /// Admin CRUD for managed Cursor OAuth accounts.
 #[async_trait]
-pub trait AdminCursorAccountStore: Send + Sync {
+pub trait ManagedAccountStore: Send + Sync {
     /// List all Cursor accounts.
-    async fn list_admin_cursor_accounts(&self) -> anyhow::Result<Vec<AdminCursorAccount>>;
+    async fn list_managed_accounts(&self) -> anyhow::Result<Vec<ManagedAccount>>;
 
     /// Get one Cursor account by its stable name.
-    async fn get_admin_cursor_account(
-        &self,
-        name: &str,
-    ) -> anyhow::Result<Option<AdminCursorAccount>>;
+    async fn get_managed_account(&self, name: &str) -> anyhow::Result<Option<ManagedAccount>>;
 
     /// Load secret credential material and its resolved proxy for an
     /// authenticated administrative upstream refresh.
-    async fn get_admin_cursor_account_credential(
+    async fn get_managed_account_credential(
         &self,
         name: &str,
-    ) -> anyhow::Result<Option<AdminCursorAccountCredential>>;
+    ) -> anyhow::Result<Option<ManagedAccountCredential>>;
 
     /// Create one Cursor account.
-    async fn create_admin_cursor_account(
+    async fn create_managed_account(
         &self,
-        account: NewAdminCursorAccount,
-    ) -> anyhow::Result<AdminCursorAccount>;
+        account: NewManagedAccount,
+    ) -> anyhow::Result<ManagedAccount>;
 
     /// Patch one Cursor account.
-    async fn patch_admin_cursor_account(
+    async fn patch_managed_account(
         &self,
         name: &str,
-        patch: AdminCursorAccountPatch,
-    ) -> anyhow::Result<Option<AdminCursorAccount>>;
+        patch: ManagedAccountPatch,
+    ) -> anyhow::Result<Option<ManagedAccount>>;
 
     /// Delete one Cursor account.
-    async fn delete_admin_cursor_account(
-        &self,
-        name: &str,
-    ) -> anyhow::Result<Option<AdminCursorAccount>>;
+    async fn delete_managed_account(&self, name: &str) -> anyhow::Result<Option<ManagedAccount>>;
 }
 
 /// Admin direct Anthropic upstream channel management queries used by the Kiro

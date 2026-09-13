@@ -1,5 +1,5 @@
 use llm_access_core::store::{
-    AdminCodexAccountStore, AdminCursorAccountPatch, AdminProxyStore, NewAdminProxyConfig,
+    AdminCodexAccountStore, AdminProxyStore, ManagedAccountPatch, NewAdminProxyConfig,
     ProviderCodexAuthUpdate, ProviderRouteStore,
 };
 
@@ -41,7 +41,7 @@ async fn seed(
         .expect("seed Codex");
     } else {
         query(
-            "INSERT INTO llm_cursor_accounts (account_id, upstream_provider, label, status, \
+            "INSERT INTO llm_managed_accounts (account_id, upstream_provider, label, status, \
              auth_json,
             request_rpm_limit, created_at_ms, updated_at_ms) VALUES ($1, $2, 'keep-label', \
              'active', $3::jsonb, 17, 1, 1)",
@@ -93,7 +93,7 @@ async fn clean(
             .await
             .expect("delete test account");
     } else {
-        query("DELETE FROM llm_cursor_accounts WHERE account_id = $1")
+        query("DELETE FROM llm_managed_accounts WHERE account_id = $1")
             .bind(account)
             .execute(&repo.client.pool)
             .await
@@ -108,13 +108,16 @@ async fn clean(
     }
 }
 
-fn account_for_login(name: String, credential: &OAuthCredential) -> NewAdminCursorAccount {
-    NewAdminCursorAccount {
+fn account_for_login(name: String, credential: &OAuthCredential) -> NewManagedAccount {
+    NewManagedAccount {
         name,
         upstream_provider: match credential.session.provider {
-            OAuthProvider::Cursor => llm_access_core::store::CursorUpstream::Cursor,
-            OAuthProvider::Grok => llm_access_core::store::CursorUpstream::Grok,
-            OAuthProvider::GrokBot => llm_access_core::store::CursorUpstream::GrokBot,
+            OAuthProvider::Cursor => llm_access_core::store::ManagedAccountProvider::Cursor,
+            OAuthProvider::Grok => llm_access_core::store::ManagedAccountProvider::Grok,
+            OAuthProvider::GrokBot => llm_access_core::store::ManagedAccountProvider::GrokBot,
+            OAuthProvider::Antigravity => {
+                llm_access_core::store::ManagedAccountProvider::Antigravity
+            },
             OAuthProvider::Codex => unreachable!(),
         },
         label: Some("OAuth account".into()),
@@ -137,29 +140,33 @@ async fn unbound_oauth_account_creation_keeps_id_and_serializes_competing_bindin
     let Some(repo) = repository().await else {
         return;
     };
-    for provider in [OAuthProvider::Cursor, OAuthProvider::Grok, OAuthProvider::GrokBot] {
+    for provider in [
+        OAuthProvider::Cursor,
+        OAuthProvider::Grok,
+        OAuthProvider::GrokBot,
+        OAuthProvider::Antigravity,
+    ] {
         let id = new_login(&repo, provider, "create-account").await;
         let credential = repo.oauth_credential(&id).await.expect("credential");
         let first = format!("oauth-create-{}", uuid::Uuid::new_v4());
         let second = format!("oauth-create-{}", uuid::Uuid::new_v4());
         let (a, b) = tokio::join!(
-            repo.create_cursor_account_from_oauth(
+            repo.create_managed_account_from_oauth(
                 &credential,
                 account_for_login(first.clone(), &credential)
             ),
-            repo.create_cursor_account_from_oauth(
+            repo.create_managed_account_from_oauth(
                 &credential,
                 account_for_login(second.clone(), &credential)
             ),
         );
         assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
         let (created, absent) = if a.is_ok() { (first, second) } else { (second, first) };
-        assert!(
-            repo.get_admin_cursor_account(&absent)
-                .await
-                .expect("account lookup")
-                .is_none()
-        );
+        assert!(repo
+            .get_managed_account(&absent)
+            .await
+            .expect("account lookup")
+            .is_none());
         let binding = repo
             .oauth_account_binding(&created, false)
             .await
@@ -167,7 +174,7 @@ async fn unbound_oauth_account_creation_keeps_id_and_serializes_competing_bindin
             .expect("bound");
         assert_eq!(binding.id, id);
         let account = repo
-            .get_admin_cursor_account(&created)
+            .get_managed_account(&created)
             .await
             .expect("account")
             .expect("present");
@@ -203,22 +210,20 @@ async fn unbound_oauth_account_creation_rejects_name_collision_and_stale_credent
     let (name, old_id, old_auth) = seed(&repo, provider).await;
     let id = new_login(&repo, provider, "collision").await;
     let credential = repo.oauth_credential(&id).await.expect("credential");
-    assert!(
-        repo.create_cursor_account_from_oauth(
+    assert!(repo
+        .create_managed_account_from_oauth(
             &credential,
             account_for_login(name.clone(), &credential)
         )
         .await
-        .is_err()
-    );
-    assert!(
-        repo.oauth_credential(&id)
-            .await
-            .expect("unbound")
-            .session
-            .binding
-            .is_none()
-    );
+        .is_err());
+    assert!(repo
+        .oauth_credential(&id)
+        .await
+        .expect("unbound")
+        .session
+        .binding
+        .is_none());
     assert_eq!(
         serde_json::from_str::<Value>(
             &repo
@@ -240,20 +245,18 @@ async fn unbound_oauth_account_creation_rejects_name_collision_and_stale_credent
     .await
     .expect("rotate");
     let fresh_name = format!("oauth-create-{}", uuid::Uuid::new_v4());
-    assert!(
-        repo.create_cursor_account_from_oauth(
+    assert!(repo
+        .create_managed_account_from_oauth(
             &credential,
             account_for_login(fresh_name.clone(), &credential)
         )
         .await
-        .is_err()
-    );
-    assert!(
-        repo.get_admin_cursor_account(&fresh_name)
-            .await
-            .expect("not created")
-            .is_none()
-    );
+        .is_err());
+    assert!(repo
+        .get_managed_account(&fresh_name)
+        .await
+        .expect("not created")
+        .is_none());
     clean(&repo, provider, &name, &[id, old_id]).await;
 }
 
@@ -289,12 +292,11 @@ async fn codex_oauth_keeps_fixed_proxy_when_account_is_disabled_or_unavailable()
         let credential = repo.oauth_credential(&id).await.expect("credential");
         assert_eq!(credential.proxy.expect("fixed proxy").proxy_url, "http://127.0.0.1:25481");
         if status != "active" {
-            assert!(
-                repo.resolve_admin_codex_account_route(&name)
-                    .await
-                    .expect("route")
-                    .is_none()
-            );
+            assert!(repo
+                .resolve_admin_codex_account_route(&name)
+                .await
+                .expect("route")
+                .is_none());
         }
     }
     let logged_out = repo.logout_oauth_session(&id, 20).await.expect("logout");
@@ -313,29 +315,30 @@ async fn all_providers_preserve_policy_archive_displaced_auth_and_reject_stale_r
     };
     let cache = crate::local_dispatch_cache::LocalDispatchCache::empty();
     repo.attach_local_dispatch(cache.clone());
-    for provider in
-        [OAuthProvider::Codex, OAuthProvider::Cursor, OAuthProvider::Grok, OAuthProvider::GrokBot]
-    {
+    for provider in [
+        OAuthProvider::Codex,
+        OAuthProvider::Cursor,
+        OAuthProvider::Grok,
+        OAuthProvider::GrokBot,
+        OAuthProvider::Antigravity,
+    ] {
         let (name, original_id, original_auth) = seed(&repo, provider).await;
         if provider == OAuthProvider::Codex {
             repo.apply_local_codex_account(&name).await;
-            assert!(
-                cache
-                    .direct_codex_route(&name)
-                    .expect("initial cached route")
-                    .auth_json
-                    .contains("old-access")
-            );
+            assert!(cache
+                .direct_codex_route(&name)
+                .expect("initial cached route")
+                .auth_json
+                .contains("old-access"));
         }
         let next_id = new_login(&repo, provider, "new-upstream").await;
-        assert!(
-            repo.oauth_credential(&next_id)
-                .await
-                .expect("credential")
-                .session
-                .binding
-                .is_none()
-        );
+        assert!(repo
+            .oauth_credential(&next_id)
+            .await
+            .expect("credential")
+            .session
+            .binding
+            .is_none());
         repo.replace_oauth_session(&original_id, &next_id, 20)
             .await
             .expect("replace");
@@ -352,13 +355,11 @@ async fn all_providers_preserve_policy_archive_displaced_auth_and_reject_stale_r
         assert_eq!(new.session.binding.as_ref().expect("bound").account_name, name);
         assert!(new.auth_json.contains("new-access-new-upstream"));
         if provider == OAuthProvider::Codex {
-            assert!(
-                cache
-                    .direct_codex_route(&name)
-                    .expect("replaced cached route")
-                    .auth_json
-                    .contains("new-access-new-upstream")
-            );
+            assert!(cache
+                .direct_codex_route(&name)
+                .expect("replaced cached route")
+                .auth_json
+                .contains("new-access-new-upstream"));
         }
         let stored_new: Value =
             query("SELECT auth_json FROM llm_oauth_sessions WHERE id = $1::uuid")
@@ -370,8 +371,8 @@ async fn all_providers_preserve_policy_archive_displaced_auth_and_reject_stale_r
         assert_eq!(stored_new, json!({}), "bound refresh tokens have exactly one owner");
 
         if provider == OAuthProvider::Codex {
-            assert!(
-                repo.save_codex_auth_update(ProviderCodexAuthUpdate {
+            assert!(repo
+                .save_codex_auth_update(ProviderCodexAuthUpdate {
                     account_name: name.clone(),
                     expected_auth_json: original_auth.clone(),
                     auth_json: original_auth.clone(),
@@ -381,8 +382,7 @@ async fn all_providers_preserve_policy_archive_displaced_auth_and_reject_stale_r
                     refreshed_at_ms: 21
                 })
                 .await
-                .is_err()
-            );
+                .is_err());
             let account = repo
                 .get_admin_codex_account(&name)
                 .await
@@ -392,8 +392,8 @@ async fn all_providers_preserve_policy_archive_displaced_auth_and_reject_stale_r
             assert!(!account.auto_refresh_enabled);
             assert_eq!(account.account_id.as_deref(), Some("new-upstream"));
         } else {
-            assert!(
-                repo.patch_admin_cursor_account(&name, AdminCursorAccountPatch {
+            assert!(repo
+                .patch_managed_account(&name, ManagedAccountPatch {
                     expected_auth_json: Some(original_auth.clone()),
                     auth_json: Some(original_auth.clone()),
                     updated_at_ms: 21,
@@ -401,10 +401,9 @@ async fn all_providers_preserve_policy_archive_displaced_auth_and_reject_stale_r
                 })
                 .await
                 .expect("CAS operation")
-                .is_none()
-            );
+                .is_none());
             let account = repo
-                .get_admin_cursor_account(&name)
+                .get_managed_account(&name)
                 .await
                 .expect("account")
                 .expect("present");
@@ -416,13 +415,12 @@ async fn all_providers_preserve_policy_archive_displaced_auth_and_reject_stale_r
         repo.logout_oauth_session(&original_id, 22)
             .await
             .expect("logout unbound old OAuth");
-        assert!(
-            repo.oauth_credential(&next_id)
-                .await
-                .expect("bound credential")
-                .auth_json
-                .contains("new-access")
-        );
+        assert!(repo
+            .oauth_credential(&next_id)
+            .await
+            .expect("bound credential")
+            .auth_json
+            .contains("new-access"));
         repo.logout_oauth_session(&next_id, 23)
             .await
             .expect("logout bound OAuth");
@@ -437,8 +435,8 @@ async fn all_providers_preserve_policy_archive_displaced_auth_and_reject_stale_r
         }
         assert!(signed_out.session.binding.is_some(), "the account survives logout");
         if provider == OAuthProvider::Codex {
-            assert!(
-                repo.save_codex_auth_update(ProviderCodexAuthUpdate {
+            assert!(repo
+                .save_codex_auth_update(ProviderCodexAuthUpdate {
                     account_name: name.clone(),
                     expected_auth_json: new.auth_json.clone(),
                     auth_json: new.auth_json.clone(),
@@ -448,8 +446,7 @@ async fn all_providers_preserve_policy_archive_displaced_auth_and_reject_stale_r
                     refreshed_at_ms: 24
                 })
                 .await
-                .is_err()
-            );
+                .is_err());
             assert_eq!(
                 repo.get_admin_codex_account(&name)
                     .await
@@ -459,8 +456,8 @@ async fn all_providers_preserve_policy_archive_displaced_auth_and_reject_stale_r
                 "disabled"
             );
         } else {
-            assert!(
-                repo.patch_admin_cursor_account(&name, AdminCursorAccountPatch {
+            assert!(repo
+                .patch_managed_account(&name, ManagedAccountPatch {
                     expected_auth_json: Some(new.auth_json.clone()),
                     auth_json: Some(new.auth_json.clone()),
                     updated_at_ms: 24,
@@ -468,8 +465,7 @@ async fn all_providers_preserve_policy_archive_displaced_auth_and_reject_stale_r
                 })
                 .await
                 .expect("CAS after logout")
-                .is_none()
-            );
+                .is_none());
         }
         let resumed = new_login(&repo, provider, "resumed").await;
         repo.replace_oauth_session(&next_id, &resumed, 25)
@@ -498,19 +494,17 @@ async fn concurrent_replacements_have_one_winner_and_provider_mismatch_is_atomic
     };
     let (name, original, _) = seed(&repo, OAuthProvider::Cursor).await;
     let wrong = new_login(&repo, OAuthProvider::Grok, "wrong-provider").await;
-    assert!(
-        repo.replace_oauth_session(&original, &wrong, 20)
-            .await
-            .is_err()
-    );
-    assert!(
-        repo.oauth_credential(&wrong)
-            .await
-            .expect("wrong-provider OAuth")
-            .session
-            .binding
-            .is_none()
-    );
+    assert!(repo
+        .replace_oauth_session(&original, &wrong, 20)
+        .await
+        .is_err());
+    assert!(repo
+        .oauth_credential(&wrong)
+        .await
+        .expect("wrong-provider OAuth")
+        .session
+        .binding
+        .is_none());
     let first = new_login(&repo, OAuthProvider::Cursor, "first").await;
     let second = new_login(&repo, OAuthProvider::Cursor, "second").await;
     let (a, b) = tokio::join!(
@@ -524,14 +518,13 @@ async fn concurrent_replacements_have_one_winner_and_provider_mismatch_is_atomic
         .expect("binding")
         .expect("bound");
     assert!(current.id == first || current.id == second);
-    assert!(
-        repo.oauth_credential(&original)
-            .await
-            .expect("displaced")
-            .session
-            .binding
-            .is_none()
-    );
+    assert!(repo
+        .oauth_credential(&original)
+        .await
+        .expect("displaced")
+        .session
+        .binding
+        .is_none());
     clean(&repo, OAuthProvider::Cursor, &name, &[original, wrong, first, second]).await;
 }
 
@@ -542,7 +535,7 @@ async fn deleting_routing_account_preserves_unbound_login_and_views_do_not_leak_
         return;
     };
     let (name, id, _) = seed(&repo, OAuthProvider::Cursor).await;
-    query("DELETE FROM llm_cursor_accounts WHERE account_id = $1")
+    query("DELETE FROM llm_managed_accounts WHERE account_id = $1")
         .bind(&name)
         .execute(&repo.client.pool)
         .await
@@ -565,9 +558,13 @@ async fn refresh_keeps_identity_and_manual_disable_while_receipt_retries_are_ide
     let Some(repo) = repository().await else {
         return;
     };
-    for provider in
-        [OAuthProvider::Codex, OAuthProvider::Cursor, OAuthProvider::Grok, OAuthProvider::GrokBot]
-    {
+    for provider in [
+        OAuthProvider::Codex,
+        OAuthProvider::Cursor,
+        OAuthProvider::Grok,
+        OAuthProvider::GrokBot,
+        OAuthProvider::Antigravity,
+    ] {
         let (name, old, _) = seed(&repo, provider).await;
         let next = new_login(&repo, provider, "identity").await;
         repo.replace_oauth_session(&old, &next, 20)
@@ -585,11 +582,10 @@ async fn refresh_keeps_identity_and_manual_disable_while_receipt_retries_are_ide
         )
         .await
         .expect("preserve successful rotation after allowance failure");
-        assert!(
-            repo.save_oauth_observation(&observed, &observed.auth_json, &json!({}), None, 22)
-                .await
-                .is_err()
-        );
+        assert!(repo
+            .save_oauth_observation(&observed, &observed.auth_json, &json!({}), None, 22)
+            .await
+            .is_err());
         if provider == OAuthProvider::Codex {
             let account = repo
                 .get_admin_codex_account(&name)
@@ -605,13 +601,13 @@ async fn refresh_keeps_identity_and_manual_disable_while_receipt_retries_are_ide
                 .expect("manual disable");
         } else {
             let account = repo
-                .get_admin_cursor_account(&name)
+                .get_managed_account(&name)
                 .await
                 .expect("account")
                 .expect("exists");
             assert_eq!(account.user_id.as_deref(), Some("identity"));
             assert_eq!(account.email.as_deref(), Some("new@example.test"));
-            query("UPDATE llm_cursor_accounts SET status = 'disabled' WHERE account_id = $1")
+            query("UPDATE llm_managed_accounts SET status = 'disabled' WHERE account_id = $1")
                 .bind(&name)
                 .execute(&repo.client.pool)
                 .await
@@ -631,8 +627,8 @@ async fn refresh_keeps_identity_and_manual_disable_while_receipt_retries_are_ide
             .await
             .expect("same login retry");
         assert_eq!(receipt.id, resumed);
-        assert!(
-            repo.create_oauth_session(
+        assert!(repo
+            .create_oauth_session(
                 &resumed,
                 provider,
                 r#"{"access_token":"different"}"#,
@@ -640,8 +636,7 @@ async fn refresh_keeps_identity_and_manual_disable_while_receipt_retries_are_ide
                 31
             )
             .await
-            .is_err()
-        );
+            .is_err());
         repo.replace_oauth_session(&next, &resumed, 32)
             .await
             .expect("replace disabled account");
@@ -652,7 +647,7 @@ async fn refresh_keeps_identity_and_manual_disable_while_receipt_retries_are_ide
                 .expect("exists")
                 .status
         } else {
-            repo.get_admin_cursor_account(&name)
+            repo.get_managed_account(&name)
                 .await
                 .expect("account")
                 .expect("exists")
@@ -672,9 +667,13 @@ async fn existing_import_and_manual_edit_paths_keep_the_registry_consistent() {
     let Some(repo) = repository().await else {
         return;
     };
-    for provider in
-        [OAuthProvider::Codex, OAuthProvider::Cursor, OAuthProvider::Grok, OAuthProvider::GrokBot]
-    {
+    for provider in [
+        OAuthProvider::Codex,
+        OAuthProvider::Cursor,
+        OAuthProvider::Grok,
+        OAuthProvider::GrokBot,
+        OAuthProvider::Antigravity,
+    ] {
         let (name, original, original_auth) = seed(&repo, provider).await;
         let replacement =
             json!({"access_token":"imported-access","refresh_token":"imported-refresh"})
@@ -694,14 +693,11 @@ async fn existing_import_and_manual_edit_paths_keep_the_registry_consistent() {
                 .await
                 .expect("idempotent import retry");
         } else {
-            use llm_access_core::store::{CursorUpstream, NewAdminCursorAccount};
-            repo.create_admin_cursor_account(NewAdminCursorAccount {
+            use llm_access_core::store::{ManagedAccountProvider, NewManagedAccount};
+            repo.create_managed_account(NewManagedAccount {
                 name: name.clone(),
-                upstream_provider: if provider == OAuthProvider::Grok {
-                    CursorUpstream::Grok
-                } else {
-                    CursorUpstream::Cursor
-                },
+                upstream_provider: ManagedAccountProvider::from_storage_str(provider.as_str())
+                    .expect("managed provider"),
                 label: None,
                 email: None,
                 user_id: None,
@@ -748,7 +744,7 @@ async fn existing_import_and_manual_edit_paths_keep_the_registry_consistent() {
                 .await
                 .expect("reimport after logout");
         } else {
-            repo.patch_admin_cursor_account(&name, AdminCursorAccountPatch {
+            repo.patch_managed_account(&name, ManagedAccountPatch {
                 auth_json: Some(replacement),
                 status: Some("active".into()),
                 updated_at_ms: 50,
@@ -780,9 +776,13 @@ async fn existing_import_and_manual_edit_paths_keep_the_registry_consistent() {
 async fn native_import_and_manager_replacement_serialize_without_deadlock() {
     let _guard = super::super::tests::test_db_guard().await;
     let Some(repo) = repository().await else { return };
-    for provider in
-        [OAuthProvider::Codex, OAuthProvider::Cursor, OAuthProvider::Grok, OAuthProvider::GrokBot]
-    {
+    for provider in [
+        OAuthProvider::Codex,
+        OAuthProvider::Cursor,
+        OAuthProvider::Grok,
+        OAuthProvider::GrokBot,
+        OAuthProvider::Antigravity,
+    ] {
         let (name, original, _) = seed(&repo, provider).await;
         let candidate = new_login(&repo, provider, "candidate").await;
         let mut import_tx = repo.client.pool.begin().await.expect("import transaction");
@@ -829,7 +829,7 @@ async fn native_import_and_manager_replacement_serialize_without_deadlock() {
                 "UPDATE llm_codex_accounts SET auth_json = llm_capture_account_oauth(
                     $2, account_name, auth_json, $3::jsonb, 40) WHERE account_name = $1"
             } else {
-                "UPDATE llm_cursor_accounts SET auth_json = llm_capture_account_oauth(
+                "UPDATE llm_managed_accounts SET auth_json = llm_capture_account_oauth(
                     $2, account_id, auth_json, $3::jsonb, 40) WHERE account_id = $1"
             };
             query(sql)
@@ -863,14 +863,318 @@ async fn native_import_and_manager_replacement_serialize_without_deadlock() {
             serde_json::from_str::<Value>(&current.auth_json).expect("auth"),
             serde_json::from_str::<Value>(&imported_auth).expect("imported")
         );
-        assert!(
-            repo.oauth_credential(&candidate)
-                .await
-                .expect("candidate")
-                .session
-                .binding
-                .is_none()
-        );
+        assert!(repo
+            .oauth_credential(&candidate)
+            .await
+            .expect("candidate")
+            .session
+            .binding
+            .is_none());
         clean(&repo, provider, &name, &[original, candidate, bound.id]).await;
     }
+}
+
+#[tokio::test]
+async fn scoped_managed_accounts_and_oauth_reject_cross_provider_reads_and_writes() {
+    let _guard = super::super::tests::test_db_guard().await;
+    let Some(repo) = repository().await else {
+        return;
+    };
+    let cursor = repository()
+        .await
+        .expect("isolated repository")
+        .with_managed_account_scope(llm_access_core::store::AccountScope::Cursor);
+    let ag = repository()
+        .await
+        .expect("isolated repository")
+        .with_managed_account_scope(llm_access_core::store::AccountScope::Antigravity);
+    let (name, id, auth) = seed(&repo, OAuthProvider::Antigravity).await;
+    assert!(cursor
+        .get_managed_account(&name)
+        .await
+        .expect("scoped get")
+        .is_none());
+    assert!(cursor
+        .get_managed_account_credential(&name)
+        .await
+        .expect("scoped credential")
+        .is_none());
+    assert!(cursor
+        .list_managed_accounts()
+        .await
+        .expect("scoped list")
+        .iter()
+        .all(
+            |a| a.upstream_provider != llm_access_core::store::ManagedAccountProvider::Antigravity
+        ));
+    assert!(cursor.oauth_credential(&id).await.is_err());
+    assert!(cursor
+        .list_oauth_credentials()
+        .await
+        .expect("scoped OAuth")
+        .iter()
+        .all(|a| a.session.provider != OAuthProvider::Antigravity));
+    assert!(cursor
+        .oauth_account_binding(&name, false)
+        .await
+        .expect("binding")
+        .is_none());
+    assert!(cursor.logout_oauth_session(&id, 2).await.is_err());
+    assert!(cursor
+        .patch_managed_account(&name, ManagedAccountPatch {
+            auth_json: Some(json!({"access_token":"wrong"}).to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("scoped patch")
+        .is_none());
+    assert!(cursor
+        .delete_managed_account(&name)
+        .await
+        .expect("scoped delete")
+        .is_none());
+    let credential = ag.oauth_credential(&id).await.expect("AG login");
+    assert!(cursor
+        .create_managed_account(account_for_login(name.clone(), &credential))
+        .await
+        .is_err());
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            &ag.get_managed_account_credential(&name)
+                .await
+                .expect("credential")
+                .expect("account")
+                .auth_json
+        )
+        .expect("stored auth"),
+        serde_json::from_str::<Value>(&auth).expect("auth")
+    );
+    let wrong = new_login(&repo, OAuthProvider::Cursor, "scope").await;
+    assert!(ag.replace_oauth_session(&id, &wrong, 3).await.is_err());
+    clean(&repo, OAuthProvider::Antigravity, &name, &[id, wrong]).await;
+}
+
+#[tokio::test]
+async fn atomic_login_binding_retries_keep_one_owner_and_rollback_account_collisions() {
+    let _guard = super::super::tests::test_db_guard().await;
+    let Some(repo) = repository().await else {
+        return;
+    };
+    let repo = repo.with_managed_account_scope(llm_access_core::store::AccountScope::Antigravity);
+    let id = uuid::Uuid::new_v4().to_string();
+    let auth =
+        json!({"access_token":"fixture-access","refresh_token":"fixture-refresh"}).to_string();
+    let unbound = new_login(&repo, OAuthProvider::Antigravity, "atomic").await;
+    let observed = repo.oauth_credential(&unbound).await.expect("login");
+    let name = format!("atomic-{}", uuid::Uuid::new_v4());
+    let mut account = account_for_login(name.clone(), &observed);
+    account.auth_json = auth.clone();
+    let metadata = json!({"email":"fixture@example.test"});
+    let first = repo
+        .create_oauth_session_with_account(
+            &id,
+            OAuthProvider::Antigravity,
+            &auth,
+            &metadata,
+            10,
+            Some(&account),
+        )
+        .await
+        .expect("atomic save");
+    assert_eq!(first.binding.expect("binding").account_name, name);
+    let repeated = repo
+        .create_oauth_session_with_account(
+            &id,
+            OAuthProvider::Antigravity,
+            &auth,
+            &metadata,
+            11,
+            Some(&account),
+        )
+        .await
+        .expect("lost receipt retry");
+    assert_eq!(repeated.id, id);
+    let count: i64 = query("SELECT count(*) FROM llm_oauth_sessions WHERE managed_account_name=$1")
+        .bind(&name)
+        .fetch_one(&repo.client.pool)
+        .await
+        .expect("owners")
+        .get(0);
+    assert_eq!(count, 1);
+    let collision = uuid::Uuid::new_v4().to_string();
+    let failed = repo
+        .create_oauth_session_with_account(
+            &collision,
+            OAuthProvider::Antigravity,
+            &auth,
+            &metadata,
+            12,
+            Some(&account),
+        )
+        .await
+        .expect("durable retryable login");
+    assert!(failed.binding.is_none());
+    assert_eq!(failed.metadata["account_save"]["state"], "failed");
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            &repo
+                .oauth_credential(&collision)
+                .await
+                .expect("retained login")
+                .auth_json
+        )
+        .expect("retained auth"),
+        serde_json::from_str::<Value>(&auth).expect("auth")
+    );
+    let retry_name = format!("retry-{}", uuid::Uuid::new_v4());
+    account.name = retry_name.clone();
+    let retried = repo
+        .create_oauth_session_with_account(
+            &collision,
+            OAuthProvider::Antigravity,
+            &auth,
+            &metadata,
+            13,
+            Some(&account),
+        )
+        .await
+        .expect("retry without login");
+    assert_eq!(retried.binding.expect("retry binding").account_name, retry_name);
+    clean(&repo, OAuthProvider::Antigravity, &retry_name, &[collision]).await;
+    account.name = name.clone();
+    assert!(repo
+        .create_oauth_session_with_account(
+            &id,
+            OAuthProvider::Antigravity,
+            "{\"access_token\":\"changed\"}",
+            &metadata,
+            13,
+            Some(&account)
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            &repo
+                .oauth_credential(&id)
+                .await
+                .expect("unchanged login")
+                .auth_json
+        )
+        .expect("stored auth"),
+        serde_json::from_str::<Value>(&auth).expect("auth")
+    );
+    clean(&repo, OAuthProvider::Antigravity, &name, &[id, unbound]).await;
+}
+
+#[tokio::test]
+async fn managed_account_migration_preserves_payloads_bindings_and_extension_foreign_keys() {
+    let _guard = super::super::tests::test_db_guard().await;
+    let Some(repo) = repository().await else {
+        return;
+    };
+    let mut tx = repo
+        .client
+        .pool
+        .begin()
+        .await
+        .expect("migration transaction");
+    sqlx_core::raw_sql::raw_sql(
+        "CREATE SCHEMA migration_fixture; SET LOCAL search_path TO migration_fixture, public;
+        CREATE TABLE llm_cursor_accounts (LIKE public.llm_managed_accounts INCLUDING ALL);
+        CREATE TABLE fixture_proxies(id text PRIMARY KEY);
+        INSERT INTO fixture_proxies VALUES ('proxy-fixture');
+        ALTER TABLE llm_cursor_accounts ADD CONSTRAINT fixture_proxy FOREIGN KEY(proxy_config_id) \
+         REFERENCES fixture_proxies(id);
+        CREATE TABLE llm_oauth_sessions (LIKE public.llm_oauth_sessions INCLUDING ALL);
+        ALTER TABLE llm_oauth_sessions RENAME COLUMN managed_account_name TO cursor_account_name;
+        ALTER TABLE llm_oauth_sessions ADD CONSTRAINT fixture_binding FOREIGN \
+         KEY(cursor_account_name) REFERENCES llm_cursor_accounts(account_id);
+        CREATE TABLE fixture_usage(account_id text REFERENCES llm_cursor_accounts(account_id));
+        INSERT INTO \
+         llm_cursor_accounts(account_id,upstream_provider,auth_json,status,source,\
+         request_rpm_limit,proxy_mode,created_at_ms,updated_at_ms)
+        VALUES \
+         ('fixture-ag','antigravity','{\"access_token\":\"preserved\",\"refresh_token\":\"\
+         preserved-refresh\"}','active','oauth',30,'inherit',1,1);
+        INSERT INTO \
+         llm_oauth_sessions(provider,cursor_account_name,last_account_name,created_at_ms,\
+         updated_at_ms) VALUES ('antigravity','fixture-ag','fixture-ag',1,1);
+        INSERT INTO fixture_usage VALUES ('fixture-ag');
+        UPDATE llm_cursor_accounts SET proxy_mode='fixed',proxy_config_id='proxy-fixture';
+        CREATE TEMP TABLE account_before AS SELECT * FROM llm_cursor_accounts;
+        CREATE TEMP TABLE binding_before AS SELECT id,cursor_account_name FROM llm_oauth_sessions;",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("legacy fixture");
+    let migration = llm_access_migrations::postgres_migrations()
+        .iter()
+        .find(|m| m.version == 91)
+        .expect("migration 91");
+    sqlx_core::raw_sql::raw_sql(migration.sql)
+        .execute(&mut *tx)
+        .await
+        .expect("migrate with live fixture");
+    let equal: bool = query(
+        "SELECT NOT EXISTS ((SELECT * FROM account_before EXCEPT ALL SELECT * FROM \
+         llm_managed_accounts) UNION ALL (SELECT * FROM llm_managed_accounts EXCEPT ALL SELECT * \
+         FROM account_before))",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("all fields preserved")
+    .get(0);
+    assert!(equal);
+    let equal: bool = query(
+        "SELECT NOT EXISTS (SELECT id,cursor_account_name FROM binding_before EXCEPT ALL SELECT \
+         id,managed_account_name FROM llm_oauth_sessions)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("bindings")
+    .get(0);
+    assert!(equal);
+    let references: i64 = query(
+        "SELECT count(*) FROM pg_constraint WHERE confrelid='llm_managed_accounts'::regclass AND \
+         contype='f'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("FKs")
+    .get(0);
+    assert_eq!(references, 2);
+    query("SAVEPOINT verify_outgoing_fk")
+        .execute(&mut *tx)
+        .await
+        .expect("savepoint");
+    assert!(
+        query("DELETE FROM fixture_proxies")
+            .execute(&mut *tx)
+            .await
+            .is_err(),
+        "referenced proxy must remain protected"
+    );
+    query("ROLLBACK TO SAVEPOINT verify_outgoing_fk")
+        .execute(&mut *tx)
+        .await
+        .expect("rollback FK rejection");
+    query("DELETE FROM fixture_usage")
+        .execute(&mut *tx)
+        .await
+        .expect("remove usage");
+    query("DELETE FROM llm_managed_accounts WHERE account_id='fixture-ag'")
+        .execute(&mut *tx)
+        .await
+        .expect("delete preserves OAuth");
+    let archived: bool = query(
+        "SELECT managed_account_name IS NULL AND auth_json->>'access_token'='preserved' FROM \
+         llm_oauth_sessions",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("archive")
+    .get(0);
+    assert!(archived);
+    tx.rollback().await.expect("remove fixture schema");
 }

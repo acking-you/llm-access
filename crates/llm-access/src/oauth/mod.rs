@@ -10,7 +10,7 @@ use axum::{
     Json, Router,
 };
 use llm_access_core::store::{
-    AdminCodexAccountStore, AdminConfigStore, AdminCursorAccountStore, PublicStatusStore,
+    AdminCodexAccountStore, AdminConfigStore, ManagedAccountStore, PublicStatusStore,
 };
 use llm_access_store::{
     oauth::{OAuthCredential, OAuthProvider},
@@ -78,6 +78,11 @@ pub fn router(repository: Arc<PostgresControlRepository>, plane: OAuthAdminPlane
         OAuthAdminPlane::Cursor => "/admin/cursor-gateway/oauth",
         OAuthAdminPlane::Antigravity => "/admin/antigravity-gateway/oauth",
     };
+    let account_path = if matches!(plane, OAuthAdminPlane::Antigravity) {
+        "/sessions/{id}/managed-account"
+    } else {
+        "/sessions/{id}/cursor-account"
+    };
     Router::new()
         .nest(
             prefix,
@@ -88,8 +93,8 @@ pub fn router(repository: Arc<PostgresControlRepository>, plane: OAuthAdminPlane
                 .route("/sessions/{id}/logout", post(logout))
                 .route("/sessions/{id}/replace", post(replace))
                 .route("/sessions/{id}/refresh", post(refresh))
-                .route("/sessions/{id}/inference-credential", post(bind_inference_credential))
-                .route("/sessions/{id}/cursor-account", post(create_cursor_account)),
+                .merge(inference_credential_routes())
+                .route(account_path, post(create_managed_account)),
         )
         .layer(DefaultBodyLimit::max(128 * 1024))
         .with_state(AdminState {
@@ -195,10 +200,10 @@ async fn list(State(state): State<AdminState>, headers: HeaderMap) -> ApiResult 
         OAuthAdminPlane::Cursor | OAuthAdminPlane::Antigravity => {
             for account in state
                 .repository
-                .list_admin_cursor_accounts()
+                .list_managed_accounts()
                 .await
                 .map_err(|_| {
-                    ApiError(StatusCode::BAD_GATEWAY, "Cannot load Cursor/Grok account inventory")
+                    ApiError(StatusCode::BAD_GATEWAY, "Cannot load managed account inventory")
                 })?
             {
                 accounts.insert(
@@ -282,7 +287,7 @@ async fn login(
     State(state): State<AdminState>,
     headers: HeaderMap,
     Json(mut request): Json<LoginRequest>,
-) -> ApiResult {
+) -> Result<Response, ApiError> {
     authorize(&headers)?;
     uuid(&request.id)?;
     if !state.plane.accepts(request.provider) {
@@ -301,14 +306,25 @@ async fn login(
         };
         tokens["account_id"] = metadata["account_id"].clone();
     }
+    let account = if request.provider == OAuthProvider::Antigravity {
+        Some(llm_access_antigravity_protocol::oauth::login_account(
+            &request.id,
+            &request.auth_json.to_string(),
+            &metadata,
+            now_ms(),
+        ))
+    } else {
+        None
+    };
     let session = state
         .repository
-        .create_oauth_session(
+        .create_oauth_session_with_account(
             &request.id,
             request.provider,
             &request.auth_json.to_string(),
             &metadata,
             now_ms(),
+            account.as_ref(),
         )
         .await
         .map_err(|error| {
@@ -318,10 +334,16 @@ async fn login(
                 "Could not save OAuth login; reload its ID before retrying",
             )
         })?;
-    Ok(Json(json!({"session": session})))
+    let mut response=Json(json!({"account_save":account.as_ref().map(|_|json!({"state":if session.binding.is_some(){"saved"}else{"failed"},"account_name":session.binding.as_ref().map(|binding|&binding.account_name)})),"session": session})).into_response();
+    if let Some(binding) = session.binding {
+        response
+            .extensions_mut()
+            .insert(OAuthAccountChanged(binding.account_name));
+    }
+    Ok(response)
 }
 
-async fn create_cursor_account(
+async fn create_managed_account(
     State(state): State<AdminState>,
     headers: HeaderMap,
     Path(id): Path<String>,
@@ -334,10 +356,7 @@ async fn create_cursor_account(
         || credential.session.status != "active"
         || credential.session.binding.is_some()
     {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "An active unbound Cursor/Grok OAuth is required",
-        ));
+        return Err(ApiError(StatusCode::CONFLICT, "An active unbound managed OAuth is required"));
     }
     let fields = body
         .as_object_mut()
@@ -354,15 +373,15 @@ async fn create_cursor_account(
         serde_json::from_str(&credential.auth_json)
             .map_err(|_| ApiError(StatusCode::CONFLICT, "Stored OAuth credential is invalid"))?,
     );
-    let request: crate::admin::CreateAdminCursorAccountRequest = serde_json::from_value(body)
+    let request: crate::admin::CreateManagedAccountRequest = serde_json::from_value(body)
         .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid account settings"))?;
-    let account = match crate::admin::normalize_new_cursor_account(request) {
+    let account = match crate::admin::normalize_new_managed_account(request) {
         Ok(account) => account,
         Err(error) => return Ok(error.into_response()),
     };
     let account = state
         .repository
-        .create_cursor_account_from_oauth(&credential, account)
+        .create_managed_account_from_oauth(&credential, account)
         .await
         .map_err(|_| {
             ApiError(
@@ -545,10 +564,12 @@ async fn refresh(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(feature = "cursor-providers")]
 struct InferenceCredentialRequest {
     renewal_credential: String,
 }
 
+#[cfg(feature = "cursor-providers")]
 async fn bind_inference_credential(
     State(state): State<AdminState>,
     headers: HeaderMap,
@@ -574,7 +595,7 @@ async fn bind_inference_credential(
     auth["grok_bot_inference_renewal_credential"] = json!(renewal);
     let auth = auth.to_string();
     llm_access_cursor_protocol::providers::grok_bot::validate_inference_credential(
-        &provider::cursor_credential(&credential, &auth),
+        &provider::managed_credential(&credential, &auth),
     )
     .await
     .map_err(|_| {
@@ -635,4 +656,15 @@ async fn account_lock(
             .lock_owned()
             .await,
     ))
+}
+
+fn inference_credential_routes() -> Router<AdminState> {
+    #[cfg(feature = "cursor-providers")]
+    {
+        Router::new().route("/sessions/{id}/inference-credential", post(bind_inference_credential))
+    }
+    #[cfg(not(feature = "cursor-providers"))]
+    {
+        Router::new()
+    }
 }

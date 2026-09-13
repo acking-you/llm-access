@@ -1,0 +1,32 @@
+[package]
+name = "llm-access-managed-protocol"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "Provider-neutral Messages and Responses protocol kernel"
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+futures-util = "0.3"
+http = { workspace = true }
+http-body-util = "0.1"
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+llm-access-core = { path = "../llm-access-core" }
+llm-access-support = { path = "../llm-access-support" }
+parking_lot = { workspace = true }
+reqwest = { workspace = true, features = ["stream"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

@@ -39,11 +39,11 @@ mod codex_account;
 mod codex_reset_credit;
 pub(crate) mod codex_routing;
 mod config;
-mod cursor_account;
 mod decode;
 mod dispatch;
 mod dispatch_apply;
 mod grok_reset_credit;
+mod managed_account;
 pub use dispatch::PostgresDispatchSource;
 
 /// Compatibility helper for the former startup-wait 503.
@@ -394,6 +394,7 @@ pub struct PostgresControlRepository {
     local_dispatch: OnceLock<Arc<crate::local_dispatch_cache::LocalDispatchCache>>,
     rebuilds: RequestCacheRebuilds,
     proxy_scope: ProxyConfigScope,
+    managed_account_scope: llm_access_core::store::AccountScope,
 }
 
 /// Legacy error string. The API no longer waits for a full hydrate.
@@ -637,6 +638,24 @@ impl Default for CodexAccountSettings {
 }
 
 impl PostgresControlRepository {
+    /// Restrict managed-account reads, writes and route resolution in this
+    /// repository.
+    pub fn with_managed_account_scope(
+        mut self,
+        scope: llm_access_core::store::AccountScope,
+    ) -> Self {
+        self.managed_account_scope = scope;
+        self
+    }
+    fn managed_account_providers(&self) -> String {
+        self.managed_account_scope
+            .allowed_upstreams()
+            .iter()
+            .map(|provider| provider.as_storage_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
     /// Connect to the Postgres control plane and run pending migrations.
     pub async fn connect(
         database_url: &str,
@@ -675,8 +694,8 @@ impl PostgresControlRepository {
         Self::connect_without_migrations(database_url, request_cache_config).await
     }
 
-    /// Verify that the Cursor account-pool table has been migrated.
-    pub async fn verify_cursor_account_schema(&self) -> anyhow::Result<()> {
+    /// Verify the provider-neutral managed-account schema.
+    pub async fn verify_managed_account_schema(&self) -> anyhow::Result<()> {
         self.ensure_connection_alive()?;
         let row = self
             .client
@@ -684,7 +703,7 @@ impl PostgresControlRepository {
                 "SELECT COUNT(*) = 19 AS accounts_exist
                  FROM information_schema.columns
                  WHERE table_schema = 'public'
-                   AND table_name = 'llm_cursor_accounts'
+                   AND table_name = 'llm_managed_accounts'
                    AND column_name IN (
                        'account_id', 'upstream_provider', 'label', 'email', 'user_id',
                        'status', 'source', 'auth_json', 'request_max_concurrency',
@@ -696,14 +715,14 @@ impl PostgresControlRepository {
                 &[],
             )
             .await
-            .context("inspect Cursor account-pool schema")?;
+            .context("inspect managed-account schema")?;
         let accounts_exist: bool = row.get("accounts_exist");
         if accounts_exist {
             return Ok(());
         }
         anyhow::bail!(
-            "Cursor account policy schema is missing; apply llm-access postgres migrations 71, \
-             74, and 75 (llm_cursor_accounts)"
+            "Managed account policy schema is missing; apply llm-access postgres migration 91 \
+             (llm_managed_accounts)"
         )
     }
 
@@ -761,6 +780,7 @@ impl PostgresControlRepository {
             local_dispatch: OnceLock::new(),
             rebuilds: RequestCacheRebuilds::new(),
             proxy_scope,
+            managed_account_scope: llm_access_core::store::AccountScope::All,
         })
     }
 

@@ -5,6 +5,8 @@ members = [
     "crates/llm-access-ai-review",
     "crates/llm-access-anthropic-pool",
     "crates/llm-access-antigravity",
+    "crates/llm-access-antigravity-protocol",
+    "crates/llm-access-managed-protocol",
     "crates/llm-access-codex",
     "crates/llm-access-codex-image",
     "crates/llm-access-core",

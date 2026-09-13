@@ -1,0 +1,807 @@
+//! Google Cloud Code transport used by Antigravity accounts.
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use async_trait::async_trait;
+use axum::{
+    Json,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use llm_access_core::store::{ManagedAccountProvider, ProviderProxyConfig};
+use llm_access_managed_protocol::{
+    anthropic::{
+        error::json_error,
+        schema::{CountTokensResponse, MessagesRequest},
+    },
+    provider::{Provider, RequestContext},
+};
+use serde_json::{Value, json};
+const MODELS: &[&str] =
+    &["gemini-3-flash", "gemini-3-pro-high", "gemini-3.1-pro-high", "gemini-3.1-flash"];
+const MAX_ACCOUNT_ATTEMPTS: usize = 3;
+static ROUTE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub struct AntigravityProvider;
+impl Default for AntigravityProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl AntigravityProvider {
+    pub fn new() -> Self {
+        Self
+    }
+    async fn send(
+        &self,
+        request: Value,
+        model: &str,
+        stream: bool,
+        ctx: &RequestContext,
+    ) -> Result<reqwest::Response, (StatusCode, String)> {
+        let managed = ctx.managed_context.as_ref().ok_or((
+            StatusCode::UNAUTHORIZED,
+            "Antigravity requires a managed account route".into(),
+        ))?;
+        let mut candidates = managed.candidates(ManagedAccountProvider::Antigravity);
+        if candidates.len() > 1 {
+            let n = ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
+            candidates.rotate_left(n);
+        }
+        candidates.truncate(MAX_ACCOUNT_ATTEMPTS);
+        let mut last = None;
+        for (index, candidate) in candidates.into_iter().enumerate() {
+            let selection = if index == 0 {
+                managed.select_initial(candidate)
+            } else {
+                managed
+                    .select_failover(candidate, (MAX_ACCOUNT_ATTEMPTS - 1) as u32)
+                    .and_then(|x| {
+                        x.ok_or(llm_access_managed_protocol::provider::ManagedAccountPoolError {
+                            status: 503,
+                            message: "No Antigravity account available".into(),
+                            retry_after_secs: None,
+                        })
+                    })
+            };
+            let selection = match selection {
+                Ok(x) => x,
+                Err(e) => {
+                    last = Some((
+                        StatusCode::from_u16(e.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+                        e.message,
+                    ));
+                    continue;
+                },
+            };
+            if let Some(m) = ctx.monitor.as_ref() {
+                m.account_selected(&ctx.req_id, &selection.credential.account_name);
+            }
+            let mut credential = selection.credential.clone();
+            if crate::managed_auth::credential_needs_refresh(&credential) {
+                match managed.refresh_current(&credential.access_token).await {
+                    Ok(Some(refreshed)) => credential = refreshed,
+                    Ok(None) => {
+                        last = Some((
+                            StatusCode::UNAUTHORIZED,
+                            "Antigravity token expired and cannot be refreshed".into(),
+                        ));
+                        continue;
+                    },
+                    Err(error) => {
+                        last = Some((StatusCode::SERVICE_UNAVAILABLE, error.message));
+                        continue;
+                    },
+                }
+            }
+            let client = client_for(credential.proxy.as_ref());
+            let project = fetch_project(&client, &credential.access_token)
+                .await
+                .ok()
+                .flatten();
+            let mut envelope = json!({"requestId":format!("agent/{}/{}",now_ms(),uuid::Uuid::new_v4()),"request":request,"model":model,"userAgent":"antigravity","requestType":"agent","enabledCreditTypes":["GOOGLE_ONE_AI"]});
+            if let Some(project) = project.as_deref() {
+                envelope["project"] = json!(project);
+            }
+            let path = if stream { ":streamGenerateContent?alt=sse" } else { ":generateContent" };
+            for base in [
+                "https://cloudcode-pa.googleapis.com/v1internal",
+                "https://daily-cloudcode-pa.googleapis.com/v1internal",
+            ] {
+                // The project returned by loadCodeAssist is an envelope field.
+                // Sending it as x-goog-user-project can make Google treat the
+                // consumer project as a caller-owned quota project and reject
+                // an otherwise valid OAuth token with USER_PROJECT_DENIED.
+                // Match AntigravityManager: retry one 403 without that header.
+                let attempts = usize::from(project.is_some()) + 1;
+                for attempt in 0..attempts {
+                    let mut req = client
+                        // Code Assist's internal RPC uses a colon directly after
+                        // the `/v1internal` prefix (`.../v1internal:generateContent`).
+                        // A slash here is a different, nonexistent resource.
+                        .post(internal_endpoint(base, path))
+                        .bearer_auth(&credential.access_token)
+                        .header("content-type", "application/json")
+                        .header("user-agent", "antigravity");
+                    if attempt == 0
+                        && let Some(project) = project.as_deref()
+                    {
+                        req = req.header("x-goog-user-project", project);
+                    }
+                    match req.json(&envelope).send().await {
+                        Ok(r) if r.status().is_success() => return Ok(r),
+                        Ok(r) => {
+                            let status = r.status();
+                            let text = r.text().await.unwrap_or_default();
+                            if status == StatusCode::FORBIDDEN && attempt == 0 && project.is_some()
+                            {
+                                continue;
+                            }
+                            last = Some((
+                                status,
+                                if text.is_empty() {
+                                    "Antigravity upstream rejected request".into()
+                                } else {
+                                    text
+                                },
+                            ));
+                            // A token may expire between the preflight check and
+                            // the request. Refresh once on the same account before
+                            // allowing the normal account failover path to run.
+                            if status == StatusCode::UNAUTHORIZED
+                                && credential.refresh_token.is_some()
+                                && let Ok(Some(refreshed)) =
+                                    managed.refresh_current(&credential.access_token).await
+                            {
+                                credential = refreshed;
+                                continue;
+                            }
+                        },
+                        Err(e) => last = Some((StatusCode::BAD_GATEWAY, e.to_string())),
+                    }
+                }
+            }
+        }
+        Err(last.unwrap_or((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No eligible Antigravity account is available".into(),
+        )))
+    }
+}
+#[async_trait]
+impl Provider for AntigravityProvider {
+    fn name(&self) -> &'static str {
+        "antigravity"
+    }
+    fn supported_models(&self) -> Vec<String> {
+        MODELS.iter().map(|x| (*x).into()).collect()
+    }
+    async fn handle_count_tokens(&self, body: MessagesRequest, _ctx: RequestContext) -> Response {
+        let text = body
+            .messages
+            .iter()
+            .map(|m| m.content.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        Json(CountTokensResponse {
+            input_tokens: (text.chars().count() as u64 / 4).max(1),
+        })
+        .into_response()
+    }
+    async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
+        let requested_model = body.model.clone().unwrap_or_else(|| MODELS[0].into());
+        let model = normalize_model(&requested_model);
+        if !is_supported_model(&model)
+            && !ctx
+                .managed_context
+                .as_ref()
+                .is_some_and(|ctx| ctx.has_advertised_model(ManagedAccountProvider::Antigravity))
+        {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("unsupported Antigravity model `{requested_model}`"),
+            );
+        }
+        if let Err(error) = validate_tool_results(&body) {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
+        }
+        let request = messages_to_gemini(&body);
+        let upstream = match self.send(request, &model, body.stream, &ctx).await {
+            Ok(r) => r,
+            Err((s, m)) => return json_error(s, "upstream_error", m),
+        };
+        if body.stream {
+            return stream_response(upstream, &model);
+        }
+        let bytes = match upstream.bytes().await {
+            Ok(b) => b,
+            Err(e) => return json_error(StatusCode::BAD_GATEWAY, "upstream_error", e.to_string()),
+        };
+        let value: Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_error",
+                    "Cloud Code returned invalid JSON",
+                );
+            },
+        };
+        let root = value.get("response").unwrap_or(&value);
+        let reason = root
+            .pointer("/candidates/0/finishReason")
+            .and_then(Value::as_str);
+        if !matches!(reason, Some("STOP" | "MAX_TOKENS")) {
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                format!(
+                    "Cloud Code returned no completed candidate ({})",
+                    reason.unwrap_or("missing finish reason")
+                ),
+            );
+        }
+        let mut output = extract_output(&bytes);
+        output.max_tokens = reason == Some("MAX_TOKENS");
+        anthropic_response(&model, &output)
+    }
+}
+fn normalize_model(model: &str) -> String {
+    let model = model.strip_prefix("antigravity:").unwrap_or(model);
+    model.strip_prefix("models/").unwrap_or(model).to_string()
+}
+fn is_supported_model(model: &str) -> bool {
+    MODELS.contains(&model) || model.starts_with("gemini-")
+}
+
+fn client_for(proxy: Option<&ProviderProxyConfig>) -> reqwest::Client {
+    let builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(120))
+        .pool_max_idle_per_host(16);
+    llm_access_support::provider_http::apply_provider_proxy(builder, proxy)
+        .expect("valid provider proxy")
+        .build()
+        .expect("Antigravity HTTP client")
+}
+fn validate_tool_results(body: &MessagesRequest) -> anyhow::Result<()> {
+    let mut calls = std::collections::HashSet::new();
+    for message in &body.messages {
+        for block in message.content.as_array().into_iter().flatten() {
+            if block["type"] == "tool_use" {
+                if let Some(id) = block["id"].as_str() {
+                    calls.insert(id);
+                }
+            } else if block["type"] == "tool_result" {
+                anyhow::ensure!(
+                    block["tool_use_id"]
+                        .as_str()
+                        .is_some_and(|id| calls.contains(id)),
+                    "tool_result has no preceding tool_use with the same id"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+fn messages_to_gemini(body: &MessagesRequest) -> Value {
+    let mut contents = Vec::new();
+    let mut system = Vec::new();
+    if let Some(s) = body.extra.get("system") {
+        system.extend(parts(s));
+    }
+    let mut names = std::collections::HashMap::new();
+    let mut signatures = std::collections::HashMap::new();
+    for message in &body.messages {
+        for block in message.content.as_array().into_iter().flatten() {
+            if block["type"] == "tool_use"
+                && let (Some(id), Some(name)) = (block["id"].as_str(), block["name"].as_str())
+            {
+                names.insert(id.to_owned(), name.to_owned());
+            }
+            if let Some(metadata) = signature_metadata(block)
+                && let Some(id) = metadata["call_id"].as_str()
+            {
+                signatures.insert(id.to_owned(), metadata);
+            }
+        }
+    }
+    for m in &body.messages {
+        let p = mapped_parts(&m.content, &names, &signatures);
+        if m.role == "system" {
+            system.extend(p);
+        } else {
+            if p.is_empty() {
+                continue;
+            }
+            let role = if m.role == "assistant" { "model" } else { "user" };
+            if let Some(previous) = contents
+                .last_mut()
+                .filter(|last: &&mut Value| last["role"] == role)
+            {
+                previous["parts"]
+                    .as_array_mut()
+                    .expect("constructed parts")
+                    .extend(p);
+            } else {
+                contents.push(json!({"role":role,"parts":p}));
+            }
+        }
+    }
+    let mut generation = json!({});
+    if let Some(v) = body.max_tokens {
+        generation["maxOutputTokens"] = json!(v);
+    }
+    for (src, dst) in [
+        ("temperature", "temperature"),
+        ("top_p", "topP"),
+        ("top_k", "topK"),
+        ("stop_sequences", "stopSequences"),
+    ] {
+        if let Some(v) = body.extra.get(src) {
+            generation[dst] = v.clone();
+        }
+    }
+    if let Some(format) = body.extra.get("response_format") {
+        if format["type"] == "json_object" {
+            generation["responseMimeType"] = json!("application/json");
+        } else if let Some(schema) = format.get("json_schema").and_then(|x| x.get("schema")) {
+            generation["responseMimeType"] = json!("application/json");
+            generation["responseSchema"] = schema.clone();
+        }
+    }
+    if let Some(thinking) = body.extra.get("thinking")
+        && thinking["type"] == "enabled"
+    {
+        generation["thinkingConfig"] =
+            json!({"includeThoughts":true,"thinkingBudget":thinking["budget_tokens"]});
+    }
+    let mut r = json!({"contents":contents,"generationConfig":generation});
+    if !system.is_empty() {
+        r["systemInstruction"] = json!({"parts":system});
+    }
+    if let Some(tools) = body.extra.get("tools").and_then(Value::as_array) {
+        let mut declarations = Vec::new();
+        let mut google_search = false;
+        for tool in tools {
+            match tool.get("type").and_then(Value::as_str) {
+                // Anthropic and Responses both use a server-owned web search
+                // tool. Gemini's Code Assist endpoint exposes the equivalent
+                // as Google Search grounding; treating it as a client
+                // function would make the caller execute a tool that should
+                // run inside the provider.
+                Some("web_search_20250305" | "web_search_preview" | "web_search") => {
+                    google_search = true;
+                },
+                Some("web_fetch_20250910" | "web_fetch") => {
+                    // Code Assist has no separate page-fetch declaration. A
+                    // search grounding tool still lets the model retrieve and
+                    // cite the relevant page content.
+                    google_search = true;
+                },
+                _ => {
+                    let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    declarations.push(json!({
+                        "name": name,
+                        "description": tool
+                            .get("description")
+                            .cloned()
+                            .unwrap_or(Value::String(String::new())),
+                        "parameters": tool
+                            .get("input_schema")
+                            .cloned()
+                            .unwrap_or_else(|| json!({"type":"object"}))
+                    }));
+                },
+            }
+        }
+        let mut translated_tools = Vec::new();
+        // The v1internal Code Assist endpoint rejects a Google Search
+        // grounding declaration when function declarations are present. This
+        // is also how Antigravity Manager's request mapper behaves: custom
+        // functions win, otherwise the hosted search tool is injected.
+        if !declarations.is_empty() {
+            translated_tools.push(json!({"functionDeclarations": declarations}));
+        } else if google_search {
+            translated_tools.push(json!({"googleSearch": {}}));
+        }
+        if !translated_tools.is_empty() {
+            r["tools"] = Value::Array(translated_tools);
+        }
+    }
+    if let Some(choice) = body.extra.get("tool_choice") {
+        let mode = choice
+            .get("type")
+            .and_then(Value::as_str)
+            .or_else(|| choice.as_str());
+        if let Some(mode) = mode {
+            // Hosted Google Search is selected by the presence of the
+            // `googleSearch` tool. Gemini does not accept it as a function
+            // name in functionCallingConfig.
+            if choice.get("name").and_then(Value::as_str) == Some("web_search")
+                || choice.get("name").and_then(Value::as_str) == Some("web_fetch")
+            {
+                return r;
+            }
+            r["toolConfig"] = json!({"functionCallingConfig":{"mode":match mode { "none" => "NONE", "any"|"required"|"tool" => "ANY", _ => "AUTO" }}});
+            if mode == "tool"
+                && let Some(name) = choice.get("name").and_then(Value::as_str)
+            {
+                r["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"] = json!([name]);
+            }
+        }
+    }
+    r
+}
+const CALL_SIGNATURE_PREFIX: &str = "ag_call_v1:";
+fn call_signature(id: &str, part: &Value) -> Option<String> {
+    use base64::Engine;
+    let signature = part.get("thoughtSignature")?.as_str()?;
+    let value =
+        json!({"call_id":id,"signature":signature,"upstream_id":part.pointer("/functionCall/id")});
+    Some(format!(
+        "{CALL_SIGNATURE_PREFIX}{}",
+        base64::engine::general_purpose::STANDARD.encode(value.to_string())
+    ))
+}
+fn signature_metadata(block: &Value) -> Option<Value> {
+    use base64::Engine;
+    let raw = block
+        .get("data")
+        .or_else(|| block.get("signature"))?
+        .as_str()?
+        .strip_prefix(CALL_SIGNATURE_PREFIX)?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(raw).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+fn parts(v: &Value) -> Vec<Value> {
+    mapped_parts(v, &Default::default(), &Default::default())
+}
+fn mapped_parts(
+    v: &Value,
+    names: &std::collections::HashMap<String, String>,
+    signatures: &std::collections::HashMap<String, Value>,
+) -> Vec<Value> {
+    if let Some(text) = v.as_str() {
+        return vec![json!({"text":text})];
+    }
+    v.as_array().into_iter().flatten().filter_map(|block| {
+        match block["type"].as_str()? {
+            "text"=>Some(json!({"text":block["text"].as_str().unwrap_or("")})),
+            "thinking"=>{
+                if signature_metadata(block).is_some() { return None; }
+                let mut part=json!({"text":block["thinking"].as_str().unwrap_or(""),"thought":true});
+                if let Some(signature)=block.get("signature").and_then(Value::as_str) { part["thoughtSignature"]=json!(signature); }
+                Some(part)
+            },
+            "image"=>image_part(block),
+            "tool_use"=>{
+                let mut part=json!({"functionCall":{"name":block["name"],"args":block.get("input").cloned().unwrap_or_else(||json!({}))}});
+                if let Some(metadata)=block["id"].as_str().and_then(|id|signatures.get(id)) {
+                    part["thoughtSignature"]=metadata["signature"].clone();
+                    if !metadata["upstream_id"].is_null() { part["functionCall"]["id"]=metadata["upstream_id"].clone(); }
+                }
+                Some(part)
+            },
+            "tool_result"=>{
+                let id=block["tool_use_id"].as_str()?;
+                let name=names.get(id)?;
+                let mut part=json!({"functionResponse":{"name":name,"response":{"content":block.get("content").cloned().unwrap_or(Value::Null)}}});
+                if let Some(metadata)=signatures.get(id) && !metadata["upstream_id"].is_null() {part["functionResponse"]["id"]=metadata["upstream_id"].clone();}
+                Some(part)
+            },
+            _=>None,
+        }
+    }).collect()
+}
+fn image_part(v: &Value) -> Option<Value> {
+    let source = v.get("source")?;
+    match source["type"].as_str()? {
+        "base64" => Some(
+            json!({"inlineData":{"mimeType":source["media_type"].as_str().unwrap_or("application/octet-stream"),"data":source["data"].as_str().unwrap_or("")}}),
+        ),
+        "url" => Some(json!({"fileData":{"fileUri":source["url"].as_str().unwrap_or("")}})),
+        _ => None,
+    }
+}
+#[derive(Default)]
+struct Output {
+    text: String,
+    thinking: String,
+    input: u64,
+    output: u64,
+    tools: Vec<Value>,
+    citations: Vec<Value>,
+    max_tokens: bool,
+}
+fn extract_output(bytes: &[u8]) -> Output {
+    let mut out = Output::default();
+    let text = String::from_utf8_lossy(bytes);
+    let values: Vec<Value> = text
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("data:")
+                .map(str::trim)
+                .and_then(|x| serde_json::from_str(x).ok())
+        })
+        .collect();
+    let roots = if values.is_empty() {
+        serde_json::from_slice::<Value>(bytes)
+            .ok()
+            .into_iter()
+            .collect()
+    } else {
+        values
+    };
+    for value in roots {
+        let x = value.get("response").unwrap_or(&value);
+        if let Some(c) = x["candidates"].as_array().and_then(|a| a.first()) {
+            for p in c["content"]["parts"].as_array().into_iter().flatten() {
+                if let Some(t) = p["text"].as_str() {
+                    if p["thought"].as_bool().unwrap_or(false) {
+                        out.thinking.push_str(t);
+                    } else {
+                        out.text.push_str(t);
+                    }
+                }
+                if let Some(call) = p.get("functionCall") {
+                    let mut call = call.clone();
+                    call["thoughtSignature"] =
+                        p.get("thoughtSignature").cloned().unwrap_or(Value::Null);
+                    out.tools.push(call);
+                }
+            }
+        }
+        out.input = x["usageMetadata"]["promptTokenCount"]
+            .as_u64()
+            .unwrap_or(out.input);
+        out.output = x["usageMetadata"]["candidatesTokenCount"]
+            .as_u64()
+            .unwrap_or(out.output);
+        let grounding = x["groundingMetadata"].as_object().or_else(|| {
+            x["candidates"]
+                .as_array()
+                .and_then(|candidates| candidates.first())
+                .and_then(|candidate| candidate["groundingMetadata"].as_object())
+        });
+        if let Some(chunks) = grounding
+            .and_then(|value| value.get("groundingChunks"))
+            .and_then(Value::as_array)
+        {
+            for chunk in chunks {
+                let Some(web) = chunk.get("web") else {
+                    continue;
+                };
+                let Some(url) = web.get("uri").and_then(Value::as_str) else {
+                    continue;
+                };
+                if url.is_empty() || out.citations.iter().any(|item| item["url"] == url) {
+                    continue;
+                }
+                out.citations.push(json!({
+                    "type": "web_search_result_location",
+                    "url": url,
+                    "title": web.get("title").cloned().unwrap_or(Value::Null)
+                }));
+            }
+        }
+    }
+    out
+}
+fn anthropic_response(model: &str, o: &Output) -> Response {
+    let mut content = Vec::new();
+    if !o.thinking.is_empty() {
+        content.push(json!({"type":"thinking","thinking":o.thinking}));
+    }
+    if !o.text.is_empty() {
+        let mut text = json!({"type":"text","text":o.text});
+        if !o.citations.is_empty() {
+            text["citations"] = Value::Array(o.citations.clone());
+        }
+        content.push(text);
+    }
+    for call in &o.tools {
+        let id = format!("call_{}", uuid::Uuid::new_v4().simple());
+        if let Some(signature) = call_signature(
+            &id,
+            &json!({"functionCall":call,"thoughtSignature":call["thoughtSignature"]}),
+        ) {
+            content.push(json!({"type":"redacted_thinking","data":signature}));
+        }
+        content.push(json!({"type":"tool_use","id":id,"name":call["name"].as_str().unwrap_or("tool"),"input":call.get("args").cloned().unwrap_or_else(||json!({}))}));
+    }
+    Json(json!({"id":format!("msg_{}",uuid::Uuid::new_v4().simple()),"type":"message","role":"assistant","model":model,"content":content,"stop_reason":if o.max_tokens{"max_tokens"}else if o.tools.is_empty(){"end_turn"}else{"tool_use"},"usage":{"input_tokens":o.input,"output_tokens":o.output}})).into_response()
+}
+#[path = "stream.rs"]
+mod stream;
+use stream::stream_response;
+async fn fetch_project(c: &reqwest::Client, token: &str) -> anyhow::Result<Option<String>> {
+    let body = json!({"metadata":{"ideType":"ANTIGRAVITY"}});
+    for endpoint in [
+        "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+        "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist",
+    ] {
+        let response = c
+            .post(endpoint)
+            .bearer_auth(token)
+            .header("user-agent", "antigravity/1.0")
+            .header("content-type", "application/json")
+            .json(&body)
+            .send()
+            .await?;
+        if response.status().is_success() {
+            let value = response.json::<Value>().await?;
+            return Ok(value
+                .get("cloudaicompanionProject")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("projectId").and_then(Value::as_str))
+                .map(str::to_string));
+        }
+        if !matches!(response.status().as_u16(), 429 | 500..=599) {
+            break;
+        }
+    }
+    Ok(None)
+}
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn internal_endpoint(base: &str, action: &str) -> String {
+    format!("{}{}", base.trim_end_matches('/'), action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_request_preserves_tools_images_thinking_and_json_mode() {
+        let request: MessagesRequest = serde_json::from_value(json!({
+            "model": "antigravity:gemini-3-flash",
+            "max_tokens": 256,
+            "system": [{"type":"text","text":"Be concise"}],
+            "thinking": {"type":"enabled","budget_tokens":128},
+            "response_format": {"type":"json_object"},
+            "tools": [{"name":"lookup","description":"Find one item","input_schema":{"type":"object"}}],
+            "messages": [{"role":"user","content":[
+                {"type":"text","text":"hello"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AQI="}}
+            ]}]
+        })).unwrap();
+        let value = messages_to_gemini(&request);
+        assert_eq!(value["contents"][0]["parts"][0]["text"], "hello");
+        assert_eq!(value["contents"][0]["parts"][1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(value["tools"][0]["functionDeclarations"][0]["name"], "lookup");
+        assert_eq!(value["generationConfig"]["responseMimeType"], "application/json");
+        assert_eq!(value["generationConfig"]["thinkingConfig"]["thinkingBudget"], 128);
+        assert_eq!(value["systemInstruction"]["parts"][0]["text"], "Be concise");
+    }
+
+    #[test]
+    fn hosted_web_search_uses_google_grounding_without_function_tools() {
+        let request: MessagesRequest = serde_json::from_value(json!({
+            "model": "gemini-3-flash",
+            "tools": [{"type":"web_search_20250305","name":"web_search"}],
+            "tool_choice": {"type":"tool","name":"web_search"},
+            "messages": [{"role":"user","content":"find current news"}]
+        }))
+        .unwrap();
+        let value = messages_to_gemini(&request);
+        assert_eq!(value["tools"][0], json!({"googleSearch": {}}));
+        assert!(value.get("toolConfig").is_none());
+
+        let mixed_tools: MessagesRequest = serde_json::from_value(json!({
+            "model": "gemini-3-flash",
+            "tools": [
+                {"type":"web_search_20250305","name":"web_search"},
+                {"name":"lookup","description":"Find one item","input_schema":{"type":"object"}}
+            ],
+            "messages": [{"role":"user","content":"find current news"}]
+        }))
+        .unwrap();
+        let mixed_value = messages_to_gemini(&mixed_tools);
+        assert!(mixed_value["tools"][0].get("googleSearch").is_none());
+        assert_eq!(mixed_value["tools"][0]["functionDeclarations"][0]["name"], "lookup");
+
+        let function_choice: MessagesRequest = serde_json::from_value(json!({
+            "tools": [{"name":"lookup","input_schema":{"type":"object"}}],
+            "tool_choice": {"type":"tool","name":"lookup"},
+            "messages": [{"role":"user","content":"look up one item"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            messages_to_gemini(&function_choice)["toolConfig"]["functionCallingConfig"]["mode"],
+            "ANY"
+        );
+    }
+
+    #[tokio::test]
+    async fn buffered_response_preserves_function_signature_for_next_turn() {
+        let upstream = json!({"candidates":[{"content":{"parts":[{"functionCall":{"id":"up-buffered","name":"read_file","args":{"path":"file"}},"thoughtSignature":"opaque-buffered"}]},"finishReason":"STOP"}]});
+        let messages =
+            anthropic_response("gemini-fixture", &extract_output(upstream.to_string().as_bytes()));
+        let bytes = axum::body::to_bytes(messages.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let messages: Value = serde_json::from_slice(&bytes).unwrap();
+        let response = llm_access_managed_protocol::openai::messages_json_to_responses(
+            &messages,
+            "r",
+            "gemini-fixture",
+        );
+        let request = llm_access_managed_protocol::openai::responses_to_messages(
+            &json!({"input":response["output"]}),
+        )
+        .unwrap();
+        let replay = messages_to_gemini(&request);
+        assert_eq!(replay["contents"][0]["parts"][0]["thoughtSignature"], "opaque-buffered");
+        assert_eq!(replay["contents"][0]["parts"][0]["functionCall"]["id"], "up-buffered");
+    }
+
+    #[test]
+    fn responses_json_schema_reaches_gemini_generation_config() {
+        let request = llm_access_managed_protocol::openai::responses_to_messages(&json!({"input":"make JSON","text":{"format":{"type":"json_schema","name":"record","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}}})).unwrap();
+        let upstream = messages_to_gemini(&request);
+        assert_eq!(upstream["generationConfig"]["responseMimeType"], "application/json");
+        assert_eq!(upstream["generationConfig"]["responseSchema"]["required"], json!(["ok"]));
+    }
+
+    #[test]
+    fn orphan_tool_results_are_rejected() {
+        let request: MessagesRequest = serde_json::from_value(json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"missing","content":"result"}]}]})).unwrap();
+        assert!(validate_tool_results(&request).is_err());
+    }
+
+    #[test]
+    fn grounding_chunks_become_anthropic_web_citations() {
+        let bytes = br#"{"candidates":[{"content":{"parts":[{"text":"answer"}]},"groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://example.com","title":"Example"}}]}}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2}}"#;
+        let output = extract_output(bytes);
+        assert_eq!(output.citations, vec![json!({
+            "type":"web_search_result_location",
+            "url":"https://example.com",
+            "title":"Example"
+        })]);
+    }
+
+    #[test]
+    fn dynamic_gemini_ids_and_prefixed_models_are_accepted() {
+        assert_eq!(normalize_model("antigravity:models/gemini-3.2-pro"), "gemini-3.2-pro");
+        assert!(is_supported_model("gemini-3.2-pro"));
+        assert!(!is_supported_model("claude-sonnet"));
+    }
+
+    #[test]
+    fn cloud_code_stream_events_are_accumulated() {
+        let bytes = br#"data: {"response":{"candidates":[{"content":{"parts":[{"text":"a"}]}}]}}
+data: {"candidates":[{"content":{"parts":[{"text":"b","thought":true}]}}]}
+"#;
+        let output = extract_output(bytes);
+        assert_eq!(output.text, "a");
+        assert_eq!(output.thinking, "b");
+    }
+
+    #[test]
+    fn internal_endpoint_uses_code_assist_colon_rpc_shape() {
+        assert_eq!(
+            internal_endpoint("https://cloudcode-pa.googleapis.com/v1internal", ":generateContent"),
+            "https://cloudcode-pa.googleapis.com/v1internal:generateContent"
+        );
+        assert_eq!(
+            internal_endpoint(
+                "https://cloudcode-pa.googleapis.com/v1internal/",
+                ":streamGenerateContent?alt=sse"
+            ),
+            "https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
+        );
+    }
+}

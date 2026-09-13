@@ -11,7 +11,7 @@ use axum::{
     response::IntoResponse,
     routing::post,
 };
-use llm_access_core::store::CursorUpstream;
+use llm_access_core::store::ManagedAccountProvider;
 use prost::Message;
 use serde_json::{Value, json};
 
@@ -36,12 +36,12 @@ async fn renew(Json(body): Json<Value>) -> Json<Value> {
 
 struct Pool;
 #[async_trait]
-impl CursorAccountPool for Pool {
-    fn candidates(&self, upstream: CursorUpstream) -> Vec<CursorCredential> {
-        if upstream != CursorUpstream::GrokBot {
+impl ManagedAccountPool for Pool {
+    fn candidates(&self, upstream: ManagedAccountProvider) -> Vec<ManagedCredential> {
+        if upstream != ManagedAccountProvider::GrokBot {
             return Vec::new();
         }
-        vec![CursorCredential {
+        vec![ManagedCredential {
             upstream,
             account_name: "bot-fixture".into(),
             access_token: token("oauth"),
@@ -58,20 +58,23 @@ impl CursorAccountPool for Pool {
     fn model_catalog(&self, _: &str) -> Option<Arc<[String]>> {
         Some(vec!["unrelated-agent-model".into()].into())
     }
-    fn try_acquire(&self, _: &str) -> Result<Arc<dyn CursorRequestLease>, CursorAccountPoolError> {
+    fn try_acquire(
+        &self,
+        _: &str,
+    ) -> Result<Arc<dyn ManagedRequestLease>, ManagedAccountPoolError> {
         Ok(Arc::new(()))
     }
     async fn refresh(
         &self,
         _: &str,
         _: &str,
-    ) -> Result<Option<CursorCredential>, CursorAccountPoolError> {
+    ) -> Result<Option<ManagedCredential>, ManagedAccountPoolError> {
         panic!("unexpected refresh")
     }
 }
 
-fn managed() -> ManagedCursorContext {
-    ManagedCursorContext::new(
+fn managed() -> ManagedRequestContext {
+    ManagedRequestContext::new(
         ManagedRouteMetadata {
             key_id: "key-fixture".into(),
             key_name: "fixture".into(),
@@ -297,7 +300,7 @@ async fn both_protocols_stream_and_buffer_with_real_usage_and_generic_models() {
             let rendered = String::from_utf8_lossy(&bytes);
             assert!(rendered.contains("Hello"), "{rendered}");
             assert_eq!(completed.provider.as_deref(), Some("grok_bot"));
-            let usage = completed.cursor_usage.expect("usage provenance");
+            let usage = completed.usage_provenance.expect("usage provenance");
             assert_eq!(usage.input_tokens, Some(100));
             assert_eq!(usage.uncached_input(), Some(15));
             assert_eq!(usage.cache_read_tokens, Some(80));
@@ -367,7 +370,7 @@ async fn hosted_search_uses_same_account_then_continues_with_summed_usage() {
                 .tool_call_id,
             "call-raw\nprovider-id"
         );
-        assert_eq!(completed.cursor_usage.expect("usage").input_tokens, Some(200));
+        assert_eq!(completed.usage_provenance.expect("usage").input_tokens, Some(200));
     }
 }
 
@@ -377,11 +380,11 @@ async fn missing_usage_and_truncated_stream_are_never_reported_as_zero_success()
     let (_, completed, _) =
         exercise("/v1/messages", body.clone(), vec![vec![text_frame("partial")]], false).await;
     assert_eq!(completed.status, crate::monitor::RequestStatus::Failed);
-    assert_eq!(completed.cursor_usage.expect("usage").input_tokens, None);
+    assert_eq!(completed.usage_provenance.expect("usage").input_tokens, None);
     let (bytes, completed, _) =
         exercise("/v1/messages", body, vec![vec![text_frame("finished")]], true).await;
     assert!(bytes.is_ok());
-    assert!(!completed.cursor_usage.expect("usage").complete());
+    assert!(!completed.usage_provenance.expect("usage").complete());
 }
 
 #[test]
@@ -528,8 +531,9 @@ fn routing_pins_bot_and_accepts_future_models_without_agent_catalog_entitlement(
     );
     assert_eq!(
         managed
+            .with_registry(Arc::new(registry))
             .with_model("future-model", None)
-            .candidates(CursorUpstream::GrokBot)
+            .candidates(ManagedAccountProvider::GrokBot)
             .len(),
         1
     );
@@ -560,7 +564,7 @@ async fn rate_limit_preserves_status_and_retry_after_without_cross_transport_fal
         session_id: None,
         provider: "grok_bot".into(),
         monitor: None,
-        managed_cursor: Some(managed()),
+        managed_context: Some(managed()),
         claude_code: Default::default(),
         hold_http_until_live_open: false,
     };
@@ -612,7 +616,7 @@ async fn hosted_fetch_continuation_retains_each_reasoning_signature_and_unknown_
     assert_eq!(reasoning[0]["encrypted_content"], "sig1");
     assert_eq!(reasoning[1]["encrypted_content"], "sig2");
     assert!(
-        completed.cursor_usage.unwrap().input_tokens.is_none(),
+        completed.usage_provenance.unwrap().input_tokens.is_none(),
         "missing second-turn usage must remain unknown"
     );
     let replay = request::from_responses(&json!({"input":response["output"]}), "future").unwrap();
@@ -632,8 +636,8 @@ async fn hosted_fetch_continuation_retains_each_reasoning_signature_and_unknown_
 async fn expired_unrefreshable_bot_credentials_fail_as_auth_before_inference() {
     struct Expired;
     #[async_trait]
-    impl CursorAccountPool for Expired {
-        fn candidates(&self, upstream: CursorUpstream) -> Vec<CursorCredential> {
+    impl ManagedAccountPool for Expired {
+        fn candidates(&self, upstream: ManagedAccountProvider) -> Vec<ManagedCredential> {
             Pool.candidates(upstream)
                 .into_iter()
                 .map(|mut c| {
@@ -648,19 +652,19 @@ async fn expired_unrefreshable_bot_credentials_fail_as_auth_before_inference() {
         fn try_acquire(
             &self,
             _: &str,
-        ) -> Result<Arc<dyn CursorRequestLease>, CursorAccountPoolError> {
+        ) -> Result<Arc<dyn ManagedRequestLease>, ManagedAccountPoolError> {
             Ok(Arc::new(()))
         }
         async fn refresh(
             &self,
             _: &str,
             _: &str,
-        ) -> Result<Option<CursorCredential>, CursorAccountPoolError> {
+        ) -> Result<Option<ManagedCredential>, ManagedAccountPoolError> {
             Ok(None)
         }
     }
     let metadata = managed();
-    let managed = ManagedCursorContext::new(
+    let managed = ManagedRequestContext::new(
         metadata.route.clone(),
         ManagedRequestMetadata::default(),
         Arc::new(Expired),
@@ -673,7 +677,7 @@ async fn expired_unrefreshable_bot_credentials_fail_as_auth_before_inference() {
         session_id: None,
         provider: "grok_bot".into(),
         monitor: None,
-        managed_cursor: Some(managed),
+        managed_context: Some(managed),
         claude_code: Default::default(),
         hold_http_until_live_open: false,
     };

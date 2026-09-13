@@ -13,7 +13,9 @@ anyhow = { workspace = true }
 better_mimalloc_rs = { workspace = true }
 clap = { workspace = true }
 llm-access = { path = "../llm-access", default-features = false }
-llm-access-cursor = { path = "../llm-access-cursor" }
-llm-access-oauth = { path = "../llm-access-oauth" }
+llm-access-antigravity-protocol = { path = "../llm-access-antigravity-protocol" }
+llm-access-core = { path = "../llm-access-core" }
+axum = { workspace = true }
+tracing = { workspace = true }
 llm-access-support = { path = "../llm-access-support" }
 tokio = { workspace = true }
