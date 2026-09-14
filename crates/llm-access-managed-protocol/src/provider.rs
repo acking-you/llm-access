@@ -269,6 +269,7 @@ pub struct ManagedRequestContext {
     selection: Arc<Mutex<ManagedSelectionState>>,
     model_filter: Option<(String, Option<String>)>,
     require_advertised_model: bool,
+    excluded_accounts: BTreeSet<String>,
     registry: Option<Arc<dyn crate::registry::ProviderRegistry>>,
 }
 
@@ -297,6 +298,7 @@ impl ManagedRequestContext {
             selection: Arc::new(Mutex::new(ManagedSelectionState::default())),
             model_filter: None,
             require_advertised_model: false,
+            excluded_accounts: BTreeSet::new(),
             registry: None,
         }
     }
@@ -306,11 +308,68 @@ impl ManagedRequestContext {
         self.pool
             .candidates(upstream)
             .into_iter()
+            .filter(|candidate| !self.excluded_accounts.contains(&candidate.account_name))
             .filter(|candidate| match self.model_available(candidate) {
                 Some(available) => available,
                 None => !self.require_advertised_model,
             })
             .collect()
+    }
+
+    /// Trusted moderation fallback exhausts the authorized model pool; ordinary
+    /// requests retain their provider's configured account-swap budget.
+    pub fn account_failover_limit(&self, upstream: ManagedAccountProvider, ordinary: u32) -> u32 {
+        if self.request_metadata.moderation_fallback.is_some() {
+            self.candidates(upstream)
+                .len()
+                .saturating_sub(1)
+                .min(u32::MAX as usize) as u32
+        } else {
+            ordinary
+        }
+    }
+
+    /// Retry the same provider on an unused account after its own retry loop
+    /// has returned an explicit failure, including an SSE prelude rejection.
+    pub(crate) fn next_account(&self) -> Option<Self> {
+        self.request_metadata.moderation_fallback.as_ref()?;
+        let current = self.current_selection()?;
+        let attempted = self.attempted_accounts();
+        if !self
+            .candidates(current.credential.upstream)
+            .iter()
+            .any(|candidate| !attempted.contains(&candidate.account_name))
+        {
+            return None;
+        }
+        let mut next = self.clone();
+        next.excluded_accounts = attempted.clone();
+        self.selection
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .current = None;
+        next.selection = Arc::new(Mutex::new(ManagedSelectionState {
+            attempted_accounts: attempted,
+            ..ManagedSelectionState::default()
+        }));
+        Some(next)
+    }
+
+    fn acquire_candidate(
+        &self,
+        candidate: &ManagedCredential,
+    ) -> Result<Arc<dyn ManagedRequestLease>, ManagedAccountPoolError> {
+        let result = self.pool.try_acquire(&candidate.account_name);
+        // An admission rejection is also a completed pool attempt. Never loop
+        // back indefinitely over accounts blocked by RPM or concurrency policy.
+        if result.is_err() && self.request_metadata.moderation_fallback.is_some() {
+            self.selection
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .attempted_accounts
+                .insert(candidate.account_name.clone());
+        }
+        result
     }
 
     /// Attach the data plane's model policy to this request.
@@ -370,7 +429,7 @@ impl ManagedRequestContext {
         if let Some(current) = self.current_selection() {
             return Ok(current);
         }
-        let lease = self.pool.try_acquire(&candidate.account_name)?;
+        let lease = self.acquire_candidate(&candidate)?;
         let selection = ManagedAccountSelection {
             credential: candidate,
             lease,
@@ -406,7 +465,7 @@ impl ManagedRequestContext {
                 return Ok(None);
             }
         }
-        let lease = self.pool.try_acquire(&candidate.account_name)?;
+        let lease = self.acquire_candidate(&candidate)?;
         let selection = ManagedAccountSelection {
             credential: candidate,
             lease,

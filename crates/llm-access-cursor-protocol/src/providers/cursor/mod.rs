@@ -1893,7 +1893,9 @@ fn account_failover_replacement_token(
         let state = state.lock().unwrap_or_else(|poison| poison.into_inner());
         (state.managed_context.clone()?, state.swaps, state.attempted_accounts.clone())
     };
-    if swaps >= MAX_ACCOUNT_FAILOVER_SWAPS {
+    let max_swaps =
+        managed.account_failover_limit(ManagedAccountProvider::Cursor, MAX_ACCOUNT_FAILOVER_SWAPS);
+    if swaps >= max_swaps {
         return None;
     }
     for candidate in account_failover_candidates(
@@ -1903,7 +1905,7 @@ fn account_failover_replacement_token(
         client_type,
         &attempted,
     ) {
-        let selection = match managed.select_failover(candidate, MAX_ACCOUNT_FAILOVER_SWAPS) {
+        let selection = match managed.select_failover(candidate, max_swaps) {
             Ok(Some(selection)) => selection,
             Ok(None) | Err(_) => continue,
         };

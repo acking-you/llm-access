@@ -49,12 +49,11 @@ use super::{
 
 const MAX_FALLBACK_RESPONSE_BYTES: usize = super::MAX_PROVIDER_PROXY_BODY_BYTES;
 const MAX_FALLBACK_USAGE_DETAIL_BYTES: usize = 8 * 1024 * 1024;
-const FALLBACK_HEADERS_TIMEOUT: Duration = Duration::from_secs(30);
 const FALLBACK_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 static FALLBACK_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
     reqwest::Client::builder()
-        .read_timeout(FALLBACK_BODY_IDLE_TIMEOUT)
+        .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .pool_idle_timeout(std::time::Duration::from_secs(600))
         .pool_max_idle_per_host(4)
@@ -254,41 +253,24 @@ async fn dispatch_fallback_attempt(
         request = request.header("anthropic-version", "2023-06-01");
     }
 
-    let response = match tokio::time::timeout(
-        FALLBACK_HEADERS_TIMEOUT,
-        send_upstream_request(&FALLBACK_CLIENT, request, &mut input.usage_meta, None),
-    )
-    .await
-    {
-        Ok(Ok(response)) => response,
-        Ok(Err(error)) => {
-            let message = format!("moderation fallback transport failed: {error}");
-            return fallback_preflight_failure(
-                &mut input,
-                protocol_family,
-                StatusCode::BAD_GATEWAY,
-                &message,
-                "moderation_fallback_transport",
-                &trace,
-            )
-            .await;
-        },
-        Err(_) => {
-            let message = format!(
-                "moderation fallback response headers timed out after {}ms",
-                FALLBACK_HEADERS_TIMEOUT.as_millis()
-            );
-            return fallback_preflight_failure(
-                &mut input,
-                protocol_family,
-                StatusCode::GATEWAY_TIMEOUT,
-                &message,
-                "moderation_fallback_headers_timeout",
-                &trace,
-            )
-            .await;
-        },
-    };
+    // The channel owns its retry and account-pool budget. A shorter outer
+    // headers deadline would cancel that work and advance to another model.
+    let response =
+        match send_upstream_request(&FALLBACK_CLIENT, request, &mut input.usage_meta, None).await {
+            Ok(response) => response,
+            Err(error) => {
+                let message = format!("moderation fallback transport failed: {error}");
+                return fallback_preflight_failure(
+                    &mut input,
+                    protocol_family,
+                    StatusCode::BAD_GATEWAY,
+                    &message,
+                    "moderation_fallback_transport",
+                    &trace,
+                )
+                .await;
+            },
+        };
     input.usage_meta.mark_upstream_headers();
 
     let mut status = response.status();
@@ -475,7 +457,7 @@ fn passthrough_streaming_response(
     mut guard: ModerationFallbackStreamGuard,
 ) -> Response {
     let status = guard.status;
-    let mut upstream_stream = response.bytes_stream();
+    let mut upstream_stream = fallback_body_stream(response);
     let body = stream! {
         let mut observer = FallbackSseObserver::new(protocol_family);
         while let Some(chunk) = upstream_stream.next().await {
@@ -528,7 +510,7 @@ fn chat_streaming_response(
     mut guard: ModerationFallbackStreamGuard,
 ) -> Response {
     let status = guard.status;
-    let mut upstream_events = response.bytes_stream().eventsource();
+    let mut upstream_events = fallback_body_stream(response).eventsource();
     let body = stream! {
         let mut observer = FallbackSseObserver::new(ProtocolFamily::OpenAi);
         let mut chat_metadata = ChatStreamMetadata::default();
@@ -941,6 +923,25 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"))
+}
+
+fn fallback_body_stream(
+    response: reqwest::Response,
+) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, io::Error>> + Send>> {
+    Box::pin(stream! {
+        let mut chunks = response.bytes_stream();
+        loop {
+            match tokio::time::timeout(FALLBACK_BODY_IDLE_TIMEOUT, chunks.next()).await {
+                Ok(Some(Ok(bytes))) => yield Ok(bytes),
+                Ok(Some(Err(error))) => { yield Err(io::Error::other(error)); return; },
+                Ok(None) => return,
+                Err(_) => {
+                    yield Err(io::Error::new(io::ErrorKind::TimedOut, "moderation fallback response body timed out"));
+                    return;
+                },
+            }
+        }
+    })
 }
 
 async fn read_limited_body(response: reqwest::Response) -> Result<Bytes, String> {

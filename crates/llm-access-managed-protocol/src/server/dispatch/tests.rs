@@ -293,6 +293,11 @@ async fn heartbeats_never_split_sse_strings_or_escapes_after_commit() {
             let (managed, _) = both();
             let (monitor, _) = MonitorHandle::with_completion_channel();
             let state = Dispatch {
+                active: Stub::provider(
+                    "grok",
+                    Response::new(Body::empty()),
+                    &Arc::new(Mutex::new(Vec::new())),
+                ),
                 error_policy: Default::default(),
                 recovery_target: None,
                 fallback: None,
@@ -832,4 +837,270 @@ impl crate::registry::ProviderRegistry for TestRegistry {
             .find(|(name, _)| name.as_str() != current)
             .map(|(_, provider)| provider.clone())
     }
+}
+
+struct ExhaustionPool {
+    inner: Pool,
+    accounts: usize,
+}
+
+#[async_trait]
+impl ManagedAccountPool for ExhaustionPool {
+    fn candidates(&self, upstream: ManagedAccountProvider) -> Vec<ManagedCredential> {
+        let template = self.inner.candidates(upstream).remove(0);
+        (0..self.accounts)
+            .map(|index| {
+                let mut candidate = template.clone();
+                candidate.account_name = format!("{}-{index}", template.account_name);
+                candidate
+            })
+            .collect()
+    }
+    fn model_catalog(&self, _: &str) -> Option<Arc<[String]>> {
+        Some(Arc::from(["grok-4.6".to_string()]))
+    }
+    fn try_acquire(
+        &self,
+        name: &str,
+    ) -> Result<Arc<dyn ManagedRequestLease>, ManagedAccountPoolError> {
+        self.inner.try_acquire(name)
+    }
+    async fn refresh(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<ManagedCredential>, ManagedAccountPoolError> {
+        Ok(None)
+    }
+}
+
+fn exhaustion_context() -> (ManagedRequestContext, Arc<AtomicUsize>) {
+    let (template, _) = both();
+    let leases = Arc::new(AtomicUsize::new(0));
+    let pool = ExhaustionPool {
+        inner: Pool {
+            catalogs: HashMap::new(),
+            active_leases: leases.clone(),
+        },
+        accounts: 4,
+    };
+    (
+        ManagedRequestContext::new(
+            template.route,
+            template.request_metadata,
+            Arc::new(pool),
+            Arc::new(()),
+        )
+        .with_model("grok-4.6", None),
+        leases,
+    )
+}
+
+struct ExhaustionProvider {
+    name: &'static str,
+    upstream: ManagedAccountProvider,
+    calls: Arc<Mutex<Vec<String>>>,
+    replies: Mutex<std::collections::VecDeque<Response>>,
+}
+impl ExhaustionProvider {
+    fn response(&self, ctx: RequestContext) -> Response {
+        let managed = ctx.managed_context.as_ref().expect("managed context");
+        let candidate = managed
+            .candidates(self.upstream)
+            .into_iter()
+            .next()
+            .expect("unused account");
+        let selected = managed
+            .select_initial(candidate)
+            .expect("acquire next account");
+        self.calls
+            .lock()
+            .expect("calls")
+            .push(selected.credential.account_name.clone());
+        ctx.monitor
+            .as_ref()
+            .expect("monitor")
+            .account_selected(&ctx.req_id, &selected.credential.account_name);
+        self.replies
+            .lock()
+            .expect("replies")
+            .pop_front()
+            .expect("bounded attempts")
+    }
+}
+#[async_trait]
+impl Provider for ExhaustionProvider {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn supported_models(&self) -> Vec<String> {
+        vec!["grok-4.6".into()]
+    }
+    async fn handle_messages(&self, _: MessagesRequest, ctx: RequestContext) -> Response {
+        self.response(ctx)
+    }
+    async fn handle_responses(
+        &self,
+        _: Value,
+        _: String,
+        ctx: RequestContext,
+        _: HeaderMap,
+    ) -> Response {
+        self.response(ctx)
+    }
+    async fn handle_count_tokens(&self, _: MessagesRequest, _: RequestContext) -> Response {
+        unreachable!()
+    }
+}
+
+fn prelude_rejection(responses: bool, late: bool) -> Response {
+    let mut frames = if responses {
+        event(json!({"type":"response.created","response":{"id":"discarded-account","output":[]}}))
+            .to_vec()
+    } else {
+        event(json!({"type":"message_start","message":{"id":"discarded-account","content":[]}}))
+            .to_vec()
+    };
+    if late {
+        frames.extend(event(if responses {
+            json!({"type":"response.output_text.delta","delta":"committed"})
+        } else {
+            json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"committed"}})
+        }));
+    }
+    frames.extend(event(json!({"type":"error","error":{"type":"rate_limit_error","message":"account quota exhausted"}})));
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from(frames))
+        .expect("SSE response")
+}
+
+#[tokio::test]
+async fn trusted_fallback_exhausts_every_account_before_switching_transport() {
+    for responses in [false, true] {
+        for streaming in [false, true] {
+            let (managed, leases) = exhaustion_context();
+            assert_eq!(managed.account_failover_limit(ManagedAccountProvider::Cursor, 2), 3);
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            // Mix prelude and HTTP failures so one streaming request crosses
+            // several accounts without leaking failed response IDs.
+            let replies = (0..4)
+                .map(|i| {
+                    if streaming && i % 2 == 0 {
+                        prelude_rejection(responses, false)
+                    } else {
+                        json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "quota")
+                    }
+                })
+                .collect();
+            let first = Arc::new(ExhaustionProvider {
+                name: "cursor",
+                upstream: ManagedAccountProvider::Cursor,
+                calls: calls.clone(),
+                replies: Mutex::new(replies),
+            });
+            let success = if streaming {
+                let bytes = event(if responses {
+                    json!({"type":"response.output_text.delta","delta":"pool-success"})
+                } else {
+                    json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"pool-success"}})
+                });
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from(bytes))
+                    .expect("success")
+            } else {
+                Response::new(Body::from("pool-success"))
+            };
+            let second = Arc::new(ExhaustionProvider {
+                name: "grok",
+                upstream: ManagedAccountProvider::Grok,
+                calls: calls.clone(),
+                replies: Mutex::new([success].into()),
+            });
+            let (monitor, _) = MonitorHandle::with_completion_channel();
+            let reply = dispatch(
+                first,
+                Some(second),
+                "grok-4.6".into(),
+                context(managed, "cursor", monitor),
+                request(responses),
+            )
+            .await;
+            assert_eq!(reply.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
+                .await
+                .expect("response body");
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("pool-success"), "{text}");
+            assert!(!text.contains("discarded-account"), "{text}");
+            assert_eq!(*calls.lock().expect("calls"), vec![
+                "cursor-a-0",
+                "cursor-a-1",
+                "cursor-a-2",
+                "cursor-a-3",
+                "grok-a-0"
+            ]);
+            assert_eq!(leases.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn single_transport_fallback_exhaustion_and_post_output_boundary() {
+    for responses in [false, true] {
+        for late in [false, true] {
+            let (managed, leases) = exhaustion_context();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let replies = (0..4).map(|_| prelude_rejection(responses, late)).collect();
+            let provider = Arc::new(ExhaustionProvider {
+                name: "antigravity",
+                upstream: ManagedAccountProvider::Antigravity,
+                calls: calls.clone(),
+                replies: Mutex::new(replies),
+            });
+            let (monitor, _) = MonitorHandle::with_completion_channel();
+            let reply = dispatch(
+                provider,
+                None,
+                "grok-4.6".into(),
+                context(managed, "antigravity", monitor),
+                request(responses),
+            )
+            .await;
+            let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
+                .await
+                .expect("response body");
+            assert!(String::from_utf8_lossy(&body).contains("account quota exhausted"));
+            assert_eq!(calls.lock().expect("calls").len(), if late { 1 } else { 4 });
+            assert_eq!(leases.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordinary_requests_keep_their_original_account_budget() {
+    let (mut managed, _) = exhaustion_context();
+    managed.request_metadata.moderation_fallback = None;
+    assert_eq!(managed.account_failover_limit(ManagedAccountProvider::Antigravity, 2), 2);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(ExhaustionProvider {
+        name: "antigravity",
+        upstream: ManagedAccountProvider::Antigravity,
+        calls: calls.clone(),
+        replies: Mutex::new(
+            [json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "quota")].into(),
+        ),
+    });
+    let (monitor, _) = MonitorHandle::with_completion_channel();
+    let reply = dispatch(
+        provider,
+        None,
+        "grok-4.6".into(),
+        context(managed, "antigravity", monitor),
+        request(true),
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(calls.lock().expect("calls").len(), 1);
 }

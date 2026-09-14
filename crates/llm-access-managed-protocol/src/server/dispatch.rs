@@ -123,6 +123,7 @@ impl ProviderRequest {
 }
 
 struct Dispatch {
+    active: Arc<dyn Provider>,
     error_policy: crate::error_policy::ErrorPolicy,
     fallback: Option<Arc<dyn Provider>>,
     model: String,
@@ -160,14 +161,27 @@ impl Dispatch {
         if !retryable(self.error_policy.classify(status, message), message) {
             return None;
         }
-        let fallback = self.fallback.take()?;
         let managed = self.context.managed_context.as_ref()?;
+        if let Some(next) = managed.next_account() {
+            self.context.managed_context = Some(next);
+            if let Some(monitor) = &self.context.monitor {
+                monitor.transport_failover(
+                    &self.context.req_id,
+                    self.active.name(),
+                    status,
+                    message,
+                );
+            }
+            return Some(Arc::clone(&self.active));
+        }
+        let fallback = self.fallback.take()?;
         self.context.managed_context = Some(managed.next_transport());
         if let Some(monitor) = &self.context.monitor {
             monitor.transport_failover(&self.context.req_id, fallback.name(), status, message);
         }
         self.context.provider = fallback.name().to_string();
         self.error_policy = fallback.error_policy();
+        self.active = Arc::clone(&fallback);
         Some(fallback)
     }
 
@@ -234,13 +248,18 @@ async fn dispatch_inner(
     recovery_target: Option<RecoveryTarget>,
 ) -> Response {
     // Preserve ordinary single-transport timing, errors and streaming.
-    if fallback.is_none() || !request.portable() {
+    let exhaust_accounts = context
+        .managed_context
+        .as_ref()
+        .is_some_and(|managed| managed.request_metadata.moderation_fallback.is_some());
+    if (fallback.is_none() && !exhaust_accounts) || !request.portable() {
         return request.call(provider.as_ref(), &model, context).await;
     }
     if let Some(monitor) = &context.monitor {
         monitor.defer_transport_failure(&context.req_id);
     }
     let mut state = Dispatch {
+        active: Arc::clone(&provider),
         error_policy: provider.error_policy(),
         fallback,
         model,
@@ -249,13 +268,13 @@ async fn dispatch_inner(
         recovery_target,
     };
     let mut response = state.call(provider).await;
-    if !response.status().is_success() {
+    while !response.status().is_success() {
         let (rebuilt, status, message) = inspect_error(response).await;
-        response = if let Some(next) = state.switch(status, &message) {
-            state.call(next).await
-        } else {
-            rebuilt
+        let Some(next) = state.switch(status, &message) else {
+            response = rebuilt;
+            break;
         };
+        response = state.call(next).await;
     }
     if !is_sse(&response) || !response.status().is_success() {
         state.commit();
@@ -525,34 +544,47 @@ async fn pump(
             Err(_) => committed = true,
         }
         if let Some((status, message)) = failure {
-            if !committed && let Some(next) = state.switch(status, &message) {
+            if !committed && let Some(mut next) = state.switch(status, &message) {
                 // Drop the failed stream before acquiring any replacement account.
                 drop(body);
                 prelude.clear();
                 decoder = SseDecoder::new(MAX_PRELUDE_BYTES);
-                let call = state.call(next);
-                tokio::pin!(call);
-                let response = loop {
-                    tokio::select! {
-                        response = &mut call => break response,
-                        _ = heartbeat.tick() => {
-                            if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() { return; }
-                        },
+                loop {
+                    let response = {
+                        let call = state.call(next);
+                        tokio::pin!(call);
+                        loop {
+                            tokio::select! {
+                                response = &mut call => break response,
+                                _ = heartbeat.tick() => {
+                                    if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() { return; }
+                                },
+                            }
+                        }
+                    };
+                    if response.status().is_success() && is_sse(&response) {
+                        body = response.into_body();
+                        break;
                     }
-                };
-                if response.status().is_success() && is_sse(&response) {
-                    body = response.into_body();
-                    continue;
+                    let (_, status, message) = inspect_error(response).await;
+                    if let Some(retry) = state.switch(status, &message) {
+                        next = retry;
+                        continue;
+                    }
+                    if let Some(monitor) = &state.context.monitor {
+                        monitor.provider_attempt_failed(
+                            &state.context.req_id,
+                            Some(status),
+                            &message,
+                        );
+                    }
+                    state.commit();
+                    let _ = tx
+                        .send(Ok(state.request.error_event(status, &message)))
+                        .await;
+                    return;
                 }
-                let (_, status, message) = inspect_error(response).await;
-                if let Some(monitor) = &state.context.monitor {
-                    monitor.provider_attempt_failed(&state.context.req_id, Some(status), &message);
-                }
-                state.commit();
-                let _ = tx
-                    .send(Ok(state.request.error_event(status, &message)))
-                    .await;
-                return;
+                continue;
             }
             if let Some(monitor) = &state.context.monitor {
                 monitor.provider_attempt_failed(&state.context.req_id, Some(status), message);

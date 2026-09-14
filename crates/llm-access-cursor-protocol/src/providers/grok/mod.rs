@@ -69,13 +69,17 @@ impl GrokProvider {
                 GROK_ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
             candidates.rotate_left(offset);
         }
-        candidates.truncate(MAX_GROK_ACCOUNT_ATTEMPTS);
+        let max_swaps = managed.account_failover_limit(
+            ManagedAccountProvider::Grok,
+            (MAX_GROK_ACCOUNT_ATTEMPTS - 1) as u32,
+        );
+        candidates.truncate(max_swaps as usize + 1);
 
         let mut selected_any = false;
         let mut last_error = None;
         for candidate in candidates {
             let selection = if selected_any {
-                match managed.select_failover(candidate, (MAX_GROK_ACCOUNT_ATTEMPTS - 1) as u32) {
+                match managed.select_failover(candidate, max_swaps) {
                     Ok(Some(selection)) => selection,
                     Ok(None) => continue,
                     Err(error) => {

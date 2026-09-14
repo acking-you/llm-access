@@ -925,6 +925,7 @@ impl MonitorHandle {
                 "transport": request.provider, "account_name": request.account_name,
                 "model": request.mapped_model.as_ref().or(request.model.as_ref()),
                 "status_code": status, "error": error, "next_transport": next,
+                "retry_scope": if request.provider.as_deref() == Some(next) { "account" } else { "transport" },
                 "input_tokens": request.input_tokens, "output_tokens": request.output_tokens,
                 "cache_read_tokens": request.cache_read_tokens,
                 "cache_write_tokens": request.cache_write_tokens,

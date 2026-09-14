@@ -78,21 +78,24 @@ impl AntigravityProvider {
             let n = ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
             candidates.rotate_left(n);
         }
-        candidates.truncate(if allow_failover { MAX_ACCOUNT_ATTEMPTS } else { 1 });
+        let max_swaps = managed.account_failover_limit(
+            ManagedAccountProvider::Antigravity,
+            (MAX_ACCOUNT_ATTEMPTS - 1) as u32,
+        );
+        candidates.truncate(if allow_failover { max_swaps as usize + 1 } else { 1 });
         let mut last = None;
-        for (index, candidate) in candidates.into_iter().enumerate() {
-            let selection = if index == 0 {
+        let mut selected_any = false;
+        for candidate in candidates {
+            let selection = if !selected_any {
                 managed.select_initial(candidate)
             } else {
-                managed
-                    .select_failover(candidate, (MAX_ACCOUNT_ATTEMPTS - 1) as u32)
-                    .and_then(|x| {
-                        x.ok_or(llm_access_managed_protocol::provider::ManagedAccountPoolError {
-                            status: 503,
-                            message: "No Antigravity account available".into(),
-                            retry_after_secs: None,
-                        })
+                managed.select_failover(candidate, max_swaps).and_then(|x| {
+                    x.ok_or(llm_access_managed_protocol::provider::ManagedAccountPoolError {
+                        status: 503,
+                        message: "No Antigravity account available".into(),
+                        retry_after_secs: None,
                     })
+                })
             };
             let selection = match selection {
                 Ok(x) => x,
@@ -104,6 +107,7 @@ impl AntigravityProvider {
                     continue;
                 },
             };
+            selected_any = true;
             if let Some(m) = ctx.monitor.as_ref() {
                 m.account_selected(&ctx.req_id, &selection.credential.account_name);
             }

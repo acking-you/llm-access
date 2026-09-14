@@ -263,6 +263,7 @@ mod tests {
         EarlyError,
         LateError,
         EmptyStream,
+        DelayedSuccess,
     }
 
     #[derive(Clone)]
@@ -289,6 +290,9 @@ mod tests {
             .expect("lock recorded fallback attempts")
             .push((headers, body));
         let reply = &state.replies[index];
+        if matches!(reply, Reply::DelayedSuccess) {
+            tokio::time::sleep(Duration::from_secs(31)).await;
+        }
         if let Reply::Http(status) = reply {
             return Response::builder().status(*status).header("content-type", "application/json")
                 .header("retry-after", "19")
@@ -691,5 +695,15 @@ mod tests {
             assert!(body.contains("event: error"));
             assert!(body.contains("ended before output"));
         }
+    }
+    #[tokio::test]
+    async fn channel_retries_can_finish_after_the_previous_outer_headers_deadline() {
+        let (status, _, body, seen, events) =
+            exercise(vec![Reply::DelayedSuccess, Reply::Success, Reply::Success], true, false)
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("grok-4.6"));
+        assert_eq!(seen.len(), 1, "must not advance while the channel is still retrying");
+        assert_eq!(events.len(), 1);
     }
 }
