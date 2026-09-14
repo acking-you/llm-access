@@ -171,7 +171,13 @@ pub(super) async fn inspect(
             } else {
                 metadata["subject"] = json!(snapshot.user_id);
             }
-            metadata["plan"] = json!(snapshot.snapshot.identity.subscription_tier);
+            // Show the customer-facing plan name, not Grok's internal enum.
+            metadata["plan"] = json!(snapshot
+                .snapshot
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.name.clone())
+                .or_else(|| snapshot.snapshot.identity.subscription_tier.clone()));
             metadata["quota"] = serde_json::to_value(snapshot.snapshot)?;
         },
         OAuthProvider::Antigravity => {

@@ -58,6 +58,7 @@ use super::{
     },
     codex_dispatch::{codex_status_for_error_class, maybe_record_codex_upstream_policy_ban},
     codex_environment::apply_route_default_environment,
+    codex_fast_policy::apply_route_fast_policy,
     codex_sse::{missing_codex_usage, record_codex_usage},
     codex_upstream_error::classify_codex_sse_event_failure,
     entry::{auth_error_response, authenticate_request},
@@ -869,6 +870,21 @@ async fn relay_websocket(
                             .await;
                         return;
                     }
+                    // Websocket frames carry service_tier just like HTTP bodies, so the
+                    // same key/account fast gate and 2x billing must apply here.
+                    prepared = match apply_route_fast_policy(&prepared, &route, &mut meta) {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            tracing::error!(error = ?error, "failed to apply Codex websocket fast policy");
+                            let _ = downstream
+                                .send(local_error_message(
+                                    "failed to apply Codex fast-tier policy",
+                                    "gateway_error",
+                                ))
+                                .await;
+                            continue;
+                        },
+                    };
                     let websocket_affinity_id =
                         codex_session_affinity.request_id(&key.key_id, &prepared, &affinity_config);
                     let parent_affinity_id = build_codex_affinity_id(
@@ -1504,6 +1520,14 @@ async fn relay_websocket(
                                     continue;
                                 }
                             }
+                            prepared = match apply_route_fast_policy(&prepared, &route, &mut meta) {
+                                Ok(prepared) => prepared,
+                                Err(error) => {
+                                    tracing::error!(error = ?error, "failed to apply Codex websocket fast policy");
+                                    let _ = send_local_error(&mut downstream_tx, "failed to apply Codex fast-tier policy", "gateway_error").await;
+                                    continue;
+                                },
+                            };
                             if let Err(error) =
                                 force_account_installation_id(
                                     &mut prepared,
@@ -2732,6 +2756,67 @@ mod tests {
         assert!(!first_standard);
         assert!(lite);
         assert!(!second_standard);
+    }
+
+    #[test]
+    fn websocket_frames_apply_the_key_and_account_fast_gate() {
+        let headers = HeaderMap::new();
+        let frame = json!({
+            "type": "response.create",
+            "model": "gpt-6-astra",
+            "service_tier": "fast",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hello"}]
+            }]
+        });
+        let prepared = || {
+            websocket_prepared_request(
+                &frame,
+                Bytes::from(frame.to_string()),
+                &headers,
+                false,
+                "/v1/responses",
+            )
+            .expect("valid request identity")
+        };
+
+        let mut route = super::super::tests::codex_route_for_account("codex-a", "token");
+        let mut meta =
+            ProviderUsageMetadata::synthetic_request("GET", "ws://upstream/v1/responses");
+
+        route.codex_fast_enabled = true;
+        route.account_codex_fast_enabled = true;
+        let allowed =
+            apply_route_fast_policy(&prepared(), &route, &mut meta).expect("fast-enabled policy");
+        let allowed_body: Value =
+            serde_json::from_slice(&allowed.request_body).expect("fast-enabled body");
+        assert_eq!(allowed_body["service_tier"], "priority");
+        assert_eq!(allowed.billable_multiplier, 2);
+
+        // Either side disabled strips the tier and bills at the base rate
+        // instead of rejecting, and the downgrade is recorded in usage.
+        route.account_codex_fast_enabled = false;
+        let mut denied_meta =
+            ProviderUsageMetadata::synthetic_request("GET", "ws://upstream/v1/responses");
+        let denied = apply_route_fast_policy(&prepared(), &route, &mut denied_meta)
+            .expect("fast-disabled policy");
+        let denied_body: Value =
+            serde_json::from_slice(&denied.request_body).expect("fast-disabled body");
+        assert!(denied_body.get("service_tier").is_none());
+        assert_eq!(denied.billable_multiplier, 1);
+        let diagnostics: Value = serde_json::from_str(
+            denied_meta
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("fast policy diagnostics"),
+        )
+        .expect("diagnostics json");
+        assert_eq!(diagnostics["codex_fast_policy"]["stripped"], true);
+        assert_eq!(diagnostics["codex_fast_policy"]["requested_service_tier"], "fast");
+        assert_eq!(diagnostics["codex_fast_policy"]["effective_service_tier"], Value::Null);
+        assert_eq!(diagnostics["codex_fast_policy"]["billable_multiplier"], 1);
     }
 
     #[test]

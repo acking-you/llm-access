@@ -951,6 +951,7 @@ impl AdminCodexAccountStore for EmptyAdminCodexAccountStore {
             request_max_concurrency: None,
             request_rpm_limit: DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
             request_min_start_interval_ms: None,
+            codex_fast_enabled: false,
             codex_image_generation_enabled: false,
             codex_image_generation_max_concurrency: DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,
             proxy_mode: "inherit".to_string(),

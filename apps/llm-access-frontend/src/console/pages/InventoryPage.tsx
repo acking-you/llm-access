@@ -30,6 +30,7 @@ import { gatewayApi, type InventoryProvider } from "../gateway-api";
 import { openOAuthManagerWindow } from "../oauth-manager";
 import { AccountEditor } from "../account-editor";
 import { GrokBotQuotaSummary } from "../grok-bot-quota";
+import { GrokAccountQuota } from "../grok-account-quota";
 import { KeyEditor, keyCandidateAvailability } from "../key-editor";
 import type { JsonObject, JsonValue, Tone } from "../model";
 import {
@@ -382,12 +383,13 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       statusColumn,
       { key: "email", label: "Email", render: (row) => text(row.email, "—") },
       { key: "upstream_snapshot.usage", label: "剩余额度", render: (row) => {
+        if (row.upstream_provider === "grok") return <GrokAccountQuota account={row} />;
         if (row.upstream_provider === "grok_bot") {
           const usage = pathValue(row, "upstream_snapshot.usage");
           return <GrokBotQuotaSummary usage={isObject(usage) ? usage : {}} />;
         }
         const used = numberValue(
-          pathValue(row, text(row.upstream_provider, "cursor") === "grok" ? "upstream_snapshot.usage.credit_usage_percent" : "upstream_snapshot.usage.total_percent_used"),
+          pathValue(row, "upstream_snapshot.usage.total_percent_used"),
           Number.NaN,
         );
         return Number.isFinite(used) ? <strong className="tabular">{formatPercent(Math.max(0, Math.min(100, 100 - used)))}</strong> : "—";
@@ -744,7 +746,13 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           setError(`账号库存已加载，但批量导入作业暂时不可用：${detail}`);
         }
       } else {
-        setSnapshot(await resourceRequest);
+        const next = await resourceRequest;
+        setSnapshot(next);
+        if (props.kind === "cursor-accounts") {
+          setSelected((current) => current
+            ? listAt(next, config.listKey).find((account) => account.name === current.name) ?? current
+            : null);
+        }
       }
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : String(loadError));

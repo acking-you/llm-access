@@ -101,6 +101,14 @@ impl PostgresControlRepository {
                     ),
                     COALESCE(
                         CASE
+                            WHEN jsonb_typeof(settings_json -> 'codex_fast_enabled')
+                                = 'boolean'
+                            THEN (settings_json ->> 'codex_fast_enabled')::boolean
+                        END,
+                        false
+                    ),
+                    COALESCE(
+                        CASE
                             WHEN jsonb_typeof(settings_json -> 'codex_image_generation_enabled')
                                 = 'boolean'
                             THEN (settings_json ->> 'codex_image_generation_enabled')::boolean
@@ -280,6 +288,14 @@ impl PostgresControlRepository {
                     ),
                     COALESCE(
                         CASE
+                            WHEN jsonb_typeof(settings_json -> 'codex_fast_enabled')
+                                = 'boolean'
+                            THEN (settings_json ->> 'codex_fast_enabled')::boolean
+                        END,
+                        false
+                    ),
+                    COALESCE(
+                        CASE
                             WHEN jsonb_typeof(settings_json -> 'codex_image_generation_enabled')
                                 = 'boolean'
                             THEN (settings_json ->> 'codex_image_generation_enabled')::boolean
@@ -448,6 +464,14 @@ impl PostgresControlRepository {
                     ) AS request_rpm_limit,
                     COALESCE(
                         CASE
+                            WHEN jsonb_typeof(a.settings_json -> 'codex_fast_enabled')
+                                = 'boolean'
+                            THEN (a.settings_json ->> 'codex_fast_enabled')::boolean
+                        END,
+                        false
+                    ) AS codex_fast_enabled,
+                    COALESCE(
+                        CASE
                             WHEN jsonb_typeof(a.settings_json -> 'codex_image_generation_enabled')
                                 = 'boolean'
                             THEN (a.settings_json ->> 'codex_image_generation_enabled')::boolean
@@ -571,6 +595,7 @@ impl PostgresControlRepository {
                 request_max_concurrency,
                 request_min_start_interval_ms,
                 request_rpm_limit,
+                codex_fast_enabled,
                 codex_image_generation_enabled,
                 codex_image_generation_max_concurrency,
                 last_refresh_at_ms,
@@ -707,6 +732,7 @@ impl PostgresControlRepository {
                 .request_min_start_interval_ms
                 .and_then(non_negative_i64_to_u64),
             request_rpm_limit: row.request_rpm_limit.max(1) as u64,
+            codex_fast_enabled: row.codex_fast_enabled,
             codex_image_generation_enabled: row.codex_image_generation_enabled,
             codex_image_generation_max_concurrency: row
                 .codex_image_generation_max_concurrency
@@ -743,6 +769,7 @@ impl PostgresControlRepository {
             request_max_concurrency: settings.request_max_concurrency,
             request_min_start_interval_ms: settings.request_min_start_interval_ms,
             request_rpm_limit: settings.request_rpm_limit,
+            codex_fast_enabled: settings.codex_fast_enabled,
             codex_image_generation_enabled: settings.codex_image_generation_enabled,
             codex_image_generation_max_concurrency: settings.codex_image_generation_max_concurrency,
             proxy_mode: settings.proxy_mode,
@@ -796,6 +823,7 @@ impl PostgresControlRepository {
             request_max_concurrency: settings.request_max_concurrency,
             request_min_start_interval_ms: settings.request_min_start_interval_ms,
             request_rpm_limit: settings.request_rpm_limit,
+            codex_fast_enabled: settings.codex_fast_enabled,
             codex_image_generation_enabled: settings.codex_image_generation_enabled,
             codex_image_generation_max_concurrency: settings.codex_image_generation_max_concurrency,
             proxy_mode: settings.proxy_mode,
@@ -1109,6 +1137,9 @@ impl AdminCodexAccountStore for PostgresControlRepository {
         if let Some(value) = patch.request_rpm_limit {
             settings.request_rpm_limit = value;
         }
+        if let Some(value) = patch.codex_fast_enabled {
+            settings.codex_fast_enabled = value;
+        }
         if let Some(value) = patch.codex_image_generation_enabled {
             settings.codex_image_generation_enabled = value;
         }
@@ -1254,6 +1285,7 @@ impl AdminCodexAccountStore for PostgresControlRepository {
             account_request_max_concurrency: settings.request_max_concurrency,
             account_request_min_start_interval_ms: settings.request_min_start_interval_ms,
             account_request_rpm_limit: settings.request_rpm_limit,
+            account_codex_fast_enabled: settings.codex_fast_enabled,
             account_codex_image_generation_enabled: settings.codex_image_generation_enabled,
             account_codex_image_generation_max_concurrency: settings
                 .codex_image_generation_max_concurrency,

@@ -308,6 +308,8 @@ pub(crate) struct CachedCodexAccountView {
     #[serde(default = "default_codex_account_rpm_limit")]
     pub request_rpm_limit: u64,
     #[serde(default)]
+    pub codex_fast_enabled: bool,
+    #[serde(default)]
     pub codex_image_generation_enabled: bool,
     #[serde(default = "default_codex_image_generation_max_concurrency")]
     pub codex_image_generation_max_concurrency: u64,

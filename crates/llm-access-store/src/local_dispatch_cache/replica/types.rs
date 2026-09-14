@@ -438,6 +438,8 @@ pub struct CodexRoutingEntry {
     pub request_min_start_interval_ms: Option<u64>,
     /// RPM.
     pub request_rpm_limit: u64,
+    /// Fast/priority requests allowed for this account.
+    pub codex_fast_enabled: bool,
     /// Image generation.
     pub codex_image_generation_enabled: bool,
     /// Image concurrency.
@@ -475,6 +477,7 @@ impl Default for CodexRoutingEntry {
             request_max_concurrency: None,
             request_min_start_interval_ms: None,
             request_rpm_limit: llm_access_core::store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
+            codex_fast_enabled: false,
             codex_image_generation_enabled: false,
             codex_image_generation_max_concurrency:
                 llm_access_core::store::DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,

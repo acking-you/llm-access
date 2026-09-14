@@ -56,16 +56,44 @@ pub fn apply_gpt53_codex_spark_mapping(
     mapped.client_visible_model = Some(GPT53_CODEX_MODEL_ID.to_string());
     Ok(mapped)
 }
+/// What the fast policy did to one request's service tier.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CodexFastPolicyOutcome {
+    /// Tier the client asked for, before normalization.
+    pub requested: Option<String>,
+    /// Tier sent upstream, or `None` when the policy removed it.
+    pub effective: Option<String>,
+    /// Whether a requested fast/priority tier was removed because the policy
+    /// disallowed it. Normalizing `fast` to `priority` is not a removal.
+    pub stripped: bool,
+}
+
 /// Apply the per-key Codex fast policy to the upstream request body.
 pub fn apply_codex_fast_policy(
     prepared: &PreparedGatewayRequest,
     enabled: bool,
 ) -> CodexGatewayResult<PreparedGatewayRequest> {
+    apply_codex_fast_policy_with_outcome(prepared, enabled).map(|(prepared, _)| prepared)
+}
+
+/// Apply the fast policy and report what it did, so callers can log the
+/// decision without re-parsing the request body.
+pub fn apply_codex_fast_policy_with_outcome(
+    prepared: &PreparedGatewayRequest,
+    enabled: bool,
+) -> CodexGatewayResult<(PreparedGatewayRequest, CodexFastPolicyOutcome)> {
     let mut root = super::raw_object::RawObject::parse(&prepared.request_body)
         .map_err(|err| internal_error("Failed to parse llm gateway request body", err))?;
     let mut service_tier = root
         .value("service_tier")
         .map_err(|err| internal_error("Failed to decode service tier", err))?;
+    let mut outcome = CodexFastPolicyOutcome {
+        requested: service_tier
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        ..CodexFastPolicyOutcome::default()
+    };
     let mut changed = false;
     if let Some(tier) = service_tier.as_mut() {
         let normalized_fast = tier
@@ -82,8 +110,13 @@ pub fn apply_codex_fast_policy(
             root.remove("service_tier");
             service_tier = None;
             changed = true;
+            outcome.stripped = true;
         }
     }
+    outcome.effective = service_tier
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(str::to_string);
 
     let billable_multiplier = if service_tier
         .as_ref()
@@ -96,7 +129,7 @@ pub fn apply_codex_fast_policy(
         1
     };
     if !changed && prepared.billable_multiplier == billable_multiplier {
-        return Ok(prepared.clone());
+        return Ok((prepared.clone(), outcome));
     }
 
     if let Some(tier) = service_tier {
@@ -110,7 +143,7 @@ pub fn apply_codex_fast_policy(
     let mut adjusted = prepared.clone();
     adjusted.request_body = request_body;
     adjusted.billable_multiplier = billable_multiplier;
-    Ok(adjusted)
+    Ok((adjusted, outcome))
 }
 /// Align the outgoing native responses `store` field with the selected
 /// upstream provider semantics.

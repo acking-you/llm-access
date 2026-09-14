@@ -1894,6 +1894,15 @@ html.console-sidebar-collapsed {
   grid-template-columns: 1fr;
 }
 
+.grok-account-quota {
+  display: grid;
+  gap: 6px;
+}
+
+.grok-account-quota small {
+  color: var(--muted-foreground);
+}
+
 .console-quota-grid > div {
   background: color-mix(in oklch, var(--muted) 48%, var(--card));
   border: 1px solid var(--border);

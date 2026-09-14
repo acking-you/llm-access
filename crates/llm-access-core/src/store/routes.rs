@@ -111,6 +111,8 @@ pub struct ProviderCodexRoute {
     pub account_request_min_start_interval_ms: Option<u64>,
     /// Rolling request starts allowed per minute for the selected account.
     pub account_request_rpm_limit: u64,
+    /// Whether the selected account allows Codex fast/priority requests.
+    pub account_codex_fast_enabled: bool,
     /// Whether the selected account may be used for Codex image requests.
     pub account_codex_image_generation_enabled: bool,
     /// Image request concurrency cap configured on the selected account.
@@ -119,6 +121,16 @@ pub struct ProviderCodexRoute {
     pub cached_error_message: Option<String>,
     /// Resolved proxy settings for this upstream request.
     pub proxy: Option<ProviderProxyConfig>,
+}
+
+impl ProviderCodexRoute {
+    /// Whether this request may keep a fast/priority service tier.
+    ///
+    /// Fast routing costs extra upstream usage, so the key and the selected
+    /// account must both opt in. Either side being disabled strips the tier.
+    pub const fn codex_fast_allowed(&self) -> bool {
+        self.codex_fast_enabled && self.account_codex_fast_enabled
+    }
 }
 
 /// Refreshed Codex account credential fields persisted by the provider runtime.
@@ -820,10 +832,54 @@ mod tests {
 
     use super::*;
 
+    fn codex_route_fixture() -> ProviderCodexRoute {
+        ProviderCodexRoute {
+            account_name: "account".to_string(),
+            installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
+            rpm_identity: "account".to_string(),
+            account_group_id_at_event: None,
+            route_strategy_at_event: RouteStrategy::Auto,
+            auth_json: String::new(),
+            map_gpt53_codex_to_spark: false,
+            auth_refresh_enabled: true,
+            default_environment: None,
+            session_capacity: Default::default(),
+            moderation_enabled: true,
+            codex_fast_enabled: false,
+            codex_strict_session_rejection_enabled: false,
+            codex_image_generation_enabled: false,
+            codex_image_direct_generation_enabled: false,
+            request_max_concurrency: None,
+            request_min_start_interval_ms: None,
+            account_request_max_concurrency: None,
+            account_request_min_start_interval_ms: None,
+            account_request_rpm_limit: super::super::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
+            account_codex_fast_enabled: false,
+            account_codex_image_generation_enabled: false,
+            account_codex_image_generation_max_concurrency:
+                super::super::DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,
+            cached_error_message: None,
+            proxy: None,
+        }
+    }
+
     fn test_jwt(payload: serde_json::Value) -> String {
         let encoded = URL_SAFE_NO_PAD
             .encode(serde_json::to_vec(&payload).expect("serialize test jwt payload"));
         format!("header.{encoded}.sig")
+    }
+
+    #[test]
+    fn codex_fast_needs_both_the_key_and_the_selected_account() {
+        let route = |key: bool, account: bool| ProviderCodexRoute {
+            codex_fast_enabled: key,
+            account_codex_fast_enabled: account,
+            ..codex_route_fixture()
+        };
+        assert!(route(true, true).codex_fast_allowed());
+        assert!(!route(true, false).codex_fast_allowed());
+        assert!(!route(false, true).codex_fast_allowed());
+        assert!(!route(false, false).codex_fast_allowed());
     }
 
     #[test]

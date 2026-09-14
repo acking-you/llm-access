@@ -541,6 +541,7 @@ struct CodexAdminAccountListRow {
     request_max_concurrency: Option<i64>,
     request_min_start_interval_ms: Option<i64>,
     request_rpm_limit: i64,
+    codex_fast_enabled: bool,
     codex_image_generation_enabled: bool,
     codex_image_generation_max_concurrency: i64,
     last_refresh_at_ms: Option<i64>,
@@ -610,6 +611,7 @@ struct CodexAccountSettings {
     request_max_concurrency: Option<u64>,
     request_min_start_interval_ms: Option<u64>,
     request_rpm_limit: u64,
+    codex_fast_enabled: bool,
     codex_image_generation_enabled: bool,
     codex_image_generation_max_concurrency: u64,
 }
@@ -630,6 +632,7 @@ impl Default for CodexAccountSettings {
             request_max_concurrency: None,
             request_min_start_interval_ms: None,
             request_rpm_limit: llm_access_core::store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
+            codex_fast_enabled: false,
             codex_image_generation_enabled: false,
             codex_image_generation_max_concurrency:
                 llm_access_core::store::DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,

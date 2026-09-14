@@ -14,7 +14,7 @@ use eventsource_stream::Event as SseEvent;
 use llm_access_codex::{
     request::{
         align_responses_lite_prefix_ids, align_responses_store_with_upstream,
-        apply_codex_fast_policy, apply_cpa_request_identity, apply_gpt53_codex_spark_mapping,
+        apply_cpa_request_identity, apply_gpt53_codex_spark_mapping,
         extract_last_message_content as extract_codex_last_message_content,
         force_account_installation_id, is_codex_usage_pre_subtraction_candidate,
         prepare_codex_http_request_body, prepare_gateway_request_from_bytes_with_policy,
@@ -928,7 +928,11 @@ pub async fn dispatch_codex_proxy(
                 let result = (|| {
                     prepared =
                         apply_gpt53_codex_spark_mapping(&prepared, route.map_gpt53_codex_to_spark)?;
-                    prepared = apply_codex_fast_policy(&prepared, route.codex_fast_enabled)?;
+                    prepared = crate::provider::codex_fast_policy::apply_route_fast_policy(
+                        &prepared,
+                        &route,
+                        &mut usage_meta,
+                    )?;
                     prepared = align_responses_store_with_upstream(&prepared, &upstream_base)?;
                     capture_codex_account_installation_id(&mut usage_meta, &route.installation_id);
                     force_account_installation_id(

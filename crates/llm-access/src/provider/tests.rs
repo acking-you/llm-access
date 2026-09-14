@@ -1509,6 +1509,7 @@ pub(super) fn codex_route_for_account(
         account_request_max_concurrency: None,
         account_request_rpm_limit: llm_access_core::store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
         account_request_min_start_interval_ms: None,
+        account_codex_fast_enabled: true,
         account_codex_image_generation_enabled: true,
         account_codex_image_generation_max_concurrency:
             llm_access_core::store::DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,
@@ -13141,6 +13142,85 @@ async fn codex_dispatch_strips_fast_service_tier_when_key_disables_fast() {
 }
 
 #[tokio::test]
+async fn codex_dispatch_strips_fast_service_tier_when_only_the_account_disables_fast() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("codex upstream env lock");
+    let captured = Arc::new(CapturedCodexUpstream::default());
+    let app = Router::new()
+        .route("/v1/responses", post(fake_codex_responses))
+        .with_state(captured.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake upstream");
+    let upstream_base = format!("http://{}", listener.local_addr().expect("local addr"));
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve fake upstream");
+    });
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream_base);
+
+    let store = Arc::new(RecordingControlStore::default());
+    let mut route = codex_route_for_account("codex-a", "upstream-token");
+    // The key still allows fast; the selected account is the one opting out.
+    route.account_codex_fast_enabled = false;
+    assert!(route.codex_fast_enabled);
+    let state = super::ProviderState::new(
+        store.clone(),
+        Arc::new(StaticRouteStore {
+            codex_route: route,
+            kiro_route: static_kiro_route(),
+        }),
+    );
+    let response = super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::AUTHORIZATION, "Bearer codex-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{
+                        "model": "gpt-5.5",
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "service_tier": "fast",
+                        "stream": false
+                    }"#,
+            ))
+            .expect("request"),
+    )
+    .await;
+
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let requests = captured.requests.lock().expect("captured requests");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body.get("service_tier"), None);
+    drop(requests);
+
+    let events = store.usage_events.lock().expect("usage events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].billable_tokens, 25);
+    // A denied fast request is still served; usage records the downgrade.
+    let diagnostics: serde_json::Value = serde_json::from_str(
+        events[0]
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("fast policy diagnostics"),
+    )
+    .expect("diagnostics json");
+    assert_eq!(diagnostics["codex_fast_policy"]["stripped"], true);
+    // Request normalization already mapped the client's `fast` onto the wire
+    // value `priority` before the gate observed it.
+    assert_eq!(diagnostics["codex_fast_policy"]["requested_service_tier"], "priority");
+    assert_eq!(diagnostics["codex_fast_policy"]["effective_service_tier"], serde_json::Value::Null);
+    assert_eq!(diagnostics["codex_fast_policy"]["account_fast_enabled"], false);
+    assert_eq!(diagnostics["codex_fast_policy"]["key_fast_enabled"], true);
+}
+
+#[tokio::test]
 async fn codex_dispatch_keeps_fast_service_tier_when_key_enables_fast() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
@@ -14542,6 +14622,7 @@ async fn kiro_generate_uses_fixed_social_profile_arn_when_route_is_missing_it() 
                 account_request_max_concurrency: None,
                 account_request_rpm_limit: llm_access_core::store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
                 account_request_min_start_interval_ms: None,
+                account_codex_fast_enabled: false,
                 account_codex_image_generation_enabled: true,
                 account_codex_image_generation_max_concurrency:
                     llm_access_core::store::DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,
@@ -14620,6 +14701,7 @@ async fn kiro_generate_headers_include_runtime_middleware_for_external_idp_inter
                 account_request_max_concurrency: None,
                 account_request_rpm_limit: llm_access_core::store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
                 account_request_min_start_interval_ms: None,
+                account_codex_fast_enabled: false,
                 account_codex_image_generation_enabled: true,
                 account_codex_image_generation_max_concurrency:
                     llm_access_core::store::DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,
@@ -16449,6 +16531,7 @@ async fn kiro_dispatch_applies_key_model_mapping_before_upstream_conversion() {
                 account_request_max_concurrency: None,
                 account_request_rpm_limit: llm_access_core::store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
                 account_request_min_start_interval_ms: None,
+                account_codex_fast_enabled: false,
                 account_codex_image_generation_enabled: true,
                 account_codex_image_generation_max_concurrency:
                     llm_access_core::store::DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,

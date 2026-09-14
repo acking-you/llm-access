@@ -60,7 +60,8 @@ pub use normalization::{
 };
 pub use path::is_responses_inference_path;
 pub use policy::{
-    align_responses_store_with_upstream, apply_codex_fast_policy, apply_gpt53_codex_spark_mapping,
+    align_responses_store_with_upstream, apply_codex_fast_policy,
+    apply_codex_fast_policy_with_outcome, apply_gpt53_codex_spark_mapping,
 };
 pub use prepare::{
     align_responses_lite_prefix_ids, is_codex_usage_pre_subtraction_candidate,
@@ -431,6 +432,41 @@ mod tests {
 
         assert_eq!(body.get("service_tier"), None);
         assert_eq!(adjusted.billable_multiplier, 1);
+    }
+
+    #[test]
+    fn fast_policy_outcome_separates_normalization_from_removal() {
+        use super::policy::apply_codex_fast_policy_with_outcome;
+
+        let request = |tier: &str| {
+            prepared_responses_request(
+                "/v1/responses",
+                json!({"model": "gpt-5.5", "input": "hello", "service_tier": tier}),
+            )
+        };
+
+        // `fast` normalizes to the wire value `priority`; that is not a removal.
+        let (kept, outcome) = apply_codex_fast_policy_with_outcome(&request("fast"), true)
+            .expect("fast-enabled policy");
+        assert_eq!(outcome.requested.as_deref(), Some("fast"));
+        assert_eq!(outcome.effective.as_deref(), Some("priority"));
+        assert!(!outcome.stripped);
+        assert_eq!(kept.billable_multiplier, 2);
+
+        let (stripped, outcome) = apply_codex_fast_policy_with_outcome(&request("fast"), false)
+            .expect("fast-disabled policy");
+        assert_eq!(outcome.requested.as_deref(), Some("fast"));
+        assert_eq!(outcome.effective, None);
+        assert!(outcome.stripped);
+        assert_eq!(stripped.billable_multiplier, 1);
+
+        // A request that never asked for fast is untouched and not reported.
+        let (flex, outcome) = apply_codex_fast_policy_with_outcome(&request("flex"), false)
+            .expect("non-fast tier policy");
+        assert_eq!(outcome.requested.as_deref(), Some("flex"));
+        assert_eq!(outcome.effective.as_deref(), Some("flex"));
+        assert!(!outcome.stripped);
+        assert_eq!(flex.billable_multiplier, 1);
     }
 
     #[test]

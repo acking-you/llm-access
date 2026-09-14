@@ -175,6 +175,7 @@ pub fn cached_codex_account_view_from_row(
         request_max_concurrency: settings.request_max_concurrency,
         request_min_start_interval_ms: settings.request_min_start_interval_ms,
         request_rpm_limit: settings.request_rpm_limit,
+        codex_fast_enabled: settings.codex_fast_enabled,
         codex_image_generation_enabled: settings.codex_image_generation_enabled,
         codex_image_generation_max_concurrency: settings.codex_image_generation_max_concurrency,
         last_refresh_at_ms: row.last_refresh_at_ms,

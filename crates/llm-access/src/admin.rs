@@ -968,6 +968,8 @@ pub(crate) struct PatchLlmGatewayAccountRequest {
     #[serde(default)]
     request_min_start_interval_ms_unlimited: bool,
     #[serde(default)]
+    codex_fast_enabled: Option<bool>,
+    #[serde(default)]
     codex_image_generation_enabled: Option<bool>,
     #[serde(default)]
     codex_image_generation_max_concurrency: Option<u64>,

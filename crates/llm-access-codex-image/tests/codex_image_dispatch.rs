@@ -32,6 +32,7 @@ fn route(account_name: &str, key_enabled: bool, account_enabled: bool) -> Provid
         account_request_max_concurrency: None,
         account_request_rpm_limit: llm_access_core::store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
         account_request_min_start_interval_ms: None,
+        account_codex_fast_enabled: false,
         account_codex_image_generation_enabled: account_enabled,
         account_codex_image_generation_max_concurrency:
             llm_access_core::store::DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,

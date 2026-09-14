@@ -7,17 +7,17 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, anyhow};
+use anyhow::{anyhow, Context};
 use llm_access_core::store::{
     ManagedAccountCredential, ManagedAccountIdentity, ManagedAccountModel, ManagedAccountPlan,
     ManagedAccountProvider, ManagedAccountSnapshot, ManagedAccountUsage, ManagedModelBilledUsage,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 const CURSOR_CONNECT_USER_AGENT: &str = "connect-es/1.6.1";
 use llm_access_managed_protocol::account_snapshot::SnapshotUpstreamStatus;
 pub use llm_access_managed_protocol::account_snapshot::{
-    RefreshedManagedAccountSnapshot, is_snapshot_authentication_error, snapshot_http_status,
+    is_snapshot_authentication_error, snapshot_http_status, RefreshedManagedAccountSnapshot,
 };
 
 /// Query the upstream APIs owned by the credential's provider.
@@ -269,36 +269,69 @@ async fn fetch_grok_snapshot(
     )
     .await
     .context("fetch Grok identity")?;
-    let user_id = value_string(&user, "userId")
-        .ok_or_else(|| anyhow!("Grok identity response has no userId"))?;
-    let email = value_string(&user, "email");
-    let models_url = format!("{}/models", base.trim_end_matches('/'));
-    let billing_url = format!("{}/billing?format=credits", base.trim_end_matches('/'));
-    let models_call =
-        get_grok(client, &models_url, access_token, &version, Some(&user_id), email.as_deref());
-    let billing_call =
-        get_grok(client, &billing_url, access_token, &version, Some(&user_id), email.as_deref());
     let resets_call = async {
         if !crate::grok_reset::grok_reset_status().await.is_available() {
             return Ok(None);
         }
-        let reset_client = crate::grok_reset::GrokResetClient::new(credential)?;
-        reset_client
+        crate::grok_reset::GrokResetClient::new(credential)?
             .inventory(access_token)
             .await
             .map(Some)
             .map_err(anyhow::Error::from)
     };
-    let (models_result, billing_result, resets_result) =
-        tokio::join!(models_call, billing_call, resets_call);
+    let (snapshot, resets) = tokio::join!(
+        fetch_grok_snapshot_at(client, access_token, &base, &version, &user),
+        resets_call
+    );
+    let mut refreshed = snapshot?;
+    match resets {
+        Ok(credits) => refreshed.snapshot.reset_credits = credits,
+        Err(error) => refreshed
+            .snapshot
+            .warnings
+            .push(format!("Grok reset-token inventory failed: {error}")),
+    }
+    Ok(refreshed)
+}
+
+async fn fetch_grok_snapshot_at(
+    client: &reqwest::Client,
+    access_token: &str,
+    base: &str,
+    version: &str,
+    user: &Value,
+) -> anyhow::Result<RefreshedManagedAccountSnapshot> {
+    let user_id = value_string(user, "userId")
+        .ok_or_else(|| anyhow!("Grok identity response has no userId"))?;
+    let email = value_string(user, "email");
+    let models_url = format!("{}/models", base.trim_end_matches('/'));
+    let billing_url = format!("{}/billing?format=credits", base.trim_end_matches('/'));
+    let settings_url = format!("{}/settings", base.trim_end_matches('/'));
+    let models_call =
+        get_grok(client, &models_url, access_token, version, Some(&user_id), email.as_deref());
+    let billing_call =
+        get_grok(client, &billing_url, access_token, version, Some(&user_id), email.as_deref());
+    let settings_call =
+        get_grok(client, &settings_url, access_token, version, Some(&user_id), email.as_deref());
+    let (models_result, billing_result, settings_result) =
+        tokio::join!(models_call, billing_call, settings_call);
     let mut warnings = Vec::new();
-    let reset_credits = match resets_result {
-        Ok(credits) => credits,
+    // Keep the identity's provider enum separate from the public plan name.
+    // In particular, Grok's SuperGrokPro enum denotes SuperGrok Heavy.
+    let plan_name = match settings_result {
+        Ok(settings) => value_string(&settings, "subscription_tier_display"),
         Err(error) => {
-            warnings.push(format!("Grok reset-token inventory failed: {error}"));
+            warnings.push(format!("Grok subscription display refresh failed: {error}"));
             None
         },
     };
+    let subscription_tier_raw = value_string(user, "subscriptionTier");
+    let plan_name = plan_name.or_else(|| {
+        subscription_tier_raw
+            .as_deref()
+            .and_then(grok_public_plan_name)
+            .map(str::to_string)
+    });
     let models = match models_result {
         Ok(value) => parse_grok_models(&value),
         Err(error) => {
@@ -306,19 +339,19 @@ async fn fetch_grok_snapshot(
             Vec::new()
         },
     };
-    let usage = match billing_result {
-        Ok(value) => Some(parse_grok_usage(&value)),
+    let usage = match billing_result.and_then(|value| parse_grok_usage(&value)) {
+        Ok(usage) => Some(usage),
         Err(error) => {
             warnings.push(format!("Grok billing refresh failed: {error}"));
             None
         },
     };
-    let subscription_tier = value_string(&user, "subscriptionTier");
+    let subscription_tier = subscription_tier_raw;
     let identity = ManagedAccountIdentity {
         email: email.clone(),
         user_id: Some(user_id.clone()),
-        first_name: value_string(&user, "firstName"),
-        last_name: value_string(&user, "lastName"),
+        first_name: value_string(user, "firstName"),
+        last_name: value_string(user, "lastName"),
         subscription_tier: subscription_tier.clone(),
     };
 
@@ -326,10 +359,10 @@ async fn fetch_grok_snapshot(
         email,
         user_id: Some(user_id),
         snapshot: ManagedAccountSnapshot {
-            reset_credits,
+            reset_credits: None,
             identity,
             plan: Some(ManagedAccountPlan {
-                name: subscription_tier,
+                name: plan_name,
                 ..ManagedAccountPlan::default()
             }),
             usage,
@@ -547,11 +580,44 @@ fn parse_grok_models(value: &Value) -> Vec<ManagedAccountModel> {
         .collect()
 }
 
-fn parse_grok_usage(value: &Value) -> ManagedAccountUsage {
-    let config = value.get("config").unwrap_or(&Value::Null);
+/// Public subscription name for one Grok `/user` `subscriptionTier` enum.
+///
+/// Grok's identity endpoint reports an internal enum, while `/settings`
+/// reports the customer-facing name. `SuperGrokPro` in particular denotes
+/// SuperGrok Heavy, so the enum must never be shown as the plan name.
+pub fn grok_public_plan_name(subscription_tier: &str) -> Option<&'static str> {
+    match subscription_tier {
+        "GrokPro" => Some("SuperGrok"),
+        "SuperGrokPro" => Some("SuperGrok Heavy"),
+        "SuperGrokLite" => Some("SuperGrok Lite"),
+        "SuperGrokPlus" => Some("SuperGrok Plus"),
+        "XPremiumPlus" => Some("X Premium+"),
+        "XPremium" => Some("X Premium"),
+        "XBasic" => Some("X Basic"),
+        _ => None,
+    }
+}
+
+fn parse_grok_usage(value: &Value) -> anyhow::Result<ManagedAccountUsage> {
+    let config = value
+        .get("config")
+        .filter(|config| config.is_object())
+        .context("Grok billing response has no config object")?;
+    let credit_usage_percent = value_f64(config, "creditUsagePercent");
+    if config
+        .get("creditUsagePercent")
+        .is_some_and(|value| !value.is_null())
+    {
+        anyhow::ensure!(
+            credit_usage_percent.is_some_and(|value| value >= 0.0),
+            "Grok billing response has an invalid creditUsagePercent"
+        );
+    }
     let current_period = config.get("currentPeriod").unwrap_or(&Value::Null);
-    ManagedAccountUsage {
-        credit_usage_percent: value_f64(config, "creditUsagePercent"),
+    Ok(ManagedAccountUsage {
+        // Missing usage is unknown, including after a weekly reset. It must
+        // not be turned into zero usage or used to redeem a reset credit.
+        credit_usage_percent,
         included_limit_cents: nested_cent(config, "monthlyLimit"),
         included_used_cents: nested_cent(config, "used"),
         on_demand_cap_cents: nested_cent(config, "onDemandCap"),
@@ -562,7 +628,7 @@ fn parse_grok_usage(value: &Value) -> ManagedAccountUsage {
         period_end: value_string(current_period, "end")
             .or_else(|| value_string(config, "billingPeriodEnd")),
         ..ManagedAccountUsage::default()
-    }
+    })
 }
 
 fn nested_cent(value: &Value, field: &str) -> Option<i64> {
@@ -664,16 +730,153 @@ mod tests {
                 "currentPeriod": {"start": "2026-09-01T00:00:00Z", "end": "2026-10-01T00:00:00Z"}
             }
         });
-        let usage = parse_grok_usage(&value);
+        let usage = parse_grok_usage(&value).unwrap();
         assert_eq!(usage.credit_usage_percent, Some(37.5));
         assert_eq!(usage.included_limit_cents, Some(2000));
         assert_eq!(usage.prepaid_balance_cents, Some(125));
         assert_eq!(usage.period_end.as_deref(), Some("2026-10-01T00:00:00Z"));
     }
 
+    #[test]
+    fn grok_missing_usage_never_becomes_zero_and_invalid_billing_is_rejected() {
+        let value = json!({"config": {
+            "currentPeriod": {"type":"USAGE_PERIOD_TYPE_WEEKLY", "start":"2026-09-13T17:33:23Z", "end":"2026-09-20T17:33:23Z"},
+            "onDemandCap":{"val":0}, "onDemandUsed":{"val":0},
+            "prepaidBalance":{"val":0}, "isUnifiedBillingUser":true
+        }});
+        let usage = parse_grok_usage(&value).unwrap();
+        assert_eq!(usage.credit_usage_percent, None);
+        assert_eq!(usage.included_limit_cents, None);
+        assert_eq!(usage.prepaid_balance_cents, Some(0));
+        assert_eq!(usage.period_end.as_deref(), Some("2026-09-20T17:33:23Z"));
+        for percent in [json!(0), json!(100), json!(120), json!("37.5")] {
+            let parsed =
+                parse_grok_usage(&json!({"config":{"creditUsagePercent":percent}})).unwrap();
+            assert!(parsed.credit_usage_percent.is_some());
+        }
+        for invalid in [
+            json!({}),
+            json!({"config":null}),
+            json!({"config":[]}),
+            json!({"config":{"creditUsagePercent":-1}}),
+            json!({"config":{"creditUsagePercent":"NaN"}}),
+            json!({"config":{"creditUsagePercent":false}}),
+        ] {
+            assert!(parse_grok_usage(&invalid).is_err(), "accepted {invalid}");
+        }
+    }
+
+    async fn grok_metadata_fixture(
+        settings_status: axum::http::StatusCode,
+        billing_status: axum::http::StatusCode,
+        billing: Value,
+    ) -> RefreshedManagedAccountSnapshot {
+        use axum::{http::HeaderMap, routing::get, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new()
+                .route("/user", get(|| async {
+                    Json(json!({"userId":"fixture-user", "email":"fixture@example.test", "subscriptionTier":"SuperGrokPro"}))
+                }))
+                .route("/models", get(|| async { Json(json!({"models":[]})) }))
+                .route("/settings", get(move |headers: HeaderMap| async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture-token");
+                    assert_eq!(headers["x-userid"], "fixture-user");
+                    assert_eq!(headers["x-email"], "fixture@example.test");
+                    assert_eq!(headers["x-xai-token-auth"], "xai-grok-cli");
+                    (settings_status, Json(json!({"subscription_tier_display":"SuperGrok Heavy"})))
+                }))
+                .route("/billing", get(move |uri: axum::http::Uri| {
+                    let billing = billing.clone();
+                    async move {
+                        assert_eq!(uri.query(), Some("format=credits"));
+                        (billing_status, Json(billing))
+                    }
+                }))
+            ).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let user = get_grok(
+            &client,
+            &format!("{base}/user?include=subscription"),
+            "fixture-token",
+            "fixture-version",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let result =
+            fetch_grok_snapshot_at(&client, "fixture-token", &base, "fixture-version", &user)
+                .await
+                .unwrap();
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn grok_snapshot_uses_public_plan_name_without_inventing_allowance() {
+        let result = grok_metadata_fixture(
+            axum::http::StatusCode::OK,
+            axum::http::StatusCode::OK,
+            json!({"config":{"currentPeriod":{"end":"2026-09-20T17:33:23Z"}}}),
+        )
+        .await;
+        assert_eq!(result.snapshot.identity.subscription_tier.as_deref(), Some("SuperGrokPro"));
+        assert_eq!(result.snapshot.plan.unwrap().name.as_deref(), Some("SuperGrok Heavy"));
+        assert_eq!(result.snapshot.usage.unwrap().credit_usage_percent, None);
+        assert!(result.snapshot.warnings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn grok_plan_name_falls_back_to_the_public_name_for_the_identity_enum() {
+        // /settings failing must not surface SuperGrokPro as the plan name.
+        let result = grok_metadata_fixture(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::http::StatusCode::OK,
+            json!({"config": {"creditUsagePercent": 4.0}}),
+        )
+        .await;
+        assert_eq!(result.snapshot.identity.subscription_tier.as_deref(), Some("SuperGrokPro"));
+        assert_eq!(result.snapshot.plan.unwrap().name.as_deref(), Some("SuperGrok Heavy"));
+        assert_eq!(result.snapshot.warnings.len(), 1);
+        assert_eq!(grok_public_plan_name("GrokPro"), Some("SuperGrok"));
+        assert_eq!(grok_public_plan_name("XPremiumPlus"), Some("X Premium+"));
+        assert_eq!(grok_public_plan_name("FutureTier"), None);
+    }
+
+    #[tokio::test]
+    async fn grok_partial_http_failures_remain_visible_in_snapshot() {
+        let result = grok_metadata_fixture(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::http::StatusCode::BAD_GATEWAY,
+            json!({}),
+        )
+        .await;
+        assert_eq!(result.snapshot.identity.subscription_tier.as_deref(), Some("SuperGrokPro"));
+        // The display name is unavailable, but the known enum still maps to the
+        // public name rather than leaking SuperGrokPro to operators.
+        assert_eq!(result.snapshot.plan.unwrap().name.as_deref(), Some("SuperGrok Heavy"));
+        assert!(result.snapshot.usage.is_none());
+        assert_eq!(result.snapshot.warnings.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn grok_malformed_successful_billing_is_a_partial_failure() {
+        let result = grok_metadata_fixture(
+            axum::http::StatusCode::OK,
+            axum::http::StatusCode::OK,
+            json!({"error":"unavailable"}),
+        )
+        .await;
+        assert!(result.snapshot.usage.is_none());
+        assert!(result.snapshot.warnings[0].contains("no config object"));
+    }
+
     #[tokio::test]
     async fn bot_allowance_uses_sand_status_and_keeps_catalog_advisory() {
-        use axum::{Json, Router, http::HeaderMap, routing::post};
+        use axum::{http::HeaderMap, routing::post, Json, Router};
         async fn allowance(headers: HeaderMap) -> Json<Value> {
             assert_eq!(headers["x-cursor-client-type"], "sand");
             assert_eq!(headers["x-cursor-team-id"], "42");

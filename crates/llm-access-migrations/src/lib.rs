@@ -496,6 +496,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "moderation_fallback_chain",
         sql: include_str!("../migrations/postgres/0094_moderation_fallback_chain.sql"),
     },
+    SqlMigration {
+        version: 95,
+        name: "codex_fast_default_off",
+        sql: include_str!("../migrations/postgres/0095_codex_fast_default_off.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

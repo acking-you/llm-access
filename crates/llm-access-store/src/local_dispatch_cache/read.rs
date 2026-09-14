@@ -695,6 +695,7 @@ fn build_codex_route_with_policy(
         account_request_max_concurrency: view.request_max_concurrency,
         account_request_min_start_interval_ms: view.request_min_start_interval_ms,
         account_request_rpm_limit: view.request_rpm_limit,
+        account_codex_fast_enabled: view.codex_fast_enabled,
         account_codex_image_generation_enabled: view.codex_image_generation_enabled,
         account_codex_image_generation_max_concurrency: view.codex_image_generation_max_concurrency,
         cached_error_message,

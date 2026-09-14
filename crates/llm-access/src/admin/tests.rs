@@ -600,6 +600,7 @@ fn normalize_account_patch_accepts_auto_refresh_toggle() {
         request_max_concurrency_unlimited: false,
         request_min_start_interval_ms_unlimited: false,
         codex_image_generation_enabled: None,
+        codex_fast_enabled: None,
         codex_image_generation_max_concurrency: None,
     })
     .expect("auto refresh toggle should be accepted");
@@ -630,6 +631,7 @@ fn normalize_account_patch_rejects_invalid_auto_reset_threshold() {
         request_max_concurrency_unlimited: false,
         request_min_start_interval_ms_unlimited: false,
         codex_image_generation_enabled: None,
+        codex_fast_enabled: None,
         codex_image_generation_max_concurrency: None,
     });
 
@@ -1379,6 +1381,7 @@ fn admin_codex_accounts_include_cached_rate_limits_and_usage_errors() {
         request_rpm_limit: core_store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
         request_min_start_interval_ms: Some(1000),
         codex_image_generation_enabled: false,
+        codex_fast_enabled: false,
         codex_image_generation_max_concurrency:
             core_store::DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,
         proxy_mode: "inherit".to_string(),
@@ -1452,6 +1455,7 @@ fn disabled_admin_codex_accounts_keep_cached_rate_limits() {
         request_rpm_limit: core_store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
         request_min_start_interval_ms: Some(1000),
         codex_image_generation_enabled: false,
+        codex_fast_enabled: false,
         codex_image_generation_max_concurrency:
             core_store::DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,
         proxy_mode: "inherit".to_string(),
@@ -1522,6 +1526,7 @@ fn admin_codex_accounts_keep_newer_local_error_until_status_catches_up() {
         request_rpm_limit: core_store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
         request_min_start_interval_ms: Some(1000),
         codex_image_generation_enabled: false,
+        codex_fast_enabled: false,
         codex_image_generation_max_concurrency:
             core_store::DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,
         proxy_mode: "inherit".to_string(),

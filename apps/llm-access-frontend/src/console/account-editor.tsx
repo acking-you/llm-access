@@ -3,11 +3,13 @@ import "./codex-account-workspace.css";
 import { CodexAccountQuota } from "./codex-account-quota";
 import { CodexCapacityDetail } from "./codex-capacity";
 import { GrokBotQuotaSummary } from "./grok-bot-quota";
+import { GrokAccountQuota } from "./grok-account-quota";
+import { accountPlanName, grokRefreshFeedback } from "./grok-account-snapshot";
 import { Activity, ArrowLeft, Bot, Check, ChevronLeft, ChevronRight, ExternalLink, RefreshCw, RotateCcw, Save, ScanSearch, ShieldCheck } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { gatewayApi, providerAdminRoot, type InventoryProvider } from "./gateway-api";
 import { openOAuthManagerWindow } from "./oauth-manager";
-import type { JsonObject, JsonValue } from "./model";
+import type { JsonObject, JsonValue, Tone } from "./model";
 import {
   boolValue,
   compactNumber,
@@ -51,6 +53,7 @@ interface CodexDraft {
   requestMin: string;
   routeTier: string;
   proxy: string;
+  fastEnabled: boolean;
   imageEnabled: boolean;
   imageConcurrency: string;
   autoResetEnabled: boolean;
@@ -110,6 +113,7 @@ function codexDraft(account: JsonObject): CodexDraft {
     requestMin: optionalNumberText(account.request_min_start_interval_ms),
     routeTier: text(account.route_weight_tier, "auto"),
     proxy: proxyChoice(account),
+    fastEnabled: boolValue(account.codex_fast_enabled),
     imageEnabled: boolValue(account.codex_image_generation_enabled),
     imageConcurrency: optionalNumberText(account.codex_image_generation_max_concurrency) || "1",
     autoResetEnabled: boolValue(account.auto_reset_rate_limit_enabled),
@@ -217,6 +221,7 @@ function codexMutationBody(codex: CodexDraft): JsonObject {
     request_min_start_interval_ms: requestMin,
     request_max_concurrency_unlimited: requestMax === null,
     request_min_start_interval_ms_unlimited: requestMin === null,
+    codex_fast_enabled: codex.fastEnabled,
     codex_image_generation_enabled: codex.imageEnabled,
     codex_image_generation_max_concurrency: imageConcurrency,
     auto_reset_rate_limit_enabled: codex.autoResetEnabled,
@@ -307,7 +312,7 @@ function AccountIdentity(props: { provider: InventoryProvider; account: JsonObje
     { label: "上游", value: text(account.upstream_provider, "cursor") },
     { label: "Email", value: text(account.email) },
     { label: "User ID", value: text(account.user_id) },
-    { label: "订阅", value: text(pathValue(account, "upstream_snapshot.identity.subscription_tier"), text(pathValue(account, "upstream_snapshot.plan.name"))) },
+    { label: "订阅", value: accountPlanName(account) },
     { label: "上游快照", value: formatTime(account.upstream_snapshot_at_ms) },
     { label: "来源", value: text(account.source) },
     { label: "Access token", value: boolValue(account.has_access_token) ? "present" : "missing", tone: boolValue(account.has_access_token) ? "success" as const : "danger" as const },
@@ -443,7 +448,7 @@ function CursorUpstreamSection(props: { account: JsonObject }) {
     return (
       <section className="console-account-section">
         <div className="console-section-head"><h3>上游额度、模型与实际账单</h3></div>
-        <InlineNotice tone="info">尚无上游快照。点击“刷新上游信息”读取当前账号身份、额度、可用模型和提供商账单。</InlineNotice>
+        {props.account.upstream_provider === "grok" ? <GrokAccountQuota account={props.account} detail /> : <InlineNotice tone="info">尚无上游快照。点击“刷新上游信息”读取当前账号身份、额度、可用模型和提供商账单。</InlineNotice>}
       </section>
     );
   }
@@ -455,7 +460,6 @@ function CursorUpstreamSection(props: { account: JsonObject }) {
   const totalRemaining = remainingPercent(usage.total_percent_used);
   const autoRemaining = remainingPercent(usage.auto_percent_used);
   const apiRemaining = remainingPercent(usage.api_percent_used);
-  const creditRemaining = remainingPercent(usage.credit_usage_percent);
   const limitCents = finiteNumber(usage.included_limit_cents);
   const usedCents = finiteNumber(usage.included_used_cents);
   const warnings = Array.isArray(snapshot.warnings) ? snapshot.warnings.filter((value): value is string => typeof value === "string") : [];
@@ -495,13 +499,15 @@ function CursorUpstreamSection(props: { account: JsonObject }) {
       ) : (
         <>
           <div className="console-quota-grid single">
-            <div><span><b>Credits 剩余</b><strong>{formatPercent(creditRemaining)}</strong></span><ProgressBar value={creditRemaining ?? 0} /></div>
+            <GrokAccountQuota account={props.account} detail />
           </div>
           <div className="console-inline-metrics">
-            <span>包含额度剩余 <strong>{limitCents !== null && usedCents !== null ? formatCents(Math.max(0, limitCents - usedCents)) : "—"}</strong></span>
+            <span>订阅 <strong>{accountPlanName(props.account)}</strong></span>
+            {limitCents !== null && usedCents !== null ? <span>包含额度剩余 <strong>{formatCents(Math.max(0, limitCents - usedCents))}</strong></span> : null}
             <span>On-demand 已用 / 上限 <strong>{formatCents(usage.on_demand_used_cents)} / {formatCents(usage.on_demand_cap_cents)}</strong></span>
             <span>预付余额 <strong>{formatCents(usage.prepaid_balance_cents)}</strong></span>
-            <span>账期结束 <strong>{formatDateLike(usage.period_end)}</strong></span>
+            <span>周期开始 <strong>{formatDateLike(usage.period_start)}</strong></span>
+            <span>本周期结束 <strong>{formatDateLike(usage.period_end)}</strong></span>
             <span>账号可用模型 <strong>{compactNumber(models.length)}</strong></span>
           </div>
         </>
@@ -543,6 +549,7 @@ export function AccountEditor(props: AccountEditorProps) {
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [successTone, setSuccessTone] = useState<Tone>("success");
   const [actionResult, setActionResult] = useState<JsonObject | null>(null);
   const [usage, setUsage] = useState<JsonObject>({});
   const [usageLoading, setUsageLoading] = useState(true);
@@ -621,15 +628,25 @@ export function AccountEditor(props: AccountEditorProps) {
     setPending(label);
     setError(null);
     setSuccess(null);
+    setSuccessTone("success");
     try {
       const result = await gatewayApi.mutate(path, method, body);
       setActionResult(result);
       updateAccount(result, fallbackPatch);
-      setSuccess(`${label}已完成。`);
+      if (path.endsWith("/refresh-upstream") && result.upstream_provider === "grok") {
+        const feedback = grokRefreshFeedback(result);
+        setSuccess(feedback.message);
+        setSuccessTone(feedback.tone);
+      } else {
+        setSuccess(`${label}已完成。`);
+      }
       await props.onReload();
       return true;
     } catch (mutationError) {
       setError(mutationError instanceof Error ? mutationError.message : String(mutationError));
+      // The backend persists a refresh error while retaining the previous
+      // snapshot. Reload it even on HTTP failure so old quota is marked stale.
+      if (path.endsWith("/refresh-upstream")) await props.onReload();
       return false;
     } finally {
       setPending(null);
@@ -732,6 +749,7 @@ export function AccountEditor(props: AccountEditorProps) {
               <label className="console-form-field"><span>生图并发</span><input type="number" min="1" max="1024" required value={codex.imageConcurrency} onChange={(event) => setCodex({ ...codex, imageConcurrency: event.target.value })} /><small>仅在账号生图开关启用时使用。</small></label>
             </div>
             <div className="console-toggle-grid">
+              <label><input type="checkbox" checked={codex.fastEnabled} onChange={(event) => setCodex({ ...codex, fastEnabled: event.target.checked })} /><span><b>Codex Fast 模式</b><small>默认关闭。开启后本账号才接受 service_tier=fast/priority，用量按 2 倍计费；Key 侧同时需要开启。</small></span></label>
               <label><input type="checkbox" checked={codex.imageEnabled} onChange={(event) => setCodex({ ...codex, imageEnabled: event.target.checked })} /><span><b>Codex 生图</b><small>允许该账号进入图像生成候选池。</small></span></label>
               <label><input type="checkbox" checked={codex.autoResetEnabled} onChange={(event) => setCodex({ ...codex, autoResetEnabled: event.target.checked })} /><span><b>自动使用 Reset Credit</b><small>额度低于阈值时自动选择最早过期的可用 Credit。</small></span></label>
               <label className="threshold"><span><b>自动 Reset 阈值</b><small>剩余额度低于此百分比时触发。</small></span><input type="number" min="1" max="100" required value={codex.autoResetThreshold} onChange={(event) => setCodex({ ...codex, autoResetThreshold: event.target.value })} /><em>%</em></label>
@@ -868,7 +886,7 @@ export function AccountEditor(props: AccountEditorProps) {
       )}
 
       {props.provider !== "codex" && error ? <ErrorNotice error={error} /> : null}
-      {props.provider !== "codex" && success ? <InlineNotice tone="success">{success}</InlineNotice> : null}
+      {props.provider !== "codex" && success ? <InlineNotice tone={successTone}>{success}</InlineNotice> : null}
       {pending ? <div className="console-account-pending"><RefreshCw size={14} className="spin" />{pending}…</div> : null}
       {actionResult ? (
         <details className="console-usage-raw" open={props.provider !== "codex" || undefined}>

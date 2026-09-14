@@ -411,7 +411,7 @@ pub fn decode_kiro_account_row(row: PgRow) -> KiroAccountRecord {
 
 pub fn decode_codex_admin_account_list_row(row: PgRow) -> anyhow::Result<CodexAdminAccountListRow> {
     let default_environment = row
-        .get::<_, Option<String>>(26)
+        .get::<_, Option<String>>(27)
         .map(|raw| {
             let environment = serde_json::from_str::<core_store::CodexDefaultEnvironment>(&raw)
                 .context("decode codex admin default environment")?;
@@ -423,7 +423,7 @@ pub fn decode_codex_admin_account_list_row(row: PgRow) -> anyhow::Result<CodexAd
         })
         .transpose()?;
     Ok(CodexAdminAccountListRow {
-        id_token: row.get(28),
+        id_token: row.get(29),
         account_name: row.get(0),
         installation_id: row.get(1),
         account_id: row.get(2),
@@ -437,21 +437,22 @@ pub fn decode_codex_admin_account_list_row(row: PgRow) -> anyhow::Result<CodexAd
         request_max_concurrency: row.get(10),
         request_min_start_interval_ms: row.get(11),
         request_rpm_limit: row.get(12),
-        codex_image_generation_enabled: row.get(13),
-        codex_image_generation_max_concurrency: row.get(14),
-        last_refresh_at_ms: row.get(15),
-        last_error: row.get(16),
-        access_token: row.get(17),
-        plan_type: row.get(18),
-        primary_remaining_percent: row.get(19),
-        secondary_remaining_percent: row.get(20),
-        last_usage_checked_at_ms: row.get(21),
-        last_usage_success_at_ms: row.get(22),
-        usage_error_message: row.get(23),
-        auto_reset_rate_limit_enabled: row.get(24),
-        auto_reset_rate_limit_threshold_percent: row.get(25),
+        codex_fast_enabled: row.get(13),
+        codex_image_generation_enabled: row.get(14),
+        codex_image_generation_max_concurrency: row.get(15),
+        last_refresh_at_ms: row.get(16),
+        last_error: row.get(17),
+        access_token: row.get(18),
+        plan_type: row.get(19),
+        primary_remaining_percent: row.get(20),
+        secondary_remaining_percent: row.get(21),
+        last_usage_checked_at_ms: row.get(22),
+        last_usage_success_at_ms: row.get(23),
+        usage_error_message: row.get(24),
+        auto_reset_rate_limit_enabled: row.get(25),
+        auto_reset_rate_limit_threshold_percent: row.get(26),
         default_environment,
-        session_capacity: serde_json::from_str(&row.get::<_, String>(27))
+        session_capacity: serde_json::from_str(&row.get::<_, String>(28))
             .context("decode Codex session capacity")?,
     })
 }

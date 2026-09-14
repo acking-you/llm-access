@@ -245,6 +245,9 @@ pub struct AdminCodexAccount {
     /// Rolling request starts allowed per minute for this upstream account.
     #[serde(default = "default_codex_account_rpm_limit")]
     pub request_rpm_limit: u64,
+    /// Whether this account may serve Codex fast/priority requests.
+    #[serde(default)]
+    pub codex_fast_enabled: bool,
     /// Whether this account may serve Codex image generation/edit requests.
     #[serde(default)]
     pub codex_image_generation_enabled: bool,
@@ -517,6 +520,8 @@ pub struct AdminCodexAccountPatch {
     pub request_rpm_limit: Option<u64>,
     /// Replacement session admission policy.
     pub session_capacity: Option<super::CodexSessionCapacityConfig>,
+    /// New Codex fast/priority account toggle.
+    pub codex_fast_enabled: Option<bool>,
     /// New Codex image generation/edit account toggle.
     pub codex_image_generation_enabled: Option<bool>,
     /// New per-account Codex image generation/edit concurrency cap.
@@ -693,6 +698,7 @@ mod tests {
             request_max_concurrency: None,
             request_rpm_limit: super::default_codex_account_rpm_limit(),
             request_min_start_interval_ms: None,
+            codex_fast_enabled: false,
             codex_image_generation_enabled: false,
             codex_image_generation_max_concurrency:
                 super::default_codex_image_generation_max_concurrency(),

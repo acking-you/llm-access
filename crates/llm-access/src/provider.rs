@@ -12,6 +12,7 @@ mod codex_content_review;
 mod codex_dispatch;
 mod codex_environment;
 mod codex_error_disposition;
+mod codex_fast_policy;
 mod codex_models;
 mod codex_session_affinity;
 mod codex_session_rejection;
