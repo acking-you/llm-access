@@ -196,6 +196,10 @@ pub struct ManagedAccountUsage {
     pub api_percent_used: Option<f64>,
     /// Grok included-credit usage percentage.
     pub credit_usage_percent: Option<f64>,
+    /// Grok usage-period proto enum name, for example
+    /// `USAGE_PERIOD_TYPE_WEEKLY`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_type: Option<String>,
     /// Cursor provider-calculated cost over the represented billing window.
     pub total_cost_cents: Option<f64>,
     /// Grok legacy included-credit limit in USD cents.

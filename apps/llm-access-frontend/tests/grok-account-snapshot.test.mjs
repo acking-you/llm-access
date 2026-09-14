@@ -25,9 +25,10 @@ test("public plan name takes precedence and raw Grok enums never label Heavy as 
   }
 });
 
-test("the observed weekly billing response without a percentage stays unknown", () => {
+test("a weekly window without creditUsagePercent is proto3 zero used, not unknown", () => {
   const current = account({
     credit_usage_percent: null,
+    period_type: "USAGE_PERIOD_TYPE_WEEKLY",
     on_demand_cap_cents: 0,
     on_demand_used_cents: 0,
     prepaid_balance_cents: 0,
@@ -35,8 +36,10 @@ test("the observed weekly billing response without a percentage stays unknown", 
     period_end: "2026-09-20T17:33:23Z",
   });
   const state = grokQuotaState(current, Date.parse("2026-09-15T00:00:00Z"));
-  assert.equal(state.kind, "not_reported");
-  assert.equal(state.remainingPercent, null);
+  assert.equal(state.kind, "reported");
+  assert.equal(state.remainingPercent, 100);
+  assert.equal(state.remainingLabel, "周限额剩余");
+  assert.equal(state.nextResetMs, Date.parse("2026-09-20T17:33:23Z"));
   assert.equal(accountPlanName(current), "SuperGrok Heavy");
 });
 
@@ -77,6 +80,10 @@ test("refresh feedback does not claim complete quota success for missing data or
   assert.equal(grokRefreshFeedback(account({})).tone, "info");
   assert.match(grokRefreshFeedback(account({})).message, /未知/);
   assert.equal(grokRefreshFeedback(account({ credit_usage_percent: 0 })).tone, "success");
+  assert.equal(grokRefreshFeedback(account({
+    period_type: "USAGE_PERIOD_TYPE_WEEKLY",
+    period_end: "2026-09-20T17:33:23Z",
+  })).tone, "success");
   const partial = account({}, { upstream_snapshot: { usage: { credit_usage_percent: 15 }, warnings: ["Grok settings failed"] } });
   assert.equal(grokRefreshFeedback(partial).tone, "warning");
   assert.equal(grokRefreshFeedback(account(null)).tone, "warning");

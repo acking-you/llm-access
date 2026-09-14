@@ -603,21 +603,9 @@ fn parse_grok_usage(value: &Value) -> anyhow::Result<ManagedAccountUsage> {
         .get("config")
         .filter(|config| config.is_object())
         .context("Grok billing response has no config object")?;
-    let credit_usage_percent = value_f64(config, "creditUsagePercent");
-    if config
-        .get("creditUsagePercent")
-        .is_some_and(|value| !value.is_null())
-    {
-        anyhow::ensure!(
-            credit_usage_percent.is_some_and(|value| value >= 0.0),
-            "Grok billing response has an invalid creditUsagePercent"
-        );
-    }
     let current_period = config.get("currentPeriod").unwrap_or(&Value::Null);
     Ok(ManagedAccountUsage {
-        // Missing usage is unknown, including after a weekly reset. It must
-        // not be turned into zero usage or used to redeem a reset credit.
-        credit_usage_percent,
+        credit_usage_percent: grok_credit_usage_percent(config)?,
         included_limit_cents: nested_cent(config, "monthlyLimit"),
         included_used_cents: nested_cent(config, "used"),
         on_demand_cap_cents: nested_cent(config, "onDemandCap"),
@@ -627,8 +615,58 @@ fn parse_grok_usage(value: &Value) -> anyhow::Result<ManagedAccountUsage> {
             .or_else(|| value_string(config, "billingPeriodStart")),
         period_end: value_string(current_period, "end")
             .or_else(|| value_string(config, "billingPeriodEnd")),
+        period_type: value_string(current_period, "type"),
         ..ManagedAccountUsage::default()
     })
+}
+
+/// Resolve Grok Build used-percent the same way grok-build's `/usage` path
+/// does.
+///
+/// `GET /billing?format=credits` is `GetGrokCreditsConfig`. Proto3 JSON omits a
+/// zero `creditUsagePercent`, so a live weekly window without that field is 0%
+/// used, not "unknown". `productUsage` for `PRODUCT_GROK_BUILD` and the legacy
+/// `used`/`monthlyLimit` cents pair are the documented fallbacks.
+fn grok_credit_usage_percent(config: &Value) -> anyhow::Result<Option<f64>> {
+    if config
+        .get("creditUsagePercent")
+        .is_some_and(|value| !value.is_null())
+    {
+        return value_f64(config, "creditUsagePercent")
+            .filter(|value| *value >= 0.0)
+            .map(Some)
+            .ok_or_else(|| anyhow!("Grok billing response has an invalid creditUsagePercent"));
+    }
+    if let Some(percent) = grok_build_product_usage_percent(config) {
+        return Ok(Some(percent));
+    }
+    match (nested_cent(config, "monthlyLimit"), nested_cent(config, "used")) {
+        (Some(limit), Some(used)) if limit > 0 => {
+            return Ok(Some(((used as f64) / (limit as f64) * 100.0).min(100.0)));
+        },
+        _ => {},
+    }
+    let has_period = current_period_object(config).is_some()
+        || value_string(config, "billingPeriodStart").is_some()
+        || value_string(config, "billingPeriodEnd").is_some();
+    Ok(has_period.then_some(0.0))
+}
+
+fn current_period_object(config: &Value) -> Option<&Value> {
+    config
+        .get("currentPeriod")
+        .filter(|value| value.is_object())
+}
+
+fn grok_build_product_usage_percent(config: &Value) -> Option<f64> {
+    config
+        .get("productUsage")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|row| row.get("product").and_then(Value::as_str) == Some("PRODUCT_GROK_BUILD"))
+        .and_then(|row| value_f64(row, "usagePercent"))
+        .filter(|value| *value >= 0.0)
 }
 
 fn nested_cent(value: &Value, field: &str) -> Option<i64> {
@@ -738,17 +776,20 @@ mod tests {
     }
 
     #[test]
-    fn grok_missing_usage_never_becomes_zero_and_invalid_billing_is_rejected() {
+    fn grok_omitted_weekly_percent_is_proto3_zero_and_invalid_billing_is_rejected() {
         let value = json!({"config": {
             "currentPeriod": {"type":"USAGE_PERIOD_TYPE_WEEKLY", "start":"2026-09-13T17:33:23Z", "end":"2026-09-20T17:33:23Z"},
             "onDemandCap":{"val":0}, "onDemandUsed":{"val":0},
             "prepaidBalance":{"val":0}, "isUnifiedBillingUser":true
         }});
         let usage = parse_grok_usage(&value).unwrap();
-        assert_eq!(usage.credit_usage_percent, None);
+        assert_eq!(usage.credit_usage_percent, Some(0.0));
+        assert_eq!(usage.period_type.as_deref(), Some("USAGE_PERIOD_TYPE_WEEKLY"));
         assert_eq!(usage.included_limit_cents, None);
         assert_eq!(usage.prepaid_balance_cents, Some(0));
         assert_eq!(usage.period_end.as_deref(), Some("2026-09-20T17:33:23Z"));
+        let empty = parse_grok_usage(&json!({"config":{}})).unwrap();
+        assert_eq!(empty.credit_usage_percent, None);
         for percent in [json!(0), json!(100), json!(120), json!("37.5")] {
             let parsed =
                 parse_grok_usage(&json!({"config":{"creditUsagePercent":percent}})).unwrap();
@@ -764,6 +805,42 @@ mod tests {
         ] {
             assert!(parse_grok_usage(&invalid).is_err(), "accepted {invalid}");
         }
+    }
+
+    #[test]
+    fn grok_usage_prefers_explicit_percent_then_product_usage_then_legacy_cents() {
+        let from_product = parse_grok_usage(&json!({
+            "config": {
+                "productUsage": [
+                    {"product": "PRODUCT_OTHER", "usagePercent": 9.0},
+                    {"product": "PRODUCT_GROK_BUILD", "usagePercent": 61.2}
+                ],
+                "monthlyLimit": {"val": 1000},
+                "used": {"val": 250}
+            }
+        }))
+        .unwrap();
+        assert_eq!(from_product.credit_usage_percent, Some(61.2));
+        let from_cents = parse_grok_usage(&json!({
+            "config": {"monthlyLimit": {"val": 1000}, "used": {"val": 250}}
+        }))
+        .unwrap();
+        assert_eq!(from_cents.credit_usage_percent, Some(25.0));
+        let preferred = parse_grok_usage(&json!({
+            "config": {
+                "creditUsagePercent": 4.0,
+                "productUsage": [{"product": "PRODUCT_GROK_BUILD", "usagePercent": 61.2}],
+                "monthlyLimit": {"val": 1000},
+                "used": {"val": 250}
+            }
+        }))
+        .unwrap();
+        assert_eq!(preferred.credit_usage_percent, Some(4.0));
+        let zero_limit = parse_grok_usage(&json!({
+            "config": {"monthlyLimit": {"val": 0}, "used": {"val": 26}}
+        }))
+        .unwrap();
+        assert_eq!(zero_limit.credit_usage_percent, None);
     }
 
     async fn grok_metadata_fixture(
@@ -825,7 +902,7 @@ mod tests {
         .await;
         assert_eq!(result.snapshot.identity.subscription_tier.as_deref(), Some("SuperGrokPro"));
         assert_eq!(result.snapshot.plan.unwrap().name.as_deref(), Some("SuperGrok Heavy"));
-        assert_eq!(result.snapshot.usage.unwrap().credit_usage_percent, None);
+        assert_eq!(result.snapshot.usage.unwrap().credit_usage_percent, Some(0.0));
         assert!(result.snapshot.warnings.is_empty());
     }
 

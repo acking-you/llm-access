@@ -5,11 +5,13 @@ import { formatPercent, formatTime, type JsonObject } from "./model";
 export function GrokAccountQuota({ account, detail = false }: { account: JsonObject; detail?: boolean }) {
   const state = grokQuotaState(account);
   const current = state.kind === "reported";
+  const remainingPrefix = current ? `${state.remainingLabel} ` : `上次记录${state.remainingLabel} `;
   return <div className="grok-account-quota">
     <div><Pill tone={state.tone}>{state.label}</Pill></div>
     {state.remainingPercent !== null ? <strong className="tabular">
-      {current ? "剩余 " : "上次记录剩余 "}{formatPercent(state.remainingPercent)}
+      {remainingPrefix}{formatPercent(state.remainingPercent)}
     </strong> : null}
+    {state.nextResetMs !== null ? <small>下次刷新：{formatTime(state.nextResetMs)}</small> : null}
     {!detail ? <small>{accountPlanName(account)}</small> : <>
       {current && state.remainingPercent !== null ? <ProgressBar value={state.remainingPercent} tone={state.tone} /> : null}
       <p className="small muted">{state.description}</p>
