@@ -53,6 +53,16 @@ impl ResponsesCompatibility {
     }
     /// Lower request extensions without changing client call identifiers.
     pub fn prepare(body: &mut Value, opaque_policy: OpaqueContextPolicy) -> Result<Self> {
+        Self::prepare_with_native_reasoning(body, opaque_policy, &[])
+    }
+
+    /// Preserve only opaque reasoning formats understood by the selected
+    /// provider.
+    pub fn prepare_with_native_reasoning(
+        body: &mut Value,
+        opaque_policy: OpaqueContextPolicy,
+        native_reasoning_prefixes: &[&str],
+    ) -> Result<Self> {
         super::request::normalize_request(body)?;
         let mut adapter = Self {
             client_tools: body.get("tools").cloned(),
@@ -90,7 +100,7 @@ impl ResponsesCompatibility {
         }
         if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
             for item in input {
-                adapter.lower_item(item, opaque_policy)?;
+                adapter.lower_item(item, opaque_policy, native_reasoning_prefixes)?;
             }
         }
         if let Some(choice) = body.get_mut("tool_choice") {
@@ -141,7 +151,12 @@ impl ResponsesCompatibility {
         })
     }
 
-    fn lower_item(&mut self, item: &mut Value, policy: OpaqueContextPolicy) -> Result<()> {
+    fn lower_item(
+        &mut self,
+        item: &mut Value,
+        policy: OpaqueContextPolicy,
+        native_reasoning_prefixes: &[&str],
+    ) -> Result<()> {
         // Codex's optional null is equivalent to omission. Grok's sequence
         // decoder accepts omission but rejects explicit null reasoning content.
         if item["type"] == "reasoning" {
@@ -161,9 +176,16 @@ impl ResponsesCompatibility {
             .unwrap_or("message")
         {
             "reasoning" | "compaction" if matches!(policy, OpaqueContextPolicy::PlaintextOnly) => {
+                let native_reasoning = item["type"] == "reasoning"
+                    && item["encrypted_content"].as_str().is_some_and(|data| {
+                        native_reasoning_prefixes
+                            .iter()
+                            .any(|prefix| data.starts_with(prefix))
+                    });
                 if item
                     .get("encrypted_content")
                     .is_some_and(|value| !value.is_null())
+                    && !native_reasoning
                 {
                     self.omitted_encrypted_parts += 1;
                     item.as_object_mut()

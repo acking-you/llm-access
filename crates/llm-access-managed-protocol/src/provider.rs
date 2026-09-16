@@ -32,6 +32,11 @@ pub trait Provider: Send + Sync {
         Default::default()
     }
     fn supported_models(&self) -> Vec<String>;
+    /// Provider-owned opaque reasoning formats that can be replayed natively.
+    /// Unrecognized formats still follow the request's cross-provider policy.
+    fn native_reasoning_prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
     async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response;
     async fn handle_count_tokens(&self, body: MessagesRequest, ctx: RequestContext) -> Response;
     async fn handle_responses(

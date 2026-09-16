@@ -235,6 +235,9 @@ impl Provider for AntigravityProvider {
     fn supported_models(&self) -> Vec<String> {
         MODELS.iter().map(|x| (*x).into()).collect()
     }
+    fn native_reasoning_prefixes(&self) -> &'static [&'static str] {
+        &[CALL_SIGNATURE_PREFIX, search::REPLAY_PREFIX]
+    }
     async fn handle_count_tokens(&self, body: MessagesRequest, _ctx: RequestContext) -> Response {
         let text = body
             .messages
@@ -966,10 +969,14 @@ mod tests {
             "r",
             "gemini-fixture",
         );
-        let request = llm_access_managed_protocol::openai::responses_to_messages(
-            &json!({"input":response["output"]}),
-        )
-        .unwrap();
+        let mut history = json!({"input":response["output"]});
+        let adaptation = llm_access_managed_protocol::openai::compatibility::ResponsesCompatibility::prepare_with_native_reasoning(
+            &mut history,
+            llm_access_managed_protocol::openai::compatibility::OpaqueContextPolicy::PlaintextOnly,
+            AntigravityProvider::new().native_reasoning_prefixes(),
+        ).unwrap();
+        assert_eq!(adaptation.diagnostics()["omitted_encrypted_parts"], 0);
+        let request = llm_access_managed_protocol::openai::responses_to_messages(&history).unwrap();
         let replay = messages_to_gemini(&request);
         assert_eq!(replay["contents"][0]["parts"][0]["thoughtSignature"], "opaque-buffered");
         assert_eq!(replay["contents"][0]["parts"][0]["functionCall"]["id"], "up-buffered");

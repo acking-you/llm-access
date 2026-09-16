@@ -7,6 +7,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use axum::response::IntoResponse;
 use llm_access_core::{store::ManagedAccountProvider, usage::ModerationFallbackTrace};
 
 use super::*;
@@ -139,6 +140,7 @@ struct Call {
 
 struct Stub {
     name: &'static str,
+    native_reasoning_prefixes: &'static [&'static str],
     reply: Mutex<Option<Response>>,
     calls: Arc<Mutex<Vec<Call>>>,
 }
@@ -151,6 +153,7 @@ impl Stub {
     ) -> Arc<dyn Provider> {
         Arc::new(Self {
             name,
+            native_reasoning_prefixes: &[],
             reply: Mutex::new(Some(reply)),
             calls: Arc::clone(calls),
         })
@@ -198,6 +201,9 @@ impl Provider for Stub {
     }
     fn supported_models(&self) -> Vec<String> {
         vec!["grok-4.6".into()]
+    }
+    fn native_reasoning_prefixes(&self) -> &'static [&'static str] {
+        self.native_reasoning_prefixes
     }
     async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
         self.respond(serde_json::to_value(body).unwrap(), ctx)
@@ -592,6 +598,61 @@ async fn two_failed_transports_stop_and_return_last_http_error() {
 use futures_util::StreamExt;
 
 use crate::registry::ProviderRegistry;
+
+#[tokio::test]
+async fn http_fallback_preserves_only_selected_providers_native_reasoning() {
+    for prefixes in [&[][..], &["fixture_native:"][..]] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (managed, _) = both();
+        let mut registry = TestRegistry::new();
+        registry.register_test_provider(Arc::new(Stub {
+            name: "grok",
+            native_reasoning_prefixes: prefixes,
+            reply: Mutex::new(Some(
+                axum::Json(json!({"id":"response", "object":"response",
+                "status":"completed", "model":"grok-4.6", "output":[]}))
+                .into_response(),
+            )),
+            calls: Arc::clone(&calls),
+        }));
+        let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+        let app = crate::server::app_with_monitor(Arc::new(registry), Some(monitor))
+            .layer(axum::Extension(managed));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/v1/responses"))
+            .json(&json!({"model":"grok-4.6", "stream":false,"input":[
+                {"role":"user","content":"continue"},
+                {"type":"reasoning","summary":[],"encrypted_content":"fixture_native:signed-call"},
+                {"type":"reasoning","summary":[],"encrypted_content":"foreign-encrypted-context"},
+                {"type":"compaction","encrypted_content":"fixture_native:not-reasoning"}
+            ]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.bytes().await.unwrap();
+        let completion = tokio::time::timeout(Duration::from_secs(2), completions.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let calls = calls.lock().unwrap();
+        let input = &calls[0].body["input"];
+        assert_eq!(input[1].get("encrypted_content").is_some(), !prefixes.is_empty());
+        if !prefixes.is_empty() {
+            assert_eq!(input[1]["encrypted_content"], "fixture_native:signed-call");
+        }
+        assert!(input[2].get("encrypted_content").is_none());
+        assert_eq!(input[3]["type"], "message");
+        assert_eq!(
+            completion.responses_adaptation.unwrap()["omitted_encrypted_parts"],
+            if prefixes.is_empty() { 3 } else { 2 }
+        );
+        server.abort();
+    }
+}
 
 #[test]
 fn opaque_or_server_only_continuations_are_not_silently_replayed() {

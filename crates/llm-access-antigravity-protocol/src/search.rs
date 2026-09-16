@@ -26,7 +26,7 @@ use super::{AntigravityProvider, Output, extract_output, message_value};
 use crate::usage::UsageTracker;
 
 pub(super) const FUNCTION_NAME: &str = "__antigravity_web_search";
-const REPLAY_PREFIX: &str = "ag_search_v1:";
+pub(super) const REPLAY_PREFIX: &str = "ag_search_v1:";
 type Error = (StatusCode, String);
 type RpcStream = BoxStream<'static, Result<Value, Error>>;
 

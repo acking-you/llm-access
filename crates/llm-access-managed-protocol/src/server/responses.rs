@@ -162,16 +162,22 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
     } else {
         crate::openai::compatibility::OpaqueContextPolicy::Reject
     };
-    let compatibility = match crate::openai::compatibility::ResponsesCompatibility::prepare(
-        &mut normalized,
-        opaque_policy,
-    ) {
-        Ok(adapter) => adapter,
-        Err(error) => {
-            request_guard.failed(StatusCode::BAD_REQUEST, error.to_string());
-            return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
-        },
-    };
+    let compatibility =
+        match crate::openai::compatibility::ResponsesCompatibility::prepare_with_native_reasoning(
+            &mut normalized,
+            opaque_policy,
+            provider.native_reasoning_prefixes(),
+        ) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                request_guard.failed(StatusCode::BAD_REQUEST, error.to_string());
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    error.to_string(),
+                );
+            },
+        };
     if let Some(monitor) = &state.monitor {
         monitor.responses_adaptation_updated(&req_id, compatibility.diagnostics());
     }
