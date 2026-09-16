@@ -187,7 +187,12 @@ async fn shared_policy_gate(
             key_name: key.key_name.clone(),
             account_group_id_at_event: policy.account_group_id_at_event.clone(),
             route_strategy_at_event: policy.route_strategy_at_event.as_storage_str().to_string(),
-            moderation_enabled: policy.moderation_enabled,
+            // The source gateway owns moderation for authenticated internal
+            // hops. Re-scanning here would ban the reviewer's policy prompt
+            // or reject content already assigned to the fallback chain.
+            // Trust requires this provider's configured internal credential;
+            // a public caller cannot opt out by copying correlation headers.
+            moderation_enabled: policy.moderation_enabled && moderation_fallback.is_none(),
         },
         request_metadata,
         pool,
@@ -678,21 +683,28 @@ mod tests {
             .update_admin_runtime_config(config.clone())
             .await
             .expect("save config");
-        let headers = fallback_headers();
-        for (provider, key, expected) in [
-            (ProviderType::Cursor, "grok-secret", true),
-            (ProviderType::Antigravity, "ag-secret", true),
-            (ProviderType::Antigravity, "grok-secret", false),
-            (ProviderType::Cursor, "ag-secret", false),
-            (ProviderType::Antigravity, "ordinary-user-key", false),
-            (ProviderType::Antigravity, "", false),
-        ] {
-            let trace = trusted_moderation_fallback_trace(&store, provider, key, &headers)
-                .await
-                .expect("load trust config");
-            assert_eq!(trace.is_some(), expected);
-            if let Some(trace) = trace {
-                assert_eq!(trace.cursor_usage_event_id, "llm-usage-cursor");
+        let mut headers = fallback_headers();
+        for trigger in ["moderation", "key_route", "key_route_review"] {
+            headers.insert(
+                llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER,
+                HeaderValue::from_static(trigger),
+            );
+            for (provider, key, expected) in [
+                (ProviderType::Cursor, "grok-secret", true),
+                (ProviderType::Antigravity, "ag-secret", true),
+                (ProviderType::Antigravity, "grok-secret", false),
+                (ProviderType::Cursor, "ag-secret", false),
+                (ProviderType::Antigravity, "ordinary-user-key", false),
+                (ProviderType::Antigravity, "", false),
+            ] {
+                let trace = trusted_moderation_fallback_trace(&store, provider, key, &headers)
+                    .await
+                    .expect("load trust config");
+                assert_eq!(trace.is_some(), expected, "{provider:?}: {trigger}");
+                if let Some(trace) = trace {
+                    assert_eq!(trace.cursor_usage_event_id, "llm-usage-cursor");
+                    assert_eq!(trace.trigger, trigger);
+                }
             }
         }
         config.moderation_fallback_additional_targets[0].api_key = "rotated-ag-secret".into();

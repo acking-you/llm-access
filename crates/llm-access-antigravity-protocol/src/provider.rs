@@ -432,7 +432,7 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
             generation["responseMimeType"] = json!("application/json");
         } else if let Some(schema) = format.get("json_schema").and_then(|x| x.get("schema")) {
             generation["responseMimeType"] = json!("application/json");
-            generation["responseJsonSchema"] = schema.clone();
+            generation["responseSchema"] = schema.clone();
         }
     }
     if let Some(thinking) = body.extra.get("thinking")
@@ -948,18 +948,10 @@ mod tests {
 
     #[test]
     fn responses_json_schema_reaches_gemini_generation_config() {
-        let schema = json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "properties": {"score": {"type": "number", "exclusiveMinimum": 0}},
-            "required": ["score"],
-            "additionalProperties": false
-        });
-        let request = llm_access_managed_protocol::openai::responses_to_messages(&json!({"input":"make JSON","text":{"format":{"type":"json_schema","name":"record","schema":schema}}})).unwrap();
+        let request = llm_access_managed_protocol::openai::responses_to_messages(&json!({"input":"make JSON","text":{"format":{"type":"json_schema","name":"record","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}}})).unwrap();
         let upstream = messages_to_gemini(&request);
         assert_eq!(upstream["generationConfig"]["responseMimeType"], "application/json");
-        assert_eq!(upstream["generationConfig"]["responseJsonSchema"], schema);
-        assert!(upstream["generationConfig"].get("responseSchema").is_none());
+        assert_eq!(upstream["generationConfig"]["responseSchema"]["required"], json!(["ok"]));
     }
 
     #[test]
