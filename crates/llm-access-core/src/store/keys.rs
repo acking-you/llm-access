@@ -87,6 +87,9 @@ pub struct AdminKey {
     /// Cursor-compatible target.
     #[serde(default)]
     pub moderation_fallback_enabled: bool,
+    /// Per-key managed-provider chain, independent of Codex accounts.
+    #[serde(default)]
+    pub codex_fallback: crate::store::CodexFallbackConfig,
     /// Whether Codex fast/priority requests are allowed for this key.
     pub codex_fast_enabled: bool,
     /// Whether model profiles may activate Responses Lite for this key.
@@ -368,6 +371,8 @@ pub fn apply_admin_key_query(keys: &mut Vec<AdminKey>, query: &AdminKeyPageQuery
 /// New admin key row after request validation and secret generation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewAdminKey {
+    /// Per-key managed-provider chain.
+    pub codex_fallback: crate::store::CodexFallbackConfig,
     /// Key id.
     pub id: String,
     /// Human-readable name.
@@ -427,6 +432,8 @@ pub struct AdminKeyPatch {
     pub moderation_enabled: Option<bool>,
     /// New AI-reviewed moderation fallback toggle.
     pub moderation_fallback_enabled: Option<bool>,
+    /// Per-key managed-provider chain, independent of Codex accounts.
+    pub codex_fallback: Option<crate::store::CodexFallbackConfig>,
     /// New Codex fast toggle.
     pub codex_fast_enabled: Option<bool>,
     /// New Codex Responses Lite toggle.
@@ -510,6 +517,7 @@ mod tests {
             request_min_start_interval_ms: None,
             moderation_enabled: true,
             moderation_fallback_enabled: false,
+            codex_fallback: Default::default(),
             codex_fast_enabled: true,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,

@@ -71,6 +71,8 @@ pub struct KeyRouteConfig {
     pub moderation_enabled: bool,
     /// Whether an AI-reviewed moderation rejection uses the global fallback.
     pub moderation_fallback_enabled: bool,
+    /// Per-key managed-provider chain, independent of Codex accounts.
+    pub codex_fallback: llm_access_core::store::CodexFallbackConfig,
     /// Whether Codex fast/priority requests are enabled for this key.
     pub codex_fast_enabled: bool,
     /// Whether model profiles may activate Responses Lite for this key.

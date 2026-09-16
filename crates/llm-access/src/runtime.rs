@@ -2792,6 +2792,8 @@ mod tests {
     #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
     fn sample_authenticated_key() -> AuthenticatedKey {
         AuthenticatedKey {
+            request_max_concurrency: None,
+            request_min_start_interval_ms: None,
             key_id: "key-runtime".to_string(),
             key_name: "runtime".to_string(),
             provider_type: "kiro".to_string(),
@@ -2800,6 +2802,7 @@ mod tests {
             quota_billable_limit: 100,
             billable_tokens_used: 5,
             moderation_fallback_enabled: false,
+            codex_fallback: Default::default(),
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,

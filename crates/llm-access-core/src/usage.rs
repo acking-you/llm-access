@@ -30,9 +30,19 @@ pub const MODERATION_FALLBACK_SOURCE_KEY_HEADER: &str =
 pub const MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER: &str =
     "x-llm-access-moderation-fallback-source-provider";
 
+/// Trigger for a trusted managed-provider hop.
+pub const MODERATION_FALLBACK_TRIGGER_HEADER: &str = "x-llm-access-fallback-trigger";
+
+fn default_fallback_trigger() -> String {
+    "moderation".into()
+}
+
 /// Stable parent/child identity shared by both sides of one fallback request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModerationFallbackTrace {
+    /// moderation, key_route, or key_route_review.
+    #[serde(default = "default_fallback_trigger")]
+    pub trigger: String,
     /// Logical fallback invocation id.
     pub invocation_id: String,
     /// Usage event written against the source Codex/Kiro key.

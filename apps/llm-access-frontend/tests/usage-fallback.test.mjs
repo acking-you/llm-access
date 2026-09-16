@@ -105,3 +105,25 @@ test("Antigravity fallback retains preceding failed attempts and their usage lin
   assert.equal(result.previousAttempts[0].status, "429");
   assert.equal(result.targetModel, "claude-sonnet-4-6");
 });
+
+
+test("key-selected chains and nested reviews keep distinct reasons and event links", () => {
+  for (const trigger of ["key_route", "key_route_review"]) {
+    const result = moderationFallback({ ...source, routing_diagnostics_json: {
+      special_request_type: "codex_key_fallback",
+      moderation_fallback: { target_model: "gemini-3.8-flash-tiered", target_provider: "antigravity", trace: { ...trace, trigger, review_id: "" } },
+    } });
+    assert.equal(result.trigger, trigger);
+    assert.equal(result.targetProvider, "antigravity");
+    assert.equal(result.reviewId, "");
+    assert.equal(result.sourceEventId, trace.source_usage_event_id);
+    assert.match(result.label, trigger === "key_route" ? /Key 模型链/ : /模型链审核/);
+    const inner = moderationFallback({ ...provider, provider_type: "antigravity", routing_diagnostics_json: {
+      special_request_type: "codex_key_fallback_provider", moderation_fallback: { ...trace, trigger },
+    } });
+    assert.equal(inner.role, "provider");
+    assert.equal(inner.trigger, trigger);
+    assert.equal(inner.targetProvider, "antigravity");
+    assert.equal(inner.sourceEventId, result.sourceEventId);
+  }
+});

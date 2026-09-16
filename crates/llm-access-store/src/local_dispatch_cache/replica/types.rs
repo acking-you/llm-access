@@ -167,6 +167,8 @@ pub struct KeyDispatchEntry {
 impl KeyDispatchEntry {
     pub(crate) fn authenticated_key(&self) -> AuthenticatedKey {
         AuthenticatedKey {
+            request_max_concurrency: self.policy.request_max_concurrency,
+            request_min_start_interval_ms: self.policy.request_min_start_interval_ms,
             key_id: self.key_id.clone(),
             key_name: self.key_name.clone(),
             provider_type: self.provider_type.clone(),
@@ -179,6 +181,7 @@ impl KeyDispatchEntry {
             codex_account_rpm_exempt: self.codex_account_rpm_exempt,
             kiro_thinking_guard_enabled: self.kiro_thinking_guard_enabled,
             moderation_fallback_enabled: self.policy.moderation_fallback_enabled,
+            codex_fallback: self.policy.codex_fallback.clone(),
         }
     }
 
@@ -201,6 +204,8 @@ pub struct KeyRoutePolicy {
     pub moderation_enabled: bool,
     /// Reviewed moderation fallback enabled.
     pub moderation_fallback_enabled: bool,
+    /// Per-key managed-provider chain, independent of Codex accounts.
+    pub codex_fallback: llm_access_core::store::CodexFallbackConfig,
     /// Request validation.
     pub request_validation_enabled: bool,
     /// Cache estimation.
@@ -280,6 +285,7 @@ impl Default for KeyRoutePolicy {
             stream_idle_timeout_ms: DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS,
             moderation_enabled: true,
             moderation_fallback_enabled: false,
+            codex_fallback: Default::default(),
             request_validation_enabled: true,
             cache_estimation_enabled: true,
             zero_cache_debug_enabled: false,

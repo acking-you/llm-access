@@ -4,6 +4,8 @@ export interface ModerationFallback {
   role: "source" | "provider";
   label: string;
   targetModel: string;
+  targetProvider: string;
+  trigger: string;
   reviewId: string;
   sourceEventId: string;
   providerEventId: string;
@@ -33,9 +35,9 @@ export function moderationFallback(row: JsonObject): ModerationFallback | null {
     catch { return null; }
   }
   const kind = diagnostics.special_request_type;
-  if (kind !== "moderation_fallback" && kind !== "moderation_fallback_provider") return null;
+  if (!["moderation_fallback", "moderation_fallback_provider", "codex_key_fallback", "codex_key_fallback_provider"].includes(String(kind))) return null;
 
-  const role = kind === "moderation_fallback" ? "source" : "provider";
+  const role = kind === "moderation_fallback" || kind === "codex_key_fallback" ? "source" : "provider";
   const fallback = object(diagnostics.moderation_fallback);
   const trace = role === "source" ? object(fallback.trace) : fallback;
   const chain = object(diagnostics.moderation_fallback_chain);
@@ -43,8 +45,10 @@ export function moderationFallback(row: JsonObject): ModerationFallback | null {
     || (role === "provider" ? string(row.model) : "");
   return {
     role,
-    label: `审核 Fallback · ${role === "source" ? "源请求" : "内部调用"} → ${targetModel || "目标未记录"}`,
+    label: `${string(trace.trigger) === "key_route_review" ? "模型链审核" : String(kind).startsWith("codex_key_fallback") ? "Key 模型链" : "审核 Fallback"} · ${role === "source" ? "源请求" : "内部调用"} → ${targetModel || "目标未记录"}`,
     targetModel,
+    targetProvider: string(fallback.target_provider) || (role === "provider" ? string(row.provider_type) : ""),
+    trigger: string(trace.trigger) || "moderation",
     reviewId: string(fallback.review_id) || string(trace.review_id),
     sourceEventId: string(trace.source_usage_event_id) || (role === "source" ? string(row.id) : ""),
     providerEventId: string(trace.cursor_usage_event_id) || (role === "provider" ? string(row.id) : ""),

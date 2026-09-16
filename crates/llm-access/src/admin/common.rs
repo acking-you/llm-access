@@ -543,6 +543,10 @@ pub(crate) fn normalize_key_patch(
         request_min_start_interval_ms,
         moderation_enabled: request.moderation_enabled,
         moderation_fallback_enabled: request.moderation_fallback_enabled,
+        codex_fallback: request
+            .codex_fallback
+            .map(|config| config.normalize().map_err(bad_request))
+            .transpose()?,
         codex_fast_enabled: request.codex_fast_enabled,
         codex_responses_lite_enabled: request.codex_responses_lite_enabled,
         codex_full_request_logging_enabled: request.codex_full_request_logging_enabled,

@@ -26,6 +26,10 @@ use crate::provider::RouteStrategy;
 /// Key state used on the hot request path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedKey {
+    /// Per-key concurrency cap, independent of account selection.
+    pub request_max_concurrency: Option<u64>,
+    /// Per-key pacing interval, independent of account selection.
+    pub request_min_start_interval_ms: Option<u64>,
     /// Key id.
     pub key_id: String,
     /// Key display name.
@@ -51,6 +55,8 @@ pub struct AuthenticatedKey {
     /// Whether an AI-reviewed moderation rejection falls back to the global
     /// Cursor-compatible target.
     pub moderation_fallback_enabled: bool,
+    /// Per-key managed-provider chain, independent of Codex accounts.
+    pub codex_fallback: crate::store::CodexFallbackConfig,
 }
 
 /// Resolved proxy settings for one upstream provider request.

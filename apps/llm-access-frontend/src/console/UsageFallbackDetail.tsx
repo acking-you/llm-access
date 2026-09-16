@@ -51,13 +51,15 @@ export function UsageFallbackDetail(props: {
   };
 
   return (
-    <section className="console-usage-section console-fallback-section" aria-label="审核 Fallback 溯源">
+    <section className="console-usage-section console-fallback-section" aria-label="模型调用链溯源">
       <div className="console-fallback-heading">
-        <h3>审核 Fallback 溯源</h3>
+        <h3>模型调用链溯源</h3>
         <Pill tone={fallback.role === "source" ? "warning" : "info"}>{fallback.role === "source" ? "原始请求" : "内部调用"}</Pill>
       </div>
       <p className="console-muted">源请求 Usage 记录用户侧计费，关联的内部调用 Usage 记录上游成本；同一回退链共享 Invocation ID。连接失败等未进入目标服务的尝试可能只有源记录。是否执行成功请结合 HTTP 状态和流结束状态。</p>
       <KeyValueGrid items={[
+        { label: "触发原因", value: fallback.trigger === "key_route" ? "Key 独立模型链" : fallback.trigger === "key_route_review" ? "模型链安全审核" : "审核拒绝回退" },
+        { label: "目标渠道", value: fallback.targetProvider || "查看内部调用" },
         { label: "目标模型", value: fallback.targetModel || "未记录" },
         ...(fallback.role === "source" ? [{ label: "回退步骤", value: `${fallback.attempt} / ${fallback.targetCount}` }] : []),
         { label: "来源 Provider", value: fallback.sourceProvider || "未记录" },
@@ -74,7 +76,7 @@ export function UsageFallbackDetail(props: {
       </div> : null}
       <div className="console-fallback-review-id">
         <span>Review ID</span>
-        <code>{fallback.reviewId || "未记录"}</code>
+        <code>{fallback.reviewId || (fallback.trigger === "key_route" ? "本次未触发模型复核" : "未记录")}</code>
         {fallback.reviewId ? <button type="button" className="icon-btn ghost" aria-label="复制 Review ID" title="复制 Review ID" onClick={() => void copyReview()}>{copied ? <Check size={15} /> : <Copy size={15} />}</button> : null}
       </div>
       {copyError ? <p role="status">复制失败，请手动选择上面的 Review ID。</p> : null}

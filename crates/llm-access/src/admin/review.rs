@@ -126,6 +126,7 @@ pub(crate) async fn approve_and_issue_llm_gateway_token_request(
     let key = if current.issued_key_id.is_none() {
         let secret = generate_secret();
         Some(NewAdminKey {
+            codex_fallback: Default::default(),
             id: generate_id("llm-key"),
             name: normalize_name(&format!("wish-{}", current.request_id))
                 .unwrap_or_else(|_| format!("wish-{}", current.request_id)),
@@ -385,6 +386,7 @@ pub(crate) async fn approve_and_issue_llm_gateway_account_contribution_request(
                 created_at_ms: action.updated_at_ms,
             }),
             Some(NewAdminKey {
+                codex_fallback: Default::default(),
                 id: generate_id("llm-key"),
                 name,
                 key_hash: sha256_hex(secret.as_bytes()),

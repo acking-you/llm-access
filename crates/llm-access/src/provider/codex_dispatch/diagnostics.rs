@@ -524,7 +524,7 @@ pub(super) async fn reject_codex_content_review_failure(
     let public_message =
         format!("Content review is temporarily unavailable. Review id: {}.", failure.review_id);
     let status = failure.failure.status();
-    meta.routing_diagnostics_json = Some(failure.diagnostics.to_string());
+    merge_routing_diagnostics_json(meta, &failure.diagnostics.to_string());
     capture_client_request_body_json(meta, body);
     capture_error_message(meta, &failure.failure.message);
     meta.capture_error_class(failure.failure.kind);

@@ -90,6 +90,12 @@ pub(crate) struct RequestCache {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct CachedAuthenticatedKey {
+    /// Per-key concurrency cap, independent of account selection.
+    #[serde(default)]
+    pub request_max_concurrency: Option<u64>,
+    /// Per-key pacing interval, independent of account selection.
+    #[serde(default)]
+    pub request_min_start_interval_ms: Option<u64>,
     pub key_id: String,
     pub key_name: String,
     pub provider_type: String,
@@ -108,6 +114,9 @@ pub(crate) struct CachedAuthenticatedKey {
     pub kiro_thinking_guard_enabled: bool,
     #[serde(default)]
     pub moderation_fallback_enabled: bool,
+    /// Per-key managed-provider chain, independent of Codex accounts.
+    #[serde(default)]
+    pub codex_fallback: llm_access_core::store::CodexFallbackConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1168,6 +1177,8 @@ mod tests {
 
     fn cached_key() -> super::CachedAuthenticatedKey {
         super::CachedAuthenticatedKey {
+            request_max_concurrency: None,
+            request_min_start_interval_ms: None,
             key_id: "key-1".to_string(),
             key_name: "codex key".to_string(),
             provider_type: "codex".to_string(),
@@ -1176,6 +1187,7 @@ mod tests {
             quota_billable_limit: 1000,
             billable_tokens_used: 10,
             moderation_fallback_enabled: false,
+            codex_fallback: Default::default(),
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
@@ -1398,6 +1410,8 @@ mod tests {
     #[test]
     fn cached_authenticated_key_round_trips_as_json() {
         let payload = super::CachedAuthenticatedKey {
+            request_max_concurrency: None,
+            request_min_start_interval_ms: None,
             key_id: "key-1".to_string(),
             key_name: "demo".to_string(),
             provider_type: "codex".to_string(),
@@ -1406,6 +1420,7 @@ mod tests {
             quota_billable_limit: 1234,
             billable_tokens_used: 321,
             moderation_fallback_enabled: false,
+            codex_fallback: Default::default(),
             codex_responses_lite_enabled: false,
             codex_full_request_logging_enabled: true,
             codex_account_rpm_exempt: true,

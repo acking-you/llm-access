@@ -294,7 +294,11 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
     config: &AdminRuntimeConfig,
     deps: &ProviderDispatchDeps,
 ) -> Result<P::Decision, ReviewFailure> {
-    let review_key = resolve_review_key(config, deps).await?;
+    let review_key = if review.source_key.codex_fallback.enabled {
+        review.source_key.clone()
+    } else {
+        resolve_review_key(config, deps).await?
+    };
     let kind = policy.kind();
     let developer_prompt = policy.developer_prompt();
     let schema_name = policy.schema_name();
@@ -1082,19 +1086,24 @@ pub(super) async fn record_synthetic_review_failure(
     failure: &ReviewFailure,
     deps: &ProviderDispatchDeps,
 ) {
-    let Some(key_id) = config.kiro_thinking_guard_codex_key_id.as_deref() else {
-        return;
-    };
-    let Ok(Some(key)) = deps.admin_key_store.get_admin_key(key_id).await else {
-        return;
+    let (key_id, key_name) = if source_key.codex_fallback.enabled {
+        (source_key.key_id.clone(), source_key.key_name.clone())
+    } else {
+        let Some(key_id) = config.kiro_thinking_guard_codex_key_id.as_deref() else {
+            return;
+        };
+        let Ok(Some(key)) = deps.admin_key_store.get_admin_key(key_id).await else {
+            return;
+        };
+        (key.id, key.name)
     };
     let event = UsageEvent {
         event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
         created_at_ms: now_millis(),
         provider_type: ProviderType::Codex,
         protocol_family: ProtocolFamily::OpenAi,
-        key_id: key.id,
-        key_name: key.name,
+        key_id,
+        key_name,
         request_method: "POST".to_string(),
         request_url: "/v1/responses".to_string(),
         endpoint: "/v1/responses".to_string(),

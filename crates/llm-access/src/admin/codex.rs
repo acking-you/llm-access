@@ -71,8 +71,13 @@ pub(crate) async fn create_llm_gateway_key(
     ) {
         return response.into_response();
     }
+    let codex_fallback = match request.codex_fallback.normalize() {
+        Ok(config) => config,
+        Err(message) => return bad_request(message).into_response(),
+    };
     let secret = generate_secret();
     let key = NewAdminKey {
+        codex_fallback,
         id: generate_id("llm-key"),
         name,
         key_hash: sha256_hex(secret.as_bytes()),

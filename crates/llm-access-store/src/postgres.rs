@@ -1051,6 +1051,7 @@ mod tests {
     mod antigravity_control_tests;
     mod astra_pricing_tests;
     mod codex_snapshot_tests;
+    mod key_fallback_tests;
     mod rpm_exemption_tests;
     mod session_capacity_tests;
     use std::{collections::HashSet, sync::OnceLock};

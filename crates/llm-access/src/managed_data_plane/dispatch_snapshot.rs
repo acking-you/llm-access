@@ -409,6 +409,8 @@ fn authenticated_key(key: AdminKey) -> AuthenticatedKey {
     let full_request_logging_enabled =
         key.codex_full_request_logging_enabled || key.kiro_full_request_logging_enabled;
     AuthenticatedKey {
+        request_max_concurrency: None,
+        request_min_start_interval_ms: None,
         key_id: key.id,
         key_name: key.name,
         provider_type: key.provider_type,
@@ -417,6 +419,7 @@ fn authenticated_key(key: AdminKey) -> AuthenticatedKey {
         quota_billable_limit,
         billable_tokens_used: quota_billable_limit.saturating_sub(key.remaining_billable),
         moderation_fallback_enabled: false,
+        codex_fallback: Default::default(),
         codex_responses_lite_enabled: false,
         codex_full_request_logging_enabled: full_request_logging_enabled,
         codex_account_rpm_exempt: false,
@@ -451,6 +454,8 @@ mod tests {
 
     fn snapshot(secret: &str, status: &str, remaining: i64) -> DispatchSnapshot {
         let key = AuthenticatedKey {
+            request_max_concurrency: None,
+            request_min_start_interval_ms: None,
             key_id: "key-1".into(),
             key_name: "Cursor key".into(),
             provider_type: PROVIDER_CURSOR.into(),
@@ -459,6 +464,7 @@ mod tests {
             quota_billable_limit: 100,
             billable_tokens_used: 100_i64.saturating_sub(remaining),
             moderation_fallback_enabled: false,
+            codex_fallback: Default::default(),
             codex_responses_lite_enabled: false,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,

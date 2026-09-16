@@ -114,6 +114,7 @@ pub(crate) fn key_entry_from_bundle(
     let mut policy = KeyRoutePolicy {
         moderation_enabled: bundle.route.moderation_enabled,
         moderation_fallback_enabled: bundle.route.moderation_fallback_enabled,
+        codex_fallback: bundle.route.codex_fallback.clone(),
         request_validation_enabled: bundle.route.kiro_request_validation_enabled,
         cache_estimation_enabled: bundle.route.kiro_cache_estimation_enabled,
         zero_cache_debug_enabled: bundle.route.kiro_zero_cache_debug_enabled,
@@ -376,6 +377,8 @@ pub(super) fn access_token_from_auth_json(auth_json: &str) -> Option<String> {
 
 pub(super) fn authenticated_key_from_entry(key: &KeyDispatchEntry) -> CachedAuthenticatedKey {
     CachedAuthenticatedKey {
+        request_max_concurrency: key.policy.request_max_concurrency,
+        request_min_start_interval_ms: key.policy.request_min_start_interval_ms,
         key_id: key.key_id.clone(),
         key_name: key.key_name.clone(),
         provider_type: key.provider_type.clone(),
@@ -388,6 +391,7 @@ pub(super) fn authenticated_key_from_entry(key: &KeyDispatchEntry) -> CachedAuth
         codex_account_rpm_exempt: key.codex_account_rpm_exempt,
         kiro_thinking_guard_enabled: key.kiro_thinking_guard_enabled,
         moderation_fallback_enabled: key.policy.moderation_fallback_enabled,
+        codex_fallback: key.policy.codex_fallback.clone(),
     }
 }
 

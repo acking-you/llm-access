@@ -26,6 +26,7 @@ async fn antigravity_migration_keeps_secrets_totals_and_disjoint_routes() {
         ("mixed", "mixed-secret", vec!["ag-control-fixture", "cursor-control-fixture"]),
     ] {
         repo.create_admin_key(NewAdminKey {
+            codex_fallback: Default::default(),
             id: id.into(),
             name: id.into(),
             secret: secret.into(),
@@ -86,6 +87,8 @@ async fn antigravity_migration_keeps_secrets_totals_and_disjoint_routes() {
         .expect("Cursor repo")
         .with_managed_account_scope(AccountScope::Cursor);
     let auth = llm_access_core::store::AuthenticatedKey {
+        request_max_concurrency: None,
+        request_min_start_interval_ms: None,
         key_id: key.id,
         key_name: key.name,
         provider_type: key.provider_type,
@@ -98,6 +101,7 @@ async fn antigravity_migration_keeps_secrets_totals_and_disjoint_routes() {
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
         moderation_fallback_enabled: false,
+        codex_fallback: Default::default(),
     };
     assert_eq!(
         ag.resolve_cursor_route_candidates(&auth)

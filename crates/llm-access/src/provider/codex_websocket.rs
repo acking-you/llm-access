@@ -152,7 +152,7 @@ pub async fn codex_websocket_entry(
             return (error.status, error.message).into_response();
         }
     }
-    if key.moderation_fallback_enabled {
+    if key.moderation_fallback_enabled || key.codex_fallback.enabled {
         // Grok fallback is an HTTP Responses transport, not a continuation of
         // an OpenAI-owned WebSocket. Codex treats HTTP 426 at handshake as an
         // immediate, sticky switch to HTTP, resending full client history.
@@ -161,7 +161,7 @@ pub async fn codex_websocket_entry(
         // loop or silently losing previous_response_id context.
         return (
             StatusCode::UPGRADE_REQUIRED,
-            "This key requires HTTP Responses for moderation fallback; retry with POST \
+            "This key requires HTTP Responses for its model fallback chain; retry with POST \
              /v1/responses.",
         )
             .into_response();
@@ -774,6 +774,15 @@ async fn relay_websocket(
             match message {
                 DownstreamMessage::Text(text) => {
                     if !already_admitted {
+                        if let Some(error) = websocket_route_policy_error(
+                            control_store.as_ref(),
+                            &cpa_caller_credential,
+                        )
+                        .await
+                        {
+                            let _ = downstream.send(error).await;
+                            return;
+                        }
                         if let Err(rejection) = review_deps.global_request_limiter.admit().await {
                             let _ = downstream
                                 .send(DownstreamMessage::Text(
@@ -1467,6 +1476,11 @@ async fn relay_websocket(
                 };
                 match message {
                     DownstreamMessage::Text(text) => {
+                        if let Some(error) = websocket_route_policy_error(control_store.as_ref(), &cpa_caller_credential).await {
+                            let _ = downstream_tx.send(error).await;
+                            let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
+                            break;
+                        }
                         if let Err(rejection) = review_deps.global_request_limiter.admit().await {
                             let _ = downstream_tx.send(DownstreamMessage::Text(rejection.websocket_event().to_string().into())).await;
                             break;
@@ -2276,6 +2290,28 @@ fn codex_environment_error_type(status: StatusCode) -> &'static str {
         "invalid_websocket_request"
     } else {
         "gateway_error"
+    }
+}
+
+// A socket can outlive a key-policy edit. Recheck the cached authentication
+// snapshot before each new request, before admitting any Codex generation.
+async fn websocket_route_policy_error(
+    control_store: &dyn ControlStore,
+    secret: &str,
+) -> Option<DownstreamMessage> {
+    match control_store.authenticate_bearer_secret(secret).await {
+        Ok(Some(key)) if key.codex_fallback.enabled || key.moderation_fallback_enabled => {
+            Some(local_error_message(
+                "This key now requires HTTP Responses; retry with POST /v1/responses and full \
+                 history.",
+                "websocket_http_required",
+            ))
+        },
+        Ok(Some(_)) => None,
+        _ => Some(local_error_message(
+            "Unable to verify the current key routing policy; reconnect before retrying.",
+            "key_policy_unavailable",
+        )),
     }
 }
 

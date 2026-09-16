@@ -15,6 +15,7 @@
 mod cpu;
 mod diagnostics;
 mod dispatch;
+mod fallback;
 mod response;
 mod retry;
 mod stream;

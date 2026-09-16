@@ -1,3 +1,4 @@
+import { CodexFallbackEditor, defaultCodexFallback } from "./key-fallback";
 import { Plus, Save, Search, Trash2 } from "lucide-react";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 import {
@@ -42,6 +43,7 @@ interface KeyDraft {
   modelChannelPreferences: JsonObject;
   moderationEnabled: boolean;
   moderationFallbackEnabled: boolean;
+  codexFallback: JsonObject;
   codexFastEnabled: boolean;
   codexResponsesLiteEnabled: boolean;
   codexFullRequestLoggingEnabled: boolean;
@@ -100,6 +102,7 @@ function draftFromKey(keyItem: JsonObject): KeyDraft {
     modelChannelPreferences: asObject(keyItem.kiro_model_channel_preferences),
     moderationEnabled: boolValue(keyItem.moderation_enabled),
     moderationFallbackEnabled: boolValue(keyItem.moderation_fallback_enabled),
+    codexFallback: isObject(keyItem.codex_fallback) ? structuredClone(keyItem.codex_fallback) : defaultCodexFallback(),
     codexFastEnabled: boolValue(keyItem.codex_fast_enabled),
     codexResponsesLiteEnabled: boolValue(keyItem.codex_responses_lite_enabled),
     codexFullRequestLoggingEnabled: boolValue(keyItem.codex_full_request_logging_enabled),
@@ -143,6 +146,7 @@ function keyMutationBody(provider: InventoryProvider, draft: KeyDraft): JsonObje
     } : {}),
     ...(provider === "codex" ? {
       public_visible: draft.publicVisible,
+      codex_fallback: draft.codexFallback,
       request_max_concurrency: requestMax,
       request_min_start_interval_ms: requestMin,
       request_max_concurrency_unlimited: requestMax === null,
@@ -408,7 +412,7 @@ export function KeyEditor(props: KeyEditorProps) {
       </section>
 
       <section className="console-key-section">
-        <div className="console-section-head"><div><h3>路由与账号范围</h3><p>直接选择账号组、固定账号或自动路由账号，不再手写数组。</p></div></div>
+        <div className="console-section-head"><div><h3>路由与账号范围</h3><p>{props.provider === "codex" && boolValue(draft.codexFallback.enabled) ? "此 Key 已启用独立模型链，下面的 Codex 账号配置仅在关闭模型链后生效。" : "直接选择账号组、固定账号或自动路由账号。"}</p></div></div>
         <div className="console-form-grid account-config">
           <label className="console-form-field"><span>路由策略</span><select value={draft.routeStrategy} onChange={(event) => update({ routeStrategy: event.target.value })}><option value="auto">自动路由</option><option value="fixed">固定账号</option></select></label>
           <label className="console-form-field"><span>账号组</span><select value={draft.accountGroupId} onChange={(event) => update({ accountGroupId: event.target.value })}><option value="">不绑定账号组</option>{groupOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
@@ -427,6 +431,8 @@ export function KeyEditor(props: KeyEditorProps) {
           {props.provider === "kiro" ? <MappingEditor title="模型直连通道偏好" description="指定模型优先使用的 Anthropic 通道。" value={draft.modelChannelPreferences} keyOptions={modelOptions} valueOptions={channelOptions} onChange={(modelChannelPreferences) => update({ modelChannelPreferences })} /> : null}
         </div>
       </section> : null}
+
+      {props.provider === "codex" ? <CodexFallbackEditor value={draft.codexFallback} onChange={codexFallback => update({ codexFallback })} /> : null}
 
       <section className="console-key-section">
         <div className="console-section-head"><div><h3>功能与诊断开关</h3><p>所有 Key 级能力集中在这里，状态可直接辨认。</p></div></div>

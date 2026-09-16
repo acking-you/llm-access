@@ -36,7 +36,9 @@ impl PostgresControlRepository {
                     COALESCE(r.codex_full_request_logging_enabled, FALSE),
                     COALESCE(r.kiro_thinking_guard_enabled, FALSE),
                     COALESCE(r.moderation_fallback_enabled, FALSE),
-                    COALESCE(r.codex_account_rpm_exempt, FALSE)
+                    COALESCE(r.codex_account_rpm_exempt, FALSE),
+                    r.codex_fallback::text,
+                    r.request_max_concurrency, r.request_min_start_interval_ms
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
@@ -45,20 +47,32 @@ impl PostgresControlRepository {
             )
             .await
             .context("load authenticated key by hash")?;
-        Ok(row.map(|row| AuthenticatedKey {
-            key_id: row.get(0),
-            key_name: row.get(1),
-            provider_type: row.get(2),
-            protocol_family: row.get(3),
-            status: row.get(4),
-            quota_billable_limit: row.get(5),
-            billable_tokens_used: row.get::<_, i64>(6),
-            codex_responses_lite_enabled: row.get(7),
-            codex_full_request_logging_enabled: row.get(8),
-            codex_account_rpm_exempt: row.get(11),
-            kiro_thinking_guard_enabled: row.get(9),
-            moderation_fallback_enabled: row.get(10),
-        }))
+        row.map(|row| {
+            Ok(AuthenticatedKey {
+                request_max_concurrency: row
+                    .get::<_, Option<i64>>(13)
+                    .and_then(|v| u64::try_from(v).ok()),
+                request_min_start_interval_ms: row
+                    .get::<_, Option<i64>>(14)
+                    .and_then(|v| u64::try_from(v).ok()),
+                key_id: row.get(0),
+                key_name: row.get(1),
+                provider_type: row.get(2),
+                protocol_family: row.get(3),
+                status: row.get(4),
+                quota_billable_limit: row.get(5),
+                billable_tokens_used: row.get::<_, i64>(6),
+                codex_responses_lite_enabled: row.get(7),
+                codex_full_request_logging_enabled: row.get(8),
+                codex_account_rpm_exempt: row.get(11),
+                kiro_thinking_guard_enabled: row.get(9),
+                moderation_fallback_enabled: row.get(10),
+                codex_fallback: serde_json::from_str(
+                    row.get::<_, Option<&str>>(12).unwrap_or("{}"),
+                )?,
+            })
+        })
+        .transpose()
     }
 
     pub(super) async fn load_key_hashes_by_ids(
@@ -131,6 +145,7 @@ impl PostgresControlRepository {
                         AS kiro_model_channel_preferences_json,
                     r.moderation_enabled AS moderation_enabled,
                     r.moderation_fallback_enabled AS moderation_fallback_enabled,
+                    r.codex_fallback::text AS codex_fallback,
                     r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     r.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -191,6 +206,7 @@ impl PostgresControlRepository {
                         AS kiro_model_channel_preferences_json,
                     r.moderation_enabled AS moderation_enabled,
                     r.moderation_fallback_enabled AS moderation_fallback_enabled,
+                    r.codex_fallback::text AS codex_fallback,
                     r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     r.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -327,6 +343,7 @@ impl PostgresControlRepository {
                         AS kiro_model_channel_preferences_json,
                     r.moderation_enabled AS moderation_enabled,
                     r.moderation_fallback_enabled AS moderation_fallback_enabled,
+                    r.codex_fallback::text AS codex_fallback,
                     r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     r.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -421,6 +438,7 @@ impl PostgresControlRepository {
                         r.kiro_model_channel_preferences_json,
                         r.moderation_enabled,
                         r.moderation_fallback_enabled,
+                        r.codex_fallback,
                         g.account_names_json AS group_account_names_json,
                         COALESCE(NULLIF(r.route_strategy, ''), 'auto') AS route_strategy_norm
                     FROM llm_keys k
@@ -628,6 +646,7 @@ impl PostgresControlRepository {
                         AS kiro_model_channel_preferences_json,
                     page_keys.moderation_enabled AS moderation_enabled,
                     page_keys.moderation_fallback_enabled AS moderation_fallback_enabled,
+                    page_keys.codex_fallback::text AS codex_fallback,
                     page_keys.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     page_keys.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -703,6 +722,7 @@ impl PostgresControlRepository {
                         AS kiro_model_channel_preferences_json,
                     r.moderation_enabled AS moderation_enabled,
                     r.moderation_fallback_enabled AS moderation_fallback_enabled,
+                    r.codex_fallback::text AS codex_fallback,
                     r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     r.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -800,12 +820,12 @@ impl PostgresControlRepository {
                     kiro_model_channel_preferences_json,
                     codex_full_request_logging_enabled,
                     kiro_policy_fallback_enabled,
-                    kiro_policy_fallback_model, codex_account_rpm_exempt
+                    kiro_policy_fallback_model, codex_account_rpm_exempt, codex_fallback
                  ) VALUES (
                     $1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8, $9, $10, $11, $12,
                     $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
                     $24::jsonb, $25::jsonb, $26, COALESCE($27::jsonb, '{}'::jsonb),
-                    COALESCE($28::jsonb, '{}'::jsonb), $29, $30, $31, $32
+                    COALESCE($28::jsonb, '{}'::jsonb), $29, $30, $31, $32, $33::jsonb
                  )
                  ON CONFLICT(key_id) DO UPDATE SET
                     route_strategy = EXCLUDED.route_strategy,
@@ -853,7 +873,8 @@ impl PostgresControlRepository {
                         EXCLUDED.kiro_policy_fallback_enabled,
                     kiro_policy_fallback_model =
                         EXCLUDED.kiro_policy_fallback_model,
-                    codex_account_rpm_exempt = EXCLUDED.codex_account_rpm_exempt",
+                    codex_account_rpm_exempt = EXCLUDED.codex_account_rpm_exempt,
+                    codex_fallback = EXCLUDED.codex_fallback",
                 &[
                     &route.key_id,
                     &route.route_strategy,
@@ -887,6 +908,7 @@ impl PostgresControlRepository {
                     &route.kiro_policy_fallback_enabled,
                     &route.kiro_policy_fallback_model,
                     &route.codex_account_rpm_exempt,
+                    &serde_json::to_string(&route.codex_fallback)?,
                 ],
             )
             .await
@@ -1070,6 +1092,7 @@ impl AdminKeyStore for PostgresControlRepository {
                     AS kiro_model_channel_preferences_json,
                 r.moderation_enabled AS moderation_enabled,
                 r.moderation_fallback_enabled AS moderation_fallback_enabled,
+                    r.codex_fallback::text AS codex_fallback,
                 r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     r.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -1155,6 +1178,7 @@ impl AdminKeyStore for PostgresControlRepository {
                 .map(|value| value as i64),
             moderation_enabled: true,
             moderation_fallback_enabled: false,
+            codex_fallback: key.codex_fallback.clone(),
             codex_fast_enabled: true,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
@@ -1265,6 +1289,13 @@ impl AdminKeyStore for PostgresControlRepository {
         }
         if let Some(value) = patch.moderation_enabled {
             bundle.route.moderation_enabled = value;
+        }
+        if let Some(value) = patch.codex_fallback {
+            anyhow::ensure!(
+                bundle.key.provider_type == core_store::PROVIDER_CODEX,
+                "codex_fallback is only supported for Codex keys"
+            );
+            bundle.route.codex_fallback = value.normalize().map_err(anyhow::Error::msg)?;
         }
         if let Some(value) = patch.moderation_fallback_enabled {
             bundle.route.moderation_fallback_enabled = value;

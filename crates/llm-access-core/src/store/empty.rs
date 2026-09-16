@@ -682,6 +682,7 @@ impl AdminKeyStore for EmptyAdminKeyStore {
             request_min_start_interval_ms: key.request_min_start_interval_ms,
             moderation_enabled: true,
             moderation_fallback_enabled: false,
+            codex_fallback: key.codex_fallback.clone(),
             codex_fast_enabled: true,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,

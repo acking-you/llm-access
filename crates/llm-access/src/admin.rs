@@ -699,6 +699,8 @@ pub(crate) struct ReviewQueueActionRequest {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CreateLlmGatewayKeyRequest {
+    #[serde(default)]
+    codex_fallback: core_store::CodexFallbackConfig,
     name: String,
     quota_billable_limit: u64,
     #[serde(default)]
@@ -748,6 +750,8 @@ pub(crate) struct PatchLlmGatewayKeyRequest {
     #[serde(default)]
     moderation_enabled: Option<bool>,
     moderation_fallback_enabled: Option<bool>,
+    #[serde(default)]
+    codex_fallback: Option<core_store::CodexFallbackConfig>,
     #[serde(default)]
     codex_fast_enabled: Option<bool>,
     #[serde(default)]

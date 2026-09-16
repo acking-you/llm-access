@@ -247,8 +247,14 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         "responses_adaptation": request.responses_adaptation,
     });
     if let Some(trace) = request.request_metadata.moderation_fallback.as_ref() {
-        routing_diagnostics["special_request_type"] =
-            serde_json::Value::String("moderation_fallback_provider".into());
+        routing_diagnostics["special_request_type"] = serde_json::Value::String(
+            if trace.trigger == "moderation" {
+                "moderation_fallback_provider"
+            } else {
+                "codex_key_fallback_provider"
+            }
+            .into(),
+        );
         routing_diagnostics["moderation_fallback"] =
             serde_json::to_value(trace).unwrap_or(serde_json::Value::Null);
         routing_diagnostics["billing_scope"] = serde_json::Value::String("provider_cost".into());
@@ -601,6 +607,7 @@ mod tests {
         let mut request = completed_request();
         request.request_metadata.usage_event_id = Some("llm-usage-cursor".into());
         request.request_metadata.moderation_fallback = Some(ModerationFallbackTrace {
+            trigger: "moderation".into(),
             invocation_id: "invocation-1".into(),
             source_usage_event_id: "llm-usage-source".into(),
             cursor_usage_event_id: "llm-usage-cursor".into(),

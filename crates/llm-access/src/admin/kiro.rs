@@ -67,6 +67,7 @@ pub(crate) async fn create_admin_kiro_key(
     }
     let secret = generate_secret();
     let key = NewAdminKey {
+        codex_fallback: Default::default(),
         id: generate_id("kiro-key"),
         name,
         key_hash: sha256_hex(secret.as_bytes()),
@@ -1348,6 +1349,7 @@ pub(crate) fn validate_model_channel_preferences_against_channels(
 pub(crate) fn normalize_kiro_key_patch(
     mut request: PatchLlmGatewayKeyRequest,
 ) -> Result<AdminKeyPatch, AdminHttpError> {
+    request.codex_fallback = None;
     request.public_visible = None;
     request.request_max_concurrency = None;
     request.request_min_start_interval_ms = None;

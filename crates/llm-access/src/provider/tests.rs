@@ -51,6 +51,7 @@ const SAMPLE_PNG_BASE64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
 
 mod codex_alignment;
+mod key_fallback;
 mod review_rate_limit;
 
 const SAMPLE_PNG_BYTES: &[u8] = &[
@@ -483,6 +484,8 @@ impl ControlStore for TestStore {
                 0
             };
         Ok(Some(AuthenticatedKey {
+            request_max_concurrency: None,
+            request_min_start_interval_ms: None,
             key_id: key_id.to_string(),
             key_name: key_name.to_string(),
             provider_type: provider_type.to_string(),
@@ -491,6 +494,7 @@ impl ControlStore for TestStore {
             quota_billable_limit: 100,
             billable_tokens_used,
             moderation_fallback_enabled: false,
+            codex_fallback: Default::default(),
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
@@ -634,6 +638,7 @@ impl AdminKeyStore for StaticReviewAdminKeyStore {
 async fn test_review_admin_key() -> AdminKey {
     llm_access_core::store::EmptyAdminKeyStore
         .create_admin_key(NewAdminKey {
+            codex_fallback: Default::default(),
             id: "review-key".to_string(),
             name: "review-key".to_string(),
             secret: "review-secret".to_string(),
@@ -1162,6 +1167,7 @@ struct RecordingControlStore {
     moderation_records: Mutex<Vec<NewModerationBannedSession>>,
     anthropic_channel_errors: Mutex<Vec<(String, String)>>,
     moderation_fallback_enabled: AtomicBool,
+    codex_fallback: Mutex<llm_access_core::store::CodexFallbackConfig>,
     codex_account_rpm_exempt: AtomicBool,
     kiro_thinking_guard_enabled: AtomicBool,
 }
@@ -1198,6 +1204,8 @@ impl ControlStore for RecordingControlStore {
             _ => return Ok(None),
         };
         Ok(Some(AuthenticatedKey {
+            request_max_concurrency: Some(1),
+            request_min_start_interval_ms: None,
             key_id: key_id.to_string(),
             key_name: key_name.to_string(),
             provider_type: provider_type.to_string(),
@@ -1206,6 +1214,7 @@ impl ControlStore for RecordingControlStore {
             quota_billable_limit: 1000,
             billable_tokens_used: 0,
             moderation_fallback_enabled: self.moderation_fallback_enabled.load(Ordering::SeqCst),
+            codex_fallback: self.codex_fallback.lock().expect("fallback policy").clone(),
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: secret == "codex-logging-secret",
             codex_account_rpm_exempt: self.codex_account_rpm_exempt.load(Ordering::SeqCst),
@@ -2569,6 +2578,8 @@ async fn forced_proxy_route_store_overrides_candidates_and_hydrated_routes() {
         proxy: forced_proxy.clone(),
     };
     let key = AuthenticatedKey {
+        request_max_concurrency: None,
+        request_min_start_interval_ms: None,
         key_id: "key".to_string(),
         key_name: "probe-key".to_string(),
         provider_type: "codex".to_string(),
@@ -2577,6 +2588,7 @@ async fn forced_proxy_route_store_overrides_candidates_and_hydrated_routes() {
         quota_billable_limit: 100,
         billable_tokens_used: 0,
         moderation_fallback_enabled: false,
+        codex_fallback: Default::default(),
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
@@ -11407,12 +11419,19 @@ async fn fallback_enabled_key_negotiates_http_before_websocket_route_selection()
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.expect("test server");
     });
-    for (enabled, status) in
-        [(true, StatusCode::UPGRADE_REQUIRED), (false, StatusCode::SERVICE_UNAVAILABLE)]
-    {
+    for (enabled, direct, status) in [
+        (true, false, StatusCode::UPGRADE_REQUIRED),
+        (false, true, StatusCode::UPGRADE_REQUIRED),
+        (false, false, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
         store
             .moderation_fallback_enabled
             .store(enabled, Ordering::SeqCst);
+        store
+            .codex_fallback
+            .lock()
+            .expect("fallback policy")
+            .enabled = direct;
         let response = reqwest::Client::new()
             .get(format!("http://{addr}/v1/responses"))
             .header(header::AUTHORIZATION, "Bearer codex-secret")
@@ -19600,6 +19619,8 @@ fn kiro_billable_tokens_discounts_cached_input_like_legacy_gateway() {
 async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
     let store = RecordingControlStore::default();
     let key = AuthenticatedKey {
+        request_max_concurrency: None,
+        request_min_start_interval_ms: None,
         key_id: "kiro-key".to_string(),
         key_name: "Kiro key".to_string(),
         provider_type: "kiro".to_string(),
@@ -19608,6 +19629,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         quota_billable_limit: 1_000,
         billable_tokens_used: 0,
         moderation_fallback_enabled: false,
+        codex_fallback: Default::default(),
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
@@ -19697,6 +19719,8 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
 async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
     let store = RecordingControlStore::default();
     let key = AuthenticatedKey {
+        request_max_concurrency: None,
+        request_min_start_interval_ms: None,
         key_id: "kiro-key".to_string(),
         key_name: "Kiro key".to_string(),
         provider_type: "kiro".to_string(),
@@ -19705,6 +19729,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         quota_billable_limit: 1_000,
         billable_tokens_used: 0,
         moderation_fallback_enabled: false,
+        codex_fallback: Default::default(),
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
@@ -19802,6 +19827,8 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
 async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled() {
     let store = RecordingControlStore::default();
     let key = AuthenticatedKey {
+        request_max_concurrency: None,
+        request_min_start_interval_ms: None,
         key_id: "kiro-key".to_string(),
         key_name: "Kiro key".to_string(),
         provider_type: "kiro".to_string(),
@@ -19810,6 +19837,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         quota_billable_limit: 1_000,
         billable_tokens_used: 0,
         moderation_fallback_enabled: false,
+        codex_fallback: Default::default(),
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,

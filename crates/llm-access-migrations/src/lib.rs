@@ -511,6 +511,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_session_lifecycle",
         sql: include_str!("../migrations/postgres/0097_codex_session_lifecycle.sql"),
     },
+    SqlMigration {
+        version: 98,
+        name: "codex_key_fallback",
+        sql: include_str!("../migrations/postgres/0098_codex_key_fallback.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

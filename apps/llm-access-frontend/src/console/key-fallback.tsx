@@ -1,0 +1,34 @@
+import type { JsonObject } from "./model";
+import { asArray, asObject, boolValue, text } from "./model";
+
+export function defaultCodexFallback(): JsonObject {
+  return { enabled: false, targets: [
+    { provider_type: "cursor", model: "grok-4.6" },
+    { provider_type: "antigravity", model: "gemini-3.8-flash-tiered" },
+  ] };
+}
+
+export function CodexFallbackEditor({ value, onChange }: { value: JsonObject; onChange: (value: JsonObject) => void }) {
+  const enabled = boolValue(value.enabled);
+  const targets = asArray(value.targets).map(asObject);
+  const setTargets = (next: JsonObject[]) => onChange({ ...value, targets: next });
+  const move = (index: number, offset: number) => {
+    const next = [...targets];
+    [next[index], next[index + offset]] = [next[index + offset], next[index]];
+    setTargets(next);
+  };
+  return <fieldset className="console-typed-fieldset console-codex-fallback">
+    <legend>仅使用备用模型链</legend>
+    <label className="console-typed-toggle"><input type="checkbox" checked={enabled} onChange={event => onChange({ ...value, enabled: event.target.checked })} /><span><b>启用此 Key 的独立模型链</b><small>开启后保留安全审核，所有生成请求按下面的顺序调用，不使用 Codex 账号或账号组。</small></span></label>
+    {enabled ? <>
+      <p>当前渠道账号池不可用、RPM 已满或请求失败时尝试下一项；开始输出后不再切换。审核调用也使用此链。支持 HTTP Responses、Messages 与 Chat Completions。</p>
+      {targets.map((target, index) => <div className="console-codex-fallback-target" key={index}>
+        <label className="console-form-field"><span>第 {index + 1} 项 · 账号池</span><select value={text(target.provider_type, "cursor")} onChange={event => setTargets(targets.map((item, i) => i === index ? { ...item, provider_type: event.target.value } : item))}><option value="cursor">Cursor</option><option value="antigravity">Antigravity</option></select></label>
+        <label className="console-form-field"><span>模型 ID</span><input required maxLength={200} value={text(target.model, "")} onChange={event => setTargets(targets.map((item, i) => i === index ? { ...item, model: event.target.value } : item))} /></label>
+        <div className="console-codex-fallback-actions"><button type="button" className="ghost" disabled={index === 0} onClick={() => move(index, -1)}>上移</button><button type="button" className="ghost" disabled={index === targets.length - 1} onClick={() => move(index, 1)}>下移</button><button type="button" className="ghost" disabled={targets.length <= 1} onClick={() => setTargets(targets.filter((_, i) => i !== index))}>删除</button></div>
+      </div>)}
+      <button type="button" className="ghost" disabled={targets.length >= 8} onClick={() => setTargets([...targets, { provider_type: "cursor", model: "" }])}>添加下一项</button>
+      <small>连接信息使用全局 Fallback 配置中对应渠道的服务地址和凭据；模型与顺序仅对本 Key 生效。WebSocket 客户端需回落 HTTP；Codex 专用压缩、文件、实时和生图接口不可用。</small>
+    </> : null}
+  </fieldset>;
+}

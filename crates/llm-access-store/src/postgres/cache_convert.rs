@@ -27,6 +27,8 @@ pub fn cached_authenticated_key_from_value(
     key: &AuthenticatedKey,
 ) -> crate::request_cache::CachedAuthenticatedKey {
     crate::request_cache::CachedAuthenticatedKey {
+        request_max_concurrency: key.request_max_concurrency,
+        request_min_start_interval_ms: key.request_min_start_interval_ms,
         key_id: key.key_id.clone(),
         key_name: key.key_name.clone(),
         provider_type: key.provider_type.clone(),
@@ -39,6 +41,7 @@ pub fn cached_authenticated_key_from_value(
         codex_account_rpm_exempt: key.codex_account_rpm_exempt,
         kiro_thinking_guard_enabled: key.kiro_thinking_guard_enabled,
         moderation_fallback_enabled: key.moderation_fallback_enabled,
+        codex_fallback: key.codex_fallback.clone(),
     }
 }
 
@@ -46,6 +49,14 @@ pub fn cached_authenticated_key_from_bundle(
     bundle: &KeyBundle,
 ) -> crate::request_cache::CachedAuthenticatedKey {
     cached_authenticated_key_from_value(&AuthenticatedKey {
+        request_max_concurrency: bundle
+            .route
+            .request_max_concurrency
+            .and_then(non_negative_i64_to_u64),
+        request_min_start_interval_ms: bundle
+            .route
+            .request_min_start_interval_ms
+            .and_then(non_negative_i64_to_u64),
         key_id: bundle.key.key_id.clone(),
         key_name: bundle.key.name.clone(),
         provider_type: bundle.key.provider_type.clone(),
@@ -58,6 +69,7 @@ pub fn cached_authenticated_key_from_bundle(
         codex_account_rpm_exempt: bundle.route.codex_account_rpm_exempt,
         kiro_thinking_guard_enabled: bundle.route.kiro_thinking_guard_enabled,
         moderation_fallback_enabled: bundle.route.moderation_fallback_enabled,
+        codex_fallback: bundle.route.codex_fallback.clone(),
     })
 }
 
@@ -65,6 +77,8 @@ pub fn authenticated_key_from_cached(
     key: crate::request_cache::CachedAuthenticatedKey,
 ) -> AuthenticatedKey {
     AuthenticatedKey {
+        request_max_concurrency: key.request_max_concurrency,
+        request_min_start_interval_ms: key.request_min_start_interval_ms,
         key_id: key.key_id,
         key_name: key.key_name,
         provider_type: key.provider_type,
@@ -77,6 +91,7 @@ pub fn authenticated_key_from_cached(
         codex_account_rpm_exempt: key.codex_account_rpm_exempt,
         kiro_thinking_guard_enabled: key.kiro_thinking_guard_enabled,
         moderation_fallback_enabled: key.moderation_fallback_enabled,
+        codex_fallback: key.codex_fallback.clone(),
     }
 }
 

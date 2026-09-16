@@ -909,6 +909,16 @@ fn reject_key(key: &AuthenticatedKey) -> Option<axum::response::Response> {
     if key.remaining_billable() <= 0 {
         return Some((StatusCode::TOO_MANY_REQUESTS, "quota_exceeded").into_response());
     }
+    if key.codex_fallback.enabled {
+        return Some(
+            (
+                StatusCode::BAD_REQUEST,
+                "Codex image endpoints are unavailable for a fallback-only key",
+            )
+                .into_response(),
+        );
+    }
+
     None
 }
 
@@ -1407,6 +1417,8 @@ mod tests {
     #[test]
     fn reject_key_enforces_status_provider_and_quota_gate() {
         let active = AuthenticatedKey {
+            request_max_concurrency: None,
+            request_min_start_interval_ms: None,
             key_id: "key-1".to_string(),
             key_name: "Key One".to_string(),
             provider_type: "codex".to_string(),
@@ -1415,6 +1427,7 @@ mod tests {
             quota_billable_limit: 10,
             billable_tokens_used: 0,
             moderation_fallback_enabled: false,
+            codex_fallback: Default::default(),
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
@@ -1430,6 +1443,15 @@ mod tests {
         wrong_provider.provider_type = "kiro".to_string();
         assert!(reject_key(&wrong_provider).is_some());
 
+        let mut fallback = active.clone();
+        fallback.codex_fallback.enabled = true;
+        assert_eq!(
+            reject_key(&fallback)
+                .expect("fallback key is rejected")
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
         let mut exhausted = active;
         exhausted.billable_tokens_used = 10;
         assert!(reject_key(&exhausted).is_some());
@@ -1438,6 +1460,8 @@ mod tests {
     #[test]
     fn image_request_body_logging_follows_key_toggle() {
         let mut key = AuthenticatedKey {
+            request_max_concurrency: None,
+            request_min_start_interval_ms: None,
             key_id: "key-1".to_string(),
             key_name: "Key One".to_string(),
             provider_type: "codex".to_string(),
@@ -1446,6 +1470,7 @@ mod tests {
             quota_billable_limit: 10,
             billable_tokens_used: 0,
             moderation_fallback_enabled: false,
+            codex_fallback: Default::default(),
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,

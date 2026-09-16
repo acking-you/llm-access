@@ -90,6 +90,52 @@ pub(super) struct ModerationFallbackConfig {
     additional_targets: Vec<ModerationFallbackTarget>,
 }
 
+impl ModerationFallbackConfig {
+    pub(super) fn for_key(config: &AdminRuntimeConfig, key: &AuthenticatedKey) -> Self {
+        let global = Self::from(config);
+        let mut endpoints = vec![ModerationFallbackTarget {
+            provider_type: global.provider_type,
+            base_url: global.base_url,
+            api_key: global.api_key,
+            model: global.model,
+        }];
+        endpoints.extend(global.additional_targets);
+        let mut targets = key.codex_fallback.targets.iter().map(|target| {
+            let endpoint = endpoints
+                .iter()
+                .find(|entry| {
+                    entry.provider_type == target.provider_type && entry.model == target.model
+                })
+                .or_else(|| {
+                    endpoints
+                        .iter()
+                        .find(|entry| entry.provider_type == target.provider_type)
+                });
+            ModerationFallbackTarget {
+                provider_type: target.provider_type.clone(),
+                model: target.model.clone(),
+                base_url: endpoint
+                    .map(|entry| entry.base_url.clone())
+                    .unwrap_or_default(),
+                api_key: endpoint
+                    .map(|entry| entry.api_key.clone())
+                    .unwrap_or_default(),
+            }
+        });
+        // Stored configs are validated before dispatch.
+        let first = targets
+            .next()
+            .expect("validated fallback chain is nonempty");
+        Self {
+            base_url: first.base_url,
+            api_key: first.api_key,
+            model: first.model,
+            provider_type: first.provider_type,
+            additional_targets: targets.collect(),
+        }
+    }
+}
+
 impl From<&AdminRuntimeConfig> for ModerationFallbackConfig {
     fn from(config: &AdminRuntimeConfig) -> Self {
         Self {
@@ -128,6 +174,16 @@ pub(super) fn is_moderation_fallback_hop(headers: &HeaderMap) -> bool {
 
 fn new_moderation_fallback_trace(input: &ModerationFallbackInput) -> ModerationFallbackTrace {
     ModerationFallbackTrace {
+        trigger: if input.key.codex_fallback.enabled {
+            if input.usage_meta.structured_review_context.is_some() {
+                "key_route_review"
+            } else {
+                "key_route"
+            }
+        } else {
+            "moderation"
+        }
+        .into(),
         invocation_id: uuid::Uuid::new_v4().to_string(),
         source_usage_event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
         cursor_usage_event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
@@ -239,6 +295,7 @@ async fn dispatch_fallback_attempt(
         .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
         .header("x-api-key", api_key)
         .header(MODERATION_FALLBACK_HOP_HEADER, "1")
+        .header(llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER, &trace.trigger)
         .header(MODERATION_FALLBACK_INVOCATION_HEADER, &trace.invocation_id)
         .header(MODERATION_FALLBACK_SOURCE_USAGE_HEADER, &trace.source_usage_event_id)
         .header(MODERATION_FALLBACK_CURSOR_USAGE_HEADER, &trace.cursor_usage_event_id)
@@ -316,6 +373,9 @@ async fn dispatch_fallback_attempt(
     };
     if status.is_success() && invalid_completed_response(&response_body) {
         status = StatusCode::BAD_GATEWAY;
+    }
+    if let Ok(value) = serde_json::from_slice(&response_body) {
+        super::structured_review::capture_review_usage_decision(&mut input.usage_meta, &value);
     }
     let usage = NormalizedFallbackUsage::from_body(protocol_family, &response_body);
     let downstream_body = if status.is_success() {
@@ -788,10 +848,11 @@ fn merge_fallback_diagnostics(
     merge_routing_diagnostics_json(
         meta,
         &json!({
-            "special_request_type": "moderation_fallback",
+            "special_request_type": if trace.trigger == "moderation" { "moderation_fallback" } else { "codex_key_fallback" },
             "billing_scope": "source_key_fallback",
             "moderation_fallback": {
                 "attempted": true,
+                "trigger": trace.trigger,
                 "review_id": review_id,
                 "target_origin": redact_url_to_origin(upstream_url),
                 "target_model": target_model,
@@ -912,6 +973,7 @@ fn should_forward_request_header(name: &HeaderName) -> bool {
             | MODERATION_FALLBACK_INVOCATION_HEADER
             | MODERATION_FALLBACK_SOURCE_USAGE_HEADER
             | MODERATION_FALLBACK_CURSOR_USAGE_HEADER
+            | llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER
             | MODERATION_FALLBACK_REVIEW_HEADER
             | MODERATION_FALLBACK_SOURCE_KEY_HEADER
             | MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER
@@ -1108,8 +1170,12 @@ async fn persist_fallback_usage(
 ) {
     let key = record.key.clone();
     let endpoint = record.endpoint.to_string();
+    let context = record.meta.structured_review_context.clone();
     let event = build_fallback_usage_event(record);
     persist_fallback_usage_event(control_store, event, &key.key_id, &endpoint).await;
+    if let Some(context) = context {
+        context.mark_usage_recorded();
+    }
 }
 
 fn build_fallback_usage_event(record: ModerationFallbackUsageRecord<'_>) -> UsageEvent {
@@ -1475,6 +1541,8 @@ mod tests {
 
     pub(super) fn test_key() -> AuthenticatedKey {
         AuthenticatedKey {
+            request_max_concurrency: None,
+            request_min_start_interval_ms: None,
             key_id: "kiro-key".to_string(),
             key_name: "Kiro key".to_string(),
             provider_type: "kiro".to_string(),
@@ -1483,6 +1551,7 @@ mod tests {
             quota_billable_limit: 10_000,
             billable_tokens_used: 0,
             moderation_fallback_enabled: true,
+            codex_fallback: Default::default(),
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,

@@ -86,6 +86,9 @@ pub async fn dispatch_codex_proxy(
     request: Request<Body>,
     deps: ProviderDispatchDeps,
 ) -> Response {
+    if key.codex_fallback.enabled {
+        return super::fallback::dispatch(key, request, deps).await;
+    }
     let review_deps = deps.clone();
     let structured_review_context = request
         .extensions()
@@ -1719,7 +1722,7 @@ struct CodexReviewFallbackInput<'a> {
     deps: &'a ProviderDispatchDeps,
 }
 
-fn prepare_codex_moderation_fallback(
+pub(super) fn prepare_codex_moderation_fallback(
     prepared: &PreparedGatewayRequest,
     raw_client_body: &Bytes,
 ) -> Result<(Bytes, ModerationFallbackResponseAdapter), String> {

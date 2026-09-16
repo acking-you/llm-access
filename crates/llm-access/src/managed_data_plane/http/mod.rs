@@ -244,7 +244,18 @@ fn moderation_fallback_trace(headers: &HeaderMap) -> Option<ModerationFallbackTr
         bounded_trace_header(headers, MODERATION_FALLBACK_SOURCE_USAGE_HEADER)?;
     let cursor_usage_event_id =
         bounded_trace_header(headers, MODERATION_FALLBACK_CURSOR_USAGE_HEADER)?;
-    let review_id = bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER)?;
+    let trigger =
+        match header_text(headers, llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER) {
+            None | Some("moderation") => "moderation",
+            Some("key_route") => "key_route",
+            Some("key_route_review") => "key_route_review",
+            _ => return None,
+        };
+    let review_id = if trigger != "key_route" {
+        bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER)?
+    } else {
+        bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER).unwrap_or_default()
+    };
     let source_key_id = bounded_trace_header(headers, MODERATION_FALLBACK_SOURCE_KEY_HEADER)?;
     let source_provider =
         bounded_trace_header(headers, MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER)?;
@@ -252,6 +263,7 @@ fn moderation_fallback_trace(headers: &HeaderMap) -> Option<ModerationFallbackTr
         return None;
     }
     Some(ModerationFallbackTrace {
+        trigger: trigger.into(),
         invocation_id,
         source_usage_event_id,
         cursor_usage_event_id,
@@ -545,6 +557,8 @@ mod tests {
     #[test]
     fn rejects_non_cursor_keys() {
         let key = AuthenticatedKey {
+            request_max_concurrency: None,
+            request_min_start_interval_ms: None,
             key_id: "key-a".into(),
             key_name: "A".into(),
             provider_type: "codex".into(),
@@ -553,6 +567,7 @@ mod tests {
             quota_billable_limit: 100,
             billable_tokens_used: 0,
             moderation_fallback_enabled: false,
+            codex_fallback: Default::default(),
             codex_responses_lite_enabled: false,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
@@ -603,6 +618,24 @@ mod tests {
         let trace = moderation_fallback_trace(&headers).expect("complete trace");
         assert_eq!(trace.cursor_usage_event_id, "llm-usage-cursor");
         headers.remove(MODERATION_FALLBACK_REVIEW_HEADER);
+        assert!(moderation_fallback_trace(&headers).is_none());
+    }
+
+    #[test]
+    fn key_route_trace_does_not_invent_a_review_and_rejects_unknown_triggers() {
+        let mut headers = fallback_headers();
+        headers.remove(MODERATION_FALLBACK_REVIEW_HEADER);
+        headers.insert(
+            llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER,
+            HeaderValue::from_static("key_route"),
+        );
+        let trace = moderation_fallback_trace(&headers).expect("complete key route trace");
+        assert_eq!(trace.trigger, "key_route");
+        assert!(trace.review_id.is_empty());
+        headers.insert(
+            llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER,
+            HeaderValue::from_static("bypass"),
+        );
         assert!(moderation_fallback_trace(&headers).is_none());
     }
 

@@ -1,3 +1,4 @@
+import { CodexFallbackEditor } from "./key-fallback";
 import {
   AlertTriangle,
   ArrowDownRight,
@@ -1000,6 +1001,7 @@ function TypedValueFields(props: { value: JsonValue; initialValue?: JsonValue; r
     if (key === "auth_json") {
       return <StructuredJsonField key={path.join(".")} label="完整 auth.json" value={value} onChange={set} />;
     }
+    if (key === "codex_fallback" && isObject(value)) return <CodexFallbackEditor key={path.join(".")} value={value} onChange={set} />;
     if (isObject(value) && (key.includes("_map") || key.includes("preferences"))) {
       return <VisualMapField key={path.join(".")} label={fieldLabel(key)} value={value} onChange={set} />;
     }

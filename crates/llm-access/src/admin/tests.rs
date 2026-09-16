@@ -215,6 +215,7 @@ fn empty_key_patch_request() -> PatchLlmGatewayKeyRequest {
         request_min_start_interval_ms_unlimited: false,
         moderation_enabled: None,
         moderation_fallback_enabled: None,
+        codex_fallback: None,
         codex_fast_enabled: None,
         codex_responses_lite_enabled: None,
         codex_full_request_logging_enabled: None,
@@ -271,6 +272,7 @@ fn sample_kiro_key(policy_override_json: Option<String>) -> core_store::AdminKey
         request_min_start_interval_ms: None,
         moderation_enabled: true,
         moderation_fallback_enabled: false,
+        codex_fallback: Default::default(),
         codex_fast_enabled: true,
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
@@ -1886,6 +1888,7 @@ fn normalize_kiro_key_patch_preserves_shared_moderation_toggle() {
     let patch = normalize_kiro_key_patch(PatchLlmGatewayKeyRequest {
         moderation_enabled: Some(false),
         moderation_fallback_enabled: Some(true),
+        codex_fallback: None,
         codex_fast_enabled: Some(true),
         codex_responses_lite_enabled: Some(false),
         codex_full_request_logging_enabled: Some(true),

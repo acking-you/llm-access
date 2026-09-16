@@ -3470,3 +3470,12 @@ html.console-sidebar-collapsed {
 .antigravity-quota-models > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .25rem .5rem; }
 .antigravity-quota-models .mono { overflow-wrap: anywhere; }
 .antigravity-quota-models small { grid-column: 1 / -1; color: var(--muted-foreground); }
+
+
+.console-codex-fallback { grid-column: 1 / -1; min-width: 0; }
+.console-codex-fallback > p, .console-codex-fallback > small { color: var(--muted-foreground); line-height: 1.6; }
+.console-codex-fallback-target { display: grid; grid-template-columns: minmax(140px, .6fr) minmax(0, 1fr) auto; gap: 12px; align-items: end; padding: 12px; border: 1px solid var(--border); border-radius: 10px; }
+.console-codex-fallback-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+@media (max-width: 720px) {
+  .console-codex-fallback-target { grid-template-columns: minmax(0, 1fr); }
+}

@@ -241,6 +241,7 @@ async fn create_key(
     }
     let secret = generate_secret();
     let key = NewAdminKey {
+        codex_fallback: Default::default(),
         id: generate_id(&format!("{}-key", state.scope().provider_type().as_storage_str())),
         name,
         key_hash: sha256_hex(secret.as_bytes()),
@@ -755,6 +756,7 @@ fn normalize_key_patch_for_managed(
     // Managed gateways share key route, quota, limits, moderation, and full
     // request logging fields. Other Codex/Kiro-only switches are intentionally
     // ignored instead of creating a parallel key schema for this adapter.
+    request.codex_fallback = None;
     request.public_visible = None;
     request.preferred_pool_strategy = None;
     request.kiro_anthropic_upstream_pool_mode = None;

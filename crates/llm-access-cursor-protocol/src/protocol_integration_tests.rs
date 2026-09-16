@@ -349,6 +349,7 @@ mod routing_entitlements {
             },
             ManagedRequestMetadata {
                 moderation_fallback: Some(ModerationFallbackTrace {
+                    trigger: "moderation".into(),
                     invocation_id: "invoke".into(),
                     source_usage_event_id: "source-usage".into(),
                     cursor_usage_event_id: "inner-usage".into(),

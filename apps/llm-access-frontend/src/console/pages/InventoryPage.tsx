@@ -1,3 +1,4 @@
+import { defaultCodexFallback } from "../key-fallback";
 import { AntigravityQuotaSummary } from "../antigravity-quota";
 import { quotaResetTime, quotaWindowLabel, snapshotTime } from "../codex-account-snapshot";
 import { CodexCapacityCell, CapacityFreshness, useCodexAccountRuntime } from "../codex-capacity";
@@ -163,7 +164,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       label: "创建 Key",
       path: "/admin/llm-gateway/keys",
       description: "服务端生成 secret；创建结果会直接显示完整 Key 并提供复制按钮。",
-      template: { name: "", quota_billable_limit: 0, public_visible: false, request_max_concurrency: null, request_min_start_interval_ms: null },
+      template: { name: "", quota_billable_limit: 0, public_visible: false, request_max_concurrency: null, request_min_start_interval_ms: null, codex_fallback: defaultCodexFallback() },
     },
   },
   "codex-accounts": {
@@ -520,6 +521,7 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
       request_min_start_interval_ms_unlimited: row.request_min_start_interval_ms === null,
       moderation_enabled: row.moderation_enabled ?? false,
       moderation_fallback_enabled: row.moderation_fallback_enabled ?? false,
+      ...(kind === "codex-keys" ? { codex_fallback: row.codex_fallback ?? defaultCodexFallback() } : {}),
       codex_fast_enabled: row.codex_fast_enabled ?? false,
       codex_responses_lite_enabled: row.codex_responses_lite_enabled ?? false,
       codex_full_request_logging_enabled: row.codex_full_request_logging_enabled ?? false,
