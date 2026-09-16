@@ -34,6 +34,8 @@ Cursor / Antigravity 校验配置中的内部凭据及完整追踪标记后，�
 
 Antigravity 将客户端工具的 JSON Schema 放入 `functionDeclarations[].parametersJsonSchema`，不把完整 JSON Schema 写入 Google 受限的 `parameters` proto 字段。`$schema`、嵌套数值约束和引用等内容原样保留，由上游验证。
 
+Gemini 工具历史优先原样回传已保存的 `thoughtSignature`。从 Cursor/Grok 等其他模型切换而来的历史，或客户端没有回传签名时，若某个模型步骤的首个工具调用缺少签名，则使用 Google 官方支持的 `skip_thought_signature_validator` 导入标记，避免 `Function call is missing a thought_signature` 400。工具名称、参数、结果和普通对话历史保留；不会覆盖已有签名，也不会给同一步骤后续的并行调用添加签名。此兼容保留可见历史，但无法恢复原模型未提供的内部推理状态。Usage 内部事件的完整上游请求中可查看哪些步骤使用了导入标记。参见 [Google 工具历史迁移说明](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures#faqs)。
+
 Codex 专用 `/responses/compact`、Guardian、文件、实时及生图接口不在此模式支持范围内，明确拒绝并且不调用 Codex。需要原生压缩的客户端须使用本地压缩或关闭此选项。
 
 ## Usage 溯源

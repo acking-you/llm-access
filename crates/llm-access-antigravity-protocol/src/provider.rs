@@ -413,6 +413,7 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
             }
         }
     }
+    allow_unsigned_tool_history(&mut contents);
     let mut generation = json!({});
     if let Some(v) = body.max_tokens {
         generation["maxOutputTokens"] = json!(v);
@@ -567,6 +568,34 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
 #[path = "search.rs"]
 mod search;
 const CALL_SIGNATURE_PREFIX: &str = "ag_call_v1:";
+const IMPORTED_HISTORY_SIGNATURE: &str = "skip_thought_signature_validator";
+
+fn allow_unsigned_tool_history(contents: &mut [Value]) {
+    // Google explicitly supports this marker for tool history imported from
+    // another model, or clients that cannot return the original signature:
+    // https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures#faqs
+    // Only the first function call in each model step requires a signature.
+    // Preserve real signatures and unsigned subsequent parallel calls exactly.
+    for content in contents {
+        if content["role"] != "model" {
+            continue;
+        }
+        let Some(first_call) = content["parts"].as_array_mut().and_then(|parts| {
+            parts
+                .iter_mut()
+                .find(|part| part.get("functionCall").is_some())
+        }) else {
+            continue;
+        };
+        if first_call["thoughtSignature"]
+            .as_str()
+            .is_none_or(|signature| signature.is_empty())
+        {
+            first_call["thoughtSignature"] = json!(IMPORTED_HISTORY_SIGNATURE);
+        }
+    }
+}
+
 fn call_signature(id: &str, part: &Value) -> Option<String> {
     use base64::Engine;
     let signature = part.get("thoughtSignature").and_then(Value::as_str);
@@ -944,6 +973,63 @@ mod tests {
         let replay = messages_to_gemini(&request);
         assert_eq!(replay["contents"][0]["parts"][0]["thoughtSignature"], "opaque-buffered");
         assert_eq!(replay["contents"][0]["parts"][0]["functionCall"]["id"], "up-buffered");
+    }
+
+    #[test]
+    fn imported_tool_history_preserves_arguments_and_results_across_steps() {
+        let request = llm_access_managed_protocol::openai::responses_to_messages(&json!({
+            "input": [
+                {"role":"user","content":"Read two measurements, then summarize."},
+                {"type":"function_call","call_id":"foreign-1","name":"read","arguments":"{\"count\":2}"},
+                {"type":"function_call_output","call_id":"foreign-1","output":"37"},
+                {"type":"function_call","call_id":"foreign-2","name":"read","arguments":"{\"count\":3}"},
+                {"type":"function_call_output","call_id":"foreign-2","output":"41"}
+            ]
+        }))
+        .unwrap();
+        let replay = messages_to_gemini(&request);
+        let contents = replay["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 5);
+        for (call_index, count, result) in [(1, 2, "37"), (3, 3, "41")] {
+            let call = &contents[call_index]["parts"][0];
+            assert_eq!(call["thoughtSignature"], IMPORTED_HISTORY_SIGNATURE);
+            assert_eq!(call["functionCall"], json!({"name":"read","args":{"count":count}}));
+            assert_eq!(
+                contents[call_index + 1]["parts"][0]["functionResponse"]["response"]["content"],
+                result
+            );
+        }
+    }
+
+    #[test]
+    fn history_import_marker_only_fills_missing_first_call_signatures() {
+        for signature in [Value::Null, json!(""), json!("original-signed-part")] {
+            let mut contents = vec![
+                json!({"role":"model","parts":[
+                    {"text":"Parallel reads"},
+                    {"functionCall":{"name":"read","args":{"path":"a"}},"thoughtSignature":signature},
+                    {"functionCall":{"name":"read","args":{"path":"b"}}}
+                ]}),
+                json!({"role":"user","parts":[
+                    {"functionResponse":{"name":"read","response":{"content":"a"}}},
+                    {"functionResponse":{"name":"read","response":{"content":"b"}}}
+                ]}),
+            ];
+            let original = contents.clone();
+            allow_unsigned_tool_history(&mut contents);
+            let expected = if signature.as_str().is_some_and(|s| !s.is_empty()) {
+                signature
+            } else {
+                json!(IMPORTED_HISTORY_SIGNATURE)
+            };
+            assert_eq!(contents[0]["parts"][1]["thoughtSignature"], expected);
+            assert_eq!(contents[0]["parts"][0], original[0]["parts"][0]);
+            assert_eq!(contents[0]["parts"][2], original[0]["parts"][2]);
+            assert_eq!(contents[1], original[1]);
+            let once = contents.clone();
+            allow_unsigned_tool_history(&mut contents);
+            assert_eq!(contents, once);
+        }
     }
 
     #[test]
