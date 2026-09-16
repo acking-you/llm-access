@@ -153,6 +153,33 @@ pub(super) fn replay_contents(content: &Value) -> Option<Vec<Value>> {
     })
 }
 
+pub(super) fn align_replay_function_names(contents: &mut [Value], client_parts: &[Value]) {
+    // Responses qualifies client tool names before this boundary. The opaque
+    // search history still contains the original upstream names. Correlate
+    // only calls from this assistant turn by their preserved upstream IDs;
+    // names and IDs in earlier search steps must not act as aliases.
+    let names: std::collections::HashMap<_, _> = client_parts
+        .iter()
+        .filter_map(|part| {
+            let call = part.get("functionCall")?;
+            Some((call["id"].as_str()?, call["name"].as_str()?))
+        })
+        .collect();
+    for content in contents {
+        for part in content["parts"].as_array_mut().into_iter().flatten() {
+            for kind in ["functionCall", "functionResponse"] {
+                let Some(call) = part.get_mut(kind) else { continue };
+                if call["name"] == FUNCTION_NAME {
+                    continue;
+                }
+                if let Some(name) = call["id"].as_str().and_then(|id| names.get(id)) {
+                    call["name"] = json!(name);
+                }
+            }
+        }
+    }
+}
+
 #[async_trait]
 trait Transport: Send + Sync {
     async fn request(&self, request: Value, initial: bool) -> Result<Value, Error>;
@@ -668,6 +695,31 @@ mod tests {
             requests: Mutex::new(Vec::new()),
         }
     }
+
+    #[test]
+    fn replay_name_alignment_uses_call_identity_without_rewriting_hosted_search() {
+        let mut contents = vec![
+            json!({"role":"model","parts":[
+                {"functionCall":{"id":"target","name":"read","args":{"path":"one"}},"thoughtSignature":"signed"},
+                {"functionCall":{"id":"unrelated","name":"read","args":{"path":"two"}}},
+                {"functionCall":{"name":"read","args":{"path":"three"}}},
+                search_call()
+            ]}),
+            json!({"role":"user","parts":[{"functionResponse":{"id":"target","name":"read","response":{"text":"result"}}}]}),
+        ];
+        let mut expected = contents.clone();
+        expected[0]["parts"][0]["functionCall"]["name"] = json!("mapped-read");
+        expected[1]["parts"][0]["functionResponse"]["name"] = json!("mapped-read");
+        let client_parts = vec![
+            json!({"functionCall":{"id":"target","name":"mapped-read"}}),
+            json!({"functionCall":{"id":"search-upstream","name":"must-not-rename-search"}}),
+        ];
+        align_replay_function_names(&mut contents, &client_parts);
+        assert_eq!(contents, expected);
+        align_replay_function_names(&mut contents, &client_parts);
+        assert_eq!(contents, expected);
+    }
+
     #[tokio::test]
     async fn mixed_search_is_hosted_in_both_protocols_and_usage_counts_every_rpc_once() {
         let fake = fake(vec![
@@ -755,6 +807,106 @@ mod tests {
         assert_eq!(replay["contents"][2]["role"], "user");
         assert_eq!(replay["contents"][2]["parts"][0]["functionResponse"]["id"], "search-upstream");
         assert_eq!(replay["contents"][2]["parts"][1]["functionResponse"]["id"], "client-upstream");
+    }
+
+    #[tokio::test]
+    async fn responses_search_replay_uses_current_function_names() {
+        use llm_access_managed_protocol::{
+            openai::{
+                compatibility::{OpaqueContextPolicy, ResponsesCompatibility},
+                request::prepare_client_functions,
+            },
+            provider::Provider,
+        };
+
+        for parallel in [false, true] {
+            for streaming in [false, true] {
+                let client = json!({"functionCall":{"id":"client-upstream","name":"record","args":{"version":"1"}},"thoughtSignature":"client-signature"});
+                let replies = if parallel {
+                    vec![Ok(response(json!([search_call(), client]), 10)), Ok(grounded())]
+                } else {
+                    vec![
+                        Ok(response(json!([search_call()]), 10)),
+                        Ok(grounded()),
+                        Ok(response(json!([client]), 30)),
+                    ]
+                };
+                let fake = fake(replies);
+                let first = fake.open(request(), true, streaming).await.unwrap();
+                let mut usage = UsageTracker::new(None, "test".into());
+                let (sender, mut receiver) = mpsc::channel(128);
+                let mut config = settings();
+                config.stream = streaming;
+                let message = run(&fake, request(), first, &config, &mut usage, Some(sender))
+                    .await
+                    .unwrap();
+                let converted = if streaming {
+                    let mut converter = AnthropicToResponses::new("r".into(), config.model.clone());
+                    let mut sse = Vec::new();
+                    while let Ok(bytes) = receiver.try_recv() {
+                        sse.extend(converter.push(&bytes));
+                    }
+                    sse.extend(converter.push(&event("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":message["usage"]}))));
+                    sse.extend(
+                        converter.push(&event("message_stop", json!({"type":"message_stop"}))),
+                    );
+                    let mut decoder = SseDecoder::default();
+                    decoder
+                        .push(&sse)
+                        .unwrap()
+                        .into_iter()
+                        .find_map(|frame| {
+                            let value: Value = serde_json::from_str(&frame.data).ok()?;
+                            (value["type"] == "response.completed")
+                                .then(|| value["response"].clone())
+                        })
+                        .unwrap()
+                } else {
+                    messages_json_to_responses(&message, "r", &config.model)
+                };
+                let call_id = converted["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["type"] == "function_call")
+                    .unwrap()["call_id"]
+                    .clone();
+                let mut input = vec![json!({"role":"user","content":"search and record"})];
+                input.extend(converted["output"].as_array().unwrap().iter().cloned());
+                input.push(
+                    json!({"type":"function_call_output","call_id":call_id,"output":"saved"}),
+                );
+                let mut body = json!({"tools":[{"type":"web_search"},{"type":"function","name":"record","parameters":{"type":"object"}}],"input":input});
+                ResponsesCompatibility::prepare_with_native_reasoning(
+                    &mut body,
+                    OpaqueContextPolicy::PlaintextOnly,
+                    AntigravityProvider::new().native_reasoning_prefixes(),
+                )
+                .unwrap();
+                let mut messages = responses_to_messages(&body).unwrap();
+                prepare_client_functions(&mut messages, None);
+                let mapped = super::super::messages_to_gemini(&messages);
+                let contents = mapped["contents"].as_array().unwrap();
+                let parts: Vec<_> = contents
+                    .iter()
+                    .flat_map(|c| c["parts"].as_array().unwrap())
+                    .collect();
+                let call = parts
+                    .iter()
+                    .find(|p| p["functionCall"]["id"] == "client-upstream")
+                    .unwrap();
+                let result = parts
+                    .iter()
+                    .find(|p| p["functionResponse"]["id"] == "client-upstream")
+                    .unwrap();
+                let mut expected = client.clone();
+                expected["functionCall"]["name"] = json!("mcp__responses__record");
+                assert_eq!(**call, expected, "parallel={parallel}, streaming={streaming}");
+                assert_eq!(result["functionResponse"]["name"], call["functionCall"]["name"]);
+                assert_eq!(result["functionResponse"]["response"]["content"], "saved");
+                assert!(parts.iter().any(|p| **p == search_call()));
+            }
+        }
     }
 
     #[tokio::test]

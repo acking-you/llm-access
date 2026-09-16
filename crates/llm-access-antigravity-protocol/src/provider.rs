@@ -383,19 +383,23 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
         }
     }
     for m in &body.messages {
+        let mut p = mapped_parts(&m.content, &names, &signatures);
         if m.role == "assistant"
-            && let Some(replay) = search::replay_contents(&m.content)
+            && let Some(mut replay) = search::replay_contents(&m.content)
         {
-            if contents
-                .last()
-                .is_some_and(|last: &Value| last["role"] == "model")
-            {
-                contents.pop();
+            if let Some(previous) = contents.pop_if(|last: &mut Value| last["role"] == "model") {
+                p.extend(
+                    previous["parts"]
+                        .as_array()
+                        .expect("constructed parts")
+                        .iter()
+                        .cloned(),
+                );
             }
+            search::align_replay_function_names(&mut replay, &p);
             contents.extend(replay);
             continue;
         }
-        let p = mapped_parts(&m.content, &names, &signatures);
         if m.role == "system" {
             system.extend(p);
         } else {
