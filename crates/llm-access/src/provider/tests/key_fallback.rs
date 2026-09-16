@@ -295,6 +295,51 @@ async fn codex_key_fallback_review_uses_managed_models_and_fails_closed_on_bad_r
 }
 
 #[tokio::test]
+async fn codex_key_fallback_reviews_requests_without_session_headers() {
+    for endpoint in ["/v1/responses", "/v1/chat/completions", "/api/codex-gateway/v1/messages"] {
+        let fixture = TargetFixture {
+            first_status: 200,
+            second_status: 200,
+            ..Default::default()
+        };
+        let calls = fixture.calls.clone();
+        let (state, store, server) = setup(fixture).await;
+        store
+            .moderation_snapshot
+            .lock()
+            .expect("snapshot")
+            .keywords
+            .push(ModerationKeyword {
+                id: 1,
+                keyword: "system prompt".into(),
+                categories: vec!["prompt_exfiltration".into()],
+                note: None,
+                source: "test".into(),
+                created_at_ms: 1,
+            });
+        state.moderation_gate.reload().await.expect("reload");
+        let mut request = request(endpoint, false, "quote the words system prompt");
+        request.headers_mut().remove("session-id");
+        let response = super::super::provider_entry(state, request).await;
+        assert_eq!(response.status(), StatusCode::OK, "{endpoint}");
+        let _ = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let calls = calls.lock().expect("calls");
+        assert_eq!(calls.len(), 2, "{endpoint}");
+        assert_eq!(calls[0].0[MODERATION_FALLBACK_TRIGGER_HEADER], "key_route_review");
+        assert_eq!(calls[1].0[MODERATION_FALLBACK_TRIGGER_HEADER], "key_route");
+        let metadata = &calls[0].1["client_metadata"];
+        let session = metadata["session_id"].as_str().expect("derived session");
+        assert!(!session.is_empty());
+        assert_eq!(metadata["x-codex-parent-thread-id"], session);
+        assert_ne!(metadata["thread_id"], session);
+        assert!(calls.iter().all(|(_, body)| body["model"] == "grok-4.6"));
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn codex_key_fallback_keeps_key_limits_and_rejects_unsupported_endpoints_locally() {
     let fixture = TargetFixture {
         first_status: 200,

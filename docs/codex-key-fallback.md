@@ -28,7 +28,13 @@
 
 正式审核始终运行，包括用户/工具结果审核、动态工具调用的 cyber 审核和已有会话封禁检查。命中后的结构化复核使用同一 Key 的模型链，无需专用 Codex 审核账号。审核超时、格式错误和其他审核失败保持 fail-closed。已明确复核的拒绝沿用现有审核 Fallback 规则；未经确认的封禁不会转发。审核不是对每个未命中请求都额外发起一次模型调用。
 
+普通 HTTP 客户端无需额外提供 Codex 会话头。独立链在审核前执行与普通 Codex 入口相同的 CPA 会话标识处理：保留显式身份，否则按调用者和请求根上下文派生身份，供审核线程和缓存关联使用，不需要查询 Codex 账号。
+
+`Content review is temporarily unavailable` 表示结构化审核未能完成，具体原因见 Usage 的 `codex_content_review.review_failure_kind` / `review_failure_message`。它不是所有模型调用错误的统一文案；业务模型链耗尽时仍返回最后一个目标的错误。
+
 重用现有模型链执行器：当前渠道重试及可用账号池耗尽后再尝试下一项；服务错误、RPM 不足或流开始前的失败都可切换。正文或工具输出一旦提交，不再换模型。全部失败返回最后一个错误，绝不回到 Codex 账号。
+
+Antigravity 将客户端工具的 JSON Schema 放入 `functionDeclarations[].parametersJsonSchema`，结构化输出放入 `generationConfig.responseJsonSchema`；不把完整 JSON Schema 写入 Google 受限的 `parameters` / `responseSchema` proto 字段。`$schema`、嵌套数值约束和引用等内容原样保留，由上游验证。
 
 Codex 专用 `/responses/compact`、Guardian、文件、实时及生图接口不在此模式支持范围内，明确拒绝并且不调用 Codex。需要原生压缩的客户端须使用本地压缩或关闭此选项。
 

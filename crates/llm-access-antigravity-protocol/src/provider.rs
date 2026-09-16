@@ -432,7 +432,7 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
             generation["responseMimeType"] = json!("application/json");
         } else if let Some(schema) = format.get("json_schema").and_then(|x| x.get("schema")) {
             generation["responseMimeType"] = json!("application/json");
-            generation["responseSchema"] = schema.clone();
+            generation["responseJsonSchema"] = schema.clone();
         }
     }
     if let Some(thinking) = body.extra.get("thinking")
@@ -484,7 +484,10 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
                             .get("description")
                             .cloned()
                             .unwrap_or(Value::String(String::new())),
-                        "parameters": tool
+                        // Input schemas are JSON Schema, not Google's narrower
+                        // Schema proto. Preserve constraints and schema metadata
+                        // in its dedicated Value field instead of dropping them.
+                        "parametersJsonSchema": tool
                             .get("input_schema")
                             .cloned()
                             .unwrap_or_else(|| json!({"type":"object"}))
@@ -945,10 +948,51 @@ mod tests {
 
     #[test]
     fn responses_json_schema_reaches_gemini_generation_config() {
-        let request = llm_access_managed_protocol::openai::responses_to_messages(&json!({"input":"make JSON","text":{"format":{"type":"json_schema","name":"record","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}}})).unwrap();
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {"score": {"type": "number", "exclusiveMinimum": 0}},
+            "required": ["score"],
+            "additionalProperties": false
+        });
+        let request = llm_access_managed_protocol::openai::responses_to_messages(&json!({"input":"make JSON","text":{"format":{"type":"json_schema","name":"record","schema":schema}}})).unwrap();
         let upstream = messages_to_gemini(&request);
         assert_eq!(upstream["generationConfig"]["responseMimeType"], "application/json");
-        assert_eq!(upstream["generationConfig"]["responseSchema"]["required"], json!(["ok"]));
+        assert_eq!(upstream["generationConfig"]["responseJsonSchema"], schema);
+        assert!(upstream["generationConfig"].get("responseSchema").is_none());
+    }
+
+    #[test]
+    fn client_tool_json_schema_preserves_metadata_nested_constraints_and_refs() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": {"positive": {"type": "number", "exclusiveMinimum": 0}},
+            "type": "object",
+            "properties": {
+                "items": {"type": "array", "items": {"$ref": "#/$defs/positive"}},
+                "limit": {"type": "integer", "exclusiveMinimum": 0, "exclusiveMaximum": 10},
+                "nested": {"type": "object", "properties": {"$schema": {"type": "string"}}}
+            },
+            "required": ["items", "limit"],
+            "additionalProperties": false
+        });
+        let messages: MessagesRequest = serde_json::from_value(json!({
+            "messages": [{"role":"user", "content":"record values"}],
+            "tools": [{"name":"record", "input_schema":schema}]
+        }))
+        .unwrap();
+        let responses = llm_access_managed_protocol::openai::responses_to_messages(&json!({
+            "input":"record values",
+            "tools":[{"type":"function", "name":"record", "parameters":schema}]
+        }))
+        .unwrap();
+        for request in [messages, responses] {
+            let upstream = messages_to_gemini(&request);
+            let declaration = &upstream["tools"][0]["functionDeclarations"][0];
+            assert_eq!(declaration["name"], "record");
+            assert_eq!(declaration["parametersJsonSchema"], schema);
+            assert!(declaration.get("parameters").is_none());
+        }
     }
 
     #[test]

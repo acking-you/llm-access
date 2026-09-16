@@ -8,7 +8,7 @@ use axum::{
     Json,
 };
 use llm_access_codex::request::{
-    prepare_gateway_request_from_bytes_with_policy, CodexRequestPolicy,
+    apply_cpa_request_identity, prepare_gateway_request_from_bytes_with_policy, CodexRequestPolicy,
 };
 use llm_access_core::{provider::ProviderType, store::AuthenticatedKey};
 use serde_json::json;
@@ -50,6 +50,11 @@ pub(super) async fn dispatch(
         .extensions()
         .get::<StructuredReviewContext>()
         .cloned();
+    let caller_credential = request
+        .extensions()
+        .get::<super::super::CodexCallerCredential>()
+        .map(|credential| credential.0.clone())
+        .unwrap_or_else(|| key.key_id.clone());
     let method = request.method().clone();
     let headers = request.headers().clone();
     let query = request.uri().query().map(str::to_owned);
@@ -156,7 +161,7 @@ pub(super) async fn dispatch(
         let body = body.clone();
         let version = config.codex_client_version.clone();
         super::cpu::run(move || {
-            prepare_gateway_request_from_bytes_with_policy(
+            let mut prepared = prepare_gateway_request_from_bytes_with_policy(
                 &endpoint,
                 query.as_deref().unwrap_or_default(),
                 method,
@@ -167,7 +172,11 @@ pub(super) async fn dispatch(
                     client_version: &version,
                     responses_lite_enabled: key.codex_responses_lite_enabled,
                 },
-            )
+            )?;
+            // Match the ordinary Codex entry's caller-scoped identity before
+            // moderation. Generic HTTP clients need not send Codex session headers.
+            apply_cpa_request_identity(&mut prepared, &caller_credential, &headers)?;
+            Ok(prepared)
         })
         .await
         .and_then(std::convert::identity)
