@@ -16,12 +16,16 @@ use super::{
 
 impl Drop for LimitPermit {
     fn drop(&mut self) {
+        // Roll back unsent RPM before waking the next waiter.
+        drop(self.codex_rpm.take());
         let Ok(mut scopes) = self.limiter.scopes.lock() else {
             return;
         };
         if let Some(scope) = scopes.get_mut(&self.scope) {
             scope.in_flight = scope.in_flight.saturating_sub(1);
         }
+        drop(scopes);
+        self.limiter.codex_queue.capacity_changed().notify_waiters();
     }
 }
 impl RequestLimiter {
@@ -49,6 +53,7 @@ impl RequestLimiter {
             state.in_flight = state.in_flight.saturating_add(1);
             state.last_start = Some(Instant::now());
             return Ok(LimitPermit {
+                codex_rpm: None,
                 limiter: Arc::clone(self),
                 scope,
             });

@@ -1,23 +1,21 @@
-//! Per-upstream-account Codex root-session and child-mount limits.
+//! Per-upstream-account Codex session packing targets.
 
 use serde::{Deserialize, Serialize};
 
-/// Limits apply to one upstream identity, including its local account aliases.
+/// Packing targets apply to one upstream identity, including local aliases.
+/// They never reject a request: a full pool expands with another root.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CodexSessionCapacityConfig {
-    /// Distinct root sessions seen in the rolling window; defaults to five.
-    /// Zero explicitly disables admission.
+    /// Normal root pool target; defaults to five. Zero disables packing.
     pub max_root_sessions: u64,
-    /// Rolling root exposure and new-child window, in seconds.
+    /// Active root and child-family window, in seconds.
     pub window_seconds: u64,
-    /// Allow new standalone conversations to use an existing root's child
-    /// capacity before opening another root. Enabled by default.
+    /// Pack new standalone conversations into same-key roots after the root
+    /// target is reached. Enabled by default; only one synthetic level exists.
     pub subagent_fallback_enabled: bool,
     /// Maximum live gateway-created child bindings beneath each root.
     pub max_children_per_root: u64,
-    /// Maximum gateway-created children started per account per rolling window.
-    pub max_new_children_per_window: u64,
 }
 
 impl Default for CodexSessionCapacityConfig {
@@ -27,7 +25,6 @@ impl Default for CodexSessionCapacityConfig {
             window_seconds: 600,
             subagent_fallback_enabled: true,
             max_children_per_root: 8,
-            max_new_children_per_window: 32,
         }
     }
 }
@@ -43,11 +40,6 @@ impl CodexSessionCapacityConfig {
         }
         if !(1..=10_000).contains(&self.max_children_per_root) {
             return Err("session_capacity.max_children_per_root must be between 1 and 10000".into());
-        }
-        if !(1..=100_000).contains(&self.max_new_children_per_window) {
-            return Err("session_capacity.max_new_children_per_window must be between 1 and \
-                        100000"
-                .into());
         }
         Ok(())
     }
@@ -66,9 +58,6 @@ impl CodexSessionCapacityConfig {
             subagent_fallback_enabled: self.subagent_fallback_enabled
                 && other.subagent_fallback_enabled,
             max_children_per_root: self.max_children_per_root.min(other.max_children_per_root),
-            max_new_children_per_window: self
-                .max_new_children_per_window
-                .min(other.max_new_children_per_window),
         }
     }
 }
@@ -85,7 +74,6 @@ mod tests {
         assert_eq!(policy.window_seconds, 600);
         assert!(policy.subagent_fallback_enabled);
         assert_eq!(policy.max_children_per_root, 8);
-        assert_eq!(policy.max_new_children_per_window, 32);
         policy.validate().expect("default policy is valid");
     }
 

@@ -4,6 +4,8 @@ mod anthropic_upstream_diagnostics;
 mod anthropic_upstream_dispatch;
 mod anthropic_upstream_payload;
 mod client;
+mod codex_admission;
+mod codex_admission_queue;
 mod codex_auth;
 mod codex_capacity;
 mod codex_capacity_routing;
@@ -350,9 +352,22 @@ struct ForcedProxyRouteStore {
 }
 
 /// In-process request limiter for authenticated provider requests.
-#[derive(Default)]
 pub struct RequestLimiter {
     scopes: Mutex<HashMap<String, LimitScope>>,
+    codex_queue: Arc<codex_admission_queue::CodexAdmissionQueue>,
+}
+
+impl Default for RequestLimiter {
+    fn default() -> Self {
+        Self {
+            scopes: Mutex::default(),
+            codex_queue: Arc::new(
+                codex_admission_queue::CodexAdmissionQueue::with_capacity_signal(Arc::new(
+                    tokio::sync::Notify::new(),
+                )),
+            ),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -363,6 +378,7 @@ struct LimitScope {
 
 /// Drop guard for one admitted key or account request.
 pub struct LimitPermit {
+    codex_rpm: Option<RpmReservation>,
     limiter: Arc<RequestLimiter>,
     scope: String,
 }

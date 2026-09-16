@@ -501,6 +501,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_fast_default_off",
         sql: include_str!("../migrations/postgres/0095_codex_fast_default_off.sql"),
     },
+    SqlMigration {
+        version: 96,
+        name: "codex_session_packing_targets",
+        sql: include_str!("../migrations/postgres/0096_codex_session_packing_targets.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

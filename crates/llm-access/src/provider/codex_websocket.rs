@@ -978,6 +978,31 @@ async fn relay_websocket(
                                             .await;
                                         return;
                                     }
+                                    if let Some(rejection) =
+                                        response
+                                            .extensions()
+                                            .get::<super::codex_admission::AdmissionRejection>()
+                                    {
+                                        let _ = record_codex_usage(
+                                            control_store.as_ref(),
+                                            &key,
+                                            &prepared,
+                                            response.status(),
+                                            &route,
+                                            missing_codex_usage(),
+                                            &meta,
+                                        )
+                                        .await;
+                                        let _ = downstream
+                                            .send(local_capacity_error_message(
+                                                rejection.message,
+                                                rejection.code,
+                                                response.status(),
+                                                rejection.retry_after_ms,
+                                            ))
+                                            .await;
+                                        return;
+                                    }
                                     let all_model_routes_overloaded = response
                                         .extensions()
                                         .get::<CodexRouteSelectionDiagnostics>()
@@ -1176,13 +1201,18 @@ async fn relay_websocket(
                             .await;
                         return;
                     }
-                    let reservation = match super::codex_capacity_routing::reserve_account_rpm(
-                        &rpm_limiter,
-                        &format!("codex:{}", route.rpm_identity),
-                        route.account_request_rpm_limit,
-                        key.codex_account_rpm_exempt,
-                        Instant::now(),
-                    ) {
+                    let reserved = _account_permit
+                        .as_mut()
+                        .and_then(|permit| permit.codex_rpm.take());
+                    let reservation = match reserved.map(Some).map(Ok).unwrap_or_else(|| {
+                        super::codex_capacity_routing::reserve_account_rpm(
+                            &rpm_limiter,
+                            &format!("codex:{}", route.rpm_identity),
+                            route.account_request_rpm_limit,
+                            key.codex_account_rpm_exempt,
+                            Instant::now(),
+                        )
+                    }) {
                         Ok(reservation) => reservation,
                         Err(rejection) => {
                             if prepare_websocket_account_retry(

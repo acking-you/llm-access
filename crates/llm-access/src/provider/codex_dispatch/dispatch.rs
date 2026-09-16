@@ -768,7 +768,7 @@ pub async fn dispatch_codex_proxy(
             )
             .await
         };
-        let (route, account_permit, selection_diagnostics) = match selection {
+        let (route, mut account_permit, selection_diagnostics) = match selection {
             Ok(value) => value,
             Err(response) => {
                 if response
@@ -802,6 +802,23 @@ pub async fn dispatch_codex_proxy(
                         &codex_surface_error_body(&gateway_path, error.status, &error.message),
                     );
                     let response = codex_saved_upstream_failure_response(&gateway_path, error);
+                    record_codex_terminal_failure_usage(
+                        control_store.as_ref(),
+                        &key,
+                        &prepared,
+                        &gateway_path,
+                        &body,
+                        response.status(),
+                        &mut usage_meta,
+                    )
+                    .await;
+                    return response;
+                }
+                if response
+                    .extensions()
+                    .get::<super::super::codex_admission::AdmissionRejection>()
+                    .is_some()
+                {
                     record_codex_terminal_failure_usage(
                         control_store.as_ref(),
                         &key,
@@ -1029,6 +1046,7 @@ pub async fn dispatch_codex_proxy(
             route: &route,
             rpm_limiter: &rpm_limiter,
             rpm_exempt: key.codex_account_rpm_exempt,
+            initial_reservation: account_permit.codex_rpm.take(),
             allow_same_account_retry: !has_codex_failover_candidate(
                 &routes,
                 &failed_accounts,
@@ -1095,6 +1113,7 @@ pub async fn dispatch_codex_proxy(
                         route: &route,
                         rpm_limiter: &rpm_limiter,
                         rpm_exempt: key.codex_account_rpm_exempt,
+                        initial_reservation: None,
                         allow_same_account_retry: !has_codex_failover_candidate(
                             &routes,
                             &failed_accounts,
@@ -1418,6 +1437,7 @@ pub async fn dispatch_codex_proxy(
                     route: &route,
                     rpm_limiter: &rpm_limiter,
                     rpm_exempt: key.codex_account_rpm_exempt,
+                    initial_reservation: None,
                     allow_same_account_retry: !has_codex_failover_candidate(
                         &routes,
                         &failed_accounts,
@@ -1831,6 +1851,7 @@ struct CodexAttemptContext<'a> {
     route: &'a ProviderCodexRoute,
     rpm_limiter: &'a RpmLimiter,
     rpm_exempt: bool,
+    initial_reservation: Option<super::super::RpmReservation>,
     allow_same_account_retry: bool,
     usage_meta: &'a mut ProviderUsageMetadata,
 }
@@ -1849,6 +1870,7 @@ async fn send_codex_attempt(
         route,
         rpm_limiter,
         rpm_exempt,
+        initial_reservation,
         allow_same_account_retry,
         usage_meta,
     } = context;
@@ -1858,14 +1880,18 @@ async fn send_codex_attempt(
         .and_then(std::convert::identity)
         .map_err(CodexRequestSendError::Preparation)?;
     let rpm_scope = format!("codex:{}", route.rpm_identity);
-    let reservation = super::super::codex_capacity_routing::reserve_account_rpm(
-        rpm_limiter,
-        &rpm_scope,
-        route.account_request_rpm_limit,
-        rpm_exempt,
-        Instant::now(),
-    )
-    .map_err(CodexRequestSendError::Rpm)?;
+    let reservation = if initial_reservation.is_some() {
+        initial_reservation
+    } else {
+        super::super::codex_capacity_routing::reserve_account_rpm(
+            rpm_limiter,
+            &rpm_scope,
+            route.account_request_rpm_limit,
+            rpm_exempt,
+            Instant::now(),
+        )
+        .map_err(CodexRequestSendError::Rpm)?
+    };
     super::super::codex_capacity_routing::capture_account_capacity(
         usage_meta,
         route,

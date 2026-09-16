@@ -20,7 +20,7 @@ async fn codex_session_capacity_migration_enables_old_defaults_once_and_preserve
         .await
         .expect("test database");
     client.batch_execute(r#"
-        DELETE FROM llm_access_schema_migrations WHERE version = 83;
+        DELETE FROM llm_access_schema_migrations WHERE version IN (83, 96);
         UPDATE llm_codex_accounts SET settings_json = jsonb_set(settings_json, '{session_capacity}',
             '{"max_root_sessions":0,"window_seconds":600,"subagent_fallback_enabled":false,"max_children_per_root":8,"max_new_children_per_window":32}'::jsonb)
             WHERE account_name = 'codex-mid';
@@ -48,7 +48,6 @@ async fn codex_session_capacity_migration_enables_old_defaults_once_and_preserve
         window_seconds: 120,
         subagent_fallback_enabled: false,
         max_children_per_root: 3,
-        max_new_children_per_window: 7,
     };
     assert_eq!(
         repo.get_admin_codex_account("codex-old")
@@ -117,7 +116,6 @@ async fn codex_session_capacity_round_trips_through_patch_inventory_and_dispatch
         window_seconds: 300,
         subagent_fallback_enabled: true,
         max_children_per_root: 3,
-        max_new_children_per_window: 11,
     };
     let patched = repo
         .patch_admin_codex_account("codex-new", llm_access_core::store::AdminCodexAccountPatch {

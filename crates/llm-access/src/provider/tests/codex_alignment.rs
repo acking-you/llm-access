@@ -626,7 +626,7 @@ async fn retryable_errors_switch_accounts_and_project_from_original_identity() {
 }
 
 #[tokio::test]
-async fn rpm_exempt_key_bypasses_full_window_without_counting_and_keeps_session_limits() {
+async fn rpm_exempt_key_bypasses_full_window_without_counting_and_preserves_packing() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("upstream env lock");
@@ -664,11 +664,11 @@ async fn rpm_exempt_key_bypasses_full_window_without_counting_and_keeps_session_
         codex_limit_test_request("gpt-5.5", "different-root"),
     )
     .await;
-    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(rejected.status(), StatusCode::OK);
     let body = to_bytes(rejected.into_body(), usize::MAX)
         .await
         .expect("capacity rejection");
-    assert!(String::from_utf8_lossy(&body).contains("session_"));
+    assert!(String::from_utf8_lossy(&body).contains("hello back"));
     store
         .codex_account_rpm_exempt
         .store(false, Ordering::SeqCst);
@@ -682,7 +682,7 @@ async fn rpm_exempt_key_bypasses_full_window_without_counting_and_keeps_session_
         .await
         .expect("drain");
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
-    assert_eq!(captured.requests.lock().expect("capture").len(), 3);
+    assert_eq!(captured.requests.lock().expect("capture").len(), 4);
     assert_eq!(
         state.codex_accounts_runtime(&["exempt-account".into()])["accounts"][0]["rpm"]["observed"],
         1
@@ -703,5 +703,5 @@ async fn rpm_exempt_key_bypasses_full_window_without_counting_and_keeps_session_
                 .clone()
         })
         .collect();
-    assert_eq!(exempt, vec![json!(false), json!(true), json!(true)]);
+    assert_eq!(exempt, vec![json!(false), json!(true), json!(true), json!(true)]);
 }

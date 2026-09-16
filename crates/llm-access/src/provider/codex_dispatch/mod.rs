@@ -21,7 +21,8 @@ mod stream;
 
 use diagnostics::*;
 pub(super) use diagnostics::{
-    codex_status_for_error_class, maybe_record_codex_upstream_policy_ban,
+    capture_codex_local_rpm_rejection, codex_status_for_error_class,
+    maybe_record_codex_upstream_policy_ban,
 };
 pub use dispatch::dispatch_codex_proxy;
 use dispatch::{CodexPreflightEvent, CodexUpstreamOutcome};

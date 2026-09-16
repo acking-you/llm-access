@@ -4,8 +4,8 @@ For identity mapping, routing precedence, diagrams, and diagnostic examples,
 see [Codex 会话身份映射与账号路由](codex-identity-routing.md).
 
 Configure each account in **Codex accounts → account settings → 会话容量**.
-The default is **five root sessions per 600 seconds**, with bounded subagent
-mounting enabled. Set `max_root_sessions: 0` to explicitly disable admission.
+The default is **five root sessions per 600 seconds**, with one-level session packing enabled. This is a soft target, not an admission
+limit. Set `max_root_sessions: 0` to disable new packing bindings.
 Migration 83 updates missing policies and policies exactly equal to the old
 disabled default (`0 / 600 / false / 8 / 32`); customized policies are retained.
 This is a one-time backfill, so a subsequent explicit opt-out stays disabled.
@@ -19,35 +19,42 @@ Content-Type: application/json
     "max_root_sessions": 5,
     "window_seconds": 600,
     "subagent_fallback_enabled": true,
-    "max_children_per_root": 8,
-    "max_new_children_per_window": 32
+    "max_children_per_root": 8
   }
 }
 ```
 
 `session_capacity` replaces the complete policy object. The console submits
-all five fields. A zero root limit disables new admission; existing mapped
+all four fields. Migration 96 removes the obsolete child-start rate field while
+preserving the remaining settings. A zero root target disables new packing; existing mapped
 conversations retain their identities while their bindings remain available.
 Account aliases share state by the same upstream identity used for RPM. Known
 aliases use the stricter enabled policy, including the longer rolling window.
 
 ## Admission and continuation
 
-1. Try normal routes, respecting account affinity, health, concurrency, pacing,
-   RPM, and the root-session window. An existing root or a native child of it
-   consumes no additional root position.
-2. New standalone conversations use subagent fallback by default. Within the
-   selected account, attach beneath an existing root belonging to the same
-   gateway key, choosing the root with fewer live mounts, then the least
-   recently used root. Once the account has no child capacity left, return a
-   local 429 with `session_subagents_full` (or the specific rolling child limit)
-   instead of opening another root.
-3. The new conversation gets an independent, stable thread ID and independent
-   input/response history. Its root session and default prompt cache key are
-   shared with its host. Native descendants keep their immediate parent tree.
-   Internal review/compaction requests are not converted into ordinary children.
-4. If RPM or all permitted root/child capacities are exhausted, return a local
-   429 with `Retry-After`. Upstream cooldowns and retry policy still apply.
+1. Select accounts by affinity, health, concurrency, pacing and RPM. Use a
+   process-local FIFO queue for temporary contention: depth 64, a shared
+   20-second request deadline, and at most two seconds of affinity grace for
+   concurrency/pacing. Short cooldowns can be awaited; cooldowns extending past
+   the remaining budget are refused with their actual cause.
+2. Fill the account's root target before packing new standalone conversations
+   into same-key roots. Prefer fewer active synthetic families, then fewer
+   in-flight requests, then root ID. The target belongs to the account; roots
+   never cross authenticated key boundaries.
+3. A full set of direct child positions opens an `expanded_root`. No synthetic
+   grandchildren or rolling child-creation rejection exist. Native descendants
+   retain their parent tree and keep their synthetic family position active.
+4. Existing bindings retain their identity, including returning idle bindings.
+   RPM, concurrency, cooldowns, continuation ownership and bounded internal
+   review caches remain independent constraints.
+
+Streaming follows the prologue recognized in local `prism-codex 177b497`:
+`response.created → response.in_progress → [response.metadata] → error/output`.
+Buffer up to four events or 512 KiB of wire plus encoded data. Elapsed time does
+not commit the stream. A retryable 502/503 before commitment can fail over;
+output items, unknown events or either cap commit the response, after which it
+is never replayed automatically. Tests cover Responses, Chat and Messages.
 
 IDs use a deterministic account/key namespace even when capacity admission is disabled. Headers, flat client metadata,
 and serialized turn metadata use the same projection. The client's logical
@@ -97,16 +104,16 @@ The exposure ledger also retains 24 hours so increasing a configured window does
 starts. This state, like RPM, is process-local and resets on restart. It does
 not coordinate multiple independently running API processes. Enabling admission
 starts tracking new requests; it does not reconstruct previously untracked
-sessions from Usage. Clients in an enabled pool must provide a stable session
-identity; missing identity returns `session_identity_required` (400).
+sessions from Usage. Requests without a stable session identity use normal account admission
+without session packing. This change does not port Prism's persistent binding
+store or root rotation; existing process-local lifecycle remains unchanged.
 
 ## Internal review sessions
 
 Internal structured reviews retain their own reviewer thread, source root and
 parent identity, parent-scoped prompt cache, account binding, response ownership,
 and active session lease. They use a separate binding class and do not consume
-ordinary root reservations, root exposure, native/mounted child counts, or new
-child allowance. Review traffic never refreshes or pins an ordinary root's
+ordinary root reservations, root exposure, or native/mounted child counts. Review traffic never refreshes or pins an ordinary root's
 exposure window, including when the same key and logical root are used for both.
 Consequently, a full ordinary root window cannot prevent an internal review from
 starting. An allowed source request still goes through its normal admission.

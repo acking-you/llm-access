@@ -7,7 +7,7 @@
 //!                                      │
 //!                       account-scoped UUIDv5 assignment
 //!                         ├─ normal: own root + own thread
-//!                         └─ overflow: host root + independent child/grandchild thread
+//!                         └─ packed: host root + independent child thread
 //!                                      │
 //!              headers + client_metadata + turn metadata + prompt_cache_key
 //!                                      │
@@ -45,9 +45,6 @@ pub struct CodexAccountSessionIdentity {
     pub parent_thread_id: Option<String>,
     /// Whether the gateway attached this conversation beneath an existing root.
     pub synthetic_subagent: bool,
-    /// Synthetic fallback depth: 1 is a child mount, 2 is a grandchild mount.
-    #[serde(default)]
-    pub synthetic_subagent_depth: u8,
 }
 
 /// Stable per-account node namespace, shared by all references to a node.
@@ -476,7 +473,6 @@ mod tests {
             thread_id: codex_account_node_id("a", "key", "client-thread"),
             parent_thread_id: Some(codex_account_node_id("a", "key", "host")),
             synthetic_subagent: true,
-            synthetic_subagent_depth: 1,
         };
         apply_account_session_identity(&mut request, &HeaderMap::new(), &assignment, "a", "key")
             .expect("capacity test fixture");
@@ -529,7 +525,6 @@ mod tests {
             thread_id: codex_account_node_id("a", "key", "thread"),
             parent_thread_id: None,
             synthetic_subagent: false,
-            synthetic_subagent_depth: 0,
         };
         apply_account_session_identity(&mut request, &HeaderMap::new(), &assignment, "a", "key")
             .expect("capacity test fixture");
@@ -567,21 +562,20 @@ mod tests {
     }
 
     #[test]
-    fn grandchild_projection_keeps_root_prompt_cache_and_parent_identity() {
+    fn packed_child_projection_keeps_root_prompt_cache_and_parent_identity() {
         let mut request = prepared(json!({
             "input": [],
             "prompt_cache_key": "client-root",
-            "client_metadata": {"session_id": "client-root", "thread_id": "grandchild"}
+            "client_metadata": {"session_id": "client-root", "thread_id": "packed_child"}
         }));
         let assignment = CodexAccountSessionIdentity {
             session_id: codex_account_node_id("a", "key", "root"),
-            thread_id: codex_account_node_id("a", "key", "grandchild"),
-            parent_thread_id: Some(codex_account_node_id("a", "key", "child")),
+            thread_id: codex_account_node_id("a", "key", "packed_child"),
+            parent_thread_id: Some(codex_account_node_id("a", "key", "root")),
             synthetic_subagent: true,
-            synthetic_subagent_depth: 2,
         };
         apply_account_session_identity(&mut request, &HeaderMap::new(), &assignment, "a", "key")
-            .expect("grandchild identity projection");
+            .expect("packed_child identity projection");
         let body: Value = serde_json::from_slice(&request.request_body).expect("body JSON");
         assert_eq!(body["prompt_cache_key"], assignment.session_id);
         assert_eq!(body["client_metadata"]["session_id"], assignment.session_id);
@@ -614,7 +608,6 @@ mod tests {
                 thread_id: codex_account_node_id(account, owner, thread),
                 parent_thread_id: Some(codex_account_node_id(account, owner, "host-thread")),
                 synthetic_subagent: false,
-                synthetic_subagent_depth: 0,
             };
             apply_account_session_identity(
                 &mut request,
@@ -674,7 +667,6 @@ mod tests {
             thread_id: codex_account_node_id("a", "key", "client-thread"),
             parent_thread_id: Some(codex_account_node_id("a", "key", "parent-thread")),
             synthetic_subagent: false,
-            synthetic_subagent_depth: 0,
         };
         apply_account_session_identity(&mut request, &HeaderMap::new(), &assignment, "a", "key")
             .expect("account identity projection");

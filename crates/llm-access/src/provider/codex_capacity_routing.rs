@@ -35,16 +35,13 @@ use axum::{
     response::Response,
 };
 use llm_access_codex::{request::is_responses_inference_path, types::PreparedGatewayRequest};
-use llm_access_core::store::{is_terminal_codex_auth_error, ProviderCodexRoute};
+use llm_access_core::store::ProviderCodexRoute;
 use serde_json::{json, Value};
 
 use super::{
     codex_capacity::{CapacityRejection, CodexSessionCapacity, SessionClass, SessionInput},
     errors::codex_surface_error_response_with_code,
-    route_selection::{
-        codex_model_overload_for_route, select_codex_route_with_account_permit,
-        CodexRouteSelectionContext, CodexRouteSelectionDiagnostics,
-    },
+    route_selection::{CodexRouteSelectionContext, CodexRouteSelectionDiagnostics},
     usage_meta::{append_routing_diagnostic_event, merge_routing_diagnostics_json},
     CodexAccountCooldowns, LimitPermit, ProviderUsageMetadata, RequestLimiter, RpmLimiter,
 };
@@ -167,27 +164,6 @@ pub(super) async fn select_capacity_route(
     sessions.normalize_routes(&mut routes);
     let routes = routes.as_slice();
     meta.session_lease = None;
-    if input.is_none()
-        && routes
-            .iter()
-            .any(|route| route.session_capacity.max_root_sessions > 0)
-        && (is_responses_inference_path(selection.endpoint.split('?').next().unwrap_or_default())
-            || selection.endpoint.split('?').next() == Some("/v1/responses/compact")
-            || selection.endpoint.ends_with("/chat/completions")
-            || selection.endpoint.ends_with("/messages"))
-    {
-        return Err(capacity_rejection_response(
-            selection.endpoint,
-            CapacityRejection {
-                reason: "session_identity_required",
-                roots_used: 0,
-                root_limit: 0,
-                retry_after_ms: 1,
-            },
-            meta,
-        ));
-    }
-
     let Some(input) = input.filter(|input| {
         input.class == SessionClass::InternalReview
             || routes
@@ -195,14 +171,19 @@ pub(super) async fn select_capacity_route(
                 .any(|route| route.session_capacity.max_root_sessions > 0)
             || sessions.bound_identity(input).is_some()
     }) else {
-        return select_codex_route_with_account_permit(
-            limiter,
-            cooldowns,
-            routes,
-            failed,
-            preferred,
-            session_counts,
-            selection,
+        return super::codex_admission::admit(
+            super::codex_admission::AdmissionRequest {
+                limiter,
+                rpm,
+                rpm_exempt,
+                cooldowns,
+                routes,
+                failed,
+                preferred,
+                session_counts,
+                selection,
+            },
+            meta,
         )
         .await;
     };
@@ -256,96 +237,27 @@ pub(super) async fn select_capacity_route(
         .and_then(|identity| routes.iter().find(|route| route.rpm_identity == *identity))
         .map(|route| route.account_name.as_str())
         .or(preferred);
-    let mut rejected = hashbrown::HashSet::new();
-    let mut last_rejection = None;
-    // Each account plans child-first admission; account affinity and ordering
-    // still use the established route selector. Recheck races rescan candidates.
+    let mut failed = failed.clone();
     loop {
-        let now = Instant::now();
-        let mut candidates = Vec::new();
-        for route in routes {
-            if failed.contains(&route.account_name) || rejected.contains(&route.rpm_identity) {
-                continue;
-            }
-            if input.continuation
-                && bound
-                    .as_ref()
-                    .is_some_and(|identity| route.rpm_identity != *identity)
-            {
-                continue;
-            }
-            if route
-                .cached_error_message
-                .as_deref()
-                .is_some_and(is_terminal_codex_auth_error)
-                || cooldowns
-                    .cooldown_for_account(&route.account_name)
-                    .is_some()
-                || selection
-                    .limit_ids_by_account
-                    .get(&route.account_name)
-                    .is_some_and(|limit| {
-                        cooldowns
-                            .cooldown_for_limit(&route.account_name, limit)
-                            .is_some()
-                    })
-                || codex_model_overload_for_route(cooldowns, route, selection.requested_model)
-                    .is_some()
-            {
-                continue;
-            }
-            let rpm_state = rpm.snapshot(
-                &format!("codex:{}", route.rpm_identity),
-                route.account_request_rpm_limit,
-                now,
-            );
-            if !rpm_exempt && rpm_state.observed >= rpm_state.limit {
-                append_routing_diagnostic_event(
-                    meta,
-                    "codex_session_events",
-                    json!({"account": route.account_name, "decision": "skip", "phase": "subagent_first", "reason": "account_rpm_limit", "rpm": rpm_state}),
-                );
-                last_rejection = Some(CapacityRejection {
-                    reason: "account_rpm_limit_exceeded",
-                    roots_used: 0,
-                    root_limit: route.session_capacity.max_root_sessions,
-                    retry_after_ms: rpm_state.retry_after_ms.max(1),
-                });
-                continue;
-            }
-            match sessions.preview(route, input, now) {
-                Ok(()) => candidates.push(route.clone()),
-                Err(rejection) => {
-                    append_routing_diagnostic_event(
-                        meta,
-                        "codex_session_events",
-                        json!({"account": route.account_name, "decision": "skip", "phase": "subagent_first", "capacity": rejection, "rpm": rpm_state}),
-                    );
-                    last_rejection = Some(rejection);
+        let (route, permit, diagnostics) = super::codex_admission::admit(
+            super::codex_admission::AdmissionRequest {
+                limiter,
+                rpm,
+                rpm_exempt,
+                cooldowns,
+                routes,
+                failed: &failed,
+                preferred,
+                session_counts,
+                selection: CodexRouteSelectionContext {
+                    endpoint: selection.endpoint,
+                    limit_ids_by_account: selection.limit_ids_by_account,
+                    requested_model: selection.requested_model,
                 },
-            }
-        }
-        if candidates.is_empty() {
-            break;
-        }
-        let selected = select_codex_route_with_account_permit(
-            limiter,
-            cooldowns,
-            &candidates,
-            failed,
-            preferred,
-            session_counts,
-            CodexRouteSelectionContext {
-                endpoint: selection.endpoint,
-                limit_ids_by_account: selection.limit_ids_by_account,
-                requested_model: selection.requested_model,
             },
+            meta,
         )
-        .await;
-        let (route, permit, diagnostics) = match selected {
-            Ok(value) => value,
-            Err(response) => return Err(response),
-        };
+        .await?;
         match sessions.reserve(&route, input, Instant::now()) {
             Ok(lease) => {
                 if let Some(lease) = &lease {
@@ -354,7 +266,11 @@ pub(super) async fn select_capacity_route(
                         route.session_capacity,
                         Instant::now(),
                     );
-                    let event = json!({"account": route.account_name, "decision": lease.decision, "session_class": input.class, "rpm_exempt": rpm_exempt, "previous_account": preferred, "client_session_id": input.root, "client_thread_id": input.thread, "assignment": lease.assignment, "capacity": snapshot, "limits": route.session_capacity, "rpm": rpm.snapshot(&format!("codex:{}", route.rpm_identity), route.account_request_rpm_limit, Instant::now())});
+                    let event = json!({"account": route.account_name, "decision": lease.decision,
+                        "session_class": input.class, "rpm_exempt": rpm_exempt, "previous_account": preferred,
+                        "client_session_id": input.root, "client_thread_id": input.thread,
+                        "assignment": lease.assignment, "capacity": snapshot, "limits": route.session_capacity,
+                        "rpm": rpm.snapshot(&format!("codex:{}", route.rpm_identity), route.account_request_rpm_limit, Instant::now())});
                     append_routing_diagnostic_event(meta, "codex_session_events", event.clone());
                     merge_routing_diagnostics_json(
                         meta,
@@ -365,29 +281,24 @@ pub(super) async fn select_capacity_route(
                 return Ok((route, permit, diagnostics));
             },
             Err(rejection) => {
-                // Another request consumed capacity between preview and reservation.
-                // Release the concurrency permit and rescan without consuming RPM.
                 drop(permit);
-                rejected.insert(route.rpm_identity);
-                last_rejection = Some(rejection);
+                // Only continuation ownership and the bounded internal-review
+                // cache can reject a binding. Ordinary packing always expands.
+                append_routing_diagnostic_event(
+                    meta,
+                    "codex_session_events",
+                    json!({"account": route.account_name, "decision": "skip", "phase": "session_binding", "capacity": rejection}),
+                );
+                failed.insert(route.account_name);
+                if routes
+                    .iter()
+                    .all(|route| failed.contains(&route.account_name))
+                {
+                    return Err(capacity_rejection_response(selection.endpoint, rejection, meta));
+                }
             },
         }
     }
-    if let Some(rejection) = last_rejection {
-        return Err(capacity_rejection_response(selection.endpoint, rejection, meta));
-    }
-    // Preserve the established cooldown/auth failure diagnostics when capacity
-    // was not the reason that no route could be used.
-    select_codex_route_with_account_permit(
-        limiter,
-        cooldowns,
-        routes,
-        failed,
-        preferred,
-        session_counts,
-        selection,
-    )
-    .await
 }
 
 pub(super) fn capacity_rejection_response(
@@ -397,7 +308,6 @@ pub(super) fn capacity_rejection_response(
 ) -> Response {
     let status = match rejection.reason {
         "session_continuation_unbound" => StatusCode::CONFLICT,
-        "session_identity_required" => StatusCode::BAD_REQUEST,
         _ => StatusCode::TOO_MANY_REQUESTS,
     };
     meta.capture_error_class(rejection.reason);
@@ -406,11 +316,7 @@ pub(super) fn capacity_rejection_response(
         rejection.reason, rejection.retry_after_ms
     );
     super::usage_meta::capture_error_message(meta, &message);
-    let phase = if rejection.reason == "session_subagents_full" {
-        "subagent_grandchild_fallback"
-    } else {
-        "subagent_fallback"
-    };
+    let phase = "session_binding";
     append_routing_diagnostic_event(
         meta,
         "codex_session_events",
@@ -471,7 +377,6 @@ pub(super) fn project_account_identity(
                     .as_ref()
                     .map(|parent| codex_account_node_id(&route.rpm_identity, owner, parent)),
                 synthetic_subagent: false,
-                synthetic_subagent_depth: 0,
             })
         });
     let Some(assignment) = assignment else {

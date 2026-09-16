@@ -643,7 +643,7 @@ fn capture_codex_route_rejection_count(meta: &mut ProviderUsageMetadata, reason:
     }
 }
 
-pub(super) fn capture_codex_local_rpm_rejection(
+pub(in crate::provider) fn capture_codex_local_rpm_rejection(
     meta: &mut ProviderUsageMetadata,
     rejection: RpmLimitRejection,
 ) {

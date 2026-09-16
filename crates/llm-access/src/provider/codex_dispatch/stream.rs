@@ -36,14 +36,9 @@ use super::{
     *,
 };
 
-/// Upper bound on structural SSE events buffered before the first substantive
-/// output. This keeps HTTP-200 overload failures retryable across ordinary
-/// lifecycle preludes while bounding time-to-first-byte and memory.
-const CODEX_STREAM_PREFLIGHT_MAX_EVENTS: usize = 64;
-/// Maximum time to withhold downstream response headers while waiting for a
-/// retryable pre-commit SSE failure. After this grace period, buffered
-/// structural events are committed and the remaining stream is relayed.
-const CODEX_STREAM_PREFLIGHT_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+/// Match prism-codex's three lifecycle events plus the deciding event. Time
+/// alone must not commit an output-free response and disable account failover.
+const CODEX_STREAM_PREFLIGHT_MAX_EVENTS: usize = 4;
 /// Companion byte cap for [`CODEX_STREAM_PREFLIGHT_MAX_EVENTS`]: stop buffering
 /// preflight events once their combined wire + encoded size reaches this, so a
 /// burst of large lifecycle payloads cannot grow the preflight buffer
@@ -64,20 +59,13 @@ fn codex_event_type(event: &SseEvent) -> Option<String> {
     None
 }
 
-/// Events that establish response structure but do not contain generated text,
-/// reasoning, tool arguments, or other client-consumable output. Retrying is
-/// safe until the first non-structural event is observed.
+/// Buffer the same lifecycle prologue as prism-codex. The first output item or
+/// an unknown event commits the stream; event/byte caps bound memory even if an
+/// upstream repeats lifecycle frames. Cancelling the request drops this wait.
 fn is_codex_retry_safe_precommit_event(event: &SseEvent) -> bool {
     matches!(
         codex_event_type(event).as_deref(),
-        Some(
-            "response.created"
-                | "response.queued"
-                | "response.in_progress"
-                | "response.output_item.added"
-                | "response.content_part.added"
-                | "response.reasoning_summary_part.added"
-        )
+        Some("response.created" | "response.in_progress" | "response.metadata")
     )
 }
 
@@ -191,11 +179,10 @@ pub(super) async fn stream_codex_upstream_response(
     let mut chat_metadata = ChatStreamMetadata::default();
     let mut anthropic_metadata = AnthropicStreamMetadata::default();
     let pre_subtraction_tokens = codex_usage_pre_subtraction_tokens(&ctx.usage_meta);
-    let preflight_deadline = tokio::time::Instant::now() + CODEX_STREAM_PREFLIGHT_GRACE;
     loop {
-        let event = match tokio::time::timeout_at(preflight_deadline, events.next()).await {
-            Ok(Some(Ok(event))) => event,
-            Ok(Some(Err(err))) => {
+        let event = match events.next().await {
+            Some(Ok(event)) => event,
+            Some(Err(err)) => {
                 let error = codex_stream_protocol_error(
                     StatusCode::BAD_GATEWAY,
                     format!("failed to parse codex upstream SSE event: {err}"),
@@ -205,7 +192,7 @@ pub(super) async fn stream_codex_upstream_response(
                     ctx: Box::new(ctx),
                 };
             },
-            Ok(None) => {
+            None => {
                 let error = codex_stream_protocol_error(
                     StatusCode::BAD_GATEWAY,
                     "codex upstream stream closed before response.completed",
@@ -215,7 +202,6 @@ pub(super) async fn stream_codex_upstream_response(
                     ctx: Box::new(ctx),
                 };
             },
-            Err(_) => break,
         };
         if let Some(error) = classify_codex_sse_event_failure(
             status,

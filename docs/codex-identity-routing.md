@@ -4,9 +4,9 @@
 
 **核心关系：客户端拥有逻辑会话，网关决定承载账号，上游看到按账号与网关 Key 隔离后的身份。** 普通子代理共享根 session 和默认缓存 key，各自保留独立 thread；容量挂载会改变根归属，但不合并输入历史。
 
-- 实现基线：`llm-access d02ec8608212fd03a2fc20f24e4938ccc0eee967`，2026-09-11 核查。
+- 身份映射基线：`llm-access d02ec8608212fd03a2fc20f24e4938ccc0eee967`。2026-09-16 更新准入队列、流前置事件缓冲和一级会话打包，对照本地 `prism-codex 177b497`。
 - 上游对照：`openai/codex 5c013177d85b72d61dc35e0634511c6d55af5cc5`。这里涉及的生成规则与本地 Codex `818f1cca8c` 相同。
-- 同日线上 `/version` 返回 `e3b199b07140577f96777cef8ad3940e76352068`；本文的身份解析、映射、容量和请求路由源码与该版本一致。默认值是源码默认值，具体账号可能有运维覆盖。
+- 本次行为变更尚未部署；文档描述本地实现，不代表当前线上已生效。默认值是源码默认值，账号可有运维覆盖。
 - 本文讨论 `/v1/responses`、其 WebSocket、compact 和 Guardian 路径；Chat Completions / Messages 只在兼容身份派生部分涉及。鉴权、内容审核和用量计费仍独立执行。
 - [离线阅读版](codex-identity-routing.html)：完整正文与预渲染流程图，可直接在浏览器打开，无需登录或联网。
 - [会话容量配置手册](codex-session-capacity.md)：管理接口与运行配置的简明参考。
@@ -265,7 +265,7 @@ flowchart TB
   F -- "无可用候选" --> E["返回容量或健康诊断错误"]
 ```
 
-偏好账号必须同时通过终止认证错误、账号冷却、模型限额冷却、模型过载和并发/节奏检查。容量路径还先预览 RPM 与 session 状态。每个账号在容量准入时优先选择已有 root 中挂载最少的宿主；账号子线程额度耗尽后返回带原因的 429，不再为该请求新建 root。并发/节奏等待或健康错误也可能直接结束/继续选择过程，不能把所有路由失败都解释成容量已满。
+偏好账号须通过认证、冷却、模型限额、并发、节奏和 RPM 检查。临时无容量时使用有界 FIFO 队列：最多 64 个等待请求，自请求开始共享最多 20 秒等待预算；偏好账号仅因并发或短暂节奏受阻时，最多保留 2 秒亲和等待。健康失败直接绕行。预计冷却无法在剩余预算内结束时立即返回，取消请求释放队列位置与未发送预留。不同 Key 的可用账号范围分别参与排队。
 
 例如 A、B 都是 rank 3，A 加权额度 4,000、B 为 3,000：
 
@@ -282,7 +282,7 @@ flowchart TB
 
 ### 6.1 容量计数的语义
 
-源码默认每个上游账号身份在 600 秒窗口中允许 5 个根 session，启用挂载，每根最多 8 个活跃挂载线程，每账号窗口内最多新建 32 个挂载线程。这些是网关准入配置，不是对上游未公开限制的测量结果。
+源码默认每个上游账号身份的根池软目标为 5，活跃窗口 600 秒，每根最多接受 8 个活跃合成子会话。目标属于账号，宿主按 Key 隔离；没有同 Key 宿主时另开根。根池和子位置影响打包，不导致普通请求容量拒绝。迁移 96 删除旧 `max_new_children_per_window` 字段，其他自定义配置保留。
 
 ```text
 active_roots = 窗口内最近开始过上游尝试的根
@@ -299,46 +299,26 @@ roots_used = active_roots 的去重数量
 
 ### 6.2 挂载的条件与宿主排序
 
-新建普通会话会先检查同账号已有 root 的挂载额度，并选择挂载最少的宿主。目标必须是尚无 binding 的新独立 `/v1/responses` 会话，没有 `previous_response_id`，没有直接父线程，也没有标记成既有子代理；目标账号须启用挂载并满足子线程总额度和宿主上限。若所有宿主都没有剩余额度，返回 `session_subagents_full` 的 429；滚动新挂载额度耗尽则返回 `session_new_children_limit`。
+先建立根池；达到账号软目标后，新独立 `/v1/responses` 会话可挂到同 Key 根下。请求必须没有既有 binding、`previous_response_id`、直接父线程或原生子代理标记。直接子位置满了或没有同 Key 宿主，决策为 `expanded_root`，新增根会话。网关只合成一层子线程；客户端原生后代保留其直接父关系。活跃原生后代会维持所属合成子会话的活跃位置。
 
 宿主必须已经真实开始过上游尝试、属于同一个 `K`、仍在有效根集合中，且挂载子线程数量未满。选宿主的顺序是：
 
 ```text
-活跃挂载子线程数升序 → 宿主最近发送时间升序 → 宿主根 ID 升序
+活跃挂载子线程数升序 → 根内在途请求数升序 → 宿主根 ID 升序
 ```
 
 挂载后写入 `thread_source=subagent`、`subagent_kind=thread_spawn` 和 `x-openai-subagent=collab_spawn`，清除虚构的 parent/root turn 和 fork 来源归因。用户自带 session 并不会免除这一步；已有 binding 和真实子代理则不允许在这个分支被重新指定父节点。
 
-### 6.3 预览、预留与真实发送
+### 6.3 排队、预留与真实发送
 
-```mermaid
-sequenceDiagram
-  participant Q as 请求
-  participant S as 会话账本
-  participant L as 并发与节奏许可
-  participant U as 上游
-  Q->>S: preview 检查候选
-  S-->>Q: 当前可以准入
-  Q->>L: 获取账号许可（可等待）
-  L-->>Q: permit
-  Q->>S: reserve 在锁内重新检查
-  alt 容量被其他请求占用
-    S-->>Q: 拒绝
-    Q->>L: 释放 permit 并重选
-  else 预留成功
-    S-->>Q: lease + assignment
-    alt 本地准备失败或取消
-      Q->>S: drop 最后 lease，移除未发送 binding
-    else 开始上游尝试
-      Q->>S: mark_sent，保留根暴露记录
-      Q->>U: 发送映射后的请求
-      U-->>Q: 成功或失败
-      Q->>S: drop lease，暴露记录继续保留
-    end
-  end
+```text
+请求 → 按账号健康、并发、节奏与 RPM 选号（必要时进入有界队列）
+     → 预留并发许可和 RPM → 在会话账本锁内选择或扩展根池
+     → 本地准备成功 → 提交 RPM、记录根暴露 → 发往上游
+     → 本地准备失败或取消 → 释放未发送的 RPM 和会话预留
 ```
 
-`preview` 不预占容量。`reserve` 在等待许可后重新判断并增加 lease；竞争失败会释放许可并重选。开始上游尝试后，即使请求失败也保留暴露记录，避免用连续失败请求绕过窗口计数。
+已发送请求的根暴露记录保留。RPM 从真实发送时间计算滚动窗口，未发送预留不会因准备耗时而提前失效。已有会话保持映射；普通池满后扩根，仅未知续接和内部审核缓存边界仍可拒绝绑定。
 
 <a id="transport-retry"></a>
 ## 7. HTTP、WebSocket 与失败重试
@@ -373,7 +353,7 @@ sequenceDiagram
 
 账号 A 与 B 的上游 ID 和缓存 key 不同。账号 A 的 `x-codex-turn-state` 不会被当作 ID 转换成 B 的 token；网关利用有界 LRU 记录 token 哈希的归属，剔除已识别为其他账号的状态。未知 token 的归属由已知前次账号或当前账号初始化，重启后这份记忆也会丢失。
 
-HTTP/SSE 的可恢复错误与缓冲读取错误可以在客户端尚未接收输出前故障切换；503 有其他不同上游身份可用时优先切换，没有替代账号时保留受限的同账号重试。已经向客户端输出的响应不会自动重放。续接仍受响应归属限制，重试策略不能越过该约束。
+HTTP/SSE 按 Prism 缓冲 `response.created`、`response.in_progress`、`response.metadata` 三类前置事件，最多 4 个事件或 512 KiB（线数据与编码结果合计）。取消原先 1 秒后自动提交的限制；前置事件后才出现的 502/503 或读取错误仍可故障切换。首个输出项或未知事件、事件/字节上限会结束预检并提交响应；503 有其他不同上游身份可用时优先切换，没有替代账号时保留受限的同账号重试。已经向客户端输出的响应不会自动重放。续接仍受响应归属限制，重试策略不能越过该约束。
 
 <a id="review-restore"></a>
 ## 8. 内部审核与响应身份恢复
@@ -384,7 +364,7 @@ HTTP/SSE 的可恢复错误与缓冲读取错误可以在客户端尚未接收�
 
 只有鉴权后建立的私有 typed review context 能选择 `internal_review` 容量类别。公共调用即使传 Guardian header、使用审核模型名，甚至使用同一 Key，也不会仅凭这些值取得该类别。
 
-internal review 保留自己的 binding、响应所有权和 lease，但不消费普通根暴露、挂载子数量或新子 allowance，也不会刷新/钉住普通根的窗口。它仍受 Key/账号并发、发送节奏、RPM 策略、冷却及来源 WebSocket 所持账号排除约束。
+internal review 保留自己的 binding、响应所有权和 lease，但不消费普通根暴露、挂载子数量，也不会刷新/钉住普通根的窗口。它仍受 Key/账号并发、发送节奏、RPM 策略、冷却及来源 WebSocket 所持账号排除约束。
 
 ### 8.2 回显恢复的边界
 
@@ -442,14 +422,14 @@ flowchart LR
 | 现象 | 依次核对 | 判断与下一步 |
 |---|---|---|
 | 用户传 R，上游看到另一个 UUID | `session_source`、最终 account、projection 的 client/upstream 对 | 正常账号映射；用 A/K/R 重算，勿只比较字符串是否原样透传 |
-| 新会话突然共用另一根 session | `decision=subagent_fallback`、assignment、正常阶段 skip 原因 | 核对容量和同 Key 宿主；这是挂载，不代表历史合并 |
+| 新会话突然共用另一根 session | `decision=subagent_fallback`、assignment、`expanded_root` 或宿主位置 | 核对容量和同 Key 宿主；这是挂载，不代表历史合并 |
 | 相同 session 换了账号/cache | retry 事件、Key ID、rpm_identity、进程实例、绑定是否还在 | 区分故障切换、Key/账号身份变化和重启；不要仅凭 cache 改变判断随机 ID 问题 |
 | 明明权重高却没被选 | preferred/binding、session spread、RPM/冷却/并发、容量 skip | 按分层顺序解释；高额度分数不会覆盖已有可用绑定 |
 | WS 重连返回 409 | `session_continuation_unbound`、当前 Key/thread、response 归属、进程重启 | 恢复合法归属或让客户端发完整历史的新请求，不伪造/清空引用冒充成功续接 |
-| 自带 session 仍返回本地 429 | 账号候选数、根/子/RPM计数和具体 rejection code | 检查组范围与配置；session 是标识，不是容量豁免 |
+| 自带 session 仍返回本地 429 | 账号候选数、RPM、并发、队列与具体 rejection code | 检查组范围与配置；session 是标识，不是容量豁免 |
 | ID 相同但缓存命中下降 | 最终 cache key、模型、输入前缀、cached token 用量 | 先定位实际缓存分组和前缀变化；映射一致不能单独证明上游缓存可用 |
 
-`session_identity_required` 为 400，`session_continuation_unbound` 为 409；`session_roots_full`、`session_children_full`、`session_subagents_full`、`session_new_children_limit`、`session_no_eligible_host`、`session_continuation_account_unavailable`、`review_sessions_full` 等容量拒绝走 429 与 `Retry-After`。路由层的认证、冷却或服务不可用错误仍有独立响应，不能把全部失败都归为容量拒绝。
+没有稳定身份的请求正常路由，但不参与会话打包。`session_continuation_unbound` 为 409；`session_continuation_account_unavailable`、`review_sessions_full`、`codex_admission_timeout`、`codex_admission_queue_full` 和 RPM 拒绝走 429 与 `Retry-After`。所有可选模型路线过载为 503，保持协议对应错误体；普通根/子池满不再返回 429。
 
 ### 10.3 设计取舍
 
@@ -457,8 +437,8 @@ flowchart LR
 |---|---|---|
 | 按 A/K 确定性映射 | 同作用域稳定，不同账号/Key 隔离 | 切账号会改变上游 ID 和缓存分组；不能直接沿用其他账号响应 |
 | 父线程与已有 binding 优先 | 减少无必要的账号漂移，保持代理树关联 | 高权重账号不一定承接每次请求 |
-| 已有 root 的挂载优先 | 优先消耗账号内子线程额度，并选择挂载最少的宿主 | 选择要经过多层过滤；不是一个哈希直接选账号 |
-| 子线程额度耗尽即拒绝 | 避免容量不足时静默创建新 root；Usage 明确记录 429 原因 | 需要客户端处理容量拒绝并按 Retry-After 重试 |
+| 根池软目标与一级挂载 | 先建根池，达到目标后使用同 Key 直接子位置 | 已有身份不移动，原生父子关系保留 |
+| 子位置用完就扩根 | 打包不阻止健康账号承接请求 | 目标是软值；RPM、并发与冷却仍限制准入 |
 | 显式独立缓存命名空间 | Guardian/自定义缓存分组不占用额外根身份 | 缓存分组与 session 不再一一对应 |
 | 内存租约与暴露账本 | 低开销原子准入、取消回滚和运行态观测 | 重启丢失绑定，多进程不共享限制 |
 | 只恢复协议身份字段 | 客户端保持自己的逻辑 ID，模型内容不受替换影响 | 需要持续维护协议字段集合及传输覆盖 |

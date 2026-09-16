@@ -38,6 +38,7 @@ pub struct RpmLimitRejection {
 struct RequestStart {
     reservation_id: u64,
     started_at: Instant,
+    committed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -59,7 +60,27 @@ pub struct RpmReservation {
 
 impl RpmReservation {
     /// Keep this request start in the rolling window.
-    pub fn commit(mut self) {
+    pub fn commit(self) {
+        self.commit_at(Instant::now());
+    }
+
+    fn commit_at(mut self, now: Instant) {
+        let mut scopes = self
+            .inner
+            .scopes
+            .lock()
+            .expect("rpm limiter mutex poisoned");
+        if let Some(starts) = scopes.get_mut(&self.scope) {
+            if let Some(index) = starts
+                .iter()
+                .position(|start| Some(start.reservation_id) == self.reservation_id)
+            {
+                let mut start = starts.remove(index).expect("reserved start");
+                start.started_at = now;
+                start.committed = true;
+                starts.push_back(start);
+            }
+        }
         self.reservation_id = None;
     }
 
@@ -152,6 +173,7 @@ impl RpmLimiter {
         starts.push_back(RequestStart {
             reservation_id,
             started_at: now,
+            committed: false,
         });
         Ok(RpmReservation {
             inner: Arc::clone(&self.inner),
@@ -162,12 +184,11 @@ impl RpmLimiter {
 }
 
 fn prune_expired(starts: &mut VecDeque<RequestStart>, now: Instant) {
-    while starts
-        .front()
-        .is_some_and(|started| now.saturating_duration_since(started.started_at) >= RPM_WINDOW)
-    {
-        starts.pop_front();
-    }
+    // An unsent request may be awaiting auth/preparation longer than a window.
+    // Its reservation remains occupied until commit or cancellation.
+    starts.retain(|start| {
+        !start.committed || now.saturating_duration_since(start.started_at) < RPM_WINDOW
+    });
 }
 
 fn rejection(
@@ -179,10 +200,23 @@ fn rejection(
     if limit > 0 && observed < limit {
         return None;
     }
-    let retry_after = starts
-        .get(observed.saturating_sub(limit.max(1)) as usize)
-        .map(|started| RPM_WINDOW.saturating_sub(now.saturating_duration_since(started.started_at)))
-        .unwrap_or(RPM_WINDOW);
+    let retry_after = if limit == 0 {
+        RPM_WINDOW
+    } else {
+        let mut waits: Vec<_> = starts
+            .iter()
+            .map(|start| {
+                if start.committed {
+                    RPM_WINDOW.saturating_sub(now.saturating_duration_since(start.started_at))
+                } else {
+                    Duration::from_millis(250)
+                }
+            })
+            .collect();
+        let index = observed.saturating_sub(limit) as usize;
+        waits.select_nth_unstable(index);
+        waits[index]
+    };
     Some(RpmLimitRejection {
         limit,
         observed,
@@ -204,15 +238,15 @@ mod tests {
         limiter
             .try_reserve("codex:a", 2, now)
             .expect("first reservation")
-            .commit();
+            .commit_at(now);
         limiter
             .try_reserve("codex:a", 2, now)
             .expect("second reservation")
-            .commit();
+            .commit_at(now);
         limiter
             .try_reserve("codex:b", 2, now)
             .expect("independent scope")
-            .commit();
+            .commit_at(now);
         assert_eq!(
             limiter
                 .try_reserve("codex:a", 2, now)
@@ -229,10 +263,11 @@ mod tests {
     fn releases_a_start_exactly_at_the_window_boundary() {
         let limiter = RpmLimiter::default();
         let started = Instant::now();
+        let now = started;
         limiter
             .try_reserve("kiro:a", 1, started)
             .expect("the first request start should be admitted")
-            .commit();
+            .commit_at(now);
 
         assert!(limiter
             .try_reserve("kiro:a", 1, started + RPM_WINDOW - Duration::from_millis(1))
@@ -250,7 +285,7 @@ mod tests {
             limiter
                 .try_reserve("anthropic:a", 3, now)
                 .expect("request starts below the configured limit should be admitted")
-                .commit();
+                .commit_at(now);
         }
 
         assert!(limiter.try_reserve("anthropic:a", 2, now).is_err());
@@ -265,12 +300,28 @@ mod tests {
             limiter
                 .try_reserve("global", 3, now + Duration::from_secs(seconds))
                 .expect("admission")
-                .commit();
+                .commit_at(now + Duration::from_secs(seconds));
         }
         let rejected = limiter
             .try_reserve("global", 1, now + Duration::from_secs(30))
             .expect_err("lowered limit");
         assert_eq!(rejected.retry_after, Duration::from_secs(50));
+    }
+
+    #[test]
+    fn pending_admission_survives_a_window_and_counts_from_the_actual_send() {
+        let limiter = RpmLimiter::default();
+        let start = Instant::now();
+        let pending = limiter
+            .try_reserve("codex:a", 1, start)
+            .expect("valid Codex regression fixture");
+        let send = start + RPM_WINDOW * 2;
+        assert!(limiter.try_reserve("codex:a", 1, send).is_err());
+        pending.commit_at(send);
+        assert!(limiter
+            .try_reserve("codex:a", 1, send + RPM_WINDOW - Duration::from_millis(1))
+            .is_err());
+        assert!(limiter.try_reserve("codex:a", 1, send + RPM_WINDOW).is_ok());
     }
 
     #[test]
@@ -295,14 +346,14 @@ mod tests {
         limiter
             .try_reserve("codex:a", 2, now)
             .expect("committed reservation")
-            .commit();
+            .commit_at(now);
 
         drop(rolled_back);
 
         limiter
             .try_reserve("codex:a", 2, now)
             .expect("one slot should be free")
-            .commit();
+            .commit_at(now);
         assert!(limiter.try_reserve("codex:a", 2, now).is_err());
     }
 
@@ -315,7 +366,7 @@ mod tests {
                 let limiter = Arc::clone(&limiter);
                 thread::spawn(move || match limiter.try_reserve("kiro:shared", 7, now) {
                     Ok(reservation) => {
-                        reservation.commit();
+                        reservation.commit_at(now);
                         true
                     },
                     Err(_) => false,

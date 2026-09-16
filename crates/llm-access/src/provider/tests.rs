@@ -1519,7 +1519,7 @@ pub(super) fn codex_route_for_account(
 }
 
 #[tokio::test]
-async fn codex_capacity_default_fills_children_and_grandchildren_before_rate_limit() {
+async fn codex_packing_expands_roots_after_direct_child_slots_fill() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("codex upstream env lock");
@@ -1529,8 +1529,8 @@ async fn codex_capacity_default_fills_children_and_grandchildren_before_rate_lim
     std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream_base);
     let mut route = codex_route_for_account("default-capacity", "token");
     route.session_capacity = llm_access_core::store::CodexSessionCapacityConfig {
-        max_children_per_root: 2,
-        max_new_children_per_window: 3,
+        max_root_sessions: 2,
+        max_children_per_root: 1,
         ..Default::default()
     };
     let store = Arc::new(RecordingControlStore::default());
@@ -1541,7 +1541,7 @@ async fn codex_capacity_default_fills_children_and_grandchildren_before_rate_lim
             kiro_route: static_kiro_route(),
         }),
     );
-    for index in 0..4 {
+    for index in 0..5 {
         let response = super::provider_entry(
             state.clone(),
             codex_limit_test_request("gpt-5.5", &format!("default-root-{index}")),
@@ -1550,52 +1550,41 @@ async fn codex_capacity_default_fills_children_and_grandchildren_before_rate_lim
         assert_eq!(response.status(), StatusCode::OK);
         to_bytes(response.into_body(), usize::MAX)
             .await
-            .expect("read default-capacity response");
+            .expect("response body");
     }
-    let rejected = super::provider_entry(
-        state.clone(),
-        codex_limit_test_request("gpt-5.5", "default-root-exhausted"),
-    )
-    .await;
-    let rejected_status = rejected.status();
-    let rejected_body = to_bytes(rejected.into_body(), usize::MAX)
-        .await
-        .expect("read default-capacity rejection");
-    assert_eq!(rejected_status, StatusCode::TOO_MANY_REQUESTS);
-    assert!(String::from_utf8_lossy(&rejected_body).contains("session_new_children_limit"));
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
     let requests = captured.requests.lock().expect("captured requests");
-    assert_eq!(requests.len(), 4);
-    let first_root = requests[0].session_id.as_ref().expect("first wire root");
-    let threads = requests
-        .iter()
-        .map(|request| request.x_client_request_id.clone().expect("wire thread"))
-        .collect::<HashSet<_>>();
-    assert_eq!(threads.len(), 4);
+    assert_eq!(requests.len(), 5);
+    let mut roots = HashSet::new();
+    let mut threads = HashSet::new();
     for (index, request) in requests.iter().enumerate() {
-        let expected_root = first_root;
-        assert_eq!(request.session_id.as_ref(), Some(expected_root));
-        if index == 0 {
+        threads.insert(request.x_client_request_id.clone().expect("thread"));
+        if index < 2 || index == 4 {
+            roots.insert(request.session_id.clone().expect("root"));
             assert!(request.body["client_metadata"]["x-openai-subagent"].is_null());
         } else {
+            assert!(roots.contains(request.session_id.as_ref().expect("root")));
             assert_eq!(request.body["client_metadata"]["x-openai-subagent"], "collab_spawn");
-            assert_ne!(request.x_client_request_id.as_ref(), Some(expected_root));
+            assert!(roots.contains(
+                request.body["client_metadata"]["x-codex-parent-thread-id"]
+                    .as_str()
+                    .expect("parent")
+            ));
         }
     }
+    assert_eq!(threads.len(), 5);
+    assert_eq!(roots.len(), 3);
     drop(requests);
     wait_for_usage_event_count(store.as_ref(), 5).await;
     let runtime = state.codex_accounts_runtime(&["default-capacity".into()]);
     let account = &runtime["accounts"][0];
-    assert_eq!(account["sessions"]["roots_used"], 1);
-    assert_eq!(account["sessions"]["mounted_sessions"], 3);
-    assert_eq!(account["sessions"]["mounted_grandchildren"], 1);
-    assert_eq!(account["sessions"]["subagent_slots_remaining"], 0);
-    assert_eq!(account["session_capacity"]["window_seconds"], 600);
-    assert_eq!(account["rpm"]["observed"], 4);
+    assert_eq!(account["sessions"]["roots_used"], 3);
+    assert_eq!(account["sessions"]["mounted_sessions"], 2);
+    assert_eq!(account["rpm"]["observed"], 5);
 }
 
 #[tokio::test]
-async fn codex_capacity_child_first_preserves_preferred_account_selection() {
+async fn codex_packing_preserves_preferred_account_selection() {
     use super::{
         codex_capacity::{CodexSessionCapacity, SessionClass, SessionInput},
         codex_capacity_routing::{select_capacity_route, CapacityRoutingContext},
@@ -1621,7 +1610,8 @@ async fn codex_capacity_child_first_preserves_preferred_account_selection() {
     for (index, preferred, decision) in [
         (0, "capacity-a", "new_root"),
         (1, "capacity-b", "new_root"),
-        (2, "capacity-a", "subagent_fallback"),
+        (2, "capacity-a", "new_root"),
+        (3, "capacity-a", "subagent_fallback"),
     ] {
         let thread = format!("thread-{index}");
         let input = SessionInput {
@@ -1869,7 +1859,6 @@ async fn codex_capacity_http_keeps_account_spread_and_records_mounting_usage() {
             max_root_sessions: 1,
             subagent_fallback_enabled: true,
             max_children_per_root: 1,
-            max_new_children_per_window: 1,
             ..Default::default()
         };
     }
@@ -1891,16 +1880,18 @@ async fn codex_capacity_http_keeps_account_spread_and_records_mounting_usage() {
             .expect("capacity integration fixture");
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     }
-    let rejected =
+    let expanded =
         super::provider_entry(state.clone(), codex_limit_test_request("gpt-5.5", "no-room")).await;
-    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert!(rejected.headers().contains_key("retry-after"));
+    assert_eq!(expanded.status(), StatusCode::OK);
+    to_bytes(expanded.into_body(), usize::MAX)
+        .await
+        .expect("consume expanded root stream");
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
     let requests = captured
         .requests
         .lock()
         .expect("capacity integration fixture");
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 6);
     assert_ne!(requests[0].authorization, requests[1].authorization);
     assert_eq!(requests[0].session_id, requests[2].session_id);
     assert_eq!(requests[2].session_id, requests[3].session_id);
@@ -1926,11 +1917,11 @@ async fn codex_capacity_http_keeps_account_spread_and_records_mounting_usage() {
             .is_some_and(|raw| raw.contains("subagent_fallback"))
     }));
     assert!(events.iter().any(|event| {
-        event.status_code == 429
+        event.status_code == 200
             && event
                 .routing_diagnostics_json
                 .as_deref()
-                .is_some_and(|raw| raw.contains("session_new_children_limit"))
+                .is_some_and(|raw| raw.contains("expanded_root"))
     }));
     drop(events);
     let runtime = state.codex_accounts_runtime(&["capacity-a".into(), "capacity-b".into()]);
@@ -1944,11 +1935,17 @@ async fn codex_capacity_http_keeps_account_spread_and_records_mounting_usage() {
                 .as_u64()
                 .expect("capacity integration fixture"))
             .sum::<u64>(),
-        5
+        6
     );
-    assert!(rows
-        .iter()
-        .all(|row| row["sessions"]["roots_used"] == 1 && row["concurrency"]["in_flight"] == 0));
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["sessions"]["roots_used"]
+                .as_u64()
+                .expect("valid Codex regression fixture"))
+            .sum::<u64>(),
+        3
+    );
+    assert!(rows.iter().all(|row| row["concurrency"]["in_flight"] == 0));
 }
 
 #[tokio::test]
@@ -1987,7 +1984,6 @@ async fn codex_capacity_websocket_defers_handshake_and_pins_child_continuations(
         max_root_sessions: 1,
         subagent_fallback_enabled: true,
         max_children_per_root: 1,
-        max_new_children_per_window: 1,
         ..Default::default()
     };
     let store = Arc::new(RecordingControlStore::default());
@@ -2126,17 +2122,13 @@ async fn codex_capacity_websocket_defers_handshake_and_pins_child_continuations(
         .expect("capacity integration fixture")
         .expect("capacity integration fixture")
         .expect("capacity integration fixture");
-    assert!(error
-        .to_text()
-        .expect("capacity integration fixture")
-        .contains("session_new_children_limit"));
-    let error: serde_json::Value =
-        serde_json::from_str(error.to_text().expect("error frame")).expect("error JSON");
-    assert_eq!(error["status"], 429);
-    assert_eq!(error["error"]["type"], "rate_limit_error");
-    assert!(error["headers"]["retry-after"].as_str().is_some());
+    let result: serde_json::Value =
+        serde_json::from_str(error.to_text().expect("valid Codex regression fixture"))
+            .expect("valid Codex regression fixture");
+    assert_eq!(result["type"], "response.completed");
     let requests = captured.lock().expect("capacity integration fixture");
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
+    assert_ne!(requests[3].0["session-id"], requests[0].0["session-id"]);
     assert_eq!(requests[0].0["session-id"], requests[1].0["session-id"]);
     assert_ne!(requests[0].0["thread-id"], requests[1].0["thread-id"]);
     assert_eq!(requests[1].0["thread-id"], requests[2].0["thread-id"]);
@@ -2145,8 +2137,8 @@ async fn codex_capacity_websocket_defers_handshake_and_pins_child_continuations(
     assert_ne!(requests[2].1["previous_response_id"], root_reply["response"]["id"]);
     drop(requests);
     let runtime = state.codex_accounts_runtime(&["ws-capacity".into()]);
-    assert_eq!(runtime["accounts"][0]["rpm"]["observed"], 3);
-    assert_eq!(runtime["accounts"][0]["sessions"]["roots_used"], 1);
+    assert_eq!(runtime["accounts"][0]["rpm"]["observed"], 4);
+    assert_eq!(runtime["accounts"][0]["sessions"]["roots_used"], 2);
     let _ = root.close(None).await;
     let _ = child.close(None).await;
     let _ = rejected.close(None).await;
@@ -6427,12 +6419,20 @@ async fn fake_codex_responses_structural_event_then_stall() -> Response {
         .expect("stalled structural upstream response")
 }
 
-async fn fake_codex_responses_long_lifecycle_then_overload_sse(
+async fn fake_codex_responses_delayed_lifecycle_then_overload_sse(
     State(captured): State<Arc<CapturedCodexUpstream>>,
     headers: HeaderMap,
     request: Request<Body>,
 ) -> Response {
-    fake_codex_responses_lifecycle_then_overload_sse(captured, headers, request, 32).await
+    fake_codex_responses_lifecycle_then_overload_sse(
+        captured,
+        headers,
+        request,
+        3,
+        "service_unavailable_error",
+        "server_is_overloaded",
+    )
+    .await
 }
 
 async fn fake_codex_responses_excessive_lifecycle_then_overload_sse(
@@ -6440,7 +6440,15 @@ async fn fake_codex_responses_excessive_lifecycle_then_overload_sse(
     headers: HeaderMap,
     request: Request<Body>,
 ) -> Response {
-    fake_codex_responses_lifecycle_then_overload_sse(captured, headers, request, 96).await
+    fake_codex_responses_lifecycle_then_overload_sse(
+        captured,
+        headers,
+        request,
+        96,
+        "service_unavailable_error",
+        "server_is_overloaded",
+    )
+    .await
 }
 
 async fn fake_codex_responses_lifecycle_then_overload_sse(
@@ -6448,6 +6456,8 @@ async fn fake_codex_responses_lifecycle_then_overload_sse(
     headers: HeaderMap,
     request: Request<Body>,
     lifecycle_count: usize,
+    error_type: &'static str,
+    error_code: &'static str,
 ) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(ToString::to_string);
@@ -6470,10 +6480,12 @@ async fn fake_codex_responses_lifecycle_then_overload_sse(
     if authorization.as_deref() == Some("Bearer upstream-token-a") {
         let mut body = String::new();
         for index in 0..lifecycle_count {
+            let event_type =
+                ["response.created", "response.in_progress", "response.metadata"][index % 3];
             body.push_str(&format!(
-                "event: response.created\ndata: {}\n\n",
+                "event: {event_type}\ndata: {}\n\n",
                 json!({
-                    "type": "response.created",
+                    "type": event_type,
                     "response": {
                         "id": format!("resp_lifecycle_{index}"),
                         "status": "in_progress",
@@ -6483,6 +6495,7 @@ async fn fake_codex_responses_lifecycle_then_overload_sse(
                 })
             ));
         }
+        let prelude = std::mem::take(&mut body);
         body.push_str(&format!(
             "event: response.failed\ndata: {}\n\n",
             json!({
@@ -6490,9 +6503,9 @@ async fn fake_codex_responses_lifecycle_then_overload_sse(
                 "response": {
                     "status": "failed",
                     "error": {
-                        "type": "service_unavailable_error",
-                        "message": "Our servers are currently overloaded. Please try again later.",
-                        "code": "server_is_overloaded"
+                        "type": error_type,
+                        "message": "Upstream request failed temporarily",
+                        "code": error_code
                     }
                 }
             })
@@ -6500,7 +6513,11 @@ async fn fake_codex_responses_lifecycle_then_overload_sse(
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream")
-            .body(Body::from(body))
+            .body(Body::from_stream(async_stream::stream! {
+                yield Ok::<_, std::io::Error>(Bytes::from(prelude));
+                if lifecycle_count == 3 { tokio::time::sleep(Duration::from_millis(1_200)).await; }
+                yield Ok::<_, std::io::Error>(Bytes::from(body));
+            }))
             .expect("long lifecycle then overload upstream response");
     }
 
@@ -6637,17 +6654,10 @@ async fn fake_codex_responses_mid_stream_invalid_utf8_sse(
         .push(captured_codex_request(&headers, path, query, body));
 
     let mut stream = format!(
-        "event: response.output_item.added\ndata: {}\n\n",
+        "event: response.created\ndata: {}\n\n",
         json!({
-            "type": "response.output_item.added",
-            "output_index": 0,
-            "item": {
-                "id": "msg_invalid_stream",
-                "type": "message",
-                "status": "in_progress",
-                "role": "assistant",
-                "content": []
-            }
+            "type": "response.created",
+            "response": {"id":"resp_invalid_stream", "status":"in_progress", "output":[]}
         })
     )
     .into_bytes();
@@ -10455,7 +10465,7 @@ async fn codex_dispatch_fails_over_when_structural_sse_prelude_closes() {
 }
 
 #[tokio::test]
-async fn codex_dispatch_commits_structural_sse_after_bounded_preflight_grace() {
+async fn codex_dispatch_keeps_structural_sse_uncommitted_until_output_and_releases_on_cancel() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("codex upstream env lock");
@@ -10482,7 +10492,7 @@ async fn codex_dispatch_commits_structural_sse_after_bounded_preflight_grace() {
     let response = tokio::time::timeout(
         Duration::from_millis(1_500),
         super::provider_entry(
-            state,
+            state.clone(),
             Request::builder()
                 .method("POST")
                 .uri("/v1/responses")
@@ -10504,23 +10514,29 @@ async fn codex_dispatch_commits_structural_sse_after_bounded_preflight_grace() {
                 .expect("request"),
         ),
     )
-    .await
-    .expect("preflight must commit before a stalled next event")
-    .status();
+    .await;
 
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
 
-    assert_eq!(response, StatusCode::OK);
+    assert!(response.is_err(), "elapsed time alone must not commit lifecycle frames");
+    assert!(state
+        .request_limiter
+        .scopes
+        .lock()
+        .expect("valid Codex regression fixture")
+        .values()
+        .all(|scope| scope.in_flight == 0));
+    assert!(state.request_limiter.codex_queue.is_empty());
 }
 
 #[tokio::test]
-async fn codex_dispatch_fails_over_responses_error_after_long_lifecycle_prelude() {
+async fn codex_dispatch_fails_over_responses_error_after_delayed_lifecycle_prelude() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("codex upstream env lock");
     let captured = Arc::new(CapturedCodexUpstream::default());
     let app = Router::new()
-        .route("/v1/responses", post(fake_codex_responses_long_lifecycle_then_overload_sse))
+        .route("/v1/responses", post(fake_codex_responses_delayed_lifecycle_then_overload_sse))
         .with_state(captured.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -19992,4 +20008,152 @@ async fn provider_entry_requires_codex_route_for_models_after_auth() {
     let response = super::provider_entry(state, request).await;
 
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn codex_prism_prologue_patterns_fail_over_502_and_503_before_downstream_commit() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream env lock");
+    for lifecycle_count in [2, 3] {
+        for (error_type, error_code) in
+            [("api_error", "bad_gateway"), ("service_unavailable_error", "server_is_overloaded")]
+        {
+            for endpoint in
+                ["/v1/responses", "/v1/chat/completions", "/api/llm-gateway/v1/messages"]
+            {
+                let captured = Arc::new(CapturedCodexUpstream::default());
+                let upstream = spawn_codex_test_upstream(
+                    captured.clone(),
+                    post(
+                        move |State(captured): State<Arc<CapturedCodexUpstream>>,
+                              headers: HeaderMap,
+                              request: Request<Body>| async move {
+                            fake_codex_responses_lifecycle_then_overload_sse(
+                                captured,
+                                headers,
+                                request,
+                                lifecycle_count,
+                                error_type,
+                                error_code,
+                            )
+                            .await
+                        },
+                    ),
+                )
+                .await;
+                std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream);
+                let store = Arc::new(RecordingControlStore::default());
+                let state = super::ProviderState::new(store.clone(), two_codex_route_store());
+                let body = if endpoint == "/v1/responses" {
+                    json!({"model":"gpt-5.5","stream":true,"input":[{"role":"user","content":"hello"}]})
+                } else {
+                    json!({"model":"gpt-5.5","stream":true,"max_tokens":128,"messages":[{"role":"user","content":"hello"}]})
+                };
+                let response = super::provider_entry(
+                    state,
+                    Request::builder()
+                        .method("POST")
+                        .uri(endpoint)
+                        .header(header::AUTHORIZATION, "Bearer codex-secret")
+                        .header("x-api-key", "codex-secret")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .expect("valid Codex regression fixture"),
+                )
+                .await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "{endpoint} / {lifecycle_count} / {error_code}"
+                );
+                let bytes = to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("valid Codex regression fixture");
+                let body = String::from_utf8_lossy(&bytes);
+                assert!(body.contains("hello back"), "{endpoint}: {body}");
+                assert!(!body.contains(error_code), "failed attempt leaked: {body}");
+                assert!(
+                    !body.contains("resp_lifecycle_"),
+                    "failed attempt lifecycle leaked: {body}"
+                );
+                assert_eq!(
+                    captured
+                        .requests
+                        .lock()
+                        .expect("valid Codex regression fixture")
+                        .len(),
+                    2
+                );
+                wait_for_usage_event_count(store.as_ref(), 1).await;
+                let events = store
+                    .usage_events
+                    .lock()
+                    .expect("valid Codex regression fixture");
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].status_code, 200);
+                assert_eq!(events[0].quota_failover_count, 1);
+                assert_eq!(events[0].account_name.as_deref(), Some("codex-b"));
+            }
+        }
+    }
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+}
+
+#[tokio::test]
+async fn codex_prism_output_item_commits_before_following_503_without_replay() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream env lock");
+    let captured = Arc::new(CapturedCodexUpstream::default());
+    let upstream = spawn_codex_test_upstream(captured.clone(), post(
+        |State(captured): State<Arc<CapturedCodexUpstream>>, headers: HeaderMap, request: Request<Body>| async move {
+            let response = fake_codex_responses_lifecycle_then_overload_sse(captured, headers, request,
+                0, "service_unavailable_error", "server_is_overloaded").await;
+            let tail = to_bytes(response.into_body(), usize::MAX).await.expect("valid Codex regression fixture");
+            let mut bytes = format!("event: response.output_item.added\ndata: {}\n\n", json!({
+                "type":"response.output_item.added", "output_index":0,
+                "item":{"id":"fc_1","type":"function_call","name":"exec_command","arguments":"","call_id":"call_1"}
+            })).into_bytes();
+            bytes.extend_from_slice(&tail);
+            Response::builder().header(header::CONTENT_TYPE,"text/event-stream").body(Body::from(bytes)).expect("valid Codex regression fixture")
+        }
+    )).await;
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream);
+    let store = Arc::new(RecordingControlStore::default());
+    let state = super::ProviderState::new(store.clone(), two_codex_route_store());
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/responses")
+        .header(header::AUTHORIZATION, "Bearer codex-secret")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"model":"gpt-5.5","stream":true,"input":[{"role":"user","content":"hello"}]})
+                .to_string(),
+        ))
+        .expect("valid Codex regression fixture");
+    let response = super::provider_entry(state, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("valid Codex regression fixture");
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("response.output_item.added"));
+    assert!(body.contains("server_is_overloaded"));
+    assert_eq!(
+        captured
+            .requests
+            .lock()
+            .expect("valid Codex regression fixture")
+            .len(),
+        1
+    );
+    wait_for_usage_event_count(store.as_ref(), 1).await;
+    let events = store
+        .usage_events
+        .lock()
+        .expect("valid Codex regression fixture");
+    assert_eq!(events[0].status_code, 503);
+    assert_eq!(events[0].quota_failover_count, 0);
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
 }

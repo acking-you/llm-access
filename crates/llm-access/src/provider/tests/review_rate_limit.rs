@@ -359,7 +359,13 @@ async fn internal_review_and_original_request_succeed_when_ordinary_roots_are_fu
 }
 
 #[tokio::test]
-async fn public_review_model_and_guardian_metadata_cannot_bypass_root_capacity() {
+async fn public_review_model_and_guardian_metadata_remain_ordinary_sessions() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream env lock");
+    let captured = Arc::new(CapturedCodexUpstream::default());
+    let upstream = spawn_codex_test_upstream(captured, post(fake_codex_responses)).await;
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream);
     let (state, store) = review_state(true, false).await;
     store.codex_account_rpm_exempt.store(true, Ordering::SeqCst);
     fill_ordinary_root_capacity(&state, false);
@@ -380,8 +386,24 @@ async fn public_review_model_and_guardian_metadata_cannot_bypass_root_capacity()
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("capacity error");
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{}", String::from_utf8_lossy(&body));
-        assert!(String::from_utf8_lossy(&body).contains("session_roots_full"));
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    }
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+    let events = store
+        .usage_events
+        .lock()
+        .expect("valid Codex regression fixture");
+    assert_eq!(events.len(), 2);
+    for event in events.iter() {
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("valid Codex regression fixture"),
+        )
+        .expect("valid Codex regression fixture");
+        assert_eq!(diagnostics["codex_session_capacity"]["session_class"], "ordinary");
+        assert_ne!(diagnostics["codex_session_capacity"]["decision"], "internal_review");
     }
 }
 

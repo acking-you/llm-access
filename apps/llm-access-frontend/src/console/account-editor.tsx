@@ -47,7 +47,6 @@ interface CodexDraft {
   sessionWindow: string;
   subagentFallback: boolean;
   maxChildren: string;
-  newChildrenLimit: string;
   requestMax: string;
   requestRpm: string;
   requestMin: string;
@@ -107,7 +106,6 @@ function codexDraft(account: JsonObject): CodexDraft {
     sessionWindow: optionalNumberText(capacity.window_seconds) || "600",
     subagentFallback: capacity.subagent_fallback_enabled === undefined ? true : boolValue(capacity.subagent_fallback_enabled),
     maxChildren: optionalNumberText(capacity.max_children_per_root) || "8",
-    newChildrenLimit: optionalNumberText(capacity.max_new_children_per_window) || "32",
     requestMax: optionalNumberText(account.request_max_concurrency),
     requestRpm: optionalNumberText(account.request_rpm_limit),
     requestMin: optionalNumberText(account.request_min_start_interval_ms),
@@ -208,11 +206,10 @@ function codexMutationBody(codex: CodexDraft): JsonObject {
   }
   return {
     session_capacity: {
-      max_root_sessions: parseInteger(codex.maxRootSessions, "根会话上限", { min: 0, max: 100000 }),
+      max_root_sessions: parseInteger(codex.maxRootSessions, "根会话软目标", { min: 0, max: 100000 }),
       window_seconds: parseInteger(codex.sessionWindow, "会话窗口", { min: 1, max: 86400 }),
       subagent_fallback_enabled: codex.subagentFallback,
       max_children_per_root: parseInteger(codex.maxChildren, "每根挂载上限", { min: 1, max: 10000 }),
-      max_new_children_per_window: parseInteger(codex.newChildrenLimit, "窗口内新挂载上限", { min: 1, max: 100000 }),
     },
     route_weight_tier: codex.routeTier,
     ...proxyPatch(codex.proxy),
@@ -763,14 +760,13 @@ export function AccountEditor(props: AccountEditorProps) {
                 }
               }} /><span><b>缺省环境注入</b><small>请求未携带原生 environment context 时使用。</small></span></label>
             </div>
-            <div className="console-section-head" id="codex-sessions"><div><h3>会话容量</h3><p>设置根会话与子线程的分配上限。</p></div></div>
+            <div className="console-section-head" id="codex-sessions"><div><h3>会话容量</h3><p>设置会话分组目标，位置满时自动扩根。</p></div></div>
             <div className="console-form-grid account-config">
-              <label className="console-form-field"><span>根会话上限</span><input type="number" min="0" max="100000" required value={codex.maxRootSessions} onChange={(event) => setCodex({ ...codex, maxRootSessions: event.target.value })} /><small>默认 600 秒内 5 个根会话，0 关闭。原生子线程共用根容量。</small></label>
+              <label className="console-form-field"><span>根会话软目标</span><input type="number" min="0" max="100000" required value={codex.maxRootSessions} onChange={(event) => setCodex({ ...codex, maxRootSessions: event.target.value })} /><small>默认目标为 5 个活跃根会话，0 关闭分组。目标不是请求准入上限。</small></label>
               <label className="console-form-field"><span>滚动窗口（秒）</span><input type="number" min="1" max="86400" required value={codex.sessionWindow} onChange={(event) => setCodex({ ...codex, sessionWindow: event.target.value })} /><small>按最近上游请求时间计算。</small></label>
               <label className="console-form-field"><span>每个根的挂载上限</span><input type="number" min="1" max="10000" required value={codex.maxChildren} onChange={(event) => setCodex({ ...codex, maxChildren: event.target.value })} /><small>网关派生的活跃子线程数量。</small></label>
-              <label className="console-form-field"><span>窗口内新挂载上限</span><input type="number" min="1" max="100000" required value={codex.newChildrenLimit} onChange={(event) => setCodex({ ...codex, newChildrenLimit: event.target.value })} /><small>限制这个账号创建新挂载的速度。</small></label>
             </div>
-            <div className="console-toggle-grid"><label><input type="checkbox" checked={codex.subagentFallback} onChange={(event) => setCodex({ ...codex, subagentFallback: event.target.checked })} /><span><b>优先使用子线程挂载（默认开启）</b><small>优先选择同调用方已有 root 中挂载最少的宿主；账号子线程额度耗尽后返回 429，并注明容量原因。</small></span></label></div>
+            <div className="console-toggle-grid"><label><input type="checkbox" checked={codex.subagentFallback} onChange={(event) => setCodex({ ...codex, subagentFallback: event.target.checked })} /><span><b>根池达到目标后分组（默认开启）</b><small>达到根会话目标后选择同 Key 的空闲宿主；只分配一层合成子线程，位置满时扩根。已有身份保持稳定。</small></span></label></div>
             <div className="console-section-head" id="codex-environment"><h3>默认 Codex 环境</h3><Pill tone={codex.environmentEnabled ? "success" : "neutral"}>{codex.environmentEnabled ? "启用" : "关闭"}</Pill></div>
             <InlineNotice tone="info">这里配置的是模型可见的虚拟环境。路径应保持中性，不要写账号名、邮箱或宿主机用户名；网关固定声明 external 权限，不会授予文件访问能力。</InlineNotice>
             <div className="console-form-grid account-config">
