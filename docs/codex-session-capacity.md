@@ -79,9 +79,14 @@ namespace. It stays stable across classifier threads on that account and does
 not consume another root position. Ordinary children still share the host's
 default cache. Responses Lite prefix IDs use the final mapped **thread**, not
 the root or cache key; incremental WebSocket continuations retain their delta
-without another prefix. Replay item IDs with non-empty prefixes are preserved
-on both transports, including encrypted compaction checkpoints; only legacy
-unprefixed IDs are removed on non-Azure routes.
+without another prefix. Replay IDs must match their known item type (`rs` for
+reasoning, `fc` for function calls, `msg` for messages, and `cmp` for compaction). Both transports
+omit invalid optional IDs, including generic `item_*` IDs and legacy unprefixed
+IDs, while retaining plaintext and tool `call_id`s. If a malformed-ID reasoning
+or compaction item carries non-empty `encrypted_content`, discard that opaque
+item instead of fabricating an identity for provider-specific state.
+Valid encrypted history, item references and unknown future prefixed types are
+preserved. Azure HTTP store alignment retains its existing stored-ID behavior.
 
 An uncommitted reservation is released on cancellation or local preflight
 failure. Once an upstream attempt starts, its root remains in the exposure

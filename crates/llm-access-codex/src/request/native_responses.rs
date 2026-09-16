@@ -970,31 +970,66 @@ fn validate_native_responses_input_roles(input: Option<&Value>) -> CodexGatewayR
 
     Ok(())
 }
-/// Remove legacy, unprefixed item IDs using Codex's ResponseItemId rule.
+/// Normalize malformed replay items at the Codex upstream boundary.
 ///
-/// Prefixed IDs identify replayed messages, tool calls and compaction items
-/// even with `store=false`; they are independent of stored response IDs.
-pub(super) fn strip_legacy_input_item_ids(root: &mut Map<String, Value>) -> bool {
+/// Codex's `ResponseItem::id_prefix` defines typed IDs (`rs`, `fc`, etc.).
+/// A generic `item_*` ID is prefixed but still rejected for those variants.
+/// Preserve plaintext by omitting invalid optional IDs. Malformed encrypted
+/// reasoning/compaction items are discarded: opaque provider state cannot be
+/// reconstructed here. Valid IDs and unknown future types remain untouched,
+/// as do tool `call_id`s. An ID prefix does not prove payload authenticity.
+pub(super) fn normalize_input_replay_items(root: &mut Map<String, Value>) -> bool {
     let Some(Value::Array(items)) = root.get_mut("input") else {
         return false;
     };
     let mut removed_any = false;
-    for item in items {
+    items.retain_mut(|item| {
         let Some(item_obj) = item.as_object_mut() else {
-            continue;
+            return true;
+        };
+        let item_type = item_obj.get("type").and_then(Value::as_str);
+        let expected_prefix = match item_type {
+            Some("additional_tools") => Some("at"),
+            Some("message") => Some("msg"),
+            None if item_obj.contains_key("role") => Some("msg"),
+            Some("agent_message") => Some("amsg"),
+            Some("reasoning") => Some("rs"),
+            Some("local_shell_call") => Some("lsh"),
+            Some("function_call") => Some("fc"),
+            Some("function_call_output") => Some("fco"),
+            Some("custom_tool_call") => Some("ctc"),
+            Some("custom_tool_call_output") => Some("ctco"),
+            Some("tool_search_call") => Some("tsc"),
+            Some("tool_search_output") => Some("tso"),
+            Some("web_search_call") => Some("ws"),
+            Some("image_generation_call") => Some("ig"),
+            Some("compaction" | "context_compaction") => Some("cmp"),
+            _ => None,
         };
         if item_obj
             .get("id")
             .and_then(Value::as_str)
             .is_some_and(|id| {
-                !id.split_once('_')
-                    .is_some_and(|(prefix, suffix)| !prefix.is_empty() && !suffix.is_empty())
+                !id.split_once('_').is_some_and(|(prefix, suffix)| {
+                    !prefix.is_empty()
+                        && !suffix.is_empty()
+                        && expected_prefix.is_none_or(|expected| prefix == expected)
+                })
             })
         {
-            item_obj.remove("id");
             removed_any = true;
+            if matches!(item_type, Some("reasoning" | "compaction" | "context_compaction"))
+                && item_obj
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|content| !content.trim().is_empty())
+            {
+                return false;
+            }
+            item_obj.remove("id");
         }
-    }
+        true
+    });
     removed_any
 }
 fn retain_native_compact_fields(root: &mut Map<String, Value>) {

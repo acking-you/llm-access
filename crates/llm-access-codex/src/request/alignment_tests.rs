@@ -31,10 +31,10 @@ fn replay_item_ids_follow_codex_rules_on_http_compact_and_websocket() {
     let ids = ["msg_valid", "cmp_checkpoint", "custom_future", "legacy", "", "_suffix", "prefix_"];
     let input: Vec<Value> = ids
         .iter()
-        .map(|id| {
-            json!({
-                "type":"message", "id":id, "role":"user", "content":"hello",
-            })
+        .map(|id| match *id {
+            "cmp_checkpoint" => json!({"type":"compaction", "id":id, "encrypted_content":"opaque"}),
+            "custom_future" => json!({"type":"future_extension", "id":id}),
+            _ => json!({"type":"message", "id":id, "role":"user", "content":"hello"}),
         })
         .collect();
     let body = json!({"model":"gpt-5.5", "input":input});
@@ -230,4 +230,83 @@ fn request_metadata_overrides_handshake_but_never_uses_response_ids_as_parents()
         .is_none());
     let conflicting = json!({"client_metadata":{"x-codex-parent-thread-id":"other", "x-codex-turn-metadata":"{\"parent_thread_id\":\"parent\"}"}});
     assert!(resolve_codex_request_identity(&HeaderMap::new(), Some(&conflicting)).is_err());
+}
+
+#[test]
+fn invalid_typed_replay_ids_are_omitted_without_losing_plaintext_or_tool_pairing() {
+    let input = json!([
+        {"type":"reasoning","id":"item_0f05dc7a54c0996f4537ddb9","summary":[{"type":"summary_text","text":"Add the two numbers."}],"content":null,"encrypted_content":null},
+        {"type":"function_call","id":"item_call","call_id":"call_kept","name":"add","arguments":"{}"},
+        {"type":"function_call_output","id":"item_output","call_id":"call_kept","output":"2"},
+        {"type":"message","id":"item_message","role":"assistant","content":[{"type":"output_text","text":"2"}]},
+        {"type":"reasoning","id":"rs_kept","summary":[],"encrypted_content":"valid-opaque-payload"},
+        {"type":"compaction","id":"cmp_kept","encrypted_content":"valid-checkpoint"},
+        {"type":"future_extension","id":"future_kept","payload":"unchanged"},
+        {"type":"item_reference","id":"item_server_reference"},
+        {"type":"reasoning","id":"item_encrypted","summary":[],"encrypted_content":"provider-specific-opaque-state"},
+        {"type":"compaction","id":"item_checkpoint","encrypted_content":"provider-specific-checkpoint"},
+        {"role":"user","content":"Continue."}
+    ]);
+    let mut expected = input.clone();
+    for item in expected
+        .as_array_mut()
+        .expect("input array")
+        .iter_mut()
+        .take(4)
+    {
+        item.as_object_mut().expect("input item").remove("id");
+    }
+    expected
+        .as_array_mut()
+        .expect("input array")
+        .retain(|item| !matches!(item["id"].as_str(), Some("item_encrypted" | "item_checkpoint")));
+    for model in ["gpt-5.5", "gpt-6-astra"] {
+        let body = json!({"model":model,"input":input});
+        let mut variants = Vec::new();
+        for path in ["/v1/responses", "/v1/responses/compact", "/v1/guardian-classifier"] {
+            let prepared = prepare_gateway_request_from_bytes(
+                path,
+                "",
+                Method::POST,
+                &HeaderMap::new(),
+                body.to_string().into(),
+                1_000_000,
+            )
+            .expect("prepare history");
+            let aligned = align_responses_store_with_upstream(
+                &prepared,
+                "https://chatgpt.com/backend-api/codex",
+            )
+            .expect("align typed item IDs");
+            assert_eq!(
+                aligned.request_body,
+                align_responses_store_with_upstream(
+                    &aligned,
+                    "https://chatgpt.com/backend-api/codex"
+                )
+                .expect("repeat alignment")
+                .request_body,
+                "normalization is idempotent"
+            );
+            variants
+                .push(serde_json::from_slice::<Value>(&aligned.request_body).expect("wire JSON"));
+        }
+        let mut ws = body;
+        ws["type"] = json!("response.create");
+        ws["previous_response_id"] = json!("resp_kept");
+        prepare_responses_websocket_request(&mut ws, CodexRequestPolicy::new("0.153.4"))
+            .expect("prepare WebSocket history");
+        assert_eq!(ws["previous_response_id"], "resp_kept");
+        variants.push(ws);
+        for wire in variants {
+            let history: Vec<_> = wire["input"]
+                .as_array()
+                .expect("wire input")
+                .iter()
+                .filter(|item| item["type"] != "additional_tools" && item["role"] != "developer")
+                .cloned()
+                .collect();
+            assert_eq!(Value::Array(history), expected, "{model}");
+        }
+    }
 }

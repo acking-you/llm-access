@@ -24,8 +24,8 @@ use super::{
     last_message::extract_last_message_content_from_value,
     native_responses::{
         align_responses_lite_prefix_item_ids, apply_codex_model_transport_profile,
-        normalize_native_responses_request, set_codex_default_instructions,
-        strip_legacy_input_item_ids, strip_responses_input_item_namespaces,
+        normalize_input_replay_items, normalize_native_responses_request,
+        set_codex_default_instructions, strip_responses_input_item_namespaces,
         validate_native_responses_contract, validate_native_responses_request,
         validate_responses_context_window, validate_responses_media_urls,
         validate_responses_websocket_request,
@@ -620,7 +620,7 @@ pub fn prepare_responses_websocket_request_for_endpoint(
         root.remove("service_tier");
     }
     strip_responses_input_item_namespaces(root);
-    strip_legacy_input_item_ids(root);
+    normalize_input_replay_items(root);
     normalize_native_responses_request("/v1/responses", root)?;
     validate_responses_prompt_source("/v1/responses", root)?;
     let use_responses_lite = apply_codex_model_transport_profile(

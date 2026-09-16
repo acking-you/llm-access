@@ -271,7 +271,7 @@ mod tests {
                 "input": [
                     {
                         "type": "message",
-                        "id": "rs_item_1",
+                        "id": "msg_item_1",
                         "role": "assistant",
                         "content": [{"type": "output_text", "text": "pong"}]
                     }
@@ -285,7 +285,7 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_slice(&aligned.request_body).expect("aligned body json");
 
-        assert_eq!(body["input"][0]["id"], "rs_item_1");
+        assert_eq!(body["input"][0]["id"], "msg_item_1");
         assert_eq!(body.get("store"), Some(&json!(false)));
     }
 
@@ -345,7 +345,7 @@ mod tests {
                 "input": [
                     {
                         "type": "message",
-                        "id": "rs_item_1",
+                        "id": "msg_item_1",
                         "role": "assistant",
                         "content": [{"type": "output_text", "text": "pong"}]
                     }
@@ -362,7 +362,7 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_slice(&aligned.request_body).expect("aligned body json");
 
-        assert_eq!(body["input"][0]["id"], json!("rs_item_1"));
+        assert_eq!(body["input"][0]["id"], json!("msg_item_1"));
         assert_eq!(body.get("store"), Some(&json!(true)));
     }
 
@@ -374,7 +374,7 @@ mod tests {
                 "model": "gpt-5.5",
                 "input": [{
                     "type": "message",
-                    "id": "rs_item_1",
+                    "id": "msg_item_1",
                     "role": "assistant",
                     "content": [{"type": "output_text", "text": "hello compact"}]
                 }],
@@ -391,7 +391,7 @@ mod tests {
 
         assert_eq!(body.get("store"), None);
         assert_eq!(body.get("previous_response_id"), None);
-        assert_eq!(body["input"][0]["id"], "rs_item_1");
+        assert_eq!(body["input"][0]["id"], "msg_item_1");
     }
 
     #[test]
