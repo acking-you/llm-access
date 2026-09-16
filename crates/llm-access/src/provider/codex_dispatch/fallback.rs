@@ -16,31 +16,19 @@ use serde_json::json;
 use super::{
     super::{
         codex_auth::normalized_codex_gateway_path,
-        codex_content_review::{
-            apply_codex_content_reviews, CodexContentGate, CodexContentReviewInput,
-        },
         codex_sse::record_codex_preflight_failure,
         errors::codex_surface_error_response,
         limiter::{codex_key_limit_message, try_acquire_key_permit},
         moderation_fallback::{
             dispatch_moderation_fallback, ModerationFallbackConfig, ModerationFallbackInput,
         },
-        structured_review::ReviewSourceIdentity,
         usage_meta::{capture_error_message, merge_routing_diagnostics_json},
         util::clamp_duration_ms,
         CodexPreflightFailureRecord, ProviderDispatchDeps, ProviderUsageMetadata,
         StructuredReviewContext,
     },
-    diagnostics::{reject_codex_content_review_failure, CodexReviewFailureRejection},
     dispatch::prepare_codex_moderation_fallback,
 };
-use crate::moderation::{
-    enforce_existing_moderation_ban, moderation_blocked_message,
-    moderation_text_for_codex_dynamic_body, moderation_text_for_json_body,
-    screen_key_codex_dynamic_cyber_moderation, screen_key_moderation, ModerationDecision,
-    ModerationRequest, MODERATION_PROVIDER_CODEX,
-};
-
 pub(super) async fn dispatch(
     key: AuthenticatedKey,
     request: Request<Body>,
@@ -69,7 +57,7 @@ pub(super) async fn dispatch(
         &mut meta,
         &json!({
             "codex_key_route": {"mode": "fallback_only", "codex_account_dispatch": false,
-                "targets": key.codex_fallback.targets},
+                "targets": key.codex_fallback.targets, "gateway_moderation": "bypassed"},
             "special_request_type": "codex_key_fallback",
         })
         .to_string(),
@@ -173,8 +161,8 @@ pub(super) async fn dispatch(
                     responses_lite_enabled: key.codex_responses_lite_enabled,
                 },
             )?;
-            // Match the ordinary Codex entry's caller-scoped identity before
-            // moderation. Generic HTTP clients need not send Codex session headers.
+            // Preserve the ordinary Codex entry's caller-scoped protocol identity.
+            // Generic HTTP clients need not send Codex session headers.
             apply_cpa_request_identity(&mut prepared, &caller_credential, &headers)?;
             Ok(prepared)
         })
@@ -203,173 +191,13 @@ pub(super) async fn dispatch(
         .client_visible_model
         .clone()
         .or_else(|| prepared.model.clone());
-    let session = prepared.resolved_session_id.as_deref();
-    let mut review_id = context
+    // This key policy is a direct managed-model route. It does not consult
+    // gateway content moderation or existing moderation bans. Explicit nested
+    // reviewer calls may still carry correlation from their owning request.
+    let review_id = context
         .as_ref()
         .map(|context| context.review_id.clone())
         .unwrap_or_default();
-    let mut review_diagnostics = None;
-    if context.is_none() {
-        let existing = enforce_existing_moderation_ban(
-            &deps.moderation_gate,
-            MODERATION_PROVIDER_CODEX,
-            &key.key_id,
-            session,
-            &body,
-        );
-        if let ModerationDecision::Block {
-            review_id: id,
-        } = existing
-        {
-            if !deps.moderation_gate.review_confirmed(&id) {
-                meta.mark_session_blocked();
-                return reject(
-                    &deps,
-                    &key,
-                    &endpoint,
-                    &mut meta,
-                    original_model,
-                    StatusCode::FORBIDDEN,
-                    "moderation_blocked",
-                    &moderation_blocked_message(&id),
-                )
-                .await;
-            }
-            review_id = id;
-        } else {
-            let screened = {
-                let key = key.clone();
-                let gate = Arc::clone(&deps.moderation_gate);
-                let session = session.map(str::to_owned);
-                let endpoint = endpoint.clone();
-                let model = original_model.clone().unwrap_or_default();
-                let headers = headers.clone();
-                let body = prepared
-                    .client_request_body
-                    .clone()
-                    .unwrap_or_else(|| body.clone());
-                let normalized = prepared.request_body.clone();
-                let ip = meta.client_ip.clone();
-                super::cpu::run(move || {
-                    let input = || ModerationRequest {
-                        provider: MODERATION_PROVIDER_CODEX,
-                        key: &key,
-                        session_id: session.as_deref(),
-                        endpoint: &endpoint,
-                        model: &model,
-                        headers: &headers,
-                        body: &body,
-                        client_ip: &ip,
-                    };
-                    // This route always retains the formal safety gate, even if
-                    // the normal Codex account route has moderation disabled.
-                    [
-                        screen_key_moderation(true, &gate, input(), || {
-                            moderation_text_for_json_body(&body).unwrap_or_default()
-                        }),
-                        screen_key_codex_dynamic_cyber_moderation(true, &gate, input(), || {
-                            moderation_text_for_codex_dynamic_body(&normalized).unwrap_or_default()
-                        }),
-                    ]
-                })
-                .await
-            };
-            let screenings = match screened {
-                Ok(screenings) => screenings,
-                Err(error) => {
-                    return reject(
-                        &deps,
-                        &key,
-                        &endpoint,
-                        &mut meta,
-                        original_model,
-                        error.status,
-                        "moderation_unavailable",
-                        &error.message,
-                    )
-                    .await
-                },
-            };
-            let parent = llm_access_codex::request::resolve_codex_thread_id(&headers)
-                .or_else(|| session.map(str::to_owned));
-            match apply_codex_content_reviews(
-                screenings,
-                &deps.moderation_gate,
-                &key,
-                CodexContentReviewInput {
-                    client_body: prepared.client_request_body.as_ref().unwrap_or(&body),
-                    normalized_body: &prepared.request_body,
-                    source_identity: session.zip(parent.as_deref()).map(
-                        |(session_id, parent_thread_id)| ReviewSourceIdentity {
-                            session_id,
-                            parent_thread_id,
-                        },
-                    ),
-                    excluded_codex_account_name: None,
-                },
-                &deps,
-            )
-            .await
-            {
-                CodexContentGate::Allow {
-                    diagnostics,
-                } => review_diagnostics = diagnostics,
-                CodexContentGate::Block {
-                    review_id: id,
-                    diagnostics,
-                    source,
-                } => {
-                    if !source.allows_fallback() {
-                        meta.mark_session_blocked();
-                        return reject(
-                            &deps,
-                            &key,
-                            &endpoint,
-                            &mut meta,
-                            original_model,
-                            StatusCode::FORBIDDEN,
-                            "moderation_blocked",
-                            &moderation_blocked_message(&id),
-                        )
-                        .await;
-                    }
-                    review_id = id;
-                    review_diagnostics = diagnostics;
-                },
-                CodexContentGate::ReviewFailed {
-                    review_id,
-                    failure,
-                    mut diagnostics,
-                } => {
-                    annotate_review(&mut diagnostics, &key);
-                    return reject_codex_content_review_failure(
-                        deps.control_store.as_ref(),
-                        &key,
-                        &prepared,
-                        &endpoint,
-                        &body,
-                        &mut meta,
-                        CodexReviewFailureRejection {
-                            review_id: &review_id,
-                            failure,
-                            diagnostics,
-                        },
-                    )
-                    .await;
-                },
-            }
-        }
-    }
-    if let Some(diagnostics) = review_diagnostics.as_mut() {
-        annotate_review(diagnostics, &key);
-        if review_id.is_empty() {
-            review_id = diagnostics
-                .pointer("/codex_content_review/review_id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-        }
-    }
     let (fallback_body, adapter) = match prepare_codex_moderation_fallback(&prepared, &body) {
         Ok(value) => value,
         Err(message) => {
@@ -423,7 +251,7 @@ pub(super) async fn dispatch(
         usage_meta: meta,
         control_store: deps.control_store,
         review_id,
-        review_diagnostics: review_diagnostics.map(|value| value.to_string()),
+        review_diagnostics: None,
     })
     .await
 }
@@ -454,16 +282,4 @@ async fn reject(
     })
     .await;
     codex_surface_error_response(endpoint, status, message)
-}
-
-
-fn annotate_review(diagnostics: &mut serde_json::Value, key: &AuthenticatedKey) {
-    if let Some(review) = diagnostics
-        .get_mut("codex_content_review")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        review.insert("review_model".into(), json!("key_fallback_chain"));
-        review.insert("review_model_chain".into(), json!(key.codex_fallback.targets));
-        review.insert("codex_upstream_allowed".into(), json!(false));
-    }
 }

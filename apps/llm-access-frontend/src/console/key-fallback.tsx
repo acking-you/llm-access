@@ -19,9 +19,9 @@ export function CodexFallbackEditor({ value, onChange }: { value: JsonObject; on
   };
   return <fieldset className="console-typed-fieldset console-codex-fallback">
     <legend>仅使用备用模型链</legend>
-    <label className="console-typed-toggle"><input type="checkbox" checked={enabled} onChange={event => onChange({ ...value, enabled: event.target.checked })} /><span><b>启用此 Key 的独立模型链</b><small>开启后保留安全审核，所有生成请求按下面的顺序调用，不使用 Codex 账号或账号组。</small></span></label>
+    <label className="console-typed-toggle"><input type="checkbox" checked={enabled} onChange={event => onChange({ ...value, enabled: event.target.checked })} /><span><b>启用此 Key 的独立模型链</b><small>开启后跳过网关内容审核与审核封禁检查，直接按下面的顺序调用；不使用 Codex 账号或账号组。</small></span></label>
     {enabled ? <>
-      <p>当前渠道账号池不可用、RPM 已满或请求失败时尝试下一项；开始输出后不再切换。审核调用也使用此链。支持 HTTP Responses、Messages 与 Chat Completions。</p>
+      <p>当前渠道账号池不可用、RPM 已满或请求失败时尝试下一项；开始输出后不再切换。支持 HTTP Responses、Messages 与 Chat Completions。</p>
       {targets.map((target, index) => <div className="console-codex-fallback-target" key={index}>
         <label className="console-form-field"><span>第 {index + 1} 项 · 账号池</span><select value={text(target.provider_type, "cursor")} onChange={event => setTargets(targets.map((item, i) => i === index ? { ...item, provider_type: event.target.value } : item))}><option value="cursor">Cursor</option><option value="antigravity">Antigravity</option></select></label>
         <label className="console-form-field"><span>模型 ID</span><input required maxLength={200} value={text(target.model, "")} onChange={event => setTargets(targets.map((item, i) => i === index ? { ...item, model: event.target.value } : item))} /></label>

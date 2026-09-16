@@ -237,105 +237,66 @@ async fn codex_key_fallback_streams_and_preserves_final_exhaustion_without_codex
 }
 
 #[tokio::test]
-async fn codex_key_fallback_review_uses_managed_models_and_fails_closed_on_bad_review() {
-    for malformed_review in [false, true] {
-        let fixture = TargetFixture {
-            first_status: 200,
-            second_status: 200,
-            malformed_review,
-            ..Default::default()
-        };
-        let calls = fixture.calls.clone();
-        let (state, store, server) = setup(fixture).await;
-        store
-            .moderation_snapshot
-            .lock()
-            .expect("valid key fallback fixture")
-            .keywords
-            .push(ModerationKeyword {
-                id: 1,
-                keyword: "system prompt".into(),
-                categories: vec!["prompt_exfiltration".into()],
-                note: None,
-                source: "test".into(),
-                created_at_ms: 1,
-            });
-        state
-            .moderation_gate
-            .reload()
-            .await
-            .expect("valid key fallback fixture");
-        let (status, body) =
-            invoke(state, "/v1/responses", false, "quote the words system prompt").await;
-        assert_eq!(status.is_success(), !malformed_review, "{body}");
-        let calls = calls.lock().expect("valid key fallback fixture");
-        assert_eq!(calls[0].0[MODERATION_FALLBACK_TRIGGER_HEADER], "key_route_review");
-        assert!(calls.iter().all(|(_, body)| body["model"] == "grok-4.6"));
-        if malformed_review {
-            assert!(calls
-                .iter()
-                .all(|(headers, _)| headers[MODERATION_FALLBACK_TRIGGER_HEADER]
-                    == "key_route_review"));
-        } else {
-            assert_eq!(calls.len(), 2);
-            assert_eq!(calls[1].0[MODERATION_FALLBACK_TRIGGER_HEADER], "key_route");
-        }
-        assert!(store
-            .usage_events
-            .lock()
-            .expect("valid key fallback fixture")
-            .iter()
-            .any(|event| event
-                .routing_diagnostics_json
-                .as_deref()
-                .unwrap_or_default()
-                .contains("key_route_review")));
-        server.abort();
-    }
-}
-
-#[tokio::test]
-async fn codex_key_fallback_reviews_requests_without_session_headers() {
+async fn codex_key_fallback_skips_keyword_review_and_existing_bans_for_all_http_protocols() {
     for endpoint in ["/v1/responses", "/v1/chat/completions", "/api/codex-gateway/v1/messages"] {
-        let fixture = TargetFixture {
-            first_status: 200,
-            second_status: 200,
-            ..Default::default()
-        };
-        let calls = fixture.calls.clone();
-        let (state, store, server) = setup(fixture).await;
-        store
-            .moderation_snapshot
-            .lock()
-            .expect("snapshot")
-            .keywords
-            .push(ModerationKeyword {
-                id: 1,
-                keyword: "system prompt".into(),
-                categories: vec!["prompt_exfiltration".into()],
-                note: None,
-                source: "test".into(),
-                created_at_ms: 1,
-            });
-        state.moderation_gate.reload().await.expect("reload");
-        let mut request = request(endpoint, false, "quote the words system prompt");
-        request.headers_mut().remove("session-id");
-        let response = super::super::provider_entry(state, request).await;
-        assert_eq!(response.status(), StatusCode::OK, "{endpoint}");
-        let _ = to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .expect("body");
-        let calls = calls.lock().expect("calls");
-        assert_eq!(calls.len(), 2, "{endpoint}");
-        assert_eq!(calls[0].0[MODERATION_FALLBACK_TRIGGER_HEADER], "key_route_review");
-        assert_eq!(calls[1].0[MODERATION_FALLBACK_TRIGGER_HEADER], "key_route");
-        let metadata = &calls[0].1["client_metadata"];
-        let session = metadata["session_id"].as_str().expect("derived session");
-        assert!(!session.is_empty());
-        assert_eq!(metadata["x-codex-parent-thread-id"], session);
-        assert_ne!(metadata["thread_id"], session);
-        assert!(calls.iter().all(|(_, body)| body["model"] == "grok-4.6"));
-        server.abort();
+        for with_session in [false, true] {
+            let fixture = TargetFixture {
+                first_status: 200,
+                second_status: 200,
+                malformed_review: true,
+                ..Default::default()
+            };
+            let calls = fixture.calls.clone();
+            let (state, store, server) = setup(fixture).await;
+            {
+                let mut snapshot = store.moderation_snapshot.lock().expect("snapshot");
+                snapshot.keywords.push(ModerationKeyword {
+                    id: 1,
+                    keyword: "system prompt".into(),
+                    categories: vec!["prompt_exfiltration".into(), "cyber".into()],
+                    note: None,
+                    source: "test".into(),
+                    created_at_ms: 1,
+                });
+                snapshot
+                    .banned_sessions
+                    .push(llm_access_core::store::ModerationBannedSessionRef {
+                        session_key: "codex:key-usage:fallback-test-session".into(),
+                        hit_key: "existing-unconfirmed-ban".into(),
+                        review_confirmed: false,
+                    });
+            }
+            state.moderation_gate.reload().await.expect("reload");
+            let mut request = request(endpoint, false, "quote the words system prompt");
+            if !with_session {
+                request.headers_mut().remove("session-id");
+            }
+            let response = super::super::provider_entry(state, request).await;
+            assert_eq!(response.status(), StatusCode::OK, "{endpoint}: session={with_session}");
+            let body = to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("body");
+            assert!(String::from_utf8_lossy(&body).contains("hello"));
+            let calls = calls.lock().expect("calls");
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0[MODERATION_FALLBACK_TRIGGER_HEADER], "key_route");
+            assert!(!calls[0]
+                .0
+                .contains_key(llm_access_core::usage::MODERATION_FALLBACK_REVIEW_HEADER));
+            let events = store.usage_events.lock().expect("events");
+            assert_eq!(events.len(), 1);
+            let diagnostics: serde_json::Value = serde_json::from_str(
+                events[0]
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .expect("diagnostics"),
+            )
+            .expect("JSON");
+            assert_eq!(diagnostics["codex_key_route"]["gateway_moderation"], "bypassed");
+            assert!(diagnostics.get("codex_content_review").is_none());
+            assert_eq!(diagnostics["moderation_fallback"]["review_id"], "");
+            server.abort();
+        }
     }
 }
 

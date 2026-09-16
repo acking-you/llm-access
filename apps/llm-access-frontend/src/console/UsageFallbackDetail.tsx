@@ -74,11 +74,11 @@ export function UsageFallbackDetail(props: {
           {attempt.sourceEventId ? <button type="button" onClick={() => props.onOpenEvent(attempt.sourceEventId)}>查看此次用量与错误</button> : null}
         </div>)}
       </div> : null}
-      <div className="console-fallback-review-id">
+      {fallback.trigger !== "key_route" || fallback.reviewId ? <div className="console-fallback-review-id">
         <span>Review ID</span>
         <code>{fallback.reviewId || (fallback.trigger === "key_route" ? "本次未触发模型复核" : "未记录")}</code>
         {fallback.reviewId ? <button type="button" className="icon-btn ghost" aria-label="复制 Review ID" title="复制 Review ID" onClick={() => void copyReview()}>{copied ? <Check size={15} /> : <Copy size={15} />}</button> : null}
-      </div>
+      </div> : null}
       {copyError ? <p role="status">复制失败，请手动选择上面的 Review ID。</p> : null}
       <div className="console-fallback-event-links">
         {([

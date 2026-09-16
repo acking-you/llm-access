@@ -26,13 +26,9 @@
 
 支持 `/v1/responses`、`/v1/chat/completions` 及其 Codex 网关别名；Messages 使用 `/api/codex-gateway/v1/messages`（公共 `/v1/messages` 仍属于 Kiro）。支持流式输出。`GET /v1/models` 返回本 Key 的模型链。WebSocket 握手返回 426，要求客户端使用 HTTP Responses 并发送完整上下文。已建立的 WebSocket 每次新请求重新检查 Key 策略；开启后返回 `websocket_http_required` 并关闭连接，不再发送新的 Codex 请求。
 
-正式审核始终运行，包括用户/工具结果审核、动态工具调用的 cyber 审核和已有会话封禁检查。命中后的结构化复核使用同一 Key 的模型链，无需专用 Codex 审核账号。审核超时、格式错误和其他审核失败保持 fail-closed。已明确复核的拒绝沿用现有审核 Fallback 规则；未经确认的封禁不会转发。审核不是对每个未命中请求都额外发起一次模型调用。
+开启独立模型链后直接调用配置中的模型，跳过源网关的关键词审核、动态工具 cyber 审核、结构化模型复核和审核封禁检查。`moderation_enabled` 与 `moderation_fallback_enabled` 在此模式下不生效，关闭独立链后恢复原有策略。Key 认证、额度、并发与 RPM 限制仍然执行。
 
-审核由源网关执行。Cursor / Antigravity 验证配置中的内部凭据及完整追踪标记后，不再对内部调用重复扫描关键词，避免审核提示词被当作待封禁内容。普通 Key 即使伪造追踪头也继续执行原有审核策略。
-
-普通 HTTP 客户端无需额外提供 Codex 会话头。独立链在审核前执行与普通 Codex 入口相同的 CPA 会话标识处理：保留显式身份，否则按调用者和请求根上下文派生身份，供审核线程和缓存关联使用，不需要查询 Codex 账号。
-
-`Content review is temporarily unavailable` 表示结构化审核未能完成，具体原因见 Usage 的 `codex_content_review.review_failure_kind` / `review_failure_message`。它不是所有模型调用错误的统一文案；业务模型链耗尽时仍返回最后一个目标的错误。
+Cursor / Antigravity 校验配置中的内部凭据及完整追踪标记后，也不再对受信内部调用执行关键词审核。普通 Key 即使伪造追踪头仍执行原有审核策略。独立链请求不新增 Review ID 或审核 Usage；历史审核记录保留。目标服务全部失败时返回最后一个目标的错误，不包装为内容审核失败。
 
 重用现有模型链执行器：当前渠道重试及可用账号池耗尽后再尝试下一项；服务错误、RPM 不足或流开始前的失败都可切换。正文或工具输出一旦提交，不再换模型。全部失败返回最后一个错误，绝不回到 Codex 账号。
 
@@ -45,11 +41,11 @@ Codex 专用 `/responses/compact`、Guardian、文件、实时及生图接口不
 每次模型尝试沿用源/内部两侧的独立 Usage：源 Key 记录用户侧 token/计费，内部 Key 记录实际 provider 账号、成本及账号重试；失败记录与成功记录都保留。连接失败等尚未进入目标服务的尝试只有源记录。
 
 - `special_request_type`: `codex_key_fallback` / `codex_key_fallback_provider`。
-- `moderation_fallback.trace.trigger`: `key_route`（主动路由）或 `key_route_review`（模型复核）；原审核拒绝回退仍为 `moderation`。
+- `moderation_fallback.trace.trigger`: `key_route`（主动路由）；`key_route_review` 仅用于旧版审核记录或被其他请求显式选作复核模型的内部调用；原审核拒绝回退仍为 `moderation`。
 - 同一生成链共享 `invocation_id`；每步各自拥有 `source_usage_event_id` 和 `cursor_usage_event_id`（历史字段名，亦可关联 Antigravity）。
 - `model` 保留客户端模型，`mapped_model` 记录实际目标模型。
 - `moderation_fallback_chain` 包含步骤、目标数、此前失败的模型/渠道/状态/错误与 Usage ID。
-- `codex_key_route` 明确记录配置模型链与 `codex_account_dispatch: false`。
+- `codex_key_route` 明确记录配置模型链、`codex_account_dispatch: false` 与 `gateway_moderation: "bypassed"`。
 
 控制台 Usage 显示「Key 模型链」「模型链审核」标记、目标渠道与模型、此前失败原因和源/内部事件跳转。未发起复核时不会伪造 Review ID。
 

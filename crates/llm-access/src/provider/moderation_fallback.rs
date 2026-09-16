@@ -299,11 +299,13 @@ async fn dispatch_fallback_attempt(
         .header(MODERATION_FALLBACK_INVOCATION_HEADER, &trace.invocation_id)
         .header(MODERATION_FALLBACK_SOURCE_USAGE_HEADER, &trace.source_usage_event_id)
         .header(MODERATION_FALLBACK_CURSOR_USAGE_HEADER, &trace.cursor_usage_event_id)
-        .header(MODERATION_FALLBACK_REVIEW_HEADER, &trace.review_id)
         .header(MODERATION_FALLBACK_SOURCE_KEY_HEADER, &trace.source_key_id)
         .header(MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER, &trace.source_provider)
         .header(header::CONTENT_TYPE, "application/json")
         .body(upstream_body.clone());
+    if !trace.review_id.is_empty() {
+        request = request.header(MODERATION_FALLBACK_REVIEW_HEADER, &trace.review_id);
+    }
     if protocol_family == ProtocolFamily::Anthropic
         && !input.request_headers.contains_key("anthropic-version")
     {
