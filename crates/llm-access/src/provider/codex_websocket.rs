@@ -927,6 +927,7 @@ async fn relay_websocket(
                         let (selected_route, selected_permit, _) =
                             match super::codex_capacity_routing::select_capacity_route(
                                 super::codex_capacity_routing::CapacityRoutingContext {
+                                    store: control_store.as_ref(),
                                     limiter: &request_limiter,
                                     rpm: &rpm_limiter,
                                     rpm_exempt: key.codex_account_rpm_exempt,

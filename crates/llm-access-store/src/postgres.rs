@@ -930,6 +930,48 @@ fn now_ms() -> i64 {
 
 #[async_trait]
 impl ControlStore for PostgresControlRepository {
+    async fn load_codex_session_snapshots(
+        &self,
+    ) -> anyhow::Result<Vec<core_store::CodexSessionSnapshot>> {
+        let client = self.connect_fresh_client().await?;
+        Ok(client
+            .query(
+                "SELECT account_identity, state_json, updated_at_ms FROM \
+                 llm_codex_session_snapshots",
+                &[],
+            )
+            .await?
+            .into_iter()
+            .map(|row| core_store::CodexSessionSnapshot {
+                account_identity: row.get("account_identity"),
+                state: row.get("state_json"),
+                updated_at_ms: row.get("updated_at_ms"),
+            })
+            .collect())
+    }
+
+    async fn save_codex_session_snapshots(
+        &self,
+        snapshots: &[core_store::CodexSessionSnapshot],
+    ) -> anyhow::Result<()> {
+        let client = self.connect_fresh_client().await?;
+        let tx = client.transaction().await?;
+        // One live API owns this process-local pool. Replace the retained set
+        // atomically, including deleted/expired identities, with two statements.
+        tx.execute("DELETE FROM llm_codex_session_snapshots", &[])
+            .await?;
+        let payload = serde_json::to_value(snapshots)?;
+        tx.execute(
+            "INSERT INTO llm_codex_session_snapshots (account_identity, state_json, updated_at_ms)
+            SELECT account_identity, state, updated_at_ms FROM jsonb_to_recordset($1::jsonb)
+            AS rows(account_identity TEXT, state JSONB, updated_at_ms BIGINT)",
+            &[&payload],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn authenticate_bearer_secret(
         &self,
         secret: &str,

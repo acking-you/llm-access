@@ -36,6 +36,13 @@ use crate::{
 };
 
 impl ProviderState {
+    pub(crate) fn session_persistence(&self) -> super::CodexSessionPersistence {
+        super::CodexSessionPersistence {
+            capacity: Arc::clone(&self.codex_session_capacity),
+            store: Arc::clone(&self.control_store),
+        }
+    }
+
     /// Create provider request state.
     pub fn new(
         control_store: Arc<dyn ControlStore>,

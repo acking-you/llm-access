@@ -319,13 +319,15 @@ pub fn router_with_simulator(
     runtime: runtime::LlmAccessRuntime,
 ) -> (Router, Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>) {
     let limiter = global_request_limiter::GlobalRequestLimiter::local(runtime.admin_config_store());
-    router_with_global_limiter(runtime, limiter)
+    let (app, simulator, _) = router_with_global_limiter(runtime, limiter);
+    (app, simulator)
 }
 
 fn router_with_global_limiter(
     runtime: runtime::LlmAccessRuntime,
     limiter: Arc<global_request_limiter::GlobalRequestLimiter>,
-) -> (Router, Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>) {
+) -> (Router, Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>, provider::CodexSessionPersistence)
+{
     let oauth_router = runtime
         .oauth_repository
         .clone()
@@ -364,6 +366,7 @@ fn router_with_global_limiter(
         .expect("create integrated codex image gateway"),
     );
     let kiro_cache_simulator = provider_state.kiro_cache_simulator();
+    let session_persistence = provider_state.session_persistence();
     let state = HttpState {
         provider_state,
         codex_image_gateway,
@@ -853,7 +856,7 @@ fn router_with_global_limiter(
         .merge(oauth_router)
         .layer(middleware::from_fn(request_context::request_context_middleware))
         .layer(cors_layer());
-    (app, kiro_cache_simulator)
+    (app, kiro_cache_simulator, session_persistence)
 }
 
 /// Build the HTTP router, discarding the cache simulator handle. Retained for
@@ -958,7 +961,9 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         admin_config_store.clone(),
     )
     .await?;
-    let (app, kiro_cache_simulator) = router_with_global_limiter(service_runtime, global_limiter);
+    let (app, kiro_cache_simulator, session_persistence) =
+        router_with_global_limiter(service_runtime, global_limiter);
+    session_persistence.start();
     let snapshot_handle =
         setup_kiro_cache_snapshot(&config.storage, admin_config_store, kiro_cache_simulator).await;
     let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
@@ -970,6 +975,12 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     if let Some(handle) = snapshot_handle {
         // Bound the final flush so a stuck Valkey cannot block process exit.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle.shutdown()).await;
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(5), session_persistence.flush()).await
+    {
+        Ok(Ok(())) => {},
+        Ok(Err(error)) => tracing::warn!(%error, "final Codex session snapshot failed"),
+        Err(_) => tracing::warn!("final Codex session snapshot timed out"),
     }
     shutdown_runtime.shutdown_usage_events().await;
     result
@@ -1188,6 +1199,19 @@ mod tests {
 
     #[async_trait]
     impl ControlStore for EmptyStore {
+        async fn load_codex_session_snapshots(
+            &self,
+        ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
+            Ok(Vec::new())
+        }
+        async fn save_codex_session_snapshots(
+            &self,
+            snapshots: &[llm_access_core::store::CodexSessionSnapshot],
+        ) -> anyhow::Result<()> {
+            let _ = snapshots;
+            Ok(())
+        }
+
         async fn authenticate_bearer_secret(
             &self,
             _secret: &str,
@@ -1234,7 +1258,7 @@ mod tests {
         for _ in 0..240 {
             limiter.admit().await.expect("fill admission budget");
         }
-        let (app, _) = super::router_with_global_limiter(runtime, limiter);
+        let (app, _, _) = super::router_with_global_limiter(runtime, limiter);
         for path in
             ["/v1/responses", "/v1/chat/completions", "/v1/messages", "/v1/images/generations"]
         {

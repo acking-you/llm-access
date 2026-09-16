@@ -1368,6 +1368,19 @@ mod tests {
 
     #[async_trait]
     impl ControlStore for RecordingStore {
+        async fn load_codex_session_snapshots(
+            &self,
+        ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
+            Ok(Vec::new())
+        }
+        async fn save_codex_session_snapshots(
+            &self,
+            snapshots: &[llm_access_core::store::CodexSessionSnapshot],
+        ) -> anyhow::Result<()> {
+            let _ = snapshots;
+            Ok(())
+        }
+
         async fn authenticate_bearer_secret(
             &self,
             _secret: &str,

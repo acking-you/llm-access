@@ -4,8 +4,9 @@ For identity mapping, routing precedence, diagrams, and diagnostic examples,
 see [Codex 会话身份映射与账号路由](codex-identity-routing.md).
 
 Configure each account in **Codex accounts → account settings → 会话容量**.
-The default is **five root sessions per 600 seconds**, with one-level session packing enabled. This is a soft target, not an admission
-limit. Set `max_root_sessions: 0` to disable new packing bindings.
+The default is a **five-root soft target and a 600-second activity window**,
+with existing roots' direct child positions filled first. The target does not
+reject requests or preallocate roots. Set `max_root_sessions: 0` to disable new packing bindings.
 Migration 83 updates missing policies and policies exactly equal to the old
 disabled default (`0 / 600 / false / 8 / 32`); customized policies are retained.
 This is a one-time backfill, so a subsequent explicit opt-out stays disabled.
@@ -19,13 +20,16 @@ Content-Type: application/json
     "max_root_sessions": 5,
     "window_seconds": 600,
     "subagent_fallback_enabled": true,
-    "max_children_per_root": 8
+    "max_children_per_root": 8,
+    "fill_subagents_first": true,
+    "rotation_seconds": 7200,
+    "rotation_gap_seconds": 300
   }
 }
 ```
 
 `session_capacity` replaces the complete policy object. The console submits
-all four fields. Migration 96 removes the obsolete child-start rate field while
+all seven fields. Migration 96 removes the obsolete child-start rate field while
 preserving the remaining settings. A zero root target disables new packing; existing mapped
 conversations retain their identities while their bindings remain available.
 Account aliases share state by the same upstream identity used for RPM. Known
@@ -38,9 +42,9 @@ aliases use the stricter enabled policy, including the longer rolling window.
    20-second request deadline, and at most two seconds of affinity grace for
    concurrency/pacing. Short cooldowns can be awaited; cooldowns extending past
    the remaining budget are refused with their actual cause.
-2. Fill the account's root target before packing new standalone conversations
-   into same-key roots. Prefer fewer active synthetic families, then fewer
-   in-flight requests, then root ID. The target belongs to the account; roots
+2. By default, fill existing same-key roots before opening another root.
+   `fill_subagents_first: false` selects root-target-first placement. Prefer fewer
+   active synthetic families, then fewer in-flight requests, then older roots and root ID. The target belongs to the account; roots
    never cross authenticated key boundaries.
 3. A full set of direct child positions opens an `expanded_root`. No synthetic
    grandchildren or rolling child-creation rejection exist. Native descendants
@@ -101,12 +105,22 @@ silently cleared or sent to another account.
 Ordinary bindings are retained for up to 24 hours of inactivity; active leases are
 retained until released. Known response IDs expire 24 hours after observation.
 The exposure ledger also retains 24 hours so increasing a configured window does not forget recent
-starts. This state, like RPM, is process-local and resets on restart. It does
+starts. Migration 97 adds durable session snapshots: every 30 seconds and on
+graceful shutdown, preserve wire identities, response ownership and root lifecycle.
+The first mapped request waits for restore; failure returns `session_restore_failed`.
+Concurrency, RPM and opaque turn-state ownership remain process-local. This does
 not coordinate multiple independently running API processes. Enabling admission
 starts tracking new requests; it does not reconstruct previously untracked
 sessions from Usage. Requests without a stable session identity use normal account admission
-without session packing. This change does not port Prism's persistent binding
-store or root rotation; existing process-local lifecycle remains unchanged.
+without session packing. Snapshot replacement assumes one live API writer per control
+database. A crash can lose changes after the most recent successful snapshot.
+
+Roots gradually drain after `rotation_seconds` plus stable 0–60 second jitter.
+Starts are serialized across the account's keys and separated by
+`rotation_gap_seconds` plus jitter. Excess roots may drain if the remaining
+same-key roots can serve the active families. Draining roots refuse new mounts
+but preserve existing threads and continuations. Replacement roots need real
+new requests; no extra model calls are made. Long-lived threads delay retirement.
 
 ## Internal review sessions
 
@@ -139,7 +153,10 @@ includes their active leases.
 
 Usage details show the selection sequence and final client/account identities:
 
-- `codex_session_events`: account skips, normal admissions, mounts, reuse, retry reasons/status,
+- `codex_attempt_events`: queue reasons/depth/budget, admitted account, buffered SSE
+  event sequence and commit trigger, retry budget and explicit stop reason.
+- `codex_session_persistence`: restore count, last successful snapshot and errors.
+- `codex_session_events`: root draining/reason, account skips, normal admissions, mounts, reuse, retry reasons/status,
   per-attempt identity field mappings, removed foreign sticky-routing tokens, and
   terminal capacity rejection (bounded to 64 steps).
 - `codex_identity_projection`: final identity projection, prior account, whether
@@ -176,7 +193,7 @@ same in-memory state used for admission, without querying usage analytics.
 Load account inventory/details before polling; unknown names are omitted.
 The console keeps a visibly stale snapshot when refreshing fails.
 Its freshness line also shows the process instance and uptime to make counter
-resets on API restarts visible. These are gateway admission counters, not a
+RPM/concurrency resets on API restarts visible; session state restores from snapshots. These are gateway admission counters, not a
 measurement of undisclosed upstream session limits.
 
 Subagent overflow follows the ordinary Codex `collab_spawn` / `thread_spawn`

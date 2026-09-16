@@ -1,3 +1,5 @@
+import { CodexAttemptUsage } from "../codex-attempts";
+import { codexUsageEvidence, codexUsageSummary, codexReasonLabels } from "../usage-codex";
 import { CodexSessionUsage } from "../codex-capacity";
 import { Activity, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Filter, LoaderCircle, RotateCcw, X } from "lucide-react";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -852,6 +854,11 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
   const badges: UsageBadge[] = [];
   const capacity = asObject(diagnostics.codex_session_capacity);
   const assignment = asObject(capacity.assignment);
+  const codex = codexUsageEvidence(diagnostics);
+  if (codex.queued) badges.push({ label: `账号排队 ${formatDuration(codex.waitMs)}`, tone: "info" });
+  if (codex.precommitFailures) badges.push({ label: `输出前失败 ${codex.precommitFailures}`, tone: "warning" });
+  if (codex.stopReason) badges.push({ label: codexReasonLabels[codex.stopReason] ?? codex.stopReason, tone: "warning" });
+  if (codex.rotations) badges.push({ label: "根开始排空", tone: "info" });
   if (boolValue(assignment.synthetic_subagent)) badges.push({ label: "子线程挂载", tone: "warning", title: `${text(capacity.account)} · ${text(assignment.session_id)} → ${text(assignment.thread_id)} · parent ${text(assignment.parent_thread_id)}` });
   else if (text(capacity.decision, "") === "expanded_root") badges.push({ label: "扩容根会话", tone: "info" });
   else if (text(capacity.decision, "") === "new_root") badges.push({ label: "新根会话", tone: "info" });
@@ -1470,6 +1477,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
 
       {fallback ? <UsageFallbackDetail fallback={fallback} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : null}
 
+      <CodexAttemptUsage diagnostics={diagnostics} />
       <CodexSessionUsage diagnostics={diagnostics} />
       <DetailSection title="请求概览">
         <KeyValueGrid items={[
@@ -1713,6 +1721,7 @@ export function UsagePage() {
   const cacheTraceAvgUs = cacheTraceTotalUs / Math.max(1, cacheTraces.length);
   const cacheTraceMaxUs = Math.max(0, ...cacheTraces.map((trace) => trace.totalUs));
   const kiroRetries = kiroRetrySummary(events);
+  const codexRetries = codexUsageSummary(events);
   const total = numberValue(snapshot.total);
   const modelOptions = optionValues(filterOptions.models);
   const accountOptions = optionValues(filterOptions.accounts);
@@ -1781,6 +1790,17 @@ export function UsagePage() {
         { label: "Billable", value: compactNumber(pathValue(snapshot, "totals.billable_tokens")), hint: "计费 Token" },
         { label: "Credits", value: numberValue(pathValue(snapshot, "totals.credit_total")).toFixed(4), hint: `${compactNumber(pathValue(snapshot, "totals.credit_missing_events"))} missing`, tone: numberValue(pathValue(snapshot, "totals.credit_missing_events")) > 0 ? "warning" : "neutral" },
       ]} />
+
+      {codexRetries.requests > 0 ? <Panel title="本页 Codex 调度与重试" meta={<span>仅统计本页已记录的诊断；历史无记录不推断为未发生</span>}>
+        <StatStrip loading={loading} items={[
+          { label: "Codex 请求", value: compactNumber(codexRetries.requests) },
+          { label: "排队请求", value: compactNumber(codexRetries.queued), hint: `累计 ${formatDuration(codexRetries.waitMs)}` },
+          { label: "输出前失败", value: compactNumber(codexRetries.precommitFailures), tone: "warning" },
+          { label: "换号决策", value: compactNumber(codexRetries.failovers), tone: "info" },
+          { label: "停止重试 / 准入拒绝", value: compactNumber(codexRetries.stopped), tone: "warning" },
+          { label: "启动根排空", value: compactNumber(codexRetries.rotations) },
+        ]} />
+      </Panel> : null}
 
       {kiroRetries.requests > 0 ? (
         <Panel title="本页 Kiro 重试与错误" meta={<span>只统计当前页 {events.length} 条 Usage 中可识别的 Kiro 请求</span>}>

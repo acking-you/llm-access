@@ -111,6 +111,7 @@ pub(super) fn session_input(
 }
 
 pub(super) struct CapacityRoutingContext<'a> {
+    pub store: &'a dyn llm_access_core::store::ControlStore,
     pub limiter: &'a Arc<RequestLimiter>,
     pub rpm: &'a RpmLimiter,
     pub rpm_exempt: bool,
@@ -145,6 +146,7 @@ pub(super) async fn select_capacity_route(
     context: CapacityRoutingContext<'_>,
 ) -> Result<(ProviderCodexRoute, LimitPermit, CodexRouteSelectionDiagnostics), Response> {
     let CapacityRoutingContext {
+        store,
         limiter,
         rpm,
         rpm_exempt,
@@ -164,6 +166,42 @@ pub(super) async fn select_capacity_route(
     sessions.normalize_routes(&mut routes);
     let routes = routes.as_slice();
     meta.session_lease = None;
+    if input.is_some() {
+        if let Err(error) = sessions.restore(store).await {
+            tracing::warn!(%error, "Codex session restore failed");
+            merge_routing_diagnostics_json(
+                meta,
+                &json!({"codex_session_persistence": sessions.persistence_status()}).to_string(),
+            );
+            let code = "session_restore_failed";
+            let message = "Codex session identities could not be restored";
+            meta.capture_error_class(code);
+            super::usage_meta::capture_error_message(meta, message);
+            append_routing_diagnostic_event(
+                meta,
+                "codex_session_events",
+                json!({"decision":"reject","phase":"session_restore","reason":code}),
+            );
+            let mut response = codex_surface_error_response_with_code(
+                selection.endpoint,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                message,
+                Some(code),
+            );
+            response
+                .extensions_mut()
+                .insert(super::codex_admission::AdmissionRejection {
+                    code,
+                    message,
+                    retry_after_ms: 1000,
+                });
+            return Err(response);
+        }
+        merge_routing_diagnostics_json(
+            meta,
+            &json!({"codex_session_persistence": sessions.persistence_status()}).to_string(),
+        );
+    }
     let Some(input) = input.filter(|input| {
         input.class == SessionClass::InternalReview
             || routes
@@ -261,6 +299,13 @@ pub(super) async fn select_capacity_route(
         match sessions.reserve(&route, input, Instant::now()) {
             Ok(lease) => {
                 if let Some(lease) = &lease {
+                    if let Some(rotation) = &lease.rotation {
+                        append_routing_diagnostic_event(
+                            meta,
+                            "codex_session_events",
+                            json!({"account":route.account_name,"decision":"draining_root","phase":"session_rotation","rotation":rotation}),
+                        );
+                    }
                     let snapshot = sessions.snapshot(
                         &route.rpm_identity,
                         route.session_capacity,

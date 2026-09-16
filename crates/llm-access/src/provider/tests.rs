@@ -447,6 +447,19 @@ struct TestStore;
 
 #[async_trait]
 impl ControlStore for TestStore {
+    async fn load_codex_session_snapshots(
+        &self,
+    ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
+        Ok(Vec::new())
+    }
+    async fn save_codex_session_snapshots(
+        &self,
+        snapshots: &[llm_access_core::store::CodexSessionSnapshot],
+    ) -> anyhow::Result<()> {
+        let _ = snapshots;
+        Ok(())
+    }
+
     async fn authenticate_bearer_secret(
         &self,
         secret: &str,
@@ -515,6 +528,19 @@ struct FailingStore;
 
 #[async_trait]
 impl ControlStore for FailingStore {
+    async fn load_codex_session_snapshots(
+        &self,
+    ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
+        Ok(Vec::new())
+    }
+    async fn save_codex_session_snapshots(
+        &self,
+        snapshots: &[llm_access_core::store::CodexSessionSnapshot],
+    ) -> anyhow::Result<()> {
+        let _ = snapshots;
+        Ok(())
+    }
+
     async fn authenticate_bearer_secret(
         &self,
         _secret: &str,
@@ -1127,6 +1153,9 @@ struct CapturedAnthropicUpstream {
 
 #[derive(Default)]
 struct RecordingControlStore {
+    session_snapshots: Mutex<Vec<llm_access_core::store::CodexSessionSnapshot>>,
+    fail_session_restore: AtomicBool,
+    session_restore_count: AtomicUsize,
     usage_events: Mutex<Vec<llm_access_core::usage::UsageEvent>>,
     moderation_snapshot: Mutex<ModerationRuntimeSnapshot>,
     moderation_categories: Mutex<Vec<ModerationCategory>>,
@@ -1139,6 +1168,24 @@ struct RecordingControlStore {
 
 #[async_trait]
 impl ControlStore for RecordingControlStore {
+    async fn load_codex_session_snapshots(
+        &self,
+    ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
+        self.session_restore_count.fetch_add(1, Ordering::SeqCst);
+        anyhow::ensure!(
+            !self.fail_session_restore.swap(false, Ordering::SeqCst),
+            "injected session restore failure"
+        );
+        Ok(self.session_snapshots.lock().expect("snapshots").clone())
+    }
+    async fn save_codex_session_snapshots(
+        &self,
+        snapshots: &[llm_access_core::store::CodexSessionSnapshot],
+    ) -> anyhow::Result<()> {
+        *self.session_snapshots.lock().expect("snapshots") = snapshots.to_vec();
+        Ok(())
+    }
+
     async fn authenticate_bearer_secret(
         &self,
         secret: &str,
@@ -1559,7 +1606,7 @@ async fn codex_packing_expands_roots_after_direct_child_slots_fill() {
     let mut threads = HashSet::new();
     for (index, request) in requests.iter().enumerate() {
         threads.insert(request.x_client_request_id.clone().expect("thread"));
-        if index < 2 || index == 4 {
+        if index % 2 == 0 {
             roots.insert(request.session_id.clone().expect("root"));
             assert!(request.body["client_metadata"]["x-openai-subagent"].is_null());
         } else {
@@ -1605,13 +1652,12 @@ async fn codex_packing_preserves_preferred_account_selection() {
         };
     }
     // Existing child capacity on A must not override a healthy preference for B.
-    // Once A is chosen, its child slot must be consumed before rejecting the
-    // next standalone conversation instead of opening another root.
+    // Once A is chosen, fill its child slot, then open another root.
     for (index, preferred, decision) in [
         (0, "capacity-a", "new_root"),
         (1, "capacity-b", "new_root"),
-        (2, "capacity-a", "new_root"),
-        (3, "capacity-a", "subagent_fallback"),
+        (2, "capacity-a", "subagent_fallback"),
+        (3, "capacity-a", "expanded_root"),
     ] {
         let thread = format!("thread-{index}");
         let input = SessionInput {
@@ -1626,6 +1672,7 @@ async fn codex_packing_preserves_preferred_account_selection() {
         };
         let mut meta = usage_meta_for_retry_test();
         let (route, _permit, _) = select_capacity_route(CapacityRoutingContext {
+            store: &TestStore,
             limiter: &limiter,
             rpm: &rpm,
             rpm_exempt: false,
@@ -1662,6 +1709,10 @@ async fn codex_capacity_continuations_use_the_response_owner_after_account_switc
     let rpm = super::RpmLimiter::default();
     let cooldowns = Arc::new(CodexAccountCooldowns::default());
     let sessions = Arc::new(CodexSessionCapacity::default());
+    sessions
+        .restore(&TestStore)
+        .await
+        .expect("restore before seeding bindings");
     let mut routes = vec![
         codex_route_for_account("capacity-a", "token-a"),
         codex_route_for_account("capacity-b", "token-b"),
@@ -1693,6 +1744,7 @@ async fn codex_capacity_continuations_use_the_response_owner_after_account_switc
     for failed in [HashSet::new(), HashSet::from(["capacity-a".to_string()])] {
         let mut meta = usage_meta_for_retry_test();
         let result = select_capacity_route(CapacityRoutingContext {
+            store: &TestStore,
             limiter: &limiter,
             rpm: &rpm,
             rpm_exempt: false,
@@ -1723,6 +1775,7 @@ async fn codex_capacity_continuations_use_the_response_owner_after_account_switc
     input.previous_response_id = Some("unknown-response".into());
     let mut meta = usage_meta_for_retry_test();
     let result = select_capacity_route(CapacityRoutingContext {
+        store: &TestStore,
         limiter: &limiter,
         rpm: &rpm,
         rpm_exempt: false,
@@ -20094,6 +20147,32 @@ async fn codex_prism_prologue_patterns_fail_over_502_and_503_before_downstream_c
                 assert_eq!(events[0].status_code, 200);
                 assert_eq!(events[0].quota_failover_count, 1);
                 assert_eq!(events[0].account_name.as_deref(), Some("codex-b"));
+                let diagnostics: serde_json::Value = serde_json::from_str(
+                    events[0]
+                        .routing_diagnostics_json
+                        .as_deref()
+                        .expect("diagnostics"),
+                )
+                .expect("JSON diagnostics");
+                let attempts = diagnostics["codex_attempt_events"]
+                    .as_array()
+                    .expect("attempt timeline");
+                let failed = attempts
+                    .iter()
+                    .find(|event| event["decision"] == "precommit_failure")
+                    .expect("failed prologue");
+                assert_eq!(failed["account"], "codex-a");
+                assert_eq!(
+                    failed["event_types"].as_array().expect("events").len(),
+                    lifecycle_count + 1
+                );
+                assert!(attempts
+                    .iter()
+                    .any(|event| event["decision"] == "retry_account" && event["attempt"] == 1));
+                assert!(attempts
+                    .iter()
+                    .any(|event| event["decision"] == "stream_committed"
+                        && event["account"] == "codex-b"));
             }
         }
     }
@@ -20155,5 +20234,86 @@ async fn codex_prism_output_item_commits_before_following_503_without_replay() {
         .expect("valid Codex regression fixture");
     assert_eq!(events[0].status_code, 503);
     assert_eq!(events[0].quota_failover_count, 0);
+    let diagnostics: serde_json::Value = serde_json::from_str(
+        events[0]
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics"),
+    )
+    .expect("JSON diagnostics");
+    assert!(diagnostics["codex_attempt_events"]
+        .as_array()
+        .expect("attempts")
+        .iter()
+        .any(|event| event["decision"] == "retry_stopped"
+            && event["reason"] == "downstream_committed"));
+
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+}
+
+#[tokio::test]
+async fn codex_session_restore_failure_is_recorded_then_retried_before_upstream() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream lock");
+    let captured = Arc::new(CapturedCodexUpstream::default());
+    let upstream = spawn_codex_test_upstream(captured.clone(), post(fake_codex_responses)).await;
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream);
+    let store = Arc::new(RecordingControlStore::default());
+    store.fail_session_restore.store(true, Ordering::SeqCst);
+    let mut route = codex_route_for_account("restored-account", "token");
+    route.session_capacity = Default::default();
+    let routes = Arc::new(StaticMultiCodexRouteStore {
+        codex_routes: vec![route],
+        kiro_route: static_kiro_route(),
+    });
+    let state = super::ProviderState::new(store.clone(), routes.clone());
+    let rejected =
+        super::provider_entry(state.clone(), codex_limit_test_request("gpt-5.5", "root")).await;
+    assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(captured.requests.lock().expect("requests").is_empty());
+    wait_for_usage_event_count(store.as_ref(), 1).await;
+    {
+        let events = store.usage_events.lock().expect("usage");
+        assert_eq!(events[0].error_class.as_deref(), Some("session_restore_failed"));
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            events[0]
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("JSON");
+        assert_eq!(diagnostics["codex_session_persistence"]["last_error"], "restore_failed");
+    }
+    for thread in ["root", "child"] {
+        let response =
+            super::provider_entry(state.clone(), codex_limit_test_request("gpt-5.5", thread)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+    }
+    state
+        .session_persistence()
+        .flush()
+        .await
+        .expect("durable snapshot");
+    let restarted = super::ProviderState::new(store.clone(), routes);
+    let response =
+        super::provider_entry(restarted, codex_limit_test_request("gpt-5.5", "child")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    wait_for_usage_event_count(store.as_ref(), 4).await;
+    assert_eq!(store.session_restore_count.load(Ordering::SeqCst), 3);
+    let requests = captured.requests.lock().expect("requests");
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].session_id, requests[2].session_id);
+    assert_eq!(requests[1].x_client_request_id, requests[2].x_client_request_id);
+    assert_eq!(
+        requests[1].body["client_metadata"]["x-codex-parent-thread-id"],
+        requests[2].body["client_metadata"]["x-codex-parent-thread-id"]
+    );
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
 }

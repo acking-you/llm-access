@@ -748,6 +748,7 @@ pub async fn dispatch_codex_proxy(
         } else {
             super::super::codex_capacity_routing::select_capacity_route(
                 super::super::codex_capacity_routing::CapacityRoutingContext {
+                    store: control_store.as_ref(),
                     limiter: &request_limiter,
                     rpm: &rpm_limiter,
                     rpm_exempt: key.codex_account_rpm_exempt,
@@ -1593,6 +1594,14 @@ pub async fn dispatch_codex_proxy(
             capture_codex_route_rejection(&mut usage_meta, "upstream_quota");
         }
         let disposition = codex_error_disposition(&classified_error);
+        let should_retry = record_retry_decision(
+            &mut usage_meta,
+            &route.account_name,
+            &classified_error,
+            attempt_count,
+            account_attempt_limit,
+            has_codex_failover_candidate(&routes, &failed_accounts, &route.account_name),
+        );
         if status == StatusCode::TOO_MANY_REQUESTS
             && !matches!(disposition, CodexErrorDisposition::ReturnToClient { .. })
         {
@@ -1647,10 +1656,7 @@ pub async fn dispatch_codex_proxy(
             },
             CodexErrorDisposition::Failover => {},
         }
-        if !matches!(disposition, CodexErrorDisposition::ReturnToClient { .. })
-            && attempt_count < account_attempt_limit
-            && has_codex_failover_candidate(&routes, &failed_accounts, &route.account_name)
-        {
+        if should_retry {
             record_account_retry(
                 &mut usage_meta,
                 &route.account_name,
@@ -2206,6 +2212,11 @@ fn classify_codex_upstream_outcome(
         && allow_same_account_overload_retry
         && !has_codex_failover_candidate(routes, failed_accounts, &account_name)
     {
+        super::super::codex_observability::event(
+            &mut ctx.usage_meta,
+            serde_json::json!({"decision":"retry_same_account","account":account_name,
+            "reason":"single_account_overload","status":error.status.as_u16(),"error_class":error.class.as_str(),"attempt":attempt_count,"attempt_limit":account_attempt_limit}),
+        );
         let rpm_identity = ctx.route.rpm_identity.clone();
         let CodexStreamContext {
             permits,
@@ -2225,6 +2236,14 @@ fn classify_codex_upstream_outcome(
             delay,
         };
     }
+    let should_retry = record_retry_decision(
+        &mut ctx.usage_meta,
+        &account_name,
+        &error,
+        attempt_count,
+        account_attempt_limit,
+        has_codex_failover_candidate(routes, failed_accounts, &account_name),
+    );
     match disposition {
         CodexErrorDisposition::ReturnToClient {
             strict_session_block,
@@ -2266,10 +2285,7 @@ fn classify_codex_upstream_outcome(
         },
         CodexErrorDisposition::Failover => {},
     }
-    if !matches!(disposition, CodexErrorDisposition::ReturnToClient { .. })
-        && attempt_count < account_attempt_limit
-        && has_codex_failover_candidate(routes, failed_accounts, &account_name)
-    {
+    if should_retry {
         exclude_codex_rpm_identity(routes, failed_accounts, &ctx.route.rpm_identity);
         let upstream_rate_limit =
             (error.status == StatusCode::TOO_MANY_REQUESTS).then(|| error.clone());
@@ -2366,6 +2382,33 @@ fn log_codex_error_disposition(
 }
 
 
+fn record_retry_decision(
+    meta: &mut ProviderUsageMetadata,
+    account: &str,
+    error: &CodexClassifiedUpstreamError,
+    attempt: usize,
+    limit: usize,
+    candidate: bool,
+) -> bool {
+    let reason =
+        if matches!(codex_error_disposition(error), CodexErrorDisposition::ReturnToClient { .. }) {
+            "non_retryable"
+        } else if attempt >= limit {
+            "attempt_limit"
+        } else if !candidate {
+            "candidate_exhausted"
+        } else {
+            "retryable"
+        };
+    super::super::codex_observability::event(
+        meta,
+        serde_json::json!({"decision":if reason == "retryable" {"retry_account"} else {"retry_stopped"},
+        "account":account, "status":error.status.as_u16(),"error_class":error.class.as_str(),"reason":reason,
+        "attempt":attempt,"attempt_limit":limit,"has_alternative":candidate,"downstream_committed":false}),
+    );
+    reason == "retryable"
+}
+
 fn record_account_retry(
     meta: &mut ProviderUsageMetadata,
     account: &str,
@@ -2395,8 +2438,15 @@ fn retry_codex_transport_failure(
 ) -> bool {
     meta.capture_error_class("upstream_transport");
     capture_error_message(meta, "codex upstream transport failed before downstream response");
-    let retry =
-        attempt < limit && has_codex_failover_candidate(routes, failed, &route.account_name);
+    let candidate = has_codex_failover_candidate(routes, failed, &route.account_name);
+    let retry = attempt < limit && candidate;
+    super::super::codex_observability::event(
+        meta,
+        serde_json::json!({"decision":if retry {"retry_account"} else {"retry_stopped"},
+        "account":route.account_name,"status":502,"error_class":"upstream_transport",
+        "reason":if attempt >= limit {"attempt_limit"} else if !candidate {"candidate_exhausted"} else {"retryable"},
+        "attempt":attempt,"attempt_limit":limit,"has_alternative":candidate,"downstream_committed":false}),
+    );
     if retry {
         record_account_retry(
             meta,

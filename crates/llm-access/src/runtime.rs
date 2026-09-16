@@ -2050,6 +2050,20 @@ impl UsageAccountingControlStore {
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 #[async_trait]
 impl ControlStore for UsageAccountingControlStore {
+    async fn load_codex_session_snapshots(
+        &self,
+    ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
+        self.control_store.load_codex_session_snapshots().await
+    }
+    async fn save_codex_session_snapshots(
+        &self,
+        snapshots: &[llm_access_core::store::CodexSessionSnapshot],
+    ) -> anyhow::Result<()> {
+        self.control_store
+            .save_codex_session_snapshots(snapshots)
+            .await
+    }
+
     async fn authenticate_bearer_secret(
         &self,
         secret: &str,
@@ -2541,6 +2555,19 @@ mod tests {
     #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
     #[async_trait::async_trait]
     impl ControlStore for StaticControlStore {
+        async fn load_codex_session_snapshots(
+            &self,
+        ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
+            Ok(Vec::new())
+        }
+        async fn save_codex_session_snapshots(
+            &self,
+            snapshots: &[llm_access_core::store::CodexSessionSnapshot],
+        ) -> anyhow::Result<()> {
+            let _ = snapshots;
+            Ok(())
+        }
+
         async fn authenticate_bearer_secret(
             &self,
             secret: &str,

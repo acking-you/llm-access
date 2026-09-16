@@ -16,6 +16,7 @@ mod codex_environment;
 mod codex_error_disposition;
 mod codex_fast_policy;
 mod codex_models;
+mod codex_observability;
 mod codex_session_affinity;
 mod codex_session_rejection;
 mod codex_sse;
@@ -904,3 +905,18 @@ struct CodexPreflightFailureRecord<'a> {
               requests"
 )]
 mod tests;
+
+/// Session snapshot lifecycle retained by the HTTP serve loop.
+pub(crate) struct CodexSessionPersistence {
+    capacity: Arc<codex_capacity::CodexSessionCapacity>,
+    store: Arc<dyn ControlStore>,
+}
+
+impl CodexSessionPersistence {
+    pub(crate) fn start(&self) {
+        self.capacity.spawn_persistence(Arc::clone(&self.store));
+    }
+    pub(crate) async fn flush(&self) -> anyhow::Result<()> {
+        self.capacity.persist(self.store.as_ref()).await
+    }
+}

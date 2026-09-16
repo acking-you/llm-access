@@ -20,7 +20,7 @@ async fn codex_session_capacity_migration_enables_old_defaults_once_and_preserve
         .await
         .expect("test database");
     client.batch_execute(r#"
-        DELETE FROM llm_access_schema_migrations WHERE version IN (83, 96);
+        DELETE FROM llm_access_schema_migrations WHERE version IN (83, 96, 97);
         UPDATE llm_codex_accounts SET settings_json = jsonb_set(settings_json, '{session_capacity}',
             '{"max_root_sessions":0,"window_seconds":600,"subagent_fallback_enabled":false,"max_children_per_root":8,"max_new_children_per_window":32}'::jsonb)
             WHERE account_name = 'codex-mid';
@@ -48,6 +48,7 @@ async fn codex_session_capacity_migration_enables_old_defaults_once_and_preserve
         window_seconds: 120,
         subagent_fallback_enabled: false,
         max_children_per_root: 3,
+        ..llm_access_core::store::CodexSessionCapacityConfig::default()
     };
     assert_eq!(
         repo.get_admin_codex_account("codex-old")
@@ -116,6 +117,7 @@ async fn codex_session_capacity_round_trips_through_patch_inventory_and_dispatch
         window_seconds: 300,
         subagent_fallback_enabled: true,
         max_children_per_root: 3,
+        ..llm_access_core::store::CodexSessionCapacityConfig::default()
     };
     let patched = repo
         .patch_admin_codex_account("codex-new", llm_access_core::store::AdminCodexAccountPatch {
@@ -220,4 +222,50 @@ async fn codex_session_capacity_round_trips_through_patch_inventory_and_dispatch
         })
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn codex_session_snapshots_replace_atomically_and_survive_reconnect() {
+    use llm_access_core::store::{CodexSessionSnapshot, ControlStore};
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        return;
+    };
+    let _guard = test_db_guard().await;
+    reset_test_db(&url).await.expect("isolated database");
+    let repo = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("repository");
+    let snapshot = CodexSessionSnapshot {
+        account_identity: "account-a".into(),
+        state: serde_json::json!({"version":1,"bindings":[{"thread":"a"}],"last_rotation_started_ms":42}),
+        updated_at_ms: 123,
+    };
+    repo.save_codex_session_snapshots(std::slice::from_ref(&snapshot))
+        .await
+        .expect("save");
+    let other = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("reconnect");
+    assert_eq!(other.load_codex_session_snapshots().await.expect("load"), vec![snapshot.clone()]);
+    assert!(
+        repo.save_codex_session_snapshots(&[snapshot.clone(), snapshot.clone()])
+            .await
+            .is_err(),
+        "duplicate identity violates primary key"
+    );
+    assert_eq!(
+        other
+            .load_codex_session_snapshots()
+            .await
+            .expect("old snapshot survives failed transaction"),
+        vec![snapshot]
+    );
+    repo.save_codex_session_snapshots(&[])
+        .await
+        .expect("empty snapshot deletes expired state");
+    assert!(other
+        .load_codex_session_snapshots()
+        .await
+        .expect("empty")
+        .is_empty());
 }

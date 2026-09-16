@@ -162,12 +162,32 @@ fn adapt_codex_event_to_client_chunks(
     }
 }
 
+fn record_preflight(
+    ctx: &mut CodexStreamContext,
+    decision: &str,
+    error: Option<&CodexClassifiedUpstreamError>,
+    events: &[String],
+    bytes: usize,
+    started: std::time::Instant,
+    reason: Option<&str>,
+) {
+    super::super::codex_observability::event(
+        &mut ctx.usage_meta,
+        serde_json::json!({
+            "decision":decision, "account":ctx.route.account_name, "event_types":events,
+            "observed_events":events.len(), "buffered_bytes":bytes, "wait_ms":started.elapsed().as_millis() as u64,
+            "reason":reason, "status":error.map(|e|e.status.as_u16()), "error_class":error.map(|e|e.class.as_str()),
+            "event_limit":CODEX_STREAM_PREFLIGHT_MAX_EVENTS,"byte_limit":CODEX_STREAM_PREFLIGHT_MAX_BYTES,
+        }),
+    );
+}
+
 pub(super) async fn stream_codex_upstream_response(
     response: reqwest::Response,
     status: StatusCode,
     upstream_headers: reqwest::header::HeaderMap,
     content_type: String,
-    ctx: CodexStreamContext,
+    mut ctx: CodexStreamContext,
 ) -> CodexUpstreamOutcome {
     let response_adapter = ctx.prepared.response_adapter;
     let mut events = response
@@ -176,6 +196,8 @@ pub(super) async fn stream_codex_upstream_response(
         .eventsource();
     let mut preflight_events = Vec::new();
     let mut preflight_bytes = 0usize;
+    let preflight_started = std::time::Instant::now();
+    let mut observed_events = Vec::<String>::new();
     let mut chat_metadata = ChatStreamMetadata::default();
     let mut anthropic_metadata = AnthropicStreamMetadata::default();
     let pre_subtraction_tokens = codex_usage_pre_subtraction_tokens(&ctx.usage_meta);
@@ -187,6 +209,15 @@ pub(super) async fn stream_codex_upstream_response(
                     StatusCode::BAD_GATEWAY,
                     format!("failed to parse codex upstream SSE event: {err}"),
                 );
+                record_preflight(
+                    &mut ctx,
+                    "precommit_failure",
+                    Some(&error),
+                    &observed_events,
+                    preflight_bytes,
+                    preflight_started,
+                    None,
+                );
                 return CodexUpstreamOutcome::Failover {
                     error,
                     ctx: Box::new(ctx),
@@ -197,18 +228,43 @@ pub(super) async fn stream_codex_upstream_response(
                     StatusCode::BAD_GATEWAY,
                     "codex upstream stream closed before response.completed",
                 );
+                record_preflight(
+                    &mut ctx,
+                    "precommit_failure",
+                    Some(&error),
+                    &observed_events,
+                    preflight_bytes,
+                    preflight_started,
+                    None,
+                );
                 return CodexUpstreamOutcome::Failover {
                     error,
                     ctx: Box::new(ctx),
                 };
             },
         };
+        observed_events.push(
+            codex_event_type(&event)
+                .unwrap_or_else(|| "unknown".into())
+                .chars()
+                .take(128)
+                .collect(),
+        );
         if let Some(error) = classify_codex_sse_event_failure(
             status,
             &upstream_headers,
             Some(event.event.as_str()),
             &event.data,
         ) {
+            record_preflight(
+                &mut ctx,
+                "precommit_failure",
+                Some(&error),
+                &observed_events,
+                preflight_bytes,
+                preflight_started,
+                None,
+            );
             return CodexUpstreamOutcome::Failover {
                 error,
                 ctx: Box::new(ctx),
@@ -235,6 +291,22 @@ pub(super) async fn stream_codex_upstream_response(
             || preflight_events.len() >= CODEX_STREAM_PREFLIGHT_MAX_EVENTS
             || preflight_bytes >= CODEX_STREAM_PREFLIGHT_MAX_BYTES
         {
+            let reason = if !retry_safe {
+                "output_or_unknown_event"
+            } else if preflight_events.len() >= CODEX_STREAM_PREFLIGHT_MAX_EVENTS {
+                "event_limit"
+            } else {
+                "byte_limit"
+            };
+            record_preflight(
+                &mut ctx,
+                "stream_committed",
+                None,
+                &observed_events,
+                preflight_bytes,
+                preflight_started,
+                Some(reason),
+            );
             break;
         }
     }

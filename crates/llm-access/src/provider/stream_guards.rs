@@ -270,6 +270,13 @@ impl CodexStreamRecordGuard {
         message: &str,
         body: &Bytes,
     ) {
+        super::codex_observability::event(
+            &mut self.usage_meta,
+            serde_json::json!({
+                "decision":"retry_stopped", "account":self.route.account_name,
+                "reason":"downstream_committed", "status":status.as_u16(),
+            }),
+        );
         self.status = status;
         self.state = StreamRecordState::InternalFailure;
         if body.is_empty() {

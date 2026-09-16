@@ -35,7 +35,7 @@ use crate::{
 };
 
 /// Final wire identity assigned after account/session admission.
-#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct CodexAccountSessionIdentity {
     /// Existing or newly admitted root session.
     pub session_id: String,

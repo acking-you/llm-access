@@ -47,6 +47,9 @@ interface CodexDraft {
   sessionWindow: string;
   subagentFallback: boolean;
   maxChildren: string;
+  fillSubagentsFirst: boolean;
+  rotationSeconds: string;
+  rotationGap: string;
   requestMax: string;
   requestRpm: string;
   requestMin: string;
@@ -106,6 +109,9 @@ function codexDraft(account: JsonObject): CodexDraft {
     sessionWindow: optionalNumberText(capacity.window_seconds) || "600",
     subagentFallback: capacity.subagent_fallback_enabled === undefined ? true : boolValue(capacity.subagent_fallback_enabled),
     maxChildren: optionalNumberText(capacity.max_children_per_root) || "8",
+    fillSubagentsFirst: capacity.fill_subagents_first === undefined ? true : boolValue(capacity.fill_subagents_first),
+    rotationSeconds: optionalNumberText(capacity.rotation_seconds) || "7200",
+    rotationGap: optionalNumberText(capacity.rotation_gap_seconds) || "300",
     requestMax: optionalNumberText(account.request_max_concurrency),
     requestRpm: optionalNumberText(account.request_rpm_limit),
     requestMin: optionalNumberText(account.request_min_start_interval_ms),
@@ -210,6 +216,9 @@ function codexMutationBody(codex: CodexDraft): JsonObject {
       window_seconds: parseInteger(codex.sessionWindow, "会话窗口", { min: 1, max: 86400 }),
       subagent_fallback_enabled: codex.subagentFallback,
       max_children_per_root: parseInteger(codex.maxChildren, "每根挂载上限", { min: 1, max: 10000 }),
+      fill_subagents_first: codex.fillSubagentsFirst,
+      rotation_seconds: parseInteger(codex.rotationSeconds, "根轮换年龄", { min: 1, max: 604800 }),
+      rotation_gap_seconds: parseInteger(codex.rotationGap, "根轮换间隔", { min: 1, max: 86400 }),
     },
     route_weight_tier: codex.routeTier,
     ...proxyPatch(codex.proxy),
@@ -762,11 +771,16 @@ export function AccountEditor(props: AccountEditorProps) {
             </div>
             <div className="console-section-head" id="codex-sessions"><div><h3>会话容量</h3><p>设置会话分组目标，位置满时自动扩根。</p></div></div>
             <div className="console-form-grid account-config">
-              <label className="console-form-field"><span>根会话软目标</span><input type="number" min="0" max="100000" required value={codex.maxRootSessions} onChange={(event) => setCodex({ ...codex, maxRootSessions: event.target.value })} /><small>默认目标为 5 个活跃根会话，0 关闭分组。目标不是请求准入上限。</small></label>
+              <label className="console-form-field"><span>根会话软目标</span><input type="number" min="0" max="100000" required value={codex.maxRootSessions} onChange={(event) => setCodex({ ...codex, maxRootSessions: event.target.value })} /><small>默认软目标为 5，用于根池收缩；0 关闭分组。子线程优先时不会预先建立 5 个根。</small></label>
               <label className="console-form-field"><span>滚动窗口（秒）</span><input type="number" min="1" max="86400" required value={codex.sessionWindow} onChange={(event) => setCodex({ ...codex, sessionWindow: event.target.value })} /><small>按最近上游请求时间计算。</small></label>
               <label className="console-form-field"><span>每个根的挂载上限</span><input type="number" min="1" max="10000" required value={codex.maxChildren} onChange={(event) => setCodex({ ...codex, maxChildren: event.target.value })} /><small>网关派生的活跃子线程数量。</small></label>
             </div>
-            <div className="console-toggle-grid"><label><input type="checkbox" checked={codex.subagentFallback} onChange={(event) => setCodex({ ...codex, subagentFallback: event.target.checked })} /><span><b>根池达到目标后分组（默认开启）</b><small>达到根会话目标后选择同 Key 的空闲宿主；只分配一层合成子线程，位置满时扩根。已有身份保持稳定。</small></span></label></div>
+            <div className="console-form-grid account-config">
+              <label className="console-form-field"><span>根轮换年龄（秒）</span><input type="number" min="1" max="604800" required value={codex.rotationSeconds} onChange={(event) => setCodex({ ...codex, rotationSeconds: event.target.value })} /><small>默认 7200 秒后可开始排空，另加最多 60 秒错峰；已有线程保持原身份。</small></label>
+              <label className="console-form-field"><span>根轮换间隔（秒）</span><input type="number" min="1" max="86400" required value={codex.rotationGap} onChange={(event) => setCodex({ ...codex, rotationGap: event.target.value })} /><small>默认 300 秒，另加错峰；同账号各 Key 串行排空。</small></label>
+            </div>
+            <div className="console-toggle-grid"><label><input type="checkbox" checked={codex.subagentFallback} onChange={(event) => setCodex({ ...codex, subagentFallback: event.target.checked })} /><span><b>允许一级子线程挂载</b><small>只挂到同 Key 的根，位置满时自动扩根。</small></span></label>
+              <label><input type="checkbox" checked={codex.fillSubagentsFirst} onChange={(event) => setCodex({ ...codex, fillSubagentsFirst: event.target.checked })} /><span><b>优先填充子线程（默认开启）</b><small>先利用已有根的空位；关闭后先建立目标数量的根。</small></span></label></div>
             <div className="console-section-head" id="codex-environment"><h3>默认 Codex 环境</h3><Pill tone={codex.environmentEnabled ? "success" : "neutral"}>{codex.environmentEnabled ? "启用" : "关闭"}</Pill></div>
             <InlineNotice tone="info">这里配置的是模型可见的虚拟环境。路径应保持中性，不要写账号名、邮箱或宿主机用户名；网关固定声明 external 权限，不会授予文件访问能力。</InlineNotice>
             <div className="console-form-grid account-config">

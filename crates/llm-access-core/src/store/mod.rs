@@ -11,6 +11,8 @@ mod anthropic_upstream;
 mod codex_account;
 mod codex_session_capacity;
 pub use codex_session_capacity::CodexSessionCapacityConfig;
+mod codex_session_snapshot;
+pub use codex_session_snapshot::CodexSessionSnapshot;
 mod codex_reset_credit;
 mod codex_status;
 mod config;

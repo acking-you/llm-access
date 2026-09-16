@@ -11,11 +11,16 @@ pub struct CodexSessionCapacityConfig {
     pub max_root_sessions: u64,
     /// Active root and child-family window, in seconds.
     pub window_seconds: u64,
-    /// Pack new standalone conversations into same-key roots after the root
-    /// target is reached. Enabled by default; only one synthetic level exists.
+    /// Pack new standalone conversations into same-key roots.
     pub subagent_fallback_enabled: bool,
     /// Maximum live gateway-created child bindings beneath each root.
     pub max_children_per_root: u64,
+    /// Prefer existing child positions even below the root target.
+    pub fill_subagents_first: bool,
+    /// Minimum root age before gradual draining, plus stable jitter.
+    pub rotation_seconds: u64,
+    /// Minimum interval between draining roots on the same account.
+    pub rotation_gap_seconds: u64,
 }
 
 impl Default for CodexSessionCapacityConfig {
@@ -25,6 +30,9 @@ impl Default for CodexSessionCapacityConfig {
             window_seconds: 600,
             subagent_fallback_enabled: true,
             max_children_per_root: 8,
+            fill_subagents_first: true,
+            rotation_seconds: 7200,
+            rotation_gap_seconds: 300,
         }
     }
 }
@@ -40,6 +48,13 @@ impl CodexSessionCapacityConfig {
         }
         if !(1..=10_000).contains(&self.max_children_per_root) {
             return Err("session_capacity.max_children_per_root must be between 1 and 10000".into());
+        }
+        if !(1..=604_800).contains(&self.rotation_seconds)
+            || !(1..=86_400).contains(&self.rotation_gap_seconds)
+        {
+            return Err("session_capacity rotation_seconds must be 1..604800 and \
+                        rotation_gap_seconds 1..86400"
+                .into());
         }
         Ok(())
     }
@@ -58,6 +73,9 @@ impl CodexSessionCapacityConfig {
             subagent_fallback_enabled: self.subagent_fallback_enabled
                 && other.subagent_fallback_enabled,
             max_children_per_root: self.max_children_per_root.min(other.max_children_per_root),
+            fill_subagents_first: self.fill_subagents_first && other.fill_subagents_first,
+            rotation_seconds: self.rotation_seconds.max(other.rotation_seconds),
+            rotation_gap_seconds: self.rotation_gap_seconds.max(other.rotation_gap_seconds),
         }
     }
 }

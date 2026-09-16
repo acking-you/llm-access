@@ -51,6 +51,11 @@ async fn review_state(
     state.set_admin_key_store(Arc::new(StaticReviewAdminKeyStore {
         key: test_review_admin_key().await,
     }));
+    state
+        .codex_session_capacity
+        .restore(store.as_ref())
+        .await
+        .expect("restore session fixture before seeding capacity");
     if exhaust_rpm {
         for route in routes {
             state

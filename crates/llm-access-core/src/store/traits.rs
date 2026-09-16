@@ -121,6 +121,17 @@ pub trait CodexResetCreditStore: Send + Sync {
 /// Control-plane queries used by request handlers.
 #[async_trait]
 pub trait ControlStore: Send + Sync {
+    /// Restore durable Codex identities before accepting mapped requests.
+    async fn load_codex_session_snapshots(
+        &self,
+    ) -> anyhow::Result<Vec<super::CodexSessionSnapshot>>;
+
+    /// Atomically replace the single API process's retained session snapshots.
+    async fn save_codex_session_snapshots(
+        &self,
+        snapshots: &[super::CodexSessionSnapshot],
+    ) -> anyhow::Result<()>;
+
     /// Authenticate a bearer secret by hashing it and loading the key state.
     async fn authenticate_bearer_secret(
         &self,
