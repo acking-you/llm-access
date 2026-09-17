@@ -101,9 +101,9 @@ pub(super) fn redacted_query(uri: &http::Uri) -> Value {
 }
 
 pub(super) async fn read_json_request(
-    request: Request<Body>,
+    mut request: Request<Body>,
 ) -> Result<PreparedJsonRequest, Box<Response>> {
-    if let Some(prepared) = request.extensions().get::<PreparedJsonRequest>().cloned() {
+    if let Some(prepared) = request.extensions_mut().remove::<PreparedJsonRequest>() {
         return Ok(prepared);
     }
     let bytes = axum::body::to_bytes(request.into_body(), 64 * 1024 * 1024)

@@ -85,6 +85,9 @@ impl AntigravityProvider {
         candidates.truncate(if allow_failover { max_swaps as usize + 1 } else { 1 });
         let mut last = None;
         let mut selected_any = false;
+        let request_type = if search::has_grounding(&request) { "web_search" } else { "agent" };
+        let mut envelope = json!({"model":model,"userAgent":"antigravity","requestType":request_type,"enabledCreditTypes":["GOOGLE_ONE_AI"]});
+        envelope["request"] = request;
         for candidate in candidates {
             let selection = if !selected_any {
                 managed.select_initial(candidate)
@@ -133,8 +136,11 @@ impl AntigravityProvider {
                 .await
                 .ok()
                 .flatten();
-            let request_type = if search::has_grounding(&request) { "web_search" } else { "agent" };
-            let mut envelope = json!({"requestId":format!("agent/{}/{}",now_ms(),uuid::Uuid::new_v4()),"request":request,"model":model,"userAgent":"antigravity","requestType":request_type,"enabledCreditTypes":["GOOGLE_ONE_AI"]});
+            envelope["requestId"] = json!(format!("agent/{}/{}", now_ms(), uuid::Uuid::new_v4()));
+            envelope
+                .as_object_mut()
+                .expect("request envelope")
+                .remove("project");
             if let Some(project) = project.as_deref() {
                 envelope["project"] = json!(project);
             }
@@ -215,8 +221,15 @@ impl AntigravityProvider {
                                 credential = refreshed;
                                 continue;
                             }
+                            // The extra attempt is exclusively for removing
+                            // the quota-project header or refreshing OAuth.
+                            // Repeating every rejection here doubled each hop.
+                            break;
                         },
-                        Err(e) => last = Some((StatusCode::BAD_GATEWAY, e.to_string())),
+                        Err(e) => {
+                            last = Some((StatusCode::BAD_GATEWAY, e.to_string()));
+                            break;
+                        },
                     }
                 }
             }
@@ -275,12 +288,14 @@ impl Provider for AntigravityProvider {
         if search::has_bridge(&request) {
             return search::handle(request, model, body, ctx).await;
         }
-        let upstream = match self.send(request, &model, body.stream, &ctx).await {
+        let stream = body.stream;
+        drop(body);
+        let upstream = match self.send(request, &model, stream, &ctx).await {
             Ok(r) => r,
             Err((s, m)) => return json_error(s, "upstream_error", m),
         };
         let mut usage = crate::usage::UsageTracker::new(ctx.monitor.clone(), ctx.req_id.clone());
-        if body.stream {
+        if stream {
             return stream_response(upstream, &model, usage);
         }
         let bytes = match upstream.bytes().await {
@@ -652,6 +667,11 @@ fn mapped_parts(
                 if let Some(metadata)=block["id"].as_str().and_then(|id|signatures.get(id)) {
                     if !metadata["signature"].is_null() { part["thoughtSignature"]=metadata["signature"].clone(); }
                     if !metadata["upstream_id"].is_null() { part["functionCall"]["id"]=metadata["upstream_id"].clone(); }
+                } else {
+                    // Imported calls can be merged into one model content by
+                    // Responses conversion without preserving native step boundaries.
+                    // Mark each imported call, not just the first merged call.
+                    part["thoughtSignature"] = json!(IMPORTED_HISTORY_SIGNATURE);
                 }
                 Some(part)
             },
@@ -1009,6 +1029,32 @@ mod tests {
                 contents[call_index + 1]["parts"][0]["functionResponse"]["response"]["content"],
                 result
             );
+        }
+    }
+
+    #[test]
+    fn every_imported_call_gets_a_signature_after_assistant_messages_merge() {
+        let request = llm_access_managed_protocol::openai::responses_to_messages(&json!({
+            "input": [
+                {"role":"user","content":"Read both files."},
+                {"type":"function_call","call_id":"foreign-1","name":"read","arguments":"{\"path\":\"a\"}"},
+                {"role":"assistant","content":"Also read the second file."},
+                {"type":"function_call","call_id":"foreign-2","name":"read","arguments":"{\"path\":\"b\"}"},
+                {"type":"function_call_output","call_id":"foreign-1","output":"first"},
+                {"type":"function_call_output","call_id":"foreign-2","output":"second"}
+            ]
+        })).unwrap();
+        let replay = messages_to_gemini(&request);
+        let calls: Vec<_> = replay["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|content| content["parts"].as_array().unwrap())
+            .filter(|part| part.get("functionCall").is_some())
+            .collect();
+        assert_eq!(calls.len(), 2);
+        for call in calls {
+            assert_eq!(call["thoughtSignature"], IMPORTED_HISTORY_SIGNATURE);
         }
     }
 

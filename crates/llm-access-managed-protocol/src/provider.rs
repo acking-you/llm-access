@@ -61,6 +61,7 @@ pub trait Provider: Send + Sync {
             &mut messages,
             body.get("tool_choice"),
         );
+        drop(body);
         let mut response = self.handle_messages(messages, ctx).await;
         response.extensions_mut().insert(self.error_policy());
         crate::server::responses::wrap_anthropic_as_responses_with_functions(
@@ -160,11 +161,11 @@ pub struct ManagedRequestMetadata {
     /// protocol adapters only honor the resulting request-local decision.
     pub full_request_logging_enabled: bool,
     /// Exact validated client JSON body when full request logging is enabled.
-    pub client_request_body_json: Option<String>,
+    pub client_request_body_json: Option<llm_access_core::usage::UsageBody>,
     /// Canonical full request body shown by the usage inspector.
-    pub full_request_json: Option<String>,
+    pub full_request_json: Option<llm_access_core::usage::UsageBody>,
     /// Exact upstream JSON body when the selected transport uses JSON.
-    pub upstream_request_body_json: Option<String>,
+    pub upstream_request_body_json: Option<llm_access_core::usage::UsageBody>,
     /// Safe metadata for the final upstream request.
     pub upstream_request: UsageUpstreamRequest,
     /// Latest user content retained for the compact usage list.

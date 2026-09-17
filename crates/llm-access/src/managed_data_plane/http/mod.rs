@@ -364,8 +364,7 @@ async fn prepare_request(
         .insert("request_json_parse".to_string(), json_parse_ms);
     context.request_metadata.last_message_content = last_user_message_content(&value);
     if context.request_metadata.full_request_logging_enabled {
-        let body_json = String::from_utf8(bytes.to_vec())
-            .map_err(|_| ManagedGatewayError::invalid_request("request body is not UTF-8 JSON"))?;
+        let body_json = llm_access_core::usage::UsageBody::from_bytes(bytes.clone());
         context.request_metadata.client_request_body_json = Some(body_json.clone());
         context.request_metadata.full_request_json = Some(body_json);
     }

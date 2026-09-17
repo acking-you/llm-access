@@ -16,7 +16,7 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use llm_access_support::sse::{SseDecoder, SseEvent};
 use parking_lot::Mutex;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -91,15 +91,15 @@ impl ProviderRequest {
         results.iter().all(|id| calls.contains(id))
     }
 
-    async fn call(&self, provider: &dyn Provider, model: &str, ctx: RequestContext) -> Response {
+    async fn call(self, provider: &dyn Provider, model: &str, ctx: RequestContext) -> Response {
         match self {
-            Self::Messages(body) => provider.handle_messages(body.clone(), ctx).await,
+            Self::Messages(body) => provider.handle_messages(body, ctx).await,
             Self::Responses {
                 body,
                 headers,
             } => {
                 provider
-                    .handle_responses(body.clone(), model.to_string(), ctx, headers.clone())
+                    .handle_responses(body, model.to_string(), ctx, headers)
                     .await
             },
         }
@@ -194,6 +194,7 @@ impl Dispatch {
             };
         }
         self.request
+            .clone()
             .call(provider.as_ref(), &self.model, self.context.clone())
             .await
     }
@@ -449,11 +450,7 @@ pub fn classify_sse_prelude(
         },
         _ => kind.starts_with("response.reasoning"),
     };
-    if prelude {
-        SsePreludeDecision::Prelude
-    } else {
-        SsePreludeDecision::Commit
-    }
+    if prelude { SsePreludeDecision::Prelude } else { SsePreludeDecision::Commit }
 }
 
 async fn pump(

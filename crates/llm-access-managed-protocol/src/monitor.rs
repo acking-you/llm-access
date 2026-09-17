@@ -515,7 +515,7 @@ impl MonitorHandle {
                 && let Some(body) = body
                 && let Ok(body) = std::str::from_utf8(body)
             {
-                request.request_metadata.upstream_request_body_json = Some(body.to_string());
+                request.request_metadata.upstream_request_body_json = Some(body.into());
             }
         });
     }

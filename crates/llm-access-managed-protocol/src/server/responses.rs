@@ -73,6 +73,7 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
     }
     let converted = crate::openai::responses_to_messages(&value);
     let resolved_session = resolve_responses_session_id(&headers, &value, converted.as_ref().ok());
+    drop(converted);
     // Read effort independently of tool lowering: namespace/custom requests
     // cannot be converted until ResponsesCompatibility has prepared them.
     let effort = value
@@ -151,7 +152,7 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         }
     }
     provider_selected(state.monitor.as_ref(), &req_id, provider.name(), &normalized_model, None);
-    let mut normalized = value.clone();
+    let mut normalized = value;
     // Only the authenticated internal moderation hop opts into lossy context
     // conversion. A caller-supplied header alone must never enable it.
     let opaque_policy = if managed_context

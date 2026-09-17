@@ -573,24 +573,25 @@ pub(super) async fn handle(
     body: MessagesRequest,
     ctx: RequestContext,
 ) -> Response {
+    let settings = Settings {
+        model: model.clone(),
+        max_uses: limit(&body),
+        stream: body.stream,
+    };
+    drop(body);
     let mut usage = UsageTracker::new(ctx.monitor.clone(), ctx.req_id.clone());
     let transport = Live {
         model: model.clone(),
         ctx,
     };
     // Resolve the first upstream status before committing HTTP/SSE headers.
-    let first = match transport.open(request.clone(), true, body.stream).await {
+    let first = match transport.open(request.clone(), true, settings.stream).await {
         Ok(value) => value,
         Err((status, message)) => {
             return usage.attach(json_error(status, "upstream_error", message));
         },
     };
-    let settings = Settings {
-        model: model.clone(),
-        max_uses: limit(&body),
-        stream: body.stream,
-    };
-    if !body.stream {
+    if !settings.stream {
         let response = match run(&transport, request, first, &settings, &mut usage, None).await {
             Ok(value) => Json(value).into_response(),
             Err((status, message)) => json_error(status, "upstream_error", message),

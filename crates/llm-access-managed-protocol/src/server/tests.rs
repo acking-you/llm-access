@@ -96,6 +96,30 @@ fn body_from(value: serde_json::Value) -> MessagesRequest {
     serde_json::from_value(value).unwrap()
 }
 
+#[tokio::test]
+async fn prepared_request_and_diagnostic_clones_share_large_payloads() {
+    use crate::provider::{ManagedRequestMetadata, PreparedJsonRequest};
+    let value = json!({"input":"x".repeat(1024 * 1024)});
+    let input_ptr = value["input"].as_str().unwrap().as_ptr();
+    let bytes = Bytes::from(serde_json::to_vec(&value).unwrap());
+    let body = llm_access_core::usage::UsageBody::from_bytes(bytes.clone());
+    let metadata = ManagedRequestMetadata {
+        client_request_body_json: Some(body.clone()),
+        full_request_json: Some(body),
+        ..Default::default()
+    };
+    let cloned = metadata.clone();
+    assert_eq!(cloned.client_request_body_json.as_ref().unwrap().as_ptr(), bytes.as_ptr());
+    assert_eq!(cloned.full_request_json.as_ref().unwrap().as_ptr(), bytes.as_ptr());
+    let mut request = axum::http::Request::new(Body::empty());
+    request.extensions_mut().insert(PreparedJsonRequest {
+        bytes,
+        value,
+    });
+    let prepared = super::http::read_json_request(request).await.unwrap();
+    assert_eq!(prepared.value["input"].as_str().unwrap().as_ptr(), input_ptr);
+}
+
 fn fallback_body(user_id: &str, cwd: &str, first_user: &str) -> MessagesRequest {
     body_from(json!({
         "model": "cursor",
