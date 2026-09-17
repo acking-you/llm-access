@@ -8,17 +8,19 @@ use std::{
 
 use anyhow::Context;
 use axum::{
-    http::{header, StatusCode},
-    response::{IntoResponse, Response},
     Json,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use llm_access_core::{rpm_limiter::RpmLimiter, store::AdminConfigStore};
 use llm_access_store::request_cache::RequestCacheConfig;
 use redis::aio::ConnectionManager;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 const DEADLINE: Duration = Duration::from_secs(2);
+const MAX_ATTEMPTS: usize = 3;
+const RETRY_DELAY: Duration = Duration::from_millis(100);
 // Redis TIME is shared by all callers; accepted starts survive process
 // restarts. Rejections do not grow the set. When a live limit is lowered, wait
 // for enough old starts to expire, not merely the first one.
@@ -27,6 +29,8 @@ local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 local limit = tonumber(ARGV[1])
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 60000)
+-- A timed-out reply may have already consumed this request's slot.
+if redis.call('ZSCORE', KEYS[1], ARGV[2]) then return {1, 0} end
 local count = redis.call('ZCARD', KEYS[1])
 if count >= limit then
     local oldest = redis.call('ZRANGE', KEYS[1], count - limit, count - limit, 'WITHSCORES')
@@ -145,24 +149,48 @@ impl GlobalRequestLimiter {
     /// authentication, routing or usage capture. Rejected requests have no
     /// usage body to retain.
     pub async fn admit(&self) -> Result<(), AdmissionRejection> {
-        let _check = self
-            .checks
-            .try_acquire()
-            .map_err(|_| AdmissionRejection::unavailable())?;
-        match tokio::time::timeout(DEADLINE, self.admit_inner()).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) | Err(_) => Err(AdmissionRejection::unavailable()),
+        // A busy lookup pool is backpressure, not proof of backend failure.
+        // Wait briefly without polling/allocating the request body.
+        let _check = match tokio::time::timeout(DEADLINE, self.checks.acquire()).await {
+            Ok(Ok(check)) => check,
+            _ => {
+                tracing::warn!(stage = "queue", "global admission queue timed out");
+                return Err(AdmissionRejection::unavailable());
+            },
+        };
+        let request_id = uuid::Uuid::new_v4().to_string();
+        for attempt in 1..=MAX_ATTEMPTS {
+            match tokio::time::timeout(DEADLINE, self.admit_inner(&request_id)).await {
+                Ok(Ok(result)) => {
+                    if attempt > 1 {
+                        tracing::info!(attempt, %request_id, admitted = result.is_ok(), "global admission recovered");
+                    }
+                    return result;
+                },
+                Ok(Err(error)) => {
+                    tracing::warn!(attempt, %request_id, %error, "global admission lookup failed")
+                },
+                Err(_) => tracing::warn!(attempt, %request_id, "global admission lookup timed out"),
+            }
+            if attempt < MAX_ATTEMPTS {
+                tokio::time::sleep(RETRY_DELAY * attempt as u32).await;
+            }
         }
+        Err(AdmissionRejection::unavailable())
     }
 
-    async fn admit_inner(&self) -> anyhow::Result<Result<(), AdmissionRejection>> {
+    async fn admit_inner(
+        &self,
+        request_id: &str,
+    ) -> anyhow::Result<Result<(), AdmissionRejection>> {
         // Runtime config is a small shared Valkey cache lookup, not an inventory
         // scan. Saving settings writes through to that cache, so both services
         // see the new budget on their next admission without a process restart.
         let limit = self
             .config
             .get_admin_runtime_config()
-            .await?
+            .await
+            .context("read global admission runtime configuration")?
             .global_request_rpm_limit;
         anyhow::ensure!((1..=1_000_000).contains(&limit), "invalid global RPM limit");
         match &self.backend {
@@ -184,9 +212,10 @@ impl GlobalRequestLimiter {
                 let (admitted, wait): (u8, u64) = redis::Script::new(ADMIT)
                     .key(key)
                     .arg(limit)
-                    .arg(uuid::Uuid::new_v4().to_string())
+                    .arg(request_id)
                     .invoke_async(&mut connection.clone())
-                    .await?;
+                    .await
+                    .context("reserve shared global admission slot")?;
                 Ok(if admitted == 1 { Ok(()) } else { Err(AdmissionRejection::full(wait)) })
             },
         }

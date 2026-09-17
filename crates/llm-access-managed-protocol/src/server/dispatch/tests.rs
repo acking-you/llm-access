@@ -1,8 +1,8 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Mutex,
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -21,7 +21,7 @@ use crate::{
         ClaudeCodeAgentHeaders, ManagedAccountPool, ManagedAccountPoolError, ManagedCredential,
         ManagedRequestContext, ManagedRequestLease, ManagedRequestMetadata, ManagedRouteMetadata,
     },
-    server::telemetry::{monitor_response_body, RequestMonitorGuard},
+    server::telemetry::{RequestMonitorGuard, monitor_response_body},
 };
 
 struct Lease(Arc<AtomicUsize>);
@@ -371,10 +371,12 @@ async fn http_rejections_switch_both_directions_and_preserve_payload_trace_and_l
             assert_eq!(calls[0].body, calls[1].body);
             assert_eq!(calls[0].provider, first);
             assert_eq!(calls[1].provider, second);
-            assert!(calls
-                .iter()
-                .all(|call| call.session.as_deref() == Some("same-session")
-                    && call.review.as_deref() == Some("review-id")));
+            assert!(
+                calls
+                    .iter()
+                    .all(|call| call.session.as_deref() == Some("same-session")
+                        && call.review.as_deref() == Some("review-id"))
+            );
         }
     }
 }
@@ -585,12 +587,14 @@ async fn two_failed_transports_stop_and_return_last_http_error() {
     );
     let response = dispatch(first, Some(second), "grok-4.6".into(), ctx, request(false)).await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert!(String::from_utf8_lossy(
-        &axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap()
-    )
-    .contains("second rejection"));
+    assert!(
+        String::from_utf8_lossy(
+            &axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap()
+        )
+        .contains("second rejection")
+    );
     assert_eq!(calls.lock().unwrap().len(), 2);
     assert_eq!(leases.load(Ordering::SeqCst), 0);
 }
@@ -661,11 +665,13 @@ fn opaque_or_server_only_continuations_are_not_silently_replayed() {
         json!({"input":[{"type":"reasoning","encrypted_content":"opaque"}]}),
         json!({"input":[{"type":"function_call_output","call_id":"missing","output":"ok"}]}),
     ] {
-        assert!(!ProviderRequest::Responses {
-            body,
-            headers: HeaderMap::new()
-        }
-        .portable());
+        assert!(
+            !ProviderRequest::Responses {
+                body,
+                headers: HeaderMap::new()
+            }
+            .portable()
+        );
     }
     assert!(ProviderRequest::Responses {
         body:json!({"input":[{"type":"function_call","call_id":"call","name":"Read","arguments":"{}"},{"type":"function_call_output","call_id":"call","output":"ok"}]}),
@@ -783,10 +789,12 @@ async fn real_http_endpoints_switch_both_directions_and_restore_namespaced_custo
                 assert_eq!(records.len(), 2);
                 assert_eq!(records[0].body, records[1].body);
                 assert_eq!(records[0].session, records[1].session);
-                assert!(!records[1]
-                    .body
-                    .to_string()
-                    .contains("opaque-moderation-history"));
+                assert!(
+                    !records[1]
+                        .body
+                        .to_string()
+                        .contains("opaque-moderation-history")
+                );
             }
             server.abort();
             let _ = server.await;
@@ -816,9 +824,11 @@ async fn raw_body_failure_never_switches_and_downstream_drop_releases_permit() {
     let response = dispatch(primary, Some(fallback), "grok-4.6".into(), ctx, request(true)).await;
     let response =
         monitor_response_body(response, RequestMonitorGuard::new(Some(monitor), "request".into()));
-    assert!(axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .is_err());
+    assert!(
+        axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .is_err()
+    );
     assert_eq!(completions.try_recv().unwrap().status, RequestStatus::Failed);
     assert_eq!(calls.lock().unwrap().len(), 1);
     assert_eq!(leases.load(Ordering::SeqCst), 0);
@@ -1165,4 +1175,41 @@ async fn ordinary_requests_keep_their_original_account_budget() {
     .await;
     assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(calls.lock().expect("calls").len(), 1);
+}
+
+#[tokio::test]
+async fn independent_chain_retries_all_accounts_after_buffered_text() {
+    for responses in [false, true] {
+        let (mut managed, leases) = exhaustion_context();
+        managed
+            .request_metadata
+            .moderation_fallback
+            .as_mut()
+            .expect("trace")
+            .trigger = "key_route".into();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(ExhaustionProvider {
+            name: "cursor",
+            upstream: ManagedAccountProvider::Cursor,
+            calls: calls.clone(),
+            replies: Mutex::new((0..4).map(|_| prelude_rejection(responses, true)).collect()),
+        });
+        let (monitor, _) = MonitorHandle::with_completion_channel();
+        let reply = dispatch(
+            provider,
+            None,
+            "grok-4.6".into(),
+            context(managed, "cursor", monitor),
+            request(responses),
+        )
+        .await;
+        let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(calls.lock().expect("calls").len(), 4);
+        assert!(!body.contains("committed"), "failed text must be discarded: {body}");
+        assert!(body.contains("account quota exhausted"));
+        assert_eq!(leases.load(Ordering::SeqCst), 0);
+    }
 }

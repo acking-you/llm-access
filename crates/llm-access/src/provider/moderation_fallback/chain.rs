@@ -3,7 +3,7 @@
 
 use llm_access_managed_protocol::{
     error_policy::ErrorPolicy,
-    server::{classify_sse_prelude, SsePreludeDecision},
+    server::{SsePreludeDecision, classify_sse_attempt},
 };
 
 use super::*;
@@ -64,6 +64,8 @@ impl Chain {
                     "attempt": self.next_index,
                     "target_count": self.targets.len(),
                     "previous_attempts": self.failures,
+                    "buffer_text_until_tool_or_terminal": input.key.codex_fallback.enabled,
+                    "speculative_buffer_limit_bytes": MAX_PRELUDE_BYTES,
                 }
             })
             .to_string(),
@@ -184,7 +186,7 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
                 } else {
                     match decoder.push(&chunk) {
                         Ok(events) => for event in events {
-                            match classify_sse_prelude(&event, ErrorPolicy::default()) {
+                            match classify_sse_attempt(&event, ErrorPolicy::default(), chain.input.key.codex_fallback.enabled) {
                                 SsePreludeDecision::Prelude => {},
                                 SsePreludeDecision::Commit => { committed = true; break; },
                                 SsePreludeDecision::Failure(status, message) => {
@@ -245,10 +247,10 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
 mod tests {
     use std::sync::Mutex;
 
-    use axum::{extract::State, routing::post, Router};
+    use axum::{Router, extract::State, routing::post};
 
     use super::{
-        super::tests::{test_key, RecordingStore},
+        super::tests::{RecordingStore, test_key},
         *,
     };
 
@@ -262,6 +264,9 @@ mod tests {
         Success,
         EarlyError,
         LateError,
+        LateKvError,
+        ToolError,
+        LargeTextError,
         EmptyStream,
         DelayedSuccess,
     }
@@ -337,7 +342,14 @@ mod tests {
                 json!({"type":"message_start","message":{"id":format!("attempt-{index}"),"content":[],"usage":{"input_tokens":11}}}),
             )
         };
-        if matches!(reply, Reply::Success | Reply::LateError) {
+        if matches!(
+            reply,
+            Reply::Success
+                | Reply::LateError
+                | Reply::LateKvError
+                | Reply::ToolError
+                | Reply::LargeTextError
+        ) {
             frames += &if state.responses {
                 event(
                     "response.output_text.delta",
@@ -350,17 +362,57 @@ mod tests {
                 )
             };
         }
-        if matches!(reply, Reply::EarlyError | Reply::LateError) {
+        if matches!(reply, Reply::ToolError) {
             frames += &if state.responses {
                 event(
-                    "response.failed",
-                    json!({"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"stream quota exhausted"},"usage":{"input_tokens":11,"output_tokens":2}}}),
+                    "response.output_item.added",
+                    json!({"type":"response.output_item.added","item":{"type":"function_call","call_id":"call-1","name":"tool","arguments":"{}"}}),
                 )
             } else {
                 event(
-                    "error",
-                    json!({"type":"error","error":{"type":"rate_limit_error","message":"stream quota exhausted"}}),
+                    "content_block_start",
+                    json!({"type":"content_block_start","content_block":{"type":"tool_use","id":"call-1","name":"tool","input":{}}}),
                 )
+            };
+        }
+        if matches!(reply, Reply::LargeTextError) {
+            frames += &if state.responses {
+                event(
+                    "response.output_text.delta",
+                    json!({"type":"response.output_text.delta","delta":"x".repeat(MAX_PRELUDE_BYTES)}),
+                )
+            } else {
+                event(
+                    "content_block_delta",
+                    json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"x".repeat(MAX_PRELUDE_BYTES)}}),
+                )
+            };
+        }
+        if matches!(
+            reply,
+            Reply::EarlyError
+                | Reply::LateError
+                | Reply::LateKvError
+                | Reply::ToolError
+                | Reply::LargeTextError
+        ) {
+            let (code, kind, message) = if matches!(reply, Reply::LateKvError) {
+                (
+                    "invalid_request",
+                    "invalid_request_error",
+                    "Cursor error 413: Cursor KV blob store limit exceeded (blob=5868010 bytes, \
+                     blobs=244, total=67784784 bytes)",
+                )
+            } else {
+                ("rate_limit_exceeded", "rate_limit_error", "stream quota exhausted")
+            };
+            frames += &if state.responses {
+                event(
+                    "response.failed",
+                    json!({"type":"response.failed","response":{"error":{"code":code,"message":message},"usage":{"input_tokens":11,"output_tokens":2}}}),
+                )
+            } else {
+                event("error", json!({"type":"error","error":{"type":kind,"message":message}}))
             };
         } else if matches!(reply, Reply::Success) {
             frames += &if state.responses {
@@ -392,6 +444,16 @@ mod tests {
         responses: bool,
         streaming: bool,
         consume: bool,
+    ) -> (StatusCode, HeaderMap, String, Vec<Value>, Vec<UsageEvent>) {
+        exercise_route(replies, responses, streaming, consume, false).await
+    }
+
+    async fn exercise_route(
+        replies: Vec<Reply>,
+        responses: bool,
+        streaming: bool,
+        consume: bool,
+        key_route: bool,
     ) -> (StatusCode, HeaderMap, String, Vec<Value>, Vec<UsageEvent>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -437,8 +499,10 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
+        let mut key = test_key();
+        key.codex_fallback.enabled = key_route;
         let response = dispatch(ModerationFallbackInput {
-            key: test_key(),
+            key,
             provider_type: if responses { ProviderType::Codex } else { ProviderType::Kiro },
             endpoint: endpoint.into(),
             query: None,
@@ -552,10 +616,12 @@ mod tests {
                 );
                 assert_eq!(success.input_uncached_tokens, 11);
                 assert_eq!(success.output_tokens, 5);
-                assert!(events
-                    .iter()
-                    .filter(|e| e.status_code != 200)
-                    .all(|e| e.billable_tokens == 0));
+                assert!(
+                    events
+                        .iter()
+                        .filter(|e| e.status_code != 200)
+                        .all(|e| e.billable_tokens == 0)
+                );
                 let diag: Value = serde_json::from_str(
                     success
                         .routing_diagnostics_json
@@ -637,11 +703,13 @@ mod tests {
                 .expect("valid fallback chain fixture");
             assert_eq!(failed.status_code, 502);
             assert_eq!(failed.stream.downstream_disconnect, Some(false));
-            assert!(failed
-                .response_body
-                .as_deref()
-                .expect("valid fallback chain fixture")
-                .contains("quota exhausted"));
+            assert!(
+                failed
+                    .response_body
+                    .as_deref()
+                    .expect("valid fallback chain fixture")
+                    .contains("quota exhausted")
+            );
             assert_eq!(failed.input_uncached_tokens, 11);
         }
     }
@@ -657,6 +725,53 @@ mod tests {
             assert!(body.contains("final answer"));
             assert!(body.contains("quota exhausted"));
             assert_eq!(events[0].status_code, 502);
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_chain_discards_failed_text_but_never_replays_tools_or_unbounded_output() {
+        for responses in [false, true] {
+            let (_, _, body, seen, events) = exercise_route(
+                vec![Reply::LateKvError, Reply::LateError, Reply::Success],
+                responses,
+                true,
+                true,
+                true,
+            )
+            .await;
+            assert_eq!(seen.len(), 3);
+            assert_eq!(events.len(), 3);
+            assert!(!body.contains("attempt-0") && !body.contains("attempt-1"), "{body}");
+            assert!(!body.contains("quota exhausted") && !body.contains("KV blob store"), "{body}");
+            assert_eq!(body.matches("final answer").count(), 1);
+            let success = events
+                .iter()
+                .find(|event| event.status_code == 200)
+                .expect("success usage");
+            let diagnostics: Value = serde_json::from_str(
+                success
+                    .routing_diagnostics_json
+                    .as_ref()
+                    .expect("diagnostics"),
+            )
+            .expect("JSON");
+            assert_eq!(diagnostics["moderation_fallback_chain"]["attempt"], 3);
+            assert_eq!(
+                diagnostics["moderation_fallback_chain"]["buffer_text_until_tool_or_terminal"],
+                true
+            );
+            for first in [Reply::ToolError, Reply::LargeTextError] {
+                let (_, _, body, seen, _) = exercise_route(
+                    vec![first, Reply::Success, Reply::Success],
+                    responses,
+                    true,
+                    true,
+                    true,
+                )
+                .await;
+                assert_eq!(seen.len(), 1, "committed output must never be replayed");
+                assert!(body.contains("quota exhausted"));
+            }
         }
     }
 

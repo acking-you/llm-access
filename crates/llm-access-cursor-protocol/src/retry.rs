@@ -187,6 +187,15 @@ pub fn classify_proxy_error_status(status: u16, message: &str) -> u16 {
     if is_ambiguous_live_accept(message) {
         return 409;
     }
+    // This is the conversation's KV resource quota, not an invalid client
+    // payload. After the bounded fresh-conversation recovery, another account
+    // or model can serve it. Ambiguous accepted operations remain fenced above.
+    if message
+        .to_ascii_lowercase()
+        .contains("cursor kv blob store limit exceeded")
+    {
+        return 503;
+    }
     if is_local_admission_backpressure(message) {
         return 503;
     }
@@ -517,8 +526,27 @@ mod tests {
                 None,
                 "Request too large (413): Cursor KV blob store limit exceeded"
             ),
-            "invalid_request",
-            "pre-output 413s must not be emitted as Responses server_error"
+            "server_error",
+            "KV exhaustion must remain eligible for account/model failover"
+        );
+    }
+
+    #[test]
+    fn kv_resource_failover_preserves_payload_errors_and_accepted_tools() {
+        let message = "Cursor error 413: Cursor KV blob store limit exceeded (blob=5868010 bytes, \
+                       blobs=244, total=67784784 bytes)";
+        assert_eq!(classify_proxy_error_status(413, message), 503);
+        assert_eq!(classify_proxy_error_status(400, message), 503, "SSE invalid_request wrapper");
+        assert_eq!(
+            classify_proxy_error_status(413, "Cursor error 413: request body too large"),
+            413
+        );
+        assert_eq!(
+            classify_proxy_error_status(
+                413,
+                &format!("{message}; acceptance is ambiguous after an accepted tool-result resume")
+            ),
+            409
         );
     }
 

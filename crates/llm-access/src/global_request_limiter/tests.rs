@@ -1,6 +1,6 @@
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     RwLock,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use async_trait::async_trait;
@@ -12,11 +12,25 @@ use super::*;
 struct Config {
     value: RwLock<AdminRuntimeConfig>,
     unavailable: AtomicBool,
+    transient_failures: AtomicUsize,
+    slow_once: AtomicBool,
+    calls: AtomicUsize,
 }
 
 #[async_trait]
 impl AdminConfigStore for Config {
     async fn get_admin_runtime_config(&self) -> anyhow::Result<AdminRuntimeConfig> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if self.slow_once.swap(false, Ordering::Relaxed) {
+            tokio::time::sleep(DEADLINE + Duration::from_millis(100)).await;
+        }
+        if self
+            .transient_failures
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1))
+            .is_ok()
+        {
+            anyhow::bail!("transient config failure");
+        }
         anyhow::ensure!(!self.unavailable.load(Ordering::Relaxed), "test config unavailable");
         Ok(self.value.read().expect("read config").clone())
     }
@@ -244,4 +258,90 @@ async fn shared_backend_error_never_falls_back_to_a_local_budget() {
         .expect_err("backend failure must reject");
     assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(error.code, "global_request_limiter_unavailable");
+}
+
+#[tokio::test]
+async fn transient_lookup_failure_retries_without_consuming_extra_capacity() {
+    let config = Arc::new(Config::default());
+    config
+        .value
+        .write()
+        .expect("config")
+        .global_request_rpm_limit = 1;
+    config.transient_failures.store(2, Ordering::Relaxed);
+    let limiter = GlobalRequestLimiter::local(config.clone());
+    limiter.admit().await.expect("third lookup recovers");
+    assert_eq!(config.calls.load(Ordering::Relaxed), 3);
+    assert_eq!(limiter.admit().await.expect_err("one start").status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(config.calls.load(Ordering::Relaxed), 4, "RPM rejection is not retried");
+}
+
+#[tokio::test]
+async fn busy_admission_checks_wait_for_a_slot() {
+    let limiter = GlobalRequestLimiter::local(Arc::new(Config::default()));
+    let held = limiter
+        .checks
+        .acquire_many(64)
+        .await
+        .expect("occupy lookups");
+    let pending = {
+        let limiter = limiter.clone();
+        tokio::spawn(async move { limiter.admit().await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!pending.is_finished(), "a busy semaphore should wait, not return 503");
+    drop(held);
+    pending
+        .await
+        .expect("admission task")
+        .expect("released slot");
+}
+
+#[tokio::test]
+async fn shared_retry_is_idempotent_even_when_the_last_slot_was_already_reserved() {
+    let Some((config, limiter, _)) = shared_pair().await else { return };
+    config
+        .value
+        .write()
+        .expect("config")
+        .global_request_rpm_limit = 1;
+    let request_id = uuid::Uuid::new_v4().to_string();
+    limiter
+        .admit_inner(&request_id)
+        .await
+        .expect("lookup")
+        .expect("first attempt");
+    limiter
+        .admit_inner(&request_id)
+        .await
+        .expect("lookup")
+        .expect("lost reply retry");
+    let error = limiter
+        .admit_inner("another-request")
+        .await
+        .expect("lookup")
+        .expect_err("capacity full");
+    assert_eq!(error.status, StatusCode::TOO_MANY_REQUESTS);
+    let Backend::Shared {
+        connection,
+        key,
+    } = &limiter.backend
+    else {
+        panic!("shared")
+    };
+    let count: usize = redis::cmd("ZCARD")
+        .arg(key)
+        .query_async(&mut connection.clone())
+        .await
+        .expect("count");
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn timed_out_lookup_recovers_on_the_next_attempt() {
+    let config = Arc::new(Config::default());
+    config.slow_once.store(true, Ordering::Relaxed);
+    let limiter = GlobalRequestLimiter::local(config.clone());
+    limiter.admit().await.expect("retry after lookup timeout");
+    assert_eq!(config.calls.load(Ordering::Relaxed), 2);
 }

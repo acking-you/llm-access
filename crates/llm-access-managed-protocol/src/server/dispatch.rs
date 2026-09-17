@@ -358,6 +358,16 @@ pub fn classify_sse_prelude(
     event: &SseEvent,
     policy: crate::error_policy::ErrorPolicy,
 ) -> SsePreludeDecision {
+    classify_sse_attempt(event, policy, false)
+}
+
+/// Buffer text for an independent model chain until a terminal event or a
+/// tool call commits the attempt. Callers must bound the speculative bytes.
+pub fn classify_sse_attempt(
+    event: &SseEvent,
+    policy: crate::error_policy::ErrorPolicy,
+    buffer_text: bool,
+) -> SsePreludeDecision {
     if event.data.trim().is_empty() {
         return SsePreludeDecision::Prelude;
     }
@@ -404,9 +414,10 @@ pub fn classify_sse_prelude(
             let delta = &choice["delta"];
             delta.is_object()
                 && choice.get("finish_reason").is_none_or(Value::is_null)
-                && delta
-                    .get("content")
-                    .is_none_or(|content| content.is_null() || content.as_str() == Some(""))
+                && (buffer_text
+                    || delta
+                        .get("content")
+                        .is_none_or(|content| content.is_null() || content.as_str() == Some("")))
                 && delta.get("tool_calls").is_none_or(|calls| {
                     calls.is_null() || calls.as_array().is_some_and(Vec::is_empty)
                 })
@@ -432,25 +443,41 @@ pub fn classify_sse_prelude(
         "content_block_start" => {
             let block = &value["content_block"];
             block["type"] == "thinking"
-                || (block["type"] == "text" && block["text"].as_str() == Some(""))
+                || (block["type"] == "text" && (buffer_text || block["text"].as_str() == Some("")))
         },
         "content_block_delta" => {
             matches!(value["delta"]["type"].as_str(), Some("thinking_delta" | "signature_delta"))
+                || (buffer_text && value["delta"]["type"] == "text_delta")
         },
         "response.output_item.added" => {
             value["item"]["type"] == "reasoning"
                 || (value["item"]["type"] == "message"
-                    && value["item"]["content"]
+                    && (value["item"]["content"]
                         .as_array()
-                        .is_some_and(Vec::is_empty))
+                        .is_some_and(Vec::is_empty)
+                        || (buffer_text && text_only_content(&value["item"]["content"]))))
         },
-        "response.output_item.done" => value["item"]["type"] == "reasoning",
+        "response.output_item.done" => {
+            value["item"]["type"] == "reasoning"
+                || (buffer_text
+                    && value["item"]["type"] == "message"
+                    && text_only_content(&value["item"]["content"]))
+        },
         "response.content_part.added" => {
-            value["part"]["type"] == "output_text" && value["part"]["text"].as_str() == Some("")
+            value["part"]["type"] == "output_text"
+                && (buffer_text || value["part"]["text"].as_str() == Some(""))
         },
+        "message_delta" | "response.output_text.delta" | "response.output_text.done" => buffer_text,
+        "response.content_part.done" => buffer_text && value["part"]["type"] == "output_text",
         _ => kind.starts_with("response.reasoning"),
     };
     if prelude { SsePreludeDecision::Prelude } else { SsePreludeDecision::Commit }
+}
+
+fn text_only_content(content: &Value) -> bool {
+    content
+        .as_array()
+        .is_some_and(|items| items.iter().all(|item| item["type"] == "output_text"))
 }
 
 async fn pump(
@@ -458,6 +485,12 @@ async fn pump(
     mut body: Body,
     mut state: Dispatch,
 ) {
+    let buffer_text = state
+        .context
+        .managed_context
+        .as_ref()
+        .and_then(|managed| managed.request_metadata.moderation_fallback.as_ref())
+        .is_some_and(|trace| trace.trigger.starts_with("key_route"));
     let mut decoder = SseDecoder::new(MAX_PRELUDE_BYTES);
     let mut prelude = Vec::new();
     let mut committed = false;
@@ -526,7 +559,7 @@ async fn pump(
         match decoder.push(&chunk) {
             Ok(events) => {
                 for event in events {
-                    match classify_sse_prelude(&event, state.error_policy) {
+                    match classify_sse_attempt(&event, state.error_policy, buffer_text) {
                         SsePreludeDecision::Prelude => {},
                         SsePreludeDecision::Commit => {
                             committed = true;
@@ -582,6 +615,10 @@ async fn pump(
                     return;
                 }
                 continue;
+            }
+            if buffer_text && !committed {
+                prelude.clear();
+                prelude.extend_from_slice(&state.request.error_event(status, &message));
             }
             if let Some(monitor) = &state.context.monitor {
                 monitor.provider_attempt_failed(&state.context.req_id, Some(status), message);
