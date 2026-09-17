@@ -45,7 +45,7 @@ impl ResponsesCompatibility {
                 .headers
                 .insert("x-llm-access-context-incomplete", "true".parse().expect("literal"));
         }
-        if !self.tools.needs_restore() {
+        if !self.compaction && !self.tools.needs_restore() {
             return Response::from_parts(parts, body);
         }
         parts.headers.remove(http::header::CONTENT_LENGTH);
@@ -70,7 +70,10 @@ impl ResponsesCompatibility {
                 Err(error) => crate::anthropic::json_error(
                     StatusCode::BAD_GATEWAY,
                     "api_error",
-                    format!("invalid Responses tool output: {error}"),
+                    format!(
+                        "invalid Responses {} output: {error}",
+                        if events.adapter.compaction { "compaction" } else { "tool" }
+                    ),
                 ),
             };
         }
@@ -134,13 +137,16 @@ impl ResponsesCompatibility {
                             },
                             Ok(None) => return None,
                             Err(error) => {
-                                let message = format!("invalid Responses tool output: {error}");
+                                let message = format!(
+                                    "invalid Responses {} output: {error}",
+                                    if events.adapter.compaction { "compaction" } else { "tool" }
+                                );
                                 if let Some(monitor) = &monitor {
                                     monitor.request_failed(&request_id, Some(502), message.clone());
                                 }
                                 let mut failed = json!({"type":"response.failed", "response":{
                                     "id":events.response_id, "object":"response", "status":"failed",
-                                    "error":{"code":"invalid_tool_output", "message":message}}});
+                                    "error":{"code":if events.adapter.compaction { "compaction_failed" } else { "invalid_tool_output" }, "message":message}}});
                                 events.number(&mut failed);
                                 output.extend_from_slice(&encode_sse(
                                     Some("response.failed"),
@@ -159,6 +165,9 @@ impl ResponsesCompatibility {
     }
 
     pub(super) fn restore_json(&self, value: &mut Value) -> Result<()> {
+        if self.compaction {
+            return super::compaction::restore_json(value);
+        }
         // Responses echo the request's tool catalog and selection as well as
         // calls. Do not expose transport-only aliases or custom input wrappers
         // through those fields after restoring the output items.
@@ -354,6 +363,13 @@ impl ResponseEvents {
     }
 
     async fn process_event(&mut self, mut event: Value) -> Result<Vec<Value>> {
+        if self.adapter.compaction {
+            let mut output = self.transform_event(event)?;
+            for event in &mut output {
+                self.number(event);
+            }
+            return Ok(output);
+        }
         let kind = event["type"].as_str().unwrap_or_default().to_string();
         if kind == "response.output_item.added"
             && self
@@ -423,6 +439,18 @@ impl ResponseEvents {
     }
 
     fn transform_event(&mut self, mut event: Value) -> Result<Vec<Value>> {
+        if self.adapter.compaction {
+            if let Some(id) = event.pointer("/response/id") {
+                self.response_id = id.clone();
+            }
+            let terminal = matches!(
+                event["type"].as_str(),
+                Some("response.completed" | "response.failed" | "response.incomplete")
+            );
+            let output = super::compaction::restore_event(event)?;
+            self.terminal |= terminal;
+            return Ok(output);
+        }
         let mut output = Vec::new();
         match event["type"].as_str().unwrap_or_default() {
             "response.output_item.added" | "response.output_item.done" => {

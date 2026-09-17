@@ -19,6 +19,7 @@
 //! escapes, before emitting custom-tool items/events. Namespace identity never
 //! depends on splitting a client-controlled tool name.
 
+mod compaction;
 pub(crate) mod recovery;
 mod response;
 mod tools;
@@ -45,11 +46,12 @@ pub struct ResponsesCompatibility {
     client_tool_choice: Option<Value>,
     agent_messages: usize,
     omitted_encrypted_parts: usize,
+    compaction: bool,
 }
 
 impl ResponsesCompatibility {
     pub(crate) fn has_custom_tools(&self) -> bool {
-        self.tools.count_kind(ToolKind::Custom) != 0
+        !self.compaction && self.tools.count_kind(ToolKind::Custom) != 0
     }
     /// Lower request extensions without changing client call identifiers.
     pub fn prepare(body: &mut Value, opaque_policy: OpaqueContextPolicy) -> Result<Self> {
@@ -136,6 +138,7 @@ impl ResponsesCompatibility {
             }
             body["tool_choice"] = json!(mode);
         }
+        adapter.compaction = compaction::prepare(body)?;
         Ok(adapter)
     }
 
@@ -148,6 +151,7 @@ impl ResponsesCompatibility {
             "agent_messages": self.agent_messages,
             "omitted_encrypted_parts": self.omitted_encrypted_parts,
             "context_incomplete": self.omitted_encrypted_parts != 0,
+            "compaction_requested": self.compaction,
         })
     }
 
@@ -157,6 +161,9 @@ impl ResponsesCompatibility {
         policy: OpaqueContextPolicy,
         native_reasoning_prefixes: &[&str],
     ) -> Result<()> {
+        if compaction::restore_input(item)? {
+            return Ok(());
+        }
         // Codex's optional null is equivalent to omission. Grok's sequence
         // decoder accepts omission but rejects explicit null reasoning content.
         if item["type"] == "reasoning" {
