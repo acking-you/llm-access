@@ -2513,6 +2513,7 @@ mod tests {
                 body,
                 1024 * 1024,
                 CodexRequestPolicy {
+                    reasoning_effort: None,
                     client_version: "0.146.0",
                     responses_lite_enabled: false,
                 },
@@ -2555,6 +2556,7 @@ mod tests {
                 ),
                 1024 * 1024,
                 CodexRequestPolicy {
+                    reasoning_effort: None,
                     client_version: "0.146.0",
                     responses_lite_enabled: true,
                 },

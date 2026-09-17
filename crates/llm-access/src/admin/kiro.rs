@@ -69,6 +69,7 @@ pub(crate) async fn create_admin_kiro_key(
     let key = NewAdminKey {
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,
+        reasoning_effort: request.reasoning_effort,
         id: generate_id("kiro-key"),
         name,
         key_hash: sha256_hex(secret.as_bytes()),

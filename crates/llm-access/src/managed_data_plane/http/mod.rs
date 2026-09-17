@@ -158,6 +158,26 @@ async fn shared_policy_gate(
             .into_response();
         },
     };
+    let reasoning_effort = if moderation_fallback.is_some() {
+        match request.headers().get("x-llm-access-reasoning-effort") {
+            Some(value) => match value
+                .to_str()
+                .ok()
+                .and_then(llm_access_core::store::KeyReasoningEffort::parse)
+            {
+                Some(effort) => effort,
+                None => {
+                    return ManagedGatewayError::invalid_request(
+                        "invalid internal reasoning effort",
+                    )
+                    .into_response()
+                },
+            },
+            None => key.reasoning_effort,
+        }
+    } else {
+        key.reasoning_effort
+    };
     let cursor_cache_hit_rate_bps = if moderation_fallback.is_some() {
         // Only the authenticated internal credential can carry source-key policy.
         match request.headers().get("x-llm-access-cursor-cache-rate-bps") {
@@ -178,6 +198,7 @@ async fn shared_policy_gate(
         key.cursor_cache_hit_rate_bps
     };
     let request_metadata = ManagedRequestMetadata {
+        key_reasoning_effort: Some(reasoning_effort),
         account_model_fallbacks: if moderation_fallback.is_some()
             && state.admin.scope().provider_type() == ProviderType::Antigravity
         {
@@ -396,7 +417,7 @@ async fn prepare_request(
     context.request_metadata.request_body_bytes =
         Some(i64::try_from(bytes.len()).unwrap_or(i64::MAX));
     let json_parse_started_at = Instant::now();
-    let value = serde_json::from_slice::<serde_json::Value>(&bytes)
+    let mut value = serde_json::from_slice::<serde_json::Value>(&bytes)
         .map_err(|_| ManagedGatewayError::invalid_request("invalid JSON request body"))?;
     // Match the protocol's explicit identity before its key-scoped registry hash.
     let session_id = session_id_from_headers(&headers).or_else(|| {
@@ -449,6 +470,15 @@ async fn prepare_request(
             return Err(ManagedGatewayError::permission(moderation_blocked_message(&review_id)));
         },
     }
+    context
+        .request_metadata
+        .key_reasoning_effort
+        .unwrap_or(key.reasoning_effort)
+        .apply(&mut value, path.starts_with("/v1/messages"));
+    let bytes = Bytes::from(
+        serde_json::to_vec(&value)
+            .map_err(|_| ManagedGatewayError::invalid_request("invalid inference body"))?,
+    );
     let mut request = Request::from_parts(parts, Body::from(bytes.clone()));
     request.extensions_mut().insert(PreparedJsonRequest {
         bytes,
@@ -621,6 +651,7 @@ mod tests {
             moderation_fallback_enabled: false,
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
+            reasoning_effort: Default::default(),
             codex_responses_lite_enabled: false,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,

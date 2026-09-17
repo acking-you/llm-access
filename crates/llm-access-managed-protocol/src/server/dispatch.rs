@@ -303,7 +303,10 @@ async fn dispatch_inner(
                 account_models::Plan::new(
                     managed,
                     &model,
-                    ACCOUNT_ROUTE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    crate::provider::session_route_rotation(
+                        context.session_id.as_deref(),
+                        ACCOUNT_ROUTE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    ),
                 )
             })
         } else {
@@ -525,7 +528,8 @@ pub fn classify_sse_attempt(
         },
         "content_block_delta" => {
             matches!(value["delta"]["type"].as_str(), Some("thinking_delta" | "signature_delta"))
-                || (buffer_text && value["delta"]["type"] == "text_delta")
+                || (value["delta"]["type"] == "text_delta"
+                    && (buffer_text || value["delta"]["text"].as_str().is_none_or(str::is_empty)))
         },
         "response.output_item.added" => {
             value["item"]["type"] == "reasoning"
@@ -545,7 +549,13 @@ pub fn classify_sse_attempt(
             value["part"]["type"] == "output_text"
                 && (buffer_text || value["part"]["text"].as_str() == Some(""))
         },
-        "message_delta" | "response.output_text.delta" | "response.output_text.done" => buffer_text,
+        "message_delta" => true,
+        "response.output_text.delta" => {
+            buffer_text || value["delta"].as_str().is_none_or(str::is_empty)
+        },
+        "response.output_text.done" => {
+            buffer_text || value["text"].as_str().is_none_or(str::is_empty)
+        },
         "response.content_part.done" => buffer_text && value["part"]["type"] == "output_text",
         _ => kind.starts_with("response.reasoning"),
     };
@@ -563,12 +573,6 @@ async fn pump(
     mut body: Body,
     mut state: Dispatch,
 ) {
-    let buffer_text = state
-        .context
-        .managed_context
-        .as_ref()
-        .and_then(|managed| managed.request_metadata.moderation_fallback.as_ref())
-        .is_some_and(|trace| trace.trigger.starts_with("key_route"));
     let mut decoder = SseDecoder::new(MAX_PRELUDE_BYTES);
     let mut prelude = Vec::new();
     let mut committed = false;
@@ -637,9 +641,22 @@ async fn pump(
         match decoder.push(&chunk) {
             Ok(events) => {
                 for event in events {
-                    match classify_sse_attempt(&event, state.error_policy, buffer_text) {
+                    match classify_sse_attempt(&event, state.error_policy, false) {
                         SsePreludeDecision::Prelude => {},
                         SsePreludeDecision::Commit => {
+                            if let Some(monitor) = &state.context.monitor
+                                && let Ok(value) = serde_json::from_str::<Value>(&event.data)
+                                && !matches!(
+                                    value["type"].as_str(),
+                                    Some(
+                                        "response.completed"
+                                            | "response.incomplete"
+                                            | "message_stop"
+                                    )
+                                )
+                            {
+                                monitor.first_visible_output(&state.context.req_id);
+                            }
                             committed = true;
                         },
                         SsePreludeDecision::Failure(status, message) => {
@@ -649,7 +666,12 @@ async fn pump(
                     }
                 }
             },
-            Err(_) => committed = true,
+            Err(error) => {
+                failure = Some((502, format!("Invalid upstream pre-output SSE: {error}")))
+            },
+        }
+        if !committed && prelude.len() >= MAX_PRELUDE_BYTES {
+            failure = Some((502, "Upstream pre-output buffer limit exceeded".to_owned()));
         }
         if let Some((status, message)) = failure {
             if !committed && let Some(mut next) = state.switch(status, &message) {
@@ -694,7 +716,7 @@ async fn pump(
                 }
                 continue;
             }
-            if buffer_text && !committed {
+            if !committed {
                 prelude.clear();
                 prelude.extend_from_slice(&state.request.error_event(status, &message));
             }
@@ -703,9 +725,7 @@ async fn pump(
             }
             committed = true;
         }
-        // Bound speculative buffering. If the upstream produces a very large
-        // prelude, commit it and permanently disable replay for this request.
-        if committed || prelude.len() >= MAX_PRELUDE_BYTES {
+        if committed {
             committed = true;
             state.fallback = None;
             state.commit();

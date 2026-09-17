@@ -28,6 +28,7 @@ async fn antigravity_migration_keeps_secrets_totals_and_disjoint_routes() {
         repo.create_admin_key(NewAdminKey {
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
+            reasoning_effort: Default::default(),
             id: id.into(),
             name: id.into(),
             secret: secret.into(),
@@ -104,6 +105,7 @@ async fn antigravity_migration_keeps_secrets_totals_and_disjoint_routes() {
         moderation_fallback_enabled: false,
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,
+        reasoning_effort: Default::default(),
     };
     assert_eq!(
         ag.resolve_cursor_route_candidates(&auth)

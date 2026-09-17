@@ -43,6 +43,7 @@ struct DispatchSnapshot {
     account_models: HashMap<String, Arc<[String]>>,
     account_quotas:
         HashMap<String, HashMap<String, llm_access_core::store::ManagedAccountModelQuota>>,
+    account_allowance: HashMap<String, llm_access_core::store::ManagedAccountModelQuota>,
     loaded_at_ms: i64,
 }
 
@@ -154,6 +155,29 @@ impl ManagedDispatchSource {
                 ManagedAccountProvider::Antigravity => "antigravity",
             };
             if let Some(upstream) = account.upstream_snapshot {
+                if account.upstream_provider != ManagedAccountProvider::Antigravity {
+                    if let Some(usage) = upstream.usage.as_ref() {
+                        let used = match account.upstream_provider {
+                            ManagedAccountProvider::Cursor => {
+                                usage.api_percent_used.or(usage.total_percent_used)
+                            },
+                            ManagedAccountProvider::Grok | ManagedAccountProvider::GrokBot => {
+                                usage.credit_usage_percent
+                            },
+                            ManagedAccountProvider::Antigravity => None,
+                        };
+                        if let Some(used) = used.filter(|value| value.is_finite() && *value >= 0.0)
+                        {
+                            snapshot.account_allowance.insert(
+                                account.name.clone(),
+                                llm_access_core::store::ManagedAccountModelQuota {
+                                    remaining_fraction: Some((1.0 - used / 100.0).clamp(0.0, 1.0)),
+                                    reset_at: usage.period_end.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
                 snapshot.account_quotas.insert(
                     account.name.clone(),
                     upstream
@@ -326,11 +350,12 @@ impl ManagedDispatchCache {
         account: &str,
         model: &str,
     ) -> Option<llm_access_core::store::ManagedAccountModelQuota> {
-        self.snapshot
-            .load()
+        let snapshot = self.snapshot.load();
+        snapshot
             .account_quotas
-            .get(account)?
-            .get(model)
+            .get(account)
+            .and_then(|models| models.get(model))
+            .or_else(|| snapshot.account_allowance.get(account))
             .cloned()
     }
 
@@ -451,6 +476,7 @@ fn authenticated_key(key: AdminKey) -> AuthenticatedKey {
         moderation_fallback_enabled: false,
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: key.cursor_cache_hit_rate_bps,
+        reasoning_effort: key.reasoning_effort,
         codex_responses_lite_enabled: false,
         codex_full_request_logging_enabled: full_request_logging_enabled,
         codex_account_rpm_exempt: false,
@@ -497,6 +523,7 @@ mod tests {
             moderation_fallback_enabled: false,
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
+            reasoning_effort: Default::default(),
             codex_responses_lite_enabled: false,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
@@ -512,6 +539,7 @@ mod tests {
             models: Arc::from([]),
             account_models: HashMap::new(),
             account_quotas: HashMap::new(),
+            account_allowance: HashMap::new(),
             loaded_at_ms: 1,
         }
     }

@@ -7,6 +7,8 @@ use crate::anthropic::schema::{Message, MessagesRequest};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GrokResponsesRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
@@ -202,6 +204,12 @@ pub fn translate_request(
             summary: Some("concise".into()),
         });
     Ok(GrokResponsesRequest {
+        prompt_cache_key: req
+            .extra
+            .get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .filter(|key| !key.trim().is_empty())
+            .map(str::to_owned),
         model,
         instructions,
         input,
@@ -932,6 +940,22 @@ fn flush_message(role: &str, content: &mut Vec<GrokContentPart>, out: &mut Vec<G
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn messages_cache_key_survives_translation_and_history_growth() {
+        let mut request: MessagesRequest = serde_json::from_value(serde_json::json!({"model":"grok-4.6","messages":[{"role":"user","content":"hello"}],"prompt_cache_key":"stable-session"})).expect("valid test fixture");
+        for _ in 0..2 {
+            let value = serde_json::to_value(
+                translate_request(&request, "grok-4.6".into()).expect("valid test fixture"),
+            )
+            .expect("valid test fixture");
+            assert_eq!(value["prompt_cache_key"], "stable-session");
+            request.messages.push(Message {
+                role: "user".into(),
+                content: serde_json::json!("next"),
+            });
+        }
+    }
+
     #[test]
     fn root_schema_unions_retain_constraints_and_local_definitions() {
         let mut schema = serde_json::json!({

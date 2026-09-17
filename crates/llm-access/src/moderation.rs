@@ -1314,6 +1314,7 @@ mod tests {
             moderation_fallback_enabled: false,
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
+            reasoning_effort: Default::default(),
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,

@@ -164,7 +164,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       label: "创建 Key",
       path: "/admin/llm-gateway/keys",
       description: "服务端生成 secret；创建结果会直接显示完整 Key 并提供复制按钮。",
-      template: { name: "", quota_billable_limit: 0, public_visible: false, request_max_concurrency: null, request_min_start_interval_ms: null, codex_fallback: defaultCodexFallback(), cursor_cache_hit_rate_bps: 0 },
+      template: { name: "", reasoning_effort: "medium", quota_billable_limit: 0, public_visible: false, request_max_concurrency: null, request_min_start_interval_ms: null, codex_fallback: defaultCodexFallback(), cursor_cache_hit_rate_bps: 0 },
     },
   },
   "codex-accounts": {
@@ -238,7 +238,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     supportsServerSearch: false,
     patchable: true,
     deletable: true,
-    create: { label: "创建 Key", path: "/admin/kiro-gateway/keys", description: "服务端生成 Kiro Key secret，创建结果会直接显示完整值。", template: { name: "", quota_billable_limit: 0, public_visible: false } },
+    create: { label: "创建 Key", path: "/admin/kiro-gateway/keys", description: "服务端生成 Kiro Key secret，创建结果会直接显示完整值。", template: { name: "", reasoning_effort: "medium", quota_billable_limit: 0, public_visible: false } },
   },
   "kiro-accounts": {
     eyebrow: "KIRO POOL",
@@ -365,7 +365,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       label: "创建 Key",
       path: "/admin/cursor-gateway/keys",
       description: "服务端生成 Cursor Key secret；该 Key 适用于 Cursor Agent、Grok Build 与 Grok Bot。",
-      template: { name: "", quota_billable_limit: 0, cursor_cache_hit_rate_bps: 0, request_max_concurrency: null, request_min_start_interval_ms: null },
+      template: { name: "", reasoning_effort: "medium", quota_billable_limit: 0, cursor_cache_hit_rate_bps: 0, request_max_concurrency: null, request_min_start_interval_ms: null },
     },
   },
   "cursor-accounts": {
@@ -430,7 +430,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     columns: keyColumns, supportsServerSearch: true, patchable: true, deletable: true,
     create: { label: "创建 Key", path: "/admin/antigravity-gateway/keys",
       description: "服务端生成 Antigravity Key，可用于 Messages 和 Responses；创建后可配置账号绑定。",
-      template: { name: "", quota_billable_limit: 0, request_max_concurrency: null, request_min_start_interval_ms: null } },
+      template: { name: "", reasoning_effort: "medium", quota_billable_limit: 0, request_max_concurrency: null, request_min_start_interval_ms: null } },
   },
   "antigravity-groups": {
     eyebrow: "ANTIGRAVITY ROUTING", title: "Antigravity 账号组",
@@ -521,6 +521,7 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
       request_min_start_interval_ms_unlimited: row.request_min_start_interval_ms === null,
       moderation_enabled: row.moderation_enabled ?? false,
       moderation_fallback_enabled: row.moderation_fallback_enabled ?? false,
+      reasoning_effort: row.reasoning_effort ?? "medium",
       ...(kind === "cursor-keys" || kind === "codex-keys" ? { cursor_cache_hit_rate_bps: row.cursor_cache_hit_rate_bps ?? 0 } : {}),
       ...(kind === "codex-keys" ? { codex_fallback: row.codex_fallback ?? defaultCodexFallback() } : {}),
       codex_fast_enabled: row.codex_fast_enabled ?? false,

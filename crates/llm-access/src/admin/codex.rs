@@ -83,6 +83,7 @@ pub(crate) async fn create_llm_gateway_key(
     let key = NewAdminKey {
         codex_fallback,
         cursor_cache_hit_rate_bps: request.cursor_cache_hit_rate_bps,
+        reasoning_effort: request.reasoning_effort,
         id: generate_id("llm-key"),
         name,
         key_hash: sha256_hex(secret.as_bytes()),

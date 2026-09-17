@@ -1856,7 +1856,7 @@ fn account_failover_candidates(
     attempted_accounts: &BTreeSet<String>,
 ) -> Vec<ManagedCredential> {
     let current_digest = cursor_account_digest(current_token);
-    let mut candidates = candidates
+    candidates
         .iter()
         .filter_map(|candidate| {
             let token = candidate.access_token.trim();
@@ -1875,9 +1875,7 @@ fn account_failover_candidates(
             }
             Some(candidate.clone())
         })
-        .collect::<Vec<_>>();
-    candidates.sort_by(|left, right| left.account_name.cmp(&right.account_name));
-    candidates
+        .collect::<Vec<_>>()
 }
 
 /// Select an unused, non-cooled account from the persistent pool. A missing
@@ -4253,10 +4251,13 @@ impl Provider for CursorProvider {
         };
         let mut candidates = managed_context.candidates(ManagedAccountProvider::Cursor);
         if candidates.len() > 1 && managed_context.route.route_strategy_at_event == "auto" {
-            let offset =
-                CURSOR_ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
+            let offset = llm_access_managed_protocol::provider::session_route_rotation(
+                ctx.session_id.as_deref(),
+                CURSOR_ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize,
+            ) % candidates.len();
             candidates.rotate_left(offset);
         }
+        managed_context.order_by_allowance(&mut candidates);
         let mut selection = None;
         let mut last_policy_error = None;
         for candidate in candidates {

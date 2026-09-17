@@ -43,6 +43,7 @@ pub fn cached_authenticated_key_from_value(
         moderation_fallback_enabled: key.moderation_fallback_enabled,
         codex_fallback: key.codex_fallback.clone(),
         cursor_cache_hit_rate_bps: key.cursor_cache_hit_rate_bps,
+        reasoning_effort: key.reasoning_effort,
     }
 }
 
@@ -72,6 +73,7 @@ pub fn cached_authenticated_key_from_bundle(
         moderation_fallback_enabled: bundle.route.moderation_fallback_enabled,
         codex_fallback: bundle.route.codex_fallback.clone(),
         cursor_cache_hit_rate_bps: bundle.route.cursor_cache_hit_rate_bps,
+        reasoning_effort: bundle.route.reasoning_effort,
     })
 }
 
@@ -95,6 +97,7 @@ pub fn authenticated_key_from_cached(
         moderation_fallback_enabled: key.moderation_fallback_enabled,
         codex_fallback: key.codex_fallback.clone(),
         cursor_cache_hit_rate_bps: key.cursor_cache_hit_rate_bps,
+        reasoning_effort: key.reasoning_effort,
     }
 }
 

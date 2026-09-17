@@ -8,6 +8,7 @@
 {
   "codex_fallback": {
     "enabled": true,
+    "first_output_timeout_seconds": 10,
     "targets": [
       { "provider_type": "cursor", "model": "grok-4.6" },
       { "provider_type": "antigravity", "model": "gemini-3.8-flash-tiered" }
@@ -65,8 +66,22 @@ Cursor Key 和 Codex 源 Key 的创建/修改接口接受 `cursor_cache_hit_rate
 
 模型尝试先遍历全部可用账号，不再用固定的三账号重试上限提前结束账号池。并发/RPM 拒绝属于账号级限制，本次请求跳过该账号，不消耗它的其他模型额度。已提交内容后不重放。
 
-独立链中连续且连接同一服务、使用同一内部 Key 的 Antigravity 模型合并为一次账号选号。选号读取上游快照中每个账号、每个模型独立的 `remaining_fraction` 和 `reset_at`；确认额度为 0 且尚未重置的模型不发送请求，额度未知或已到重置时间的模型仍允许尝试。例如配置 Gemini → Claude，A 号 Gemini 为 0、Claude 有额度时，直接选 A 的 Claude，即使 B 号 Gemini 有额度；A 失败后再选 B 的 Gemini。所有账号的首个可用模型均失败后，才尝试各账号剩余的后续模型（如 B 的 Claude），每个账号/模型组合至多尝试一次。模型切换仅限该 Key 明确配置的链，不额外加入模型。
+独立链中连续且连接同一服务、使用同一内部 Key 的 Antigravity 模型合并为一次账号选号。选号读取上游快照中每个账号、每个模型独立的 `remaining_fraction` 和 `reset_at`；确认额度为 0 且尚未重置的模型不发送请求，额度未知或已到重置时间的模型仍允许尝试。例如配置 Gemini → Claude，A 号 Gemini 为 0、Claude 有额度时，A 的首选直接变为 Claude，B 的首选仍可为 Gemini；再按各账号首选模型的剩余额度排序选号。所有账号的首个可用模型均失败后，才尝试各账号剩余的后续模型（如 B 的 Claude），每个账号/模型组合至多尝试一次。模型切换仅限该 Key 明确配置的链，不额外加入模型。
 
 源 Usage 的 `mapped_model` 取最终实际响应模型；内部 Usage 的 `transport_attempts` 保留账号、模型、额度选号理由、并发/RPM 拒绝及上游失败。额度来自最近一次上游快照，未把未知余额当成 0。
 
 迁移 `0099_cursor_key_cache_rate.sql` 增加整数配置列。需先应用迁移，再更新 API、Cursor、Antigravity 和控制台；无需重启 usage worker。
+
+## 思考等级、首字和缓存复用
+
+所有渠道的 Key 都支持 `reasoning_effort`，取值 `low`、`medium`、`high`、`xhigh`、`max`，默认 `medium`。客户端参数和模型默认值不能覆盖 Key 配置。Codex HTTP / WebSocket、Kiro、Cursor/Grok 和 Antigravity 分别转换为上游支持的 effort、thinking level 或 budget；具体模型不支持的档位按上游能力转换。源 Key 配置经受信内部调用传给模型链，普通客户端不能用内部请求头覆盖。
+
+`codex_fallback.first_output_timeout_seconds` 默认 10，允许 1–300 秒，`null` 关闭。存在后续 Antigravity 时，从首次 Cursor/Grok 调用开始计时，账号重试、相邻 Cursor 目标、连接等待、思考和心跳都不重置计时。到期取消当前尝试，跳过余下 Cursor 目标，只继续 Antigravity 链；Antigravity 不应用这项首字超时。正文或工具调用一旦提交就继续当前流，后续错误不重放内容。旧配置缺少此字段时采用 10 秒。
+
+首段正文立即转发，不再等待结束或工具事件。失败尝试的预备事件不会混入获胜响应。Responses 保留统一的 response ID、顺序事件、工具 call_id/arguments 和 `response.completed.response.usage`：`input_tokens` 包含缓存，`input_tokens_details.cached_tokens` 是缓存子集，`output_tokens` 和 `total_tokens` 与之对应。估算仍独立标记，不伪装成真实缓存。
+
+Cursor / Grok / Antigravity 按当前模型剩余额度降序选择，已知正余额排在未知余额之前，忙碌或失败再依次换号。同额度账号按 Key 隔离的稳定会话顺序选择，避免每轮随机破坏复用。Grok Messages 与 Responses 都保留客户端 `prompt_cache_key`，缺失时使用稳定会话标识；补齐 Codex 的 `session-id` / `session_id` 识别。Cursor Agent 继续使用原生 conversationState / KV 增量续接，不向原生协议添加未定义的缓存参数。
+
+Usage 的 `moderation_fallback_chain.previous_attempts` 保留超时 504 与先前 Usage ID；主动取消的内部流通过这些 ID 关联。`key_reasoning_effort` 记录配置，`timing_phases_ms.first_visible_output_elapsed_ms` 区分真实内容与 `first_sse_write_ms` 的首次 SSE 写出。NewAPI 当前 `frt` 计的是首个接受的事件，并非客户端看到正文的时间；Chat Completions 转发还会暂存一帧，因此两个数不能当作同一指标比较。
+
+发布前应用迁移 `0100_key_reasoning_effort.sql`，随后更新 API、Cursor、Antigravity 和控制台；usage worker 不需要重启。

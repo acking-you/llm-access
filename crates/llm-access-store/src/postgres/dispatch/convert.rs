@@ -116,6 +116,7 @@ pub(crate) fn key_entry_from_bundle(
         moderation_fallback_enabled: bundle.route.moderation_fallback_enabled,
         codex_fallback: bundle.route.codex_fallback.clone(),
         cursor_cache_hit_rate_bps: bundle.route.cursor_cache_hit_rate_bps,
+        reasoning_effort: bundle.route.reasoning_effort,
         request_validation_enabled: bundle.route.kiro_request_validation_enabled,
         cache_estimation_enabled: bundle.route.kiro_cache_estimation_enabled,
         zero_cache_debug_enabled: bundle.route.kiro_zero_cache_debug_enabled,
@@ -394,6 +395,7 @@ pub(super) fn authenticated_key_from_entry(key: &KeyDispatchEntry) -> CachedAuth
         moderation_fallback_enabled: key.policy.moderation_fallback_enabled,
         codex_fallback: key.policy.codex_fallback.clone(),
         cursor_cache_hit_rate_bps: key.policy.cursor_cache_hit_rate_bps,
+        reasoning_effort: key.policy.reasoning_effort,
     }
 }
 

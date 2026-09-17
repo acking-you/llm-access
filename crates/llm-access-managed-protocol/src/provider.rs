@@ -138,6 +138,9 @@ impl<T> ManagedRequestLease for T where T: Send + Sync {}
 /// through their terminal lifecycle event.
 #[derive(Debug, Clone, Default)]
 pub struct ManagedRequestMetadata {
+    /// Authenticated source-key effort, retained through model/account
+    /// failover.
+    pub key_reasoning_effort: Option<llm_access_core::store::KeyReasoningEffort>,
     /// Ordered alternative models authorized by the source key for this
     /// Antigravity channel. Public headers cannot supply this policy.
     pub account_model_fallbacks: Vec<String>,
@@ -327,7 +330,8 @@ impl ManagedRequestContext {
 
     /// Snapshot request-eligible candidates.
     pub fn candidates(&self, upstream: ManagedAccountProvider) -> Vec<ManagedCredential> {
-        self.pool
+        let mut candidates: Vec<_> = self
+            .pool
             .candidates(upstream)
             .into_iter()
             .filter(|candidate| {
@@ -340,7 +344,46 @@ impl ManagedRequestContext {
                 Some(available) => available,
                 None => !self.require_advertised_model,
             })
-            .collect()
+            .collect();
+        self.order_by_allowance(&mut candidates);
+        candidates
+    }
+
+    /// Sort a rotated pool stably so equal/unknown balances keep fair ordering.
+    pub fn order_by_allowance(&self, candidates: &mut [ManagedCredential]) {
+        let model = self
+            .model_filter
+            .as_ref()
+            .map(|(model, _)| model.as_str())
+            .unwrap_or_default();
+        candidates.sort_by_cached_key(|candidate| {
+            std::cmp::Reverse(self.allowance_rank(&candidate.account_name, model))
+        });
+    }
+
+    /// Known positive allowance precedes unknown; known empty allowance is
+    /// last.
+    pub(crate) fn allowance_rank(&self, account: &str, model: &str) -> (u8, u64) {
+        let Some(quota) = self.model_quota(account, model) else { return (1, 0) };
+        if quota
+            .reset_at
+            .as_deref()
+            .and_then(|reset| {
+                time::OffsetDateTime::parse(reset, &time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+            .is_some_and(|reset| reset <= time::OffsetDateTime::now_utc())
+        {
+            return (1, 0);
+        }
+        match quota
+            .remaining_fraction
+            .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+        {
+            Some(value) if value > 0.0 => (2, value.to_bits()),
+            Some(_) => (0, 0),
+            None => (1, 0),
+        }
     }
 
     /// Exhaust the authorized account pool before changing transport or model.
@@ -628,6 +671,16 @@ pub struct RequestContext {
     /// `/v1/responses` must not commit Anthropic SSE before live open, or
     /// grok-build maps a later `response.failed` to HTTP 500 and retries.
     pub hold_http_until_live_open: bool,
+}
+
+/// Keep equal-balance accounts stable within a key-scoped conversation.
+/// Callers still sort by available allowance after applying this tie-break.
+pub fn session_route_rotation(session_id: Option<&str>, fallback: usize) -> usize {
+    use sha2::{Digest, Sha256};
+    session_id.map_or(fallback, |session| {
+        let digest = Sha256::digest(session.as_bytes());
+        u64::from_be_bytes(digest[..8].try_into().expect("SHA256 prefix")) as usize
+    })
 }
 
 #[cfg(test)]

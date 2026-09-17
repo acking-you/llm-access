@@ -349,7 +349,14 @@ async fn kiro_dispatch_ignores_url_media_when_key_remote_resolution_disabled() {
     let requests = captured.requests.lock().expect("captured requests");
     assert_eq!(requests.len(), 1);
     let current = &requests[0].body["conversationState"]["currentMessage"]["userInputMessage"];
-    assert_eq!(current["content"], "Describe it");
+    assert_eq!(
+        current["content"],
+        concat!(
+            "<thinking_mode>adaptive</thinking_mode>",
+            "<thinking_effort>medium</thinking_effort>\n",
+            "Describe it"
+        )
+    );
     let images_empty = current["images"]
         .as_array()
         .map(|images| images.is_empty())
@@ -496,6 +503,7 @@ impl ControlStore for TestStore {
             moderation_fallback_enabled: false,
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
+            reasoning_effort: Default::default(),
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
@@ -641,6 +649,7 @@ async fn test_review_admin_key() -> AdminKey {
         .create_admin_key(NewAdminKey {
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
+            reasoning_effort: Default::default(),
             id: "review-key".to_string(),
             name: "review-key".to_string(),
             secret: "review-secret".to_string(),
@@ -1218,6 +1227,7 @@ impl ControlStore for RecordingControlStore {
             moderation_fallback_enabled: self.moderation_fallback_enabled.load(Ordering::SeqCst),
             codex_fallback: self.codex_fallback.lock().expect("fallback policy").clone(),
             cursor_cache_hit_rate_bps: 0,
+            reasoning_effort: Default::default(),
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: secret == "codex-logging-secret",
             codex_account_rpm_exempt: self.codex_account_rpm_exempt.load(Ordering::SeqCst),
@@ -2593,6 +2603,7 @@ async fn forced_proxy_route_store_overrides_candidates_and_hydrated_routes() {
         moderation_fallback_enabled: false,
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,
+        reasoning_effort: Default::default(),
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
@@ -15595,7 +15606,7 @@ async fn kiro_dispatch_streaming_messages_hides_omitted_reasoning_regardless_of_
             .as_str()
             .expect("current content");
         assert!(current_content.contains("<thinking_mode>adaptive</thinking_mode>"));
-        assert!(current_content.contains("<thinking_effort>high</thinking_effort>"));
+        assert!(current_content.contains("<thinking_effort>medium</thinking_effort>"));
     }
 }
 
@@ -15815,7 +15826,7 @@ async fn kiro_policy_fallback_negotiates_effort_after_refusal() {
     assert_eq!(generate_requests.len(), 2);
     assert_eq!(
         generate_requests[1].body["additionalModelRequestFields"]["output_config"]["effort"],
-        "high"
+        "medium"
     );
     drop(requests);
     let events = store.usage_events.lock().expect("usage events");
@@ -16914,7 +16925,11 @@ async fn kiro_dispatch_sends_opus_images_directly_without_vision_bridge() {
     assert_eq!(requests.len(), 1);
     let current = &requests[0].body["conversationState"]["currentMessage"]["userInputMessage"];
     assert_eq!(current["modelId"], "claude-opus-4.7");
-    assert_eq!(current["content"], "What is in this image?");
+    assert_eq!(
+        current["content"],
+        "<thinking_mode>adaptive</thinking_mode><thinking_effort>medium</thinking_effort>\nWhat \
+         is in this image?"
+    );
     assert_eq!(current["images"][0]["format"], "png");
     assert_eq!(current["origin"], "AI_EDITOR");
     let events = store.usage_events.lock().expect("usage events");
@@ -16969,12 +16984,12 @@ async fn kiro_dispatch_keeps_thinking_model_tags_on_current_turn_only() {
     assert_eq!(current["modelId"], "claude-opus-4.7");
     let current_content = current["content"].as_str().expect("current content");
     assert!(current_content.contains("<thinking_mode>adaptive</thinking_mode>"));
-    assert!(current_content.contains("<thinking_effort>xhigh</thinking_effort>"));
+    assert!(current_content.contains("<thinking_effort>medium</thinking_effort>"));
     assert!(current_content.contains("Hello"));
     let system_prefix = state["history"][0]["userInputMessage"]["content"]
         .as_str()
         .expect("system prefix");
-    assert!(!system_prefix.contains("<thinking_effort>xhigh</thinking_effort>"));
+    assert!(!system_prefix.contains("<thinking_effort>medium</thinking_effort>"));
     assert!(!system_prefix.contains("claude-opus-4-7-thinking"));
     assert!(system_prefix.contains("You are Claude Code, Anthropic's official CLI for Claude."));
     assert!(!system_prefix.contains("You are powered by the model named Opus 4.7"));
@@ -17046,7 +17061,7 @@ async fn kiro_dispatch_applies_latest_runtime_feature_configuration() {
 }
 
 #[tokio::test]
-async fn kiro_dispatch_uses_advertised_effort_field_and_rejects_invalid_effort() {
+async fn kiro_dispatch_enforces_key_effort_over_client_xhigh() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -17079,19 +17094,15 @@ async fn kiro_dispatch_uses_advertised_effort_field_and_rejects_invalid_effort()
     };
 
     let accepted = super::provider_entry(state.clone(), request("medium")).await;
-    let rejected = super::provider_entry(state, request("xhigh")).await;
+    let overridden = super::provider_entry(state, request("xhigh")).await;
     std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
     super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
 
     assert_eq!(accepted.status(), StatusCode::OK);
-    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
-    let rejected_body = to_bytes(rejected.into_body(), usize::MAX)
-        .await
-        .expect("rejected response body");
-    assert!(String::from_utf8_lossy(&rejected_body).contains("allowed values: low, medium, high"));
+    assert_eq!(overridden.status(), StatusCode::OK);
     let requests = captured.requests.lock().expect("captured requests");
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     assert_eq!(requests[0].path, "/List-Available-Models");
     assert!(requests[0]
         .user_agent
@@ -17106,12 +17117,12 @@ async fn kiro_dispatch_uses_advertised_effort_field_and_rejects_invalid_effort()
     assert_eq!(content, "hello");
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 2);
-    assert_eq!(events[1].status_code, 400);
-    assert_eq!(events[1].error_class.as_deref(), Some("kiro_adaptive_effort_invalid"));
+    assert_eq!(events[1].status_code, 200);
+    assert_eq!(requests[2].body["additionalModelRequestFields"]["reasoning"]["effort"], "medium");
 }
 
 #[tokio::test]
-async fn kiro_dispatch_uses_advertised_default_when_implicit_effort_is_unsupported() {
+async fn kiro_dispatch_key_effort_overrides_thinking_model_default() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -17151,7 +17162,10 @@ async fn kiro_dispatch_uses_advertised_default_when_implicit_effort_is_unsupport
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].path, "/List-Available-Models");
     assert_eq!(requests[1].path, "/generateAssistantResponse");
-    assert_eq!(requests[1].body["additionalModelRequestFields"]["output_config"]["effort"], "high");
+    assert_eq!(
+        requests[1].body["additionalModelRequestFields"]["output_config"]["effort"],
+        "medium"
+    );
     let content = requests[1].body["conversationState"]["currentMessage"]["userInputMessage"]
         ["content"]
         .as_str()
@@ -19635,6 +19649,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         moderation_fallback_enabled: false,
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,
+        reasoning_effort: Default::default(),
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
@@ -19736,6 +19751,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         moderation_fallback_enabled: false,
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,
+        reasoning_effort: Default::default(),
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
@@ -19845,6 +19861,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         moderation_fallback_enabled: false,
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,
+        reasoning_effort: Default::default(),
         codex_responses_lite_enabled: true,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,

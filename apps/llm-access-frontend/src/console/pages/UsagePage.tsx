@@ -1064,6 +1064,7 @@ function TimingBreakdown(props: { detail: JsonObject }) {
 }
 
 const CURSOR_REQUEST_PHASE_LABELS: Record<string, string> = {
+  first_visible_output_elapsed_ms: "首段正文 / 工具（从请求开始）",
   authenticate: "Key 鉴权",
   route_snapshot: "本地路由 Snapshot",
   key_limit_admit: "Key 并发准入",
@@ -1082,7 +1083,7 @@ const CURSOR_REQUEST_PHASE_LABELS: Record<string, string> = {
 const CURSOR_REQUEST_PHASE_ORDER = Object.keys(CURSOR_REQUEST_PHASE_LABELS);
 
 function CursorRequestChainBreakdown(props: { detail: JsonObject; diagnostics: JsonObject }) {
-  if (!["cursor-agent-run", "antigravity-cloud-code"].includes(text(props.diagnostics.protocol, ""))) return null;
+  if (!["cursor-agent-run", "grok-build-responses", "grok-bot-inference", "antigravity-cloud-code"].includes(text(props.diagnostics.protocol, ""))) return null;
   const phases = asObject(props.diagnostics.timing_phases_ms);
   const keys = [
     ...CURSOR_REQUEST_PHASE_ORDER.filter((key) => typeof phases[key] === "number" && Number.isFinite(phases[key])),

@@ -17,6 +17,10 @@ pub struct CodexFallbackTarget {
 pub struct CodexFallbackConfig {
     /// Route inference exclusively through the ordered managed model chain.
     pub enabled: bool,
+    /// Earlier Cursor/Grok attempts must produce visible output within this
+    /// many seconds. Null disables the deadline; the final Antigravity
+    /// chain is never timed out.
+    pub first_output_timeout_seconds: Option<u64>,
     /// Ordered provider/model choices, independent of the key's Codex group.
     pub targets: Vec<CodexFallbackTarget>,
 }
@@ -25,6 +29,7 @@ impl Default for CodexFallbackConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            first_output_timeout_seconds: Some(10),
             targets: vec![
                 CodexFallbackTarget {
                     provider_type: "cursor".into(),
@@ -42,6 +47,12 @@ impl Default for CodexFallbackConfig {
 impl CodexFallbackConfig {
     /// Validate and normalize configuration before storing it.
     pub fn normalize(mut self) -> Result<Self, &'static str> {
+        if self
+            .first_output_timeout_seconds
+            .is_some_and(|seconds| seconds == 0 || seconds > 300)
+        {
+            return Err("first_output_timeout_seconds must be null or between 1 and 300");
+        }
         if self.targets.is_empty() || self.targets.len() > 8 {
             return Err("codex_fallback.targets must contain between 1 and 8 targets");
         }
@@ -63,5 +74,36 @@ impl CodexFallbackConfig {
             }
         }
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn deadline_defaults_and_validation() {
+        let old: CodexFallbackConfig =
+            serde_json::from_str(r#"{"enabled":true}"#).expect("valid test fixture");
+        assert_eq!(old.first_output_timeout_seconds, Some(10));
+        for value in [None, Some(1), Some(300)] {
+            assert!(CodexFallbackConfig {
+                first_output_timeout_seconds: value,
+                ..old.clone()
+            }
+            .normalize()
+            .is_ok());
+        }
+        for value in [0, 301, u64::MAX] {
+            assert!(CodexFallbackConfig {
+                first_output_timeout_seconds: Some(value),
+                ..old.clone()
+            }
+            .normalize()
+            .is_err());
+        }
+        let disabled: CodexFallbackConfig =
+            serde_json::from_str(r#"{"first_output_timeout_seconds":null}"#)
+                .expect("valid test fixture");
+        assert_eq!(disabled.first_output_timeout_seconds, None);
     }
 }

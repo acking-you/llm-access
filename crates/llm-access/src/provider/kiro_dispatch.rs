@@ -314,7 +314,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         return Ok(None);
     }
 
-    override_kiro_thinking_from_model_name(&mut payload);
+    // The source payload already contains the authenticated key effort.
     let normalized = normalize_request(&payload)
         .map_err(|err| format!("configured Kiro policy fallback request is invalid: {err}"))?;
     let conversion = convert_normalized_request_with_resolved_session_and_profile(
@@ -600,6 +600,19 @@ pub async fn dispatch_kiro_proxy(
             &format!("Kiro model mapping configuration is invalid: {err}"),
         );
     }
+    override_kiro_thinking_from_model_name(&mut payload);
+    payload.thinking = Some(llm_access_kiro::anthropic::types::Thinking {
+        thinking_type: "adaptive".into(),
+        budget_tokens: 0,
+        display: payload.thinking.as_ref().and_then(|v| v.display.clone()),
+    });
+    payload
+        .output_config
+        .get_or_insert(llm_access_kiro::anthropic::types::OutputConfig {
+            effort: None,
+            format: None,
+        })
+        .effort = Some(key.reasoning_effort.as_str().into());
     let effective_model = payload.model.clone();
     let mut request_profile = managed_model.as_ref().and_then(|model| {
         (model.overridden || !model.builtin).then(|| KiroRequestProfile {
@@ -839,7 +852,7 @@ pub async fn dispatch_kiro_proxy(
         &payload.messages,
         payload.tools.as_deref(),
     ) as i32;
-    let implicit_model_effort = override_kiro_thinking_from_model_name(&mut payload);
+    let implicit_model_effort = Some(key.reasoning_effort.as_str().to_owned());
     if route_mcp_web_search {
         if let Some(prompt) = request_profile
             .as_ref()

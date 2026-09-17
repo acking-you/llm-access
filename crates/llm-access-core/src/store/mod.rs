@@ -29,7 +29,9 @@ mod managed_account;
 mod moderation;
 mod proxy;
 mod public;
+mod reasoning;
 mod routes;
+pub use reasoning::KeyReasoningEffort;
 mod traits;
 mod usage;
 

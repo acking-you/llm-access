@@ -307,6 +307,7 @@ async fn dispatch_fallback_attempt(
         request = request
             .header("x-llm-access-cursor-cache-rate-bps", input.key.cursor_cache_hit_rate_bps);
     }
+    request = request.header("x-llm-access-reasoning-effort", input.key.reasoning_effort.as_str());
     if input.config.provider_type == "antigravity" && !input.config.additional_targets.is_empty() {
         request = request.header(
             "x-llm-access-account-models",
@@ -1008,6 +1009,7 @@ fn should_forward_request_header(name: &HeaderName) -> bool {
             | "upgrade"
             | "x-api-key"
             | "x-llm-access-cursor-cache-rate-bps"
+            | "x-llm-access-reasoning-effort"
             | "x-llm-access-account-models"
             | MODERATION_FALLBACK_HOP_HEADER
             | MODERATION_FALLBACK_INVOCATION_HEADER
@@ -1713,6 +1715,7 @@ mod tests {
             moderation_fallback_enabled: true,
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
+            reasoning_effort: Default::default(),
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,

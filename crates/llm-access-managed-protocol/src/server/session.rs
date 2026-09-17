@@ -17,6 +17,8 @@ const CLAUDE_SESSION_ID_HEADERS: &[&str] = &[
     "x-grok-session-id",
     "x-session-id",
     "anthropic-session-id",
+    "session-id",
+    "session_id",
 ];
 
 pub(super) struct ResolvedSessionId {
@@ -36,7 +38,14 @@ pub(super) fn resolve_session_id(
     header_session_id: Option<String>,
     body: &MessagesRequest,
 ) -> ResolvedSessionId {
-    if let Some(session_id) = header_session_id.filter(|id| !id.is_empty()) {
+    if let Some(session_id) = header_session_id.filter(|id| !id.is_empty()).or_else(|| {
+        body.extra
+            .get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    }) {
         return ResolvedSessionId {
             session_id,
             fallback: false,
@@ -252,4 +261,26 @@ pub(super) fn working_directory_from_body(body: &MessagesRequest) -> Option<Stri
         body.extra.get("system"),
         body.messages.iter().rev().map(|message| &message.content),
     )
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    #[test]
+    fn codex_sessions_and_messages_cache_keys_are_stable_and_tenant_scoped() {
+        let mut headers = HeaderMap::new();
+        headers.insert("session_id", "codex-session".parse().expect("valid test fixture"));
+        assert_eq!(session_id_from_headers(&headers).as_deref(), Some("codex-session"));
+        let request: MessagesRequest = serde_json::from_value(serde_json::json!({"model":"grok-4.6","messages":[{"role":"user","content":"hello"}],"prompt_cache_key":"cache-session"})).expect("valid test fixture");
+        let session = resolve_session_id(None, &request);
+        assert!(!session.fallback);
+        assert_eq!(session.session_id, "cache-session");
+        let a = scope_managed_session_id(session.session_id.clone(), Some("a"));
+        let b = scope_managed_session_id(session.session_id, Some("b"));
+        assert_ne!(a, b);
+        assert_eq!(
+            crate::provider::session_route_rotation(Some(&a), 1),
+            crate::provider::session_route_rotation(Some(&a), 9)
+        );
+    }
 }

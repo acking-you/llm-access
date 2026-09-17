@@ -18,6 +18,8 @@ struct Chain {
     invocation_id: String,
     next_index: usize,
     active_index: usize,
+    antigravity_only: bool,
+    first_output_deadline: Option<tokio::time::Instant>,
     trace: Option<ModerationFallbackTrace>,
     failures: Vec<Value>,
 }
@@ -37,16 +39,23 @@ impl Chain {
             invocation_id: uuid::Uuid::new_v4().to_string(),
             next_index: 0,
             active_index: 0,
+            antigravity_only: false,
+            first_output_deadline: None,
             trace: None,
             failures: Vec::new(),
         }
     }
 
     fn has_next(&self) -> bool {
-        self.next_index < self.targets.len()
+        self.targets[self.next_index..]
+            .iter()
+            .any(|target| !self.antigravity_only || target.provider_type == "antigravity")
     }
 
     async fn next(&mut self) -> Response {
+        if self.antigravity_only {
+            self.skip_to_antigravity();
+        }
         self.active_index = self.next_index;
         let target = &self.targets[self.next_index];
         // One Antigravity account owns independent model allowances. Give its
@@ -83,14 +92,59 @@ impl Chain {
                     "target_count": self.targets.len(),
                     "account_model_chain": std::iter::once(target.model.clone()).chain(input.config.additional_targets.iter().map(|target| target.model.clone())).collect::<Vec<_>>(),
                     "previous_attempts": self.failures,
-                    "buffer_text_until_tool_or_terminal": input.key.codex_fallback.enabled,
+                    "buffer_text_until_tool_or_terminal": false,
+                    "first_output_timeout_seconds": input.key.codex_fallback.first_output_timeout_seconds,
                     "speculative_buffer_limit_bytes": MAX_PRELUDE_BYTES,
                 }
             })
             .to_string(),
         );
         self.trace = Some(trace.clone());
-        dispatch_fallback_attempt(input, trace).await
+        self.first_output_deadline = (self.input.key.codex_fallback.enabled
+            && target.provider_type == "cursor"
+            && self.targets[self.next_index..]
+                .iter()
+                .any(|target| target.provider_type == "antigravity"))
+        .then_some(self.input.key.codex_fallback.first_output_timeout_seconds)
+        .flatten()
+        .map(|seconds| {
+            self.first_output_deadline
+                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(seconds))
+        });
+        if let Some(deadline) = self.first_output_deadline {
+            match tokio::time::timeout_at(
+                deadline,
+                dispatch_fallback_attempt(input.clone(), trace.clone()),
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(_) => {
+                    self.skip_to_antigravity();
+                    fallback_preflight_failure(
+                        &mut input,
+                        resolved_protocol_family(self.input.provider_type, &self.input.endpoint),
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "First visible output deadline exceeded",
+                        "first_output_timeout",
+                        &trace,
+                    )
+                    .await
+                },
+            }
+        } else {
+            dispatch_fallback_attempt(input, trace).await
+        }
+    }
+
+    fn skip_to_antigravity(&mut self) {
+        self.antigravity_only = true;
+        if let Some(offset) = self.targets[self.next_index..]
+            .iter()
+            .position(|target| target.provider_type == "antigravity")
+        {
+            self.next_index += offset;
+        }
     }
 
     fn failed(&mut self, status: u16, message: String) {
@@ -182,10 +236,16 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
             let mut decoder = SseDecoder::new(MAX_PRELUDE_BYTES);
             let mut prelude = Vec::new();
             let mut committed = false;
+            let deadline = chain.first_output_deadline.unwrap_or_else(|| tokio::time::Instant::now() + STREAM_IDLE_TIMEOUT);
             let mut failure = None;
             let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
             loop {
                 let item = tokio::select! {
+                    _ = tokio::time::sleep_until(deadline), if !committed && chain.first_output_deadline.is_some() => {
+                        failure = Some((504, "First visible output deadline exceeded".to_string()));
+                        chain.skip_to_antigravity();
+                        break;
+                    },
                     item = chunks.next() => item,
                     _ = heartbeat.tick(), if !committed => {
                         yield Ok::<Bytes, io::Error>(Bytes::from_static(b": keepalive\n\n"));
@@ -198,14 +258,14 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
                     None => break,
                 };
                 if committed { yield Ok(chunk); continue; }
-                // Once the bounded speculative buffer is full, commit it as the
-                // existing managed transport dispatcher does. Never mix models.
+                // A large reasoning-only prelude must not masquerade as visible
+                // output and disable the first-output deadline.
                 if prelude.len().saturating_add(chunk.len()) > MAX_PRELUDE_BYTES {
-                    committed = true;
+                    failure = Some((502, "Upstream pre-output buffer limit exceeded".to_string()));
                 } else {
                     match decoder.push(&chunk) {
                         Ok(events) => for event in events {
-                            match classify_sse_attempt(&event, ErrorPolicy::default(), chain.input.key.codex_fallback.enabled) {
+                            match classify_sse_attempt(&event, ErrorPolicy::default(), false) {
                                 SsePreludeDecision::Prelude => {},
                                 SsePreludeDecision::Commit => { committed = true; break; },
                                 SsePreludeDecision::Failure(status, message) => {
@@ -213,7 +273,7 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
                                 },
                             }
                         },
-                        Err(_) => committed = true,
+                        Err(error) => failure = Some((502, format!("Invalid upstream pre-output SSE: {error}"))),
                     }
                 }
                 if failure.is_some() { break; }
@@ -288,6 +348,11 @@ mod tests {
         LargeTextError,
         EmptyStream,
         DelayedSuccess,
+        SlowHeaders,
+        ThinkingOnly,
+        TextThenSlowEnd,
+        UnusedCursor,
+        LargeThinking,
     }
 
     #[derive(Clone)]
@@ -314,6 +379,28 @@ mod tests {
             .expect("lock recorded fallback attempts")
             .push((headers, body));
         let reply = &state.replies[index];
+        assert!(
+            !matches!(reply, Reply::UnusedCursor),
+            "timeout must skip remaining Cursor targets"
+        );
+        if matches!(reply, Reply::SlowHeaders) {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if matches!(reply, Reply::ThinkingOnly | Reply::TextThenSlowEnd) {
+            let text_first = matches!(reply, Reply::TextThenSlowEnd);
+            let frames = stream! {
+                yield Ok::<_, io::Error>(Bytes::from(event("response.created", json!({"type":"response.created","response":{"id":"slow-response","output":[]}}))));
+                let frame = if text_first { event("response.output_text.delta", json!({"type":"response.output_text.delta","delta":"early text"})) } else { event("response.reasoning_summary_text.delta", json!({"type":"response.reasoning_summary_text.delta","delta":"thinking only"})) };
+                yield Ok(Bytes::from(frame));
+                yield Ok(Bytes::from_static(b": heartbeat\n\n"));
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                yield Ok(Bytes::from(event("response.completed", json!({"type":"response.completed","response":{"id":"slow-response","status":"completed","output":[],"usage":{"input_tokens":11,"output_tokens":5}}}))));
+            };
+            return Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(frames))
+                .expect("valid test fixture");
+        }
         if matches!(reply, Reply::DelayedSuccess) {
             tokio::time::sleep(Duration::from_secs(31)).await;
         }
@@ -361,6 +448,12 @@ mod tests {
                 json!({"type":"message_start","message":{"id":format!("attempt-{index}"),"content":[],"usage":{"input_tokens":11}}}),
             )
         };
+        if matches!(reply, Reply::LargeThinking) {
+            frames += &event(
+                "response.reasoning_summary_text.delta",
+                json!({"type":"response.reasoning_summary_text.delta","delta":"x".repeat(MAX_PRELUDE_BYTES)}),
+            );
+        }
         if matches!(
             reply,
             Reply::Success
@@ -446,7 +539,12 @@ mod tests {
         }
         Response::builder()
             .header("content-type", "text/event-stream")
-            .body(Body::from(frames))
+            .body(Body::from_stream(futures_util::stream::iter(
+                frames
+                    .split_inclusive("\n\n")
+                    .map(|frame| Ok::<_, io::Error>(Bytes::copy_from_slice(frame.as_bytes())))
+                    .collect::<Vec<_>>(),
+            )))
             .expect("valid fallback chain fixture")
     }
 
@@ -485,6 +583,10 @@ mod tests {
         key_route: bool,
         grouped: bool,
     ) -> (StatusCode, HeaderMap, String, Vec<Value>, Vec<UsageEvent>) {
+        let intermediate_cursor = matches!(replies.get(1), Some(Reply::UnusedCursor));
+        let short_deadline = replies.iter().any(|reply| {
+            matches!(reply, Reply::SlowHeaders | Reply::ThinkingOnly | Reply::TextThenSlowEnd)
+        });
         let seen = Arc::new(Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -522,7 +624,12 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(index, model)| ModerationFallbackTarget {
-                    provider_type: "antigravity".into(),
+                    provider_type: if intermediate_cursor && index == 0 {
+                        "cursor"
+                    } else {
+                        "antigravity"
+                    }
+                    .into(),
                     base_url: url.clone(),
                     api_key: format!("antigravity-secret-{}", if grouped { 0 } else { index }),
                     model: (*model).into(),
@@ -532,6 +639,9 @@ mod tests {
         };
         let mut key = test_key();
         key.codex_fallback.enabled = key_route;
+        if short_deadline {
+            key.codex_fallback.first_output_timeout_seconds = Some(1);
+        }
         let response = dispatch(ModerationFallbackInput {
             key,
             provider_type: if responses { ProviderType::Codex } else { ProviderType::Kiro },
@@ -585,7 +695,11 @@ mod tests {
             .clone();
         let mut invocation = None;
         let mut ids = std::collections::HashSet::new();
-        for (index, (headers, _)) in requests.iter().enumerate() {
+        for (headers, body) in &requests {
+            let index = MODELS
+                .iter()
+                .position(|model| body["model"] == *model)
+                .expect("fixture model");
             let secret = if index == 0 {
                 "Bearer first-secret".to_owned()
             } else {
@@ -619,6 +733,81 @@ mod tests {
             requests.into_iter().map(|(_, body)| body).collect(),
             events,
         )
+    }
+
+    #[tokio::test]
+    async fn deadline_covers_headers_and_reasoning_and_discards_losing_response() {
+        for reply in [Reply::SlowHeaders, Reply::ThinkingOnly] {
+            let started = std::time::Instant::now();
+            let (_, _, body, seen, events) =
+                exercise_route(vec![reply, Reply::Success, Reply::Success], true, true, true, true)
+                    .await;
+            assert!(started.elapsed() < Duration::from_secs(2));
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[1]["model"], MODELS[1]);
+            assert!(!body.contains("slow-response") && !body.contains("thinking only"));
+            assert!(body.contains("response.completed"));
+            let successful = events
+                .iter()
+                .find(|e| e.mapped_model.as_deref() == Some(MODELS[1]))
+                .expect("valid test fixture");
+            let diag: Value = serde_json::from_str(
+                successful
+                    .routing_diagnostics_json
+                    .as_ref()
+                    .expect("valid test fixture"),
+            )
+            .expect("valid test fixture");
+            assert_eq!(
+                diag["moderation_fallback_chain"]["previous_attempts"][0]["status_code"],
+                504
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_reasoning_never_commits_an_unusable_response() {
+        let (_, _, body, seen, _) = exercise_route(
+            vec![Reply::LargeThinking, Reply::Success, Reply::Success],
+            true,
+            true,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(seen.len(), 2);
+        assert!(!body.contains("attempt-0"));
+        assert!(body.contains("response.completed"));
+    }
+
+    #[tokio::test]
+    async fn deadline_skips_intermediate_cursor_targets() {
+        let (_, _, body, seen, _) = exercise_route(
+            vec![Reply::ThinkingOnly, Reply::UnusedCursor, Reply::Success],
+            true,
+            true,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1]["model"], MODELS[2]);
+        assert!(!body.contains("slow-response"));
+        assert!(body.contains("response.completed"));
+    }
+
+    #[tokio::test]
+    async fn text_commits_before_deadline_and_final_antigravity_has_no_deadline() {
+        for replies in [vec![Reply::TextThenSlowEnd, Reply::Success, Reply::Success], vec![
+            Reply::Http(429),
+            Reply::ThinkingOnly,
+            Reply::Success,
+        ]] {
+            let (_, _, body, seen, _) = exercise_route(replies, true, true, true, true).await;
+            assert!(body.contains("slow-response"));
+            assert!(seen.len() <= 2);
+            assert!(body.contains("response.completed"));
+        }
     }
 
     #[tokio::test]
@@ -783,39 +972,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn independent_chain_discards_failed_text_but_never_replays_tools_or_unbounded_output() {
+    async fn independent_chain_commits_text_immediately_and_never_mixes_models() {
         for responses in [false, true] {
-            let (_, _, body, seen, events) = exercise_route(
-                vec![Reply::LateKvError, Reply::LateError, Reply::Success],
-                responses,
-                true,
-                true,
-                true,
-            )
-            .await;
-            assert_eq!(seen.len(), 3);
-            assert_eq!(events.len(), 3);
-            assert!(!body.contains("attempt-0") && !body.contains("attempt-1"), "{body}");
-            assert!(!body.contains("quota exhausted") && !body.contains("KV blob store"), "{body}");
-            assert_eq!(body.matches("final answer").count(), 1);
-            let success = events
-                .iter()
-                .find(|event| event.status_code == 200)
-                .expect("success usage");
-            let diagnostics: Value = serde_json::from_str(
-                success
-                    .routing_diagnostics_json
-                    .as_ref()
-                    .expect("diagnostics"),
-            )
-            .expect("JSON");
-            assert_eq!(diagnostics["moderation_fallback_chain"]["attempt"], 3);
-            assert_eq!(
-                diagnostics["moderation_fallback_chain"]["buffer_text_until_tool_or_terminal"],
-                true
-            );
-            for first in [Reply::ToolError, Reply::LargeTextError] {
-                let (_, _, body, seen, _) = exercise_route(
+            for first in [Reply::LateKvError, Reply::ToolError, Reply::LargeTextError] {
+                let (_, _, body, seen, events) = exercise_route(
                     vec![first, Reply::Success, Reply::Success],
                     responses,
                     true,
@@ -823,8 +983,20 @@ mod tests {
                     true,
                 )
                 .await;
-                assert_eq!(seen.len(), 1, "committed output must never be replayed");
-                assert!(body.contains("quota exhausted"));
+                assert_eq!(seen.len(), 1, "visible output must never be replayed");
+                assert_eq!(events.len(), 1);
+                assert!(body.contains("final answer"));
+                let diagnostics: Value = serde_json::from_str(
+                    events[0]
+                        .routing_diagnostics_json
+                        .as_ref()
+                        .expect("valid test fixture"),
+                )
+                .expect("valid test fixture");
+                assert_eq!(
+                    diagnostics["moderation_fallback_chain"]["buffer_text_until_tool_or_terminal"],
+                    false
+                );
             }
         }
     }

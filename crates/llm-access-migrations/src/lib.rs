@@ -521,6 +521,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "cursor_key_cache_rate",
         sql: include_str!("../migrations/postgres/0099_cursor_key_cache_rate.sql"),
     },
+    SqlMigration {
+        version: 100,
+        name: "key_reasoning_effort",
+        sql: include_str!("../migrations/postgres/0100_key_reasoning_effort.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

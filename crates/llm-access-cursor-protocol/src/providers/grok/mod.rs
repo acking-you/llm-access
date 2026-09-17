@@ -64,10 +64,13 @@ impl GrokProvider {
         };
         let mut candidates = managed.candidates(ManagedAccountProvider::Grok);
         if candidates.len() > 1 {
-            let offset =
-                GROK_ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
+            let offset = llm_access_managed_protocol::provider::session_route_rotation(
+                ctx.session_id.as_deref(),
+                GROK_ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize,
+            ) % candidates.len();
             candidates.rotate_left(offset);
         }
+        managed.order_by_allowance(&mut candidates);
         let max_swaps = managed.account_failover_limit(ManagedAccountProvider::Grok);
         // Admission failures consume no upstream-attempt budget. Scan the
         // whole model pool before considering a different transport/model.
@@ -225,6 +228,16 @@ impl GrokProvider {
             }
             let normalized = (|| -> anyhow::Result<bool> {
                 let mut changed = crate::openai::request::normalize_request(&mut value)?;
+                if value
+                    .get("prompt_cache_key")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|key| key.trim().is_empty())
+                {
+                    if let Some(session) = &ctx.session_id {
+                        value["prompt_cache_key"] = serde_json::json!(session);
+                        changed = true;
+                    }
+                }
                 let cached_searches = value["tools"]
                     .as_array()
                     .into_iter()
@@ -329,7 +342,7 @@ impl Provider for GrokProvider {
         if let Err(error) = assert_allowed_model(&resolved) {
             return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
         }
-        let translated = match translate_request(&body, resolved.clone()) {
+        let mut translated = match translate_request(&body, resolved.clone()) {
             Ok(value) => value,
             Err(error) => {
                 return json_error(
@@ -356,6 +369,9 @@ impl Provider for GrokProvider {
                     );
                 }
             }
+        }
+        if translated.prompt_cache_key.is_none() {
+            translated.prompt_cache_key = ctx.session_id.clone();
         }
         let compaction_headers = translate::request::grok_compaction_headers(&body);
         let translated = match serde_json::to_vec(&translated) {

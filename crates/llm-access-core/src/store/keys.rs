@@ -94,6 +94,9 @@ pub struct AdminKey {
     /// usage.
     #[serde(default)]
     pub cursor_cache_hit_rate_bps: u16,
+    /// Reasoning effort enforced by this key.
+    #[serde(default)]
+    pub reasoning_effort: crate::store::KeyReasoningEffort,
     /// Whether Codex fast/priority requests are allowed for this key.
     pub codex_fast_enabled: bool,
     /// Whether model profiles may activate Responses Lite for this key.
@@ -380,6 +383,8 @@ pub struct NewAdminKey {
     /// Cursor cache estimate in basis points; only fills missing upstream cache
     /// usage.
     pub cursor_cache_hit_rate_bps: u16,
+    /// Reasoning effort enforced by this key.
+    pub reasoning_effort: crate::store::KeyReasoningEffort,
     /// Key id.
     pub id: String,
     /// Human-readable name.
@@ -443,6 +448,8 @@ pub struct AdminKeyPatch {
     pub codex_fallback: Option<crate::store::CodexFallbackConfig>,
     /// Cursor cache estimate in basis points (0..=10000).
     pub cursor_cache_hit_rate_bps: Option<u16>,
+    /// Reasoning effort enforced by this key.
+    pub reasoning_effort: Option<crate::store::KeyReasoningEffort>,
     /// New Codex fast toggle.
     pub codex_fast_enabled: Option<bool>,
     /// New Codex Responses Lite toggle.
@@ -528,6 +535,7 @@ mod tests {
             moderation_fallback_enabled: false,
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
+            reasoning_effort: Default::default(),
             codex_fast_enabled: true,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,

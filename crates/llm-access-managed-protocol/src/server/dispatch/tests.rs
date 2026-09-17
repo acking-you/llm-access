@@ -503,6 +503,21 @@ async fn committed_text_or_tools_never_replay_even_when_error_shares_chunk() {
 
 
 #[test]
+fn empty_text_and_usage_are_not_visible_output() {
+    for data in [
+        json!({"type":"response.output_text.delta","delta":""}),
+        json!({"type":"content_block_delta","delta":{"type":"text_delta","text":""}}),
+        json!({"type":"message_delta","usage":{"output_tokens":1}}),
+    ] {
+        let event = crate::anthropic::sse::SseEvent {
+            event: None,
+            data: data.to_string(),
+        };
+        assert!(matches!(classify(&event), SsePreludeDecision::Prelude));
+    }
+}
+
+#[test]
 fn parameter_policy_context_and_ambiguous_errors_are_not_replayable() {
     for (status, message) in [
         (400, "unsupported Responses tool type"),
@@ -1181,7 +1196,7 @@ async fn ordinary_requests_also_exhaust_the_account_pool() {
 }
 
 #[tokio::test]
-async fn independent_chain_retries_all_accounts_after_buffered_text() {
+async fn independent_chain_never_replays_visible_text() {
     for responses in [false, true] {
         let (mut managed, leases) = exhaustion_context();
         managed
@@ -1210,8 +1225,8 @@ async fn independent_chain_retries_all_accounts_after_buffered_text() {
             .await
             .expect("body");
         let body = String::from_utf8_lossy(&body);
-        assert_eq!(calls.lock().expect("calls").len(), 4);
-        assert!(!body.contains("committed"), "failed text must be discarded: {body}");
+        assert_eq!(calls.lock().expect("calls").len(), 1);
+        assert!(body.contains("committed"), "first text must be forwarded immediately: {body}");
         assert!(body.contains("account quota exhausted"));
         assert_eq!(leases.load(Ordering::SeqCst), 0);
     }

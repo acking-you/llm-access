@@ -74,9 +74,13 @@ impl AntigravityProvider {
             managed.candidates(ManagedAccountProvider::Antigravity)
         };
         if candidates.len() > 1 {
-            let n = ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
+            let n = llm_access_managed_protocol::provider::session_route_rotation(
+                ctx.session_id.as_deref(),
+                ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize,
+            ) % candidates.len();
             candidates.rotate_left(n);
         }
+        managed.order_by_allowance(&mut candidates);
         let max_swaps = managed.account_failover_limit(ManagedAccountProvider::Antigravity);
         // Busy/RPM-blocked accounts must not hide later available accounts.
         // select_failover limits actual account swaps after admission.
@@ -376,10 +380,8 @@ fn validate_tool_results(body: &MessagesRequest) -> anyhow::Result<()> {
     Ok(())
 }
 fn messages_to_gemini(body: &MessagesRequest) -> Value {
-    let claude = body
-        .model
-        .as_deref()
-        .is_some_and(|model| normalize_model(model).starts_with("claude-"));
+    let model = normalize_model(body.model.as_deref().unwrap_or_default());
+    let claude = model.starts_with("claude-");
     let mut contents = Vec::new();
     let mut system = Vec::new();
     if let Some(s) = body.extra.get("system") {
@@ -465,7 +467,43 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
             generation["responseSchema"] = schema.clone();
         }
     }
-    if let Some(thinking) = body.extra.get("thinking")
+    if let Some(effort) = body
+        .extra
+        .get("output_config")
+        .and_then(|v| v.get("effort"))
+        .and_then(Value::as_str)
+    {
+        let include = body
+            .extra
+            .get("thinking")
+            .and_then(|v| v.get("display"))
+            .and_then(Value::as_str)
+            != Some("omitted");
+        if !claude && model.starts_with("gemini-3") {
+            let level = match effort {
+                "low" | "minimal" | "fast" => "low",
+                "medium" if model.contains("flash") => "medium",
+                _ => "high",
+            };
+            generation["thinkingConfig"] = json!({"includeThoughts":include,"thinkingLevel":level});
+        } else {
+            // Cloud Code exposes Claude's budget-based contract, not its native
+            // output_config API. Keep the budget below the caller's output cap.
+            let budget: u32 = match effort {
+                "low" | "minimal" | "fast" => 1024,
+                "medium" => 8192,
+                "high" => 24576,
+                _ => 32768,
+            };
+            let budget = body
+                .max_tokens
+                .map_or(budget, |max| budget.min(max.saturating_sub(1)));
+            if !claude || budget >= 1024 {
+                generation["thinkingConfig"] =
+                    json!({"includeThoughts":include,"thinkingBudget":budget});
+            }
+        }
+    } else if let Some(thinking) = body.extra.get("thinking")
         && thinking["type"] == "enabled"
     {
         generation["thinkingConfig"] =
@@ -937,6 +975,20 @@ fn internal_endpoint(base: &str, action: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_effort_maps_to_cloud_code_thinking_contract() {
+        for (model, expected) in [
+            ("gemini-3.8-flash", json!({"includeThoughts":true,"thinkingLevel":"medium"})),
+            ("claude-sonnet-4-6", json!({"includeThoughts":true,"thinkingBudget":8192})),
+        ] {
+            let request: MessagesRequest = serde_json::from_value(json!({"model":model,"max_tokens":16384,"messages":[{"role":"user","content":"hello"}],"output_config":{"effort":"medium"}})).expect("valid test fixture");
+            assert_eq!(
+                messages_to_gemini(&request)["generationConfig"]["thinkingConfig"],
+                expected
+            );
+        }
+    }
 
     #[test]
     fn gemini_request_preserves_tools_images_thinking_and_json_mode() {

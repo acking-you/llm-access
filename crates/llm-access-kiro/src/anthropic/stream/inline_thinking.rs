@@ -53,6 +53,21 @@ fn is_quote_char(buffer: &str, pos: usize) -> bool {
         .unwrap_or(false)
 }
 
+/// Only retain a possible split opening tag (and its quote context). Ordinary
+/// short text must not wait for a later token or disappear on a stream error.
+pub(super) fn safe_prefix_before_thinking_tag(buffer: &str) -> usize {
+    const TAG: &str = "<thinking>";
+    let pending = (1..TAG.len())
+        .rev()
+        .find(|len| buffer.ends_with(&TAG[..*len]))
+        .unwrap_or(0);
+    let mut safe = buffer.len() - pending;
+    if safe > 0 && is_quote_char(buffer, safe - 1) {
+        safe -= 1;
+    }
+    safe
+}
+
 /// Finds `<thinking>` that is not inside quotes. Skips false positives
 /// where the tag is adjacent to quote characters.
 pub fn find_real_thinking_start_tag(buffer: &str) -> Option<usize> {

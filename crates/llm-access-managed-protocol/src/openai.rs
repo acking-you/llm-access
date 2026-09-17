@@ -86,6 +86,9 @@ pub fn responses_to_messages(body: &Value) -> anyhow::Result<MessagesRequest> {
     if let Some(top_p) = body.get("top_p") {
         extra.insert("top_p".into(), top_p.clone());
     }
+    if let Some(key) = body.get("prompt_cache_key") {
+        extra.insert("prompt_cache_key".into(), key.clone());
+    }
     if let Some(previous) = body.get("previous_response_id") {
         extra.insert("previous_response_id".into(), previous.clone());
     }
@@ -470,6 +473,7 @@ pub struct AnthropicToResponses {
     usage_provenance: Option<crate::usage::UsageProvenanceHandle>,
     buffer: Vec<u8>,
     id: String,
+    created_at: i64,
     model: String,
     function_names: request::FunctionNames,
     started: bool,
@@ -548,6 +552,7 @@ impl AnthropicToResponses {
     pub fn new(id: String, model: String) -> Self {
         Self {
             id,
+            created_at: time::OffsetDateTime::now_utc().unix_timestamp(),
             model,
             ..Self::default()
         }
@@ -1474,11 +1479,13 @@ impl AnthropicToResponses {
         json!({
             "id": self.id,
             "object": "response",
-            "created_at": 0,
+            "created_at": self.created_at,
             "model": self.model,
             "status": status,
             "output": output,
-            "usage": self.usage_object()
+            "usage": self.usage_object(),
+            "error": null,
+            "incomplete_details": null
         })
     }
 
@@ -1584,7 +1591,7 @@ pub(crate) fn messages_json_to_responses_with_usage(
             json!({
                 "id": id,
                 "object": "response",
-                "created_at": 0,
+                "created_at": time::OffsetDateTime::now_utc().unix_timestamp(),
                 "model": model,
                 "status": "failed",
                 "output": [],

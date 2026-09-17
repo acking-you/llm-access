@@ -705,6 +705,9 @@ pub(crate) struct CreateLlmGatewayKeyRequest {
     /// usage.
     #[serde(default)]
     cursor_cache_hit_rate_bps: u16,
+    /// Reasoning effort enforced by this key.
+    #[serde(default)]
+    reasoning_effort: llm_access_core::store::KeyReasoningEffort,
     name: String,
     quota_billable_limit: u64,
     #[serde(default)]
@@ -758,6 +761,8 @@ pub(crate) struct PatchLlmGatewayKeyRequest {
     codex_fallback: Option<core_store::CodexFallbackConfig>,
     /// Cursor cache estimate in basis points (0..=10000).
     cursor_cache_hit_rate_bps: Option<u16>,
+    /// Reasoning effort enforced by this key.
+    reasoning_effort: Option<llm_access_core::store::KeyReasoningEffort>,
     #[serde(default)]
     codex_fast_enabled: Option<bool>,
     #[serde(default)]

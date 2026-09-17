@@ -2,7 +2,7 @@ import type { JsonObject } from "./model";
 import { asArray, asObject, boolValue, text } from "./model";
 
 export function defaultCodexFallback(): JsonObject {
-  return { enabled: false, targets: [
+  return { enabled: false, first_output_timeout_seconds: 10, targets: [
     { provider_type: "cursor", model: "grok-4.6" },
     { provider_type: "antigravity", model: "gemini-3.8-flash-tiered" },
   ] };
@@ -22,6 +22,7 @@ export function CodexFallbackEditor({ value, onChange }: { value: JsonObject; on
     <label className="console-typed-toggle"><input type="checkbox" checked={enabled} onChange={event => onChange({ ...value, enabled: event.target.checked })} /><span><b>启用此 Key 的独立模型链</b><small>开启后跳过网关内容审核与审核封禁检查，直接按下面的顺序调用；不使用 Codex 账号或账号组。</small></span></label>
     {enabled ? <>
       <p>当前渠道账号池不可用、RPM 已满或请求失败时尝试下一项；开始输出后不再切换。支持 HTTP Responses、Messages 与 Chat Completions。</p>
+      <label className="console-form-field"><span>Grok / Cursor 首次输出超时（秒）</span><input type="number" min="1" max="300" placeholder="不限制" value={value.first_output_timeout_seconds === null ? "" : Number(value.first_output_timeout_seconds ?? 10)} onChange={event => onChange({ ...value, first_output_timeout_seconds: event.target.value === "" ? null : Number(event.target.value) })} /><small>默认 10 秒。尚未输出文字或工具调用时，超时直接转入后面的 Antigravity 链；留空关闭。心跳和纯思考不计为首次输出。</small></label>
       {targets.map((target, index) => <div className="console-codex-fallback-target" key={index}>
         <label className="console-form-field"><span>第 {index + 1} 项 · 账号池</span><select value={text(target.provider_type, "cursor")} onChange={event => setTargets(targets.map((item, i) => i === index ? { ...item, provider_type: event.target.value } : item))}><option value="cursor">Cursor</option><option value="antigravity">Antigravity</option></select></label>
         <label className="console-form-field"><span>模型 ID</span><input required maxLength={200} value={text(target.model, "")} onChange={event => setTargets(targets.map((item, i) => i === index ? { ...item, model: event.target.value } : item))} /></label>

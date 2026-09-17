@@ -22,6 +22,7 @@ async fn codex_key_fallback_round_trips_through_admin_auth_and_restart() {
         .expect("read")
         .expect("key");
     assert!(!key.codex_fallback.enabled);
+    assert_eq!(key.reasoning_effort, llm_access_core::store::KeyReasoningEffort::Medium);
     // The API authenticates through its local replica. Prime that path before
     // toggling the policy so the test also catches stale live key settings.
     let cache = crate::local_dispatch_cache::LocalDispatchCache::empty();
@@ -40,11 +41,18 @@ async fn codex_key_fallback_round_trips_through_admin_auth_and_restart() {
             enabled,
             ..Default::default()
         };
+        expected.first_output_timeout_seconds = if enabled { Some(7) } else { None };
+        let effort = if enabled {
+            llm_access_core::store::KeyReasoningEffort::Low
+        } else {
+            llm_access_core::store::KeyReasoningEffort::Xhigh
+        };
         expected.targets.reverse();
         expected.targets[0].model = "gemini-custom-model".into();
         let patched = repo
             .patch_admin_key("key-1", llm_access_core::store::AdminKeyPatch {
                 codex_fallback: Some(expected.clone()),
+                reasoning_effort: Some(effort),
                 cursor_cache_hit_rate_bps: Some(if enabled { 7500 } else { 0 }),
                 request_max_concurrency: Some(Some(7)),
                 request_min_start_interval_ms: Some(Some(12)),
@@ -55,6 +63,7 @@ async fn codex_key_fallback_round_trips_through_admin_auth_and_restart() {
             .expect("patch")
             .expect("key");
         assert_eq!(patched.codex_fallback, expected);
+        assert_eq!(patched.reasoning_effort, effort);
         let rate = if enabled { 7500 } else { 0 };
         assert_eq!(patched.cursor_cache_hit_rate_bps, rate);
         let auth = repo
@@ -63,6 +72,14 @@ async fn codex_key_fallback_round_trips_through_admin_auth_and_restart() {
             .expect("auth")
             .expect("key");
         assert_eq!(auth.codex_fallback, expected);
+        assert_eq!(auth.reasoning_effort, effort);
+        assert_eq!(
+            cache
+                .authenticate(&key.key_hash)
+                .expect("valid test fixture")
+                .reasoning_effort,
+            effort
+        );
         assert_eq!(auth.cursor_cache_hit_rate_bps, rate);
         assert_eq!(
             cache
@@ -108,6 +125,15 @@ async fn codex_key_fallback_round_trips_through_admin_auth_and_restart() {
             })
             .await
             .expect("page");
+        assert_eq!(
+            listed
+                .keys
+                .iter()
+                .find(|key| key.id == "key-1")
+                .expect("valid test fixture")
+                .reasoning_effort,
+            effort
+        );
         assert_eq!(
             listed
                 .keys

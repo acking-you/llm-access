@@ -87,14 +87,19 @@ impl Plan {
         // A Gemini-empty account starts with its Claude allowance. Exhaust
         // every account's first funded choice before any second choice.
         for round in 0..models.len() {
-            for choice in &choices {
-                if let Some((credential, model)) = choice.get(round) {
-                    routes.push_back(Route {
-                        credential: credential.clone(),
-                        model: model.clone(),
-                        round,
-                    });
-                }
+            let mut round_choices: Vec<_> = choices
+                .iter()
+                .filter_map(|choice| choice.get(round))
+                .collect();
+            round_choices.sort_by_cached_key(|(account, model)| {
+                std::cmp::Reverse(context.allowance_rank(&account.account_name, model))
+            });
+            for (credential, model) in round_choices {
+                routes.push_back(Route {
+                    credential: credential.clone(),
+                    model: model.clone(),
+                    round,
+                });
             }
         }
         Self {
@@ -227,6 +232,39 @@ mod tests {
             unreachable!()
         }
     }
+    #[test]
+    fn descending_available_allowance_wins_before_unknown_accounts() {
+        for quotas in
+            [vec![("a", "gemini", Some(0.2), None), ("b", "gemini", Some(0.8), None)], vec![(
+                "b",
+                "gemini",
+                Some(0.8),
+                None,
+            )]]
+        {
+            let (ctx, _) = setup(&quotas, None);
+            let context = ctx.managed_context.as_ref().expect("valid test fixture");
+            let plan = Plan::new(context, "gemini", 0);
+            assert_eq!(plan.routes[0].credential.account_name, "b");
+            assert_eq!(plan.routes[0].model, "gemini");
+            assert_eq!(plan.routes[1].credential.account_name, "a");
+            assert_eq!(plan.routes[1].round, 0);
+        }
+        let (ctx, _) = setup(
+            &[
+                ("a", "gemini", Some(0.0), None),
+                ("a", "claude", Some(0.9), None),
+                ("b", "gemini", Some(0.5), None),
+            ],
+            None,
+        );
+        let plan =
+            Plan::new(ctx.managed_context.as_ref().expect("valid test fixture"), "gemini", 1);
+        assert_eq!(plan.routes[0].credential.account_name, "a");
+        assert_eq!(plan.routes[0].model, "claude");
+        assert_eq!(plan.routes[1].model, "gemini");
+    }
+
     fn setup(
         quotas: &[(&str, &str, Option<f64>, Option<&str>)],
         busy: Option<&str>,

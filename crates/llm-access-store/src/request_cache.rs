@@ -121,6 +121,9 @@ pub(crate) struct CachedAuthenticatedKey {
     /// usage.
     #[serde(default)]
     pub cursor_cache_hit_rate_bps: u16,
+    /// Reasoning effort enforced by this key.
+    #[serde(default)]
+    pub reasoning_effort: llm_access_core::store::KeyReasoningEffort,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1193,6 +1196,7 @@ mod tests {
             moderation_fallback_enabled: false,
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
+            reasoning_effort: Default::default(),
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
@@ -1427,6 +1431,7 @@ mod tests {
             moderation_fallback_enabled: false,
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
+            reasoning_effort: Default::default(),
             codex_responses_lite_enabled: false,
             codex_full_request_logging_enabled: true,
             codex_account_rpm_exempt: true,

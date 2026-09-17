@@ -16,7 +16,7 @@ use super::{
     inline_thinking::{
         build_inline_thinking_content_blocks, find_real_thinking_end_tag,
         find_real_thinking_end_tag_at_buffer_end, find_real_thinking_start_tag,
-        strip_inline_thinking_content,
+        safe_prefix_before_thinking_tag, strip_inline_thinking_content,
     },
     signature::synthetic_thinking_signature,
     sse_event::SseEvent,
@@ -929,11 +929,7 @@ impl StreamContext {
                         ));
                     }
                 } else {
-                    let target_len = self
-                        .thinking_buffer
-                        .len()
-                        .saturating_sub("<thinking>".len());
-                    let safe_len = find_char_boundary(&self.thinking_buffer, target_len);
+                    let safe_len = safe_prefix_before_thinking_tag(&self.thinking_buffer);
                     if safe_len > 0 {
                         let safe = self.thinking_buffer[..safe_len].to_string();
                         if !safe.trim().is_empty() {
@@ -1451,6 +1447,34 @@ mod tests {
             HashMap::new(),
             None,
         )
+    }
+
+    #[test]
+    fn adaptive_thinking_forwards_short_text_and_retains_split_opening_tags() {
+        let mut ctx = context(true);
+        ctx.generate_initial_events();
+        assert!(ctx
+            .process_assistant_response("hi")
+            .iter()
+            .any(|e| e.data["delta"]["text"] == "hi"));
+        for split in 1.."<thinking>".len() {
+            let mut ctx = context(true);
+            ctx.generate_initial_events();
+            let tag = "<thinking>";
+            let first = ctx.process_assistant_response(&tag[..split]);
+            assert!(first
+                .iter()
+                .all(|e| e.data["delta"]["type"] != "text_delta"));
+            ctx.process_assistant_response(&format!(
+                "{}reason</thinking>\n\nanswer",
+                &tag[split..]
+            ));
+            ctx.generate_final_events();
+            let blocks = ctx.final_content_blocks();
+            assert_eq!(blocks[0]["type"], "thinking");
+            assert_eq!(blocks[0]["thinking"], "reason");
+            assert_eq!(blocks[1]["text"], "answer");
+        }
     }
 
     #[test]

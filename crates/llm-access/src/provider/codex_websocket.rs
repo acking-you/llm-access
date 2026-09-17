@@ -849,6 +849,10 @@ async fn relay_websocket(
                         );
                     }
                     meta.last_message_content = extract_last_message_content(&body).ok().flatten();
+                    let mut value = value;
+                    if is_responses_inference_path(&endpoint) {
+                        key.reasoning_effort.apply(&mut value, false);
+                    }
                     let mut prepared = match websocket_prepared_request(
                         &value,
                         body.clone(),
@@ -1537,6 +1541,10 @@ async fn relay_websocket(
                             }
                             meta.last_message_content =
                                 extract_last_message_content(&body).ok().flatten();
+                            let mut value = value;
+                            if is_responses_inference_path(&endpoint) {
+                                key.reasoning_effort.apply(&mut value, false);
+                            }
                             let mut prepared = match websocket_prepared_request(
                                 &value,
                                 body.clone(),
@@ -2247,6 +2255,7 @@ fn validate_client_frame(
         prepare_responses_websocket_request_for_endpoint(
             &mut value,
             CodexRequestPolicy {
+                reasoning_effort: None,
                 client_version,
                 responses_lite_enabled,
             },

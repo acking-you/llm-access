@@ -60,6 +60,8 @@ pub struct AuthenticatedKey {
     /// Cursor cache estimate in basis points; only fills missing upstream cache
     /// usage.
     pub cursor_cache_hit_rate_bps: u16,
+    /// Reasoning effort enforced by this key.
+    pub reasoning_effort: crate::store::KeyReasoningEffort,
 }
 
 /// Resolved proxy settings for one upstream provider request.

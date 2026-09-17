@@ -44,6 +44,7 @@ interface KeyDraft {
   moderationEnabled: boolean;
   moderationFallbackEnabled: boolean;
   codexFallback: JsonObject;
+  reasoningEffort: string;
   cursorCachePercent: string;
   codexFastEnabled: boolean;
   codexResponsesLiteEnabled: boolean;
@@ -103,6 +104,7 @@ function draftFromKey(keyItem: JsonObject): KeyDraft {
     modelChannelPreferences: asObject(keyItem.kiro_model_channel_preferences),
     moderationEnabled: boolValue(keyItem.moderation_enabled),
     moderationFallbackEnabled: boolValue(keyItem.moderation_fallback_enabled),
+    reasoningEffort: text(keyItem.reasoning_effort, "medium"),
     cursorCachePercent: String(numberValue(keyItem.cursor_cache_hit_rate_bps, 0) / 100),
     codexFallback: isObject(keyItem.codex_fallback) ? structuredClone(keyItem.codex_fallback) : defaultCodexFallback(),
     codexFastEnabled: boolValue(keyItem.codex_fast_enabled),
@@ -138,6 +140,7 @@ function keyMutationBody(provider: InventoryProvider, draft: KeyDraft): JsonObje
   if (!Number.isFinite(cursorCachePercent) || cursorCachePercent < 0 || cursorCachePercent > 100) throw new Error("Cursor 缓存估算比例应在 0–100% 之间。");
   return {
     ...(provider === "cursor" || provider === "codex" ? { cursor_cache_hit_rate_bps: Math.round(cursorCachePercent * 100) } : {}),
+    reasoning_effort: draft.reasoningEffort,
     name: draft.name.trim(),
     status: draft.status,
     quota_billable_limit: quotaLimit,
@@ -412,6 +415,7 @@ export function KeyEditor(props: KeyEditorProps) {
           <label className="console-form-field"><span>名称</span><input value={draft.name} required onChange={(event) => update({ name: event.target.value })} /></label>
           <label className="console-form-field"><span>状态</span><select value={draft.status} onChange={(event) => update({ status: event.target.value })}><option value="active">Active</option><option value="disabled">Disabled</option></select></label>
           <label className="console-form-field"><span>Billable 额度</span><input type="number" min="0" required value={draft.quota} onChange={(event) => update({ quota: event.target.value })} /></label>
+          <label className="console-form-field"><span>思考等级</span><select value={draft.reasoningEffort} onChange={event => update({ reasoningEffort: event.target.value })}>{["low", "medium", "high", "xhigh", "max"].map(effort => <option key={effort} value={effort}>{effort === "medium" ? "medium（默认）" : effort}</option>)}</select><small>始终覆盖客户端设置；不支持的等级按上游模型能力转换。</small></label>
           {props.provider !== "kiro" ? <><label className="console-form-field"><span>最大并发</span><input type="number" min="0" value={draft.requestMax} placeholder="不限制" onChange={(event) => update({ requestMax: event.target.value })} /><small>留空表示不限制。</small></label><label className="console-form-field"><span>最小起步间隔（ms）</span><input type="number" min="0" value={draft.requestMin} placeholder="不限制" onChange={(event) => update({ requestMin: event.target.value })} /><small>留空表示不额外限制。</small></label>{props.provider === "codex" ? <ToggleField checked={draft.publicVisible} label="公开可见" description={draft.publicVisible ? "当前会出现在公开 Key 列表。" : "仅管理控制台可见。"} onChange={(publicVisible) => update({ publicVisible })} /> : null}</> : null}
         </div>
       </section>

@@ -243,6 +243,7 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         "session_id": request.session_id,
         "client_type": request.client_type,
         "effort": request.effort,
+        "key_reasoning_effort": request.request_metadata.key_reasoning_effort,
         "transport": request.provider,
         "transport_attempts": request.transport_attempts,
         "stream_chunks": request.stream_chunks,

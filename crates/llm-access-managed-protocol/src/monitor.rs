@@ -548,6 +548,23 @@ impl MonitorHandle {
         });
     }
 
+    /// Elapsed time to the first real text/tool output, excluding SSE metadata
+    /// and keepalives. Kept separate from first_sse_write_ms.
+    pub fn first_visible_output(&self, request_id: &str) {
+        self.update_active(request_id, |request| {
+            let elapsed = request
+                .started_instant
+                .elapsed()
+                .as_millis()
+                .min(i64::MAX as u128) as i64;
+            request
+                .request_metadata
+                .phase_ms
+                .entry("first_visible_output_elapsed_ms".into())
+                .or_insert(elapsed);
+        });
+    }
+
     /// Record one retry that stays on the current account.
     pub fn same_account_retry(&self, request_id: impl AsRef<str>, reason: impl Into<String>) {
         let reason = reason.into();
