@@ -145,6 +145,12 @@ fn decode_key_bundle(row: &PgRow) -> anyhow::Result<KeyBundle> {
             request_max_concurrency: row.get(16),
             request_min_start_interval_ms: row.get(17),
             moderation_enabled: row.get_optional_bool("moderation_enabled").unwrap_or(true),
+            cursor_cache_hit_rate_bps: row
+                .try_get_optional_string("cursor_cache_hit_rate_bps")?
+                .as_deref()
+                .unwrap_or("0")
+                .parse()
+                .context("decode Cursor cache rate")?,
             codex_fallback: serde_json::from_str(
                 row.try_get_optional_string("codex_fallback")?
                     .as_deref()
@@ -262,6 +268,7 @@ pub fn admin_key_from_bundle(bundle: &KeyBundle) -> AdminKey {
         moderation_enabled: bundle.route.moderation_enabled,
         moderation_fallback_enabled: bundle.route.moderation_fallback_enabled,
         codex_fallback: bundle.route.codex_fallback.clone(),
+        cursor_cache_hit_rate_bps: bundle.route.cursor_cache_hit_rate_bps,
         codex_fast_enabled: bundle.route.codex_fast_enabled,
         codex_responses_lite_enabled: bundle.route.codex_responses_lite_enabled,
         codex_full_request_logging_enabled: bundle.route.codex_full_request_logging_enabled,

@@ -62,3 +62,19 @@ test("other providers and malformed data do not acquire Cursor semantics", () =>
     assert.equal(cursorUsageTokens({ routing_diagnostics_json: value }), null);
   }
 });
+
+test("configured Cursor estimates are visible on direct and source-key events", () => {
+  const estimation = { input_tokens: true, output_tokens: true, cache_read_tokens: true, cache_write_tokens: true, cache_hit_rate_bps: 7500 };
+  const value = cursorUsageTokens({ routing_diagnostics_json: {
+    protocol: "cursor-agent-run", cursor_usage: { input_tokens: null, output_tokens: null, estimated_input_tokens: 1000, estimated_output_tokens: 37 },
+    cursor_usage_accounting: { input_tokens: 1000, output_tokens: 37 },
+    cursor_usage_estimation: estimation, cache_read_tokens: 750, cache_write_tokens: 0,
+  }});
+  assert.deepEqual([value.input, value.uncached, value.read, value.output], [1000, 250, 750, 37]);
+  assert.match(value.source, /估算.*75%/);
+  const source = cursorUsageTokens({ routing_diagnostics_json: { moderation_fallback: { provider_usage_body: { samples: [{ usage: {
+    input_tokens: 1000, output_tokens: 37, input_tokens_details: { cached_tokens: 750, cache_write_tokens: 0 }, estimation,
+  }}] } } } });
+  assert.deepEqual([source.input, source.uncached, source.read, source.output], [1000, 250, 750, 37]);
+  assert.match(source.source, /估算.*75%/);
+});

@@ -85,7 +85,8 @@ use crate::{
             estimate_rendered_prompt_tokens,
         },
         tool_bridge::{
-            advertised_tool_names, can_bridge_cursor_native_tools, start_cursor_tool_bridge,
+            advertised_tool_names, can_bridge_cursor_native_tools,
+            start_cursor_tool_bridge_with_usage,
         },
     },
 };
@@ -981,7 +982,7 @@ fn live_sse_recording_usage(
     events: mpsc::Receiver<LiveEventResult>,
     message_id: String,
     wire_model: String,
-    estimated_input: u64,
+    estimated_input: impl Into<usage::CursorUsageEstimate>,
     monitor: Option<(crate::monitor::MonitorHandle, String)>,
     compaction_mode: bool,
 ) -> Response {
@@ -2837,7 +2838,7 @@ fn spawn_streaming_live_sse(
     client_type: String,
     message_id: String,
     wire_model: String,
-    estimated_input: u64,
+    estimated_input: impl Into<usage::CursorUsageEstimate>,
     monitor: Option<(crate::monitor::MonitorHandle, String)>,
 ) -> Response {
     let sid_for_sse = sid.clone();
@@ -3714,7 +3715,7 @@ async fn live_downstream_response(
     events: mpsc::Receiver<LiveEventResult>,
     message_id: String,
     wire_model: String,
-    estimated_input: u64,
+    estimated_input: impl Into<usage::CursorUsageEstimate>,
     monitor: Option<(crate::monitor::MonitorHandle, String)>,
     compaction_mode: bool,
 ) -> Response {
@@ -3746,7 +3747,7 @@ async fn collect_live_events_to_json(
     mut events: mpsc::Receiver<LiveEventResult>,
     message_id: &str,
     model: &str,
-    estimated_input: u64,
+    estimated_input: impl Into<usage::CursorUsageEstimate>,
     compaction_mode: bool,
 ) -> Result<(serde_json::Value, usage::UsageProvenance), String> {
     let mut acc = AnthropicJsonAcc::new_mode(estimated_input, compaction_mode);
@@ -3787,7 +3788,7 @@ async fn live_json_recording_usage(
     events: mpsc::Receiver<LiveEventResult>,
     message_id: String,
     wire_model: String,
-    estimated_input: u64,
+    estimated_input: impl Into<usage::CursorUsageEstimate>,
     monitor: Option<(crate::monitor::MonitorHandle, String)>,
     compaction_mode: bool,
 ) -> Response {
@@ -4611,7 +4612,13 @@ impl Provider for CursorProvider {
             // original user text against a stale/zombie MCP checkpoint.
             delta_only: !xai_compact && continuation.has_checkpoint && !client_only_continuation,
         });
-        let estimated_input = estimate_rendered_prompt_tokens(&parts);
+        let estimated_input = usage::CursorUsageEstimate {
+            input_tokens: estimate_rendered_prompt_tokens(&parts),
+            cache_hit_rate_bps: ctx
+                .managed_context
+                .as_ref()
+                .map_or(0, |context| context.request_metadata.cursor_cache_hit_rate_bps),
+        };
         // Normal checkpoint-backed starts send only images from the current
         // user turn. A tool-result-only request additionally retains historical
         // image bytes for the specific recovery that clears the conversation
@@ -5104,20 +5111,22 @@ impl Provider for CursorProvider {
         usage_handle.set(usage.clone());
         let mut response = if want_stream {
             let bytes = if bridge_eligible {
-                start_cursor_tool_bridge(
+                start_cursor_tool_bridge_with_usage(
                     &message_id,
                     &wire_model,
                     &events,
                     Some(allowed),
                     Box::new(|| uuid::Uuid::new_v4().simple().to_string()),
+                    estimated_input,
                 )
             } else {
-                sse::frame_cursor_events(
+                sse::frame_cursor_events_with_usage(
                     &events,
                     &message_id,
                     &wire_model,
                     Some(&allowed),
                     xai_compact,
+                    usage.clone(),
                 )
             };
             if let Some(monitor) = ctx.monitor.as_ref() {

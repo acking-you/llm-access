@@ -11577,7 +11577,7 @@ pub fn live_sse_response(
     events: mpsc::Receiver<LiveEventResult>,
     message_id: String,
     model: String,
-    estimated_input_tokens: u64,
+    estimated_input_tokens: impl Into<super::usage::CursorUsageEstimate>,
     monitor: Option<(crate::monitor::MonitorHandle, String)>,
     compaction_mode: bool,
 ) -> Response {
@@ -11602,7 +11602,7 @@ pub fn live_sse_response(
     } else {
         CursorSseEncoder::new(message_id, model)
     };
-    encoder.seed_estimated_input_tokens(estimated_input_tokens);
+    encoder.seed_usage_estimate(estimated_input_tokens.into());
     update_live_usage(&monitor, &encoder);
     let usage_handle = encoder.usage_handle();
 

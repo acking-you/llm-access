@@ -525,7 +525,14 @@ pub(crate) fn normalize_key_patch(
         .as_deref()
         .map(normalize_kiro_policy_fallback_model)
         .transpose()?;
+    if request
+        .cursor_cache_hit_rate_bps
+        .is_some_and(|rate| rate > 10_000)
+    {
+        return Err(bad_request("cursor_cache_hit_rate_bps must be between 0 and 10000"));
+    }
     Ok(AdminKeyPatch {
+        cursor_cache_hit_rate_bps: request.cursor_cache_hit_rate_bps,
         name,
         status,
         public_visible: request.public_visible,

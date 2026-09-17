@@ -1001,6 +1001,7 @@ function TypedValueFields(props: { value: JsonValue; initialValue?: JsonValue; r
     if (key === "auth_json") {
       return <StructuredJsonField key={path.join(".")} label="完整 auth.json" value={value} onChange={set} />;
     }
+    if (key === "cursor_cache_hit_rate_bps") return <label className="console-form-field" key={path.join(".")}><span>Cursor 缓存估算比例（%）</span><input type="number" min="0" max="100" step="0.01" value={typeof value === "number" ? value / 100 : 0} onChange={event => set(Math.round(Number(event.target.value) * 100))} /><small>0–100%，默认 0%。仅补充 Cursor 未报告的缓存计数；Grok 保留上游真实 Usage。</small></label>;
     if (key === "codex_fallback" && isObject(value)) return <CodexFallbackEditor key={path.join(".")} value={value} onChange={set} />;
     if (isObject(value) && (key.includes("_map") || key.includes("preferences"))) {
       return <VisualMapField key={path.join(".")} label={fieldLabel(key)} value={value} onChange={set} />;

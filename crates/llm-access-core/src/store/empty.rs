@@ -683,6 +683,7 @@ impl AdminKeyStore for EmptyAdminKeyStore {
             moderation_enabled: true,
             moderation_fallback_enabled: false,
             codex_fallback: key.codex_fallback.clone(),
+            cursor_cache_hit_rate_bps: key.cursor_cache_hit_rate_bps,
             codex_fast_enabled: true,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,

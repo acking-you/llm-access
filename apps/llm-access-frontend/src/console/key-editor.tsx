@@ -44,6 +44,7 @@ interface KeyDraft {
   moderationEnabled: boolean;
   moderationFallbackEnabled: boolean;
   codexFallback: JsonObject;
+  cursorCachePercent: string;
   codexFastEnabled: boolean;
   codexResponsesLiteEnabled: boolean;
   codexFullRequestLoggingEnabled: boolean;
@@ -102,6 +103,7 @@ function draftFromKey(keyItem: JsonObject): KeyDraft {
     modelChannelPreferences: asObject(keyItem.kiro_model_channel_preferences),
     moderationEnabled: boolValue(keyItem.moderation_enabled),
     moderationFallbackEnabled: boolValue(keyItem.moderation_fallback_enabled),
+    cursorCachePercent: String(numberValue(keyItem.cursor_cache_hit_rate_bps, 0) / 100),
     codexFallback: isObject(keyItem.codex_fallback) ? structuredClone(keyItem.codex_fallback) : defaultCodexFallback(),
     codexFastEnabled: boolValue(keyItem.codex_fast_enabled),
     codexResponsesLiteEnabled: boolValue(keyItem.codex_responses_lite_enabled),
@@ -132,7 +134,10 @@ function keyMutationBody(provider: InventoryProvider, draft: KeyDraft): JsonObje
   if (quotaLimit === null) throw new Error("Billable 额度不能为空。");
   const requestMax = provider !== "kiro" ? parseOptionalInteger(draft.requestMax, "最大并发") : null;
   const requestMin = provider !== "kiro" ? parseOptionalInteger(draft.requestMin, "最小起步间隔") : null;
+  const cursorCachePercent = Number(draft.cursorCachePercent || "0");
+  if (!Number.isFinite(cursorCachePercent) || cursorCachePercent < 0 || cursorCachePercent > 100) throw new Error("Cursor 缓存估算比例应在 0–100% 之间。");
   return {
+    ...(provider === "cursor" || provider === "codex" ? { cursor_cache_hit_rate_bps: Math.round(cursorCachePercent * 100) } : {}),
     name: draft.name.trim(),
     status: draft.status,
     quota_billable_limit: quotaLimit,
@@ -430,6 +435,11 @@ export function KeyEditor(props: KeyEditorProps) {
           {props.provider === "kiro" ? <MappingEditor title="模型账号组偏好" description="指定模型优先使用的账号组。" value={draft.modelGroupPreferences} keyOptions={modelOptions} valueOptions={groupOptions} onChange={(modelGroupPreferences) => update({ modelGroupPreferences })} /> : null}
           {props.provider === "kiro" ? <MappingEditor title="模型直连通道偏好" description="指定模型优先使用的 Anthropic 通道。" value={draft.modelChannelPreferences} keyOptions={modelOptions} valueOptions={channelOptions} onChange={(modelChannelPreferences) => update({ modelChannelPreferences })} /> : null}
         </div>
+      </section> : null}
+
+      {props.provider === "cursor" || props.provider === "codex" ? <section className="console-key-section">
+        <div className="console-section-head"><div><h3>Cursor Usage 估算</h3><p>只补充 Cursor 未报告的计数；上游已报告的数值（包括 0）优先，Grok 使用真实 Usage。</p></div></div>
+        <label className="console-form-field"><span>缓存估算比例（%）</span><input type="number" min="0" max="100" step="0.01" value={draft.cursorCachePercent} onChange={event => update({ cursorCachePercent: event.target.value })} /><small>默认 0%。上游缺少 input/output 时使用本地估算，并在 Usage 中标明来源。</small></label>
       </section> : null}
 
       {props.provider === "codex" ? <CodexFallbackEditor value={draft.codexFallback} onChange={codexFallback => update({ codexFallback })} /> : null}

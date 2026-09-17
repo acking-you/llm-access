@@ -76,8 +76,13 @@ pub(crate) async fn create_llm_gateway_key(
         Err(message) => return bad_request(message).into_response(),
     };
     let secret = generate_secret();
+    if request.cursor_cache_hit_rate_bps > 10_000 {
+        return bad_request("cursor_cache_hit_rate_bps must be between 0 and 10000")
+            .into_response();
+    }
     let key = NewAdminKey {
         codex_fallback,
+        cursor_cache_hit_rate_bps: request.cursor_cache_hit_rate_bps,
         id: generate_id("llm-key"),
         name,
         key_hash: sha256_hex(secret.as_bytes()),

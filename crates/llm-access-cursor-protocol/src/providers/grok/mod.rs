@@ -73,7 +73,8 @@ impl GrokProvider {
             ManagedAccountProvider::Grok,
             (MAX_GROK_ACCOUNT_ATTEMPTS - 1) as u32,
         );
-        candidates.truncate(max_swaps as usize + 1);
+        // Admission failures consume no upstream-attempt budget. Scan the
+        // whole model pool before considering a different transport/model.
 
         let mut selected_any = false;
         let mut last_error = None;

@@ -45,6 +45,7 @@ async fn codex_key_fallback_round_trips_through_admin_auth_and_restart() {
         let patched = repo
             .patch_admin_key("key-1", llm_access_core::store::AdminKeyPatch {
                 codex_fallback: Some(expected.clone()),
+                cursor_cache_hit_rate_bps: Some(if enabled { 7500 } else { 0 }),
                 request_max_concurrency: Some(Some(7)),
                 request_min_start_interval_ms: Some(Some(12)),
                 updated_at_ms: key.updated_at + if enabled { 1 } else { 2 },
@@ -54,12 +55,22 @@ async fn codex_key_fallback_round_trips_through_admin_auth_and_restart() {
             .expect("patch")
             .expect("key");
         assert_eq!(patched.codex_fallback, expected);
+        let rate = if enabled { 7500 } else { 0 };
+        assert_eq!(patched.cursor_cache_hit_rate_bps, rate);
         let auth = repo
             .authenticate_bearer_secret("secret")
             .await
             .expect("auth")
             .expect("key");
         assert_eq!(auth.codex_fallback, expected);
+        assert_eq!(auth.cursor_cache_hit_rate_bps, rate);
+        assert_eq!(
+            cache
+                .authenticate(&key.key_hash)
+                .expect("test fixture")
+                .cursor_cache_hit_rate_bps,
+            rate
+        );
         assert_eq!(auth.request_max_concurrency, Some(7));
         assert_eq!(auth.request_min_start_interval_ms, Some(12));
         assert_eq!(
@@ -97,6 +108,15 @@ async fn codex_key_fallback_round_trips_through_admin_auth_and_restart() {
             })
             .await
             .expect("page");
+        assert_eq!(
+            listed
+                .keys
+                .iter()
+                .find(|key| key.id == "key-1")
+                .expect("test fixture")
+                .cursor_cache_hit_rate_bps,
+            rate
+        );
         assert_eq!(
             listed
                 .keys

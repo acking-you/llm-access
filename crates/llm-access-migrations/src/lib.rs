@@ -516,6 +516,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_key_fallback",
         sql: include_str!("../migrations/postgres/0098_codex_key_fallback.sql"),
     },
+    SqlMigration {
+        version: 99,
+        name: "cursor_key_cache_rate",
+        sql: include_str!("../migrations/postgres/0099_cursor_key_cache_rate.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

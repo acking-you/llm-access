@@ -156,8 +156,22 @@ async fn drain_rollup_backlog(
 fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
     let key_id = request.key_id.clone()?;
     let key_name = request.key_name.clone()?;
+    let status_code = i64::from(request.http_status.unwrap_or(match request.status {
+        RequestStatus::Failed => 502,
+        RequestStatus::Abandoned => 499,
+        _ => 200,
+    }));
+    let estimated_success =
+        request.status == RequestStatus::Completed && (200..300).contains(&status_code);
+    let accounting = request.usage_provenance.as_ref().map(|usage| {
+        if estimated_success {
+            usage.accounting()
+        } else {
+            usage.clone()
+        }
+    });
     let (input_tokens, cache_read_tokens, cache_write_tokens, output_tokens) =
-        request.usage_provenance.as_ref().map_or(
+        accounting.as_ref().map_or(
             (
                 request.input_tokens,
                 request.cache_read_tokens,
@@ -178,11 +192,10 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
     let cache_write = cache_write_tokens.unwrap_or(0).min(i64::MAX as u64) as i64;
     let cached_input = cache_read.saturating_add(cache_write);
     let output = output_tokens.unwrap_or(0).min(i64::MAX as u64) as i64;
-    // A known inclusive total is billable even if its cache partition is
-    // missing. Never replace that real total with an estimate or count cache
-    // twice; when the total is absent, only reported buckets can contribute.
-    let billable_input = request
-        .usage_provenance
+    // Use the same inclusive total as the downstream wire, counting cache
+    // once. Successful native Cursor requests may use explicitly labeled
+    // estimates; other transports and failed requests retain reported usage.
+    let billable_input = accounting
         .as_ref()
         .and_then(|usage| usage.input_tokens)
         .map(|input| input.min(i64::MAX as u64) as i64)
@@ -196,11 +209,6 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         },
         |usage| !usage.complete(),
     );
-    let status_code = i64::from(request.http_status.unwrap_or(match request.status {
-        RequestStatus::Failed => 502,
-        RequestStatus::Abandoned => 499,
-        _ => 200,
-    }));
     let endpoint = match request.endpoint {
         EndpointKind::Messages => "/v1/messages",
         EndpointKind::Responses => "/v1/responses",
@@ -243,6 +251,10 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         "cache_read_tokens": cache_read_tokens,
         "cache_write_tokens": cache_write_tokens,
         "cursor_usage": request.usage_provenance,
+        "cursor_usage_accounting": accounting,
+        "cursor_usage_estimation": request.usage_provenance.as_ref()
+            .filter(|_| estimated_success)
+            .map(|usage| usage.estimation()),
         "response_body_truncated": request.response_body_truncated,
         "responses_adaptation": request.responses_adaptation,
     });
@@ -423,6 +435,51 @@ mod tests {
             llm_access_core::store::AccountModelUsageRollupDelta::from_usage_event(&unrelated)
                 .expect("other provider");
         assert_eq!(delta.cache_write_input_tokens, 0);
+    }
+
+    #[test]
+    fn cursor_policy_usage_matches_wire_without_estimating_rejections() {
+        let mut request = completed_request();
+        request.usage_provenance = Some(llm_access_managed_protocol::usage::UsageProvenance {
+            estimated_input_tokens: 1000,
+            estimated_output_tokens: 37,
+            cursor_cache_hit_rate_bps: Some(7500),
+            ..Default::default()
+        });
+        let event = event_from_completed(&request).expect("test usage");
+        assert_eq!(
+            (
+                event.input_uncached_tokens,
+                event.input_cached_tokens,
+                event.output_tokens,
+                event.billable_tokens
+            ),
+            (250, 750, 37, 1037)
+        );
+        assert!(event.usage_missing, "upstream did not report these estimates");
+        let diag: serde_json::Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("test usage"),
+        )
+        .expect("test usage");
+        assert!(diag["cursor_usage"]["input_tokens"].is_null());
+        assert_eq!(diag["cursor_usage_estimation"]["cache_hit_rate_bps"], 7500);
+        for status in [200, 429, 499, 502] {
+            request.http_status = Some(status);
+            request.status = RequestStatus::Failed;
+            let event = event_from_completed(&request).expect("test usage");
+            assert_eq!(
+                (
+                    event.input_uncached_tokens,
+                    event.input_cached_tokens,
+                    event.output_tokens,
+                    event.billable_tokens
+                ),
+                (0, 0, 0, 0)
+            );
+        }
     }
 
     #[test]

@@ -8,7 +8,11 @@ use serde_json::{Value, json};
 /// https://cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1/Schema
 pub(super) fn claude_parameters(schema: &mut Value) {
     let Some(object) = schema.as_object_mut() else { return };
-    for field in ["$schema", "$id", "$anchor", "$dynamicAnchor", "$vocabulary", "$comment"] {
+    // `encrypted` is a client annotation, not a Google Schema field. Only
+    // remove annotations at schema nodes, never property names or literals.
+    for field in
+        ["$schema", "$id", "$anchor", "$dynamicAnchor", "$vocabulary", "$comment", "encrypted"]
+    {
         object.remove(field);
     }
     if let Some(definitions) = object.remove("$defs") {
@@ -135,6 +139,32 @@ fn required_properties(schema: &Value) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encryption_annotations_are_removed_only_at_schema_nodes() {
+        let mut schema = json!({"type":"object", "encrypted":true,
+            "$defs":{"secret":{"type":"string","encrypted":true}},
+            "properties":{
+                "encrypted":{"type":"boolean","encrypted":false},
+                "nested":{"type":"array","items":{"anyOf":[
+                    {"type":"string","encrypted":true},
+                    {"type":"number","encrypted":false}
+                ]}},
+                "data":{"type":"object","default":{"encrypted":true},
+                    "example":{"encrypted":"literal"}}
+            }, "required":["encrypted"]});
+        claude_parameters(&mut schema);
+        assert!(schema.get("encrypted").is_none());
+        assert_eq!(schema["defs"]["secret"], json!({"type":"string"}));
+        assert_eq!(schema["properties"]["encrypted"], json!({"type":"boolean"}));
+        assert_eq!(schema["required"], json!(["encrypted"]));
+        assert_eq!(
+            schema["properties"]["nested"]["items"]["anyOf"],
+            json!([{"type":"string"},{"type":"number"}])
+        );
+        assert_eq!(schema["properties"]["data"]["default"], json!({"encrypted":true}));
+        assert_eq!(schema["properties"]["data"]["example"], json!({"encrypted":"literal"}));
+    }
 
     #[test]
     fn references_and_recursive_definitions_stay_compact() {

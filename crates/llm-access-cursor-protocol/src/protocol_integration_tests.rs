@@ -105,18 +105,19 @@ async fn cursor_tool_handoff_preserves_usage_provenance_in_responses_sse_and_jso
     use crate::providers::cursor::{
         live::{LiveNativeTool, LiveRunEvent, live_sse_response},
         response::{AnthropicJsonAcc, CursorStreamEvent},
-        usage::{UsageProvenance, UsageProvenanceHandle},
+        usage::{CursorUsageEstimate, UsageProvenanceHandle},
     };
 
     for counters in [None, Some((0, 0, 0, 0)), Some((100, 7, 80, 15)), Some((10, 2, 10, 0))] {
         let (monitor, mut completions) = MonitorHandle::with_completion_channel();
         monitor.request_started("usage-tool", Some("session".into()), EndpointKind::Responses);
         let (tx, rx) = tokio::sync::mpsc::channel(8);
-        let mut acc = AnthropicJsonAcc::new(999_999);
-        let mut usage = UsageProvenance {
-            estimated_input_tokens: 999_999,
-            ..Default::default()
+        let estimate = CursorUsageEstimate {
+            input_tokens: 999_999,
+            cache_hit_rate_bps: 7500,
         };
+        let mut acc = AnthropicJsonAcc::new(estimate);
+        let mut usage = estimate.provenance();
         if let Some((input, output, read, write)) = counters {
             let event = CursorStreamEvent::Usage {
                 input_tokens: Some(input),
@@ -130,6 +131,7 @@ async fn cursor_tool_handoff_preserves_usage_provenance_in_responses_sse_and_jso
             tx.send(Ok(LiveRunEvent::Cursor(event))).await.unwrap();
         }
         let input = json!({"cmd":"fixture-only; never executed"});
+        usage.estimated_output_tokens = (input.to_string().len() as u64).div_ceil(4);
         acc.push_native_tool("call_fixture".into(), "exec_command".into(), input.clone());
         tx.send(Ok(LiveRunEvent::NativeToolBatch(vec![LiveNativeTool {
             tool_use_id: "call_fixture".into(),
@@ -143,7 +145,7 @@ async fn cursor_tool_handoff_preserves_usage_provenance_in_responses_sse_and_jso
             rx,
             "msg_fixture".into(),
             "claude-fixture".into(),
-            999_999,
+            estimate,
             Some((monitor.clone(), "usage-tool".into())),
             false,
         );
@@ -175,8 +177,9 @@ async fn cursor_tool_handoff_preserves_usage_provenance_in_responses_sse_and_jso
 
         let message = acc.into_message_json("msg_fixture", "claude-fixture");
         if counters.is_none() {
-            assert!(message["usage"]["cache_read_input_tokens"].is_null());
-            assert!(message["usage"]["input_tokens"].is_u64());
+            assert_eq!(message["usage"]["cache_read_input_tokens"], 749_999);
+            assert_eq!(message["usage"]["input_tokens"], 250_000);
+            assert_eq!(terminal["usage"]["estimation"]["input_tokens"], true);
         }
         let handle = UsageProvenanceHandle::default();
         handle.set(usage.clone());

@@ -430,17 +430,21 @@ pub struct AnthropicJsonAcc {
     hosted_searches: Vec<(String, String, Option<serde_json::Value>)>,
     hosted_fetches: Vec<(String, String, Option<serde_json::Value>)>,
     usage: super::usage::UsageProvenance,
+    generated_bytes: u64,
 }
 
 impl AnthropicJsonAcc {
-    pub fn new(estimated_input: u64) -> Self {
+    pub fn new(estimated_input: impl Into<super::usage::CursorUsageEstimate>) -> Self {
         Self::new_mode(estimated_input, false)
     }
 
     /// Create an accumulator for a context compaction turn. Actual text is
     /// authoritative; reasoning becomes assistant text only as a final
     /// fallback.
-    pub fn new_mode(estimated_input: u64, compaction_mode: bool) -> Self {
+    pub fn new_mode(
+        estimated_input: impl Into<super::usage::CursorUsageEstimate>,
+        compaction_mode: bool,
+    ) -> Self {
         Self {
             text: String::new(),
             compaction_mode,
@@ -449,14 +453,21 @@ impl AnthropicJsonAcc {
             tools: Vec::new(),
             hosted_searches: Vec::new(),
             hosted_fetches: Vec::new(),
-            usage: super::usage::UsageProvenance {
-                estimated_input_tokens: estimated_input,
-                ..Default::default()
-            },
+            usage: estimated_input.into().provenance(),
+            generated_bytes: 0,
         }
     }
 
     pub fn push(&mut self, event: &CursorStreamEvent) {
+        if let CursorStreamEvent::TextDelta {
+            text,
+        }
+        | CursorStreamEvent::ThinkingDelta {
+            text,
+        } = event
+        {
+            self.generated_bytes = self.generated_bytes.saturating_add(text.len() as u64);
+        }
         match event {
             CursorStreamEvent::TextDelta {
                 text,
@@ -577,6 +588,9 @@ impl AnthropicJsonAcc {
     }
 
     pub fn push_native_tool(&mut self, id: String, name: String, input: serde_json::Value) {
+        self.generated_bytes = self
+            .generated_bytes
+            .saturating_add(input.to_string().len() as u64);
         self.tools.push((id, name, input));
     }
 
@@ -594,11 +608,15 @@ impl AnthropicJsonAcc {
     }
 
     fn normalized_usage(&self) -> (u64, u64, Option<u64>, Option<u64>) {
-        self.usage.messages_counts()
+        self.usage_observation().messages_counts()
     }
 
     pub fn usage_observation(&self) -> super::usage::UsageProvenance {
-        self.usage.clone()
+        let mut usage = self.usage.clone();
+        usage.estimated_output_tokens = usage
+            .estimated_output_tokens
+            .max(self.generated_bytes.div_ceil(4));
+        usage
     }
 
     pub fn into_message_json(mut self, message_id: &str, model: &str) -> serde_json::Value {
@@ -666,6 +684,7 @@ impl AnthropicJsonAcc {
             "usage": {
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
+                "estimation": self.usage.estimation(),
                 "cache_creation_input_tokens": cache_write_tokens,
                 "cache_read_input_tokens": cache_read_tokens,
                 "server_tool_use": {
@@ -682,7 +701,7 @@ impl AnthropicJsonAcc {
 #[derive(Debug, Clone, Copy)]
 pub struct AnthropicDecodeOptions<'a> {
     allowed_tool_names: Option<&'a BTreeSet<String>>,
-    estimated_input: u64,
+    estimated_input: super::usage::CursorUsageEstimate,
     compaction_mode: bool,
 }
 
@@ -691,21 +710,21 @@ impl<'a> AnthropicDecodeOptions<'a> {
     /// suppresses every native tool call; `None` leaves decoded names intact.
     pub fn messages(
         allowed_tool_names: Option<&'a BTreeSet<String>>,
-        estimated_input: u64,
+        estimated_input: impl Into<super::usage::CursorUsageEstimate>,
     ) -> Self {
         Self {
             allowed_tool_names,
-            estimated_input,
+            estimated_input: estimated_input.into(),
             compaction_mode: false,
         }
     }
 
     /// Decode a context-compaction response. Real text is authoritative and
     /// reasoning is promoted only when Cursor emitted no text summary.
-    pub fn compaction(estimated_input: u64) -> Self {
+    pub fn compaction(estimated_input: impl Into<super::usage::CursorUsageEstimate>) -> Self {
         Self {
             allowed_tool_names: Some(&EMPTY_TOOL_NAMES),
-            estimated_input,
+            estimated_input: estimated_input.into(),
             compaction_mode: true,
         }
     }

@@ -82,7 +82,11 @@ impl AntigravityProvider {
             ManagedAccountProvider::Antigravity,
             (MAX_ACCOUNT_ATTEMPTS - 1) as u32,
         );
-        candidates.truncate(if allow_failover { max_swaps as usize + 1 } else { 1 });
+        // Busy/RPM-blocked accounts must not hide later available accounts.
+        // select_failover limits actual account swaps after admission.
+        if !allow_failover {
+            candidates.truncate(1);
+        }
         let mut last = None;
         let mut selected_any = false;
         let request_type = if search::has_grounding(&request) { "web_search" } else { "agent" };
@@ -1191,6 +1195,36 @@ mod tests {
             schema::claude_parameters(&mut expected);
             assert_eq!(declaration["parameters"], expected);
             assert!(declaration.get("parametersJsonSchema").is_none());
+        }
+    }
+
+    #[test]
+    fn tool_encryption_annotation_is_only_removed_for_google_schema_parameters() {
+        for model in ["claude-sonnet-4-6", "gemini-3.8-flash"] {
+            let body: MessagesRequest = serde_json::from_value(json!({
+                "model":model,"messages":[{"role":"user","content":"test"}],
+                "tools":[{"name":"secret","input_schema":{"type":"object","properties":{
+                    "token":{"type":"string","encrypted":true}, "encrypted":{"type":"boolean"}
+                }}}]
+            }))
+            .unwrap();
+            let upstream = messages_to_gemini(&body);
+            let declaration = &upstream["tools"][0]["functionDeclarations"][0];
+            if model.starts_with("claude") {
+                assert_eq!(
+                    declaration["parameters"]["properties"]["token"],
+                    json!({"type":"string"})
+                );
+                assert_eq!(
+                    declaration["parameters"]["properties"]["encrypted"],
+                    json!({"type":"boolean"})
+                );
+            } else {
+                assert_eq!(
+                    declaration["parametersJsonSchema"]["properties"]["token"]["encrypted"],
+                    true
+                );
+            }
         }
     }
 

@@ -152,6 +152,24 @@ pub(crate) fn frame_cursor_events(
     allowed_tool_names: Option<&BTreeSet<String>>,
     compaction_mode: bool,
 ) -> Vec<u8> {
+    frame_cursor_events_with_usage(
+        events,
+        message_id,
+        model,
+        allowed_tool_names,
+        compaction_mode,
+        UsageProvenance::default(),
+    )
+}
+
+pub(crate) fn frame_cursor_events_with_usage(
+    events: &[CursorStreamEvent],
+    message_id: &str,
+    model: &str,
+    allowed_tool_names: Option<&BTreeSet<String>>,
+    compaction_mode: bool,
+    usage: UsageProvenance,
+) -> Vec<u8> {
     let mut sse = Vec::new();
     let mut framer = if compaction_mode {
         CursorSseFramer::new_compaction(&mut sse, message_id, model)
@@ -159,6 +177,7 @@ pub(crate) fn frame_cursor_events(
         CursorSseFramer::new(&mut sse, message_id, model)
     };
 
+    framer.state.usage = usage;
     // A buffered Cursor response can contain several native execs in one
     // turn.  Anthropic represents those as sibling `tool_use` blocks followed
     // by a single `message_delta(stop_reason="tool_use")`.  The framer marks
@@ -374,6 +393,7 @@ struct CursorSseState {
     thinking_signature: Option<String>,
     text_index: i32,
     usage: UsageProvenance,
+    generated_text_bytes: u64,
     usage_handle: UsageProvenanceHandle,
     output_token_deltas: u64,
     hosted_web_search_requests: u64,
@@ -415,6 +435,7 @@ impl Default for CursorSseState {
             thinking_signature: None,
             text_index: -1,
             usage: UsageProvenance::default(),
+            generated_text_bytes: 0,
             usage_handle: UsageProvenanceHandle::default(),
             output_token_deltas: 0,
             hosted_web_search_requests: 0,
@@ -491,6 +512,7 @@ impl<'a> CursorSseFramer<'a> {
                 "usage": {
                     "input_tokens": input,
                     "output_tokens": 0,
+                    "estimation": self.state.usage.estimation(),
                     "cache_creation_input_tokens": cache_write,
                     "cache_read_input_tokens": cache_read
                 }
@@ -776,12 +798,15 @@ impl<'a> CursorSseFramer<'a> {
         if self.state.finalized || text.is_empty() {
             return;
         }
-        let approx = (text.len() / 4) as u64;
+        self.state.generated_text_bytes = self
+            .state
+            .generated_text_bytes
+            .saturating_add(text.len() as u64);
         self.state.usage.estimated_output_tokens = self
             .state
             .usage
             .estimated_output_tokens
-            .saturating_add(approx);
+            .max(self.state.generated_text_bytes.div_ceil(4));
     }
 
     fn resolved_output_tokens(&self) -> u64 {
@@ -796,8 +821,8 @@ impl<'a> CursorSseFramer<'a> {
         (
             self.state.usage.messages_counts().0,
             self.resolved_output_tokens(),
-            self.state.usage.cache_read_tokens,
-            self.state.usage.cache_write_tokens,
+            self.state.usage.messages_counts().2,
+            self.state.usage.messages_counts().3,
         )
     }
 
@@ -855,6 +880,7 @@ impl<'a> CursorSseFramer<'a> {
             "usage": {
                 "input_tokens": input,
                 "output_tokens": output,
+                "estimation": self.state.usage.estimation(),
                 "cache_creation_input_tokens": cache_write,
                 "cache_read_input_tokens": cache_read
             }
@@ -900,9 +926,19 @@ impl<'a> CursorSseFramer<'a> {
         self.maybe_emit_usage_progress(false);
     }
 
-    /// Seed a provisional input estimate (e.g. from prompt length) until Cursor
-    /// `turn_ended` supplies authoritative usage. Does not overwrite a real
-    /// snapshot.
+    /// Initialize request-local Cursor policy before emitting stream events.
+    pub fn seed_usage_estimate(&mut self, estimate: super::usage::CursorUsageEstimate) {
+        self.state.usage = estimate.provenance();
+        self.state.usage_handle.set(self.state.usage.clone());
+    }
+
+    /// Retain the complete buffered observation before a tool handoff.
+    pub fn replace_usage(&mut self, usage: UsageProvenance) {
+        self.state.usage = usage;
+        self.state.usage_handle.set(self.state.usage.clone());
+    }
+
+    /// Seed a provisional input estimate without overwriting a real snapshot.
     pub fn seed_estimated_input_tokens(&mut self, tokens: u64) {
         if self.state.finalized || tokens == 0 {
             return;
@@ -926,6 +962,7 @@ impl<'a> CursorSseFramer<'a> {
         if self.state.finalized {
             return;
         }
+        self.note_generated_text(partial_json);
         self.close_open_blocks();
         self.ensure_start();
         let index = self.next_content_block_index();
@@ -1263,6 +1300,7 @@ impl<'a> CursorSseFramer<'a> {
             "usage": {
                 "input_tokens": input,
                 "output_tokens": output,
+                "estimation": self.state.usage.estimation(),
                 "cache_creation_input_tokens": cache_write,
                 "cache_read_input_tokens": cache_read,
                 "server_tool_use": {
@@ -1481,6 +1519,11 @@ impl CursorSseEncoder {
         self.with_framer(|framer| framer.add_output_tokens(tokens));
     }
 
+    pub fn seed_usage_estimate(&mut self, estimate: super::usage::CursorUsageEstimate) {
+        self.state.usage = estimate.provenance();
+        self.state.usage_handle.set(self.state.usage.clone());
+    }
+
     pub fn seed_estimated_input_tokens(&mut self, tokens: u64) {
         self.with_framer(|framer| framer.seed_estimated_input_tokens(tokens));
     }
@@ -1561,6 +1604,49 @@ mod tests {
     use crate::providers::cursor::{
         client::ManagedAccountProviderResponse, response::CursorStreamEvent, test_frames,
     };
+
+
+    #[test]
+    fn buffered_tool_pause_keeps_estimated_token_deltas_and_key_cache_policy() {
+        let events = vec![
+            CursorStreamEvent::NativeTool {
+                tool_use_id: "call".into(),
+                name: "exec_command".into(),
+                input: serde_json::json!({}),
+            },
+            CursorStreamEvent::OutputTokenDelta {
+                tokens: 97,
+            },
+            CursorStreamEvent::End,
+        ];
+        let estimate = super::super::usage::CursorUsageEstimate {
+            input_tokens: 100,
+            cache_hit_rate_bps: 7500,
+        };
+        let usage = super::super::usage::from_events(&events, estimate);
+        for bytes in [
+            frame_cursor_events_with_usage(&events, "msg", "model", None, false, usage),
+            super::super::tool_bridge::start_cursor_tool_bridge_with_usage(
+                "msg",
+                "model",
+                &events,
+                None,
+                Box::new(|| "call".into()),
+                estimate,
+            ),
+        ] {
+            let events = parse_sse_events(&String::from_utf8_lossy(&bytes));
+            let delta = events
+                .iter()
+                .find(|(name, data)| {
+                    *name == "message_delta" && data["delta"]["stop_reason"] == "tool_use"
+                })
+                .unwrap();
+            assert_eq!(delta.1["usage"]["input_tokens"], 25);
+            assert_eq!(delta.1["usage"]["cache_read_input_tokens"], 75);
+            assert_eq!(delta.1["usage"]["output_tokens"], 97);
+        }
+    }
 
     #[test]
     fn normalize_splits_cursor_total_into_anthropic_parts() {
@@ -1733,7 +1819,9 @@ mod tests {
 
         let msg_delta = events
             .iter()
-            .find(|(name, _)| *name == "message_delta")
+            .find(|(name, data)| {
+                *name == "message_delta" && data["delta"]["stop_reason"] == "end_turn"
+            })
             .map(|(_, data)| data.clone());
         assert!(msg_delta.is_some());
         let delta = msg_delta.unwrap();

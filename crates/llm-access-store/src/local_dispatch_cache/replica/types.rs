@@ -182,6 +182,7 @@ impl KeyDispatchEntry {
             kiro_thinking_guard_enabled: self.kiro_thinking_guard_enabled,
             moderation_fallback_enabled: self.policy.moderation_fallback_enabled,
             codex_fallback: self.policy.codex_fallback.clone(),
+            cursor_cache_hit_rate_bps: self.policy.cursor_cache_hit_rate_bps,
         }
     }
 
@@ -206,6 +207,9 @@ pub struct KeyRoutePolicy {
     pub moderation_fallback_enabled: bool,
     /// Per-key managed-provider chain, independent of Codex accounts.
     pub codex_fallback: llm_access_core::store::CodexFallbackConfig,
+    /// Cursor cache estimate in basis points; only fills missing upstream cache
+    /// usage.
+    pub cursor_cache_hit_rate_bps: u16,
     /// Request validation.
     pub request_validation_enabled: bool,
     /// Cache estimation.
@@ -286,6 +290,7 @@ impl Default for KeyRoutePolicy {
             moderation_enabled: true,
             moderation_fallback_enabled: false,
             codex_fallback: Default::default(),
+            cursor_cache_hit_rate_bps: 0,
             request_validation_enabled: true,
             cache_estimation_enabled: true,
             zero_cache_debug_enabled: false,

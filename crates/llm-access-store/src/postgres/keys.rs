@@ -38,7 +38,8 @@ impl PostgresControlRepository {
                     COALESCE(r.moderation_fallback_enabled, FALSE),
                     COALESCE(r.codex_account_rpm_exempt, FALSE),
                     r.codex_fallback::text,
-                    r.request_max_concurrency, r.request_min_start_interval_ms
+                    r.request_max_concurrency, r.request_min_start_interval_ms,
+                    COALESCE(r.cursor_cache_hit_rate_bps, 0)
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
@@ -49,6 +50,7 @@ impl PostgresControlRepository {
             .context("load authenticated key by hash")?;
         row.map(|row| {
             Ok(AuthenticatedKey {
+                cursor_cache_hit_rate_bps: u16::try_from(row.get::<_, i32>(15))?,
                 request_max_concurrency: row
                     .get::<_, Option<i64>>(13)
                     .and_then(|v| u64::try_from(v).ok()),
@@ -146,6 +148,7 @@ impl PostgresControlRepository {
                     r.moderation_enabled AS moderation_enabled,
                     r.moderation_fallback_enabled AS moderation_fallback_enabled,
                     r.codex_fallback::text AS codex_fallback,
+                    r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                     r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     r.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -207,6 +210,7 @@ impl PostgresControlRepository {
                     r.moderation_enabled AS moderation_enabled,
                     r.moderation_fallback_enabled AS moderation_fallback_enabled,
                     r.codex_fallback::text AS codex_fallback,
+                    r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                     r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     r.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -344,6 +348,7 @@ impl PostgresControlRepository {
                     r.moderation_enabled AS moderation_enabled,
                     r.moderation_fallback_enabled AS moderation_fallback_enabled,
                     r.codex_fallback::text AS codex_fallback,
+                    r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                     r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     r.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -438,7 +443,7 @@ impl PostgresControlRepository {
                         r.kiro_model_channel_preferences_json,
                         r.moderation_enabled,
                         r.moderation_fallback_enabled,
-                        r.codex_fallback,
+                        r.codex_fallback, r.cursor_cache_hit_rate_bps,
                         g.account_names_json AS group_account_names_json,
                         COALESCE(NULLIF(r.route_strategy, ''), 'auto') AS route_strategy_norm
                     FROM llm_keys k
@@ -647,6 +652,7 @@ impl PostgresControlRepository {
                     page_keys.moderation_enabled AS moderation_enabled,
                     page_keys.moderation_fallback_enabled AS moderation_fallback_enabled,
                     page_keys.codex_fallback::text AS codex_fallback,
+                    page_keys.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                     page_keys.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     page_keys.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -723,6 +729,7 @@ impl PostgresControlRepository {
                     r.moderation_enabled AS moderation_enabled,
                     r.moderation_fallback_enabled AS moderation_fallback_enabled,
                     r.codex_fallback::text AS codex_fallback,
+                    r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                     r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     r.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -820,12 +827,13 @@ impl PostgresControlRepository {
                     kiro_model_channel_preferences_json,
                     codex_full_request_logging_enabled,
                     kiro_policy_fallback_enabled,
-                    kiro_policy_fallback_model, codex_account_rpm_exempt, codex_fallback
+                    kiro_policy_fallback_model, codex_account_rpm_exempt, codex_fallback, \
+                 cursor_cache_hit_rate_bps
                  ) VALUES (
                     $1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8, $9, $10, $11, $12,
                     $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
                     $24::jsonb, $25::jsonb, $26, COALESCE($27::jsonb, '{}'::jsonb),
-                    COALESCE($28::jsonb, '{}'::jsonb), $29, $30, $31, $32, $33::jsonb
+                    COALESCE($28::jsonb, '{}'::jsonb), $29, $30, $31, $32, $33::jsonb, $34
                  )
                  ON CONFLICT(key_id) DO UPDATE SET
                     route_strategy = EXCLUDED.route_strategy,
@@ -874,7 +882,8 @@ impl PostgresControlRepository {
                     kiro_policy_fallback_model =
                         EXCLUDED.kiro_policy_fallback_model,
                     codex_account_rpm_exempt = EXCLUDED.codex_account_rpm_exempt,
-                    codex_fallback = EXCLUDED.codex_fallback",
+                    codex_fallback = EXCLUDED.codex_fallback,
+                    cursor_cache_hit_rate_bps = EXCLUDED.cursor_cache_hit_rate_bps",
                 &[
                     &route.key_id,
                     &route.route_strategy,
@@ -909,6 +918,7 @@ impl PostgresControlRepository {
                     &route.kiro_policy_fallback_model,
                     &route.codex_account_rpm_exempt,
                     &serde_json::to_string(&route.codex_fallback)?,
+                    &i32::from(route.cursor_cache_hit_rate_bps),
                 ],
             )
             .await
@@ -1093,6 +1103,7 @@ impl AdminKeyStore for PostgresControlRepository {
                 r.moderation_enabled AS moderation_enabled,
                 r.moderation_fallback_enabled AS moderation_fallback_enabled,
                     r.codex_fallback::text AS codex_fallback,
+                    r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                 r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     r.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -1149,6 +1160,10 @@ impl AdminKeyStore for PostgresControlRepository {
     }
 
     async fn create_admin_key(&self, key: NewAdminKey) -> anyhow::Result<AdminKey> {
+        anyhow::ensure!(
+            key.cursor_cache_hit_rate_bps <= 10_000,
+            "cursor_cache_hit_rate_bps must be between 0 and 10000"
+        );
         let key_record = KeyRecord {
             key_id: key.id.clone(),
             name: key.name.clone(),
@@ -1179,6 +1194,7 @@ impl AdminKeyStore for PostgresControlRepository {
             moderation_enabled: true,
             moderation_fallback_enabled: false,
             codex_fallback: key.codex_fallback.clone(),
+            cursor_cache_hit_rate_bps: key.cursor_cache_hit_rate_bps,
             codex_fast_enabled: true,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
@@ -1289,6 +1305,13 @@ impl AdminKeyStore for PostgresControlRepository {
         }
         if let Some(value) = patch.moderation_enabled {
             bundle.route.moderation_enabled = value;
+        }
+        if let Some(value) = patch.cursor_cache_hit_rate_bps {
+            anyhow::ensure!(
+                value <= 10_000,
+                "cursor_cache_hit_rate_bps must be between 0 and 10000"
+            );
+            bundle.route.cursor_cache_hit_rate_bps = value;
         }
         if let Some(value) = patch.codex_fallback {
             anyhow::ensure!(

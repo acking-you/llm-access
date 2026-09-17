@@ -127,18 +127,31 @@ pub fn start_cursor_tool_bridge(
     allowed_tool_names: Option<BTreeSet<String>>,
     id_factory: Box<dyn FnMut() -> String + Send>,
 ) -> Vec<u8> {
+    start_cursor_tool_bridge_with_usage(
+        message_id,
+        model,
+        events,
+        allowed_tool_names,
+        id_factory,
+        0.into(),
+    )
+}
+
+pub fn start_cursor_tool_bridge_with_usage(
+    message_id: &str,
+    model: &str,
+    events: &[CursorStreamEvent],
+    allowed_tool_names: Option<BTreeSet<String>>,
+    id_factory: Box<dyn FnMut() -> String + Send>,
+    estimate: super::usage::CursorUsageEstimate,
+) -> Vec<u8> {
     let mut sse = Vec::new();
     let mut framer = CursorSseFramer::new(&mut sse, message_id, model);
+    framer.seed_usage_estimate(estimate);
     // The buffered response is already complete; retain its terminal usage
     // before the first tool pause finalizes the downstream message.
-    let usage = super::usage::from_events(events, 0);
-    framer.record_usage(
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.cache_read_tokens,
-        usage.cache_write_tokens,
-        usage.reasoning_tokens,
-    );
+    let usage = super::usage::from_events(events, estimate);
+    framer.replace_usage(usage);
     let mut xml_parser =
         CursorToolUseXmlParser::new_with_id_factory(allowed_tool_names.clone(), id_factory);
     let mut paused = false;

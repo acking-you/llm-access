@@ -158,7 +158,27 @@ async fn shared_policy_gate(
             .into_response();
         },
     };
+    let cursor_cache_hit_rate_bps = if moderation_fallback.is_some() {
+        // Only the authenticated internal credential can carry source-key policy.
+        match request.headers().get("x-llm-access-cursor-cache-rate-bps") {
+            Some(value) => match value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<u16>().ok())
+            {
+                Some(rate) if rate <= 10_000 => rate,
+                _ => {
+                    return (axum::http::StatusCode::BAD_REQUEST, "invalid Cursor cache rate")
+                        .into_response();
+                },
+            },
+            None => key.cursor_cache_hit_rate_bps,
+        }
+    } else {
+        key.cursor_cache_hit_rate_bps
+    };
     let request_metadata = ManagedRequestMetadata {
+        cursor_cache_hit_rate_bps,
         usage_event_id: moderation_fallback
             .as_ref()
             .map(|trace| trace.cursor_usage_event_id.clone()),
@@ -572,6 +592,7 @@ mod tests {
             billable_tokens_used: 0,
             moderation_fallback_enabled: false,
             codex_fallback: Default::default(),
+            cursor_cache_hit_rate_bps: 0,
             codex_responses_lite_enabled: false,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,

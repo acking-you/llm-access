@@ -240,8 +240,13 @@ async fn create_key(
         return response.into_response();
     }
     let secret = generate_secret();
+    if request.cursor_cache_hit_rate_bps > 10_000 {
+        return bad_request("cursor_cache_hit_rate_bps must be between 0 and 10000")
+            .into_response();
+    }
     let key = NewAdminKey {
         codex_fallback: Default::default(),
+        cursor_cache_hit_rate_bps: request.cursor_cache_hit_rate_bps,
         id: generate_id(&format!("{}-key", state.scope().provider_type().as_storage_str())),
         name,
         key_hash: sha256_hex(secret.as_bytes()),
@@ -397,7 +402,7 @@ async fn patch_account_group(
             let keys = match state.admin_key_store.list_admin_keys().await {
                 Ok(keys) => keys,
                 Err(_) => {
-                    return internal_error("Failed to validate group key bindings").into_response()
+                    return internal_error("Failed to validate group key bindings").into_response();
                 },
             };
             if keys.iter().any(|key| {

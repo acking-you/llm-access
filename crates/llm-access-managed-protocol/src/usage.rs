@@ -16,9 +16,46 @@ pub struct UsageProvenance {
     pub reasoning_tokens: Option<u64>,
     pub estimated_input_tokens: u64,
     pub estimated_output_tokens: u64,
+    /// Opt-in Cursor accounting policy. Raw upstream fields stay unchanged.
+    /// None is used by other transports, including Grok and Antigravity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor_cache_hit_rate_bps: Option<u16>,
 }
 
 impl UsageProvenance {
+    /// Resolve usable counters without relabeling estimates as upstream data.
+    pub fn accounting(&self) -> Self {
+        let mut usage = self.clone();
+        let Some(rate) = usage.cursor_cache_hit_rate_bps.take() else { return usage };
+        let write = self.cache_write_tokens.unwrap_or(0);
+        let input = self.input_tokens.unwrap_or(
+            self.estimated_input_tokens
+                .max(self.cache_read_tokens.unwrap_or(0).saturating_add(write)),
+        );
+        let read = self.cache_read_tokens.unwrap_or_else(|| {
+            ((u128::from(input.saturating_sub(write)) * u128::from(rate.min(10_000))) / 10_000)
+                as u64
+        });
+        usage.input_tokens = Some(input);
+        usage.output_tokens = Some(self.output_tokens.unwrap_or(self.estimated_output_tokens));
+        usage.cache_read_tokens = Some(read);
+        usage.cache_write_tokens = Some(write);
+        usage.reasoning_tokens = Some(self.reasoning_tokens.unwrap_or(0));
+        usage
+    }
+
+    /// Wire and journal provenance for any counters filled by Cursor policy.
+    pub fn estimation(&self) -> Value {
+        let Some(rate) = self.cursor_cache_hit_rate_bps else { return Value::Null };
+        json!({
+            "input_tokens": self.input_tokens.is_none(),
+            "output_tokens": self.output_tokens.is_none(),
+            "cache_read_tokens": self.cache_read_tokens.is_none(),
+            "cache_write_tokens": self.cache_write_tokens.is_none(),
+            "reasoning_tokens": self.reasoning_tokens.is_none(),
+            "cache_hit_rate_bps": rate,
+        })
+    }
     pub fn record(
         &mut self,
         input: Option<u64>,
@@ -45,9 +82,12 @@ impl UsageProvenance {
         )
     }
 
-    /// Messages requires integer input/output fields, but explicitly permits
-    /// null cache counters. Estimates remain a wire-only presentation value.
+    /// Messages counts use uncached input. Cursor policy fills missing fields;
+    /// other transports retain nullable cache counters and raw provenance.
     pub fn messages_counts(&self) -> (u64, u64, Option<u64>, Option<u64>) {
+        if self.cursor_cache_hit_rate_bps.is_some() {
+            return self.accounting().messages_counts();
+        }
         (
             self.input_tokens
                 .map(|input| {
@@ -63,6 +103,13 @@ impl UsageProvenance {
     }
 
     pub fn responses_usage(&self) -> Value {
+        if self.cursor_cache_hit_rate_bps.is_some() {
+            let mut usage = self.accounting().responses_usage();
+            if let Some(object) = usage.as_object_mut() {
+                object.insert("estimation".into(), self.estimation());
+            }
+            return usage;
+        }
         let (Some(input), Some(output), Some(read), Some(write), Some(reasoning)) = (
             self.input_tokens,
             self.output_tokens,
@@ -110,6 +157,45 @@ impl UsageProvenanceHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_estimates_fill_missing_fields_and_preserve_real_zero() {
+        let mut usage = UsageProvenance {
+            estimated_input_tokens: 1000,
+            estimated_output_tokens: 37,
+            cursor_cache_hit_rate_bps: Some(7500),
+            ..Default::default()
+        };
+        assert_eq!(usage.messages_counts(), (250, 37, Some(750), Some(0)));
+        let wire = usage.responses_usage();
+        assert_eq!(wire["input_tokens"], 1000);
+        assert_eq!(wire["input_tokens_details"]["cached_tokens"], 750);
+        assert_eq!(wire["total_tokens"], 1037);
+        assert_eq!(wire["estimation"]["input_tokens"], true);
+        assert!(usage.input_tokens.is_none());
+        assert!(!usage.complete());
+        usage.record(Some(100), Some(7), Some(0), None, None);
+        assert_eq!(usage.messages_counts(), (100, 7, Some(0), Some(0)));
+        assert_eq!(usage.responses_usage()["total_tokens"], 107);
+        assert_eq!(usage.responses_usage()["estimation"]["cache_read_tokens"], false);
+        usage.record(Some(0), Some(0), Some(0), Some(0), Some(0));
+        assert_eq!(usage.responses_usage()["total_tokens"], 0);
+    }
+
+    #[test]
+    fn cursor_cache_estimates_respect_write_tokens_and_boundary_rates() {
+        for (rate, read, uncached) in [(0, 0, 80), (2500, 20, 60), (10000, 80, 0)] {
+            let usage = UsageProvenance {
+                input_tokens: Some(100),
+                output_tokens: Some(1),
+                cache_write_tokens: Some(20),
+                cursor_cache_hit_rate_bps: Some(rate),
+                ..Default::default()
+            };
+            assert_eq!(usage.messages_counts(), (uncached, 1, Some(read), Some(20)));
+            assert_eq!(usage.responses_usage()["total_tokens"], 101);
+        }
+    }
 
     #[test]
     fn missing_usage_is_not_zero_and_estimates_are_messages_only() {

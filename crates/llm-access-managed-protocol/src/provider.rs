@@ -138,6 +138,9 @@ impl<T> ManagedRequestLease for T where T: Send + Sync {}
 /// through their terminal lifecycle event.
 #[derive(Debug, Clone, Default)]
 pub struct ManagedRequestMetadata {
+    /// Cursor cache estimate, in basis points, captured from authenticated key
+    /// policy.
+    pub cursor_cache_hit_rate_bps: u16,
     /// Predetermined durable event id for an authenticated internal request.
     pub usage_event_id: Option<String>,
     /// Parent/child moderation fallback identity for trusted internal hops.

@@ -57,6 +57,9 @@ pub struct AuthenticatedKey {
     pub moderation_fallback_enabled: bool,
     /// Per-key managed-provider chain, independent of Codex accounts.
     pub codex_fallback: crate::store::CodexFallbackConfig,
+    /// Cursor cache estimate in basis points; only fills missing upstream cache
+    /// usage.
+    pub cursor_cache_hit_rate_bps: u16,
 }
 
 /// Resolved proxy settings for one upstream provider request.

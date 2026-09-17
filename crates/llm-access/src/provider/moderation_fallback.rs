@@ -303,6 +303,10 @@ async fn dispatch_fallback_attempt(
         .header(MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER, &trace.source_provider)
         .header(header::CONTENT_TYPE, "application/json")
         .body(upstream_body.clone());
+    if input.config.provider_type == "cursor" {
+        request = request
+            .header("x-llm-access-cursor-cache-rate-bps", input.key.cursor_cache_hit_rate_bps);
+    }
     if !trace.review_id.is_empty() {
         request = request.header(MODERATION_FALLBACK_REVIEW_HEADER, &trace.review_id);
     }
@@ -882,6 +886,14 @@ fn merge_fallback_usage_diagnostics(
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
     if let Some(provider_usage_body) = provider_usage_body {
+        if let Some(usage) = provider_usage_body["samples"]
+            .as_array()
+            .and_then(|samples| samples.last())
+            .map(|sample| &sample["usage"])
+            .filter(|usage| usage["estimation"].is_object())
+        {
+            fallback.insert("usage_estimation".into(), usage["estimation"].clone());
+        }
         fallback.insert("provider_usage_body".to_string(), provider_usage_body);
     }
     fallback.insert("response_body_truncated".to_string(), Value::Bool(response_body_truncated));
@@ -971,6 +983,7 @@ fn should_forward_request_header(name: &HeaderName) -> bool {
             | "transfer-encoding"
             | "upgrade"
             | "x-api-key"
+            | "x-llm-access-cursor-cache-rate-bps"
             | MODERATION_FALLBACK_HOP_HEADER
             | MODERATION_FALLBACK_INVOCATION_HEADER
             | MODERATION_FALLBACK_SOURCE_USAGE_HEADER
@@ -1089,7 +1102,7 @@ impl NormalizedFallbackUsage {
     }
 
     fn from_body(protocol_family: ProtocolFamily, body: &[u8]) -> Self {
-        match protocol_family {
+        let mut usage = match protocol_family {
             ProtocolFamily::OpenAi => extract_usage_from_bytes(body)
                 .map(Self::from_openai)
                 .unwrap_or_else(Self::missing),
@@ -1097,7 +1110,12 @@ impl NormalizedFallbackUsage {
                 .ok()
                 .map(|value| Self::from_anthropic(parse_usage_from_value(&value)))
                 .unwrap_or_else(Self::missing),
+        };
+        if let Ok(value) = serde_json::from_slice::<Value>(body) {
+            usage.usage_missing |=
+                fallback_provider_usage_value(&value).is_some_and(has_estimated_accounting);
         }
+        usage
     }
 
     fn from_openai(usage: UsageBreakdown) -> Self {
@@ -1253,6 +1271,7 @@ struct FallbackSseObserver {
     provider_usage_samples: Vec<Value>,
     provider_usage_sample_bytes: usize,
     provider_usage_truncated: bool,
+    estimated_accounting: bool,
     terminal: bool,
     terminal_error: Option<String>,
 }
@@ -1269,6 +1288,7 @@ impl FallbackSseObserver {
             provider_usage_samples: Vec::new(),
             provider_usage_sample_bytes: 0,
             provider_usage_truncated: false,
+            estimated_accounting: false,
             terminal: false,
             terminal_error: None,
         }
@@ -1345,6 +1365,7 @@ impl FallbackSseObserver {
             );
         }
         if let Some(usage) = fallback_provider_usage_value(&value) {
+            self.estimated_accounting = has_estimated_accounting(usage);
             let sample = json!({
                 "event_type": event_type.as_deref().or(value_type),
                 "usage": usage,
@@ -1385,7 +1406,7 @@ impl FallbackSseObserver {
     }
 
     fn usage(&self) -> NormalizedFallbackUsage {
-        match self.protocol_family {
+        let mut usage = match self.protocol_family {
             ProtocolFamily::OpenAi => self
                 .openai_usage
                 .clone()
@@ -1394,7 +1415,9 @@ impl FallbackSseObserver {
             ProtocolFamily::Anthropic => {
                 NormalizedFallbackUsage::from_anthropic(self.anthropic_usage)
             },
-        }
+        };
+        usage.usage_missing |= self.estimated_accounting;
+        usage
     }
 
     fn provider_usage_details(&self) -> Option<Value> {
@@ -1406,6 +1429,12 @@ impl FallbackSseObserver {
             })
         })
     }
+}
+
+fn has_estimated_accounting(usage: &Value) -> bool {
+    ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"]
+        .iter()
+        .any(|field| usage["estimation"][field] == true)
 }
 
 fn fallback_provider_usage_value(value: &Value) -> Option<&Value> {
@@ -1428,6 +1457,42 @@ mod tests {
     use llm_access_core::store::AnthropicUpstreamChannelUsageDelta;
 
     use super::*;
+
+    #[test]
+    fn client_cannot_override_cursor_cache_policy_through_fallback_headers() {
+        let mut headers = HeaderMap::new();
+        headers
+            .append("x-llm-access-cursor-cache-rate-bps", "10000".parse().expect("test fixture"));
+        headers.append("x-llm-access-cursor-cache-rate-bps", "0".parse().expect("test fixture"));
+        headers.insert("session-id", "preserved".parse().expect("test fixture"));
+        let forwarded = forwarded_request_headers(&headers);
+        assert!(!forwarded.contains_key("x-llm-access-cursor-cache-rate-bps"));
+        assert_eq!(forwarded["session-id"], "preserved");
+    }
+
+    #[test]
+    fn estimated_cursor_usage_retains_counts_and_provenance_on_source_key() {
+        let value = json!({"type":"response.completed","response":{"usage":{
+            "input_tokens":1000,"input_tokens_details":{"cached_tokens":750},"output_tokens":37,
+            "estimation":{"input_tokens":true,"output_tokens":true,"cache_read_tokens":true,"cache_hit_rate_bps":7500}
+        }}});
+        let raw = serde_json::to_vec(&value).expect("test fixture");
+        let buffered = NormalizedFallbackUsage::from_body(ProtocolFamily::OpenAi, &raw);
+        assert_eq!(
+            (buffered.input_uncached_tokens, buffered.input_cached_tokens, buffered.output_tokens),
+            (250, 750, 37)
+        );
+        assert!(buffered.usage_missing);
+        let mut observer = FallbackSseObserver::new(ProtocolFamily::OpenAi);
+        observer
+            .observe_chunk(&Bytes::from(format!("event: response.completed\ndata: {}\n\n", value)));
+        let streamed = observer.usage();
+        assert_eq!(
+            (streamed.input_uncached_tokens, streamed.input_cached_tokens, streamed.output_tokens),
+            (250, 750, 37)
+        );
+        assert!(streamed.usage_missing);
+    }
 
     #[derive(Default)]
     pub(super) struct RecordingStore {
@@ -1554,6 +1619,7 @@ mod tests {
             billable_tokens_used: 0,
             moderation_fallback_enabled: true,
             codex_fallback: Default::default(),
+            cursor_cache_hit_rate_bps: 0,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,

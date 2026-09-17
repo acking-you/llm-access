@@ -38,24 +38,23 @@ an absent counter never becomes a cache miss. A native MCP handoff must still
 return immediately: waiting for the final upstream turn while Cursor is
 waiting for a client tool result would deadlock.
 
-[Responses usage](https://developers.openai.com/api/reference/resources/responses/methods/create)
-is `null` when its required counters/breakdowns are unavailable or inconsistent.
-When available, the full numeric input/output details include cache reads,
-cache writes, and reasoning tokens. Partial real observations remain in the
-gateway's routing diagnostics. No private accounting fields are added to the
-public Responses or Messages bodies.
+Successful native Cursor requests return input, cache and output counters on
+both Responses and Messages. Reported values, including explicit zeroes, take
+precedence. Missing input/output use local prompt/output estimates. Missing
+cache reads use the key's optional `cursor_cache_hit_rate_bps` (0–10000,
+default 0); missing cache writes and reasoning default to zero. Wire
+`usage.estimation` marks each filled field, so an estimate is never presented
+as a measurement. Grok keeps its upstream usage and ignores this policy.
 
-[Messages usage](https://platform.claude.com/docs/en/api/messages/create)
-requires numeric input/output fields but allows nullable cache counters. Its
-wire-only estimates remain available when counters are missing; they never
-override a real total or enter provider-reported accounting. Unknown cache
-breakdowns stay `null`. The console separates read/write counters, labels
-missing/partial observations, and shows estimates independently. Journal and
-rollup schemas remain unchanged; `usage_missing` marks incomplete input/output
-accounting. Known inclusive input totals still contribute to billable tokens
-even when their cache partition is missing; when totals are absent, only known
-buckets contribute. Estimates are never billed. Historical
-records are not retroactively rewritten or inferred to have hit the cache.
+The same counts enter successful Cursor usage records and rollups. Raw optional
+upstream counters remain in `cursor_usage`; `cursor_usage_accounting` and
+`cursor_usage_estimation` retain resolved counts and provenance. `usage_missing`
+continues to identify missing upstream input/output or cache breakdowns, even
+when estimated accounting is available. Failed requests do not acquire token
+estimates, and historical records remain unchanged. Codex model-chain source
+keys propagate their own rate through authenticated internal hops; their usage
+details retain the downstream estimation flags. See
+[per-key usage configuration](docs/codex-key-fallback.md#cursor-usage-估算).
 
 The model catalog advertises Cursor's hosted web search via
 `supports_backend_search: true`. Responses clients must request

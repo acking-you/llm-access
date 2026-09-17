@@ -32,7 +32,7 @@ Cursor / Antigravity 校验配置中的内部凭据及完整追踪标记后，�
 
 重用现有模型链执行器：当前渠道重试及可用账号池耗尽后再尝试下一项；服务错误、RPM 不足或流开始前的失败都可切换。正文或工具输出一旦提交，不再换模型。全部失败返回最后一个错误，绝不回到 Codex 账号。
 
-Antigravity 将客户端工具的 JSON Schema 放入 `functionDeclarations[].parametersJsonSchema`，不把完整 JSON Schema 写入 Google 受限的 `parameters` proto 字段。`$schema`、嵌套数值约束和引用等内容原样保留，由上游验证。
+Antigravity 的 Gemini 路径将客户端工具的 JSON Schema 放入 `functionDeclarations[].parametersJsonSchema`，不把完整 JSON Schema 写入 Google 受限的 `parameters` proto 字段。`$schema`、嵌套数值约束和引用等内容原样保留，由上游验证。Claude 路径使用 Google `parameters`，转换引用并去除不支持的 `$schema`、`encrypted` 等 Schema 注解；参数名和 default/example 中同名业务数据保留。
 
 Gemini 工具历史优先原样回传已保存的 `thoughtSignature`。从 Cursor/Grok 等其他模型切换而来的历史，或客户端没有回传签名时，若某个模型步骤的首个工具调用缺少签名，则使用 Google 官方支持的 `skip_thought_signature_validator` 导入标记，避免 `Function call is missing a thought_signature` 400。工具名称、参数、结果和普通对话历史保留；不会覆盖已有签名，也不会给同一步骤后续的并行调用添加签名。此兼容保留可见历史，但无法恢复原模型未提供的内部推理状态。Usage 内部事件的完整上游请求中可查看哪些步骤使用了导入标记。参见 [Google 工具历史迁移说明](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures#faqs)。
 
@@ -56,3 +56,13 @@ Codex 专用 `/responses/compact`、Guardian、文件、实时及生图接口不
 迁移 `0098_codex_key_fallback.sql` 在 `llm_key_route_config` 中增加 JSONB 策略。创建、修改、管理列表、SQL 认证、认证缓存和本地 dispatch replica 都携带同一策略；旧 Key 默认关闭。
 
 主 API 执行新路由；Cursor/Antigravity 服务需要新版本来识别 `key_route` / `key_route_review` 内部追踪标记，并沿用受信内部 Key 校验。独立生图服务需要新版本来拒绝开启该选项的 Key。控制台需发布对应前端；usage worker 不需要因这一诊断 JSON 扩展重启。源代码提交不代表已经部署。
+
+## Cursor Usage 估算
+
+Cursor Key 和 Codex 源 Key 的创建/修改接口接受 `cursor_cache_hit_rate_bps`：整数 0–10000，100 表示 1%。默认 0，PATCH 省略保持原值，设置 0 恢复保守估算。控制台显示为 0–100% 的百分比输入。
+
+只在实际 Cursor Agent 传输缺少缓存计数时使用此比例；Grok 原始 usage 不变。上游 input/output 缺失时使用本地估算，已报告的计数（包括 0）始终优先。成功请求的响应、Usage 记录与 token 汇总使用相同计数；`usage.estimation` 和日志的 `cursor_usage_estimation` 标注估算字段及比例，原始可选计数保留在 `cursor_usage`。失败请求不生成估算用量。源 Key 的比例只通过验证内部凭据的调用传递，不接受公开请求头覆盖。
+
+模型尝试先遍历当前模型可用的账号：并发/RPM 拒绝不占用上游重试次数，不提前截断候选账号列表。当前模型账号池不可用后才继续模型链，已提交内容后不重放。
+
+迁移 `0099_cursor_key_cache_rate.sql` 增加整数配置列。需先应用迁移，再更新 API、Cursor、Antigravity 和控制台；无需重启 usage worker。

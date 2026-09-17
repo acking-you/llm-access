@@ -701,6 +701,10 @@ pub(crate) struct ReviewQueueActionRequest {
 pub(crate) struct CreateLlmGatewayKeyRequest {
     #[serde(default)]
     codex_fallback: core_store::CodexFallbackConfig,
+    /// Cursor cache estimate in basis points; only fills missing upstream cache
+    /// usage.
+    #[serde(default)]
+    cursor_cache_hit_rate_bps: u16,
     name: String,
     quota_billable_limit: u64,
     #[serde(default)]
@@ -752,6 +756,8 @@ pub(crate) struct PatchLlmGatewayKeyRequest {
     moderation_fallback_enabled: Option<bool>,
     #[serde(default)]
     codex_fallback: Option<core_store::CodexFallbackConfig>,
+    /// Cursor cache estimate in basis points (0..=10000).
+    cursor_cache_hit_rate_bps: Option<u16>,
     #[serde(default)]
     codex_fast_enabled: Option<bool>,
     #[serde(default)]

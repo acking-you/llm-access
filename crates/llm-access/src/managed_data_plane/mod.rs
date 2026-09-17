@@ -34,3 +34,6 @@ pub struct AppState {
     /// Provider lifecycle events used to construct usage records.
     pub monitor: MonitorHandle,
 }
+
+#[cfg(all(test, feature = "cursor-providers"))]
+mod account_admission_tests;

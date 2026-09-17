@@ -73,6 +73,9 @@ pub struct KeyRouteConfig {
     pub moderation_fallback_enabled: bool,
     /// Per-key managed-provider chain, independent of Codex accounts.
     pub codex_fallback: llm_access_core::store::CodexFallbackConfig,
+    /// Cursor cache estimate in basis points; only fills missing upstream cache
+    /// usage.
+    pub cursor_cache_hit_rate_bps: u16,
     /// Whether Codex fast/priority requests are enabled for this key.
     pub codex_fast_enabled: bool,
     /// Whether model profiles may activate Responses Lite for this key.

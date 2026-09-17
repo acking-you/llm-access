@@ -117,6 +117,10 @@ pub(crate) struct CachedAuthenticatedKey {
     /// Per-key managed-provider chain, independent of Codex accounts.
     #[serde(default)]
     pub codex_fallback: llm_access_core::store::CodexFallbackConfig,
+    /// Cursor cache estimate in basis points; only fills missing upstream cache
+    /// usage.
+    #[serde(default)]
+    pub cursor_cache_hit_rate_bps: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1188,6 +1192,7 @@ mod tests {
             billable_tokens_used: 10,
             moderation_fallback_enabled: false,
             codex_fallback: Default::default(),
+            cursor_cache_hit_rate_bps: 0,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
@@ -1421,6 +1426,7 @@ mod tests {
             billable_tokens_used: 321,
             moderation_fallback_enabled: false,
             codex_fallback: Default::default(),
+            cursor_cache_hit_rate_bps: 0,
             codex_responses_lite_enabled: false,
             codex_full_request_logging_enabled: true,
             codex_account_rpm_exempt: true,
