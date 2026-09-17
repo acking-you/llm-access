@@ -89,6 +89,7 @@ pub(super) async fn claim_hidden_fresh_replacement(
     session_id: &str,
     agent_id: Option<&str>,
     expected_run_id: &str,
+    incoming_fingerprint: u64,
 ) -> Result<Option<LiveRunReservation>, CursorError> {
     match LiveRunRegistry::claim_replacement_for_fresh_request(
         session_id,
@@ -103,7 +104,12 @@ pub(super) async fn claim_hidden_fresh_replacement(
             reservation.set_operation_fingerprint(handle.request_fingerprint());
             reservation.protect_on_drop();
             let cancel_result = handle.cancel_and_wait().await;
-            match finish_replacement_after_cancel(reservation, handle, false, cancel_result) {
+            match finish_replacement_after_cancel(
+                reservation,
+                handle,
+                incoming_fingerprint,
+                cancel_result,
+            ) {
                 Ok(reservation) => Ok(Some(reservation)),
                 Err(error) => Err(error),
             }

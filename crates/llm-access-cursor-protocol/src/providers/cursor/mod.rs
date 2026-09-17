@@ -779,6 +779,43 @@ struct LiveLateRetryContext {
     /// exhausted account's pending generation.
     account_key: Arc<Mutex<String>>,
     compaction_mode: bool,
+    /// Trusted source-key chains abandon this attempt when they switch model.
+    cancel_on_disconnect: bool,
+    operation_fingerprint: u64,
+}
+
+/// Scope cancellation to the Run owned by this stream, including early returns
+/// during retry backoff. Ordinary direct clients retain attach/replay behavior.
+struct LiveDownstreamGuard<'a> {
+    tx: &'a mpsc::Sender<LiveEventResult>,
+    session_id: &'a str,
+    agent_id: Option<String>,
+    run_id: Option<String>,
+    cancel_on_disconnect: bool,
+    operation_fingerprint: u64,
+}
+
+impl Drop for LiveDownstreamGuard<'_> {
+    fn drop(&mut self) {
+        if self.cancel_on_disconnect
+            && self.tx.is_closed()
+            && let Some(run_id) = self.run_id.as_deref()
+            && LiveRunRegistry::cancel_run_if_generation(
+                self.session_id,
+                self.agent_id.as_deref(),
+                run_id,
+                Some(self.operation_fingerprint),
+            )
+        {
+            create_logger("cursor").info(
+                "live_source_chain_cancel_requested",
+                Some(serde_json::Map::from_iter([
+                    ("sessionId".into(), serde_json::json!(self.session_id)),
+                    ("runId".into(), serde_json::json!(run_id)),
+                ])),
+            );
+        }
+    }
 }
 
 impl LiveLateRetryContext {
@@ -2234,6 +2271,7 @@ async fn start_live_events_with_retries_with_client_type(
                                 identity.session_id,
                                 identity.agent_id,
                                 hidden.run_id(),
+                                operation_fingerprint,
                             )
                             .await
                             {
@@ -2320,32 +2358,15 @@ async fn start_live_events_with_retries_with_client_type(
                                             handle.request_fingerprint(),
                                         );
                                         reservation.protect_on_drop();
-                                        match handle.cancel_and_wait().await {
-                                            Ok(()) => {
-                                                match finish_replacement_after_cancel(
-                                                    reservation,
-                                                    handle,
-                                                    false,
-                                                    Ok(()),
-                                                ) {
-                                                    Ok(reservation) => break Some(reservation),
-                                                    Err(error) => return Err(error),
-                                                }
-                                            },
-                                            Err(error) => {
-                                                match finish_replacement_after_cancel(
-                                                    reservation,
-                                                    handle,
-                                                    false,
-                                                    Err(error),
-                                                ) {
-                                                    Ok(_) => unreachable!(
-                                                        "failed cancellation must not authorize \
-                                                         replacement"
-                                                    ),
-                                                    Err(error) => return Err(error),
-                                                }
-                                            },
+                                        let cancel_result = handle.cancel_and_wait().await;
+                                        match finish_replacement_after_cancel(
+                                            reservation,
+                                            handle,
+                                            operation_fingerprint,
+                                            cancel_result,
+                                        ) {
+                                            Ok(reservation) => break Some(reservation),
+                                            Err(error) => return Err(error),
                                         }
                                     },
                                     LiveReplacementClaim::Reserved {
@@ -3247,7 +3268,7 @@ async fn forward_empty_turn_deadline(
     // A late retry task may still be alive after its Run was superseded. Do
     // not let its deadline cancel whichever generation now occupies the slot.
     if let Some(run_id) = expected_run_id {
-        LiveRunRegistry::cancel_run_if_generation(session_id, agent_id, run_id);
+        LiveRunRegistry::cancel_run_if_generation(session_id, agent_id, run_id, None);
     }
     let _ = tx
         .send(Err(format!("{last_error} (empty-turn recovery deadline exhausted)")))
@@ -3290,6 +3311,8 @@ async fn forward_live_events_with_retries<F, Fut>(
         effective_token: Arc::new(Mutex::new(String::new())),
         account_key: Arc::new(Mutex::new(String::new())),
         compaction_mode: false,
+        cancel_on_disconnect: false,
+        operation_fingerprint: 0,
     };
     forward_live_events_with_retries_context(
         tx, events, session_id, agent_id, restart, policy, &context,
@@ -3322,19 +3345,22 @@ async fn forward_live_events_with_retries_context<F, Fut>(
     let mut registry_agent_id = account_scoped_agent_id(Some(&context.account_key()), agent_id);
     let mut expected_run_id =
         LiveRunRegistry::running_generation(session_id, registry_agent_id.as_deref());
+    let mut downstream_guard = LiveDownstreamGuard {
+        tx,
+        session_id,
+        agent_id: registry_agent_id.clone(),
+        run_id: expected_run_id.clone(),
+        cancel_on_disconnect: context.cancel_on_disconnect,
+        operation_fingerprint: context.operation_fingerprint,
+    };
     loop {
         let pump =
             pump_live_events_until_commit_or_retry_with_mode(tx, events, context.compaction_mode);
         tokio::pin!(pump);
         let outcome = tokio::select! {
             _ = tx.closed() => {
-                // Downstream disconnected. Do NOT destructively cancel: that
-                // frees the slot before the upstream Run acknowledges and
-                // seals ambiguous tombstones that 409 the client's retry.
-                // Dropping the receiver lets the driver observe the closed
-                // sink and run the orphan path — an identical retry attaches
-                // or gets the completed turn replayed; a different request
-                // supersedes the orphan.
+                // The guard cancels abandoned source-key attempts. Direct
+                // clients retain the driver's bounded attach/replay grace.
                 return;
             }
             _ = wait_for_optional_deadline(empty_turn_deadline) => {
@@ -3354,7 +3380,7 @@ async fn forward_live_events_with_retries_context<F, Fut>(
         };
         match outcome {
             LivePumpOutcome::ClientGone => {
-                // Same as tx.closed above: leave the run to the orphan path.
+                // The guard applies the same disconnect policy as tx.closed above.
                 return;
             },
             LivePumpOutcome::Retry(error) => {
@@ -3433,7 +3459,7 @@ async fn forward_live_events_with_retries_context<F, Fut>(
                         LiveRunProbe::Occupied if Instant::now() < slot_deadline => {
                             tokio::select! {
                                 _ = tx.closed() => {
-                                    // Disconnect: leave the run to the orphan path.
+                                    // The guard applies this request's disconnect policy.
                                     return;
                                 }
                                 _ = wait_for_optional_deadline(empty_turn_deadline) => {
@@ -3461,7 +3487,7 @@ async fn forward_live_events_with_retries_context<F, Fut>(
                 let wait = same_request_retry_wait_ms(retry_index, &error);
                 tokio::select! {
                     _ = tx.closed() => {
-                        // Disconnect: leave the run to the orphan path.
+                        // The guard applies this request's disconnect policy.
                         return;
                     }
                     _ = wait_for_optional_deadline(empty_turn_deadline) => {
@@ -3514,7 +3540,7 @@ async fn forward_live_events_with_retries_context<F, Fut>(
                 tokio::pin!(start);
                 events = match tokio::select! {
                     _ = tx.closed() => {
-                        // Disconnect: leave the run to the orphan path.
+                        // The guard applies this request's disconnect policy.
                         return;
                     }
                     _ = wait_for_optional_deadline(empty_turn_deadline) => {
@@ -3544,6 +3570,8 @@ async fn forward_live_events_with_retries_context<F, Fut>(
                 registry_agent_id = account_scoped_agent_id(Some(&context.account_key()), agent_id);
                 expected_run_id =
                     LiveRunRegistry::running_generation(session_id, registry_agent_id.as_deref());
+                downstream_guard.agent_id = registry_agent_id.clone();
+                downstream_guard.run_id = expected_run_id.clone();
             },
             LivePumpOutcome::PolicyLimited(error) => {
                 // A Sand clean-END may be reclassified by the live driver once
@@ -3583,6 +3611,8 @@ async fn forward_live_events_with_retries_context<F, Fut>(
                         session_id,
                         registry_agent_id.as_deref(),
                     );
+                    downstream_guard.agent_id = registry_agent_id.clone();
+                    downstream_guard.run_id = expected_run_id.clone();
                 } else {
                     let _ = tx.send(Err(error)).await;
                     return;
@@ -3617,6 +3647,15 @@ fn spawn_live_events_with_late_retries(
                 effective_token: Arc::clone(&start.effective_token),
                 account_key: Arc::clone(&start.account_key),
                 compaction_mode: start.compaction_mode,
+                operation_fingerprint: live_request_fingerprint(&start.fingerprint),
+                cancel_on_disconnect: start
+                    .account_failover_state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .managed_context
+                    .as_ref()
+                    .and_then(|context| context.request_metadata.moderation_fallback.as_ref())
+                    .is_some_and(|trace| trace.trigger == "key_route"),
             };
             let retry_policy =
                 LiveLateRetryPolicy::for_request(&retry_context.model, &retry_context.client_type);
@@ -4505,7 +4544,7 @@ impl Provider for CursorProvider {
                                             match finish_replacement_after_cancel(
                                                 reservation,
                                                 handle,
-                                                has_tool_results,
+                                                fingerprint,
                                                 cancel_result,
                                             ) {
                                                 Ok(kept) => {

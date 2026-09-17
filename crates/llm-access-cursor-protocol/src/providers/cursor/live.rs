@@ -2247,6 +2247,9 @@ pub struct LiveRunReservation {
     seal_on_drop: Arc<AtomicBool>,
     cancel: watch::Sender<bool>,
     operation_fingerprint: u64,
+    /// Retain the old generation if this replacement future is abandoned
+    /// while its driver is still shutting down.
+    superseded_run: Option<Arc<CursorLiveRunHandle>>,
 }
 
 pub(crate) struct LiveUpstreamOpenGuard {
@@ -2395,7 +2398,12 @@ impl Drop for LiveRunReservation {
                 Some(LiveRunEntry::Starting { reservation_id, .. })
                     if reservation_id == &self.reservation_id
             );
-            if owns_reservation && seal {
+            if owns_reservation
+                && let Some(handle) = self.superseded_run.take().filter(|run| !run.is_completed())
+            {
+                handle.cancel();
+                runs.insert_key(self.session_id.clone(), LiveRunEntry::Running(handle));
+            } else if owns_reservation && seal {
                 runs.insert_key(self.session_id.clone(), LiveRunEntry::Ambiguous {
                     until: Instant::now() + LIVE_AMBIGUOUS_OPEN_TTL,
                     fingerprint: self.operation_fingerprint,
@@ -2646,6 +2654,7 @@ impl LiveRunRegistry {
                         // never create an unscoped (zero-fingerprint)
                         // ambiguous tombstone.
                         reservation.set_operation_fingerprint(previous_fingerprint);
+                        reservation.superseded_run = Some(Arc::clone(&handle));
                         LiveReplacementClaim::Reserved {
                             reservation,
                             superseded: Some(handle),
@@ -2727,33 +2736,42 @@ impl LiveRunRegistry {
     }
 }
 
-/// After a generation-bound replacement claim, decide whether a failed
-/// `cancel_and_wait` may keep the Starting reservation.
-///
-/// `SupersedeRunning` already decided the old BiDi cannot be resumed. Keeping
-/// the reservation lets the next Anthropic/grok turn start a replacement Run
-/// (tool results become history). Restoring the dying handle and returning 409
-/// strands grok-build, which treats 409 as non-retryable.
+/// Fence replacement on driver teardown. Ambiguity belongs to the old logical
+/// operation: once its driver has stopped, a different operation may proceed
+/// just as it would when claiming that operation's scoped terminal tombstone.
 pub(crate) fn finish_replacement_after_cancel(
     mut reservation: LiveRunReservation,
     handle: Arc<CursorLiveRunHandle>,
-    _has_current_tool_results: bool,
+    incoming_fingerprint: u64,
     cancel_result: Result<(), CursorError>,
 ) -> Result<LiveRunReservation, CursorError> {
     match cancel_result {
         Ok(()) => {
+            reservation.superseded_run = None;
+            reservation.disarm_on_drop();
+            Ok(reservation)
+        },
+        Err(_)
+            if handle.is_completed()
+                && !ambiguous_blocks_operation(
+                    handle.request_fingerprint(),
+                    incoming_fingerprint,
+                ) =>
+        {
+            reservation.superseded_run = None;
             reservation.disarm_on_drop();
             Ok(reservation)
         },
         Err(error) => {
-            // `claim_replacement_for_run` creates a fresh reservation whose
-            // fingerprint is still unpublished. If cancellation itself is
-            // ambiguous, scope the replacement tombstone to the old Run
-            // before sealing it. Leaving this at zero turns the tombstone
-            // into a process-wide blocker for every later operation in the
-            // same session (the Grok 409 storm after compact).
             reservation.set_operation_fingerprint(handle.request_fingerprint());
-            reservation.seal_ambiguous(Instant::now() + LIVE_AMBIGUOUS_OPEN_TTL);
+            if handle.is_completed() {
+                reservation.seal_ambiguous(Instant::now() + LIVE_AMBIGUOUS_OPEN_TTL);
+            } else {
+                // A cancellation timeout is not proof of teardown. Preserve
+                // the actual generation until its driver finishes; a scoped
+                // tombstone would already allow another operation to start.
+                let _ = reservation.insert(handle);
+            }
             Err(error)
         },
     }
@@ -2777,6 +2795,7 @@ impl LiveRunRegistry {
             seal_on_drop: Arc::new(AtomicBool::new(false)),
             cancel,
             operation_fingerprint: 0,
+            superseded_run: None,
         })
     }
 
@@ -2859,55 +2878,35 @@ impl LiveRunRegistry {
         }
     }
 
-    /// Cancel only the generation that a retry/deadline task observed.
-    ///
-    /// A late retry can outlive the Run that produced its original error.  A
-    /// plain [`cancel_run`] lookup is then unsafe: a replacement may already
-    /// occupy the same session slot and would receive the stale cancellation.
-    /// Keep the generation check under the registry lock, and only dispatch
-    /// the cancel after removing the exact matching handle.
+    /// Request cancellation only for the observed generation. Keep its slot
+    /// occupied until the driver drops the upstream and completes cleanup;
+    /// removing it here would permit two upstream Runs for the same session.
     pub(crate) fn cancel_run_if_generation(
         session_id: &str,
         agent_id: Option<&str>,
         expected_run_id: &str,
+        expected_fingerprint: Option<u64>,
     ) -> bool {
         if expected_run_id.is_empty() {
             return false;
         }
         let key = live_run_key(session_id, agent_id);
-        let entry = {
-            let mut runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
-            Self::prune_finished(&mut runs);
-            let matches = matches!(
-                runs.runs.get(&key),
-                Some(LiveRunEntry::Running(handle))
-                    if handle.run_id() == expected_run_id && !handle.is_completed()
-            );
-            if !matches {
-                return false;
-            }
-            runs.remove_key(&key)
-        };
-        match entry {
-            Some(LiveRunEntry::Running(handle)) if handle.run_id() == expected_run_id => {
+        let runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
+        match runs.runs.get(&key) {
+            Some(LiveRunEntry::Running(handle))
+                if handle.run_id() == expected_run_id
+                    && !handle.is_completed()
+                    && expected_fingerprint
+                        .is_none_or(|fingerprint| handle.request_fingerprint() == fingerprint) =>
+            {
                 handle.cancel();
                 true
             },
-            // The lock-protected match above makes this unreachable in normal
-            // operation; keep a conservative fallback if the entry changed
-            // during a future registry refactor.
-            Some(other) => {
-                let mut runs = LIVE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
-                runs.insert_key(key, other);
-                false
-            },
-            None => false,
+            _ => false,
         }
     }
 
-    /// Cancel a Running occupant only. Starting and Ambiguous slots stay put so
-    /// a Conflict retry cannot abort an in-flight `.send()` and start another
-    /// Run.
+    /// Cancel a Running occupant only; preserve Starting and terminal slots.
     pub fn cancel_running_only(session_id: &str, agent_id: Option<&str>) -> bool {
         let key = live_run_key(session_id, agent_id);
         let handle = {
@@ -8797,6 +8796,7 @@ async fn drive_live_run(
         }
     }
 
+    let teardown_started = Instant::now();
     // Persist checkpoint + KV blobs so the next Claude turn can resume Cursor
     // state. ClientOnly (Workflow/Skill) teardown must not keep an in-flight
     // MCP checkpoint — the next POST is a fresh turn that includes
@@ -8888,6 +8888,16 @@ async fn drive_live_run(
         LiveRunRegistry::seal_success_if(&session_id, &run_id, segment_replay.take_snapshot());
     }
     completed.store(true, Ordering::Release);
+    if was_cancelled {
+        crate::logging::create_logger("cursor").info(
+            "live_cancel_teardown_completed",
+            Some(serde_json::Map::from_iter([
+                ("sessionId".into(), serde_json::json!(&session_id)),
+                ("runId".into(), serde_json::json!(&run_id)),
+                ("teardownMs".into(), serde_json::json!(teardown_started.elapsed().as_millis())),
+            ])),
+        );
+    }
     if let Some(ack) = cancel_ack {
         let _ = ack.send(());
     }
@@ -16883,6 +16893,7 @@ mod tests {
             seal_on_drop: Arc::new(AtomicBool::new(false)),
             cancel,
             operation_fingerprint: 0,
+            superseded_run: None,
         };
         assert!(
             stale.insert(dummy_handle("must-not-overwrite")).is_err(),
@@ -17769,7 +17780,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_request_never_replaces_a_run_when_cancel_is_ambiguous() {
+    fn same_operation_never_replaces_a_completed_ambiguous_run() {
         let _registry = lock_live_registry_for_test();
         let session = format!("fresh-amb-{}", uuid::Uuid::new_v4());
         LiveRunRegistry::clear();
@@ -17786,6 +17797,7 @@ mod tests {
         else {
             panic!("matching generation must be claimable");
         };
+        superseded.completed.store(true, Ordering::Release);
         reservation.protect_on_drop();
         let error = CursorError::new(
             409,
@@ -17793,11 +17805,10 @@ mod tests {
              acceptance is ambiguous",
             None,
         );
-        let error =
-            match finish_replacement_after_cancel(reservation, superseded, false, Err(error)) {
-                Err(error) => error,
-                Ok(_) => panic!("an unresolved old Run must block a replacement"),
-            };
+        let error = match finish_replacement_after_cancel(reservation, superseded, 11, Err(error)) {
+            Err(error) => error,
+            Ok(_) => panic!("an unresolved old Run must block a replacement"),
+        };
         assert_eq!(error.status, 409);
         assert!(
             LiveRunRegistry::is_ambiguous_run(&session, None),
@@ -17820,6 +17831,173 @@ mod tests {
     }
 
     #[test]
+    fn new_operation_replaces_completed_ambiguous_run_without_one_failed_request() {
+        let _registry = lock_live_registry_for_test();
+        let session = format!("completed-amb-new-{}", uuid::Uuid::new_v4());
+        let (handle, _commands) = connected_dummy_handle("old");
+        handle.set_request_fingerprint(11);
+        handle.consumer_gone.store(true, Ordering::Release);
+        LiveRunRegistry::reserve(&session)
+            .unwrap()
+            .insert(Arc::clone(&handle))
+            .unwrap();
+        let LiveReplacementClaim::Reserved {
+            reservation,
+            superseded: Some(handle),
+        } = LiveRunRegistry::claim_replacement_for_fresh_request(&session, None, "old")
+        else {
+            panic!("orphan must be claimable")
+        };
+        handle.completed.store(true, Ordering::Release);
+        let replacement = finish_replacement_after_cancel(
+            reservation,
+            handle,
+            22,
+            Err(CursorError::new(409, "completion is ambiguous", None)),
+        )
+        .unwrap();
+        assert!(LiveRunRegistry::is_starting_run(&session, None));
+        replacement.release();
+    }
+
+    #[test]
+    fn cancellation_timeout_retains_old_driver_even_for_a_different_operation() {
+        let _registry = lock_live_registry_for_test();
+        let session = format!("unfinished-cancel-{}", uuid::Uuid::new_v4());
+        let (handle, _commands) = connected_dummy_handle("old");
+        handle.set_request_fingerprint(11);
+        handle.cancel();
+        LiveRunRegistry::reserve(&session)
+            .unwrap()
+            .insert(Arc::clone(&handle))
+            .unwrap();
+        let LiveReplacementClaim::Reserved {
+            reservation,
+            superseded: Some(handle),
+        } = LiveRunRegistry::claim_replacement_for_fresh_request(&session, None, "old")
+        else {
+            panic!("cancel-requested run must be claimable")
+        };
+        assert!(
+            finish_replacement_after_cancel(
+                reservation,
+                handle,
+                22,
+                Err(CursorError::new(409, "cancellation timed out", None))
+            )
+            .is_err()
+        );
+        assert!(LiveRunRegistry::reserve(&session).is_none());
+        assert!(!LiveRunRegistry::is_ambiguous_run(&session, None));
+        assert_eq!(LiveRunRegistry::running_generation(&session, None).as_deref(), Some("old"));
+        LiveRunRegistry::clear();
+    }
+
+    #[test]
+    fn dropped_replacement_keeps_cancelled_driver_until_teardown() {
+        let _registry = lock_live_registry_for_test();
+        let session = format!("dropped-replacement-{}", uuid::Uuid::new_v4());
+        let (handle, _commands) = connected_dummy_handle("old");
+        handle.set_request_fingerprint(11);
+        handle.consumer_gone.store(true, Ordering::Release);
+        LiveRunRegistry::reserve(&session)
+            .unwrap()
+            .insert(Arc::clone(&handle))
+            .unwrap();
+        let LiveReplacementClaim::Reserved {
+            reservation, ..
+        } = LiveRunRegistry::claim_replacement_for_fresh_request(&session, None, "old")
+        else {
+            panic!("orphan must be claimable")
+        };
+        reservation.protect_on_drop();
+        drop(reservation); // The replacing HTTP request disconnected too.
+        assert!(handle.cancel_requested.load(Ordering::Acquire));
+        assert!(LiveRunRegistry::reserve(&session).is_none());
+        assert_eq!(LiveRunRegistry::running_generation(&session, None).as_deref(), Some("old"));
+        handle.completed.store(true, Ordering::Release);
+        let replacement = LiveRunRegistry::reserve(&session).expect("teardown releases the slot");
+        replacement.release();
+        LiveRunRegistry::clear();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn source_chain_disconnect_cancels_driver_without_orphan_grace() {
+        let _registry = lock_live_registry_for_test();
+        let session = format!("source-disconnect-{}", uuid::Uuid::new_v4());
+        let (handle, commands) = connected_dummy_handle("abandoned");
+        handle.set_request_fingerprint(11);
+        LiveRunRegistry::reserve(&session)
+            .unwrap()
+            .insert(Arc::clone(&handle))
+            .unwrap();
+        let (upstream_tx, upstream_rx) = mpsc::channel(8);
+        let (request_tx, mut request_rx) = mpsc::channel(4);
+        let (sink, events) = mpsc::channel(4);
+        let pump = tokio::spawn(std::future::pending::<()>());
+        let driver = tokio::spawn(drive_live_run(
+            upstream_rx,
+            upstream_tx,
+            pump,
+            ClientOutbound::Bidi(request_tx),
+            commands,
+            sink,
+            Arc::clone(&handle.pending),
+            Arc::clone(&handle.terminal_error),
+            Arc::clone(&handle.completed),
+            Arc::clone(&handle.cancel_requested),
+            None,
+            session.clone(),
+            "abandoned".into(),
+            HashMap::new(),
+            String::new(),
+            RequestContext::default(),
+            test_reconnect_context(),
+            test_generation_permit(),
+        ));
+        let (downstream, receiver) = mpsc::channel(4);
+        let context = super::super::LiveLateRetryContext {
+            model: "grok-4.6".into(),
+            client_type: "cli".into(),
+            effective_token: Arc::new(Mutex::new(String::new())),
+            account_key: Arc::new(Mutex::new(String::new())),
+            compaction_mode: false,
+            cancel_on_disconnect: true,
+            operation_fingerprint: 11,
+        };
+        drop(receiver); // The source API has switched to the next model.
+        super::super::forward_live_events_with_retries_context(
+            &downstream,
+            events,
+            &session,
+            None,
+            |_| async { panic!("no retry after abandonment") },
+            super::super::LiveLateRetryPolicy::for_request("grok-4.6", "cli"),
+            &context,
+        )
+        .await;
+        assert!(handle.cancel_requested.load(Ordering::Acquire));
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("abandoned run must not wait 30 seconds for client reattachment")
+            .unwrap();
+        assert!(handle.is_completed());
+        while request_rx.recv().await.is_some() {}
+        // The request handler probes the completed driver before claiming.
+        assert!(matches!(
+            LiveRunRegistry::probe_run(&session, None),
+            LiveRunProbe::Free | LiveRunProbe::TerminalError(_)
+        ));
+        let replacement = match LiveRunRegistry::try_claim_run_for_operation(&session, None, 22) {
+            LiveSlotClaim::Reserved(reservation) => reservation,
+            _ => panic!("next operation must not inherit stale busy/409 state"),
+        };
+        replacement.release();
+        LiveRunRegistry::clear();
+    }
+
+    #[test]
     fn tool_result_request_never_replaces_a_run_when_cancel_is_ambiguous() {
         let _registry = lock_live_registry_for_test();
         let session = format!("tool-amb-{}", uuid::Uuid::new_v4());
@@ -17836,6 +18014,7 @@ mod tests {
         else {
             panic!("matching generation must be claimable");
         };
+        superseded.completed.store(true, Ordering::Release);
         reservation.protect_on_drop();
         let error = CursorError::new(
             409,
@@ -17843,8 +18022,7 @@ mod tests {
              acceptance is ambiguous",
             None,
         );
-        let error = match finish_replacement_after_cancel(reservation, superseded, true, Err(error))
-        {
+        let error = match finish_replacement_after_cancel(reservation, superseded, 0, Err(error)) {
             Err(error) => error,
             Ok(_) => panic!("an unresolved old Run must block tool-result replay"),
         };
@@ -18548,9 +18726,18 @@ mod tests {
             .expect("reserve old")
             .insert(Arc::clone(&old))
             .expect("insert old");
-        assert!(LiveRunRegistry::cancel_run_if_generation(&session, None, "old-generation"));
+        assert!(LiveRunRegistry::cancel_run_if_generation(&session, None, "old-generation", None));
+        assert!(old.cancel_requested.load(Ordering::Acquire));
+        assert!(LiveRunRegistry::reserve(&session).is_none(), "cancellation must retain the slot");
+        store_terminal_error(&old.terminal_error, "Cursor live run cancelled");
+        old.completed.store(true, Ordering::Release);
+        assert!(matches!(
+            LiveRunRegistry::probe_run(&session, None),
+            LiveRunProbe::Free | LiveRunProbe::TerminalError(_)
+        ));
 
         let replacement = dummy_handle("replacement-generation");
+        replacement.set_request_fingerprint(22);
         LiveRunRegistry::reserve(&session)
             .expect("reserve replacement")
             .insert(Arc::clone(&replacement))
@@ -18558,7 +18745,15 @@ mod tests {
 
         // This is the stale deadline task from the old generation.  A plain
         // session-wide cancel would kill the replacement here.
-        assert!(!LiveRunRegistry::cancel_run_if_generation(&session, None, "old-generation"));
+        assert!(!LiveRunRegistry::cancel_run_if_generation(&session, None, "old-generation", None));
+        // A delayed coordinator could first observe the replacement's id.
+        // Its old operation fingerprint must still prevent cancellation.
+        assert!(!LiveRunRegistry::cancel_run_if_generation(
+            &session,
+            None,
+            "replacement-generation",
+            Some(11),
+        ));
         assert!(!replacement.cancel_requested.load(Ordering::Acquire));
         assert_eq!(
             LiveRunRegistry::running_generation(&session, None).as_deref(),
