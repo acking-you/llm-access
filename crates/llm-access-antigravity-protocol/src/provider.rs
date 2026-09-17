@@ -469,6 +469,19 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
         r["systemInstruction"] = json!({"parts":system});
     }
     if let Some(tools) = body.extra.get("tools").and_then(Value::as_array) {
+        // Cloud Code's Claude adapter translates `parameters` into Anthropic
+        // input_schema and ignores parametersJsonSchema. Gemini instead needs
+        // the JSON Schema Value field to accept keywords outside its Schema
+        // proto (such as $schema, $defs and exclusiveMinimum).
+        let schema_field = if body
+            .model
+            .as_deref()
+            .is_some_and(|model| normalize_model(model).starts_with("claude-"))
+        {
+            "parameters"
+        } else {
+            "parametersJsonSchema"
+        };
         let mut declarations = Vec::new();
         let mut google_search = false;
         let has_search_tool = tools.iter().any(|tool| {
@@ -507,10 +520,7 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
                             .get("description")
                             .cloned()
                             .unwrap_or(Value::String(String::new())),
-                        // Input schemas are JSON Schema, not Google's narrower
-                        // Schema proto. Preserve constraints and schema metadata
-                        // in its dedicated Value field instead of dropping them.
-                        "parametersJsonSchema": tool
+                        schema_field: tool
                             .get("input_schema")
                             .cloned()
                             .unwrap_or_else(|| json!({"type":"object"}))
@@ -1127,6 +1137,32 @@ mod tests {
             assert_eq!(declaration["name"], "record");
             assert_eq!(declaration["parametersJsonSchema"], schema);
             assert!(declaration.get("parameters").is_none());
+        }
+    }
+
+    #[test]
+    fn claude_tool_schema_reaches_cloud_code_input_schema() {
+        let schema = json!({
+            "type": "object",
+            "$defs": {"item": {"type": "string", "enum": ["a", "b"]}},
+            "properties": {
+                "item": {"$ref": "#/$defs/item"},
+                "count": {"anyOf": [{"type": "integer", "exclusiveMinimum": 0}, {"type": "null"}]}
+            },
+            "required": ["item"],
+            "additionalProperties": false
+        });
+        for model in ["claude-sonnet-4-6", "antigravity:models/claude-sonnet-4-6"] {
+            let request = llm_access_managed_protocol::openai::responses_to_messages(&json!({
+                "model": model,
+                "input": "record values",
+                "tools": [{"type": "function", "name": "record", "parameters": schema}]
+            }))
+            .unwrap();
+            let upstream = messages_to_gemini(&request);
+            let declaration = &upstream["tools"][0]["functionDeclarations"][0];
+            assert_eq!(declaration["parameters"], schema);
+            assert!(declaration.get("parametersJsonSchema").is_none());
         }
     }
 
