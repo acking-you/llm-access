@@ -514,17 +514,22 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
                     let Some(name) = tool.get("name").and_then(Value::as_str) else {
                         continue;
                     };
-                    declarations.push(json!({
+                    let mut parameters = tool
+                        .get("input_schema")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type":"object"}));
+                    if schema_field == "parameters" {
+                        schema::claude_parameters(&mut parameters);
+                    }
+                    let mut declaration = json!({
                         "name": name,
                         "description": tool
                             .get("description")
                             .cloned()
-                            .unwrap_or(Value::String(String::new())),
-                        schema_field: tool
-                            .get("input_schema")
-                            .cloned()
-                            .unwrap_or_else(|| json!({"type":"object"}))
-                    }));
+                            .unwrap_or(Value::String(String::new()))
+                    });
+                    declaration[schema_field] = parameters;
+                    declarations.push(declaration);
                 },
             }
         }
@@ -597,6 +602,8 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
     }
     r
 }
+#[path = "schema.rs"]
+mod schema;
 #[path = "search.rs"]
 mod search;
 const CALL_SIGNATURE_PREFIX: &str = "ag_call_v1:";
@@ -1161,7 +1168,9 @@ mod tests {
             .unwrap();
             let upstream = messages_to_gemini(&request);
             let declaration = &upstream["tools"][0]["functionDeclarations"][0];
-            assert_eq!(declaration["parameters"], schema);
+            let mut expected = schema.clone();
+            schema::claude_parameters(&mut expected);
+            assert_eq!(declaration["parameters"], expected);
             assert!(declaration.get("parametersJsonSchema").is_none());
         }
     }
@@ -1170,6 +1179,46 @@ mod tests {
     fn orphan_tool_results_are_rejected() {
         let request: MessagesRequest = serde_json::from_value(json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"missing","content":"result"}]}]})).unwrap();
         assert!(validate_tool_results(&request).is_err());
+    }
+
+    #[test]
+    fn claude_normalizes_tool_schemas_discovered_in_responses_history() {
+        use llm_access_managed_protocol::openai::compatibility::{
+            OpaqueContextPolicy, ResponsesCompatibility,
+        };
+        let mut body = json!({
+            "model":"claude-sonnet-4-6",
+            "input":[
+                {"type":"tool_search_call", "execution":"client", "call_id":"search-1", "arguments":"{}"},
+                {"type":"tool_search_output", "execution":"client", "call_id":"search-1", "tools":[{
+                    "type":"function", "name":"discovered", "parameters":{
+                        "type":"object", "$defs":{"value":{"type":"string"}},
+                        "properties":{
+                            "value":{"$ref":"#/$defs/value"},
+                            "target":{"anyOf":[
+                                {"type":"object", "properties":{"a":{"type":"string"}}},
+                                {"type":"object", "properties":{"b":{"type":"integer"}}}
+                            ]}
+                        }
+                    }
+                }]},
+                {"role":"user", "content":"use the discovered tool"}
+            ]
+        });
+        ResponsesCompatibility::prepare(&mut body, OpaqueContextPolicy::PlaintextOnly).unwrap();
+        let messages = llm_access_managed_protocol::openai::responses_to_messages(&body).unwrap();
+        let upstream = messages_to_gemini(&messages);
+        let parameters = &upstream["tools"][0]["functionDeclarations"][0]["parameters"];
+        assert_eq!(parameters["defs"]["value"]["type"], "string");
+        assert_eq!(parameters["properties"]["value"]["ref"], "#/defs/value");
+        assert_eq!(parameters["properties"]["target"]["type"], "object");
+        assert_eq!(
+            parameters["properties"]["target"]["anyOf"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
