@@ -1370,6 +1370,12 @@ impl FallbackSseObserver {
     }
 
     fn observe_parsed_event(&mut self, event_type: Option<&str>, data: &str) {
+        // A transport sentinel must not erase the last protocol event, including
+        // when response.completed and [DONE] arrive in the same network chunk.
+        if data.trim() == "[DONE]" {
+            self.terminal = true;
+            return;
+        }
         let event_type = event_type
             .map(str::trim)
             .filter(|event_type| !event_type.is_empty() && *event_type != "message")
@@ -1382,10 +1388,6 @@ impl FallbackSseObserver {
                     .map(ToString::to_string)
             })
         });
-        if data.trim() == "[DONE]" {
-            self.terminal = true;
-            return;
-        }
         let Ok(value) = serde_json::from_str::<Value>(data) else {
             return;
         };
@@ -1753,15 +1755,18 @@ mod tests {
 
     #[test]
     fn observer_tracks_openai_usage_and_done() {
-        let mut observer = FallbackSseObserver::new(ProtocolFamily::OpenAi);
-        observer.observe_chunk(&Bytes::from_static(
-            b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":9,\"output_tokens\":4}}}\n\ndata: [DONE]\n\n",
-        ));
-        observer.finish();
-        let usage = observer.usage();
-        assert!(observer.completed_cleanly());
-        assert_eq!(usage.input_uncached_tokens, 9);
-        assert_eq!(usage.output_tokens, 4);
+        let stream = b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":9,\"output_tokens\":4}}}\n\ndata: [DONE]\n\n";
+        for split in 0..=stream.len() {
+            let mut observer = FallbackSseObserver::new(ProtocolFamily::OpenAi);
+            observer.observe_chunk(&Bytes::copy_from_slice(&stream[..split]));
+            observer.observe_chunk(&Bytes::copy_from_slice(&stream[split..]));
+            observer.finish();
+            let usage = observer.usage();
+            assert!(observer.completed_cleanly());
+            assert_eq!(observer.last_event_type(), Some("response.completed"));
+            assert_eq!(usage.input_uncached_tokens, 9);
+            assert_eq!(usage.output_tokens, 4);
+        }
     }
 
     async fn assert_dropped_fallback_status(
