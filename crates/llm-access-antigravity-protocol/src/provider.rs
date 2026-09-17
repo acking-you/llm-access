@@ -376,6 +376,10 @@ fn validate_tool_results(body: &MessagesRequest) -> anyhow::Result<()> {
     Ok(())
 }
 fn messages_to_gemini(body: &MessagesRequest) -> Value {
+    let claude = body
+        .model
+        .as_deref()
+        .is_some_and(|model| normalize_model(model).starts_with("claude-"));
     let mut contents = Vec::new();
     let mut system = Vec::new();
     if let Some(s) = body.extra.get("system") {
@@ -398,8 +402,9 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
         }
     }
     for m in &body.messages {
-        let mut p = mapped_parts(&m.content, &names, &signatures);
-        if m.role == "assistant"
+        let mut p = mapped_parts(&m.content, &names, &signatures, claude);
+        if !claude
+            && m.role == "assistant"
             && let Some(mut replay) = search::replay_contents(&m.content)
         {
             if let Some(previous) = contents.pop_if(|last: &mut Value| last["role"] == "model") {
@@ -435,7 +440,9 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
             }
         }
     }
-    allow_unsigned_tool_history(&mut contents);
+    if !claude {
+        allow_unsigned_tool_history(&mut contents);
+    }
     let mut generation = json!({});
     if let Some(v) = body.max_tokens {
         generation["maxOutputTokens"] = json!(v);
@@ -473,15 +480,7 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
         // input_schema and ignores parametersJsonSchema. Gemini instead needs
         // the JSON Schema Value field to accept keywords outside its Schema
         // proto (such as $schema, $defs and exclusiveMinimum).
-        let schema_field = if body
-            .model
-            .as_deref()
-            .is_some_and(|model| normalize_model(model).starts_with("claude-"))
-        {
-            "parameters"
-        } else {
-            "parametersJsonSchema"
-        };
+        let schema_field = if claude { "parameters" } else { "parametersJsonSchema" };
         let mut declarations = Vec::new();
         let mut google_search = false;
         let has_search_tool = tools.iter().any(|tool| {
@@ -659,12 +658,26 @@ fn signature_metadata(block: &Value) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 fn parts(v: &Value) -> Vec<Value> {
-    mapped_parts(v, &Default::default(), &Default::default())
+    mapped_parts(v, &Default::default(), &Default::default(), false)
+}
+fn claude_tool_call_id(id: &str) -> String {
+    if !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        id.to_owned()
+    } else {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(id.as_bytes()))
+    }
 }
 fn mapped_parts(
     v: &Value,
     names: &std::collections::HashMap<String, String>,
     signatures: &std::collections::HashMap<String, Value>,
+    claude: bool,
 ) -> Vec<Value> {
     if let Some(text) = v.as_str() {
         return vec![json!({"text":text})];
@@ -674,6 +687,10 @@ fn mapped_parts(
             "text"=>Some(json!({"text":block["text"].as_str().unwrap_or("")})),
             "thinking"=>{
                 if signature_metadata(block).is_some() { return None; }
+                // Imported Gemini/OpenAI reasoning cannot be authenticated by
+                // Claude. Keep its readable context as text, not a signed
+                // Anthropic thinking block.
+                if claude { return Some(json!({"text":block["thinking"].as_str().unwrap_or("")})); }
                 let mut part=json!({"text":block["thinking"].as_str().unwrap_or(""),"thought":true});
                 if let Some(signature)=block.get("signature").and_then(Value::as_str) { part["thoughtSignature"]=json!(signature); }
                 Some(part)
@@ -681,10 +698,11 @@ fn mapped_parts(
             "image"=>image_part(block),
             "tool_use"=>{
                 let mut part=json!({"functionCall":{"name":block["name"],"args":block.get("input").cloned().unwrap_or_else(||json!({}))}});
+                if claude && let Some(id)=block["id"].as_str() { part["functionCall"]["id"]=json!(claude_tool_call_id(id)); }
                 if let Some(metadata)=block["id"].as_str().and_then(|id|signatures.get(id)) {
-                    if !metadata["signature"].is_null() { part["thoughtSignature"]=metadata["signature"].clone(); }
-                    if !metadata["upstream_id"].is_null() { part["functionCall"]["id"]=metadata["upstream_id"].clone(); }
-                } else {
+                    if !claude && !metadata["signature"].is_null() { part["thoughtSignature"]=metadata["signature"].clone(); }
+                    if let Some(id)=metadata["upstream_id"].as_str() { part["functionCall"]["id"]=json!(if claude { claude_tool_call_id(id) } else { id.to_owned() }); }
+                } else if !claude {
                     // Imported calls can be merged into one model content by
                     // Responses conversion without preserving native step boundaries.
                     // Mark each imported call, not just the first merged call.
@@ -696,7 +714,8 @@ fn mapped_parts(
                 let id=block["tool_use_id"].as_str()?;
                 let name=names.get(id)?;
                 let mut part=json!({"functionResponse":{"name":name,"response":{"content":block.get("content").cloned().unwrap_or(Value::Null)}}});
-                if let Some(metadata)=signatures.get(id) && !metadata["upstream_id"].is_null() {part["functionResponse"]["id"]=metadata["upstream_id"].clone();}
+                if claude { part["functionResponse"]["id"]=json!(claude_tool_call_id(id)); }
+                if let Some(id)=signatures.get(id).and_then(|metadata|metadata["upstream_id"].as_str()) {part["functionResponse"]["id"]=json!(if claude { claude_tool_call_id(id) } else { id.to_owned() });}
                 Some(part)
             },
             "server_tool_use" | "web_search_tool_result" => Some(json!({"text":format!("Previous hosted web search activity:\n{block}")})),
@@ -1179,6 +1198,84 @@ mod tests {
     fn orphan_tool_results_are_rejected() {
         let request: MessagesRequest = serde_json::from_value(json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"missing","content":"result"}]}]})).unwrap();
         assert!(validate_tool_results(&request).is_err());
+    }
+
+    #[test]
+    fn claude_imported_tool_ids_match_results_without_normalization_collisions() {
+        let request: MessagesRequest = serde_json::from_value(json!({
+            "model":"claude-sonnet-4-6", "messages":[
+                {"role":"assistant", "content":[
+                    {"type":"tool_use", "id":"call_valid", "name":"first", "input":{}},
+                    {"type":"tool_use", "id":"call/invalid", "name":"second", "input":{}},
+                    {"type":"tool_use", "id":"call?invalid", "name":"third", "input":{}}
+                ]},
+                {"role":"user", "content":[
+                    {"type":"tool_result", "tool_use_id":"call_valid", "content":"one"},
+                    {"type":"tool_result", "tool_use_id":"call/invalid", "content":"two"},
+                    {"type":"tool_result", "tool_use_id":"call?invalid", "content":"three"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let upstream = messages_to_gemini(&request);
+        let calls = &upstream["contents"][0]["parts"];
+        let results = &upstream["contents"][1]["parts"];
+        assert_eq!(calls[0]["functionCall"]["id"], "call_valid");
+        assert_ne!(calls[1]["functionCall"]["id"], calls[2]["functionCall"]["id"]);
+        for index in 0..3 {
+            let id = calls[index]["functionCall"]["id"].as_str().unwrap();
+            assert!(!id.is_empty() && id.len() <= 64);
+            assert_eq!(results[index]["functionResponse"]["id"], id);
+            assert!(calls[index].get("thoughtSignature").is_none());
+        }
+    }
+
+    #[test]
+    fn claude_keeps_foreign_thinking_as_text_without_replaying_its_signature() {
+        let body: MessagesRequest = serde_json::from_value(json!({
+            "model":"claude-sonnet-4-6", "messages":[
+                {"role":"assistant", "content":[{"type":"thinking", "thinking":"past context", "signature":"foreign-signature"}]},
+                {"role":"user", "content":"continue"}
+            ]
+        })).unwrap();
+        let upstream = messages_to_gemini(&body);
+        assert_eq!(upstream["contents"][0]["parts"][0], json!({"text":"past context"}));
+    }
+
+    #[test]
+    fn claude_does_not_replay_opaque_gemini_search_or_signatures() {
+        use base64::Engine;
+        let signature = call_signature(
+            "client_call",
+            &json!({
+                "functionCall":{"id":"gemini/foreign", "name":"lookup"},
+                "thoughtSignature":"gemini-signature"
+            }),
+        )
+        .unwrap();
+        let replay = base64::engine::general_purpose::STANDARD.encode(json!({
+            "contents":[{"role":"model", "parts":[{"text":"opaque search", "thought":true, "thoughtSignature":"foreign"}]}]
+        }).to_string());
+        let body: MessagesRequest = serde_json::from_value(json!({
+            "model":"claude-sonnet-4-6", "messages":[
+                {"role":"assistant", "content":[
+                    {"type":"redacted_thinking", "data":format!("ag_search_v1:{replay}")},
+                    {"type":"redacted_thinking", "data":signature},
+                    {"type":"tool_use", "id":"client_call", "name":"lookup", "input":{}}
+                ]},
+                {"role":"user", "content":[{"type":"tool_result", "tool_use_id":"client_call", "content":"found"}]}
+            ]
+        })).unwrap();
+        let upstream = messages_to_gemini(&body);
+        assert_eq!(upstream["contents"][0]["parts"].as_array().unwrap().len(), 1);
+        let call = &upstream["contents"][0]["parts"][0];
+        assert!(call.get("thoughtSignature").is_none());
+        assert_eq!(call["functionCall"]["name"], "lookup");
+        assert_eq!(call["functionCall"]["id"], claude_tool_call_id("gemini/foreign"));
+        assert_eq!(
+            upstream["contents"][1]["parts"][0]["functionResponse"]["id"],
+            call["functionCall"]["id"]
+        );
     }
 
     #[test]

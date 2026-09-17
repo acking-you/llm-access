@@ -49,6 +49,28 @@ pub(super) fn claude_parameters(schema: &mut Value) {
             }
         }
     }
+    // Cloud Code's Claude adapter produces invalid input_schema for nested
+    // object anyOf. Discriminated/closed object variants are mutually
+    // exclusive, so oneOf is an equivalent encoding, with every branch kept.
+    if !object.contains_key("oneOf")
+        && object
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .is_some_and(|branches| {
+                // Bound pairwise equivalence checks; leave unusually large
+                // schemas unchanged rather than doing quadratic request work.
+                (2..=64).contains(&branches.len())
+                    && branches.iter().all(|branch| branch["type"] == "object")
+                    && branches.iter().enumerate().all(|(index, left)| {
+                        branches[index + 1..]
+                            .iter()
+                            .all(|right| disjoint_objects(left, right))
+                    })
+            })
+    {
+        let branches = object.remove("anyOf").expect("checked object union");
+        object.insert("oneOf".into(), branches);
+    }
     // Cloud Code's Claude conversion emits an invalid JSON Schema type for
     // an untyped union. When every branch has the same type, making that
     // common type explicit preserves the union's validation semantics.
@@ -77,6 +99,37 @@ pub(super) fn claude_parameters(schema: &mut Value) {
             claude_parameters(child);
         }
     }
+}
+
+fn disjoint_objects(left: &Value, right: &Value) -> bool {
+    let forbidden_required = |a: &Value, b: &Value| {
+        b["additionalProperties"] == false
+            && b.get("patternProperties").is_none()
+            && required_properties(a).any(|name| {
+                b.get("properties")
+                    .and_then(|properties| properties.get(name))
+                    .is_none()
+            })
+    };
+    if forbidden_required(left, right) || forbidden_required(right, left) {
+        return true;
+    }
+    required_properties(left).any(|name| {
+        if !required_properties(right).any(|value| value == name) {
+            return false;
+        }
+        let left_values = left["properties"][name]["enum"].as_array();
+        let right_values = right["properties"][name]["enum"].as_array();
+        matches!((left_values, right_values), (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() && a.iter().all(|value| !b.contains(value)))
+    })
+}
+
+fn required_properties(schema: &Value) -> impl Iterator<Item = &str> {
+    schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
 }
 
 #[cfg(test)]
@@ -137,5 +190,19 @@ mod tests {
         claude_parameters(&mut schema);
         assert_eq!(schema["properties"]["target"]["type"], "object");
         assert_eq!(schema["properties"]["target"]["anyOf"], branches);
+    }
+
+    #[test]
+    fn exclusive_object_unions_use_one_of_without_dropping_variants() {
+        let mut schema = json!({"anyOf":[
+            {"type":"object", "properties":{"type":{"type":"string", "enum":["file"]}}, "required":["type"]},
+            {"type":"object", "properties":{"type":{"type":"string", "enum":["review"]}}, "required":["type"], "additionalProperties":false},
+            {"type":"object", "properties":{"type":{"type":"string", "enum":["review"]}, "base":{"type":"string"}}, "required":["type","base"], "additionalProperties":false}
+        ]});
+        let branches = schema["anyOf"].clone();
+        claude_parameters(&mut schema);
+        assert!(schema.get("anyOf").is_none());
+        assert_eq!(schema["oneOf"], branches);
+        assert_eq!(schema["type"], "object");
     }
 }
