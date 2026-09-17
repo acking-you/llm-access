@@ -26,6 +26,9 @@ use crate::{
 
 const MAX_PRELUDE_BYTES: usize = 1024 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(10);
+mod account_models;
+static ACCOUNT_ROUTE_SEQUENCE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[derive(Clone)]
 pub(super) enum ProviderRequest {
@@ -34,6 +37,15 @@ pub(super) enum ProviderRequest {
 }
 
 impl ProviderRequest {
+    fn with_model(mut self, model: &str) -> Self {
+        match &mut self {
+            Self::Messages(body) => body.model = Some(model.to_owned()),
+            Self::Responses {
+                body, ..
+            } => body["model"] = json!(model),
+        }
+        self
+    }
     fn portable(&self) -> bool {
         let value = match self {
             Self::Messages(body) => serde_json::to_value(body).expect("Messages JSON"),
@@ -123,6 +135,7 @@ impl ProviderRequest {
 }
 
 struct Dispatch {
+    account_models: Option<account_models::Plan>,
     active: Arc<dyn Provider>,
     error_policy: crate::error_policy::ErrorPolicy,
     fallback: Option<Arc<dyn Provider>>,
@@ -158,6 +171,30 @@ impl Dispatch {
     }
 
     fn switch(&mut self, status: u16, message: &str) -> Option<Arc<dyn Provider>> {
+        if let Some(plan) = &mut self.account_models {
+            if !(400..600).contains(&status) || !replay_safe(message) {
+                return None;
+            }
+            // Antigravity's former provider loop tried all HTTP rejections.
+            // Preserve that behavior while ordering by account before model.
+            let next = plan.select_next(&self.context)?;
+            if let Some(monitor) = &self.context.monitor {
+                monitor.transport_failover(
+                    &self.context.req_id,
+                    self.active.name(),
+                    status,
+                    message,
+                );
+                monitor.account_selected(
+                    &self.context.req_id,
+                    &next.0.current_selection()?.credential.account_name,
+                );
+                monitor.model_resolved(&self.context.req_id, &next.1);
+            }
+            self.context.managed_context = Some(next.0);
+            self.model = next.1;
+            return Some(Arc::clone(&self.active));
+        }
         if !retryable(self.error_policy.classify(status, message), message) {
             return None;
         }
@@ -195,6 +232,7 @@ impl Dispatch {
         }
         self.request
             .clone()
+            .with_model(&self.model)
             .call(provider.as_ref(), &self.model, self.context.clone())
             .await
     }
@@ -203,9 +241,12 @@ impl Dispatch {
 /// Only explicit pre-output rejections are replayed. Neither a disconnected
 /// stream nor an ambiguous/active operation is proof that execution stopped.
 fn retryable(status: u16, message: &str) -> bool {
+    matches!(status, 401 | 429 | 500 | 502 | 503 | 504) && replay_safe(message)
+}
+
+fn replay_safe(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    matches!(status, 401 | 429 | 500 | 502 | 503 | 504)
-        && !lower.contains("already active for this session")
+    !lower.contains("already active for this session")
         && !lower.contains("upstream response stream failed")
         && !lower.contains("stream ended without")
         && !lower.contains("stream is invalid")
@@ -249,10 +290,7 @@ async fn dispatch_inner(
     recovery_target: Option<RecoveryTarget>,
 ) -> Response {
     // Preserve ordinary single-transport timing, errors and streaming.
-    let exhaust_accounts = context
-        .managed_context
-        .as_ref()
-        .is_some_and(|managed| managed.request_metadata.moderation_fallback.is_some());
+    let exhaust_accounts = context.managed_context.is_some();
     if (fallback.is_none() && !exhaust_accounts) || !request.portable() {
         return request.call(provider.as_ref(), &model, context).await;
     }
@@ -260,6 +298,17 @@ async fn dispatch_inner(
         monitor.defer_transport_failure(&context.req_id);
     }
     let mut state = Dispatch {
+        account_models: if provider.name() == "antigravity" {
+            context.managed_context.as_ref().map(|managed| {
+                account_models::Plan::new(
+                    managed,
+                    &model,
+                    ACCOUNT_ROUTE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                )
+            })
+        } else {
+            None
+        },
         active: Arc::clone(&provider),
         error_policy: provider.error_policy(),
         fallback,
@@ -268,6 +317,35 @@ async fn dispatch_inner(
         request,
         recovery_target,
     };
+    if let Some(plan) = &mut state.account_models {
+        match plan.select_next(&state.context) {
+            Some((context, model)) => {
+                if let Some(monitor) = &state.context.monitor {
+                    if let Some(selected) = context.current_selection() {
+                        monitor.account_selected(
+                            &state.context.req_id,
+                            &selected.credential.account_name,
+                        );
+                    }
+                    monitor.model_resolved(&state.context.req_id, &model);
+                }
+                state.context.managed_context = Some(context);
+                state.model = model;
+            },
+            None => {
+                let (status, message) = plan.last_rejection.clone().unwrap_or((
+                    503,
+                    "No Antigravity account has an available model allowance".to_owned(),
+                ));
+                state.commit();
+                return json_error(
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+                    "overloaded_error",
+                    message,
+                );
+            },
+        }
+    }
     let mut response = state.call(provider).await;
     while !response.status().is_success() {
         let (rebuilt, status, message) = inspect_error(response).await;

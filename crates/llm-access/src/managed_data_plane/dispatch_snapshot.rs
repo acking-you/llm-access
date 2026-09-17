@@ -41,6 +41,8 @@ struct DispatchSnapshot {
     by_key_id: HashMap<String, Arc<DispatchEntry>>,
     models: Arc<[(String, String)]>,
     account_models: HashMap<String, Arc<[String]>>,
+    account_quotas:
+        HashMap<String, HashMap<String, llm_access_core::store::ManagedAccountModelQuota>>,
     loaded_at_ms: i64,
 }
 
@@ -152,6 +154,20 @@ impl ManagedDispatchSource {
                 ManagedAccountProvider::Antigravity => "antigravity",
             };
             if let Some(upstream) = account.upstream_snapshot {
+                snapshot.account_quotas.insert(
+                    account.name.clone(),
+                    upstream
+                        .models
+                        .iter()
+                        .flat_map(|model| {
+                            model.quota.iter().flat_map(|quota| {
+                                std::iter::once(model.model_id.clone())
+                                    .chain(model.aliases.clone())
+                                    .map(move |id| (id, quota.clone()))
+                            })
+                        })
+                        .collect(),
+                );
                 snapshot.account_models.insert(
                     account.name,
                     upstream
@@ -302,6 +318,20 @@ impl ManagedDispatchCache {
     pub fn replace_account_auth_json(&self, account_name: &str, auth_json: &str) {
         self.snapshot
             .rcu(|current| snapshot_with_account_auth_json(current, account_name, auth_json));
+    }
+
+    /// Read the last reported independent allowance without querying storage.
+    pub fn account_model_quota(
+        &self,
+        account: &str,
+        model: &str,
+    ) -> Option<llm_access_core::store::ManagedAccountModelQuota> {
+        self.snapshot
+            .load()
+            .account_quotas
+            .get(account)?
+            .get(model)
+            .cloned()
     }
 
     /// Return a credential-free diagnostic summary.
@@ -481,6 +511,7 @@ mod tests {
             by_key_id: HashMap::from([("key-1".into(), entry)]),
             models: Arc::from([]),
             account_models: HashMap::new(),
+            account_quotas: HashMap::new(),
             loaded_at_ms: 1,
         }
     }

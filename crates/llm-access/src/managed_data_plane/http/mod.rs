@@ -178,6 +178,34 @@ async fn shared_policy_gate(
         key.cursor_cache_hit_rate_bps
     };
     let request_metadata = ManagedRequestMetadata {
+        account_model_fallbacks: if moderation_fallback.is_some()
+            && state.admin.scope().provider_type() == ProviderType::Antigravity
+        {
+            match request.headers().get("x-llm-access-account-models") {
+                Some(value) => match value
+                    .to_str()
+                    .ok()
+                    .filter(|value| value.len() <= 4096)
+                    .and_then(|value| serde_json::from_str::<Vec<String>>(value).ok())
+                {
+                    Some(models)
+                        if models.len() <= 8
+                            && models
+                                .iter()
+                                .all(|model| !model.trim().is_empty() && model.len() <= 256) =>
+                    {
+                        models
+                    },
+                    _ => {
+                        return (axum::http::StatusCode::BAD_REQUEST, "invalid account model chain")
+                            .into_response()
+                    },
+                },
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        },
         cursor_cache_hit_rate_bps,
         usage_event_id: moderation_fallback
             .as_ref()

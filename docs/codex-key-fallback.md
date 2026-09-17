@@ -63,6 +63,10 @@ Cursor Key 和 Codex 源 Key 的创建/修改接口接受 `cursor_cache_hit_rate
 
 只在实际 Cursor Agent 传输缺少缓存计数时使用此比例；Grok 原始 usage 不变。上游 input/output 缺失时使用本地估算，已报告的计数（包括 0）始终优先。成功请求的响应、Usage 记录与 token 汇总使用相同计数；`usage.estimation` 和日志的 `cursor_usage_estimation` 标注估算字段及比例，原始可选计数保留在 `cursor_usage`。失败请求不生成估算用量。源 Key 的比例只通过验证内部凭据的调用传递，不接受公开请求头覆盖。
 
-模型尝试先遍历当前模型可用的账号：并发/RPM 拒绝不占用上游重试次数，不提前截断候选账号列表。当前模型账号池不可用后才继续模型链，已提交内容后不重放。
+模型尝试先遍历全部可用账号，不再用固定的三账号重试上限提前结束账号池。并发/RPM 拒绝属于账号级限制，本次请求跳过该账号，不消耗它的其他模型额度。已提交内容后不重放。
+
+独立链中连续且连接同一服务、使用同一内部 Key 的 Antigravity 模型合并为一次账号选号。选号读取上游快照中每个账号、每个模型独立的 `remaining_fraction` 和 `reset_at`；确认额度为 0 且尚未重置的模型不发送请求，额度未知或已到重置时间的模型仍允许尝试。例如配置 Gemini → Claude，A 号 Gemini 为 0、Claude 有额度时，直接选 A 的 Claude，即使 B 号 Gemini 有额度；A 失败后再选 B 的 Gemini。所有账号的首个可用模型均失败后，才尝试各账号剩余的后续模型（如 B 的 Claude），每个账号/模型组合至多尝试一次。模型切换仅限该 Key 明确配置的链，不额外加入模型。
+
+源 Usage 的 `mapped_model` 取最终实际响应模型；内部 Usage 的 `transport_attempts` 保留账号、模型、额度选号理由、并发/RPM 拒绝及上游失败。额度来自最近一次上游快照，未把未知余额当成 0。
 
 迁移 `0099_cursor_key_cache_rate.sql` 增加整数配置列。需先应用迁移，再更新 API、Cursor、Antigravity 和控制台；无需重启 usage worker。

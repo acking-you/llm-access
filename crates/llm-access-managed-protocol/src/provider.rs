@@ -138,6 +138,9 @@ impl<T> ManagedRequestLease for T where T: Send + Sync {}
 /// through their terminal lifecycle event.
 #[derive(Debug, Clone, Default)]
 pub struct ManagedRequestMetadata {
+    /// Ordered alternative models authorized by the source key for this
+    /// Antigravity channel. Public headers cannot supply this policy.
+    pub account_model_fallbacks: Vec<String>,
     /// Cursor cache estimate, in basis points, captured from authenticated key
     /// policy.
     pub cursor_cache_hit_rate_bps: u16,
@@ -220,6 +223,14 @@ pub struct ManagedAccountPoolError {
 /// plane and are exposed through this narrow boundary.
 #[async_trait]
 pub trait ManagedAccountPool: Send + Sync {
+    /// Independent allowance of this exact account/model; absent means unknown.
+    fn model_quota(
+        &self,
+        _account_name: &str,
+        _model: &str,
+    ) -> Option<llm_access_core::store::ManagedAccountModelQuota> {
+        None
+    }
     /// Return request-eligible candidates for one provider-specific adapter.
     /// The adapter owns ordering and failover selection after this filter.
     fn candidates(&self, upstream: ManagedAccountProvider) -> Vec<ManagedCredential>;
@@ -279,6 +290,7 @@ pub struct ManagedRequestContext {
     model_filter: Option<(String, Option<String>)>,
     require_advertised_model: bool,
     excluded_accounts: BTreeSet<String>,
+    pinned_account: Option<String>,
     registry: Option<Arc<dyn crate::registry::ProviderRegistry>>,
 }
 
@@ -308,6 +320,7 @@ impl ManagedRequestContext {
             model_filter: None,
             require_advertised_model: false,
             excluded_accounts: BTreeSet::new(),
+            pinned_account: None,
             registry: None,
         }
     }
@@ -317,6 +330,11 @@ impl ManagedRequestContext {
         self.pool
             .candidates(upstream)
             .into_iter()
+            .filter(|candidate| {
+                self.pinned_account
+                    .as_ref()
+                    .is_none_or(|name| name == &candidate.account_name)
+            })
             .filter(|candidate| !self.excluded_accounts.contains(&candidate.account_name))
             .filter(|candidate| match self.model_available(candidate) {
                 Some(available) => available,
@@ -325,23 +343,55 @@ impl ManagedRequestContext {
             .collect()
     }
 
-    /// Trusted moderation fallback exhausts the authorized model pool; ordinary
-    /// requests retain their provider's configured account-swap budget.
-    pub fn account_failover_limit(&self, upstream: ManagedAccountProvider, ordinary: u32) -> u32 {
-        if self.request_metadata.moderation_fallback.is_some() {
-            self.candidates(upstream)
-                .len()
-                .saturating_sub(1)
-                .min(u32::MAX as usize) as u32
-        } else {
-            ordinary
-        }
+    /// Exhaust the authorized account pool before changing transport or model.
+    pub fn account_failover_limit(&self, upstream: ManagedAccountProvider) -> u32 {
+        self.candidates(upstream)
+            .len()
+            .saturating_sub(1)
+            .min(u32::MAX as usize) as u32
+    }
+
+    /// Read the normalized model's last reported allowance for one account.
+    pub fn model_quota(
+        &self,
+        account: &str,
+        model: &str,
+    ) -> Option<llm_access_core::store::ManagedAccountModelQuota> {
+        let model = model.strip_prefix("antigravity:").unwrap_or(model);
+        let model = model.strip_prefix("models/").unwrap_or(model);
+        self.pool.model_quota(account, model)
+    }
+
+    pub(crate) fn antigravity_model_id(&self, model: &str) -> String {
+        self.registry
+            .as_ref()
+            .and_then(|registry| {
+                registry.catalog_model_id(ManagedAccountProvider::Antigravity, model, None)
+            })
+            .unwrap_or_else(|| {
+                let model = model.strip_prefix("antigravity:").unwrap_or(model);
+                model.strip_prefix("models/").unwrap_or(model).to_owned()
+            })
+    }
+
+    /// Release the previous lease before acquiring another account/model pair.
+    pub(crate) fn for_account_model(&self, account: &str, model: &str) -> Self {
+        self.selection
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .current = None;
+        let mut next = self.clone().with_model(model, None);
+        next.pinned_account = Some(account.to_owned());
+        next.selection = Arc::new(Mutex::new(ManagedSelectionState::default()));
+        next
     }
 
     /// Retry the same provider on an unused account after its own retry loop
     /// has returned an explicit failure, including an SSE prelude rejection.
     pub(crate) fn next_account(&self) -> Option<Self> {
-        self.request_metadata.moderation_fallback.as_ref()?;
+        if self.pinned_account.is_some() {
+            return None;
+        }
         let current = self.current_selection()?;
         let attempted = self.attempted_accounts();
         if !self
@@ -371,7 +421,7 @@ impl ManagedRequestContext {
         let result = self.pool.try_acquire(&candidate.account_name);
         // An admission rejection is also a completed pool attempt. Never loop
         // back indefinitely over accounts blocked by RPM or concurrency policy.
-        if result.is_err() && self.request_metadata.moderation_fallback.is_some() {
+        if result.is_err() {
             self.selection
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())

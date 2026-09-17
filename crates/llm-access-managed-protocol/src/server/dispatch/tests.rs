@@ -300,6 +300,7 @@ async fn heartbeats_never_split_sse_strings_or_escapes_after_commit() {
             let (managed, _) = both();
             let (monitor, _) = MonitorHandle::with_completion_channel();
             let state = Dispatch {
+                account_models: None,
                 active: Stub::provider(
                     "grok",
                     Response::new(Body::empty()),
@@ -1052,7 +1053,7 @@ async fn trusted_fallback_exhausts_every_account_before_switching_transport() {
     for responses in [false, true] {
         for streaming in [false, true] {
             let (managed, leases) = exhaustion_context();
-            assert_eq!(managed.account_failover_limit(ManagedAccountProvider::Cursor, 2), 3);
+            assert_eq!(managed.account_failover_limit(ManagedAccountProvider::Cursor), 3);
             let calls = Arc::new(Mutex::new(Vec::new()));
             // Mix prelude and HTTP failures so one streaming request crosses
             // several accounts without leaking failed response IDs.
@@ -1151,17 +1152,19 @@ async fn single_transport_fallback_exhaustion_and_post_output_boundary() {
 }
 
 #[tokio::test]
-async fn ordinary_requests_keep_their_original_account_budget() {
+async fn ordinary_requests_also_exhaust_the_account_pool() {
     let (mut managed, _) = exhaustion_context();
     managed.request_metadata.moderation_fallback = None;
-    assert_eq!(managed.account_failover_limit(ManagedAccountProvider::Antigravity, 2), 2);
+    assert_eq!(managed.account_failover_limit(ManagedAccountProvider::Antigravity), 3);
     let calls = Arc::new(Mutex::new(Vec::new()));
     let provider = Arc::new(ExhaustionProvider {
         name: "antigravity",
         upstream: ManagedAccountProvider::Antigravity,
         calls: calls.clone(),
         replies: Mutex::new(
-            [json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "quota")].into(),
+            (0..4)
+                .map(|_| json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "quota"))
+                .collect(),
         ),
     });
     let (monitor, _) = MonitorHandle::with_completion_channel();
@@ -1174,7 +1177,7 @@ async fn ordinary_requests_keep_their_original_account_budget() {
     )
     .await;
     assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(calls.lock().expect("calls").len(), 1);
+    assert_eq!(calls.lock().expect("calls").len(), 4);
 }
 
 #[tokio::test]

@@ -307,6 +307,20 @@ async fn dispatch_fallback_attempt(
         request = request
             .header("x-llm-access-cursor-cache-rate-bps", input.key.cursor_cache_hit_rate_bps);
     }
+    if input.config.provider_type == "antigravity" && !input.config.additional_targets.is_empty() {
+        request = request.header(
+            "x-llm-access-account-models",
+            serde_json::to_string(
+                &input
+                    .config
+                    .additional_targets
+                    .iter()
+                    .map(|target| &target.model)
+                    .collect::<Vec<_>>(),
+            )
+            .expect("model list JSON"),
+        );
+    }
     if !trace.review_id.is_empty() {
         request = request.header(MODERATION_FALLBACK_REVIEW_HEADER, &trace.review_id);
     }
@@ -429,7 +443,7 @@ async fn dispatch_fallback_attempt(
     capture_response_body(&mut input.usage_meta, &String::from_utf8_lossy(&downstream_body));
     merge_fallback_usage_diagnostics(
         &mut input.usage_meta,
-        llm_access_managed_protocol::monitor::provider_usage_details(&response_body),
+        fallback_buffered_usage_details(&response_body),
         false,
     );
     if !status.is_success() {
@@ -886,6 +900,16 @@ fn merge_fallback_usage_diagnostics(
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
     if let Some(provider_usage_body) = provider_usage_body {
+        if let Some(model) = provider_usage_body
+            .get("effective_model")
+            .and_then(Value::as_str)
+        {
+            if let Some(configured) = fallback.get("target_model").cloned() {
+                fallback.entry("configured_model").or_insert(configured);
+            }
+            fallback.insert("target_model".into(), json!(model));
+            fallback.insert("effective_model".into(), json!(model));
+        }
         if let Some(usage) = provider_usage_body["samples"]
             .as_array()
             .and_then(|samples| samples.last())
@@ -984,6 +1008,7 @@ fn should_forward_request_header(name: &HeaderName) -> bool {
             | "upgrade"
             | "x-api-key"
             | "x-llm-access-cursor-cache-rate-bps"
+            | "x-llm-access-account-models"
             | MODERATION_FALLBACK_HOP_HEADER
             | MODERATION_FALLBACK_INVOCATION_HEADER
             | MODERATION_FALLBACK_SOURCE_USAGE_HEADER
@@ -1213,7 +1238,18 @@ fn build_fallback_usage_event(record: ModerationFallbackUsageRecord<'_>) -> Usag
         request_url: record.meta.request_url.clone(),
         endpoint: record.endpoint.to_string(),
         model: record.original_model.map(ToString::to_string),
-        mapped_model: Some(record.target_model.to_string()),
+        mapped_model: record
+            .meta
+            .routing_diagnostics_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|value| {
+                value
+                    .pointer("/moderation_fallback/provider_usage_body/effective_model")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .or_else(|| Some(record.target_model.to_string())),
         status_code: i64::from(record.status.as_u16()),
         request_body_bytes: record.meta.request_body_bytes,
         quota_failover_count: record.meta.quota_failover_count,
@@ -1262,6 +1298,7 @@ async fn persist_fallback_usage_event(
 }
 
 struct FallbackSseObserver {
+    effective_model: Option<String>,
     protocol_family: ProtocolFamily,
     decoder: SseDecoder,
     decoder_disabled: bool,
@@ -1279,6 +1316,7 @@ struct FallbackSseObserver {
 impl FallbackSseObserver {
     fn new(protocol_family: ProtocolFamily) -> Self {
         Self {
+            effective_model: None,
             protocol_family,
             decoder: SseDecoder::new(MAX_FALLBACK_RESPONSE_BYTES),
             decoder_disabled: false,
@@ -1349,6 +1387,9 @@ impl FallbackSseObserver {
         let Ok(value) = serde_json::from_str::<Value>(data) else {
             return;
         };
+        if let Some(model) = fallback_effective_model(&value) {
+            self.effective_model = Some(model.to_owned());
+        }
         let value_type = value.get("type").and_then(Value::as_str);
         self.terminal |= matches!(
             event_type.as_deref().or(value_type),
@@ -1421,14 +1462,33 @@ impl FallbackSseObserver {
     }
 
     fn provider_usage_details(&self) -> Option<Value> {
-        (!self.provider_usage_samples.is_empty()).then(|| {
+        (!self.provider_usage_samples.is_empty() || self.effective_model.is_some()).then(|| {
             json!({
+                "effective_model": self.effective_model,
                 "wire_format": "sse",
                 "samples": self.provider_usage_samples,
                 "truncated": self.provider_usage_truncated,
             })
         })
     }
+}
+
+fn fallback_effective_model(value: &Value) -> Option<&str> {
+    value
+        .pointer("/response/model")
+        .or_else(|| value.pointer("/message/model"))
+        .or_else(|| value.get("model"))
+        .and_then(Value::as_str)
+}
+
+fn fallback_buffered_usage_details(body: &[u8]) -> Option<Value> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let mut details = llm_access_managed_protocol::monitor::provider_usage_details(body)
+        .unwrap_or_else(|| json!({}));
+    if let Some(model) = fallback_effective_model(&value) {
+        details["effective_model"] = json!(model);
+    }
+    Some(details)
 }
 
 fn has_estimated_accounting(usage: &Value) -> bool {
@@ -1461,13 +1521,46 @@ mod tests {
     #[test]
     fn client_cannot_override_cursor_cache_policy_through_fallback_headers() {
         let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-llm-access-account-models",
+            "[\"untrusted\"]".parse().expect("test fixture"),
+        );
         headers
             .append("x-llm-access-cursor-cache-rate-bps", "10000".parse().expect("test fixture"));
         headers.append("x-llm-access-cursor-cache-rate-bps", "0".parse().expect("test fixture"));
         headers.insert("session-id", "preserved".parse().expect("test fixture"));
         let forwarded = forwarded_request_headers(&headers);
         assert!(!forwarded.contains_key("x-llm-access-cursor-cache-rate-bps"));
+        assert!(!forwarded.contains_key("x-llm-access-account-models"));
         assert_eq!(forwarded["session-id"], "preserved");
+    }
+
+    #[test]
+    fn quota_selected_model_is_preserved_in_streaming_and_buffered_usage() {
+        let value = json!({"type":"response.completed","response":{"model":"claude-sonnet-4-6","usage":{"input_tokens":7,"output_tokens":2}}});
+        let raw = serde_json::to_vec(&value).expect("fixture");
+        let mut observer = FallbackSseObserver::new(ProtocolFamily::OpenAi);
+        observer.observe_event("response.completed", std::str::from_utf8(&raw).expect("fixture"));
+        for details in [fallback_buffered_usage_details(&raw), observer.provider_usage_details()] {
+            let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+            meta.routing_diagnostics_json = Some(
+                json!({"moderation_fallback":{"target_model":"gemini-3.8-flash-tiered"}})
+                    .to_string(),
+            );
+            merge_fallback_usage_diagnostics(&mut meta, details, false);
+            let value: Value = serde_json::from_str(
+                meta.routing_diagnostics_json
+                    .as_deref()
+                    .expect("diagnostics"),
+            )
+            .expect("JSON");
+            assert_eq!(value["moderation_fallback"]["configured_model"], "gemini-3.8-flash-tiered");
+            assert_eq!(value["moderation_fallback"]["target_model"], "claude-sonnet-4-6");
+            assert_eq!(
+                value["moderation_fallback"]["provider_usage_body"]["effective_model"],
+                "claude-sonnet-4-6"
+            );
+        }
     }
 
     #[test]

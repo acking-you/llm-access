@@ -41,7 +41,6 @@ pub struct GrokProvider {
     client_version: String,
 }
 
-const MAX_GROK_ACCOUNT_ATTEMPTS: usize = 3;
 static GROK_ROUTE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 impl GrokProvider {
@@ -69,10 +68,7 @@ impl GrokProvider {
                 GROK_ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
             candidates.rotate_left(offset);
         }
-        let max_swaps = managed.account_failover_limit(
-            ManagedAccountProvider::Grok,
-            (MAX_GROK_ACCOUNT_ATTEMPTS - 1) as u32,
-        );
+        let max_swaps = managed.account_failover_limit(ManagedAccountProvider::Grok);
         // Admission failures consume no upstream-attempt budget. Scan the
         // whole model pool before considering a different transport/model.
 

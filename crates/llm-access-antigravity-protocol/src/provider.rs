@@ -31,7 +31,6 @@ const MODELS: &[&str] = &[
     "gemini-3.1-pro-high",
     "gemini-3.1-flash",
 ];
-const MAX_ACCOUNT_ATTEMPTS: usize = 3;
 static ROUTE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub struct AntigravityProvider;
@@ -78,10 +77,7 @@ impl AntigravityProvider {
             let n = ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
             candidates.rotate_left(n);
         }
-        let max_swaps = managed.account_failover_limit(
-            ManagedAccountProvider::Antigravity,
-            (MAX_ACCOUNT_ATTEMPTS - 1) as u32,
-        );
+        let max_swaps = managed.account_failover_limit(ManagedAccountProvider::Antigravity);
         // Busy/RPM-blocked accounts must not hide later available accounts.
         // select_failover limits actual account swaps after admission.
         if !allow_failover {

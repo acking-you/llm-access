@@ -49,7 +49,19 @@ impl ProviderRegistry for Registry {
     ) -> Option<Arc<dyn Provider>> {
         self.provider_for_model(model).or_else(|| {
             managed
-                .filter(|ctx| ctx.has_advertised_model(ManagedAccountProvider::Antigravity))
+                .filter(|ctx| {
+                    ctx.has_advertised_model(ManagedAccountProvider::Antigravity)
+                        || ctx
+                            .request_metadata
+                            .account_model_fallbacks
+                            .iter()
+                            .any(|model| {
+                                (*ctx)
+                                    .clone()
+                                    .with_model(model, None)
+                                    .has_advertised_model(ManagedAccountProvider::Antigravity)
+                            })
+                })
                 .map(|_| self.provider.clone())
         })
     }
@@ -84,6 +96,83 @@ mod tests {
 
     use super::*;
     use crate::provider::DEFAULT_MODEL;
+
+    struct CatalogPool;
+    #[async_trait]
+    impl llm_access_managed_protocol::provider::ManagedAccountPool for CatalogPool {
+        fn candidates(
+            &self,
+            upstream: ManagedAccountProvider,
+        ) -> Vec<llm_access_managed_protocol::provider::ManagedCredential> {
+            vec![llm_access_managed_protocol::provider::ManagedCredential {
+                upstream,
+                account_name: "a".into(),
+                selected_team_id: None,
+                access_token: "fixture".into(),
+                refresh_token: None,
+                api_key: None,
+                grok_bot_inference_renewal_credential: None,
+                expires_at_ms: None,
+                issuer: None,
+                client_id: None,
+                proxy: None,
+            }]
+        }
+        fn model_catalog(&self, _: &str) -> Option<Arc<[String]>> {
+            Some(vec!["claude-sonnet-4-6".into()].into())
+        }
+        fn try_acquire(
+            &self,
+            _: &str,
+        ) -> Result<
+            Arc<dyn llm_access_managed_protocol::provider::ManagedRequestLease>,
+            llm_access_managed_protocol::provider::ManagedAccountPoolError,
+        > {
+            unreachable!()
+        }
+        async fn refresh(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<
+            Option<llm_access_managed_protocol::provider::ManagedCredential>,
+            llm_access_managed_protocol::provider::ManagedAccountPoolError,
+        > {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn unavailable_first_model_does_not_hide_an_authorized_available_alternative() {
+        use llm_access_managed_protocol::provider::{
+            ManagedRequestContext, ManagedRequestMetadata, ManagedRouteMetadata,
+        };
+        let registry = Registry::new();
+        let mut context = ManagedRequestContext::new(
+            ManagedRouteMetadata {
+                key_id: "key".into(),
+                key_name: "key".into(),
+                account_group_id_at_event: None,
+                route_strategy_at_event: "auto".into(),
+                moderation_enabled: false,
+            },
+            ManagedRequestMetadata::default(),
+            Arc::new(CatalogPool),
+            Arc::new(()),
+        )
+        .with_model("claude-unavailable", None);
+        assert!(
+            registry
+                .provider_for_request("claude-unavailable", Some(&context), "")
+                .is_none()
+        );
+        context.request_metadata.account_model_fallbacks = vec!["claude-sonnet-4-6".into()];
+        assert!(
+            registry
+                .provider_for_request("claude-unavailable", Some(&context), "")
+                .is_some()
+        );
+    }
 
     struct EchoProvider;
 

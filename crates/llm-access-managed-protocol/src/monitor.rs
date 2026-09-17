@@ -501,6 +501,13 @@ impl MonitorHandle {
         });
     }
 
+    /// Record a quota or admission decision made before an upstream request.
+    pub fn account_route_decision(&self, request_id: &str, mut decision: serde_json::Value) {
+        decision["transport"] = serde_json::json!("antigravity");
+        decision["retry_scope"] = serde_json::json!("selection");
+        self.update_active(request_id, |request| request.transport_attempts.push(decision));
+    }
+
     /// Record the exact safe upstream request metadata and, when enabled, its
     /// JSON body.
     pub fn upstream_request_resolved(

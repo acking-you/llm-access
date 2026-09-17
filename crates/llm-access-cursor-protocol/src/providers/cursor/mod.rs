@@ -1789,7 +1789,6 @@ fn live_ambiguous_accept_error() -> CursorError {
 
 /// Hot account switch failover budget per request. One swap covers the normal
 /// old-account -> new-account case; a second tolerates a rapid double switch.
-const MAX_ACCOUNT_FAILOVER_SWAPS: u32 = 2;
 static CURSOR_ROUTE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Only account-scoped allowance failures are candidates for pool failover.
@@ -1894,8 +1893,7 @@ fn account_failover_replacement_token(
         let state = state.lock().unwrap_or_else(|poison| poison.into_inner());
         (state.managed_context.clone()?, state.swaps, state.attempted_accounts.clone())
     };
-    let max_swaps =
-        managed.account_failover_limit(ManagedAccountProvider::Cursor, MAX_ACCOUNT_FAILOVER_SWAPS);
+    let max_swaps = managed.account_failover_limit(ManagedAccountProvider::Cursor);
     if swaps >= max_swaps {
         return None;
     }

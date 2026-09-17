@@ -3,7 +3,7 @@
 
 use llm_access_managed_protocol::{
     error_policy::ErrorPolicy,
-    server::{SsePreludeDecision, classify_sse_attempt},
+    server::{classify_sse_attempt, SsePreludeDecision},
 };
 
 use super::*;
@@ -17,6 +17,7 @@ struct Chain {
     targets: Vec<ModerationFallbackTarget>,
     invocation_id: String,
     next_index: usize,
+    active_index: usize,
     trace: Option<ModerationFallbackTrace>,
     failures: Vec<Value>,
 }
@@ -35,6 +36,7 @@ impl Chain {
             targets,
             invocation_id: uuid::Uuid::new_v4().to_string(),
             next_index: 0,
+            active_index: 0,
             trace: None,
             failures: Vec::new(),
         }
@@ -45,24 +47,41 @@ impl Chain {
     }
 
     async fn next(&mut self) -> Response {
+        self.active_index = self.next_index;
         let target = &self.targets[self.next_index];
+        // One Antigravity account owns independent model allowances. Give its
+        // data plane the contiguous, key-authorized chain so it can select the
+        // funded model before dispatch and avoid retrying account/model pairs.
+        let mut group_end = self.next_index + 1;
+        if self.input.key.codex_fallback.enabled && target.provider_type == "antigravity" {
+            while let Some(next) = self.targets.get(group_end) {
+                if next.provider_type != target.provider_type
+                    || next.base_url != target.base_url
+                    || next.api_key != target.api_key
+                {
+                    break;
+                }
+                group_end += 1;
+            }
+        }
         let mut input = self.input.clone();
         input.config = ModerationFallbackConfig {
             base_url: target.base_url.clone(),
             api_key: target.api_key.clone(),
             model: target.model.clone(),
             provider_type: target.provider_type.clone(),
-            additional_targets: Vec::new(),
+            additional_targets: self.targets[self.next_index + 1..group_end].to_vec(),
         };
         let mut trace = new_moderation_fallback_trace(&input);
         trace.invocation_id.clone_from(&self.invocation_id);
-        self.next_index += 1;
+        self.next_index = group_end;
         merge_routing_diagnostics_json(
             &mut input.usage_meta,
             &json!({
                 "moderation_fallback_chain": {
-                    "attempt": self.next_index,
+                    "attempt": self.active_index + 1,
                     "target_count": self.targets.len(),
+                    "account_model_chain": std::iter::once(target.model.clone()).chain(input.config.additional_targets.iter().map(|target| target.model.clone())).collect::<Vec<_>>(),
                     "previous_attempts": self.failures,
                     "buffer_text_until_tool_or_terminal": input.key.codex_fallback.enabled,
                     "speculative_buffer_limit_bytes": MAX_PRELUDE_BYTES,
@@ -75,10 +94,10 @@ impl Chain {
     }
 
     fn failed(&mut self, status: u16, message: String) {
-        let target = &self.targets[self.next_index - 1];
+        let target = &self.targets[self.active_index];
         let trace = self.trace.as_ref().expect("attempt has trace");
         self.failures.push(json!({
-            "attempt": self.next_index,
+            "attempt": self.active_index + 1,
             "provider_type": target.provider_type,
             "model": target.model,
             "status_code": status,
@@ -247,10 +266,10 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
 mod tests {
     use std::sync::Mutex;
 
-    use axum::{Router, extract::State, routing::post};
+    use axum::{extract::State, routing::post, Router};
 
     use super::{
-        super::tests::{RecordingStore, test_key},
+        super::tests::{test_key, RecordingStore},
         *,
     };
 
@@ -455,6 +474,17 @@ mod tests {
         consume: bool,
         key_route: bool,
     ) -> (StatusCode, HeaderMap, String, Vec<Value>, Vec<UsageEvent>) {
+        exercise_route_grouped(replies, responses, streaming, consume, key_route, false).await
+    }
+
+    async fn exercise_route_grouped(
+        replies: Vec<Reply>,
+        responses: bool,
+        streaming: bool,
+        consume: bool,
+        key_route: bool,
+        grouped: bool,
+    ) -> (StatusCode, HeaderMap, String, Vec<Value>, Vec<UsageEvent>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -490,10 +520,11 @@ mod tests {
             moderation_fallback_api_key: "first-secret".into(),
             moderation_fallback_additional_targets: MODELS[1..]
                 .iter()
-                .map(|model| ModerationFallbackTarget {
+                .enumerate()
+                .map(|(index, model)| ModerationFallbackTarget {
                     provider_type: "antigravity".into(),
                     base_url: url.clone(),
-                    api_key: "antigravity-secret".into(),
+                    api_key: format!("antigravity-secret-{}", if grouped { 0 } else { index }),
                     model: (*model).into(),
                 })
                 .collect(),
@@ -555,9 +586,17 @@ mod tests {
         let mut invocation = None;
         let mut ids = std::collections::HashSet::new();
         for (index, (headers, _)) in requests.iter().enumerate() {
-            let secret =
-                if index == 0 { "Bearer first-secret" } else { "Bearer antigravity-secret" };
+            let secret = if index == 0 {
+                "Bearer first-secret".to_owned()
+            } else {
+                format!("Bearer antigravity-secret-{}", if grouped { 0 } else { index - 1 })
+            };
             assert_eq!(headers[header::AUTHORIZATION], secret);
+            if grouped && index == 1 {
+                assert_eq!(headers["x-llm-access-account-models"], "[\"claude-sonnet-4-6\"]");
+            } else {
+                assert!(!headers.contains_key("x-llm-access-account-models"));
+            }
             let current = headers[MODERATION_FALLBACK_INVOCATION_HEADER]
                 .to_str()
                 .expect("valid fallback chain fixture");
@@ -580,6 +619,25 @@ mod tests {
             requests.into_iter().map(|(_, body)| body).collect(),
             events,
         )
+    }
+
+    #[tokio::test]
+    async fn same_antigravity_channel_receives_one_authorized_account_model_chain() {
+        for stream in [false, true] {
+            let (status, _, _, requests, events) = exercise_route_grouped(
+                vec![Reply::Http(429), Reply::Success, Reply::Http(500)],
+                true,
+                stream,
+                true,
+                true,
+                true,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1]["model"], MODELS[1]);
+            assert_eq!(events.len(), 2);
+        }
     }
 
     #[tokio::test]
@@ -616,12 +674,10 @@ mod tests {
                 );
                 assert_eq!(success.input_uncached_tokens, 11);
                 assert_eq!(success.output_tokens, 5);
-                assert!(
-                    events
-                        .iter()
-                        .filter(|e| e.status_code != 200)
-                        .all(|e| e.billable_tokens == 0)
-                );
+                assert!(events
+                    .iter()
+                    .filter(|e| e.status_code != 200)
+                    .all(|e| e.billable_tokens == 0));
                 let diag: Value = serde_json::from_str(
                     success
                         .routing_diagnostics_json
@@ -703,13 +759,11 @@ mod tests {
                 .expect("valid fallback chain fixture");
             assert_eq!(failed.status_code, 502);
             assert_eq!(failed.stream.downstream_disconnect, Some(false));
-            assert!(
-                failed
-                    .response_body
-                    .as_deref()
-                    .expect("valid fallback chain fixture")
-                    .contains("quota exhausted")
-            );
+            assert!(failed
+                .response_body
+                .as_deref()
+                .expect("valid fallback chain fixture")
+                .contains("quota exhausted"));
             assert_eq!(failed.input_uncached_tokens, 11);
         }
     }

@@ -70,6 +70,14 @@ impl SharedManagedAccountPool {
 
 #[async_trait]
 impl ManagedAccountPool for SharedManagedAccountPool {
+    fn model_quota(
+        &self,
+        account_name: &str,
+        model: &str,
+    ) -> Option<llm_access_core::store::ManagedAccountModelQuota> {
+        self.dispatch.account_model_quota(account_name, model)
+    }
+
     fn model_catalog(&self, account_name: &str) -> Option<Arc<[String]>> {
         self.model_catalogs.get(account_name).cloned()
     }
