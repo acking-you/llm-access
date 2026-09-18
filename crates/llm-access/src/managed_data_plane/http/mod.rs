@@ -246,8 +246,10 @@ async fn shared_policy_gate(
             ..llm_access_core::usage::UsageTiming::default()
         },
         phase_ms,
-        full_request_logging_enabled: key.codex_full_request_logging_enabled
-            || moderation_fallback.is_some(),
+        // An internal fallback hop still has its own authenticated key. Keep
+        // the target key's logging policy authoritative instead of treating
+        // the presence of a fallback trace as an opt-in.
+        full_request_logging_enabled: key.codex_full_request_logging_enabled,
         ..ManagedRequestMetadata::default()
     };
     let context = ManagedRequestContext::new(

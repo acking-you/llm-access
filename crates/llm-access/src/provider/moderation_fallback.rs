@@ -1226,6 +1226,14 @@ async fn persist_fallback_usage(
 }
 
 fn build_fallback_usage_event(record: ModerationFallbackUsageRecord<'_>) -> UsageEvent {
+    let capture_request_details =
+        should_capture_fallback_request_details(record.key, record.provider_type, record.status);
+    let client_request_body_json = capture_request_details
+        .then(|| captured_body_json(&record.meta.client_request_body_json))
+        .flatten();
+    let upstream_request_body_json = capture_request_details
+        .then(|| captured_body_json(&Some(record.upstream_body.clone())))
+        .flatten();
     UsageEvent {
         event_id: record.trace.source_usage_event_id.clone(),
         created_at_ms: now_millis(),
@@ -1269,9 +1277,9 @@ fn build_fallback_usage_event(record: ModerationFallbackUsageRecord<'_>) -> Usag
         request_headers_json: record.meta.request_headers_json.clone(),
         upstream_request: record.meta.upstream_request.clone(),
         last_message_content: record.meta.last_message_content.clone(),
-        client_request_body_json: captured_body_json(&record.meta.client_request_body_json),
-        upstream_request_body_json: captured_body_json(&Some(record.upstream_body.clone())),
-        full_request_json: captured_body_json(&record.meta.client_request_body_json),
+        client_request_body_json: client_request_body_json.clone(),
+        upstream_request_body_json,
+        full_request_json: client_request_body_json,
         error_message: record.meta.error_message.clone(),
         error_class: record.meta.error_class.clone(),
         session_blocked: false,
@@ -1281,6 +1289,23 @@ fn build_fallback_usage_event(record: ModerationFallbackUsageRecord<'_>) -> Usag
         timing: record.meta.to_timing(),
         stream: record.meta.to_stream_details(),
     }
+}
+
+fn should_capture_fallback_request_details(
+    key: &AuthenticatedKey,
+    provider_type: ProviderType,
+    status: StatusCode,
+) -> bool {
+    // Failed fallback requests retain their body for diagnosis. Successful
+    // requests require the source key's provider-specific opt-in.
+    !status.is_success()
+        || match provider_type {
+            ProviderType::Codex => key.codex_full_request_logging_enabled,
+            // Kiro's full-request policy is carried by ProviderKiroRoute, not
+            // AuthenticatedKey. Preserve its existing fallback capture until
+            // that route policy is available at this boundary.
+            ProviderType::Kiro | ProviderType::Cursor | ProviderType::Antigravity => true,
+        }
 }
 
 async fn persist_fallback_usage_event(
@@ -1723,6 +1748,29 @@ mod tests {
             codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
         }
+    }
+
+    #[test]
+    fn fallback_request_details_require_key_opt_in_for_successes() {
+        let key = test_key();
+        assert!(!should_capture_fallback_request_details(
+            &key,
+            ProviderType::Codex,
+            StatusCode::OK,
+        ));
+        assert!(should_capture_fallback_request_details(
+            &key,
+            ProviderType::Codex,
+            StatusCode::BAD_GATEWAY,
+        ));
+
+        let mut key_with_logging = key;
+        key_with_logging.codex_full_request_logging_enabled = true;
+        assert!(should_capture_fallback_request_details(
+            &key_with_logging,
+            ProviderType::Codex,
+            StatusCode::OK,
+        ));
     }
 
     #[test]
