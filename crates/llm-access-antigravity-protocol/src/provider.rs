@@ -488,26 +488,44 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
             generation["thinkingConfig"] = json!({"includeThoughts":include,"thinkingLevel":level});
         } else {
             // Cloud Code exposes Claude's budget-based contract, not its native
-            // output_config API. Keep the budget below the caller's output cap.
+            // output_config API. Normalize Claude's output and thinking caps
+            // together below, including explicit thinking.budget_tokens.
             let budget: u32 = match effort {
                 "low" | "minimal" | "fast" => 1024,
                 "medium" => 8192,
                 "high" => 24576,
                 _ => 32768,
             };
-            let budget = body
-                .max_tokens
-                .map_or(budget, |max| budget.min(max.saturating_sub(1)));
-            if !claude || budget >= 1024 {
-                generation["thinkingConfig"] =
-                    json!({"includeThoughts":include,"thinkingBudget":budget});
-            }
+            let budget = if claude {
+                budget
+            } else {
+                body.max_tokens
+                    .map_or(budget, |max| budget.min(max.saturating_sub(1)))
+            };
+            generation["thinkingConfig"] =
+                json!({"includeThoughts":include,"thinkingBudget":budget});
         }
     } else if let Some(thinking) = body.extra.get("thinking")
         && thinking["type"] == "enabled"
     {
         generation["thinkingConfig"] =
             json!({"includeThoughts":true,"thinkingBudget":thinking["budget_tokens"]});
+    }
+    if claude && let Some(budget) = generation["thinkingConfig"]["thinkingBudget"].as_u64() {
+        // Match Antigravity's Claude default instead of letting Cloud Code
+        // choose an implicit output cap that can equal the thinking budget.
+        // An explicit caller cap remains authoritative for the whole turn.
+        let max = body.max_tokens.unwrap_or(64_000);
+        generation["maxOutputTokens"] = json!(max);
+        if max <= 1024 {
+            generation
+                .as_object_mut()
+                .expect("generation config")
+                .remove("thinkingConfig");
+        } else {
+            generation["thinkingConfig"]["thinkingBudget"] =
+                json!(budget.clamp(1024, u64::from(max - 1)));
+        }
     }
     let mut r = json!({"contents":contents,"generationConfig":generation});
     if !system.is_empty() {
@@ -987,6 +1005,55 @@ mod tests {
                 messages_to_gemini(&request)["generationConfig"]["thinkingConfig"],
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn claude_thinking_without_client_output_limit_has_an_explicit_larger_cap() {
+        use llm_access_core::store::KeyReasoningEffort;
+        for model in ["claude-sonnet-4-6", "claude-opus-4-6-thinking"] {
+            for (effort, budget) in [
+                (KeyReasoningEffort::Low, 1024),
+                (KeyReasoningEffort::Medium, 8192),
+                (KeyReasoningEffort::High, 24576),
+                (KeyReasoningEffort::Xhigh, 32768),
+                (KeyReasoningEffort::Max, 32768),
+            ] {
+                let mut body =
+                    json!({"model":model,"input":"hello","reasoning":{"effort":"xhigh"}});
+                effort.apply(&mut body, false);
+                let request =
+                    llm_access_managed_protocol::openai::responses_to_messages(&body).unwrap();
+                let config = messages_to_gemini(&request)["generationConfig"].clone();
+                assert_eq!(config["maxOutputTokens"], 64000);
+                assert_eq!(config["thinkingConfig"]["thinkingBudget"], budget);
+            }
+        }
+    }
+
+    #[test]
+    fn claude_thinking_budget_respects_explicit_output_caps_and_minimum() {
+        for limit in [None, Some(1), Some(1024), Some(1025), Some(8192), Some(16384)] {
+            for budget in [128_u64, 1024, 8192, 65536, u64::MAX] {
+                for effort in [None, Some("medium")] {
+                    let mut body = json!({"model":"claude-sonnet-4-6","max_tokens":limit,
+                        "messages":[{"role":"user","content":"hello"}],
+                        "thinking":{"type":"enabled","budget_tokens":budget}});
+                    if let Some(effort) = effort {
+                        body["output_config"] = json!({"effort":effort});
+                    }
+                    let request: MessagesRequest = serde_json::from_value(body).unwrap();
+                    let config = messages_to_gemini(&request)["generationConfig"].clone();
+                    let max = limit.unwrap_or(64000);
+                    assert_eq!(config["maxOutputTokens"], max);
+                    if max <= 1024 {
+                        assert!(config.get("thinkingConfig").is_none(), "{config}");
+                    } else {
+                        let budget = config["thinkingConfig"]["thinkingBudget"].as_u64().unwrap();
+                        assert!((1024..max).contains(&budget), "{config}");
+                    }
+                }
+            }
         }
     }
 
