@@ -687,6 +687,7 @@ fn build_codex_route_with_policy(
         session_capacity: view.session_capacity,
         moderation_enabled: policy.moderation_enabled,
         codex_fast_enabled: policy.codex_fast_enabled,
+        codex_fast_mode: policy.codex_fast_mode,
         codex_strict_session_rejection_enabled: policy.codex_strict_session_rejection_enabled,
         codex_image_generation_enabled: policy.codex_image_generation_enabled,
         codex_image_direct_generation_enabled: policy.codex_image_direct_generation_enabled,

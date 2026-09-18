@@ -160,7 +160,8 @@ impl PostgresControlRepository {
                         AS codex_full_request_logging_enabled,
                     r.codex_account_rpm_exempt AS codex_account_rpm_exempt,
                     r.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
-                    r.kiro_policy_fallback_model AS kiro_policy_fallback_model
+                    r.kiro_policy_fallback_model AS kiro_policy_fallback_model,
+                    r.codex_fast_mode AS codex_fast_mode
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
@@ -223,7 +224,8 @@ impl PostgresControlRepository {
                         AS codex_full_request_logging_enabled,
                     r.codex_account_rpm_exempt AS codex_account_rpm_exempt,
                     r.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
-                    r.kiro_policy_fallback_model AS kiro_policy_fallback_model
+                    r.kiro_policy_fallback_model AS kiro_policy_fallback_model,
+                    r.codex_fast_mode AS codex_fast_mode
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
@@ -362,7 +364,8 @@ impl PostgresControlRepository {
                         AS codex_full_request_logging_enabled,
                     r.codex_account_rpm_exempt AS codex_account_rpm_exempt,
                     r.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
-                    r.kiro_policy_fallback_model AS kiro_policy_fallback_model
+                    r.kiro_policy_fallback_model AS kiro_policy_fallback_model,
+                    r.codex_fast_mode AS codex_fast_mode
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
@@ -412,7 +415,7 @@ impl PostgresControlRepository {
                         r.route_strategy, r.fixed_account_name, r.auto_account_names_json,
                         r.account_group_id, r.model_name_map_json,
                         r.request_max_concurrency, r.request_min_start_interval_ms,
-                        r.codex_fast_enabled, r.codex_responses_lite_enabled,
+                        r.codex_fast_enabled, r.codex_fast_mode, r.codex_responses_lite_enabled,
                         r.codex_full_request_logging_enabled,
                         r.codex_account_rpm_exempt,
                         r.codex_strict_session_rejection_enabled,
@@ -667,7 +670,8 @@ impl PostgresControlRepository {
                         AS codex_full_request_logging_enabled,
                     page_keys.codex_account_rpm_exempt AS codex_account_rpm_exempt,
                     page_keys.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
-                    page_keys.kiro_policy_fallback_model AS kiro_policy_fallback_model
+                    page_keys.kiro_policy_fallback_model AS kiro_policy_fallback_model,
+                    page_keys.codex_fast_mode AS codex_fast_mode
                  FROM page_keys
                  LEFT JOIN key_candidate_summary summary
                    ON summary.key_id = page_keys.key_id
@@ -745,7 +749,8 @@ impl PostgresControlRepository {
                         AS codex_full_request_logging_enabled,
                     r.codex_account_rpm_exempt AS codex_account_rpm_exempt,
                     r.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
-                    r.kiro_policy_fallback_model AS kiro_policy_fallback_model
+                    r.kiro_policy_fallback_model AS kiro_policy_fallback_model,
+                    r.codex_fast_mode AS codex_fast_mode
                  FROM llm_keys k
                  JOIN llm_key_route_config r ON r.key_id = k.key_id
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
@@ -838,12 +843,13 @@ impl PostgresControlRepository {
                     codex_full_request_logging_enabled,
                     kiro_policy_fallback_enabled,
                     kiro_policy_fallback_model, codex_account_rpm_exempt, codex_fallback, \
-                 cursor_cache_hit_rate_bps, reasoning_effort
+                 cursor_cache_hit_rate_bps, reasoning_effort, codex_fast_mode
                  ) VALUES (
                     $1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8, $9, $10, $11, $12,
                     $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
                     $24::jsonb, $25::jsonb, $26, COALESCE($27::jsonb, '{}'::jsonb),
-                    COALESCE($28::jsonb, '{}'::jsonb), $29, $30, $31, $32, $33::jsonb, $34, $35
+                    COALESCE($28::jsonb, '{}'::jsonb), $29, $30, $31, $32, $33::jsonb, $34, $35, \
+                 $36
                  )
                  ON CONFLICT(key_id) DO UPDATE SET
                     route_strategy = EXCLUDED.route_strategy,
@@ -894,7 +900,8 @@ impl PostgresControlRepository {
                     codex_account_rpm_exempt = EXCLUDED.codex_account_rpm_exempt,
                     codex_fallback = EXCLUDED.codex_fallback,
                     cursor_cache_hit_rate_bps = EXCLUDED.cursor_cache_hit_rate_bps,
-                    reasoning_effort = EXCLUDED.reasoning_effort",
+                    reasoning_effort = EXCLUDED.reasoning_effort,
+                    codex_fast_mode = EXCLUDED.codex_fast_mode",
                 &[
                     &route.key_id,
                     &route.route_strategy,
@@ -931,6 +938,7 @@ impl PostgresControlRepository {
                     &serde_json::to_string(&route.codex_fallback)?,
                     &i32::from(route.cursor_cache_hit_rate_bps),
                     &route.reasoning_effort.as_str(),
+                    &route.codex_fast_mode.as_str(),
                 ],
             )
             .await
@@ -1122,7 +1130,8 @@ impl AdminKeyStore for PostgresControlRepository {
                         AS codex_full_request_logging_enabled,
                     r.codex_account_rpm_exempt AS codex_account_rpm_exempt,
                     r.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
-                    r.kiro_policy_fallback_model AS kiro_policy_fallback_model
+                    r.kiro_policy_fallback_model AS kiro_policy_fallback_model,
+                    r.codex_fast_mode AS codex_fast_mode
                  FROM llm_keys k
              LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
              LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
@@ -1209,7 +1218,8 @@ impl AdminKeyStore for PostgresControlRepository {
             codex_fallback: key.codex_fallback.clone(),
             cursor_cache_hit_rate_bps: key.cursor_cache_hit_rate_bps,
             reasoning_effort: key.reasoning_effort,
-            codex_fast_enabled: true,
+            codex_fast_enabled: false,
+            codex_fast_mode: core_store::CodexFastMode::ForceOff,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
@@ -1342,6 +1352,11 @@ impl AdminKeyStore for PostgresControlRepository {
         }
         if let Some(value) = patch.codex_fast_enabled {
             bundle.route.codex_fast_enabled = value;
+            bundle.route.codex_fast_mode = core_store::CodexFastMode::from_legacy_enabled(value);
+        }
+        if let Some(value) = patch.codex_fast_mode {
+            bundle.route.codex_fast_mode = value;
+            bundle.route.codex_fast_enabled = value.allows_requested_tier();
         }
         if let Some(value) = patch.codex_responses_lite_enabled {
             bundle.route.codex_responses_lite_enabled = value;

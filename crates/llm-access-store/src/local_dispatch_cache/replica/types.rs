@@ -273,6 +273,8 @@ pub struct KeyRoutePolicy {
     pub status_refresh_interval_seconds: u64,
     /// Codex fast.
     pub codex_fast_enabled: bool,
+    /// Per-key Codex fast handling mode.
+    pub codex_fast_mode: llm_access_core::store::CodexFastMode,
     /// Strict session rejection.
     pub codex_strict_session_rejection_enabled: bool,
     /// Image generation.
@@ -323,7 +325,8 @@ impl Default for KeyRoutePolicy {
             request_min_start_interval_ms: None,
             preferred_pool_strategy: default_kiro_pool_strategy(),
             status_refresh_interval_seconds: 0,
-            codex_fast_enabled: true,
+            codex_fast_enabled: false,
+            codex_fast_mode: llm_access_core::store::CodexFastMode::ForceOff,
             codex_strict_session_rejection_enabled: false,
             codex_image_generation_enabled: true,
             codex_image_direct_generation_enabled: false,

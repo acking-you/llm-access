@@ -4,7 +4,7 @@ use llm_access_codex::{
     error::CodexGatewayResult, request::apply_codex_fast_policy_with_outcome,
     types::PreparedGatewayRequest,
 };
-use llm_access_core::store::ProviderCodexRoute;
+use llm_access_core::store::{CodexFastMode, ProviderCodexRoute};
 use serde_json::json;
 
 use super::{usage_meta::merge_routing_diagnostics_json, ProviderUsageMetadata};
@@ -21,8 +21,9 @@ pub(super) fn apply_route_fast_policy(
     route: &ProviderCodexRoute,
     usage_meta: &mut ProviderUsageMetadata,
 ) -> CodexGatewayResult<PreparedGatewayRequest> {
-    let allowed = route.codex_fast_allowed();
-    let (adjusted, outcome) = apply_codex_fast_policy_with_outcome(prepared, allowed)?;
+    let account_allowed = route.account_codex_fast_enabled;
+    let mode = if account_allowed { route.codex_fast_mode } else { CodexFastMode::ForceOff };
+    let (adjusted, outcome) = apply_codex_fast_policy_with_outcome(prepared, mode)?;
     if outcome.stripped {
         tracing::info!(
             account = %route.account_name,
@@ -38,7 +39,8 @@ pub(super) fn apply_route_fast_policy(
             "codex_fast_policy": {
                 "requested_service_tier": outcome.requested,
                 "effective_service_tier": outcome.effective,
-                "allowed": allowed,
+                "allowed": mode.allows_requested_tier() && account_allowed,
+                "mode": route.codex_fast_mode,
                 "key_fast_enabled": route.codex_fast_enabled,
                 "account_fast_enabled": route.account_codex_fast_enabled,
                 "stripped": outcome.stripped,

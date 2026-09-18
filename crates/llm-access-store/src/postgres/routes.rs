@@ -288,6 +288,7 @@ impl ProviderRouteStore for PostgresControlRepository {
                 session_capacity: view.session_capacity,
                 moderation_enabled: snapshot.moderation_enabled,
                 codex_fast_enabled: snapshot.codex_fast_enabled,
+                codex_fast_mode: snapshot.codex_fast_mode,
                 codex_strict_session_rejection_enabled: snapshot
                     .codex_strict_session_rejection_enabled,
                 codex_image_generation_enabled: snapshot.codex_image_generation_enabled,
@@ -395,6 +396,7 @@ impl ProviderRouteStore for PostgresControlRepository {
             session_capacity: view.session_capacity,
             moderation_enabled: true,
             codex_fast_enabled: true,
+            codex_fast_mode: core_store::CodexFastMode::Passthrough,
             codex_strict_session_rejection_enabled: false,
             codex_image_generation_enabled: true,
             codex_image_direct_generation_enabled: false,

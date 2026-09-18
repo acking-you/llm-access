@@ -770,6 +770,7 @@ fn normalize_key_patch_for_managed(
     request.kiro_model_group_preferences = None;
     request.kiro_model_channel_preferences = None;
     request.codex_fast_enabled = None;
+    request.codex_fast_mode = None;
     request.codex_responses_lite_enabled = None;
     request.codex_strict_session_rejection_enabled = None;
     request.codex_image_generation_enabled = None;

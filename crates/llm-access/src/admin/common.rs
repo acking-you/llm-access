@@ -556,6 +556,7 @@ pub(crate) fn normalize_key_patch(
             .map(|config| config.normalize().map_err(bad_request))
             .transpose()?,
         codex_fast_enabled: request.codex_fast_enabled,
+        codex_fast_mode: request.codex_fast_mode,
         codex_responses_lite_enabled: request.codex_responses_lite_enabled,
         codex_full_request_logging_enabled: request.codex_full_request_logging_enabled,
         codex_account_rpm_exempt: request.codex_account_rpm_exempt,

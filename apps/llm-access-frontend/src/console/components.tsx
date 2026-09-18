@@ -604,6 +604,7 @@ function fieldLabel(key: string): string {
     moderation_enabled: "内容审核",
     moderation_fallback_enabled: "审核拒绝 Fallback",
     codex_fast_enabled: "Codex Fast",
+    codex_fast_mode: "Codex Fast 策略",
     codex_responses_lite_enabled: "Responses Lite",
     codex_full_request_logging_enabled: "Codex 完整请求日志",
     codex_account_rpm_exempt: "Codex 账号 RPM 豁免",

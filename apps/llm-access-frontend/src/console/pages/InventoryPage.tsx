@@ -524,7 +524,7 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
       reasoning_effort: row.reasoning_effort ?? "medium",
       ...(kind === "cursor-keys" || kind === "codex-keys" ? { cursor_cache_hit_rate_bps: row.cursor_cache_hit_rate_bps ?? 0 } : {}),
       ...(kind === "codex-keys" ? { codex_fallback: row.codex_fallback ?? defaultCodexFallback() } : {}),
-      codex_fast_enabled: row.codex_fast_enabled ?? false,
+      ...(kind === "codex-keys" ? { codex_fast_mode: row.codex_fast_mode ?? "force_off" } : {}),
       codex_responses_lite_enabled: row.codex_responses_lite_enabled ?? false,
       codex_full_request_logging_enabled: row.codex_full_request_logging_enabled ?? false,
       ...(kind === "codex-keys" ? { codex_account_rpm_exempt: row.codex_account_rpm_exempt ?? false } : {}),

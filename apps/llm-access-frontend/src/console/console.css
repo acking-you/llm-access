@@ -1501,6 +1501,20 @@ html.console-sidebar-collapsed {
 .console-key-toggle b { font-size: 11px; }
 .console-key-toggle small { color: var(--muted-foreground); font-size: 10px; font-weight: 400; line-height: 1.4; }
 
+.console-key-fast-mode {
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.console-key-fast-mode legend { font-size: 11px; font-weight: 600; }
+.console-key-fast-mode > small { color: var(--muted-foreground); font-size: 10px; line-height: 1.5; }
+.console-key-fast-options { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-bottom: 6px; }
+.console-key-fast-options label { display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
+.console-key-fast-options input[type="radio"] { width: 14px; height: 14px; min-height: 0; margin: 0; }
+
 .console-key-toggle-grid {
   display: grid;
   gap: 9px;

@@ -121,7 +121,7 @@ mod tests {
         is_codex_usage_pre_subtraction_candidate,
         policy::{
             align_responses_store_with_upstream, apply_codex_fast_policy,
-            apply_gpt53_codex_spark_mapping,
+            apply_codex_fast_policy_with_outcome, apply_gpt53_codex_spark_mapping,
         },
         prepare::{
             align_responses_lite_prefix_ids, prepare_codex_http_request_body,
@@ -406,7 +406,8 @@ mod tests {
         );
 
         let adjusted =
-            apply_codex_fast_policy(&prepared, true).expect("fast-enabled policy should succeed");
+            apply_codex_fast_policy(&prepared, llm_access_core::store::CodexFastMode::Passthrough)
+                .expect("fast-enabled policy should succeed");
         let body: serde_json::Value =
             serde_json::from_slice(&adjusted.request_body).expect("adjusted body json");
 
@@ -426,7 +427,8 @@ mod tests {
         );
 
         let adjusted =
-            apply_codex_fast_policy(&prepared, false).expect("fast-disabled policy should succeed");
+            apply_codex_fast_policy(&prepared, llm_access_core::store::CodexFastMode::ForceOff)
+                .expect("fast-disabled policy should succeed");
         let body: serde_json::Value =
             serde_json::from_slice(&adjusted.request_body).expect("adjusted body json");
 
@@ -446,23 +448,32 @@ mod tests {
         };
 
         // `fast` normalizes to the wire value `priority`; that is not a removal.
-        let (kept, outcome) = apply_codex_fast_policy_with_outcome(&request("fast"), true)
-            .expect("fast-enabled policy");
+        let (kept, outcome) = apply_codex_fast_policy_with_outcome(
+            &request("fast"),
+            llm_access_core::store::CodexFastMode::Passthrough,
+        )
+        .expect("fast-enabled policy");
         assert_eq!(outcome.requested.as_deref(), Some("fast"));
         assert_eq!(outcome.effective.as_deref(), Some("priority"));
         assert!(!outcome.stripped);
         assert_eq!(kept.billable_multiplier, 2);
 
-        let (stripped, outcome) = apply_codex_fast_policy_with_outcome(&request("fast"), false)
-            .expect("fast-disabled policy");
+        let (stripped, outcome) = apply_codex_fast_policy_with_outcome(
+            &request("fast"),
+            llm_access_core::store::CodexFastMode::ForceOff,
+        )
+        .expect("fast-disabled policy");
         assert_eq!(outcome.requested.as_deref(), Some("fast"));
         assert_eq!(outcome.effective, None);
         assert!(outcome.stripped);
         assert_eq!(stripped.billable_multiplier, 1);
 
         // A request that never asked for fast is untouched and not reported.
-        let (flex, outcome) = apply_codex_fast_policy_with_outcome(&request("flex"), false)
-            .expect("non-fast tier policy");
+        let (flex, outcome) = apply_codex_fast_policy_with_outcome(
+            &request("flex"),
+            llm_access_core::store::CodexFastMode::ForceOff,
+        )
+        .expect("non-fast tier policy");
         assert_eq!(outcome.requested.as_deref(), Some("flex"));
         assert_eq!(outcome.effective.as_deref(), Some("flex"));
         assert!(!outcome.stripped);
@@ -481,12 +492,58 @@ mod tests {
         );
 
         let adjusted =
-            apply_codex_fast_policy(&prepared, false).expect("non-fast tier policy should succeed");
+            apply_codex_fast_policy(&prepared, llm_access_core::store::CodexFastMode::ForceOff)
+                .expect("non-fast tier policy should succeed");
         let body: serde_json::Value =
             serde_json::from_slice(&adjusted.request_body).expect("adjusted body json");
 
         assert_eq!(body.get("service_tier"), Some(&json!("flex")));
         assert_eq!(adjusted.billable_multiplier, 1);
+    }
+
+    #[test]
+    fn codex_fast_modes_cover_force_off_force_on_and_passthrough() {
+        let request = |body| prepared_responses_request("/v1/responses", body);
+
+        let forced_off = apply_codex_fast_policy_with_outcome(
+            &request(json!({"model": "gpt-5.5", "input": "hello", "service_tier": "fast"})),
+            llm_access_core::store::CodexFastMode::ForceOff,
+        )
+        .expect("force-off policy");
+        let off_body: serde_json::Value =
+            serde_json::from_slice(&forced_off.0.request_body).expect("force-off body json");
+        assert_eq!(off_body.get("service_tier"), None);
+
+        let forced_on = apply_codex_fast_policy_with_outcome(
+            &request(json!({"model": "gpt-5.5", "input": "hello"})),
+            llm_access_core::store::CodexFastMode::ForceOn,
+        )
+        .expect("force-on policy");
+        let on_body: serde_json::Value =
+            serde_json::from_slice(&forced_on.0.request_body).expect("force-on body json");
+        assert_eq!(on_body.get("service_tier"), Some(&json!("priority")));
+
+        let forced_on_flex = apply_codex_fast_policy_with_outcome(
+            &request(json!({
+                "model": "gpt-5.5",
+                "input": "hello",
+                "service_tier": "flex"
+            })),
+            llm_access_core::store::CodexFastMode::ForceOn,
+        )
+        .expect("force-on should override a slower tier");
+        let on_flex_body: serde_json::Value =
+            serde_json::from_slice(&forced_on_flex.0.request_body).expect("force-on flex json");
+        assert_eq!(on_flex_body.get("service_tier"), Some(&json!("priority")));
+
+        let passthrough = apply_codex_fast_policy_with_outcome(
+            &request(json!({"model": "gpt-5.5", "input": "hello", "service_tier": "fast"})),
+            llm_access_core::store::CodexFastMode::Passthrough,
+        )
+        .expect("passthrough policy");
+        let passthrough_body: serde_json::Value =
+            serde_json::from_slice(&passthrough.0.request_body).expect("passthrough body json");
+        assert_eq!(passthrough_body.get("service_tier"), Some(&json!("priority")));
     }
 
     #[tokio::test]

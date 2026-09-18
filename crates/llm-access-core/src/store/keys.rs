@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED};
+use super::{routes::CodexFastMode, KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED};
 
 const fn default_true() -> bool {
     true
@@ -99,6 +99,9 @@ pub struct AdminKey {
     pub reasoning_effort: crate::store::KeyReasoningEffort,
     /// Whether Codex fast/priority requests are allowed for this key.
     pub codex_fast_enabled: bool,
+    /// How this key handles Codex fast/priority service tiers.
+    #[serde(default)]
+    pub codex_fast_mode: CodexFastMode,
     /// Whether model profiles may activate Responses Lite for this key.
     #[serde(default = "default_true")]
     pub codex_responses_lite_enabled: bool,
@@ -452,6 +455,8 @@ pub struct AdminKeyPatch {
     pub reasoning_effort: Option<crate::store::KeyReasoningEffort>,
     /// New Codex fast toggle.
     pub codex_fast_enabled: Option<bool>,
+    /// New per-key Codex fast handling mode.
+    pub codex_fast_mode: Option<CodexFastMode>,
     /// New Codex Responses Lite toggle.
     pub codex_responses_lite_enabled: Option<bool>,
     /// New Codex full request logging toggle.
@@ -536,7 +541,8 @@ mod tests {
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
-            codex_fast_enabled: true,
+            codex_fast_enabled: false,
+            codex_fast_mode: CodexFastMode::ForceOff,
             codex_responses_lite_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,

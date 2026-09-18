@@ -194,6 +194,7 @@ impl PostgresControlRepository {
                 .and_then(non_negative_i64_to_u64),
             moderation_enabled: bundle.route.moderation_enabled,
             codex_fast_enabled: bundle.route.codex_fast_enabled,
+            codex_fast_mode: bundle.route.codex_fast_mode,
             codex_strict_session_rejection_enabled: bundle
                 .route
                 .codex_strict_session_rejection_enabled,

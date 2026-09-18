@@ -766,6 +766,8 @@ pub(crate) struct PatchLlmGatewayKeyRequest {
     #[serde(default)]
     codex_fast_enabled: Option<bool>,
     #[serde(default)]
+    codex_fast_mode: Option<core_store::CodexFastMode>,
+    #[serde(default)]
     codex_responses_lite_enabled: Option<bool>,
     #[serde(default)]
     codex_full_request_logging_enabled: Option<bool>,

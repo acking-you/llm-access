@@ -1358,6 +1358,7 @@ pub(crate) fn normalize_kiro_key_patch(
     request.request_max_concurrency_unlimited = false;
     request.request_min_start_interval_ms_unlimited = false;
     request.codex_fast_enabled = None;
+    request.codex_fast_mode = None;
     request.codex_responses_lite_enabled = None;
     request.codex_full_request_logging_enabled = None;
     request.codex_account_rpm_exempt = None;

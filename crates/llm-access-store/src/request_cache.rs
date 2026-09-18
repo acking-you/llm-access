@@ -190,6 +190,8 @@ pub(crate) struct CachedCodexRequestSnapshot {
     #[serde(default = "default_true")]
     pub codex_fast_enabled: bool,
     #[serde(default)]
+    pub codex_fast_mode: llm_access_core::store::CodexFastMode,
+    #[serde(default)]
     pub codex_strict_session_rejection_enabled: bool,
     #[serde(default = "default_true")]
     pub codex_image_generation_enabled: bool,
@@ -606,8 +608,9 @@ impl RequestCache {
     // v10: older independently deployed services cannot serialize fallback targets.
     // Keep their cached runtime records separate from the expanded contract.
     const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v10";
-    // v4: key route snapshots gained the reviewed-moderation fallback bit.
-    const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v4";
+    // v5: three-state Fast policy must not reuse snapshots containing only the old
+    // boolean.
+    const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v5";
 
     pub(crate) fn new(config: RequestCacheConfig) -> anyhow::Result<Self> {
         let client = redis::Client::open(config.url.clone())
@@ -1251,6 +1254,7 @@ mod tests {
             request_min_start_interval_ms: Some(50),
             moderation_enabled: false,
             codex_fast_enabled: false,
+            codex_fast_mode: llm_access_core::store::CodexFastMode::ForceOff,
             codex_strict_session_rejection_enabled: true,
             codex_image_generation_enabled: false,
             codex_image_direct_generation_enabled: false,
@@ -1355,7 +1359,7 @@ mod tests {
         assert_eq!(cache.auth_key("secret-hash"), "llma:test:auth:v3:secret-hash".to_string());
         assert_eq!(
             cache.request_snapshot_key("codex", "key-1"),
-            "llma:test:req:v4:codex:key-1".to_string()
+            "llma:test:req:v5:codex:key-1".to_string()
         );
         assert_eq!(
             cache.account_view_key("kiro", "acct-1", "core"),

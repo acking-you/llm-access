@@ -1570,6 +1570,7 @@ pub(super) fn codex_route_for_account(
         },
         moderation_enabled: true,
         codex_fast_enabled: true,
+        codex_fast_mode: llm_access_core::store::CodexFastMode::Passthrough,
         codex_strict_session_rejection_enabled: false,
         codex_image_generation_enabled: true,
         codex_image_direct_generation_enabled: false,
@@ -13205,6 +13206,7 @@ async fn codex_dispatch_strips_fast_service_tier_when_key_disables_fast() {
     let store = Arc::new(RecordingControlStore::default());
     let mut route = codex_route_for_account("codex-a", "upstream-token");
     route.codex_fast_enabled = false;
+    route.codex_fast_mode = llm_access_core::store::CodexFastMode::ForceOff;
     let state = super::ProviderState::new(
         store.clone(),
         Arc::new(StaticRouteStore {
@@ -13321,6 +13323,91 @@ async fn codex_dispatch_strips_fast_service_tier_when_only_the_account_disables_
     assert_eq!(diagnostics["codex_fast_policy"]["effective_service_tier"], serde_json::Value::Null);
     assert_eq!(diagnostics["codex_fast_policy"]["account_fast_enabled"], false);
     assert_eq!(diagnostics["codex_fast_policy"]["key_fast_enabled"], true);
+}
+
+#[tokio::test]
+async fn codex_dispatch_fast_modes_control_upstream_tier_and_billing() {
+    use llm_access_core::store::CodexFastMode::{ForceOff, ForceOn, Passthrough};
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream lock");
+    let captured = Arc::new(CapturedCodexUpstream::default());
+    let app = Router::new()
+        .route("/v1/responses", post(fake_codex_responses))
+        .with_state(captured.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    std::env::set_var(
+        "CODEX_UPSTREAM_BASE_URL",
+        format!("http://{}", listener.local_addr().expect("addr")),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("server");
+    });
+    for (mode, account_enabled, requested, expected) in [
+        (ForceOff, true, Some("priority"), None),
+        (ForceOn, true, None, Some("priority")),
+        (ForceOn, true, Some("flex"), Some("priority")),
+        (Passthrough, true, None, None),
+        (Passthrough, true, Some("priority"), Some("priority")),
+        (ForceOn, false, None, None),
+        (ForceOn, false, Some("priority"), None),
+    ] {
+        let store = Arc::new(RecordingControlStore::default());
+        let mut route = codex_route_for_account("codex-a", "upstream-token");
+        route.codex_fast_mode = mode;
+        route.codex_fast_enabled = mode.allows_requested_tier();
+        route.account_codex_fast_enabled = account_enabled;
+        let state = super::ProviderState::new(
+            store.clone(),
+            Arc::new(StaticRouteStore {
+                codex_route: route,
+                kiro_route: static_kiro_route(),
+            }),
+        );
+        let mut body = serde_json::json!({"model":"gpt-5.5", "messages":[{"role":"user", "content":"hello"}], "stream":false});
+        if let Some(tier) = requested {
+            body["service_tier"] = serde_json::json!(tier);
+        }
+        let response = super::provider_entry(
+            state,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::AUTHORIZATION, "Bearer codex-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{mode:?}");
+        assert_eq!(
+            captured
+                .requests
+                .lock()
+                .expect("requests")
+                .last()
+                .expect("upstream")
+                .body
+                .get("service_tier")
+                .and_then(serde_json::Value::as_str),
+            expected,
+            "{mode:?}"
+        );
+        let events = store.usage_events.lock().expect("usage");
+        assert_eq!(events[0].billable_tokens, if expected.is_some() { 50 } else { 25 }, "{mode:?}");
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            events[0]
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("json");
+        assert_eq!(diagnostics["codex_fast_policy"]["mode"], mode.as_str());
+    }
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+    server.abort();
 }
 
 #[tokio::test]
@@ -14717,6 +14804,7 @@ async fn kiro_generate_uses_fixed_social_profile_arn_when_route_is_missing_it() 
                 session_capacity: Default::default(),
                 moderation_enabled: true,
                 codex_fast_enabled: true,
+                codex_fast_mode: llm_access_core::store::CodexFastMode::Passthrough,
                 codex_strict_session_rejection_enabled: false,
                 codex_image_generation_enabled: true,
                 codex_image_direct_generation_enabled: false,
@@ -14796,6 +14884,7 @@ async fn kiro_generate_headers_include_runtime_middleware_for_external_idp_inter
                 session_capacity: Default::default(),
                 moderation_enabled: true,
                 codex_fast_enabled: true,
+                codex_fast_mode: llm_access_core::store::CodexFastMode::Passthrough,
                 codex_strict_session_rejection_enabled: false,
                 codex_image_generation_enabled: true,
                 codex_image_direct_generation_enabled: false,
@@ -16626,6 +16715,7 @@ async fn kiro_dispatch_applies_key_model_mapping_before_upstream_conversion() {
                 session_capacity: Default::default(),
                 moderation_enabled: true,
                 codex_fast_enabled: true,
+                codex_fast_mode: llm_access_core::store::CodexFastMode::Passthrough,
                 codex_strict_session_rejection_enabled: false,
                 codex_image_generation_enabled: true,
                 codex_image_direct_generation_enabled: false,

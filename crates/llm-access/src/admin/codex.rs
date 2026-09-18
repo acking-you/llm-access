@@ -1054,6 +1054,7 @@ pub(crate) fn codex_validation_route(
         session_capacity: Default::default(),
         moderation_enabled: true,
         codex_fast_enabled: true,
+        codex_fast_mode: core_store::CodexFastMode::Passthrough,
         codex_strict_session_rejection_enabled: false,
         codex_image_generation_enabled: true,
         codex_image_direct_generation_enabled: false,

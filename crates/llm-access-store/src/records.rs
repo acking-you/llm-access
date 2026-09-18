@@ -80,6 +80,8 @@ pub struct KeyRouteConfig {
     pub reasoning_effort: llm_access_core::store::KeyReasoningEffort,
     /// Whether Codex fast/priority requests are enabled for this key.
     pub codex_fast_enabled: bool,
+    /// How this key handles Codex fast/priority service tiers.
+    pub codex_fast_mode: llm_access_core::store::CodexFastMode,
     /// Whether model profiles may activate Responses Lite for this key.
     pub codex_responses_lite_enabled: bool,
     /// Whether every Codex request should retain full request payloads.

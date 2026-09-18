@@ -166,7 +166,10 @@ fn decode_key_bundle(row: &PgRow) -> anyhow::Result<KeyBundle> {
             moderation_fallback_enabled: row
                 .get_optional_bool("moderation_fallback_enabled")
                 .unwrap_or(false),
-            codex_fast_enabled: row.get::<_, Option<bool>>(18).unwrap_or(true),
+            codex_fast_enabled: row.get::<_, Option<bool>>(18).unwrap_or(false),
+            codex_fast_mode: core_store::CodexFastMode::parse(
+                row.try_get_optional_string("codex_fast_mode")?.as_deref(),
+            ),
             codex_responses_lite_enabled: row
                 .get_optional_bool("codex_responses_lite_enabled")
                 .unwrap_or(true),
@@ -277,6 +280,7 @@ pub fn admin_key_from_bundle(bundle: &KeyBundle) -> AdminKey {
         cursor_cache_hit_rate_bps: bundle.route.cursor_cache_hit_rate_bps,
         reasoning_effort: bundle.route.reasoning_effort,
         codex_fast_enabled: bundle.route.codex_fast_enabled,
+        codex_fast_mode: bundle.route.codex_fast_mode,
         codex_responses_lite_enabled: bundle.route.codex_responses_lite_enabled,
         codex_full_request_logging_enabled: bundle.route.codex_full_request_logging_enabled,
         codex_account_rpm_exempt: bundle.route.codex_account_rpm_exempt,

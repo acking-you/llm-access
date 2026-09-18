@@ -23,6 +23,58 @@ use serde_json::Value;
 use super::kiro_account::{AdminKiroBalanceView, AdminKiroCacheView};
 use crate::provider::RouteStrategy;
 
+/// Per-key handling for Codex `service_tier=fast|priority` hints.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexFastMode {
+    /// Remove fast/priority hints from every request.
+    #[default]
+    ForceOff,
+    /// Add the priority tier when the selected account also permits fast.
+    ForceOn,
+    /// Preserve the client's tier hint, subject to account-level gating.
+    Passthrough,
+}
+
+impl CodexFastMode {
+    /// Return the persisted wire value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ForceOff => "force_off",
+            Self::ForceOn => "force_on",
+            Self::Passthrough => "passthrough",
+        }
+    }
+
+    /// Parse a persisted wire value, defaulting safely to force-off.
+    #[must_use]
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.unwrap_or_default() {
+            "force_on" => Self::ForceOn,
+            "passthrough" => Self::Passthrough,
+            _ => Self::ForceOff,
+        }
+    }
+
+    /// Convert the existing allow-fast toggle without forcing ordinary
+    /// requests.
+    #[must_use]
+    pub const fn from_legacy_enabled(enabled: bool) -> Self {
+        if enabled {
+            Self::Passthrough
+        } else {
+            Self::ForceOff
+        }
+    }
+
+    /// Whether the key itself permits a requested fast tier.
+    #[must_use]
+    pub const fn allows_requested_tier(self) -> bool {
+        !matches!(self, Self::ForceOff)
+    }
+}
+
 /// Key state used on the hot request path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedKey {
@@ -102,6 +154,8 @@ pub struct ProviderCodexRoute {
     pub moderation_enabled: bool,
     /// Whether Codex fast/priority requests are allowed for this key.
     pub codex_fast_enabled: bool,
+    /// How this key handles Codex fast/priority service tiers.
+    pub codex_fast_mode: CodexFastMode,
     /// Whether fatal Codex session errors reject repeated requests for the same
     /// key/session before selecting another account.
     pub codex_strict_session_rejection_enabled: bool,
@@ -140,7 +194,7 @@ impl ProviderCodexRoute {
     /// Fast routing costs extra upstream usage, so the key and the selected
     /// account must both opt in. Either side being disabled strips the tier.
     pub const fn codex_fast_allowed(&self) -> bool {
-        self.codex_fast_enabled && self.account_codex_fast_enabled
+        self.codex_fast_mode.allows_requested_tier() && self.account_codex_fast_enabled
     }
 }
 
@@ -857,6 +911,7 @@ mod tests {
             session_capacity: Default::default(),
             moderation_enabled: true,
             codex_fast_enabled: false,
+            codex_fast_mode: CodexFastMode::ForceOff,
             codex_strict_session_rejection_enabled: false,
             codex_image_generation_enabled: false,
             codex_image_direct_generation_enabled: false,
@@ -884,6 +939,7 @@ mod tests {
     fn codex_fast_needs_both_the_key_and_the_selected_account() {
         let route = |key: bool, account: bool| ProviderCodexRoute {
             codex_fast_enabled: key,
+            codex_fast_mode: CodexFastMode::from_legacy_enabled(key),
             account_codex_fast_enabled: account,
             ..codex_route_fixture()
         };

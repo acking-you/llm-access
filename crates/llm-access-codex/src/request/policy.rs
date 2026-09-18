@@ -3,6 +3,7 @@
 
 
 use axum::body::Bytes;
+use llm_access_core::store::CodexFastMode;
 use serde_json::Value;
 
 use super::{
@@ -71,16 +72,15 @@ pub struct CodexFastPolicyOutcome {
 /// Apply the per-key Codex fast policy to the upstream request body.
 pub fn apply_codex_fast_policy(
     prepared: &PreparedGatewayRequest,
-    enabled: bool,
+    mode: CodexFastMode,
 ) -> CodexGatewayResult<PreparedGatewayRequest> {
-    apply_codex_fast_policy_with_outcome(prepared, enabled).map(|(prepared, _)| prepared)
+    apply_codex_fast_policy_with_outcome(prepared, mode).map(|(prepared, _)| prepared)
 }
 
-/// Apply the fast policy and report what it did, so callers can log the
-/// decision without re-parsing the request body.
+/// Apply the fast policy and report the tier actually sent upstream.
 pub fn apply_codex_fast_policy_with_outcome(
     prepared: &PreparedGatewayRequest,
-    enabled: bool,
+    mode: CodexFastMode,
 ) -> CodexGatewayResult<(PreparedGatewayRequest, CodexFastPolicyOutcome)> {
     let mut root = super::raw_object::RawObject::parse(&prepared.request_body)
         .map_err(|err| internal_error("Failed to parse llm gateway request body", err))?;
@@ -106,12 +106,24 @@ pub fn apply_codex_fast_policy_with_outcome(
             *tier = Value::String("priority".to_string());
             changed = true;
         }
-        if !enabled && (normalized_fast || is_priority) {
+        if matches!(mode, CodexFastMode::ForceOff) && (normalized_fast || is_priority) {
             root.remove("service_tier");
             service_tier = None;
             changed = true;
             outcome.stripped = true;
         }
+    }
+    if matches!(mode, CodexFastMode::ForceOn)
+        && !service_tier.as_ref().is_some_and(|tier| {
+            tier.as_str()
+                .is_some_and(|raw| raw.eq_ignore_ascii_case("priority"))
+        })
+    {
+        let tier = Value::String("priority".to_string());
+        root.set("service_tier", &tier)
+            .map_err(|err| internal_error("Failed to encode forced Codex service tier", err))?;
+        service_tier = Some(tier);
+        changed = true;
     }
     outcome.effective = service_tier
         .as_ref()

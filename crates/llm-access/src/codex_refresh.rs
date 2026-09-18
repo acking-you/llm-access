@@ -815,6 +815,7 @@ mod tests {
             session_capacity: Default::default(),
             moderation_enabled: true,
             codex_fast_enabled: true,
+            codex_fast_mode: llm_access_core::store::CodexFastMode::Passthrough,
             codex_strict_session_rejection_enabled: false,
             codex_image_generation_enabled: true,
             codex_image_direct_generation_enabled: false,

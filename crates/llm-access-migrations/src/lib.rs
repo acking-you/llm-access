@@ -526,6 +526,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "key_reasoning_effort",
         sql: include_str!("../migrations/postgres/0100_key_reasoning_effort.sql"),
     },
+    SqlMigration {
+        version: 101,
+        name: "codex_fast_mode",
+        sql: include_str!("../migrations/postgres/0101_codex_fast_mode.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
