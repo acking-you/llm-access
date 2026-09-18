@@ -334,6 +334,7 @@ impl ManagedRequestContext {
         &self,
         upstream: ManagedAccountProvider,
     ) -> Vec<ManagedCredential> {
+        let model = self.request_model_id(upstream);
         self.pool
             .candidates(upstream)
             .into_iter()
@@ -343,7 +344,7 @@ impl ManagedRequestContext {
                     .is_none_or(|name| name == &candidate.account_name)
             })
             .filter(|candidate| !self.excluded_accounts.contains(&candidate.account_name))
-            .filter(|candidate| match self.model_available(candidate) {
+            .filter(|candidate| match self.model_available(candidate, model.as_deref()) {
                 Some(available) => available,
                 None => !self.require_advertised_model,
             })
@@ -353,52 +354,15 @@ impl ManagedRequestContext {
     /// Known empty accounts are ineligible even when the entire pool is empty.
     /// The dispatcher can then advance without calling an exhausted upstream.
     pub fn candidates(&self, upstream: ManagedAccountProvider) -> Vec<ManagedCredential> {
-        let model = self
-            .model_filter
-            .as_ref()
-            .map(|(model, _)| model.as_str())
-            .unwrap_or_default();
+        let model = self.request_model_id(upstream);
         let mut candidates = self.model_candidates(upstream);
-        candidates.retain(|candidate| self.allowance_rank(&candidate.account_name, model).0 != 0);
-        self.order_by_allowance(&mut candidates);
-        candidates
-    }
-
-    /// Sort a rotated pool stably so equal/unknown balances keep fair ordering.
-    pub fn order_by_allowance(&self, candidates: &mut [ManagedCredential]) {
-        let model = self
-            .model_filter
-            .as_ref()
-            .map(|(model, _)| model.as_str())
-            .unwrap_or_default();
-        candidates.sort_by_cached_key(|candidate| {
-            std::cmp::Reverse(self.allowance_rank(&candidate.account_name, model))
+        candidates.retain(|candidate| {
+            !model_quota_exhausted(
+                self.model_quota(&candidate.account_name, model.as_deref().unwrap_or_default())
+                    .as_ref(),
+            )
         });
-    }
-
-    /// Known positive allowance precedes unknown; known empty accounts are
-    /// excluded before this ordering is applied.
-    pub(crate) fn allowance_rank(&self, account: &str, model: &str) -> (u8, u64) {
-        let Some(quota) = self.model_quota(account, model) else { return (1, 0) };
-        if quota
-            .reset_at
-            .as_deref()
-            .and_then(|reset| {
-                time::OffsetDateTime::parse(reset, &time::format_description::well_known::Rfc3339)
-                    .ok()
-            })
-            .is_some_and(|reset| reset <= time::OffsetDateTime::now_utc())
-        {
-            return (1, 0);
-        }
-        match quota
-            .remaining_fraction
-            .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
-        {
-            Some(value) if value > 0.0 => (2, value.to_bits()),
-            Some(_) => (0, 0),
-            None => (1, 0),
-        }
+        candidates
     }
 
     /// Exhaust the authorized account pool before changing transport or model.
@@ -502,21 +466,24 @@ impl ManagedRequestContext {
     }
 
     pub fn has_advertised_model(&self, upstream: ManagedAccountProvider) -> bool {
+        let model = self.request_model_id(upstream);
         self.candidates(upstream)
             .iter()
-            .any(|candidate| self.model_available(candidate) == Some(true))
+            .any(|candidate| self.model_available(candidate, model.as_deref()) == Some(true))
     }
 
-    fn model_available(&self, candidate: &ManagedCredential) -> Option<bool> {
+    fn request_model_id(&self, upstream: ManagedAccountProvider) -> Option<String> {
         let (model, effort) = self.model_filter.as_ref()?;
+        match self.registry.as_ref() {
+            Some(registry) => registry.catalog_model_id(upstream, model, effort.as_deref()),
+            None => Some(crate::registry::normalize_incoming_model(model)),
+        }
+    }
+
+    fn model_available(&self, candidate: &ManagedCredential, model: Option<&str>) -> Option<bool> {
+        let model = model?;
         let catalog = self.pool.model_catalog(&candidate.account_name)?;
-        let wire = match self.registry.as_ref() {
-            Some(registry) => {
-                registry.catalog_model_id(candidate.upstream, model, effort.as_deref())?
-            },
-            None => crate::registry::normalize_incoming_model(model),
-        };
-        Some(catalog.iter().any(|id| id == &wire))
+        Some(catalog.iter().any(|id| id == model))
     }
 
     /// A transport is visited at most once by the outer dispatcher. Retain
@@ -698,6 +665,27 @@ pub fn session_route_rotation(session_id: Option<&str>, fallback: usize) -> usiz
     })
 }
 
+/// Unknown allowances remain eligible. A zero snapshot expires at its reset
+/// time; positive balances never reorder an account's session affinity.
+pub(crate) fn model_quota_exhausted(
+    quota: Option<&llm_access_core::store::ManagedAccountModelQuota>,
+) -> bool {
+    quota.is_some_and(|quota| {
+        quota.remaining_fraction == Some(0.0)
+            && !quota
+                .reset_at
+                .as_deref()
+                .and_then(|reset| {
+                    time::OffsetDateTime::parse(
+                        reset,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .ok()
+                })
+                .is_some_and(|reset| reset <= time::OffsetDateTime::now_utc())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, sync::Arc};
@@ -824,6 +812,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["funded"]
         );
+    }
+
+    #[test]
+    fn positive_or_unknown_allowances_do_not_reorder_session_candidates() {
+        for remaining in [None, Some(0.01), Some(0.9)] {
+            let context =
+                quota_context(&["sticky", "other"], &[("sticky", remaining), ("other", Some(0.8))]);
+            let candidates = context.candidates(ManagedAccountProvider::Grok);
+            assert_eq!(candidates.len(), 2);
+            assert_eq!(candidates[0].account_name, "sticky");
+            assert_eq!(candidates[1].account_name, "other");
+        }
     }
 
     #[test]

@@ -4,7 +4,9 @@ use std::collections::{BTreeSet, VecDeque};
 use llm_access_core::store::ManagedAccountProvider;
 use serde_json::json;
 
-use crate::provider::{ManagedCredential, ManagedRequestContext, RequestContext};
+use crate::provider::{
+    ManagedCredential, ManagedRequestContext, RequestContext, model_quota_exhausted,
+};
 
 pub(super) struct Route {
     pub credential: ManagedCredential,
@@ -62,7 +64,7 @@ impl Plan {
                             .iter()
                             .find(|candidate| &candidate.account_name == account)?;
                         let quota = context.model_quota(account, model);
-                        let exhausted = context.allowance_rank(account, model).0 == 0;
+                        let exhausted = model_quota_exhausted(quota.as_ref());
                         if exhausted { quota_decisions.push(json!({"account_name":account,"model":model,"reason":"model_allowance_exhausted","quota":quota})); }
                         (!exhausted).then(|| (credential.clone(), model.clone()))
                     })
@@ -73,13 +75,7 @@ impl Plan {
         // A Gemini-empty account starts with its Claude allowance. Exhaust
         // every account's first funded choice before any second choice.
         for round in 0..models.len() {
-            let mut round_choices: Vec<_> = choices
-                .iter()
-                .filter_map(|choice| choice.get(round))
-                .collect();
-            round_choices.sort_by_cached_key(|(account, model)| {
-                std::cmp::Reverse(context.allowance_rank(&account.account_name, model))
-            });
+            let round_choices = choices.iter().filter_map(|choice| choice.get(round));
             for (credential, model) in round_choices {
                 routes.push_back(Route {
                     credential: credential.clone(),
@@ -219,7 +215,7 @@ mod tests {
         }
     }
     #[test]
-    fn descending_available_allowance_wins_before_unknown_accounts() {
+    fn available_allowances_preserve_session_order() {
         for quotas in
             [vec![("a", "gemini", Some(0.2), None), ("b", "gemini", Some(0.8), None)], vec![(
                 "b",
@@ -230,11 +226,14 @@ mod tests {
         {
             let (ctx, _) = setup(&quotas, None);
             let context = ctx.managed_context.as_ref().expect("valid test fixture");
-            let plan = Plan::new(context, "gemini", 0);
-            assert_eq!(plan.routes[0].credential.account_name, "b");
-            assert_eq!(plan.routes[0].model, "gemini");
-            assert_eq!(plan.routes[1].credential.account_name, "a");
-            assert_eq!(plan.routes[1].round, 0);
+            for (rotation, expected) in [(0, ["a", "b"]), (1, ["b", "a"])] {
+                let plan = Plan::new(context, "gemini", rotation);
+                for (route, account) in plan.routes.iter().zip(expected) {
+                    assert_eq!(route.credential.account_name, account);
+                    assert_eq!(route.model, "gemini");
+                    assert_eq!(route.round, 0);
+                }
+            }
         }
         let (ctx, _) = setup(
             &[
@@ -246,9 +245,10 @@ mod tests {
         );
         let plan =
             Plan::new(ctx.managed_context.as_ref().expect("valid test fixture"), "gemini", 1);
-        assert_eq!(plan.routes[0].credential.account_name, "a");
-        assert_eq!(plan.routes[0].model, "claude");
-        assert_eq!(plan.routes[1].model, "gemini");
+        assert_eq!(plan.routes[0].credential.account_name, "b");
+        assert_eq!(plan.routes[0].model, "gemini");
+        assert_eq!(plan.routes[1].credential.account_name, "a");
+        assert_eq!(plan.routes[1].model, "claude");
     }
 
     fn setup(

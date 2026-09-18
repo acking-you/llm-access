@@ -400,8 +400,12 @@ mod tests {
         fn model_quota(
             &self,
             account: &str,
-            _: &str,
+            model: &str,
         ) -> Option<llm_access_core::store::ManagedAccountModelQuota> {
+            // Quotas, like live catalogs, use each provider's concrete model id.
+            if !self.model_catalog(account)?.iter().any(|id| id == model) {
+                return None;
+            }
             self.quotas.get(account).cloned()
         }
         fn candidates(
@@ -578,6 +582,16 @@ mod tests {
         let context = managed_with_quotas(&upstreams, &[0.0, 0.0]).with_model("grok-4.6", None);
         for upstream in upstreams {
             assert!(context.candidates(upstream).is_empty());
+        }
+        for model in ["grok-4.6", "cursor:grok-4.6", "cursor-grok-4.6-high"] {
+            let context = managed_with_quotas(&[ManagedAccountProvider::Cursor], &[0.0])
+                .with_model(model, Some("high".into()));
+            assert!(
+                context
+                    .candidates(ManagedAccountProvider::Cursor)
+                    .is_empty(),
+                "{model}"
+            );
         }
     }
 

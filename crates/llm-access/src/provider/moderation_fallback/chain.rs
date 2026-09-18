@@ -205,8 +205,16 @@ async fn rejection(response: Response) -> (u16, String) {
     (status, message)
 }
 
-fn terminal_error(input: &ModerationFallbackInput, status: u16, message: &str) -> Bytes {
-    let protocol = resolved_protocol_family(input.provider_type, &input.endpoint);
+fn terminal_error(chain: &Chain, status: u16) -> Bytes {
+    let protocol = resolved_protocol_family(chain.input.provider_type, &chain.input.endpoint);
+    let message = fallback_public_error(
+        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+        &chain
+            .trace
+            .as_ref()
+            .expect("attempt has trace")
+            .source_usage_event_id,
+    );
     let error_type = match status {
         400 => "invalid_request_error",
         401 => "authentication_error",
@@ -286,8 +294,8 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
             // usage guard. An observed error remains an error, not a disconnect.
             drop(chunks);
             if committed {
-                if let Some((status, message)) = failure {
-                    yield Ok(terminal_error(&chain.input, status, &message));
+                if let Some((status, _)) = failure {
+                    yield Ok(terminal_error(&chain, status));
                 }
                 return;
             }
@@ -311,11 +319,11 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
                 let status = if (200..300).contains(&status) { 502 } else { status };
                 chain.failed(status, message.clone());
                 if !chain.has_next() {
-                    yield Ok(terminal_error(&chain.input, status, &message));
+                    yield Ok(terminal_error(&chain, status));
                     return;
                 }
             }
-            yield Ok(terminal_error(&chain.input, status, &message));
+            yield Ok(terminal_error(&chain, status));
             return;
         }
     };
@@ -902,7 +910,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_failed_exposes_last_error_and_retry_after() {
+    async fn all_failed_retains_private_error_and_exposes_usage_id_and_retry_after() {
         for responses in [false, true] {
             let (status, headers, body, seen, events) = exercise(
                 vec![Reply::Http(503), Reply::Http(429), Reply::Http(402)],
@@ -912,9 +920,18 @@ mod tests {
             .await;
             assert_eq!(status.as_u16(), 402);
             assert_eq!(headers["retry-after"], "19");
-            assert!(body.contains("claude-sonnet-4-6 exhausted"));
             assert_eq!(seen.len(), 3);
             assert_eq!(events.len(), 3);
+            let last = events.last().expect("last attempt usage");
+            assert!(!body.contains("claude-sonnet-4-6"));
+            assert!(body.contains(&last.event_id));
+            assert_eq!(headers["x-llm-usage-id"], last.event_id);
+            assert!(last
+                .error_message
+                .as_deref()
+                .expect("last failed fallback records an error")
+                .contains("claude-sonnet-4-6 exhausted"));
+            assert!(last.full_request_json.is_some());
         }
     }
 
@@ -942,6 +959,29 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].status_code, 499);
+    }
+
+    #[tokio::test]
+    async fn local_transport_failure_is_private_and_correlated_to_usage() {
+        for responses in [false, true] {
+            let (status, headers, body, _, events) = exercise(
+                vec![Reply::Http(503), Reply::Http(429), Reply::BrokenBody],
+                responses,
+                false,
+            )
+            .await;
+            let last = events.last().expect("failed transport usage");
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert_eq!(headers["x-llm-usage-id"], last.event_id);
+            assert!(body.contains(&last.event_id));
+            assert!(!body.contains("http://"));
+            assert!(!body.contains("moderation fallback"));
+            assert!(last
+                .error_message
+                .as_ref()
+                .is_some_and(|error| !error.is_empty()));
+            assert!(last.full_request_json.is_some());
+        }
     }
 
     #[tokio::test]
@@ -1031,7 +1071,7 @@ mod tests {
     #[tokio::test]
     async fn final_error_after_streaming_started_remains_a_protocol_error() {
         for responses in [false, true] {
-            let (_, _, body, seen, _) = exercise(
+            let (_, _, body, seen, events) = exercise(
                 vec![Reply::EarlyError, Reply::Http(429), Reply::Http(503)],
                 responses,
                 true,
@@ -1039,9 +1079,11 @@ mod tests {
             .await;
             assert_eq!(seen.len(), 3);
             assert!(body.contains("event: error"));
-            assert!(body.contains("claude-sonnet-4-6 exhausted"));
+            assert!(!body.contains("claude-sonnet-4-6 exhausted"));
+            let last = events.last().expect("last stream fallback usage");
+            assert!(body.contains(&last.event_id));
             assert!(!body.contains("attempt-0"));
-            let (_, _, body, seen, _) = exercise(
+            let (_, _, body, seen, events) = exercise(
                 vec![Reply::Http(503), Reply::Http(429), Reply::EmptyStream],
                 responses,
                 true,
@@ -1049,7 +1091,9 @@ mod tests {
             .await;
             assert_eq!(seen.len(), 3);
             assert!(body.contains("event: error"));
-            assert!(body.contains("ended before output"));
+            assert!(!body.contains("ended before output"));
+            let last = events.last().expect("last stream fallback usage");
+            assert!(body.contains(&last.event_id));
         }
     }
     #[tokio::test]

@@ -70,8 +70,7 @@ impl GrokProvider {
             ) % candidates.len();
             candidates.rotate_left(offset);
         }
-        managed.order_by_allowance(&mut candidates);
-        let max_swaps = managed.account_failover_limit(ManagedAccountProvider::Grok);
+        let max_swaps = candidates.len().saturating_sub(1).min(u32::MAX as usize) as u32;
         // Admission failures consume no upstream-attempt budget. Scan the
         // whole model pool before considering a different transport/model.
 

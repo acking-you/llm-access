@@ -100,8 +100,7 @@ impl AntigravityProvider {
             ) % candidates.len();
             candidates.rotate_left(n);
         }
-        managed.order_by_allowance(&mut candidates);
-        let max_swaps = managed.account_failover_limit(ManagedAccountProvider::Antigravity);
+        let max_swaps = candidates.len().saturating_sub(1).min(u32::MAX as usize) as u32;
         // Busy/RPM-blocked accounts must not hide later available accounts.
         // select_failover limits actual account swaps after admission.
         if !allow_failover {

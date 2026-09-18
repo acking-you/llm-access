@@ -4299,7 +4299,6 @@ impl Provider for CursorProvider {
             ) % candidates.len();
             candidates.rotate_left(offset);
         }
-        managed_context.order_by_allowance(&mut candidates);
         let mut selection = None;
         let mut last_policy_error = None;
         for candidate in candidates {

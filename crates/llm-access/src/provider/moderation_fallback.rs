@@ -36,8 +36,7 @@ use serde_json::{json, Value};
 
 use super::{
     codex_auth::codex_protocol_family_for_endpoint,
-    errors::codex_surface_error_response,
-    kiro_error::kiro_json_error,
+    errors::{anthropic_json_error, codex_surface_error_response},
     usage_meta::{
         capture_client_request_body_json, capture_error_bytes, capture_error_message,
         capture_response_body, capture_upstream_request_body_json, captured_body_json,
@@ -434,7 +433,7 @@ async fn dispatch_fallback_attempt(
                     protocol_family,
                     &input.endpoint,
                     StatusCode::BAD_GATEWAY,
-                    &message,
+                    &trace.source_usage_event_id,
                 );
             },
         }
@@ -467,6 +466,20 @@ async fn dispatch_fallback_attempt(
         &trace,
     )
     .await;
+    if !status.is_success() {
+        let mut response = fallback_error_response(
+            protocol_family,
+            &input.endpoint,
+            status,
+            &trace.source_usage_event_id,
+        );
+        if let Some(retry_after) = response_headers.get(header::RETRY_AFTER) {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, retry_after.clone());
+        }
+        return response;
+    }
     build_downstream_response(status, &response_headers, Body::from(downstream_body))
 }
 
@@ -763,7 +776,7 @@ impl ModerationFallbackStreamGuard {
         }
         merge_fallback_usage_diagnostics(
             &mut self.usage_meta,
-            self.usage_details.clone(),
+            self.usage_details.take(),
             self.response_capture.truncated,
         );
     }
@@ -860,7 +873,7 @@ async fn fallback_preflight_failure(
         trace,
     )
     .await;
-    fallback_error_response(protocol_family, &input.endpoint, status, message)
+    fallback_error_response(protocol_family, &input.endpoint, status, &trace.source_usage_event_id)
 }
 
 fn merge_fallback_diagnostics(
@@ -1111,12 +1124,28 @@ fn fallback_error_response(
     protocol_family: ProtocolFamily,
     endpoint: &str,
     status: StatusCode,
-    message: &str,
+    usage_id: &str,
 ) -> Response {
-    match protocol_family {
-        ProtocolFamily::OpenAi => codex_surface_error_response(endpoint, status, message),
-        ProtocolFamily::Anthropic => kiro_json_error(status, "api_error", message),
+    let message = fallback_public_error(status, usage_id);
+    let mut response = match protocol_family {
+        ProtocolFamily::OpenAi => codex_surface_error_response(endpoint, status, &message),
+        // `kiro_json_error` intentionally normalizes some statuses to a
+        // legacy user-facing phrase (for example, 402 -> "Quota exceeded.").
+        // Fallback errors need the stable correlation id in the public body,
+        // so build the already-sanitized envelope directly here.
+        ProtocolFamily::Anthropic => anthropic_json_error(status, "api_error", &message),
+    };
+    if let Ok(value) = header::HeaderValue::from_str(usage_id) {
+        response.headers_mut().insert("x-llm-usage-id", value);
     }
+    response
+}
+
+fn fallback_public_error(status: StatusCode, usage_id: &str) -> String {
+    format!(
+        "{} (usage id: {usage_id})",
+        llm_access_managed_protocol::anthropic::error::public_upstream_error_message(status),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -1226,11 +1255,11 @@ async fn persist_fallback_usage(
     control_store: &dyn ControlStore,
     record: ModerationFallbackUsageRecord<'_>,
 ) {
-    let key = record.key.clone();
-    let endpoint = record.endpoint.to_string();
-    let context = record.meta.structured_review_context.clone();
+    let key_id = record.key.key_id.as_str();
+    let endpoint = record.endpoint;
+    let context = record.meta.structured_review_context.as_ref();
     let event = build_fallback_usage_event(record);
-    persist_fallback_usage_event(control_store, event, &key.key_id, &endpoint).await;
+    persist_fallback_usage_event(control_store, event, key_id, endpoint).await;
     if let Some(context) = context {
         context.mark_usage_recorded();
     }
@@ -2189,6 +2218,9 @@ mod tests {
         assert_eq!(events[0].output_tokens, 6);
         assert!(!events[0].usage_missing);
         assert!(events[0].response_body.is_none());
+        assert!(events[0].client_request_body_json.is_none());
+        assert!(events[0].upstream_request_body_json.is_none());
+        assert!(events[0].full_request_json.is_none());
         let diagnostics: Value = serde_json::from_str(
             events[0]
                 .routing_diagnostics_json
