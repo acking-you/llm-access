@@ -29,8 +29,8 @@ use llm_access_core::store::{
 };
 
 use super::{
+    CODEX_STATUS_CACHE_TTL, CachedCodexRateLimitStatus, PostgresControlRepository,
     cache_convert::{authenticated_key_from_cached, cached_authenticated_key_from_value},
-    CachedCodexRateLimitStatus, PostgresControlRepository, CODEX_STATUS_CACHE_TTL,
 };
 
 impl PostgresControlRepository {
@@ -53,7 +53,7 @@ impl PostgresControlRepository {
             Err(err) => {
                 tracing::warn!(
                     key = %cache_key,
-                    error = %err,
+                    error = ?err,
                     "request cache proxy-configs read failed; falling back to postgres"
                 );
             },
@@ -69,7 +69,7 @@ impl PostgresControlRepository {
         {
             tracing::warn!(
                 key = %cache_key,
-                error = %err,
+                error = ?err,
                 "request cache proxy-configs write failed"
             );
         }
@@ -97,7 +97,7 @@ impl PostgresControlRepository {
                 tracing::warn!(
                     provider = provider_type,
                     key = %cache_key,
-                    error = %err,
+                    error = ?err,
                     "request cache proxy-binding read failed; falling back to postgres"
                 );
             },
@@ -122,7 +122,7 @@ impl PostgresControlRepository {
             tracing::warn!(
                 provider = provider_type,
                 key = %cache_key,
-                error = %err,
+                error = ?err,
                 "request cache proxy-binding write failed"
             );
         }
@@ -166,7 +166,7 @@ impl PostgresControlRepository {
             Err(err) => {
                 tracing::warn!(
                     key = %cache_key,
-                    error = %err,
+                    error = ?err,
                     "request cache auth read failed; falling back to postgres"
                 );
             },
@@ -199,7 +199,7 @@ impl PostgresControlRepository {
         if let Err(err) = cache.set_json(&cache_key, &lookup, ttl).await {
             tracing::warn!(
                 key = %cache_key,
-                error = %err,
+                error = ?err,
                 "request cache auth write failed"
             );
         }
@@ -216,7 +216,7 @@ impl PostgresControlRepository {
         let key_hashes = match self.load_key_hashes_by_ids(key_ids).await {
             Ok(value) => value,
             Err(err) => {
-                tracing::warn!(error = %err, "failed to load key hashes for auth-cache invalidation");
+                tracing::warn!(error = ?err, "failed to load key hashes for auth-cache invalidation");
                 return;
             },
         };
@@ -241,7 +241,7 @@ impl PostgresControlRepository {
             .collect::<Vec<_>>();
         let cache_key_refs = cache_keys.iter().map(String::as_str).collect::<Vec<_>>();
         if let Err(err) = cache.delete_many(cache_key_refs).await {
-            tracing::warn!(error = %err, "failed to invalidate auth cache keys");
+            tracing::warn!(error = ?err, "failed to invalidate auth cache keys");
         }
     }
 
@@ -254,7 +254,7 @@ impl PostgresControlRepository {
             tracing::warn!(
                 provider,
                 key = %cache_key,
-                error = %err,
+                error = ?err,
                 "failed to invalidate request snapshot cache"
             );
         }
@@ -274,7 +274,7 @@ impl PostgresControlRepository {
             tracing::warn!(
                 provider,
                 account_name,
-                error = %err,
+                error = ?err,
                 "failed to invalidate account cache entries"
             );
         }
@@ -282,7 +282,7 @@ impl PostgresControlRepository {
             tracing::warn!(
                 provider,
                 account_name,
-                error = %err,
+                error = ?err,
                 "failed to remove token-dirty zset member"
             );
         }
@@ -312,7 +312,7 @@ impl PostgresControlRepository {
             tracing::warn!(
                 provider,
                 account_name,
-                error = %err,
+                error = ?err,
                 "request cache account auth write-through failed"
             );
         }
@@ -323,7 +323,7 @@ impl PostgresControlRepository {
             tracing::warn!(
                 provider,
                 account_name,
-                error = %err,
+                error = ?err,
                 "request cache token-dirty zadd failed"
             );
         }
@@ -348,7 +348,7 @@ impl PostgresControlRepository {
             Err(err) => {
                 tracing::warn!(
                     account_name = %update.account_name,
-                    error = %err,
+                    error = ?err,
                     "request cache Kiro account status read failed during write-through"
                 );
                 return;
@@ -365,7 +365,7 @@ impl PostgresControlRepository {
         {
             tracing::warn!(
                 account_name = %update.account_name,
-                error = %err,
+                error = ?err,
                 "request cache Kiro account status write-through failed"
             );
         }
@@ -392,7 +392,7 @@ impl PostgresControlRepository {
         }
         let cache_key_refs = cache_keys.iter().map(String::as_str).collect::<Vec<_>>();
         if let Err(err) = cache.delete_many(cache_key_refs).await {
-            tracing::warn!(error = %err, "failed to invalidate codex principal cache entries");
+            tracing::warn!(error = ?err, "failed to invalidate codex principal cache entries");
         }
     }
 
@@ -407,7 +407,7 @@ impl PostgresControlRepository {
                     .map(|row| row.account_name)
                     .collect::<Vec<_>>(),
                 Err(err) => {
-                    tracing::warn!(provider, error = %err, "failed to list codex accounts for cache invalidation");
+                    tracing::warn!(provider, error = ?err, "failed to list codex accounts for cache invalidation");
                     return;
                 },
             },
@@ -417,7 +417,7 @@ impl PostgresControlRepository {
                     .map(|row| row.account_name)
                     .collect::<Vec<_>>(),
                 Err(err) => {
-                    tracing::warn!(provider, error = %err, "failed to list kiro accounts for cache invalidation");
+                    tracing::warn!(provider, error = ?err, "failed to list kiro accounts for cache invalidation");
                     return;
                 },
             },
@@ -433,7 +433,7 @@ impl PostgresControlRepository {
             .collect::<Vec<_>>();
         let view_key_refs = view_keys.iter().map(String::as_str).collect::<Vec<_>>();
         if let Err(err) = cache.delete_many(view_key_refs).await {
-            tracing::warn!(provider, error = %err, "failed to invalidate provider account view cache");
+            tracing::warn!(provider, error = ?err, "failed to invalidate provider account view cache");
         }
     }
 
@@ -463,7 +463,7 @@ impl PostgresControlRepository {
             Ok(None) => {},
             Err(err) => {
                 tracing::warn!(
-                    error = %err,
+                    error = ?err,
                     "request cache codex principal read failed; falling back to postgres"
                 );
             },
@@ -482,7 +482,7 @@ impl PostgresControlRepository {
         {
             tracing::warn!(
                 key = %cache_key,
-                error = %err,
+                error = ?err,
                 "request cache codex principal write failed"
             );
         }
@@ -544,7 +544,7 @@ impl PostgresControlRepository {
                 tracing::warn!(
                     provider,
                     key = %cache_key,
-                    error = %err,
+                    error = ?err,
                     "request cache account auth read failed; falling back to postgres"
                 );
             },
@@ -558,7 +558,7 @@ impl PostgresControlRepository {
                 tracing::warn!(
                     provider,
                     key = %cache_key,
-                    error = %err,
+                    error = ?err,
                     "request cache account auth write failed"
                 );
             }
@@ -587,7 +587,7 @@ impl PostgresControlRepository {
                 Err(err) => {
                     tracing::warn!(
                         key = %cache_key,
-                        error = %err,
+                        error = ?err,
                         "request cache codex status read failed; falling back to postgres"
                     );
                 },
@@ -605,7 +605,7 @@ impl PostgresControlRepository {
             {
                 tracing::warn!(
                     key = %cache_key,
-                    error = %err,
+                    error = ?err,
                     "request cache codex status write failed"
                 );
             }

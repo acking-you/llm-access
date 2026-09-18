@@ -37,6 +37,96 @@ pub(super) fn claude_parameters(schema: &mut Value) {
             ));
         }
     }
+    // A singleton enum expresses a string const in Google's typed Schema.
+    // Non-string constants have no typed Google Schema equivalent; preserve the
+    // constraint as model-facing prose instead of sending an unknown field.
+    if let Some(value) = object
+        .get("const")
+        .filter(|value| value.is_string())
+        .cloned()
+    {
+        let compatible = object.get("enum").is_none_or(|values| {
+            values
+                .as_array()
+                .is_some_and(|values| values.contains(&value))
+        });
+        if compatible {
+            object.entry("type").or_insert_with(|| json!("string"));
+            object.remove("const");
+            object.insert("enum".into(), json!([value]));
+        }
+    } else if let Some(value) = object.remove("const") {
+        let description = object.entry("description").or_insert_with(|| json!(""));
+        *description = json!(format!(
+            "{} [JSON Schema constraint: const={value}]",
+            description.as_str().unwrap_or_default()
+        ));
+    }
+    // JSON Schema permits a type array; Google Schema's type is a scalar enum.
+    // Keep all alternatives and all sibling constraints when expressing the union.
+    if let Some(types) = object.get("type").and_then(Value::as_array).cloned() {
+        let non_null: Vec<_> = types
+            .iter()
+            .filter(|kind| *kind != "null")
+            .cloned()
+            .collect();
+        if non_null.len() == 1
+            && types.iter().all(Value::is_string)
+            && !object.contains_key("enum")
+            && !object.contains_key("const")
+            && !object.contains_key("nullable")
+        {
+            object.insert("type".into(), non_null[0].clone());
+            if types.iter().any(|kind| kind == "null") {
+                object.insert("nullable".into(), json!(true));
+            }
+        } else if !types.is_empty()
+            && types.iter().all(Value::is_string)
+            && !object.contains_key("anyOf")
+        {
+            object.remove("type");
+            object.insert(
+                "anyOf".into(),
+                Value::Array(types.into_iter().map(|kind| json!({"type":kind})).collect()),
+            );
+        }
+    }
+    // A record with a single unanchored match-all pattern and no named fields
+    // has exactly the same key/value constraints as additionalProperties.
+    // Other regex maps cannot be represented by Google's Schema contract.
+    let no_named_properties = object.get("properties").is_none_or(|properties| {
+        properties
+            .as_object()
+            .is_some_and(|properties| properties.is_empty())
+    });
+    if let Some(patterns) = object
+        .get("patternProperties")
+        .and_then(Value::as_object)
+        .cloned()
+    {
+        let match_all =
+            patterns.len() == 1 && (patterns.contains_key(".*") || patterns.contains_key("^(.*)$"));
+        if no_named_properties && match_all {
+            let value = patterns.values().next().cloned().expect("one pattern");
+            object.remove("patternProperties");
+            object.insert("additionalProperties".into(), value);
+        } else {
+            object.remove("patternProperties");
+            let description = object.entry("description").or_insert_with(|| json!(""));
+            *description = json!(format!(
+                "{} [JSON Schema constraint: patternProperties omitted by Google Schema transport]",
+                description.as_str().unwrap_or_default()
+            ));
+        }
+    }
+    // Google Schema has no uniqueness constraint for arrays.
+    if object.remove("uniqueItems").is_some() {
+        let description = object.entry("description").or_insert_with(|| json!(""));
+        *description = json!(format!(
+            "{} [JSON Schema constraint: uniqueItems=true]",
+            description.as_str().unwrap_or_default()
+        ));
+    }
     // Visit schema positions only. Property/definition names and literal
     // default/example data can themselves contain names such as "$schema".
     for field in ["properties", "defs", "patternProperties", "dependentSchemas"] {
@@ -105,6 +195,45 @@ pub(super) fn claude_parameters(schema: &mut Value) {
     }
 }
 
+/// Reject constraints that the typed Claude transport cannot represent rather
+/// than silently deleting them or consuming an upstream attempt with invalid
+/// JSON.
+pub(super) fn validate_claude_schema(schema: &Value, path: &str) -> anyhow::Result<()> {
+    let Some(object) = schema.as_object() else { return Ok(()) };
+    for field in ["const", "patternProperties", "uniqueItems"] {
+        anyhow::ensure!(
+            !object.contains_key(field),
+            "Antigravity Claude schema normalization left unsupported `{field}` at {path}"
+        );
+    }
+    anyhow::ensure!(
+        !object.get("type").is_some_and(Value::is_array),
+        "Antigravity Claude cannot represent the combined type union at {path}"
+    );
+    for field in ["properties", "defs"] {
+        if let Some(children) = object.get(field).and_then(Value::as_object) {
+            for (name, child) in children {
+                validate_claude_schema(child, &format!("{path}/{field}/{name}"))?;
+            }
+        }
+    }
+    for field in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+        if let Some(children) = object.get(field).and_then(Value::as_array) {
+            for (index, child) in children.iter().enumerate() {
+                validate_claude_schema(child, &format!("{path}/{field}/{index}"))?;
+            }
+        }
+    }
+    for field in
+        ["items", "additionalProperties", "not", "if", "then", "else", "contains", "propertyNames"]
+    {
+        if let Some(child) = object.get(field) {
+            validate_claude_schema(child, &format!("{path}/{field}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn disjoint_objects(left: &Value, right: &Value) -> bool {
     let forbidden_required = |a: &Value, b: &Value| {
         b["additionalProperties"] == false
@@ -139,6 +268,65 @@ fn required_properties(schema: &Value) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_constants_nullable_types_and_record_maps_keep_their_constraints() {
+        let mut schema = json!({"type":"object", "properties": {
+            "tag": {"type":"string","const":"file", "enum":["file","review"]},
+            "optional": {"type":["string","null"], "minLength":2},
+            "union": {"type":["string","integer"]},
+            "restricted": {"type":["string","null"],"enum":["allowed"]},
+            "labels": {"type":"object","patternProperties":{".*":{"type":"string", "const":"yes"}},"additionalProperties":false},
+            "const": {"type":"string","default":"const"},
+            "literal": {"type":"object","default":{"const":"literal","patternProperties":true}}
+        }});
+        claude_parameters(&mut schema);
+        validate_claude_schema(&schema, "tools/test").unwrap();
+        assert_eq!(schema["properties"]["tag"], json!({"type":"string","enum":["file"]}));
+        assert_eq!(
+            schema["properties"]["optional"],
+            json!({"type":"string","nullable":true,"minLength":2})
+        );
+        assert_eq!(
+            schema["properties"]["union"],
+            json!({"anyOf":[{"type":"string"},{"type":"integer"}]})
+        );
+        assert_eq!(
+            schema["properties"]["labels"],
+            json!({"type":"object","additionalProperties":{"type":"string","enum":["yes"]}})
+        );
+        assert_eq!(
+            schema["properties"]["restricted"],
+            json!({"anyOf":[{"type":"string"},{"type":"null"}],"enum":["allowed"]})
+        );
+        assert_eq!(schema["properties"]["const"]["default"], "const");
+        assert_eq!(
+            schema["properties"]["literal"]["default"],
+            json!({"const":"literal","patternProperties":true})
+        );
+    }
+
+    #[test]
+    fn unsupported_constraints_are_normalized_before_google_schema_validation() {
+        let mut schema = json!({"type":"object","properties":{"payload":{
+            "type":"object","patternProperties":{"^x-":{"type":"string"}},"uniqueItems":true,
+            "const":true
+        }}});
+        claude_parameters(&mut schema);
+        validate_claude_schema(&schema, "tools/test").unwrap();
+        assert!(
+            schema["properties"]["payload"]
+                .get("patternProperties")
+                .is_none()
+        );
+        assert!(schema["properties"]["payload"].get("uniqueItems").is_none());
+        assert!(
+            schema["properties"]["payload"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("const=true")
+        );
+    }
 
     #[test]
     fn encryption_annotations_are_removed_only_at_schema_nodes() {

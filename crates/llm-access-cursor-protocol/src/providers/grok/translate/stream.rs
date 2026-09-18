@@ -123,8 +123,29 @@ pub fn stream_error_with_details(code: &str, message: &str) -> Vec<u8> {
         .take(128)
         .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
         .collect::<String>();
-    let code = if code.is_empty() { "api_error" } else { &code };
-    let message = crate::providers::grok::client::sanitize_error_message(message);
+    let code = if crate::providers::grok::client::is_context_window_overflow(message)
+        || crate::providers::grok::client::is_context_window_overflow(&code)
+    {
+        "request_too_large"
+    } else {
+        match code.as_str() {
+            "authentication_error"
+            | "permission_error"
+            | "rate_limit_error"
+            | "request_too_large"
+            | "invalid_request_error"
+            | "api_error" => &code,
+            _ => "api_error",
+        }
+    };
+    let status = match code {
+        "rate_limit_error" => http::StatusCode::TOO_MANY_REQUESTS,
+        "authentication_error" => http::StatusCode::UNAUTHORIZED,
+        "permission_error" => http::StatusCode::FORBIDDEN,
+        "request_too_large" => http::StatusCode::PAYLOAD_TOO_LARGE,
+        _ => http::StatusCode::BAD_GATEWAY,
+    };
+    let message = crate::providers::public_upstream_error_message(status, message);
     let data = serde_json::json!({
         "type":"error",
         "error":{"type":"api_error","code":code,"message":message}

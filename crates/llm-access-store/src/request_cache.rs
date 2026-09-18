@@ -1,16 +1,18 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+mod connection;
+use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::Context;
+pub use connection::RequestCacheConnection;
 use llm_access_core::store::{
     AdminKiroBalanceView, AdminKiroCacheView, AdminProxyBinding, AdminProxyConfig,
-    CodexRateLimitStatus, ProviderProxyConfig, DEFAULT_KIRO_COMPACT_TRIGGER_TOKENS,
+    CodexRateLimitStatus, DEFAULT_KIRO_COMPACT_TRIGGER_TOKENS,
     DEFAULT_KIRO_CONTEXT_USAGE_MIN_REQUEST_TOKENS, DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS,
-    DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS,
+    DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS, ProviderProxyConfig,
 };
 use redis::AsyncCommands;
 #[cfg(feature = "duckdb-runtime")]
 use redis::Commands;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
 use crate::records::RuntimeConfigRecord;
@@ -83,8 +85,7 @@ pub struct RequestCacheConfig {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RequestCache {
-    client: redis::Client,
-    connection: Arc<tokio::sync::OnceCell<redis::aio::ConnectionManager>>,
+    connection: RequestCacheConnection,
     key_prefix: String,
 }
 
@@ -421,11 +422,7 @@ pub(crate) fn parse_token_dirty_member(member: &str) -> Option<(&str, &str)> {
 
 /// Inclusive stop rank for `ZREMRANGEBYRANK` when cardinality exceeds `max`.
 pub(crate) fn token_dirty_trim_stop_rank(card: usize, max: usize) -> Option<isize> {
-    if card <= max {
-        None
-    } else {
-        Some((card - max - 1) as isize)
-    }
+    if card <= max { None } else { Some((card - max - 1) as isize) }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -471,8 +468,8 @@ mod codex_image_cache_tests {
     use super::{CachedCodexAccountView, CachedCodexRequestSnapshot, CachedKiroRequestSnapshot};
 
     #[test]
-    fn legacy_codex_request_snapshot_defaults_standalone_image_generation_enabled_and_direct_disabled(
-    ) {
+    fn legacy_codex_request_snapshot_defaults_standalone_image_generation_enabled_and_direct_disabled()
+     {
         let snapshot: CachedCodexRequestSnapshot = serde_json::from_value(json!({
             "key": {
                 "key_id": "key-1",
@@ -613,11 +610,9 @@ impl RequestCache {
     const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v5";
 
     pub(crate) fn new(config: RequestCacheConfig) -> anyhow::Result<Self> {
-        let client = redis::Client::open(config.url.clone())
-            .with_context(|| format!("open request cache redis client `{}`", config.url))?;
+        let connection = RequestCacheConnection::new(&config.url)?;
         Ok(Self {
-            client,
-            connection: Arc::new(tokio::sync::OnceCell::new()),
+            connection,
             key_prefix: config.key_prefix,
         })
     }
@@ -1145,22 +1140,12 @@ impl RequestCache {
     }
 
     async fn connection(&self) -> anyhow::Result<redis::aio::ConnectionManager> {
-        self.connection
-            .get_or_try_init(|| async {
-                self.client
-                    .get_connection_manager()
-                    .await
-                    .context("connect request cache redis")
-            })
-            .await
-            .cloned()
+        self.connection.connection().await
     }
 
     #[cfg(feature = "duckdb-runtime")]
     fn connection_blocking(&self) -> anyhow::Result<redis::Connection> {
-        self.client
-            .get_connection()
-            .context("connect blocking request cache redis")
+        self.connection.blocking_connection()
     }
 }
 

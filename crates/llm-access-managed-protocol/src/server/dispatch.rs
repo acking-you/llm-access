@@ -400,18 +400,24 @@ fn is_sse(response: &Response) -> bool {
 async fn inspect_error(response: Response) -> (Response, u16, String) {
     let status = response.status();
     let (parts, body) = response.into_parts();
+    let upstream_message = parts
+        .extensions
+        .get::<crate::anthropic::error::UpstreamErrorDetails>()
+        .map(|details| details.message.clone());
     match axum::body::to_bytes(body, MAX_PRELUDE_BYTES).await {
         Ok(bytes) => {
-            let message = serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .pointer("/error/message")
-                        .or_else(|| value.get("message"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+            let message = upstream_message.unwrap_or_else(|| {
+                serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .pointer("/error/message")
+                            .or_else(|| value.get("message"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned())
+            });
             (Response::from_parts(parts, Body::from(bytes)), status.as_u16(), message)
         },
         Err(_) => (

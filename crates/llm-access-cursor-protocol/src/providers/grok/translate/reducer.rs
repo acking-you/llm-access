@@ -47,7 +47,6 @@ pub fn upstream_error_details(value: &Value) -> UpstreamStreamError {
         .filter(|message| !message.trim().is_empty())
         .unwrap_or("Upstream error")
         .to_owned();
-    let message = crate::providers::grok::client::sanitize_error_message(&message);
     UpstreamStreamError {
         code,
         message,

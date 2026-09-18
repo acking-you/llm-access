@@ -275,9 +275,21 @@ async fn upstream_quota_error_reaches_streaming_and_buffered_clients_and_usage()
             let bytes =
                 bytes.expect("error response must reach the client without a broken HTTP body");
             let rendered = String::from_utf8_lossy(&bytes);
-            assert!(rendered.contains("Weekly allowance exhausted"), "{rendered}");
+            assert!(
+                rendered.contains("The upstream provider is rate limited. Please retry later."),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("Weekly allowance exhausted"), "{rendered}");
             assert_eq!(completed.status, crate::monitor::RequestStatus::Failed);
             assert_eq!(completed.http_status, Some(429));
+            assert!(
+                completed
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("Weekly allowance exhausted")),
+                "usage must retain the upstream error: {:?}",
+                completed.error
+            );
             if !streaming {
                 assert!(rendered.contains("rate_limit_error"), "{rendered}");
             }

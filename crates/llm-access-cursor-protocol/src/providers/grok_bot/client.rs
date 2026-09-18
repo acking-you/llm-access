@@ -240,10 +240,9 @@ pub async fn open(
             let retry_after = response.headers().get(http::header::RETRY_AFTER).cloned();
             let message =
                 String::from_utf8_lossy(&limited_bytes(response, 64 * 1024).await?).into_owned();
-            let safe = crate::providers::grok::client::sanitize_error_message(&message);
             last_error = anyhow::Error::new(UpstreamStatus {
                 status: status.as_u16(),
-                message: safe,
+                message,
                 retry_after,
             });
             if !matches!(status.as_u16(), 401 | 402 | 403 | 429 | 500..=599) {

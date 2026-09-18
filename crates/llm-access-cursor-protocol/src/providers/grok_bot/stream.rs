@@ -212,16 +212,13 @@ async fn read_turn(
                 if error.is_output_token_limit_error || error.error_type == 3 {
                     limited = true;
                 } else {
-                    bail!(
-                        "{}",
-                        crate::providers::grok::client::sanitize_error_message(&error.message)
-                    );
+                    bail!("{}", error.message);
                 }
             }
             if let Some(info) = frame.response_info {
                 response_messages |= !info.messages.is_empty();
                 if let Some(error) = info.error_message.filter(|e| !e.is_empty()) {
-                    bail!("{}", crate::providers::grok::client::sanitize_error_message(&error));
+                    bail!("{error}");
                 }
                 if !info.model.is_empty() {
                     if let Some(monitor) = &ctx.monitor {

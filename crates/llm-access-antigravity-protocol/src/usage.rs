@@ -1,5 +1,5 @@
 //! Cloud Code usage is recorded before either public protocol conversion.
-use axum::response::Response;
+use axum::{http::StatusCode, response::Response};
 use llm_access_managed_protocol::{
     monitor::MonitorHandle,
     usage::{UsageProvenance, UsageProvenanceHandle},
@@ -117,6 +117,12 @@ impl UsageTracker {
     pub fn attach(&self, mut response: Response) -> Response {
         response.extensions_mut().insert(self.handle.clone());
         response
+    }
+
+    pub fn failed(&self, status: StatusCode, message: &str) {
+        if let Some(monitor) = &self.monitor {
+            monitor.provider_attempt_failed(&self.request_id, Some(status.as_u16()), message);
+        }
     }
 }
 

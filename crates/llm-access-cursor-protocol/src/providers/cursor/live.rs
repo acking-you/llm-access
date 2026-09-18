@@ -11740,7 +11740,13 @@ pub fn live_sse_response(
                                 }
                                 let data = serde_json::json!({
                                     "type": "error",
-                                    "error": {"type": error_type, "message": error}
+                                    "error": {
+                                        "type": error_type,
+                                        "message": crate::providers::public_upstream_error_message(
+                                            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                                            &error,
+                                        )
+                                    }
                                 });
                                 return Some((
                                     Ok(Bytes::from(format_sse_event_bytes(EVENT_ERROR, &data))),

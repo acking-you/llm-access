@@ -15,7 +15,7 @@ use base64::Engine;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::BoxStream};
 use llm_access_managed_protocol::{
-    anthropic::{json_error, schema::MessagesRequest},
+    anthropic::{error::json_error_with_upstream_details, schema::MessagesRequest},
     provider::RequestContext,
 };
 use llm_access_support::sse::SseDecoder;
@@ -24,6 +24,16 @@ use tokio::sync::mpsc;
 
 use super::{AntigravityProvider, Output, extract_output, message_value};
 use crate::usage::UsageTracker;
+
+fn upstream_error(status: StatusCode, message: impl Into<String>) -> Response {
+    let message = message.into();
+    json_error_with_upstream_details(
+        status,
+        "upstream_error",
+        super::public_error_message(status, &message),
+        message,
+    )
+}
 
 pub(super) const FUNCTION_NAME: &str = "__antigravity_web_search";
 pub(super) const REPLAY_PREFIX: &str = "ag_search_v1:";
@@ -588,13 +598,13 @@ pub(super) async fn handle(
     let first = match transport.open(request.clone(), true, settings.stream).await {
         Ok(value) => value,
         Err((status, message)) => {
-            return usage.attach(json_error(status, "upstream_error", message));
+            return usage.attach(upstream_error(status, message));
         },
     };
     if !settings.stream {
         let response = match run(&transport, request, first, &settings, &mut usage, None).await {
             Ok(value) => Json(value).into_response(),
-            Err((status, message)) => json_error(status, "upstream_error", message),
+            Err((status, message)) => upstream_error(status, message),
         };
         return usage.attach(response);
     }
@@ -626,7 +636,7 @@ pub(super) async fn handle(
                             bytes.extend(event("message_delta", json!({"type":"message_delta","delta":{"stop_reason":message["stop_reason"]},"usage":message["usage"]})));
                             bytes.extend(event("message_stop", json!({"type":"message_stop"})));
                         },
-                        Err((_, message)) => bytes.extend(event("error", json!({"type":"error","error":{"type":"api_error","message":message}}))),
+                        Err((status, message)) => bytes.extend(event("error", json!({"type":"error","error":{"type":"api_error","message":super::public_error_message(status, &message)}}))),
                     }
                     Some((Ok(Bytes::from(bytes)), (future, receiver, None, true)))
                 },

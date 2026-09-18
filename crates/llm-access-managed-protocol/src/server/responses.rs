@@ -432,6 +432,10 @@ async fn rewrite_classified_error_response(response: Response) -> Response {
         .unwrap_or_default();
     let status = response.status();
     let (parts, body) = response.into_parts();
+    let upstream_message = parts
+        .extensions
+        .get::<crate::anthropic::error::UpstreamErrorDetails>()
+        .map(|details| details.message.clone());
     let retry_after = parts.headers.get(http::header::RETRY_AFTER).cloned();
     let bytes = match axum::body::to_bytes(body, 8 * 1024 * 1024).await {
         Ok(bytes) => bytes,
@@ -443,7 +447,10 @@ async fn rewrite_classified_error_response(response: Response) -> Response {
             );
         },
     };
-    let message = error_message_from_json_bytes(&bytes).unwrap_or_default();
+    let message = upstream_message
+        .clone()
+        .or_else(|| error_message_from_json_bytes(&bytes))
+        .unwrap_or_default();
     let classified = policy.classify(status.as_u16(), &message);
     if classified == status.as_u16() {
         let mut response = Response::from_parts(parts, Body::from(bytes));
@@ -456,6 +463,13 @@ async fn rewrite_classified_error_response(response: Response) -> Response {
     let shown =
         if message.is_empty() { String::from_utf8_lossy(&bytes).into_owned() } else { message };
     let mut response = json_error(StatusCode::from_u16(classified).unwrap_or(status), kind, shown);
+    if let Some(message) = upstream_message {
+        response
+            .extensions_mut()
+            .insert(crate::anthropic::error::UpstreamErrorDetails {
+                message,
+            });
+    }
     if let Some(value) = retry_after {
         response
             .headers_mut()

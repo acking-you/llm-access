@@ -28,7 +28,7 @@ use self::translate::{
 };
 use crate::{
     anthropic::{
-        error::json_error,
+        error::{json_error, json_error_with_upstream_details},
         schema::{CountTokensResponse, MessagesRequest},
     },
     monitor::{MonitorHandle, OpenAiResponsesUsageTracker, provider_usage_details},
@@ -609,18 +609,19 @@ fn passthrough_response(
                     }
                     Ok::<Bytes, std::io::Error>(chunk)
                 },
-                Err(_) => {
+                Err(error) => {
+                    let message = error.to_string();
                     if let Some(monitor) = monitor.as_ref() {
                         monitor.provider_attempt_failed(
                             req_id.as_str(),
                             Some(StatusCode::BAD_GATEWAY.as_u16()),
-                            "Grok upstream response stream failed",
+                            &message,
                         );
                     }
                     if is_sse {
                         Ok(grok_passthrough_failed_sse(&model))
                     } else {
-                        Err(std::io::Error::other("Grok upstream response body failed"))
+                        Err(std::io::Error::other(message))
                     }
                 },
             };
@@ -865,10 +866,19 @@ fn map_translation_error(error: anyhow::Error) -> Response {
 }
 
 fn map_upstream_failure(code: &str, message: &str) -> Response {
-    if is_context_window_overflow(message) || is_context_window_overflow(code) {
-        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", message);
-    }
-    json_error(StatusCode::BAD_GATEWAY, "api_error", message)
+    let status = if is_context_window_overflow(message) || is_context_window_overflow(code) {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    let kind =
+        if status == StatusCode::PAYLOAD_TOO_LARGE { "request_too_large" } else { "api_error" };
+    json_error_with_upstream_details(
+        status,
+        kind,
+        super::public_upstream_error_message(status, message),
+        message,
+    )
 }
 
 fn pool_error(error: ManagedAccountPoolError) -> client::GrokError {
@@ -898,28 +908,58 @@ fn grok_error_uses_account_failover(error: &client::GrokError) -> bool {
 
 fn map_error(error: client::GrokError) -> Response {
     if error.status == StatusCode::PAYLOAD_TOO_LARGE || is_context_window_overflow(&error.message) {
-        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", error.message);
+        return json_error_with_upstream_details(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request_too_large",
+            super::public_upstream_error_message(StatusCode::PAYLOAD_TOO_LARGE, &error.message),
+            error.message,
+        );
     }
     let status = mapped_upstream_status(error.status);
     match status {
-        StatusCode::UNAUTHORIZED => {
-            json_error(StatusCode::UNAUTHORIZED, "authentication_error", error.message)
-        },
+        StatusCode::UNAUTHORIZED => json_error_with_upstream_details(
+            status,
+            "authentication_error",
+            super::public_upstream_error_message(status, &error.message),
+            error.message,
+        ),
         StatusCode::TOO_MANY_REQUESTS => {
-            let response =
-                json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", error.message);
+            let response = json_error_with_upstream_details(
+                status,
+                "rate_limit_error",
+                super::public_upstream_error_message(status, &error.message),
+                error.message,
+            );
             if let Some(retry_after) = error.retry_after {
                 ([(http::header::RETRY_AFTER, retry_after)], response).into_response()
             } else {
                 response
             }
         },
-        StatusCode::PAYMENT_REQUIRED | StatusCode::FORBIDDEN => {
-            json_error(status, "permission_error", error.message)
-        },
-        StatusCode::BAD_REQUEST => json_error(status, "invalid_request_error", error.message),
-        status if status.is_client_error() => json_error(status, "api_error", error.message),
-        _ => json_error(StatusCode::BAD_GATEWAY, "api_error", error.message),
+        StatusCode::PAYMENT_REQUIRED | StatusCode::FORBIDDEN => json_error_with_upstream_details(
+            status,
+            "permission_error",
+            super::public_upstream_error_message(status, &error.message),
+            error.message,
+        ),
+        StatusCode::BAD_REQUEST => json_error_with_upstream_details(
+            status,
+            "invalid_request_error",
+            super::public_upstream_error_message(status, &error.message),
+            error.message,
+        ),
+        status if status.is_client_error() => json_error_with_upstream_details(
+            status,
+            "api_error",
+            super::public_upstream_error_message(status, &error.message),
+            error.message,
+        ),
+        _ => json_error_with_upstream_details(
+            StatusCode::BAD_GATEWAY,
+            "api_error",
+            super::public_upstream_error_message(StatusCode::BAD_GATEWAY, &error.message),
+            error.message,
+        ),
     }
 }
 
@@ -1078,7 +1118,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streaming_failed_event_preserves_upstream_error_details() {
+    async fn streaming_failed_event_hides_upstream_error_details() {
         let response = stream_body(
             futures_util::stream::iter(vec![Ok(Bytes::from_static(
                 b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"prompt is too long for the context window\"}}}\n\n",
@@ -1090,8 +1130,10 @@ mod tests {
         );
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let body = String::from_utf8(body.to_vec()).unwrap();
-        assert!(body.contains("context_length_exceeded"), "{body}");
-        assert!(body.contains("prompt is too long for the context window"), "{body}");
+        assert!(body.contains("request_too_large"), "{body}");
+        assert!(!body.contains("context_length_exceeded"), "{body}");
+        assert!(body.contains("The request is too large for the selected model."), "{body}");
+        assert!(!body.contains("prompt is too long for the context window"), "{body}");
     }
 
     #[tokio::test]
@@ -1102,10 +1144,17 @@ mod tests {
             message: "prompt is too long for the context window".into(),
         });
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            response
+                .extensions()
+                .get::<llm_access_managed_protocol::anthropic::error::UpstreamErrorDetails>()
+                .map(|details| details.message.as_str()),
+            Some("prompt is too long for the context window")
+        );
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["error"]["type"], "request_too_large");
-        assert_eq!(body["error"]["message"], "prompt is too long for the context window");
+        assert_eq!(body["error"]["message"], "The request is too large for the selected model.");
 
         let response = map_error(client::GrokError {
             status: StatusCode::PAYLOAD_TOO_LARGE,

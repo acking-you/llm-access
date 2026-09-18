@@ -15,7 +15,10 @@ use axum::{
 };
 
 use crate::{
-    anthropic::{json_error, schema::MessagesRequest},
+    anthropic::{
+        error::{json_error, json_error_with_upstream_details},
+        schema::MessagesRequest,
+    },
     provider::{Provider, RequestContext},
 };
 
@@ -94,13 +97,12 @@ impl Provider for GrokBotProvider {
                     .downcast_ref::<client::UpstreamStatus>()
                     .and_then(|e| StatusCode::from_u16(e.status).ok())
                     .unwrap_or(StatusCode::BAD_GATEWAY);
-                let mut response = json_error(
+                let raw = error.to_string();
+                let mut response = json_error_with_upstream_details(
                     status,
-                    crate::retry::anthropic_error_kind_for_status(
-                        status.as_u16(),
-                        &error.to_string(),
-                    ),
-                    crate::providers::grok::client::sanitize_error_message(&error.to_string()),
+                    crate::retry::anthropic_error_kind_for_status(status.as_u16(), &raw),
+                    crate::providers::public_upstream_error_message(status, &raw),
+                    raw,
                 );
                 if let Some(retry) = error
                     .downcast_ref::<client::UpstreamStatus>()
@@ -128,8 +130,7 @@ impl Provider for GrokBotProvider {
                 result = stream::run(client, upstream, request, encoder, ctx, tx.clone()) => result,
             };
             let result = result.map_err(|error| {
-                let message =
-                    crate::providers::grok::client::sanitize_error_message(&error.to_string());
+                let message = error.to_string();
                 let status = error
                     .downcast_ref::<crate::providers::cursor::connect::ConnectEndError>()
                     .map(|e| e.status)
@@ -166,9 +167,11 @@ impl Provider for GrokBotProvider {
         let collected = to_bytes(response.into_body(), 64 * 1024 * 1024).await;
         match outcome.await {
             Ok(Err((status, message))) => {
-                return json_error(
-                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-                    crate::retry::anthropic_error_kind_for_status(status, &message),
+                let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+                return json_error_with_upstream_details(
+                    status,
+                    crate::retry::anthropic_error_kind_for_status(status.as_u16(), &message),
+                    crate::providers::public_upstream_error_message(status, &message),
                     message,
                 );
             },

@@ -228,16 +228,15 @@ impl ClusterRuntimeState {
 
 #[derive(Clone)]
 struct ClusterCache {
-    client: redis::Client,
+    connection: llm_access_store::request_cache::RequestCacheConnection,
     key_prefix: String,
 }
 
 impl ClusterCache {
     fn new(config: llm_access_store::request_cache::RequestCacheConfig) -> anyhow::Result<Self> {
-        let client = redis::Client::open(config.url.clone())
-            .with_context(|| format!("open cluster redis client `{}`", config.url))?;
+        let connection = llm_access_store::request_cache::RequestCacheConnection::new(&config.url)?;
         Ok(Self {
-            client,
+            connection,
             key_prefix: config.key_prefix,
         })
     }
@@ -314,11 +313,11 @@ impl ClusterCache {
         Ok(())
     }
 
-    async fn connection(&self) -> anyhow::Result<redis::aio::MultiplexedConnection> {
-        self.client
-            .get_multiplexed_async_connection()
+    async fn connection(&self) -> anyhow::Result<redis::aio::ConnectionManager> {
+        self.connection
+            .connection()
             .await
-            .context("connect cluster redis")
+            .context("connect cluster Redis")
     }
 }
 

@@ -46,48 +46,51 @@ use tokio::sync::mpsc;
 
 use crate::{
     anthropic::{
-        error::json_error,
+        error::{json_error, json_error_with_upstream_details},
         schema::{CountTokensResponse, MessagesRequest},
     },
     logging::create_logger,
     provider::{ManagedCredential, ManagedRequestContext, Provider, RequestContext},
-    providers::cursor::{
-        auth::{CursorAuth, cursor_account_digest, expired_auth_message},
-        client::{CursorError, CursorHttpClient, CursorRunOptions},
-        connect::cursor_connect_error_is_missing_image,
-        exec_results::PendingCursorExec,
-        live::{
-            CursorLiveRunHandle, EMPTY_TURN_CHECKPOINT_CONTINUE_PROMPT, EMPTY_TURN_RETRY_NOTE,
-            LIVE_AMBIGUOUS_OPEN_TTL, LIVE_H2_OPEN_ATTEMPT, LiveEventResult, LiveReplacementClaim,
-            LiveRunEvent, LiveRunIdentity, LiveRunProbe, LiveRunRegistry, LiveRunReservation,
-            LiveSlotClaim, LiveStartRecovery, account_scoped_agent_id,
-            cursor_error_is_kv_blob_overflow, cursor_start_error_is_same_request_retryable,
-            exhausted_live_start_error, finish_replacement_after_cancel,
-            live_error_is_agent_looping_detected, live_error_is_empty_turn_retry,
-            live_error_is_kv_blob_overflow_replayable, live_error_is_same_request_retryable,
-            live_error_needs_checkpoint_continue, live_pending_must_supersede,
-            live_probe_error_blocks_new_run, live_request_fingerprint,
-            live_resume_error_is_dead_driver, live_run_key_for, live_sse_response,
-            live_start_error_seals_tombstone, local_overload_retry_after,
-            same_request_retry_wait_ms,
+    providers::{
+        cursor::{
+            auth::{CursorAuth, cursor_account_digest, expired_auth_message},
+            client::{CursorError, CursorHttpClient, CursorRunOptions},
+            connect::cursor_connect_error_is_missing_image,
+            exec_results::PendingCursorExec,
+            live::{
+                CursorLiveRunHandle, EMPTY_TURN_CHECKPOINT_CONTINUE_PROMPT, EMPTY_TURN_RETRY_NOTE,
+                LIVE_AMBIGUOUS_OPEN_TTL, LIVE_H2_OPEN_ATTEMPT, LiveEventResult,
+                LiveReplacementClaim, LiveRunEvent, LiveRunIdentity, LiveRunProbe, LiveRunRegistry,
+                LiveRunReservation, LiveSlotClaim, LiveStartRecovery, account_scoped_agent_id,
+                cursor_error_is_kv_blob_overflow, cursor_start_error_is_same_request_retryable,
+                exhausted_live_start_error, finish_replacement_after_cancel,
+                live_error_is_agent_looping_detected, live_error_is_empty_turn_retry,
+                live_error_is_kv_blob_overflow_replayable, live_error_is_same_request_retryable,
+                live_error_needs_checkpoint_continue, live_pending_must_supersede,
+                live_probe_error_blocks_new_run, live_request_fingerprint,
+                live_resume_error_is_dead_driver, live_run_key_for, live_sse_response,
+                live_start_error_seals_tombstone, local_overload_retry_after,
+                same_request_retry_wait_ms,
+            },
+            model::{anthropic_wire_model, resolve_cursor_model},
+            request::{
+                CursorPromptOptions, CursorSelectedImage, claude_local_mcp_tools,
+                current_user_blocks, cursor_request_context, is_reactive_compact_prompt,
+                latest_user_is_only_tool_results, refresh_image_uuids,
+                reject_orphaned_native_results_when_live_slot_is_free, render_cursor_prompt,
+                render_cursor_prompt_parts_with, request_has_client_only_tool_results,
+            },
+            response::{
+                AnthropicDecodeOptions, AnthropicJsonAcc, CursorDecodeError, CursorStreamEvent,
+                cursor_events_to_message_json, decode_upstream_response_with_allowed,
+                estimate_rendered_prompt_tokens,
+            },
+            tool_bridge::{
+                advertised_tool_names, can_bridge_cursor_native_tools,
+                start_cursor_tool_bridge_with_usage,
+            },
         },
-        model::{anthropic_wire_model, resolve_cursor_model},
-        request::{
-            CursorPromptOptions, CursorSelectedImage, claude_local_mcp_tools, current_user_blocks,
-            cursor_request_context, is_reactive_compact_prompt, latest_user_is_only_tool_results,
-            refresh_image_uuids, reject_orphaned_native_results_when_live_slot_is_free,
-            render_cursor_prompt, render_cursor_prompt_parts_with,
-            request_has_client_only_tool_results,
-        },
-        response::{
-            AnthropicDecodeOptions, AnthropicJsonAcc, CursorDecodeError, CursorStreamEvent,
-            cursor_events_to_message_json, decode_upstream_response_with_allowed,
-            estimate_rendered_prompt_tokens,
-        },
-        tool_bridge::{
-            advertised_tool_names, can_bridge_cursor_native_tools,
-            start_cursor_tool_bridge_with_usage,
-        },
+        public_upstream_error_message,
     },
 };
 
@@ -5265,7 +5268,13 @@ fn json_error_from_cursor_message(message: impl Into<String>) -> Response {
     let message = message.into();
     let status = crate::retry::classify_proxy_error_status(502, &message);
     let kind = crate::retry::anthropic_error_kind_for_status(status, &message);
-    json_error(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), kind, message)
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    json_error_with_upstream_details(
+        status,
+        kind,
+        public_upstream_error_message(status, &message),
+        message,
+    )
 }
 
 fn user_facing_cursor_detail(err: &client::CursorError) -> &str {
@@ -5283,48 +5292,76 @@ fn user_facing_cursor_detail(err: &client::CursorError) -> &str {
 
 fn map_cursor_error_to_response(err: &client::CursorError) -> Response {
     let detail = user_facing_cursor_detail(err);
-    let classified = crate::retry::classify_proxy_error_status(err.status, &err.client_message());
+    let raw = err.client_message();
+    let classified = crate::retry::classify_proxy_error_status(err.status, &raw);
+    let public = public_upstream_error_message(
+        StatusCode::from_u16(classified).unwrap_or(StatusCode::BAD_GATEWAY),
+        &raw,
+    );
     match classified {
-        400 => json_error(StatusCode::BAD_REQUEST, "invalid_request_error", detail),
-        401 => json_error(StatusCode::UNAUTHORIZED, "authentication_error", detail),
-        // permission_denied / OUTDATED_CLIENT are NOT login failures — do not force re-login.
-        403 if is_outdated_client_error(detail) => json_error(
+        400 => json_error_with_upstream_details(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            format!(
-                "{detail}. Cursor rejected this client fingerprint (not an expired login). \
-                 Upgrade ~/.local/share/cursor-agent, or set CCP_CURSOR_CLIENT_VERSION to your \
-                 installed cli-* version (e.g. cli-2026.07.16-899851b)."
-            ),
+            public,
+            raw,
         ),
-        403 => json_error(
-            StatusCode::FORBIDDEN,
-            "permission_error",
-            format!(
-                "{detail}. This is a Cursor permission/policy error, not a missing login. \
-                 Re-running `cursor auth login` usually will not help."
-            ),
+        401 => json_error_with_upstream_details(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            public,
+            raw,
         ),
-        404 => json_error(StatusCode::NOT_FOUND, "not_found_error", detail),
-        409 => json_error(StatusCode::CONFLICT, "invalid_request_error", detail),
+        // permission_denied / OUTDATED_CLIENT are NOT login failures — do not force re-login.
+        403 if is_outdated_client_error(detail) => json_error_with_upstream_details(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "The Cursor client version is not supported by the upstream provider.",
+            raw,
+        ),
+        403 => {
+            json_error_with_upstream_details(StatusCode::FORBIDDEN, "permission_error", public, raw)
+        },
+        404 => {
+            json_error_with_upstream_details(StatusCode::NOT_FOUND, "not_found_error", public, raw)
+        },
+        409 => json_error_with_upstream_details(
+            StatusCode::CONFLICT,
+            "invalid_request_error",
+            public,
+            raw,
+        ),
         429 => {
             let retry_after = err.retry_after.as_deref().unwrap_or("5");
-            let resp = json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", detail);
+            let resp = json_error_with_upstream_details(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                public,
+                raw,
+            );
             let headers = [(http::header::RETRY_AFTER, retry_after)];
             (headers, resp).into_response()
         },
         503 => {
             let retry_after = err.retry_after.as_deref().unwrap_or("1");
-            let resp = json_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", detail);
+            let resp = json_error_with_upstream_details(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "api_error",
+                public,
+                raw,
+            );
             let headers = [(http::header::RETRY_AFTER, retry_after)];
             (headers, resp).into_response()
         },
-        other if (400..500).contains(&other) => json_error(
-            StatusCode::from_u16(other).unwrap_or(StatusCode::BAD_REQUEST),
-            crate::retry::anthropic_error_kind_for_status(other, detail),
-            detail,
-        ),
-        _ => json_error(StatusCode::BAD_GATEWAY, "api_error", detail),
+        other if (400..500).contains(&other) => {
+            let status = StatusCode::from_u16(other).unwrap_or(StatusCode::BAD_REQUEST);
+            json_error_with_upstream_details(
+                status,
+                crate::retry::anthropic_error_kind_for_status(other, &raw),
+                public,
+                raw,
+            )
+        },
+        _ => json_error_with_upstream_details(StatusCode::BAD_GATEWAY, "api_error", public, raw),
     }
 }
 
@@ -5339,25 +5376,35 @@ fn is_outdated_client_error(detail: &str) -> bool {
 fn map_cursor_decode_error_to_response(err: &CursorDecodeError) -> Response {
     let msg = err.to_string();
     match err.status() {
-        Some(401) => json_error(StatusCode::UNAUTHORIZED, "authentication_error", msg),
-        Some(403) if is_outdated_client_error(&msg) => json_error(
+        Some(401) => json_error_with_upstream_details(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            public_upstream_error_message(StatusCode::UNAUTHORIZED, &msg),
+            msg,
+        ),
+        Some(403) if is_outdated_client_error(&msg) => json_error_with_upstream_details(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            format!(
-                "{msg}. Cursor rejected this client fingerprint (not an expired login). Upgrade \
-                 cursor-agent or set CCP_CURSOR_CLIENT_VERSION."
-            ),
+            "The Cursor client version is not supported by the upstream provider.",
+            msg,
         ),
-        Some(403) => json_error(
+        Some(403) => json_error_with_upstream_details(
             StatusCode::FORBIDDEN,
             "permission_error",
-            format!("{msg}. Permission/policy error — re-login usually will not help."),
+            public_upstream_error_message(StatusCode::FORBIDDEN, &msg),
+            msg,
         ),
-        Some(429) => json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg),
-        _ => json_error(
+        Some(429) => json_error_with_upstream_details(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            public_upstream_error_message(StatusCode::TOO_MANY_REQUESTS, &msg),
+            msg,
+        ),
+        _ => json_error_with_upstream_details(
             StatusCode::BAD_GATEWAY,
             "api_error",
-            format!("Response decoding error: {err}"),
+            public_upstream_error_message(StatusCode::BAD_GATEWAY, &msg),
+            msg,
         ),
     }
 }
@@ -7797,8 +7844,8 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let message = body["error"]["message"].as_str().unwrap_or("");
         assert!(
-            message.contains("connect failed"),
-            "do not leak raw reqwest URL as the 409 body: {message}"
+            message.contains("upstream provider returned an error"),
+            "public error must be stable: {message}"
         );
         assert!(
             !message.contains("api2.cursor.sh"),
@@ -7827,6 +7874,12 @@ mod tests {
         err.retry_after = Some("9".into());
         let response = map_cursor_error_to_response(&err);
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            response
+                .extensions()
+                .get::<llm_access_managed_protocol::anthropic::error::UpstreamErrorDetails>()
+                .is_some_and(|details| details.message.contains("unpaid invoice"))
+        );
         assert_eq!(
             response
                 .headers()
@@ -7838,12 +7891,9 @@ mod tests {
             .await
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("unpaid invoice"),
-            "{body}"
+        assert_eq!(
+            body["error"]["message"],
+            "The upstream provider is rate limited. Please retry later."
         );
     }
 

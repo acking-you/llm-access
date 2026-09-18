@@ -3,15 +3,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::providers::cursor::{
-    client::ManagedAccountProviderResponse,
-    connect::anthropic_error_type_from_live_error,
-    native_tools::adapt_tool_input_for_client,
-    response::{
-        CursorStreamEvent, decode_upstream_response, decode_upstream_response_with_allowed,
+use crate::providers::{
+    cursor::{
+        client::ManagedAccountProviderResponse,
+        connect::anthropic_error_type_from_live_error,
+        native_tools::adapt_tool_input_for_client,
+        response::{
+            CursorStreamEvent, decode_upstream_response, decode_upstream_response_with_allowed,
+        },
+        tool_catalog::resolve_advertised_name,
+        usage::{UsageProvenance, UsageProvenanceHandle},
     },
-    tool_catalog::resolve_advertised_name,
-    usage::{UsageProvenance, UsageProvenanceHandle},
+    public_upstream_error_message,
 };
 
 /// SSE event name constants.
@@ -298,11 +301,13 @@ pub(crate) fn frame_cursor_events_with_usage(
 
 /// Format an SSE error event.
 fn format_sse_error(error: &str) -> Vec<u8> {
+    let status = crate::retry::classify_proxy_error_status(502, error);
+    let status = http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::BAD_GATEWAY);
     let data = serde_json::json!({
         "type": "error",
         "error": {
             "type": anthropic_error_type_from_live_error(error),
-            "message": error
+            "message": public_upstream_error_message(status, error)
         }
     });
     format_sse_event_bytes("error", &data)
@@ -2114,7 +2119,10 @@ mod tests {
         let (name, data) = &events[0];
         assert_eq!(name, "error");
         assert_eq!(data["error"]["type"], "api_error");
-        assert_eq!(data["error"]["message"], "something broke");
+        assert_eq!(
+            data["error"]["message"],
+            "The upstream provider returned an error. Please retry later."
+        );
     }
 
     #[test]
@@ -2124,7 +2132,10 @@ mod tests {
         let events = parse_sse_events(&sse_str);
         let (_, data) = &events[0];
         assert_eq!(data["error"]["type"], "rate_limit_error");
-        assert_eq!(data["error"]["message"], "Connect error 429: quota [resource_exhausted]");
+        assert_eq!(
+            data["error"]["message"],
+            "The upstream provider is rate limited. Please retry later."
+        );
     }
 
     #[test]

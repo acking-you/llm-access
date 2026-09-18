@@ -4,7 +4,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use llm_access_core::store::{self as core_store, AdminConfigStore, AdminRuntimeConfig};
 
-use super::{decode::decode_runtime_config_row, PostgresControlRepository};
+use super::{PostgresControlRepository, decode::decode_runtime_config_row};
 use crate::records::RuntimeConfigRecord;
 
 impl PostgresControlRepository {
@@ -124,7 +124,7 @@ impl PostgresControlRepository {
             Err(err) => {
                 tracing::warn!(
                     key = %cache_key,
-                    error = %err,
+                    error = ?err,
                     "request cache runtime-config read failed; falling back to postgres"
                 );
             },
@@ -139,7 +139,7 @@ impl PostgresControlRepository {
         {
             tracing::warn!(
                 key = %cache_key,
-                error = %err,
+                error = ?err,
                 "request cache runtime-config write failed"
             );
         }
@@ -160,7 +160,7 @@ impl PostgresControlRepository {
         {
             tracing::warn!(
                 key = %cache_key,
-                error = %err,
+                error = ?err,
                 "request cache runtime-config write-through failed"
             );
         }

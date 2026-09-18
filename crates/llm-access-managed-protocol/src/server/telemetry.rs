@@ -7,6 +7,7 @@ use http_body_util::{BodyExt, StreamBody};
 use serde_json::{Value, json};
 
 use crate::{
+    anthropic::error::UpstreamErrorDetails,
     logging::Logger,
     monitor::{EndpointKind, MonitorHandle},
 };
@@ -84,6 +85,10 @@ pub(super) async fn record_failed_response(
 
     let status = response.status();
     let (parts, body) = response.into_parts();
+    let upstream_message = parts
+        .extensions
+        .get::<UpstreamErrorDetails>()
+        .map(|details| details.message.clone());
     let bytes = match body.collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(err) => {
@@ -104,7 +109,8 @@ pub(super) async fn record_failed_response(
     };
 
     let response_body = response_body_value(&bytes);
-    let message = error_message_from_response(&response_body)
+    let message = upstream_message
+        .or_else(|| error_message_from_response(&response_body))
         .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
     let fields = serde_json::Map::from_iter([
         ("reqId".to_string(), json!(ctx.req_id)),

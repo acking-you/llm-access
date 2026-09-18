@@ -913,7 +913,9 @@ impl MonitorHandle {
         let mut deferred = false;
         self.update_active(request_id, |request| {
             if request.transport_retry_pending {
-                request.pending_failure = Some((status, error.clone()));
+                request
+                    .pending_failure
+                    .get_or_insert_with(|| (status, error.clone()));
                 deferred = true;
             }
         });

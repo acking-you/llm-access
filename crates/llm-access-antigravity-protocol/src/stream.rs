@@ -190,7 +190,18 @@ impl<S> State<S> {
     }
     fn fail(&mut self, message: &str) -> Bytes {
         self.done = true;
-        event("error", json!({"type":"error","error":{"type":"api_error","message":message}}))
+        self.usage
+            .failed(axum::http::StatusCode::BAD_GATEWAY, message);
+        event(
+            "error",
+            json!({
+                "type":"error",
+                "error":{
+                    "type":"api_error",
+                    "message":super::public_error_message(axum::http::StatusCode::BAD_GATEWAY, message)
+                }
+            }),
+        )
     }
 }
 impl<S, E> State<S>

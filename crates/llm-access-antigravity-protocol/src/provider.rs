@@ -16,12 +16,40 @@ use llm_access_core::{
 };
 use llm_access_managed_protocol::{
     anthropic::{
-        error::json_error,
+        error::{json_error, json_error_with_upstream_details},
         schema::{CountTokensResponse, MessagesRequest},
     },
     provider::{Provider, RequestContext},
 };
 use serde_json::{Value, json};
+
+fn upstream_error(status: StatusCode, message: impl Into<String>) -> Response {
+    let message = message.into();
+    json_error_with_upstream_details(
+        status,
+        "upstream_error",
+        public_error_message(status, &message),
+        message,
+    )
+}
+
+fn public_error_message(status: StatusCode, message: &str) -> &'static str {
+    if status == StatusCode::PAYLOAD_TOO_LARGE
+        || message.to_ascii_lowercase().contains("input is too long")
+        || message.to_ascii_lowercase().contains("prompt too long")
+    {
+        return "The request is too large for the selected model.";
+    }
+    match status {
+        StatusCode::UNAUTHORIZED => "The upstream provider authentication failed.",
+        StatusCode::FORBIDDEN => "The upstream provider denied this request.",
+        StatusCode::TOO_MANY_REQUESTS => {
+            "The upstream provider is rate limited. Please retry later."
+        },
+        status if status.is_client_error() => "The upstream provider rejected the request.",
+        _ => "The upstream provider returned an error. Please retry later.",
+    }
+}
 /// Default model advertised and routed by the Antigravity data plane.
 pub const DEFAULT_MODEL: &str = "gemini-3.8-flash-tiered";
 const MODELS: &[&str] = &[
@@ -289,6 +317,9 @@ impl Provider for AntigravityProvider {
             return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
         }
         let request = messages_to_gemini(&body);
+        if let Err(error) = validate_request_schemas(&request) {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
+        }
         if search::has_bridge(&request) {
             return search::handle(request, model, body, ctx).await;
         }
@@ -296,7 +327,7 @@ impl Provider for AntigravityProvider {
         drop(body);
         let upstream = match self.send(request, &model, stream, &ctx).await {
             Ok(r) => r,
-            Err((s, m)) => return json_error(s, "upstream_error", m),
+            Err((s, m)) => return upstream_error(s, m),
         };
         let mut usage = crate::usage::UsageTracker::new(ctx.monitor.clone(), ctx.req_id.clone());
         if stream {
@@ -304,7 +335,7 @@ impl Provider for AntigravityProvider {
         }
         let bytes = match upstream.bytes().await {
             Ok(b) => b,
-            Err(e) => return json_error(StatusCode::BAD_GATEWAY, "upstream_error", e.to_string()),
+            Err(e) => return upstream_error(StatusCode::BAD_GATEWAY, e.to_string()),
         };
         let value: Value = match serde_json::from_slice(&bytes) {
             Ok(value) => value,
@@ -322,9 +353,8 @@ impl Provider for AntigravityProvider {
             .pointer("/candidates/0/finishReason")
             .and_then(Value::as_str);
         if !matches!(reason, Some("STOP" | "MAX_TOKENS")) {
-            return json_error(
+            return upstream_error(
                 StatusCode::BAD_GATEWAY,
-                "upstream_error",
                 format!(
                     "Cloud Code returned no completed candidate ({})",
                     reason.unwrap_or("missing finish reason")
@@ -379,6 +409,27 @@ fn validate_tool_results(body: &MessagesRequest) -> anyhow::Result<()> {
     }
     Ok(())
 }
+fn validate_request_schemas(request: &Value) -> anyhow::Result<()> {
+    if let Some(tools) = request["tools"].as_array() {
+        for (i, tool) in tools.iter().enumerate() {
+            if let Some(functions) = tool["functionDeclarations"].as_array() {
+                for (j, function) in functions.iter().enumerate() {
+                    if let Some(parameters) = function.get("parameters") {
+                        schema::validate_claude_schema(
+                            parameters,
+                            &format!("tools/{i}/functionDeclarations/{j}/parameters"),
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(schema) = request["generationConfig"].get("responseSchema") {
+        schema::validate_claude_schema(schema, "generationConfig/responseSchema")?;
+    }
+    Ok(())
+}
+
 fn messages_to_gemini(body: &MessagesRequest) -> Value {
     let model = normalize_model(body.model.as_deref().unwrap_or_default());
     let claude = model.starts_with("claude-");
@@ -464,7 +515,14 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
             generation["responseMimeType"] = json!("application/json");
         } else if let Some(schema) = format.get("json_schema").and_then(|x| x.get("schema")) {
             generation["responseMimeType"] = json!("application/json");
-            generation["responseSchema"] = schema.clone();
+            if claude {
+                let mut schema = schema.clone();
+                schema::claude_parameters(&mut schema);
+                generation["responseSchema"] = schema;
+            } else {
+                // The typed responseSchema rejects JSON Schema metadata and unions.
+                generation["responseJsonSchema"] = schema.clone();
+            }
         }
     }
     if let Some(effort) = body
@@ -994,6 +1052,25 @@ fn internal_endpoint(base: &str, action: &str) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn upstream_error_hides_cloud_code_details_but_retains_usage_detail() {
+        let raw = r#"{"error":{"message":"quota project USER_PROJECT_DENIED: project-123"}}"#;
+        let response = upstream_error(StatusCode::FORBIDDEN, raw);
+        assert_eq!(
+            response
+                .extensions()
+                .get::<llm_access_managed_protocol::anthropic::error::UpstreamErrorDetails>()
+                .map(|details| details.message.as_str()),
+            Some(raw)
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("error body");
+        let body: Value = serde_json::from_slice(&body).expect("JSON error body");
+        assert_eq!(body["error"]["message"], "The upstream provider denied this request.");
+        assert!(!body.to_string().contains("project-123"));
+    }
+
     #[test]
     fn key_effort_maps_to_cloud_code_thinking_contract() {
         for (model, expected) in [
@@ -1249,7 +1326,67 @@ mod tests {
         let request = llm_access_managed_protocol::openai::responses_to_messages(&json!({"input":"make JSON","text":{"format":{"type":"json_schema","name":"record","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}}})).unwrap();
         let upstream = messages_to_gemini(&request);
         assert_eq!(upstream["generationConfig"]["responseMimeType"], "application/json");
-        assert_eq!(upstream["generationConfig"]["responseSchema"]["required"], json!(["ok"]));
+        assert_eq!(upstream["generationConfig"]["responseJsonSchema"]["required"], json!(["ok"]));
+    }
+
+    #[test]
+    fn tool_and_output_schemas_follow_the_selected_model_transport() {
+        let schema = json!({"$schema":"https://json-schema.org/draft/2020-12/schema", "type":"object", "properties":{
+            "kind":{"type":"string","const":"record"},
+            "value":{"type":["string","null"]},
+            "labels":{"type":"object","patternProperties":{".*":{"type":"string"}}}
+        }});
+        for model in ["claude-sonnet-4-6", "gemini-3.8-flash"] {
+            let request = llm_access_managed_protocol::openai::responses_to_messages(&json!({
+                "model":model, "input":"return a record", "tools":[{"type":"function","name":"record","parameters":schema}],
+                "text":{"format":{"type":"json_schema","name":"record","schema":schema}}
+            })).unwrap();
+            let upstream = messages_to_gemini(&request);
+            validate_request_schemas(&upstream).unwrap();
+            let generation = &upstream["generationConfig"];
+            let tool = &upstream["tools"][0]["functionDeclarations"][0];
+            assert_eq!(generation["responseMimeType"], "application/json");
+            if model.starts_with("gemini") {
+                assert_eq!(generation["responseJsonSchema"], schema);
+                assert_eq!(tool["parametersJsonSchema"], schema);
+                assert!(generation.get("responseSchema").is_none());
+            } else {
+                let expected = json!({"type":"object","properties":{
+                    "kind":{"type":"string","enum":["record"]},
+                    "value":{"type":"string","nullable":true},
+                    "labels":{"type":"object","additionalProperties":{"type":"string"}}
+                }});
+                assert_eq!(tool["parameters"], expected);
+                assert_eq!(generation["responseSchema"], expected);
+                assert!(generation.get("responseJsonSchema").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_claude_schema_is_normalized_before_upstream_dispatch() {
+        let schema = json!({"type":"object","patternProperties":{"^x-":{"type":"string"}}});
+        for model in ["claude-sonnet-4-6", "gemini-3.8-flash"] {
+            let body: MessagesRequest = serde_json::from_value(json!({"model":model,
+                "messages":[{"role":"user","content":"test"}],
+                "tools":[{"name":"record","input_schema":schema}]
+            }))
+            .unwrap();
+            let request = messages_to_gemini(&body);
+            validate_request_schemas(&request).unwrap();
+            if model.starts_with("claude") {
+                assert!(
+                    request["tools"][0]["functionDeclarations"][0]["parameters"]
+                        .get("patternProperties")
+                        .is_none()
+                );
+            } else {
+                assert_eq!(
+                    request["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"],
+                    schema
+                );
+            }
+        }
     }
 
     #[test]
