@@ -85,11 +85,11 @@ pub(super) async fn record_failed_response(
     }
 
     let status = response.status();
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
     let upstream_message = parts
         .extensions
-        .get::<UpstreamErrorDetails>()
-        .map(|details| details.message.clone());
+        .remove::<UpstreamErrorDetails>()
+        .map(|details| details.message);
     let bytes = match body.collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(err) => {
@@ -105,13 +105,21 @@ pub(super) async fn record_failed_response(
                     ("bodyReadError".to_string(), json!(err.to_string())),
                 ])),
             );
+            parts.headers.remove(http::header::CONTENT_LENGTH);
             return (Response::from_parts(parts, Body::empty()), None);
         },
     };
 
-    let response_body = response_body_value(&bytes);
+    let response_body = serde_json::from_slice::<Value>(&bytes).ok();
     let message = upstream_message
-        .or_else(|| error_message_from_response(&response_body))
+        .or_else(|| response_body.as_ref().and_then(error_message_from_json))
+        .or_else(|| {
+            std::str::from_utf8(&bytes)
+                .ok()
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
     let fields = serde_json::Map::from_iter([
         ("reqId".to_string(), json!(ctx.req_id)),
@@ -123,8 +131,9 @@ pub(super) async fn record_failed_response(
         ("message".to_string(), json!(message)),
     ]);
     log.info("request_failed", Some(fields));
-    let public_bytes = append_usage_id_to_error_body(&bytes, ctx.usage_id);
+    let public_bytes = append_usage_id_to_error_body(&bytes, response_body.as_ref(), ctx.usage_id);
     let response_body = String::from_utf8_lossy(&public_bytes).into_owned();
+    parts.headers.remove(http::header::CONTENT_LENGTH);
     let mut response = Response::from_parts(parts, Body::from(public_bytes));
     if let Ok(value) = http::HeaderValue::from_str(ctx.usage_id) {
         response.headers_mut().insert("x-llm-usage-id", value);
@@ -139,18 +148,21 @@ pub(super) async fn record_failed_response(
     )
 }
 
-fn append_usage_id_to_error_body(bytes: &[u8], usage_id: &str) -> Vec<u8> {
-    let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else { return bytes.to_vec() };
+fn append_usage_id_to_error_body(bytes: &[u8], parsed: Option<&Value>, usage_id: &str) -> Vec<u8> {
+    let Some(parsed) = parsed else { return bytes.to_vec() };
+    let mut value = parsed.clone();
     let Some(message) = value
         .pointer("/error/message")
         .and_then(Value::as_str)
-        .map(str::to_owned)
+        .map(|message| {
+            message
+                .rsplit_once(" (usage id: ")
+                .filter(|(_, suffix)| suffix.ends_with(')'))
+                .map_or_else(|| message.to_owned(), |(base, _)| base.to_owned())
+        })
     else {
         return bytes.to_vec();
     };
-    if message.contains("usage id:") {
-        return bytes.to_vec();
-    }
     if let Some(slot) = value.pointer_mut("/error/message") {
         *slot = Value::String(format!("{message} (usage id: {usage_id})"));
     }
@@ -233,27 +245,13 @@ pub(super) async fn finish_provider_response(
     response
 }
 
-fn response_body_value(bytes: &[u8]) -> Value {
-    match serde_json::from_slice::<Value>(bytes) {
-        Ok(value) => json!({ "json": value }),
-        Err(_) => json!({ "text": String::from_utf8_lossy(bytes) }),
-    }
-}
-
-fn error_message_from_response(response_body: &Value) -> Option<String> {
+fn error_message_from_json(response_body: &Value) -> Option<String> {
     response_body
-        .get("json")
-        .and_then(|body| body.get("error"))
+        .get("error")
         .and_then(|error| error.get("message"))
         .and_then(Value::as_str)
-        .or_else(|| {
-            response_body
-                .get("text")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-        })
-        .map(std::string::ToString::to_string)
+        .or_else(|| response_body.get("message").and_then(Value::as_str))
+        .map(str::to_owned)
 }
 
 pub struct RequestMonitorGuard {
@@ -356,7 +354,20 @@ mod tests {
             "error": {"type": "api_error", "message": "safe failure"}
         }))
         .unwrap();
-        let output = append_usage_id_to_error_body(&body, "usage-123");
+        let parsed = serde_json::from_slice(&body).unwrap();
+        let output = append_usage_id_to_error_body(&body, Some(&parsed), "usage-123");
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["error"]["message"], "safe failure (usage id: usage-123)");
+    }
+
+    #[test]
+    fn public_error_body_replaces_a_stale_usage_id() {
+        let body = serde_json::to_vec(&json!({
+            "error": {"type": "api_error", "message": "safe failure (usage id: old)"}
+        }))
+        .unwrap();
+        let parsed = serde_json::from_slice(&body).unwrap();
+        let output = append_usage_id_to_error_body(&body, Some(&parsed), "usage-123");
         let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(value["error"]["message"], "safe failure (usage id: usage-123)");
     }

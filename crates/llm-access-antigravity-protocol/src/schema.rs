@@ -120,7 +120,11 @@ pub(super) fn claude_parameters(schema: &mut Value) {
         }
     }
     // Google Schema has no uniqueness constraint for arrays.
-    if object.remove("uniqueItems").is_some() {
+    if object
+        .remove("uniqueItems")
+        .as_ref()
+        .is_some_and(|value| value.as_bool() == Some(true))
+    {
         let description = object.entry("description").or_insert_with(|| json!(""));
         *description = json!(format!(
             "{} [JSON Schema constraint: uniqueItems=true]",
@@ -311,7 +315,7 @@ mod tests {
         let mut schema = json!({"type":"object","properties":{"payload":{
             "type":"object","patternProperties":{"^x-":{"type":"string"}},"uniqueItems":true,
             "const":true
-        }}});
+        },"plain_array":{"type":"array","uniqueItems":false}}});
         claude_parameters(&mut schema);
         validate_claude_schema(&schema, "tools/test").unwrap();
         assert!(
@@ -325,6 +329,16 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("const=true")
+        );
+        assert!(
+            schema["properties"]["plain_array"]
+                .get("uniqueItems")
+                .is_none()
+        );
+        assert!(
+            schema["properties"]["plain_array"]
+                .get("description")
+                .is_none()
         );
     }
 

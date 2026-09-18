@@ -14,26 +14,13 @@ use axum::{
 use base64::Engine;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::BoxStream};
-use llm_access_managed_protocol::{
-    anthropic::{error::json_error_with_upstream_details, schema::MessagesRequest},
-    provider::RequestContext,
-};
+use llm_access_managed_protocol::{anthropic::schema::MessagesRequest, provider::RequestContext};
 use llm_access_support::sse::SseDecoder;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::{AntigravityProvider, Output, extract_output, message_value};
+use super::{AntigravityProvider, Output, extract_output, message_value, upstream_error};
 use crate::usage::UsageTracker;
-
-fn upstream_error(status: StatusCode, message: impl Into<String>) -> Response {
-    let message = message.into();
-    json_error_with_upstream_details(
-        status,
-        "upstream_error",
-        super::public_error_message(status, &message),
-        message,
-    )
-}
 
 pub(super) const FUNCTION_NAME: &str = "__antigravity_web_search";
 pub(super) const REPLAY_PREFIX: &str = "ag_search_v1:";
@@ -349,8 +336,11 @@ async fn read_round(
         let value = value?;
         let root = value.get("response").unwrap_or(&value);
         usage.observe(root);
-        if root.get("error").is_some() {
-            return Err((StatusCode::BAD_GATEWAY, "Cloud Code rejected the stream".into()));
+        if let Some(error) = root.get("error") {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("Cloud Code rejected the stream: {error}"),
+            ));
         }
         let Some(candidate) = root["candidates"].as_array().and_then(|c| c.first()) else {
             continue;
@@ -615,7 +605,11 @@ pub(super) async fn handle(
         json!({"type":"message_start","message":{"id":format!("msg_{}",uuid::Uuid::new_v4().simple()),"type":"message","role":"assistant","model":model,"content":[],"usage":{"input_tokens":0,"output_tokens":0}}}),
     );
     let future = Box::pin(async move {
-        run(&transport, request, first, &settings, &mut usage, Some(sender)).await
+        let result = run(&transport, request, first, &settings, &mut usage, Some(sender)).await;
+        if let Err((status, message)) = &result {
+            usage.failed(*status, message);
+        }
+        result
     });
     let stream = futures_util::stream::unfold(
         (future, receiver, Some(start), false),

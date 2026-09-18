@@ -23,7 +23,7 @@ use llm_access_managed_protocol::{
 };
 use serde_json::{Value, json};
 
-fn upstream_error(status: StatusCode, message: impl Into<String>) -> Response {
+pub(super) fn upstream_error(status: StatusCode, message: impl Into<String>) -> Response {
     let message = message.into();
     json_error_with_upstream_details(
         status,
@@ -40,15 +40,7 @@ fn public_error_message(status: StatusCode, message: &str) -> &'static str {
     {
         return "The request is too large for the selected model.";
     }
-    match status {
-        StatusCode::UNAUTHORIZED => "The upstream provider authentication failed.",
-        StatusCode::FORBIDDEN => "The upstream provider denied this request.",
-        StatusCode::TOO_MANY_REQUESTS => {
-            "The upstream provider is rate limited. Please retry later."
-        },
-        status if status.is_client_error() => "The upstream provider rejected the request.",
-        _ => "The upstream provider returned an error. Please retry later.",
-    }
+    llm_access_managed_protocol::anthropic::error::public_upstream_error_message(status)
 }
 /// Default model advertised and routed by the Antigravity data plane.
 pub const DEFAULT_MODEL: &str = "gemini-3.8-flash-tiered";
@@ -339,11 +331,10 @@ impl Provider for AntigravityProvider {
         };
         let value: Value = match serde_json::from_slice(&bytes) {
             Ok(value) => value,
-            Err(_) => {
-                return json_error(
+            Err(error) => {
+                return upstream_error(
                     StatusCode::BAD_GATEWAY,
-                    "upstream_error",
-                    "Cloud Code returned invalid JSON",
+                    format!("Cloud Code returned invalid JSON: {error}"),
                 );
             },
         };

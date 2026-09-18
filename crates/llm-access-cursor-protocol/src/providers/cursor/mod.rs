@@ -5298,70 +5298,37 @@ fn map_cursor_error_to_response(err: &client::CursorError) -> Response {
         StatusCode::from_u16(classified).unwrap_or(StatusCode::BAD_GATEWAY),
         &raw,
     );
+    let make = |status, kind| json_error_with_upstream_details(status, kind, public, raw.as_str());
     match classified {
-        400 => json_error_with_upstream_details(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            public,
-            raw,
-        ),
-        401 => json_error_with_upstream_details(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            public,
-            raw,
-        ),
+        400 => make(StatusCode::BAD_REQUEST, "invalid_request_error"),
+        401 => make(StatusCode::UNAUTHORIZED, "authentication_error"),
         // permission_denied / OUTDATED_CLIENT are NOT login failures — do not force re-login.
         403 if is_outdated_client_error(detail) => json_error_with_upstream_details(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             "The Cursor client version is not supported by the upstream provider.",
-            raw,
+            raw.as_str(),
         ),
-        403 => {
-            json_error_with_upstream_details(StatusCode::FORBIDDEN, "permission_error", public, raw)
-        },
-        404 => {
-            json_error_with_upstream_details(StatusCode::NOT_FOUND, "not_found_error", public, raw)
-        },
-        409 => json_error_with_upstream_details(
-            StatusCode::CONFLICT,
-            "invalid_request_error",
-            public,
-            raw,
-        ),
+        403 => make(StatusCode::FORBIDDEN, "permission_error"),
+        404 => make(StatusCode::NOT_FOUND, "not_found_error"),
+        409 => make(StatusCode::CONFLICT, "invalid_request_error"),
         429 => {
             let retry_after = err.retry_after.as_deref().unwrap_or("5");
-            let resp = json_error_with_upstream_details(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limit_error",
-                public,
-                raw,
-            );
+            let resp = make(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error");
             let headers = [(http::header::RETRY_AFTER, retry_after)];
             (headers, resp).into_response()
         },
         503 => {
             let retry_after = err.retry_after.as_deref().unwrap_or("1");
-            let resp = json_error_with_upstream_details(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "api_error",
-                public,
-                raw,
-            );
+            let resp = make(StatusCode::SERVICE_UNAVAILABLE, "api_error");
             let headers = [(http::header::RETRY_AFTER, retry_after)];
             (headers, resp).into_response()
         },
         other if (400..500).contains(&other) => {
             let status = StatusCode::from_u16(other).unwrap_or(StatusCode::BAD_REQUEST);
-            json_error_with_upstream_details(
-                status,
-                crate::retry::anthropic_error_kind_for_status(other, &raw),
-                public,
-                raw,
-            )
+            make(status, crate::retry::anthropic_error_kind_for_status(other, &raw))
         },
-        _ => json_error_with_upstream_details(StatusCode::BAD_GATEWAY, "api_error", public, raw),
+        _ => make(StatusCode::BAD_GATEWAY, "api_error"),
     }
 }
 
@@ -5375,36 +5342,34 @@ fn is_outdated_client_error(detail: &str) -> bool {
 
 fn map_cursor_decode_error_to_response(err: &CursorDecodeError) -> Response {
     let msg = err.to_string();
+    let make =
+        |status, kind, public| json_error_with_upstream_details(status, kind, public, msg.as_str());
     match err.status() {
-        Some(401) => json_error_with_upstream_details(
+        Some(401) => make(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             public_upstream_error_message(StatusCode::UNAUTHORIZED, &msg),
-            msg,
         ),
         Some(403) if is_outdated_client_error(&msg) => json_error_with_upstream_details(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             "The Cursor client version is not supported by the upstream provider.",
-            msg,
+            msg.as_str(),
         ),
-        Some(403) => json_error_with_upstream_details(
+        Some(403) => make(
             StatusCode::FORBIDDEN,
             "permission_error",
             public_upstream_error_message(StatusCode::FORBIDDEN, &msg),
-            msg,
         ),
-        Some(429) => json_error_with_upstream_details(
+        Some(429) => make(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_error",
             public_upstream_error_message(StatusCode::TOO_MANY_REQUESTS, &msg),
-            msg,
         ),
-        _ => json_error_with_upstream_details(
+        _ => make(
             StatusCode::BAD_GATEWAY,
             "api_error",
             public_upstream_error_message(StatusCode::BAD_GATEWAY, &msg),
-            msg,
         ),
     }
 }

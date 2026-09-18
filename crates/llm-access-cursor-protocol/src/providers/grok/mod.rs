@@ -916,44 +916,23 @@ fn map_error(error: client::GrokError) -> Response {
         );
     }
     let status = mapped_upstream_status(error.status);
+    let public = super::public_upstream_error_message(status, &error.message);
+    let make = |status, kind| {
+        json_error_with_upstream_details(status, kind, public, error.message.as_str())
+    };
     match status {
-        StatusCode::UNAUTHORIZED => json_error_with_upstream_details(
-            status,
-            "authentication_error",
-            super::public_upstream_error_message(status, &error.message),
-            error.message,
-        ),
+        StatusCode::UNAUTHORIZED => make(status, "authentication_error"),
         StatusCode::TOO_MANY_REQUESTS => {
-            let response = json_error_with_upstream_details(
-                status,
-                "rate_limit_error",
-                super::public_upstream_error_message(status, &error.message),
-                error.message,
-            );
+            let response = make(status, "rate_limit_error");
             if let Some(retry_after) = error.retry_after {
                 ([(http::header::RETRY_AFTER, retry_after)], response).into_response()
             } else {
                 response
             }
         },
-        StatusCode::PAYMENT_REQUIRED | StatusCode::FORBIDDEN => json_error_with_upstream_details(
-            status,
-            "permission_error",
-            super::public_upstream_error_message(status, &error.message),
-            error.message,
-        ),
-        StatusCode::BAD_REQUEST => json_error_with_upstream_details(
-            status,
-            "invalid_request_error",
-            super::public_upstream_error_message(status, &error.message),
-            error.message,
-        ),
-        status if status.is_client_error() => json_error_with_upstream_details(
-            status,
-            "api_error",
-            super::public_upstream_error_message(status, &error.message),
-            error.message,
-        ),
+        StatusCode::PAYMENT_REQUIRED | StatusCode::FORBIDDEN => make(status, "permission_error"),
+        StatusCode::BAD_REQUEST => make(status, "invalid_request_error"),
+        status if status.is_client_error() => make(status, "api_error"),
         _ => json_error_with_upstream_details(
             StatusCode::BAD_GATEWAY,
             "api_error",

@@ -93,8 +93,8 @@ impl<S> State<S> {
     }
     fn consume(&mut self, value: &Value, out: &mut Vec<u8>) -> anyhow::Result<()> {
         let root = value.get("response").unwrap_or(value);
-        if root.get("error").is_some() {
-            anyhow::bail!("Cloud Code rejected the streaming request");
+        if let Some(error) = root.get("error") {
+            anyhow::bail!("Cloud Code rejected the streaming request: {error}");
         }
         self.usage.observe(root);
         let Some(candidate) = root["candidates"].as_array().and_then(|c| c.first()) else {
