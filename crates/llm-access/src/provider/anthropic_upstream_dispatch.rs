@@ -865,6 +865,8 @@ async fn enforce_direct_anthropic_moderation(
                     body: input.body.clone(),
                     response_adapter: ModerationFallbackResponseAdapter::Passthrough,
                     config: ModerationFallbackConfig::from(&runtime_config),
+                    // Retain the moderation audit even if success logging is disabled.
+                    capture_success_details: true,
                     permit: Arc::new(permit),
                     usage_meta,
                     control_store: Arc::clone(&deps.control_store),

@@ -35,7 +35,7 @@ impl Plan {
                 context
                     .clone()
                     .with_model(model, None)
-                    .candidates(ManagedAccountProvider::Antigravity)
+                    .model_candidates(ManagedAccountProvider::Antigravity)
             })
             .collect();
         let mut accounts = Vec::new();
@@ -50,7 +50,6 @@ impl Plan {
             let len = accounts.len();
             accounts.rotate_left(rotation % len);
         }
-        let now = time::OffsetDateTime::now_utc();
         let mut quota_decisions = Vec::new();
         let choices: Vec<Vec<_>> = accounts
             .iter()
@@ -63,20 +62,7 @@ impl Plan {
                             .iter()
                             .find(|candidate| &candidate.account_name == account)?;
                         let quota = context.model_quota(account, model);
-                        let exhausted = quota.as_ref().is_some_and(|quota| {
-                            quota.remaining_fraction == Some(0.0)
-                                && !quota
-                                    .reset_at
-                                    .as_deref()
-                                    .and_then(|reset| {
-                                        time::OffsetDateTime::parse(
-                                            reset,
-                                            &time::format_description::well_known::Rfc3339,
-                                        )
-                                        .ok()
-                                    })
-                                    .is_some_and(|reset| reset <= now)
-                        });
+                        let exhausted = context.allowance_rank(account, model).0 == 0;
                         if exhausted { quota_decisions.push(json!({"account_name":account,"model":model,"reason":"model_allowance_exhausted","quota":quota})); }
                         (!exhausted).then(|| (credential.clone(), model.clone()))
                     })

@@ -187,6 +187,7 @@ async fn dispatch_kiro_review_fallback(input: KiroReviewFallbackInput<'_>) -> Re
         body: body.clone(),
         response_adapter: ModerationFallbackResponseAdapter::Passthrough,
         config: fallback_config,
+        capture_success_details: true,
         permit: Arc::new(permit),
         usage_meta,
         control_store: Arc::clone(&deps.control_store),

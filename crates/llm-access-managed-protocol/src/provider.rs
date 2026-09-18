@@ -328,10 +328,13 @@ impl ManagedRequestContext {
         }
     }
 
-    /// Snapshot request-eligible candidates.
-    pub fn candidates(&self, upstream: ManagedAccountProvider) -> Vec<ManagedCredential> {
-        let mut candidates: Vec<_> = self
-            .pool
+    /// Snapshot model-eligible accounts before applying their allowance.
+    /// The account/model planner also uses this view to report skipped quotas.
+    pub(crate) fn model_candidates(
+        &self,
+        upstream: ManagedAccountProvider,
+    ) -> Vec<ManagedCredential> {
+        self.pool
             .candidates(upstream)
             .into_iter()
             .filter(|candidate| {
@@ -344,7 +347,19 @@ impl ManagedRequestContext {
                 Some(available) => available,
                 None => !self.require_advertised_model,
             })
-            .collect();
+            .collect()
+    }
+
+    /// Known empty accounts are ineligible even when the entire pool is empty.
+    /// The dispatcher can then advance without calling an exhausted upstream.
+    pub fn candidates(&self, upstream: ManagedAccountProvider) -> Vec<ManagedCredential> {
+        let model = self
+            .model_filter
+            .as_ref()
+            .map(|(model, _)| model.as_str())
+            .unwrap_or_default();
+        let mut candidates = self.model_candidates(upstream);
+        candidates.retain(|candidate| self.allowance_rank(&candidate.account_name, model).0 != 0);
         self.order_by_allowance(&mut candidates);
         candidates
     }
@@ -361,8 +376,8 @@ impl ManagedRequestContext {
         });
     }
 
-    /// Known positive allowance precedes unknown; known empty allowance is
-    /// last.
+    /// Known positive allowance precedes unknown; known empty accounts are
+    /// excluded before this ordering is applied.
     pub(crate) fn allowance_rank(&self, account: &str, model: &str) -> (u8, u64) {
         let Some(quota) = self.model_quota(account, model) else { return (1, 0) };
         if quota
@@ -685,9 +700,94 @@ pub fn session_route_rotation(session_id: Option<&str>, fallback: usize) -> usiz
 
 #[cfg(test)]
 mod tests {
-    use llm_access_core::store::ManagedAccountProvider;
+    use std::{collections::HashMap, sync::Arc};
 
-    use super::ManagedCredential;
+    use async_trait::async_trait;
+    use llm_access_core::store::{ManagedAccountModelQuota, ManagedAccountProvider};
+
+    use super::{
+        ManagedAccountPool, ManagedAccountPoolError, ManagedCredential, ManagedRequestContext,
+        ManagedRequestLease, ManagedRequestMetadata, ManagedRouteMetadata,
+    };
+
+    struct QuotaPool {
+        candidates: Vec<ManagedCredential>,
+        quotas: HashMap<String, ManagedAccountModelQuota>,
+    }
+
+    #[async_trait]
+    impl ManagedAccountPool for QuotaPool {
+        fn candidates(&self, _: ManagedAccountProvider) -> Vec<ManagedCredential> {
+            self.candidates.clone()
+        }
+
+        fn model_catalog(&self, _: &str) -> Option<Arc<[String]>> {
+            Some(Arc::from(["grok-4.6".to_string()]))
+        }
+
+        fn model_quota(&self, account: &str, _: &str) -> Option<ManagedAccountModelQuota> {
+            self.quotas.get(account).cloned()
+        }
+
+        fn try_acquire(
+            &self,
+            _: &str,
+        ) -> Result<Arc<dyn ManagedRequestLease>, ManagedAccountPoolError> {
+            Ok(Arc::new(()))
+        }
+
+        async fn refresh(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<ManagedCredential>, ManagedAccountPoolError> {
+            Ok(None)
+        }
+    }
+
+    fn quota_context(candidates: &[&str], quotas: &[(&str, Option<f64>)]) -> ManagedRequestContext {
+        let candidates = candidates
+            .iter()
+            .map(|name| ManagedCredential {
+                upstream: ManagedAccountProvider::Grok,
+                account_name: (*name).to_owned(),
+                access_token: "fixture".to_owned(),
+                selected_team_id: None,
+                refresh_token: None,
+                api_key: None,
+                grok_bot_inference_renewal_credential: None,
+                expires_at_ms: None,
+                issuer: None,
+                client_id: None,
+                proxy: None,
+            })
+            .collect();
+        let quotas = quotas
+            .iter()
+            .map(|(name, remaining_fraction)| {
+                ((*name).to_owned(), ManagedAccountModelQuota {
+                    remaining_fraction: *remaining_fraction,
+                    reset_at: None,
+                })
+            })
+            .collect();
+        ManagedRequestContext::new(
+            ManagedRouteMetadata {
+                key_id: "key".to_owned(),
+                key_name: "key".to_owned(),
+                account_group_id_at_event: None,
+                route_strategy_at_event: "auto".to_owned(),
+                moderation_enabled: false,
+            },
+            ManagedRequestMetadata::default(),
+            Arc::new(QuotaPool {
+                candidates,
+                quotas,
+            }),
+            Arc::new(()),
+        )
+        .with_model("grok-4.6", None)
+    }
 
     #[test]
     fn credential_debug_output_redacts_secret_material() {
@@ -710,5 +810,52 @@ mod tests {
         for secret in ["access-secret", "refresh-secret", "api-secret", "bot-renewal-secret"] {
             assert!(!rendered.contains(secret));
         }
+    }
+
+    #[test]
+    fn empty_allowance_is_skipped_when_a_funded_candidate_exists() {
+        let context =
+            quota_context(&["empty", "funded"], &[("empty", Some(0.0)), ("funded", Some(0.25))]);
+        let candidates = context.candidates(ManagedAccountProvider::Grok);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.account_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["funded"]
+        );
+    }
+
+    #[test]
+    fn unknown_invalid_and_reset_allowances_remain_eligible() {
+        for remaining in [None, Some(f64::NAN), Some(-1.0), Some(1.5)] {
+            let context = quota_context(&["unknown", "empty"], &[
+                ("unknown", remaining),
+                ("empty", Some(0.0)),
+            ]);
+            let candidates = context.candidates(ManagedAccountProvider::Grok);
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].account_name, "unknown");
+        }
+        let mut context = quota_context(&["reset"], &[("reset", Some(0.0))]);
+        let pool = QuotaPool {
+            candidates: context.model_candidates(ManagedAccountProvider::Grok),
+            quotas: HashMap::from([("reset".to_string(), ManagedAccountModelQuota {
+                remaining_fraction: Some(0.0),
+                reset_at: Some("2000-01-01T00:00:00Z".to_string()),
+            })]),
+        };
+        context.pool = Arc::new(pool);
+        assert_eq!(context.candidates(ManagedAccountProvider::Grok).len(), 1);
+    }
+
+    #[test]
+    fn an_all_empty_pool_has_no_dispatchable_candidates() {
+        let context = quota_context(&["empty-a", "empty-b"], &[
+            ("empty-a", Some(0.0)),
+            ("empty-b", Some(0.0)),
+        ]);
+        let candidates = context.candidates(ManagedAccountProvider::Grok);
+        assert!(candidates.is_empty());
     }
 }

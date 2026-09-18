@@ -529,7 +529,7 @@ fn parameter_policy_context_and_ambiguous_errors_are_not_replayable() {
     ] {
         assert!(!retryable(status, message), "{status}: {message}");
     }
-    for status in [401, 429, 500, 502, 503, 504] {
+    for status in [401, 402, 429, 500, 502, 503, 504] {
         assert!(retryable(status, "explicit upstream rejection"));
     }
 }
@@ -1077,7 +1077,15 @@ async fn trusted_fallback_exhausts_every_account_before_switching_transport() {
                     if streaming && i % 2 == 0 {
                         prelude_rejection(responses, false)
                     } else {
-                        json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "quota")
+                        json_error(
+                            if i % 2 == 1 {
+                                StatusCode::PAYMENT_REQUIRED
+                            } else {
+                                StatusCode::TOO_MANY_REQUESTS
+                            },
+                            "rate_limit_error",
+                            "account balance exhausted",
+                        )
                     }
                 })
                 .collect();

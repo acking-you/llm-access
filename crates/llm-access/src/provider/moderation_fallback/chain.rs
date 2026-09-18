@@ -653,6 +653,7 @@ mod tests {
             body: body.clone(),
             response_adapter: ModerationFallbackResponseAdapter::Passthrough,
             config: ModerationFallbackConfig::from(&config),
+            capture_success_details: false,
             permit: Arc::new(permit),
             usage_meta: ProviderUsageMetadata::synthetic_request("POST", endpoint)
                 .with_request_body(&body, 1),
@@ -883,6 +884,20 @@ mod tests {
                     successful
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn payment_required_quota_also_advances_to_the_next_target() {
+        for responses in [false, true] {
+            let (status, _, _, seen, events) =
+                exercise(vec![Reply::Http(402), Reply::Success, Reply::Success], responses, false)
+                    .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[1]["model"], MODELS[1]);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].status_code, 402);
         }
     }
 

@@ -17,7 +17,7 @@ use super::{
     codex_auth::codex_protocol_family_for_endpoint,
     codex_dispatch::codex_status_from_error_json_value,
     errors::extract_error_message_from_json_value,
-    usage_meta::captured_body_json,
+    usage_meta::{captured_body_json, should_capture_request_details},
     util::{clamp_u64_to_i64, clamp_usize_to_i64, now_millis},
     CodexPreflightFailureRecord, CompletedCodexSse, CompletedCodexSseAccumulator,
     CompletedCodexSseError, ProviderUsageMetadata, SsePayload,
@@ -417,14 +417,6 @@ pub async fn record_codex_usage(
     result
 }
 
-fn should_capture_request_details(
-    status: StatusCode,
-    full_request_logging_enabled: bool,
-    is_review: bool,
-) -> bool {
-    is_review || !status.is_success() || full_request_logging_enabled
-}
-
 fn codex_usage_routing_diagnostics(
     existing: Option<&str>,
     usage: &UsageBreakdown,
@@ -499,7 +491,8 @@ mod tests {
     use llm_access_codex::types::UsageBreakdown;
     use serde_json::{json, Number, Value};
 
-    use super::{codex_usage_routing_diagnostics, should_capture_request_details};
+    use super::codex_usage_routing_diagnostics;
+    use crate::provider::usage_meta::should_capture_request_details;
 
     #[test]
     fn codex_usage_diagnostics_preserve_current_usage_extensions() {

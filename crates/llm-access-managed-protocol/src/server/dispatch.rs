@@ -241,7 +241,7 @@ impl Dispatch {
 /// Only explicit pre-output rejections are replayed. Neither a disconnected
 /// stream nor an ambiguous/active operation is proof that execution stopped.
 fn retryable(status: u16, message: &str) -> bool {
-    matches!(status, 401 | 429 | 500 | 502 | 503 | 504) && replay_safe(message)
+    matches!(status, 401 | 402 | 429 | 500 | 502 | 503 | 504) && replay_safe(message)
 }
 
 fn replay_safe(message: &str) -> bool {

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use axum::{
     body::Bytes,
-    http::{HeaderMap, Method},
+    http::{HeaderMap, Method, StatusCode},
 };
 use llm_access_codex::{
     request::{
@@ -21,6 +21,18 @@ use super::{
     ProviderUsageMetadata,
 };
 use crate::geoip::GeoIpResolver;
+
+/// Whether a usage event should retain full request and upstream payloads.
+///
+/// Errors remain inspectable even when heavyweight success logging is disabled;
+/// structured reviews also need the original request for auditability.
+pub(super) fn should_capture_request_details(
+    status: StatusCode,
+    full_request_logging_enabled: bool,
+    is_review: bool,
+) -> bool {
+    is_review || !status.is_success() || full_request_logging_enabled
+}
 
 impl ProviderUsageMetadata {
     pub(super) fn synthetic_request(method: &str, request_url: impl Into<String>) -> Self {

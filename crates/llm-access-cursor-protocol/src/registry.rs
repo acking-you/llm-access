@@ -377,18 +377,38 @@ impl llm_access_managed_protocol::registry::ProviderRegistry for Registry {
 mod tests {
     use super::*;
 
-    struct Pool(Vec<crate::provider::ManagedCredential>);
+    struct Pool {
+        credentials: Vec<crate::provider::ManagedCredential>,
+        quotas: BTreeMap<String, llm_access_core::store::ManagedAccountModelQuota>,
+    }
 
     #[async_trait::async_trait]
     impl crate::provider::ManagedAccountPool for Pool {
-        fn model_catalog(&self, _: &str) -> Option<Arc<[String]>> {
-            None
+        fn model_catalog(&self, account: &str) -> Option<Arc<[String]>> {
+            let upstream = self
+                .credentials
+                .iter()
+                .find(|candidate| candidate.account_name == account)
+                .map(|candidate| candidate.upstream)?;
+            let model = match upstream {
+                ManagedAccountProvider::Cursor => "cursor-grok-4.6-high",
+                ManagedAccountProvider::Grok => "grok-4.6",
+                _ => return None,
+            };
+            Some(Arc::from([model.to_string()]))
+        }
+        fn model_quota(
+            &self,
+            account: &str,
+            _: &str,
+        ) -> Option<llm_access_core::store::ManagedAccountModelQuota> {
+            self.quotas.get(account).cloned()
         }
         fn candidates(
             &self,
             upstream: ManagedAccountProvider,
         ) -> Vec<crate::provider::ManagedCredential> {
-            self.0
+            self.credentials
                 .iter()
                 .filter(|c| c.upstream == upstream)
                 .cloned()
@@ -418,6 +438,13 @@ mod tests {
     }
 
     fn managed(upstreams: &[ManagedAccountProvider]) -> ManagedRequestContext {
+        managed_with_quotas(upstreams, &[])
+    }
+
+    fn managed_with_quotas(
+        upstreams: &[ManagedAccountProvider],
+        remaining: &[f64],
+    ) -> ManagedRequestContext {
         use crate::provider::{ManagedCredential, ManagedRequestMetadata, ManagedRouteMetadata};
         let candidates = upstreams
             .iter()
@@ -445,9 +472,22 @@ mod tests {
                 moderation_enabled: false,
             },
             ManagedRequestMetadata::default(),
-            Arc::new(Pool(candidates)),
+            Arc::new(Pool {
+                credentials: candidates,
+                quotas: remaining
+                    .iter()
+                    .enumerate()
+                    .map(|(i, fraction)| {
+                        (format!("account-{i}"), llm_access_core::store::ManagedAccountModelQuota {
+                            remaining_fraction: Some(*fraction),
+                            reset_at: None,
+                        })
+                    })
+                    .collect(),
+            }),
             Arc::new(()),
         )
+        .with_registry(Arc::new(Registry::new()))
     }
 
     #[test]
@@ -512,6 +552,33 @@ mod tests {
             }
         }
         assert!(registry.provider_for_model("grok:unknown").is_none());
+    }
+
+    #[test]
+    fn exhausted_transport_never_wins_session_affinity_or_failover() {
+        let registry = Registry::new();
+        let upstreams = [ManagedAccountProvider::Cursor, ManagedAccountProvider::Grok];
+        for (remaining, expected) in [([0.8, 0.0], "cursor"), ([0.0, 0.8], "grok")] {
+            let context = managed_with_quotas(&upstreams, &remaining).with_model("grok-4.6", None);
+            for i in 0..64 {
+                assert_eq!(
+                    registry
+                        .provider_for_request("grok-4.6", Some(&context), &format!("session-{i}"))
+                        .unwrap()
+                        .name(),
+                    expected
+                );
+            }
+            assert!(
+                registry
+                    .failover_provider("grok-4.6", expected, &context)
+                    .is_none()
+            );
+        }
+        let context = managed_with_quotas(&upstreams, &[0.0, 0.0]).with_model("grok-4.6", None);
+        for upstream in upstreams {
+            assert!(context.candidates(upstream).is_empty());
+        }
     }
 
     #[test]

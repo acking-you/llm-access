@@ -1838,6 +1838,7 @@ async fn dispatch_codex_review_fallback(input: CodexReviewFallbackInput<'_>) -> 
         body: fallback_body,
         response_adapter,
         config: fallback_config,
+        capture_success_details: true,
         permit: Arc::new(permit),
         usage_meta,
         control_store: Arc::clone(&deps.control_store),

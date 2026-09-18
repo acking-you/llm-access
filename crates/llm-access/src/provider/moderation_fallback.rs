@@ -41,7 +41,7 @@ use super::{
     usage_meta::{
         capture_client_request_body_json, capture_error_bytes, capture_error_message,
         capture_response_body, capture_upstream_request_body_json, captured_body_json,
-        merge_routing_diagnostics_json, send_upstream_request,
+        merge_routing_diagnostics_json, send_upstream_request, should_capture_request_details,
     },
     util::{clamp_u64_to_i64, now_millis},
     LimitPermit, ProviderUsageMetadata,
@@ -74,6 +74,8 @@ pub(super) struct ModerationFallbackInput {
     pub body: Bytes,
     pub response_adapter: ModerationFallbackResponseAdapter,
     pub config: ModerationFallbackConfig,
+    /// Resolved key/review policy for retaining successful fallback payloads.
+    pub capture_success_details: bool,
     pub permit: Arc<LimitPermit>,
     pub usage_meta: ProviderUsageMetadata,
     pub control_store: Arc<dyn ControlStore>,
@@ -441,7 +443,9 @@ async fn dispatch_fallback_attempt(
     };
     input.usage_meta.mark_post_headers_body();
     input.usage_meta.mark_stream_finish();
-    capture_response_body(&mut input.usage_meta, &String::from_utf8_lossy(&downstream_body));
+    if should_capture_request_details(status, input.capture_success_details, false) {
+        capture_response_body(&mut input.usage_meta, &String::from_utf8_lossy(&downstream_body));
+    }
     merge_fallback_usage_diagnostics(
         &mut input.usage_meta,
         fallback_buffered_usage_details(&response_body),
@@ -677,6 +681,7 @@ struct ModerationFallbackStreamGuard {
     original_model: Option<String>,
     target_model: String,
     status: StatusCode,
+    capture_success_details: bool,
     usage: NormalizedFallbackUsage,
     usage_details: Option<Value>,
     usage_meta: ProviderUsageMetadata,
@@ -705,6 +710,7 @@ impl ModerationFallbackStreamGuard {
             original_model: input.original_model,
             target_model,
             status,
+            capture_success_details: input.capture_success_details,
             usage: NormalizedFallbackUsage::missing(),
             usage_details: None,
             usage_meta: input.usage_meta,
@@ -747,7 +753,9 @@ impl ModerationFallbackStreamGuard {
     }
 
     fn finalize_diagnostics(&mut self) {
-        if !self.response_capture.bytes.is_empty() {
+        if should_capture_request_details(self.status, self.capture_success_details, false)
+            && !self.response_capture.bytes.is_empty()
+        {
             capture_response_body(
                 &mut self.usage_meta,
                 &String::from_utf8_lossy(&self.response_capture.bytes),
@@ -768,6 +776,7 @@ impl ModerationFallbackStreamGuard {
             original_model: self.original_model.as_deref(),
             target_model: &self.target_model,
             status: self.status,
+            capture_success_details: self.capture_success_details,
             usage: self.usage,
             meta: &self.usage_meta,
             upstream_body: &self.upstream_body,
@@ -1177,6 +1186,7 @@ struct ModerationFallbackUsageRecord<'a> {
     original_model: Option<&'a str>,
     target_model: &'a str,
     status: StatusCode,
+    capture_success_details: bool,
     usage: NormalizedFallbackUsage,
     meta: &'a ProviderUsageMetadata,
     upstream_body: &'a Bytes,
@@ -1203,6 +1213,7 @@ async fn record_fallback_usage(
         original_model: input.original_model.as_deref(),
         target_model,
         status,
+        capture_success_details: input.capture_success_details,
         usage,
         meta: &input.usage_meta,
         upstream_body,
@@ -1227,7 +1238,7 @@ async fn persist_fallback_usage(
 
 fn build_fallback_usage_event(record: ModerationFallbackUsageRecord<'_>) -> UsageEvent {
     let capture_request_details =
-        should_capture_fallback_request_details(record.key, record.provider_type, record.status);
+        should_capture_request_details(record.status, record.capture_success_details, false);
     let client_request_body_json = capture_request_details
         .then(|| captured_body_json(&record.meta.client_request_body_json))
         .flatten();
@@ -1285,27 +1296,12 @@ fn build_fallback_usage_event(record: ModerationFallbackUsageRecord<'_>) -> Usag
         session_blocked: false,
         response_image_count: None,
         error_body: record.meta.error_body.clone(),
-        response_body: record.meta.response_body.clone(),
+        response_body: capture_request_details
+            .then(|| record.meta.response_body.clone())
+            .flatten(),
         timing: record.meta.to_timing(),
         stream: record.meta.to_stream_details(),
     }
-}
-
-fn should_capture_fallback_request_details(
-    key: &AuthenticatedKey,
-    provider_type: ProviderType,
-    status: StatusCode,
-) -> bool {
-    // Failed fallback requests retain their body for diagnosis. Successful
-    // requests require the source key's provider-specific opt-in.
-    !status.is_success()
-        || match provider_type {
-            ProviderType::Codex => key.codex_full_request_logging_enabled,
-            // Kiro's full-request policy is carried by ProviderKiroRoute, not
-            // AuthenticatedKey. Preserve its existing fallback capture until
-            // that route policy is available at this boundary.
-            ProviderType::Kiro | ProviderType::Cursor | ProviderType::Antigravity => true,
-        }
 }
 
 async fn persist_fallback_usage_event(
@@ -1751,26 +1747,10 @@ mod tests {
     }
 
     #[test]
-    fn fallback_request_details_require_key_opt_in_for_successes() {
-        let key = test_key();
-        assert!(!should_capture_fallback_request_details(
-            &key,
-            ProviderType::Codex,
-            StatusCode::OK,
-        ));
-        assert!(should_capture_fallback_request_details(
-            &key,
-            ProviderType::Codex,
-            StatusCode::BAD_GATEWAY,
-        ));
-
-        let mut key_with_logging = key;
-        key_with_logging.codex_full_request_logging_enabled = true;
-        assert!(should_capture_fallback_request_details(
-            &key_with_logging,
-            ProviderType::Codex,
-            StatusCode::OK,
-        ));
+    fn fallback_request_details_follow_resolved_policy() {
+        assert!(!should_capture_request_details(StatusCode::OK, false, false));
+        assert!(should_capture_request_details(StatusCode::BAD_GATEWAY, false, false,));
+        assert!(should_capture_request_details(StatusCode::OK, true, false));
     }
 
     #[test]
@@ -1844,6 +1824,7 @@ mod tests {
                 provider_type: "cursor".into(),
                 additional_targets: Vec::new(),
             },
+            capture_success_details: false,
             permit: Arc::new(permit),
             usage_meta: ProviderUsageMetadata::synthetic_request("POST", "/v1/messages"),
             control_store: store.clone(),
@@ -1989,6 +1970,7 @@ mod tests {
             body: original_body.clone(),
             response_adapter: ModerationFallbackResponseAdapter::Passthrough,
             config: ModerationFallbackConfig::from(&runtime_config),
+            capture_success_details: true,
             permit: Arc::new(permit),
             usage_meta,
             control_store: store.clone(),
@@ -2161,6 +2143,7 @@ mod tests {
         let mut key = test_key();
         key.provider_type = "codex".to_string();
         key.protocol_family = "openai".to_string();
+        let capture_success_details = key.codex_full_request_logging_enabled;
 
         let response = dispatch_moderation_fallback(ModerationFallbackInput {
             key,
@@ -2175,6 +2158,7 @@ mod tests {
                 tool_name_restore_map: BTreeMap::new(),
             },
             config: ModerationFallbackConfig::from(&runtime_config),
+            capture_success_details,
             permit: Arc::new(permit),
             usage_meta,
             control_store: store.clone(),
@@ -2204,10 +2188,7 @@ mod tests {
         assert_eq!(events[0].input_uncached_tokens, 11);
         assert_eq!(events[0].output_tokens, 6);
         assert!(!events[0].usage_missing);
-        assert!(events[0]
-            .response_body
-            .as_deref()
-            .is_some_and(|body| body.contains("chat.completion.chunk")));
+        assert!(events[0].response_body.is_none());
         let diagnostics: Value = serde_json::from_str(
             events[0]
                 .routing_diagnostics_json

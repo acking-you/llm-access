@@ -237,6 +237,8 @@ pub(super) async fn dispatch(
         },
     };
     let fallback_config = ModerationFallbackConfig::for_key(&config, &key);
+    let capture_success_details =
+        key.codex_full_request_logging_enabled || meta.structured_review_context.is_some();
     dispatch_moderation_fallback(ModerationFallbackInput {
         key,
         provider_type: ProviderType::Codex,
@@ -248,6 +250,7 @@ pub(super) async fn dispatch(
         body: fallback_body,
         response_adapter: adapter,
         config: fallback_config,
+        capture_success_details,
         permit: Arc::new(permit),
         usage_meta: meta,
         control_store: deps.control_store,
