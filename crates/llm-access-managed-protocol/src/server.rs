@@ -124,6 +124,11 @@ async fn dispatch_request(
         .extensions()
         .get::<crate::provider::ManagedRequestContext>()
         .cloned();
+    let usage_id = managed_context
+        .as_ref()
+        .and_then(|context| context.request_metadata.usage_event_id.as_deref())
+        .unwrap_or(&req_id)
+        .to_owned();
     let path = uri.path().to_string();
     let query = redacted_query(&uri);
     let endpoint = if count_tokens { EndpointKind::CountTokens } else { EndpointKind::Messages };
@@ -170,6 +175,7 @@ async fn dispatch_request(
                 state.monitor.as_ref(),
                 FailedResponseLogContext {
                     req_id: &req_id,
+                    usage_id: &usage_id,
                     provider: None,
                     model: None,
                     count_tokens,
@@ -201,6 +207,7 @@ async fn dispatch_request(
                 state.monitor.as_ref(),
                 FailedResponseLogContext {
                     req_id: &req_id,
+                    usage_id: &usage_id,
                     provider: None,
                     model: None,
                     count_tokens,
@@ -271,6 +278,7 @@ async fn dispatch_request(
                 state.monitor.as_ref(),
                 FailedResponseLogContext {
                     req_id: &req_id,
+                    usage_id: &usage_id,
                     provider: None,
                     model: error.model.as_deref(),
                     count_tokens,
@@ -326,6 +334,7 @@ async fn dispatch_request(
         &log,
         FailedResponseLogContext {
             req_id: &req_id,
+            usage_id: &usage_id,
             provider: Some(provider.name()),
             model: Some(&normalized_model),
             count_tokens,

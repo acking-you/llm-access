@@ -63,6 +63,7 @@ pub(super) fn log_request_completed(log: &Logger, ctx: RequestLogContext<'_>) {
 
 pub(super) struct FailedResponseLogContext<'a> {
     pub(super) req_id: &'a str,
+    pub(super) usage_id: &'a str,
     pub(super) provider: Option<&'a str>,
     pub(super) model: Option<&'a str>,
     pub(super) count_tokens: bool,
@@ -122,15 +123,38 @@ pub(super) async fn record_failed_response(
         ("message".to_string(), json!(message)),
     ]);
     log.info("request_failed", Some(fields));
-    let response_body = String::from_utf8_lossy(&bytes).into_owned();
+    let public_bytes = append_usage_id_to_error_body(&bytes, ctx.usage_id);
+    let response_body = String::from_utf8_lossy(&public_bytes).into_owned();
+    let mut response = Response::from_parts(parts, Body::from(public_bytes));
+    if let Ok(value) = http::HeaderValue::from_str(ctx.usage_id) {
+        response.headers_mut().insert("x-llm-usage-id", value);
+    }
 
     (
-        Response::from_parts(parts, Body::from(bytes)),
+        response,
         Some(FailedResponseDetails {
             message,
             response_body,
         }),
     )
+}
+
+fn append_usage_id_to_error_body(bytes: &[u8], usage_id: &str) -> Vec<u8> {
+    let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else { return bytes.to_vec() };
+    let Some(message) = value
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return bytes.to_vec();
+    };
+    if message.contains("usage id:") {
+        return bytes.to_vec();
+    }
+    if let Some(slot) = value.pointer_mut("/error/message") {
+        *slot = Value::String(format!("{message} (usage id: {usage_id})"));
+    }
+    serde_json::to_vec(&value).unwrap_or_else(|_| bytes.to_vec())
 }
 
 pub(super) async fn finish_failed_request(
@@ -189,6 +213,10 @@ pub(super) async fn finish_provider_response(
         started_at: ctx.started_at,
     });
     if status.is_success() {
+        let mut response = response;
+        if let Ok(value) = http::HeaderValue::from_str(ctx.usage_id) {
+            response.headers_mut().insert("x-llm-usage-id", value);
+        }
         return monitor_response_body(response, guard);
     }
 
@@ -314,4 +342,22 @@ pub(super) fn provider_selected(
         return;
     };
     monitor.provider_selected(req_id, provider, model, effort);
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::append_usage_id_to_error_body;
+
+    #[test]
+    fn public_error_body_includes_usage_id_without_replacing_message() {
+        let body = serde_json::to_vec(&json!({
+            "error": {"type": "api_error", "message": "safe failure"}
+        }))
+        .unwrap();
+        let output = append_usage_id_to_error_body(&body, "usage-123");
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["error"]["message"], "safe failure (usage id: usage-123)");
+    }
 }

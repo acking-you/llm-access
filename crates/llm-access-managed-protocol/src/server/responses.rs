@@ -90,6 +90,11 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
                 effort,
             )
     });
+    let usage_id = managed_context
+        .as_ref()
+        .and_then(|context| context.request_metadata.usage_event_id.as_deref())
+        .unwrap_or(&req_id)
+        .to_owned();
     if resolved_session.fallback {
         log.info(
             "session_id_fallback",
@@ -234,6 +239,7 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         &log,
         FailedResponseLogContext {
             req_id: &req_id,
+            usage_id: &usage_id,
             provider: Some(provider.name()),
             model: Some(&normalized_model),
             count_tokens: false,
@@ -460,8 +466,16 @@ async fn rewrite_classified_error_response(response: Response) -> Response {
         return response;
     }
     let kind = crate::error_policy::anthropic_error_kind(classified);
-    let shown =
-        if message.is_empty() { String::from_utf8_lossy(&bytes).into_owned() } else { message };
+    let shown = if upstream_message.is_some() {
+        crate::anthropic::error::public_upstream_error_message(
+            StatusCode::from_u16(classified).unwrap_or(status),
+        )
+        .to_owned()
+    } else if message.is_empty() {
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        message
+    };
     let mut response = json_error(StatusCode::from_u16(classified).unwrap_or(status), kind, shown);
     if let Some(message) = upstream_message {
         response
@@ -511,4 +525,49 @@ fn error_message_from_json_bytes(bytes: &[u8]) -> Option<String> {
         }
     }
     if parts.is_empty() { None } else { Some(parts.join(" ").chars().take(32_768).collect()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::to_bytes, http::StatusCode};
+    use serde_json::Value;
+
+    use super::*;
+
+    fn classify_as_rate_limit(status: u16, _message: &str) -> u16 {
+        if status == 502 { 429 } else { status }
+    }
+
+    #[tokio::test]
+    async fn reclassified_upstream_response_keeps_raw_usage_detail_private() {
+        let mut response = crate::anthropic::error::json_error_with_upstream_details(
+            StatusCode::BAD_GATEWAY,
+            "api_error",
+            "public placeholder",
+            "quota project USER_PROJECT_DENIED: project-123",
+        );
+        response
+            .extensions_mut()
+            .insert(crate::error_policy::ErrorPolicy(classify_as_rate_limit));
+
+        let response =
+            wrap_anthropic_as_responses_with_functions(response, "grok-4.6", Default::default())
+                .await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            response
+                .extensions()
+                .get::<crate::anthropic::error::UpstreamErrorDetails>()
+                .is_some_and(|details| details.message.contains("project-123"))
+        );
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let body: Value = serde_json::from_slice(&body).expect("JSON response");
+        assert_eq!(
+            body["error"]["message"],
+            "The upstream provider is rate limited. Please retry later."
+        );
+        assert!(!body.to_string().contains("project-123"));
+    }
 }

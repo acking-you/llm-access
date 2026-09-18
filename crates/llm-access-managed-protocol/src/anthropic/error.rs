@@ -56,3 +56,21 @@ pub fn json_error_with_upstream_details(
     });
     response
 }
+
+/// Stable message used when a managed error response must be reclassified
+/// after the provider boundary. The original text remains in the response
+/// extension for Usage/monitoring and is never written into the public body.
+pub fn public_upstream_error_message(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::PAYLOAD_TOO_LARGE => "The request is too large for the selected model.",
+        StatusCode::UNAUTHORIZED => "The upstream provider authentication failed.",
+        StatusCode::FORBIDDEN => "The upstream provider denied this request.",
+        StatusCode::NOT_FOUND => "The requested upstream resource was not found.",
+        StatusCode::CONFLICT => "The request conflicts with an active upstream operation.",
+        StatusCode::TOO_MANY_REQUESTS => {
+            "The upstream provider is rate limited. Please retry later."
+        },
+        status if status.is_client_error() => "The upstream provider rejected the request.",
+        _ => "The upstream provider returned an error. Please retry later.",
+    }
+}
