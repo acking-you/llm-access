@@ -701,9 +701,9 @@ pub(crate) struct ReviewQueueActionRequest {
 pub(crate) struct CreateLlmGatewayKeyRequest {
     #[serde(default)]
     codex_fallback: core_store::CodexFallbackConfig,
-    /// Cursor cache estimate in basis points; only fills missing upstream cache
-    /// usage.
-    #[serde(default)]
+    /// Managed-provider cache estimate in basis points; only fills missing
+    /// upstream cache usage.
+    #[serde(default = "core_store::default_managed_cache_hit_rate_bps")]
     cursor_cache_hit_rate_bps: u16,
     /// Reasoning effort enforced by this key.
     #[serde(default)]

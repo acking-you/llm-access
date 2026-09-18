@@ -579,7 +579,12 @@ pub(super) async fn handle(
         stream: body.stream,
     };
     drop(body);
-    let mut usage = UsageTracker::new(ctx.monitor.clone(), ctx.req_id.clone());
+    let cache_hit_rate_bps = ctx
+        .managed_context
+        .as_ref()
+        .map(|context| context.request_metadata.cursor_cache_hit_rate_bps);
+    let mut usage = UsageTracker::new(ctx.monitor.clone(), ctx.req_id.clone())
+        .with_cache_hit_rate_bps(cache_hit_rate_bps);
     let transport = Live {
         model: model.clone(),
         ctx,

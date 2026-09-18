@@ -531,6 +531,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_fast_mode",
         sql: include_str!("../migrations/postgres/0101_codex_fast_mode.sql"),
     },
+    SqlMigration {
+        version: 102,
+        name: "managed_cache_default",
+        sql: include_str!("../migrations/postgres/0102_managed_cache_default.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

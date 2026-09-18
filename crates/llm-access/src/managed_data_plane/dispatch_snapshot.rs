@@ -522,7 +522,7 @@ mod tests {
             billable_tokens_used: 100_i64.saturating_sub(remaining),
             moderation_fallback_enabled: false,
             codex_fallback: Default::default(),
-            cursor_cache_hit_rate_bps: 0,
+            cursor_cache_hit_rate_bps: llm_access_core::store::DEFAULT_MANAGED_CACHE_HIT_RATE_BPS,
             reasoning_effort: Default::default(),
             codex_responses_lite_enabled: false,
             codex_full_request_logging_enabled: false,

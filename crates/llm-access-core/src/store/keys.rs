@@ -90,9 +90,9 @@ pub struct AdminKey {
     /// Per-key managed-provider chain, independent of Codex accounts.
     #[serde(default)]
     pub codex_fallback: crate::store::CodexFallbackConfig,
-    /// Cursor cache estimate in basis points; only fills missing upstream cache
-    /// usage.
-    #[serde(default)]
+    /// Managed-provider cache estimate in basis points; only fills missing
+    /// upstream cache usage.
+    #[serde(default = "super::default_managed_cache_hit_rate_bps")]
     pub cursor_cache_hit_rate_bps: u16,
     /// Reasoning effort enforced by this key.
     #[serde(default)]

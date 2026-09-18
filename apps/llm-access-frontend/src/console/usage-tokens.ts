@@ -30,7 +30,7 @@ export function cursorUsageTokens(row: ObjectValue) {
     const estimated = ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"].some(key => estimation[key] === true);
     return { read, write, input, output, uncached, estimatedInput: estimation.input_tokens ? input : null, estimatedOutput: estimation.output_tokens ? output : null,
       complete: uncached !== null && output !== null,
-      source: estimated ? `含估算 · Cursor 缓存比例 ${estimation.cache_hit_rate_bps / 100}%` : "上游报告" };
+      source: estimated ? `含估算 · 缓存比例 ${estimation.cache_hit_rate_bps / 100}%` : "上游报告" };
   }
   const observation = object(diagnostics.cursor_usage);
   const hasObservation = Object.keys(observation).length > 0;
@@ -56,6 +56,6 @@ export function cursorUsageTokens(row: ObjectValue) {
     estimatedInput: hasObservation && counter(observation.input_tokens) === null ? counter(observation.estimated_input_tokens) : null,
     estimatedOutput: hasObservation && counter(observation.output_tokens) === null ? counter(observation.estimated_output_tokens) : null,
     complete: hasObservation ? complete : row.usage_missing !== true,
-    source: !hasObservation ? "未记录来源" : hasEstimate ? `含估算 · Cursor 缓存比例 ${Number(estimation.cache_hit_rate_bps ?? 0) / 100}%` : complete ? "上游报告" : partial ? "上游部分报告" : "估算 · 上游未报告",
+    source: !hasObservation ? "未记录来源" : hasEstimate ? `含估算 · 缓存比例 ${Number(estimation.cache_hit_rate_bps ?? 0) / 100}%` : complete ? "上游报告" : partial ? "上游部分报告" : "估算 · 上游未报告",
   };
 }

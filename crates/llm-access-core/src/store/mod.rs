@@ -186,6 +186,16 @@ pub use usage::{
 
 /// Default public Kiro model used after a model-level upstream policy refusal.
 pub const DEFAULT_KIRO_POLICY_FALLBACK_MODEL: &str = "claude-opus-4-6";
+/// Default cache-hit ratio used when managed providers omit cache counters.
+///
+/// The estimate is only applied to missing upstream fields. A provider value
+/// that is explicitly reported as zero remains zero.
+pub const DEFAULT_MANAGED_CACHE_HIT_RATE_BPS: u16 = 8_000;
+
+/// Return the default managed-provider cache-hit ratio for serde defaults.
+pub const fn default_managed_cache_hit_rate_bps() -> u16 {
+    DEFAULT_MANAGED_CACHE_HIT_RATE_BPS
+}
 /// Default local Cursor-compatible service origin for moderation fallback.
 pub const DEFAULT_MODERATION_FALLBACK_BASE_URL: &str = "http://127.0.0.1:19090";
 /// Default fallback model exposed by the local Cursor/Grok service.

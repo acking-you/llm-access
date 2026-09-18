@@ -154,7 +154,7 @@ fn decode_key_bundle(row: &PgRow) -> anyhow::Result<KeyBundle> {
             cursor_cache_hit_rate_bps: row
                 .try_get_optional_string("cursor_cache_hit_rate_bps")?
                 .as_deref()
-                .unwrap_or("0")
+                .unwrap_or("8000")
                 .parse()
                 .context("decode Cursor cache rate")?,
             codex_fallback: serde_json::from_str(

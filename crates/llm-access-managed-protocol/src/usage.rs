@@ -16,8 +16,8 @@ pub struct UsageProvenance {
     pub reasoning_tokens: Option<u64>,
     pub estimated_input_tokens: u64,
     pub estimated_output_tokens: u64,
-    /// Opt-in Cursor accounting policy. Raw upstream fields stay unchanged.
-    /// None is used by other transports, including Grok and Antigravity.
+    /// Opt-in managed-provider accounting policy. Raw upstream fields stay
+    /// unchanged; the estimate only fills fields omitted by the provider.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor_cache_hit_rate_bps: Option<u16>,
 }
@@ -44,7 +44,7 @@ impl UsageProvenance {
         usage
     }
 
-    /// Wire and journal provenance for any counters filled by Cursor policy.
+    /// Wire and journal provenance for any counters filled by managed policy.
     pub fn estimation(&self) -> Value {
         let Some(rate) = self.cursor_cache_hit_rate_bps else { return Value::Null };
         json!({
@@ -82,8 +82,9 @@ impl UsageProvenance {
         )
     }
 
-    /// Messages counts use uncached input. Cursor policy fills missing fields;
-    /// other transports retain nullable cache counters and raw provenance.
+    /// Messages counts use uncached input. Managed policy fills missing fields;
+    /// transports without the policy retain nullable cache counters and raw
+    /// provenance.
     pub fn messages_counts(&self) -> (u64, u64, Option<u64>, Option<u64>) {
         if self.cursor_cache_hit_rate_bps.is_some() {
             return self.accounting().messages_counts();

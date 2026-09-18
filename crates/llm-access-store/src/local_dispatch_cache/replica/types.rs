@@ -9,7 +9,7 @@ use llm_access_core::{
         default_kiro_pool_strategy, AdminKiroBalanceView, AdminKiroCacheView,
         AnthropicCacheHitRateLimit, AuthenticatedKey, CodexRateLimitStatus, ProviderProxyConfig,
         DEFAULT_KIRO_CHANNEL_RPM_LIMIT, DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS,
-        DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS,
+        DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS, DEFAULT_MANAGED_CACHE_HIT_RATE_BPS,
     },
 };
 
@@ -295,7 +295,7 @@ impl Default for KeyRoutePolicy {
             moderation_enabled: true,
             moderation_fallback_enabled: false,
             codex_fallback: Default::default(),
-            cursor_cache_hit_rate_bps: 0,
+            cursor_cache_hit_rate_bps: DEFAULT_MANAGED_CACHE_HIT_RATE_BPS,
             reasoning_effort: Default::default(),
             request_validation_enabled: true,
             cache_estimation_enabled: true,

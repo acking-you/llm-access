@@ -320,7 +320,12 @@ impl Provider for AntigravityProvider {
             Ok(r) => r,
             Err((s, m)) => return upstream_error(s, m),
         };
-        let mut usage = crate::usage::UsageTracker::new(ctx.monitor.clone(), ctx.req_id.clone());
+        let cache_hit_rate_bps = ctx
+            .managed_context
+            .as_ref()
+            .map(|context| context.request_metadata.cursor_cache_hit_rate_bps);
+        let mut usage = crate::usage::UsageTracker::new(ctx.monitor.clone(), ctx.req_id.clone())
+            .with_cache_hit_rate_bps(cache_hit_rate_bps);
         if stream {
             return stream_response(upstream, &model, usage);
         }

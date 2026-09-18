@@ -13,6 +13,7 @@ pub(crate) struct UsageTracker {
     candidates: Option<u64>,
     current: UsageProvenance,
     completed: Option<UsageProvenance>,
+    cache_hit_rate_bps: Option<u16>,
     call_metadata: Value,
     completed_metadata: Vec<Value>,
 }
@@ -26,9 +27,16 @@ impl UsageTracker {
             candidates: None,
             current: UsageProvenance::default(),
             completed: None,
+            cache_hit_rate_bps: None,
             call_metadata: Value::Null,
             completed_metadata: Vec::new(),
         }
+    }
+
+    pub fn with_cache_hit_rate_bps(mut self, rate: Option<u16>) -> Self {
+        self.cache_hit_rate_bps = rate;
+        self.current.cursor_cache_hit_rate_bps = rate;
+        self
     }
 
     pub fn observe(&mut self, response: &Value) {
@@ -44,7 +52,9 @@ impl UsageTracker {
             .or(self.candidates);
         // Google defines promptTokenCount as inclusive of cached input and
         // totalTokenCount as prompt + candidates + thoughts. Cache creation
-        // is a separate API; omitted cache/thought counters represent zero.
+        // is a separate API. Preserve an omitted cache counter as unknown so
+        // the managed per-key estimate can fill it without relabeling an
+        // explicitly reported zero.
         let reasoning = metadata["thoughtsTokenCount"]
             .as_u64()
             .or(usage.reasoning_tokens)
@@ -52,13 +62,19 @@ impl UsageTracker {
         let cached = metadata["cachedContentTokenCount"]
             .as_u64()
             .or(usage.cache_read_tokens)
-            .unwrap_or(0);
+            // Standalone protocol tests and non-managed callers retain the
+            // historical zero breakdown; managed requests keep the field
+            // unknown so their per-key policy can estimate it.
+            .or_else(|| (self.cache_hit_rate_bps.is_none()).then_some(0));
+        let cache_write = usage
+            .cache_write_tokens
+            .or_else(|| (self.cache_hit_rate_bps.is_none()).then_some(0));
         usage.record(
             metadata["promptTokenCount"].as_u64(),
             self.candidates
                 .and_then(|count| count.checked_add(reasoning)),
-            Some(cached),
-            Some(0),
+            cached,
+            cache_write,
             Some(reasoning),
         );
         self.current = usage;
@@ -92,6 +108,7 @@ impl UsageTracker {
             cache_read_tokens: add(previous.cache_read_tokens, self.current.cache_read_tokens),
             cache_write_tokens: add(previous.cache_write_tokens, self.current.cache_write_tokens),
             reasoning_tokens: add(previous.reasoning_tokens, self.current.reasoning_tokens),
+            cursor_cache_hit_rate_bps: self.cache_hit_rate_bps,
             ..Default::default()
         }
     }
@@ -106,7 +123,10 @@ impl UsageTracker {
         self.completed = Some(total);
         self.completed_metadata
             .push(std::mem::take(&mut self.call_metadata));
-        self.current = UsageProvenance::default();
+        self.current = UsageProvenance {
+            cursor_cache_hit_rate_bps: self.cache_hit_rate_bps,
+            ..Default::default()
+        };
         self.candidates = None;
     }
 
@@ -168,6 +188,38 @@ mod tests {
         assert_eq!(usage.responses_usage()["total_tokens"], 120);
         assert_eq!(usage.responses_usage()["output_tokens_details"]["reasoning_tokens"], 12);
         assert_eq!(event.provider_usage_details, Some(json!({"promptTokenCount":100})));
+    }
+
+    #[test]
+    fn missing_cache_uses_key_rate_but_reported_zero_stays_zero() {
+        let mut estimated =
+            UsageTracker::new(None, "estimated".into()).with_cache_hit_rate_bps(Some(8_000));
+        estimated.observe(&json!({
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 8,
+                "thoughtsTokenCount": 12
+            }
+        }));
+        assert_eq!(estimated.snapshot().messages_counts(), (20, 20, Some(80), Some(0)));
+        assert_eq!(estimated.snapshot().responses_usage()["total_tokens"], 120);
+        assert_eq!(estimated.snapshot().responses_usage()["estimation"]["cache_read_tokens"], true);
+
+        let mut reported_zero =
+            UsageTracker::new(None, "reported-zero".into()).with_cache_hit_rate_bps(Some(8_000));
+        reported_zero.observe(&json!({
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "cachedContentTokenCount": 0,
+                "candidatesTokenCount": 8,
+                "thoughtsTokenCount": 12
+            }
+        }));
+        assert_eq!(reported_zero.snapshot().messages_counts(), (100, 20, Some(0), Some(0)));
+        assert_eq!(
+            reported_zero.snapshot().responses_usage()["estimation"]["cache_read_tokens"],
+            false
+        );
     }
 
     #[test]

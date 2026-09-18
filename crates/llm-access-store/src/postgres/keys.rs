@@ -39,7 +39,7 @@ impl PostgresControlRepository {
                     COALESCE(r.codex_account_rpm_exempt, FALSE),
                     r.codex_fallback::text,
                     r.request_max_concurrency, r.request_min_start_interval_ms,
-                    COALESCE(r.cursor_cache_hit_rate_bps, 0),
+                    COALESCE(r.cursor_cache_hit_rate_bps, 8000),
                     COALESCE(r.reasoning_effort, 'medium')
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id

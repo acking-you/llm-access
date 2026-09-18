@@ -144,8 +144,8 @@ pub struct ManagedRequestMetadata {
     /// Ordered alternative models authorized by the source key for this
     /// Antigravity channel. Public headers cannot supply this policy.
     pub account_model_fallbacks: Vec<String>,
-    /// Cursor cache estimate, in basis points, captured from authenticated key
-    /// policy.
+    /// Managed-provider cache estimate, in basis points, captured from the
+    /// authenticated key policy and shared by Cursor and Antigravity.
     pub cursor_cache_hit_rate_bps: u16,
     /// Predetermined durable event id for an authenticated internal request.
     pub usage_event_id: Option<String>,

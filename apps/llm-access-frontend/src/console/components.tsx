@@ -1003,7 +1003,7 @@ function TypedValueFields(props: { value: JsonValue; initialValue?: JsonValue; r
       return <StructuredJsonField key={path.join(".")} label="完整 auth.json" value={value} onChange={set} />;
     }
     if (key === "reasoning_effort") return <label className="console-form-field" key={path.join(".")}><span>思考等级</span><select value={typeof value === "string" ? value : "medium"} onChange={event => set(event.target.value)}>{["low", "medium", "high", "xhigh", "max"].map(effort => <option key={effort} value={effort}>{effort === "medium" ? "medium（默认）" : effort}</option>)}</select><small>始终按 Key 配置执行，覆盖客户端思考等级。</small></label>;
-    if (key === "cursor_cache_hit_rate_bps") return <label className="console-form-field" key={path.join(".")}><span>Cursor 缓存估算比例（%）</span><input type="number" min="0" max="100" step="0.01" value={typeof value === "number" ? value / 100 : 0} onChange={event => set(Math.round(Number(event.target.value) * 100))} /><small>0–100%，默认 0%。仅补充 Cursor 未报告的缓存计数；Grok 保留上游真实 Usage。</small></label>;
+    if (key === "cursor_cache_hit_rate_bps") return <label className="console-form-field" key={path.join(".")}><span>托管账号缓存估算比例（%）</span><input type="number" min="0" max="100" step="0.01" value={typeof value === "number" ? value / 100 : 80} onChange={event => set(Math.round(Number(event.target.value) * 100))} /><small>0–100%，默认 80%。仅补充 Cursor / Antigravity 未报告的缓存计数；上游明确返回的数值（包括 0）优先。</small></label>;
     if (key === "codex_fallback" && isObject(value)) return <CodexFallbackEditor key={path.join(".")} value={value} onChange={set} />;
     if (isObject(value) && (key.includes("_map") || key.includes("preferences"))) {
       return <VisualMapField key={path.join(".")} label={fieldLabel(key)} value={value} onChange={set} />;
