@@ -1260,7 +1260,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn global_admission_rejects_before_authentication_and_body_polling() {
+    async fn inference_rejections_do_not_poll_unauthorized_or_rate_limited_bodies() {
         let runtime = crate::runtime::LlmAccessRuntime::new(Arc::new(EmptyStore));
         let limiter = crate::global_request_limiter::GlobalRequestLimiter::local(
             runtime.admin_config_store(),
@@ -1287,10 +1287,12 @@ mod tests {
                 )
                 .await
                 .expect("response");
-            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
-            let body = to_bytes(response.into_body(), 4096).await.expect("body");
-            let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
-            assert_eq!(body["error"]["code"], "global_request_rpm_exceeded");
+            if path == "/v1/images/generations" {
+                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+            } else {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+            }
+            to_bytes(response.into_body(), 4096).await.expect("body");
         }
         for path in ["/healthz", "/admin/llm-gateway/moderation/keywords?limit=1"] {
             let response = app

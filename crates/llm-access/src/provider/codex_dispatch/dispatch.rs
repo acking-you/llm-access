@@ -86,6 +86,10 @@ pub async fn dispatch_codex_proxy(
     request: Request<Body>,
     deps: ProviderDispatchDeps,
 ) -> Response {
+    let automatic_fallback = request
+        .extensions()
+        .get::<super::automatic::AutomaticRequest>()
+        .is_some();
     if key.codex_fallback.enabled {
         return super::fallback::dispatch(key, request, deps).await;
     }
@@ -113,6 +117,7 @@ pub async fn dispatch_codex_proxy(
         codex_turn_state,
         request_activity,
         moderation_gate,
+        global_request_limiter,
         ..
     } = deps;
     let mut usage_meta = ProviderUsageMetadata::from_request_parts(
@@ -127,6 +132,15 @@ pub async fn dispatch_codex_proxy(
     if let Some(context) = structured_review_context.as_ref() {
         usage_meta.routing_diagnostics_json =
             Some(structured_review_routing_diagnostics(context).to_string());
+    }
+    if let Some(automatic) = request
+        .extensions()
+        .get::<super::automatic::AutomaticRequest>()
+    {
+        merge_routing_diagnostics_json(
+            &mut usage_meta,
+            &json!({"codex_request_chain":automatic.chain}).to_string(),
+        );
     }
     // Candidate load only. Permit wait is `select_codex_route_with_account_permit`.
     let mut routes = match route_store.resolve_codex_route_report(&key).await {
@@ -434,6 +448,64 @@ pub async fn dispatch_codex_proxy(
             parent_thread_id,
         },
     );
+    if automatic_fallback {
+        if let Some(response) = super::super::codex_admission::reject_unavailable(
+            super::super::codex_admission::AdmissionRequest {
+                limiter: &request_limiter,
+                rpm: &rpm_limiter,
+                rpm_exempt: key.codex_account_rpm_exempt,
+                cooldowns: &codex_account_cooldowns,
+                routes: &routes,
+                failed: &HashSet::new(),
+                preferred: None,
+                session_counts: None,
+                selection: CodexRouteSelectionContext {
+                    endpoint: &gateway_path,
+                    limit_ids_by_account: &limit_ids_by_account,
+                    requested_model: prepared.model.as_deref(),
+                },
+            },
+            &mut usage_meta,
+        ) {
+            record_codex_terminal_failure_usage(
+                control_store.as_ref(),
+                &key,
+                &prepared,
+                &gateway_path,
+                &body,
+                response.status(),
+                &mut usage_meta,
+            )
+            .await;
+            return response;
+        }
+    }
+    // Resolve availability first: an empty/unhealthy Codex pool must not
+    // consume the primary admission budget or trigger content review.
+    if prepared.method == Method::POST {
+        if let Err(rejection) = global_request_limiter.admit().await {
+            let event = rejection.websocket_event();
+            let response = rejection.into_response();
+            capture_error_message(
+                &mut usage_meta,
+                event["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Codex admission failed"),
+            );
+            usage_meta.capture_error_class("global_request_limit");
+            record_codex_terminal_failure_usage(
+                control_store.as_ref(),
+                &key,
+                &prepared,
+                &gateway_path,
+                &body,
+                response.status(),
+                &mut usage_meta,
+            )
+            .await;
+            return response;
+        }
+    }
     let mut content_review_diagnostics = None;
     // Nested policy-review calls carry a typed extension. They must bypass the
     // source key's moderation route or the recalled keyword in the review
@@ -450,6 +522,7 @@ pub async fn dispatch_codex_proxy(
         ) {
             if moderation_gate.review_confirmed(&review_id)
                 && key.moderation_fallback_enabled
+                && !automatic_fallback
                 && !moderation_fallback_hop
             {
                 return dispatch_codex_review_fallback(CodexReviewFallbackInput {
@@ -559,6 +632,7 @@ pub async fn dispatch_codex_proxy(
                     tracing::info!(review_id, diagnostics = %diagnostics, "Codex content review blocked request");
                 }
                 if key.moderation_fallback_enabled
+                    && !automatic_fallback
                     && source.allows_fallback()
                     && !moderation_fallback_hop
                 {
@@ -731,7 +805,8 @@ pub async fn dispatch_codex_proxy(
             input.class = super::super::codex_capacity::SessionClass::InternalReview;
         }
     }
-    let account_attempt_limit = runtime_config.account_attempt_limit;
+    let account_attempt_limit =
+        if automatic_fallback { 1 } else { runtime_config.account_attempt_limit };
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
     let mut same_account_overload_retries = HashSet::new();
@@ -1057,11 +1132,8 @@ pub async fn dispatch_codex_proxy(
             rpm_limiter: &rpm_limiter,
             rpm_exempt: key.codex_account_rpm_exempt,
             initial_reservation: account_permit.codex_rpm.take(),
-            allow_same_account_retry: !has_codex_failover_candidate(
-                &routes,
-                &failed_accounts,
-                &route.account_name,
-            ),
+            allow_same_account_retry: !automatic_fallback
+                && !has_codex_failover_candidate(&routes, &failed_accounts, &route.account_name),
             usage_meta: &mut usage_meta,
         })
         .await
@@ -1097,7 +1169,9 @@ pub async fn dispatch_codex_proxy(
                 }
             },
         };
-        if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        if !automatic_fallback
+            && matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        {
             match codex_refresh::ensure_context_for_route(&route, route_store.as_ref(), true).await
             {
                 Ok(ctx) => {
@@ -1127,11 +1201,12 @@ pub async fn dispatch_codex_proxy(
                         rpm_limiter: &rpm_limiter,
                         rpm_exempt: key.codex_account_rpm_exempt,
                         initial_reservation: None,
-                        allow_same_account_retry: !has_codex_failover_candidate(
-                            &routes,
-                            &failed_accounts,
-                            &route.account_name,
-                        ),
+                        allow_same_account_retry: !automatic_fallback
+                            && !has_codex_failover_candidate(
+                                &routes,
+                                &failed_accounts,
+                                &route.account_name,
+                            ),
                         usage_meta: &mut usage_meta,
                     })
                     .await
@@ -1209,7 +1284,9 @@ pub async fn dispatch_codex_proxy(
                 },
             }
         }
-        if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        if !automatic_fallback
+            && matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        {
             let status = response.status();
             let upstream_headers = response.headers().clone();
             let content_type = upstream_headers
@@ -1308,7 +1385,7 @@ pub async fn dispatch_codex_proxy(
         }
         if response.status().is_success() {
             let allow_same_account_overload_retry =
-                !same_account_overload_retries.contains(&route.rpm_identity);
+                !automatic_fallback && !same_account_overload_retries.contains(&route.rpm_identity);
             let permits = vec![
                 key_permit
                     .take()
@@ -1414,7 +1491,7 @@ pub async fn dispatch_codex_proxy(
                 );
             },
         };
-        while reasoning_recoveries < 2 {
+        while !automatic_fallback && reasoning_recoveries < 2 {
             if let Some(retry_prepared) =
                 retry_codex_with_recovered_reasoning(&response_prepared, status, &bytes)
             {
@@ -1454,11 +1531,12 @@ pub async fn dispatch_codex_proxy(
                     rpm_limiter: &rpm_limiter,
                     rpm_exempt: key.codex_account_rpm_exempt,
                     initial_reservation: None,
-                    allow_same_account_retry: !has_codex_failover_candidate(
-                        &routes,
-                        &failed_accounts,
-                        &route.account_name,
-                    ),
+                    allow_same_account_retry: !automatic_fallback
+                        && !has_codex_failover_candidate(
+                            &routes,
+                            &failed_accounts,
+                            &route.account_name,
+                        ),
                     usage_meta: &mut usage_meta,
                 })
                 .await
@@ -1495,8 +1573,8 @@ pub async fn dispatch_codex_proxy(
                     },
                 };
                 if response.status().is_success() {
-                    let allow_same_account_overload_retry =
-                        !same_account_overload_retries.contains(&route.rpm_identity);
+                    let allow_same_account_overload_retry = !automatic_fallback
+                        && !same_account_overload_retries.contains(&route.rpm_identity);
                     let permits = vec![
                         key_permit
                             .take()
@@ -1921,6 +1999,10 @@ async fn send_codex_attempt(
                     reason,
                 ))
             })?;
+    if injection.requires_model_fallback() {
+        injection.capture(turn_state, usage_meta);
+        return Err(CodexRequestSendError::TurnStateUnavailable);
+    }
     let selected_client = injection
         .egress
         .as_ref()
@@ -2125,6 +2207,15 @@ fn handle_codex_attempt_failure(
         decrement_attempt_on_rpm,
     } = context;
     match failure {
+        CodexRequestSendError::TurnStateUnavailable => {
+            capture_error_message(usage_meta, "No usable account turn-state ticket");
+            usage_meta.capture_error_class("turn_state_unavailable");
+            CodexAttemptFailureAction::RespondAndRecord(codex_surface_error_response(
+                gateway_path,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No usable account turn-state ticket",
+            ))
+        },
         CodexRequestSendError::Preparation(error) => {
             capture_error_message(usage_meta, &error.message);
             usage_meta.capture_error_class("gateway_preflight");

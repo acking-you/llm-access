@@ -1,10 +1,5 @@
-//! Ordered model failover for an explicitly blocked, fallback-enabled request.
+//! Ordered model failover, including failures after streaming text begins.
 //! Every attempt retains its own usage pair and shares the invocation identity.
-
-use llm_access_managed_protocol::{
-    error_policy::ErrorPolicy,
-    server::{classify_sse_attempt, SsePreludeDecision},
-};
 
 use super::*;
 
@@ -18,6 +13,7 @@ struct Chain {
     invocation_id: String,
     next_index: usize,
     active_index: usize,
+    executed_attempts: usize,
     antigravity_only: bool,
     first_output_deadline: Option<tokio::time::Instant>,
     trace: Option<ModerationFallbackTrace>,
@@ -39,6 +35,7 @@ impl Chain {
             invocation_id: uuid::Uuid::new_v4().to_string(),
             next_index: 0,
             active_index: 0,
+            executed_attempts: 0,
             antigravity_only: false,
             first_output_deadline: None,
             trace: None,
@@ -81,6 +78,30 @@ impl Chain {
             provider_type: target.provider_type.clone(),
             additional_targets: self.targets[self.next_index + 1..group_end].to_vec(),
         };
+        if let Some(mut chain) = input
+            .usage_meta
+            .routing_diagnostics_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|diag| {
+                serde_json::from_value::<llm_access_core::usage::UsageRequestChain>(
+                    diag["codex_request_chain"].clone(),
+                )
+                .ok()
+            })
+        {
+            chain.attempt += self.executed_attempts;
+            chain.previous_usage_event_id = chain
+                .attempt
+                .checked_sub(1)
+                .and_then(|index| chain.attempt_usage_event_ids.get(index))
+                .cloned();
+            merge_routing_diagnostics_json(
+                &mut input.usage_meta,
+                &json!({"codex_request_chain":chain}).to_string(),
+            );
+        }
+        self.executed_attempts += 1;
         let mut trace = new_moderation_fallback_trace(&input);
         trace.invocation_id.clone_from(&self.invocation_id);
         self.next_index = group_end;
@@ -173,7 +194,7 @@ pub(super) async fn dispatch(input: ModerationFallbackInput) -> Response {
                 response
             };
         }
-        if !chain.has_next() {
+        if !chain.has_next() || response.status().as_u16() == 499 {
             return response;
         }
         let (status, message) = rejection(response).await;
@@ -182,16 +203,16 @@ pub(super) async fn dispatch(input: ModerationFallbackInput) -> Response {
         if status == 499 || client_disconnect(&message) {
             let protocol =
                 resolved_protocol_family(chain.input.provider_type, &chain.input.endpoint);
-            let trace = chain.trace.as_ref().expect("attempt has trace").clone();
-            return fallback_preflight_failure(
-                &mut chain.input,
+            return fallback_error_response(
                 protocol,
+                &chain.input.endpoint,
                 StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
-                &message,
-                "client_disconnect",
-                &trace,
-            )
-            .await;
+                &chain
+                    .trace
+                    .as_ref()
+                    .expect("attempt trace")
+                    .source_usage_event_id,
+            );
         }
         chain.failed(status, message);
     }
@@ -255,79 +276,51 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
     let headers = response.headers().clone();
     let body = stream! {
         let mut response = response;
+        let mut continuation = super::super::fallback_stream::Continuation::default();
         'attempt: loop {
             let mut chunks = response.into_body().into_data_stream();
-            let mut decoder = SseDecoder::new(MAX_PRELUDE_BYTES);
-            let mut prelude = Vec::new();
-            let mut committed = false;
+            let mut attempt = super::super::fallback_stream::Attempt::default();
             let deadline = chain.first_output_deadline.unwrap_or_else(|| tokio::time::Instant::now() + STREAM_IDLE_TIMEOUT);
-            let mut failure = None;
             let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
-            loop {
+            let failure = loop {
                 let item = tokio::select! {
-                    _ = tokio::time::sleep_until(deadline), if !committed && chain.first_output_deadline.is_some() => {
-                        failure = Some((504, "First visible output deadline exceeded".to_string()));
+                    _ = tokio::time::sleep_until(deadline), if !attempt.committed() && chain.first_output_deadline.is_some() => {
                         chain.skip_to_antigravity();
-                        break;
+                        break (504, "First visible output deadline exceeded".to_string());
                     },
                     item = chunks.next() => item,
-                    _ = heartbeat.tick(), if !committed => {
+                    _ = heartbeat.tick() => {
                         yield Ok::<Bytes, io::Error>(Bytes::from_static(b": keepalive\n\n"));
                         continue;
                     },
                 };
-                let chunk = match item {
-                    Some(Ok(chunk)) => chunk,
-                    Some(Err(error)) => { failure = Some((502, error.to_string())); break; },
-                    None => break,
+                let Some(item) = item else {
+                    if attempt.completed() { return; }
+                    break (502, "Fallback stream ended before completion".to_string());
                 };
-                if committed { yield Ok(chunk); continue; }
-                // A large reasoning-only prelude must not masquerade as visible
-                // output and disable the first-output deadline.
-                if prelude.len().saturating_add(chunk.len()) > MAX_PRELUDE_BYTES {
-                    failure = Some((502, "Upstream pre-output buffer limit exceeded".to_string()));
-                } else {
-                    match decoder.push(&chunk) {
-                        Ok(events) => for event in events {
-                            match classify_sse_attempt(&event, ErrorPolicy::default(), false) {
-                                SsePreludeDecision::Prelude => {},
-                                SsePreludeDecision::Commit => { committed = true; break; },
-                                SsePreludeDecision::Failure(status, message) => {
-                                    failure = Some((status, message)); break;
-                                },
-                            }
-                        },
-                        Err(error) => failure = Some((502, format!("Invalid upstream pre-output SSE: {error}"))),
-                    }
+                let chunk = match item {
+                    Ok(chunk) => chunk,
+                    Err(error) => break (502, error.to_string()),
+                };
+                let (events, failure) = attempt.push(&chunk);
+                for event in events {
+                    for chunk in continuation.forward(event) { yield Ok(chunk); }
                 }
-                if failure.is_some() { break; }
-                prelude.extend_from_slice(&chunk);
-                if committed {
-                    yield Ok(Bytes::from(std::mem::take(&mut prelude)));
-                }
-            }
-            // Dropping the owned upstream stream also finalizes that attempt's
-            // usage guard. An observed error remains an error, not a disconnect.
+                if let Some(failure) = failure { break failure; }
+            };
             drop(chunks);
-            if committed {
-                if let Some((status, _)) = failure {
-                    yield Ok(terminal_error(&chain, status));
-                }
-                return;
+            let (status, message) = failure;
+            if status == 499 || client_disconnect(&message) { return; }
+            chain.failed(status, message);
+            if chain.has_next() {
+                for chunk in continuation.next_attempt() { yield Ok(chunk); }
             }
-            let (status, message) = failure.unwrap_or((502, "moderation fallback stream ended before output".to_string()));
-            if status == 499 || client_disconnect(&message) {
-                return;
-            }
-            chain.failed(status, message.clone());
             while chain.has_next() {
                 let mut next = Box::pin(chain.next());
                 response = loop {
                     tokio::select! {
                         response = &mut next => break response,
-                        _ = heartbeat.tick() => {
-                            yield Ok(Bytes::from_static(b": keepalive\n\n"));
-                        }
+                        _ = heartbeat.tick() => yield Ok(Bytes::from_static(b": keepalive\n\n")),
                     }
                 };
                 drop(next);
@@ -336,10 +329,8 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
                 }
                 let (status, message) = rejection(response).await;
                 let status = if (200..300).contains(&status) { 502 } else { status };
-                if status == 499 || client_disconnect(&message) {
-                    return;
-                }
-                chain.failed(status, message.clone());
+                if status == 499 || client_disconnect(&message) { return; }
+                chain.failed(status, message);
                 if !chain.has_next() {
                     yield Ok(terminal_error(&chain, status));
                     return;
@@ -1042,21 +1033,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn late_failure_is_exposed_without_mixing_models() {
+    async fn late_failure_continues_until_a_model_completes() {
         for responses in [false, true] {
             let (_, _, body, seen, events) =
                 exercise(vec![Reply::LateError, Reply::Success, Reply::Success], responses, true)
                     .await;
-            assert_eq!(seen.len(), 1);
-            assert_eq!(events.len(), 1);
+            assert_eq!(seen.len(), 2);
+            assert_eq!(events.len(), 2);
             assert!(body.contains("final answer"));
-            assert!(body.contains("quota exhausted"));
+            assert!(!body.contains("quota exhausted"));
             assert_eq!(events[0].status_code, 502);
         }
     }
 
     #[tokio::test]
-    async fn independent_chain_commits_text_immediately_and_never_mixes_models() {
+    async fn independent_chain_retries_after_text_and_discards_partial_tools() {
         for responses in [false, true] {
             for first in [Reply::LateKvError, Reply::ToolError, Reply::LargeTextError] {
                 let (_, _, body, seen, events) = exercise_route(
@@ -1067,8 +1058,8 @@ mod tests {
                     true,
                 )
                 .await;
-                assert_eq!(seen.len(), 1, "visible output must never be replayed");
-                assert_eq!(events.len(), 1);
+                assert_eq!(seen.len(), 2, "late upstream failures must advance the chain");
+                assert_eq!(events.len(), 2);
                 assert!(body.contains("final answer"));
                 let diagnostics: Value = serde_json::from_str(
                     events[0]

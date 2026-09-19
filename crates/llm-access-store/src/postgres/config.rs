@@ -566,6 +566,7 @@ impl AdminConfigStore for PostgresControlRepository {
             name: "Codex 账号默认采集组".into(),
             enabled: true,
             proxy_config_ids: ids,
+            proxy_weights: Default::default(),
         };
         core_store::validate_proxy_groups(std::slice::from_ref(&group))
             .map_err(anyhow::Error::msg)?;

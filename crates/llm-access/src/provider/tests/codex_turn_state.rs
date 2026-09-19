@@ -48,7 +48,9 @@ async fn codex_turn_state_business_http_round_trip_includes_compact_and_guardian
     let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
     std::env::set_var("CODEX_UPSTREAM_BASE_URL", format!("http://{address}"));
     let store = Arc::new(RecordingControlStore::default());
+    store.codex_turn_state_enabled.store(true, Ordering::SeqCst);
     let mut config = AdminRuntimeConfig::default();
+    config.codex_turn_state.state_fallback = llm_access_core::store::TurnStateFallback::Passthrough;
     config.codex_turn_state.collection_enabled = false;
     let state = super::super::ProviderState::new_with_config_store(
         store.clone(),
@@ -183,7 +185,9 @@ async fn websocket_turn_state_round_trip(bind_proxy: bool) {
     let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
     std::env::set_var("CODEX_UPSTREAM_BASE_URL", format!("http://{upstream_address}"));
     let store = Arc::new(RecordingControlStore::default());
+    store.codex_turn_state_enabled.store(true, Ordering::SeqCst);
     let mut config = AdminRuntimeConfig::default();
+    config.codex_turn_state.state_fallback = llm_access_core::store::TurnStateFallback::Passthrough;
     config.codex_turn_state.collection_enabled = false;
     config.codex_turn_state.bind_ticket_to_proxy = bind_proxy;
     let mut tunnels = Vec::new();
@@ -285,8 +289,8 @@ async fn websocket_turn_state_round_trip(bind_proxy: bool) {
         .expect("connect");
     for index in 0..4 {
         store
-            .codex_turn_state_disabled
-            .store(index == 2, Ordering::SeqCst);
+            .codex_turn_state_enabled
+            .store(index != 2, Ordering::SeqCst);
         let input = if index == 1 {
             json!([{"type":"compaction_trigger"}])
         } else {
@@ -424,11 +428,14 @@ async fn codex_turn_state_proxy_binding_matches_actual_http_egress_and_usage() {
     // reply.
     std::env::set_var("CODEX_UPSTREAM_BASE_URL", "http://127.0.0.1:9");
     let store = Arc::new(RecordingControlStore::default());
+    store.codex_turn_state_enabled.store(true, Ordering::SeqCst);
     let mut runtime = None;
     for (index, bound) in [false, false, true, false].into_iter().enumerate() {
         let mut route = codex_route_for_account("codex-a", "upstream-token");
         route.proxy = Some(proxies[usize::from(index == 0)].clone());
         let mut config = AdminRuntimeConfig::default();
+        config.codex_turn_state.state_fallback =
+            llm_access_core::store::TurnStateFallback::Passthrough;
         config.codex_turn_state.collection_enabled = false;
         config.codex_turn_state.bind_ticket_to_proxy = bound;
         let mut state = super::super::ProviderState::new_with_config_store(

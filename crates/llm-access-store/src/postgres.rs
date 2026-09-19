@@ -216,6 +216,9 @@ fn aggregate_usage_rollup_deltas(
 ) -> anyhow::Result<Vec<KeyUsageRollupDelta>> {
     let mut deltas = BTreeMap::<String, KeyUsageRollupDelta>::new();
     for event in events {
+        if event.key_id.is_empty() {
+            continue;
+        }
         let delta = KeyUsageRollupDelta::from_usage_event(event)
             .context("aggregate postgres usage rollup delta")?;
         deltas

@@ -108,7 +108,7 @@ test("Antigravity fallback retains preceding failed attempts and their usage lin
 
 
 test("key-selected chains and nested reviews keep distinct reasons and event links", () => {
-  for (const trigger of ["key_route", "key_route_review"]) {
+  for (const trigger of ["key_route", "key_route_review", "turn_state_unavailable"]) {
     const result = moderationFallback({ ...source, routing_diagnostics_json: {
       special_request_type: "codex_key_fallback",
       moderation_fallback: { target_model: "gemini-3.8-flash-tiered", target_provider: "antigravity", trace: { ...trace, trigger, review_id: "" } },
@@ -117,7 +117,7 @@ test("key-selected chains and nested reviews keep distinct reasons and event lin
     assert.equal(result.targetProvider, "antigravity");
     assert.equal(result.reviewId, "");
     assert.equal(result.sourceEventId, trace.source_usage_event_id);
-    assert.match(result.label, trigger === "key_route" ? /Key 模型链/ : /模型链审核/);
+    assert.match(result.label, trigger === "turn_state_unavailable" ? /缺票模型链/ : trigger === "key_route" ? /Key 模型链/ : /模型链审核/);
     const inner = moderationFallback({ ...provider, provider_type: "antigravity", routing_diagnostics_json: {
       special_request_type: "codex_key_fallback_provider", moderation_fallback: { ...trace, trigger },
     } });

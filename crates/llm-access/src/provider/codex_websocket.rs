@@ -164,7 +164,19 @@ pub async fn codex_websocket_entry(
             return (error.status, error.message).into_response();
         }
     }
-    if key.moderation_fallback_enabled || key.codex_fallback.enabled {
+    let ticket_fallback = match state.admin_config_store.get_admin_runtime_config().await {
+        Ok(config) => {
+            super::codex_dispatch::automatic::configured(&config, &key)
+                || (key.codex_turn_state_enabled
+                    && config.codex_turn_state.state_fallback
+                        == llm_access_core::store::TurnStateFallback::ModelChain)
+        },
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Codex runtime configuration is unavailable")
+                .into_response()
+        },
+    };
+    if key.moderation_fallback_enabled || key.codex_fallback.enabled || ticket_fallback {
         // Grok fallback is an HTTP Responses transport, not a continuation of
         // an OpenAI-owned WebSocket. Codex treats HTTP 426 at handshake as an
         // immediate, sticky switch to HTTP, resending full client history.
@@ -2449,6 +2461,9 @@ async fn select_websocket_turn_state(
         .codex_turn_state
         .select(key, route, auth, prepared, headers, &config)?;
     injection.mark_websocket();
+    if injection.requires_model_fallback() {
+        return Err("turn_state_http_required");
+    }
     if let Some(proxy) = bound_proxy {
         injection.bind_websocket_egress(proxy)?;
     }

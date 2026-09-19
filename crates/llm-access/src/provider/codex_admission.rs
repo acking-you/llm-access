@@ -347,15 +347,34 @@ fn refusal(
     response
 }
 
+/// Automatic model fallback never waits on an unavailable Codex pool, and this
+/// survey can reject it before any key content review is started.
+pub(super) fn reject_unavailable(
+    request: AdmissionRequest<'_>,
+    meta: &mut ProviderUsageMetadata,
+) -> Option<Response> {
+    let state = survey(&request, Instant::now());
+    state
+        .available
+        .is_empty()
+        .then(|| refusal(&request, &state, None, meta))
+}
+
 pub(super) async fn admit(
     request: AdmissionRequest<'_>,
     meta: &mut ProviderUsageMetadata,
 ) -> Result<(ProviderCodexRoute, LimitPermit, CodexRouteSelectionDiagnostics), Response> {
-    let deadline = meta.started_at + MAX_WAIT;
+    let automatic = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .is_some_and(|diag| diag["codex_request_chain"].is_object());
+    let max_wait = if automatic { Duration::ZERO } else { MAX_WAIT };
+    let deadline = meta.started_at + max_wait;
     let started = Instant::now();
     let queue = &request.limiter.codex_queue;
     let policy = CodexAdmissionPolicy {
-        max_wait: MAX_WAIT,
+        max_wait,
         max_depth: MAX_DEPTH,
         affinity_grace: AFFINITY_GRACE,
     };

@@ -109,6 +109,7 @@ fn managed(catalogs: &[(&str, &[&str])]) -> (ManagedRequestContext, Arc<AtomicUs
         },
         ManagedRequestMetadata {
             moderation_fallback: Some(ModerationFallbackTrace {
+                request_chain: None,
                 trigger: "moderation".into(),
                 invocation_id: "invoke".into(),
                 source_usage_event_id: "source-usage".into(),

@@ -37,10 +37,34 @@ fn default_fallback_trigger() -> String {
     "moderation".into()
 }
 
+/// Correlation and request-payload ownership for an entire Codex fallback
+/// chain. Candidate IDs are allocated up front; only executed attempts have
+/// records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageRequestChain {
+    /// Stable logical request identity, independent of any one provider hop.
+    pub chain_id: String,
+    /// The sole event retaining the original full request.
+    pub request_usage_event_id: String,
+    /// Bounded ordered IDs for the primary and possible fallback attempts.
+    pub attempt_usage_event_ids: Vec<String>,
+    /// Zero-based executed attempt index.
+    pub attempt: usize,
+    /// Actual preceding attempt, absent on the first attempt.
+    pub previous_usage_event_id: Option<String>,
+}
+
+/// Internal correlation, trusted only with the configured provider credential.
+pub const REQUEST_CHAIN_HEADER: &str = "x-llm-access-request-chain";
+
 /// Stable parent/child identity shared by both sides of one fallback request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModerationFallbackTrace {
-    /// moderation, key_route, or key_route_review.
+    /// Full request ownership and source-attempt links, when routed by Codex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_chain: Option<UsageRequestChain>,
+    /// moderation, key_route, key_route_review, turn_state_unavailable, or
+    /// codex_primary_error.
     #[serde(default = "default_fallback_trigger")]
     pub trigger: String,
     /// Logical fallback invocation id.
@@ -251,7 +275,7 @@ pub struct UsageEvent {
     pub provider_type: ProviderType,
     /// Protocol family.
     pub protocol_family: ProtocolFamily,
-    /// Key id at event time.
+    /// Key id at event time; empty for account-scoped background maintenance.
     pub key_id: String,
     /// Key name at event time.
     pub key_name: String,

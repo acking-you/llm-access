@@ -60,6 +60,7 @@ export function codexUsageSummary(usageRows: JsonObject[]) {
 // These values are snapshots captured at dispatch, never current admin config.
 export function turnStateProxyLabel(value: unknown): string {
   const proxy = object(value);
+  if (proxy.kind === "model_chain") return "独立模型链（出口见关联 Provider 请求）";
   if (proxy.kind === "direct") return "直连";
   if (proxy.kind === "default") return "未显式绑定代理（HTTP 可能继承进程代理）";
   if (proxy.kind !== "proxy") return "未记录";

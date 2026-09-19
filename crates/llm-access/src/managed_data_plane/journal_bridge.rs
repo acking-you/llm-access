@@ -280,6 +280,15 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         routing_diagnostics["provider_usage_body"] = provider_usage;
     }
 
+    let shared_request = request
+        .request_metadata
+        .moderation_fallback
+        .as_ref()
+        .and_then(|trace| trace.request_chain.as_ref());
+    if let Some(chain) = shared_request {
+        routing_diagnostics["codex_request_chain"] =
+            serde_json::to_value(chain).unwrap_or_default();
+    }
     Some(UsageEvent {
         event_id: request
             .request_metadata
@@ -328,9 +337,18 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         request_headers_json,
         upstream_request: request.request_metadata.upstream_request.clone(),
         last_message_content: request.request_metadata.last_message_content.clone(),
-        client_request_body_json: request.request_metadata.client_request_body_json.clone(),
-        upstream_request_body_json: request.request_metadata.upstream_request_body_json.clone(),
-        full_request_json: request.request_metadata.full_request_json.clone(),
+        client_request_body_json: shared_request
+            .is_none()
+            .then(|| request.request_metadata.client_request_body_json.clone())
+            .flatten(),
+        upstream_request_body_json: shared_request
+            .is_none()
+            .then(|| request.request_metadata.upstream_request_body_json.clone())
+            .flatten(),
+        full_request_json: shared_request
+            .is_none()
+            .then(|| request.request_metadata.full_request_json.clone())
+            .flatten(),
         routing_diagnostics_json: Some(routing_diagnostics.to_string()),
         error_message: request.error.clone(),
         response_body: request.response_body.clone(),
@@ -653,6 +671,7 @@ mod tests {
         let mut request = completed_request();
         request.request_metadata.usage_event_id = Some("llm-usage-cursor".into());
         request.request_metadata.moderation_fallback = Some(ModerationFallbackTrace {
+            request_chain: None,
             trigger: "moderation".into(),
             invocation_id: "invocation-1".into(),
             source_usage_event_id: "llm-usage-source".into(),
@@ -696,6 +715,40 @@ mod tests {
             diagnostics["provider_usage_body"]["samples"][0]["usage"]["cost_in_usd_ticks"],
             77
         );
+    }
+
+    #[test]
+    fn trusted_chain_provider_failure_keeps_links_without_duplicate_request_payloads() {
+        let mut request = completed_request();
+        request.status = RequestStatus::Failed;
+        request.http_status = Some(503);
+        request.request_metadata.client_request_body_json = Some("original".into());
+        request.request_metadata.full_request_json = Some("original".into());
+        request.request_metadata.upstream_request_body_json = Some("normalized".into());
+        request.request_metadata.moderation_fallback = Some(ModerationFallbackTrace {
+            request_chain: Some(llm_access_core::usage::UsageRequestChain {
+                chain_id: "chain-1".into(),
+                request_usage_event_id: "primary-source".into(),
+                attempt_usage_event_ids: vec!["primary-source".into(), "fallback-source".into()],
+                attempt: 1,
+                previous_usage_event_id: Some("primary-source".into()),
+            }),
+            trigger: "codex_primary_error".into(),
+            invocation_id: "invocation".into(),
+            source_usage_event_id: "fallback-source".into(),
+            cursor_usage_event_id: "provider-usage".into(),
+            review_id: String::new(),
+            source_key_id: "codex-key".into(),
+            source_provider: "codex".into(),
+        });
+        let event = event_from_completed(&request).expect("event");
+        assert!(event.client_request_body_json.is_none());
+        assert!(event.upstream_request_body_json.is_none());
+        assert!(event.full_request_json.is_none());
+        let diag: serde_json::Value =
+            serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("diag"))
+                .expect("json");
+        assert_eq!(diag["codex_request_chain"]["request_usage_event_id"], "primary-source");
     }
 
     fn completed_request() -> CompletedRequest {

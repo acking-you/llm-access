@@ -506,7 +506,7 @@ impl ControlStore for TestStore {
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
             codex_responses_lite_enabled: true,
-            codex_turn_state_enabled: true,
+            codex_turn_state_enabled: false,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
@@ -649,7 +649,7 @@ impl AdminKeyStore for StaticReviewAdminKeyStore {
 async fn test_review_admin_key() -> AdminKey {
     llm_access_core::store::EmptyAdminKeyStore
         .create_admin_key(NewAdminKey {
-            codex_turn_state_enabled: true,
+            codex_turn_state_enabled: false,
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
@@ -1171,12 +1171,12 @@ struct CapturedAnthropicUpstream {
 }
 
 #[derive(Default)]
-struct RecordingControlStore {
-    codex_turn_state_disabled: AtomicBool,
+pub(super) struct RecordingControlStore {
+    codex_turn_state_enabled: AtomicBool,
     session_snapshots: Mutex<Vec<llm_access_core::store::CodexSessionSnapshot>>,
     fail_session_restore: AtomicBool,
     session_restore_count: AtomicUsize,
-    usage_events: Mutex<Vec<llm_access_core::usage::UsageEvent>>,
+    pub(super) usage_events: Mutex<Vec<llm_access_core::usage::UsageEvent>>,
     moderation_snapshot: Mutex<ModerationRuntimeSnapshot>,
     moderation_categories: Mutex<Vec<ModerationCategory>>,
     moderation_records: Mutex<Vec<NewModerationBannedSession>>,
@@ -1233,7 +1233,7 @@ impl ControlStore for RecordingControlStore {
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
             codex_responses_lite_enabled: true,
-            codex_turn_state_enabled: !self.codex_turn_state_disabled.load(Ordering::SeqCst),
+            codex_turn_state_enabled: self.codex_turn_state_enabled.load(Ordering::SeqCst),
             codex_full_request_logging_enabled: secret == "codex-logging-secret",
             codex_account_rpm_exempt: self.codex_account_rpm_exempt.load(Ordering::SeqCst),
             kiro_thinking_guard_enabled: self.kiro_thinking_guard_enabled.load(Ordering::SeqCst),
@@ -2612,7 +2612,7 @@ async fn forced_proxy_route_store_overrides_candidates_and_hydrated_routes() {
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
         codex_responses_lite_enabled: true,
-        codex_turn_state_enabled: true,
+        codex_turn_state_enabled: false,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
@@ -11593,7 +11593,7 @@ async fn codex_chat_reviewed_block_uses_cursor_responses_fallback_and_restores_c
         kiro_route: static_kiro_route(),
     });
     for (enabled, expected) in
-        [(true, StatusCode::OK), (false, StatusCode::FORBIDDEN), (true, StatusCode::OK)]
+        [(true, StatusCode::OK), (false, StatusCode::OK), (true, StatusCode::OK)]
     {
         store
             .moderation_fallback_enabled
@@ -11613,7 +11613,7 @@ async fn codex_chat_reviewed_block_uses_cursor_responses_fallback_and_restores_c
         .requests
         .lock()
         .expect("fallback requests");
-    assert_eq!(fallback_requests.len(), 3);
+    assert_eq!(fallback_requests.len(), 4);
     assert_eq!(fallback_requests[0].path, "/v1/responses");
     assert_eq!(
         fallback_requests[0].authorization.as_deref(),
@@ -19748,7 +19748,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
         codex_responses_lite_enabled: true,
-        codex_turn_state_enabled: true,
+        codex_turn_state_enabled: false,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
@@ -19852,7 +19852,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
         codex_responses_lite_enabled: true,
-        codex_turn_state_enabled: true,
+        codex_turn_state_enabled: false,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
@@ -19964,7 +19964,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
         codex_responses_lite_enabled: true,
-        codex_turn_state_enabled: true,
+        codex_turn_state_enabled: false,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,

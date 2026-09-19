@@ -76,7 +76,6 @@ struct Partition {
     last_used_ms: i64,
     next_probe_ms: i64,
     probing: bool,
-    cursor: usize,
     probes: u64,
     accepted: u64,
     business_responses: u64,
@@ -127,7 +126,22 @@ struct ProbeTotals {
 }
 
 #[derive(Clone, Serialize)]
+pub(crate) struct ProbeSelection {
+    round_id: String,
+    attempt: u32,
+    proxy_group_id: Option<String>,
+    weight: u32,
+    total_weight: u64,
+    draw: u64,
+}
+
+#[derive(Clone, Serialize)]
 pub(crate) struct ProbeEvent {
+    proxy: Option<Value>,
+    event_id: String,
+    selection: Option<ProbeSelection>,
+    issued_at_ms: Option<i64>,
+    expires_at_ms: Option<i64>,
     source: TicketSource,
     request_kind: String,
     is_compact: bool,
@@ -146,6 +160,7 @@ pub(crate) struct ProbeEvent {
     blocks: Option<u32>,
     duration_ms: u64,
     input_tokens: u64,
+    input_cached_tokens: u64,
     output_tokens: u64,
 }
 
@@ -201,6 +216,12 @@ pub(super) struct Injection {
 }
 
 impl Injection {
+    pub fn requires_model_fallback(&self) -> bool {
+        self.diagnostic["enabled"] == true
+            && self.snapshot.is_none()
+            && self.diagnostic["state_fallback"] == "model_chain"
+    }
+
     pub fn mark_websocket(&mut self) {
         self.diagnostic["transport"] = json!("websocket");
         if self.response_egress.proxy.is_none() {
@@ -469,7 +490,6 @@ impl TurnStateRuntime {
                 last_used_ms: now,
                 next_probe_ms: 0,
                 probing: false,
-                cursor: 0,
                 probes: 0,
                 accepted: 0,
                 business_responses: 0,
@@ -676,7 +696,12 @@ fn collection_egresses(state: &RuntimeState, account: &Egress) -> Vec<Egress> {
         .iter()
         .find(|group| &group.id == id && group.enabled)
         .into_iter()
-        .flat_map(|group| &group.proxy_config_ids)
+        .flat_map(|group| {
+            group
+                .proxy_config_ids
+                .iter()
+                .filter(|id| group.weight(id) > 0)
+        })
         .filter_map(|id| state.proxies.get(id).cloned())
         .collect()
 }

@@ -30,10 +30,17 @@ use super::{
     dispatch::prepare_codex_moderation_fallback,
 };
 pub(super) async fn dispatch(
-    key: AuthenticatedKey,
+    mut key: AuthenticatedKey,
     request: Request<Body>,
     deps: ProviderDispatchDeps,
 ) -> Response {
+    let automatic = request
+        .extensions()
+        .get::<super::automatic::AutomaticRequest>()
+        .cloned();
+    if automatic.is_some() {
+        key.codex_fallback.enabled = true;
+    }
     let context = request
         .extensions()
         .get::<StructuredReviewContext>()
@@ -68,6 +75,19 @@ pub(super) async fn dispatch(
             &super::diagnostics::structured_review_routing_diagnostics(context).to_string(),
         );
     }
+    if let Some(automatic) = &automatic {
+        merge_routing_diagnostics_json(&mut meta, &automatic.diagnostics.to_string());
+        merge_routing_diagnostics_json(
+            &mut meta,
+            &json!({
+                "codex_request_chain": automatic.chain,
+                "codex_key_route": {"mode":"fallback_only", "trigger":automatic.trigger,
+                    "gateway_moderation":"bypassed", "codex_account_dispatch":false,
+                    "targets":key.codex_fallback.targets},
+            })
+            .to_string(),
+        );
+    }
     if let Err(message) = key.codex_fallback.clone().normalize() {
         return reject(
             &deps,
@@ -90,7 +110,12 @@ pub(super) async fn dispatch(
         .into_response();
     }
     if method != Method::POST
-        || !matches!(endpoint.as_str(), "/v1/responses" | "/v1/messages" | "/v1/chat/completions")
+        || (!matches!(endpoint.as_str(), "/v1/responses" | "/v1/messages" | "/v1/chat/completions")
+            && !(automatic.is_some()
+                && matches!(
+                    endpoint.as_str(),
+                    "/v1/responses/compact" | "/v1/guardian" | "/v1/guardian-classifier"
+                )))
     {
         return reject(
             &deps,
@@ -188,6 +213,11 @@ pub(super) async fn dispatch(
     };
     meta.mark_pre_handler_done(clamp_duration_ms(parse_started.elapsed()));
     meta.last_message_content = prepared.last_message_content.clone();
+    if automatic.is_some() {
+        super::super::codex_turn_state::capture_request_classification(
+            &mut meta, &prepared, &headers,
+        );
+    }
     let original_model = prepared
         .client_visible_model
         .clone()
@@ -215,26 +245,32 @@ pub(super) async fn dispatch(
             .await
         },
     };
-    let permit = match try_acquire_key_permit(
-        &deps.request_limiter,
-        &key,
-        key.request_max_concurrency,
-        key.request_min_start_interval_ms,
-    ) {
-        Ok(permit) => permit,
-        Err(error) => {
-            return reject(
-                &deps,
-                &key,
-                &endpoint,
-                &mut meta,
-                original_model,
-                StatusCode::TOO_MANY_REQUESTS,
-                "key_concurrency",
-                &codex_key_limit_message(&error),
-            )
-            .await
-        },
+    let permit = if automatic.is_some() {
+        deps.request_limiter
+            .try_acquire(format!("fallback:{}", key.key_id), None, None)
+            .expect("unlimited fallback scope")
+    } else {
+        match try_acquire_key_permit(
+            &deps.request_limiter,
+            &key,
+            key.request_max_concurrency,
+            key.request_min_start_interval_ms,
+        ) {
+            Ok(permit) => permit,
+            Err(error) => {
+                return reject(
+                    &deps,
+                    &key,
+                    &endpoint,
+                    &mut meta,
+                    original_model,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "key_concurrency",
+                    &codex_key_limit_message(&error),
+                )
+                .await
+            },
+        }
     };
     let fallback_config = ModerationFallbackConfig::for_key(&config, &key);
     let capture_success_details =

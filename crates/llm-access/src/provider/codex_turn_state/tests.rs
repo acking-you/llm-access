@@ -284,6 +284,7 @@ fn explicit_unavailable_proxy_group_never_uses_account_egress() {
             ..Default::default()
         },
         groups: vec![ProxyGroup {
+            proxy_weights: Default::default(),
             id: "pool".into(),
             name: "pool".into(),
             enabled: false,

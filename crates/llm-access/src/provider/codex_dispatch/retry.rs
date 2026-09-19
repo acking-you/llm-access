@@ -40,6 +40,7 @@ pub(in crate::provider) fn record_codex_overload_retry(
 
 #[derive(Debug)]
 pub(in crate::provider) enum CodexRequestSendError {
+    TurnStateUnavailable,
     Preparation(llm_access_codex::error::CodexGatewayError),
     Transport,
     Rpm(RpmLimitRejection),

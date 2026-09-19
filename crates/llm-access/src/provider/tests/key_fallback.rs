@@ -11,6 +11,7 @@ struct TargetFixture {
     first_status: u16,
     second_status: u16,
     malformed_review: bool,
+    first_stream_error: u16,
 }
 
 async fn target(
@@ -50,16 +51,56 @@ async fn target(
             "usage":{"input_tokens":11,"output_tokens":5,"input_tokens_details":{"cached_tokens":3}}})
     };
     if body["stream"] == true {
-        let events = format!(
+        let mut events = format!(
             "event: response.output_text.delta\ndata: {}\n\nevent: response.completed\ndata: \
              {}\n\n",
             json!({"type":"response.output_text.delta","delta":text,"output_index":0,"content_index":0}),
             json!({"type":"response.completed","response":response})
         );
+        if body.get("messages").is_some() {
+            events = format!(
+                "event: message_start\ndata: {}\n\nevent: content_block_start\ndata: {}\n\nevent: \
+                 content_block_delta\ndata: {}\n\nevent: content_block_stop\ndata: {}\n\nevent: \
+                 message_delta\ndata: {}\n\nevent: message_stop\ndata: {}\n\n",
+                json!({"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","model":model,"content":[],"usage":{"input_tokens":11,"output_tokens":0}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}),
+                json!({"type":"message_stop"})
+            );
+        }
+        if model == "grok-4.6" && fixture.first_stream_error > 0 {
+            let split = if body.get("messages").is_some() {
+                "event: content_block_stop"
+            } else {
+                "event: response.completed"
+            };
+            events.truncate(events.find(split).expect("terminal frame"));
+            let code = match fixture.first_stream_error {
+                429 => "rate_limit_error",
+                503 => "overloaded_error",
+                _ => "api_error",
+            };
+            events.push_str(&format!("event: error\ndata: {}\n\n", json!({"type":"error","error":{"type":code,"message":"fallback mid-stream failure"}})));
+        }
         ([(header::CONTENT_TYPE, "text/event-stream")], events).into_response()
     } else {
         Json(response).into_response()
     }
+}
+
+// Managed model servers currently have no native Codex compaction endpoint.
+// Preserve that failure after trying the chain instead of fabricating an
+// encrypted compaction item or sending an unprotected Codex request.
+async fn compact_target(
+    State(fixture): State<TargetFixture>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    fixture.calls.lock().expect("calls").push((headers, body));
+    (StatusCode::NOT_FOUND, Json(json!({"error":{"message":"native compaction unsupported"}})))
+        .into_response()
 }
 
 async fn setup(
@@ -71,6 +112,7 @@ async fn setup(
     let base = format!("http://{}", listener.local_addr().expect("valid key fallback fixture"));
     let app = Router::new()
         .route("/v1/responses", post(target))
+        .route("/v1/responses/compact", post(compact_target))
         .route("/v1/messages", post(target))
         .with_state(fixture);
     let server = tokio::spawn(async move {
@@ -114,7 +156,9 @@ fn request(endpoint: &str, stream: bool, prompt: &str) -> Request<Body> {
     } else {
         json!({"model":"gpt-5.5","input":[{"role":"user","content":prompt}]})
     };
-    body["stream"] = json!(stream);
+    if !endpoint.ends_with("/compact") {
+        body["stream"] = json!(stream);
+    }
     Request::builder()
         .method("POST")
         .uri(endpoint)
@@ -137,6 +181,300 @@ async fn invoke(
         .await
         .expect("valid key fallback fixture");
     (status, String::from_utf8(body.to_vec()).expect("valid key fallback fixture"))
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize process-global Codex fixture URL")]
+async fn missing_turn_state_enters_independent_chain_and_returns_to_codex_when_ticket_arrives() {
+    const HEADER: &str = "x-codex-turn-state";
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream lock");
+    let codex_calls = Arc::new(AtomicUsize::new(0));
+    let seen = codex_calls.clone();
+    let upstream = Router::new().route("/v1/responses", post(move |headers: HeaderMap| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        assert!(headers.contains_key(HEADER));
+        async { Json(json!({"id":"codex-ok","object":"response","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}})) }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
+    std::env::set_var(
+        "CODEX_UPSTREAM_BASE_URL",
+        format!("http://{}", listener.local_addr().expect("address")),
+    );
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.expect("upstream");
+    });
+    let fixture = TargetFixture {
+        first_status: 503,
+        second_status: 200,
+        ..Default::default()
+    };
+    let calls = fixture.calls.clone();
+    let (mut state, store, server) = setup(fixture).await;
+    store.codex_fallback.lock().expect("policy").enabled = false;
+    store.codex_turn_state_enabled.store(true, Ordering::SeqCst);
+    let route = codex_route_for_account("ticket-account", "token");
+    state.route_store = Arc::new(StaticRouteStore {
+        codex_route: route.clone(),
+        kiro_route: static_kiro_route(),
+    });
+    for (index, endpoint) in [
+        "/v1/responses",
+        "/v1/responses",
+        "/v1/chat/completions",
+        "/api/codex-gateway/v1/messages",
+        "/v1/responses/compact",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut req = request(endpoint, index == 1, "hello");
+        if index == 0 {
+            req.headers_mut()
+                .insert("x-codex-guardian", "reviewer".parse().expect("header"));
+        }
+        let response = super::super::provider_entry(state.clone(), req).await;
+        let status = response.status();
+        let response_body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("consume");
+        let expected =
+            if endpoint.ends_with("/compact") { StatusCode::NOT_FOUND } else { StatusCode::OK };
+        assert_eq!(status, expected, "{endpoint}: {}", String::from_utf8_lossy(&response_body));
+        assert_eq!(codex_calls.load(Ordering::SeqCst), 0, "no ticket must not call Codex");
+    }
+    {
+        let calls = calls.lock().expect("calls");
+        assert_eq!(calls.len(), 10);
+        for (headers, _) in calls.iter() {
+            assert_eq!(headers[MODERATION_FALLBACK_TRIGGER_HEADER], "turn_state_unavailable");
+        }
+        let events = store.usage_events.lock().expect("events");
+        assert_eq!(events.len(), 15);
+        for chain in events.chunks(3) {
+            assert!(chain[0].client_request_body_json.is_some());
+            assert!(chain[1..]
+                .iter()
+                .all(|event| event.client_request_body_json.is_none()
+                    && event.full_request_json.is_none()
+                    && event.upstream_request_body_json.is_none()));
+            let first: serde_json::Value =
+                serde_json::from_str(chain[0].routing_diagnostics_json.as_deref().expect("diag"))
+                    .expect("json");
+            for (index, event) in chain.iter().enumerate() {
+                let diag: serde_json::Value =
+                    serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("diag"))
+                        .expect("json");
+                assert_eq!(
+                    diag["codex_request_chain"]["request_usage_event_id"],
+                    chain[0].event_id
+                );
+                assert_eq!(diag["codex_request_chain"]["attempt"], index);
+                assert_eq!(
+                    diag["codex_request_chain"]["chain_id"],
+                    first["codex_request_chain"]["chain_id"]
+                );
+                if index > 0 {
+                    assert_eq!(
+                        diag["codex_request_chain"]["previous_usage_event_id"],
+                        chain[index - 1].event_id
+                    );
+                }
+            }
+        }
+        let diag: serde_json::Value = serde_json::from_str(
+            events
+                .last()
+                .expect("event")
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diag"),
+        )
+        .expect("json");
+        assert_eq!(diag["codex_turn_state"]["outcome"], "model_fallback");
+        assert_eq!(diag["codex_turn_state"]["injected"], false);
+        assert_eq!(diag["codex_turn_state"]["is_compact"], true);
+        assert_eq!(diag["moderation_fallback"]["trace"]["trigger"], "turn_state_unavailable");
+        assert_eq!(diag["moderation_fallback_chain"]["attempt"], 2);
+    }
+    // A background result arriving later makes the same key use Codex again.
+    let key = store
+        .authenticate_bearer_secret("codex-secret")
+        .await
+        .expect("auth")
+        .expect("key");
+    let config = state
+        .admin_config_store
+        .get_admin_runtime_config()
+        .await
+        .expect("config");
+    let prepared =
+        llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
+            "/v1/responses",
+            "",
+            axum::http::Method::POST,
+            &HeaderMap::new(),
+            Bytes::from(json!({"model":"gpt-5.5","input":"hello"}).to_string()),
+            1 << 20,
+            "0.155.1",
+        )
+        .expect("prepared");
+    let account_auth = super::super::CodexAuthSnapshot {
+        access_token: "token".into(),
+        account_id: None,
+        installation_id: route.installation_id.clone(),
+        is_fedramp_account: false,
+    };
+    let injection = state
+        .codex_turn_state
+        .select(&key, &route, &account_auth, &prepared, &HeaderMap::new(), &config)
+        .expect("selection");
+    let mut envelope = vec![3u8; 217];
+    envelope[0] = 0x80;
+    envelope[1..9].copy_from_slice(&(chrono::Utc::now().timestamp() as u64).to_be_bytes());
+    let candidate = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(envelope);
+    let mut headers = HeaderMap::new();
+    headers.insert(HEADER, candidate.parse().expect("ticket header"));
+    let mut meta = super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+    state
+        .codex_turn_state
+        .observe(&injection, &headers, 200, &mut meta);
+    super::super::codex_turn_state::observe_completion(&meta, r#"{"type":"response.completed"}"#);
+    meta.codex_turn_state_feedback
+        .as_ref()
+        .expect("feedback")
+        .routing_diagnostics(StatusCode::OK, &meta);
+    let (status, _) = invoke(state, "/v1/responses", false, "hello").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(codex_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.lock().expect("calls").len(), 10);
+    match previous {
+        Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),
+        None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+    }
+    upstream_task.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn missing_turn_state_without_codex_accounts_still_uses_configured_chain() {
+    let fixture = TargetFixture {
+        first_status: 200,
+        ..Default::default()
+    };
+    let calls = fixture.calls.clone();
+    let (mut state, store, server) = setup(fixture).await;
+    store.codex_fallback.lock().expect("policy").enabled = false;
+    store.codex_turn_state_enabled.store(true, Ordering::SeqCst);
+    store
+        .moderation_snapshot
+        .lock()
+        .expect("snapshot")
+        .banned_sessions
+        .push(llm_access_core::store::ModerationBannedSessionRef {
+            session_key: "codex:key-usage:fallback-test-session".into(),
+            hit_key: "existing-ban".into(),
+            review_confirmed: false,
+        });
+    state.moderation_gate.reload().await.expect("reload");
+    let _held = state
+        .request_limiter
+        .try_acquire("key:key-usage".into(), Some(1), None)
+        .expect("hold source key limit");
+    state.global_request_limiter = crate::global_request_limiter::GlobalRequestLimiter::local(
+        Arc::new(StaticAdminConfigStore {
+            config: AdminRuntimeConfig {
+                global_request_rpm_limit: 1,
+                ..Default::default()
+            },
+        }),
+    );
+    let (status, _) = invoke(state.clone(), "/v1/responses", false, "hello").await;
+    state
+        .global_request_limiter
+        .admit()
+        .await
+        .expect("no-account fallback must leave the Codex admission budget untouched");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        calls.lock().expect("calls")[0].0[MODERATION_FALLBACK_TRIGGER_HEADER],
+        "codex_primary_error"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn missing_turn_state_when_codex_account_is_cooling_uses_chain() {
+    let fixture = TargetFixture {
+        first_status: 200,
+        ..Default::default()
+    };
+    let calls = fixture.calls.clone();
+    let (mut state, store, server) = setup(fixture).await;
+    store.codex_fallback.lock().expect("policy").enabled = false;
+    store.codex_turn_state_enabled.store(true, Ordering::SeqCst);
+    let route = codex_route_for_account("cooling-account", "token");
+    state
+        .codex_account_cooldowns
+        .mark_account_cooldown(&route.account_name, Duration::from_secs(60));
+    state.route_store = Arc::new(StaticRouteStore {
+        codex_route: route,
+        kiro_route: static_kiro_route(),
+    });
+    let (status, _) = invoke(state, "/v1/responses", false, "hello").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(calls.lock().expect("calls").len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn missing_turn_state_websocket_negotiates_http_before_accepting_connection() {
+    use axum::extract::ws::WebSocketUpgrade;
+    use tungstenite::client::IntoClientRequest;
+    let (state, store, target_server) = setup(TargetFixture::default()).await;
+    store.codex_fallback.lock().expect("policy").enabled = false;
+    store.codex_turn_state_enabled.store(true, Ordering::SeqCst);
+    let gateway = Router::new()
+        .route(
+            "/v1/responses",
+            get(
+                |State(state): State<super::super::ProviderState>,
+                 ws: WebSocketUpgrade,
+                 headers: HeaderMap,
+                 uri: axum::http::Uri| async move {
+                    super::super::codex_websocket_entry(state, ws, headers, uri).await
+                },
+            ),
+        )
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, gateway).await.expect("gateway");
+    });
+    let mut request = format!("ws://{address}/v1/responses")
+        .into_client_request()
+        .expect("request");
+    request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, "Bearer codex-secret".parse().expect("auth"));
+    match tokio_tungstenite::connect_async(request)
+        .await
+        .expect_err("requires HTTP")
+    {
+        tungstenite::Error::Http(response) => {
+            assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED)
+        },
+        error => panic!("unexpected error: {error}"),
+    }
+    server.abort();
+    target_server.abort();
 }
 
 #[tokio::test]
@@ -301,7 +639,7 @@ async fn codex_key_fallback_skips_keyword_review_and_existing_bans_for_all_http_
 }
 
 #[tokio::test]
-async fn codex_key_fallback_keeps_key_limits_and_rejects_unsupported_endpoints_locally() {
+async fn codex_key_fallback_bypasses_source_key_limits_and_keeps_protocol_errors_observable() {
     let fixture = TargetFixture {
         first_status: 200,
         second_status: 200,
@@ -321,16 +659,22 @@ async fn codex_key_fallback_keeps_key_limits_and_rejects_unsupported_endpoints_l
         invoke(state.clone(), "/v1/responses", false, "hello")
             .await
             .0,
-        StatusCode::TOO_MANY_REQUESTS
+        StatusCode::OK
     );
     drop(permit);
     assert_eq!(
         invoke(state.clone(), "/v1/responses/compact", false, "hello")
             .await
             .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(calls.lock().expect("valid key fallback fixture").len(), 3);
+    assert_eq!(
+        invoke(state.clone(), "/api/codex-gateway/v1/files", false, "hello")
+            .await
+            .0,
         StatusCode::BAD_REQUEST
     );
-    assert!(calls.lock().expect("valid key fallback fixture").is_empty());
     let response = super::super::provider_entry(
         state,
         Request::builder()
@@ -381,7 +725,7 @@ fn codex_key_fallback_config_rejects_invalid_chains_and_preserves_order() {
 
 
 #[tokio::test]
-async fn codex_key_fallback_obeys_key_order_and_stops_using_chain_when_disabled() {
+async fn codex_key_fallback_obeys_key_order_and_disabled_direct_mode_still_falls_back() {
     let fixture = TargetFixture {
         first_status: 200,
         second_status: 200,
@@ -404,11 +748,8 @@ async fn codex_key_fallback_obeys_key_order_and_stops_using_chain_when_disabled(
         assert_eq!(calls[0].0[header::AUTHORIZATION], "Bearer antigravity-secret");
     }
     store.codex_fallback.lock().expect("key policy").enabled = false;
-    assert_eq!(
-        invoke(state, "/v1/responses", false, "hello").await.0,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(calls.lock().expect("calls").len(), 1);
+    assert_eq!(invoke(state, "/v1/responses", false, "hello").await.0, StatusCode::OK);
+    assert_eq!(calls.lock().expect("calls").len(), 2);
     server.abort();
 }
 
@@ -537,4 +878,262 @@ async fn codex_key_fallback_hot_toggle_stops_existing_websocket_before_next_gene
     }
     gateway_task.abort();
     upstream_task.abort();
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize process-global Codex fixture URL")]
+async fn codex_primary_errors_enter_chain_once_and_share_one_request_payload() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream lock");
+    let primary_calls = Arc::new(AtomicUsize::new(0));
+    let status = Arc::new(std::sync::atomic::AtomicU16::new(500));
+    let seen = primary_calls.clone();
+    let response_status = status.clone();
+    let upstream = Router::new().route("/v1/responses", post(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let status = response_status.load(Ordering::SeqCst);
+        async move { (StatusCode::from_u16(status).expect("status"), Json(json!({"error":{"message":"primary fixture failure","code":"upstream_error"}}))) }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
+    std::env::set_var(
+        "CODEX_UPSTREAM_BASE_URL",
+        format!("http://{}", listener.local_addr().expect("address")),
+    );
+    let primary_server = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.expect("serve");
+    });
+    for code in [400, 401, 403, 429, 500, 502, 503, 200] {
+        status.store(code, Ordering::SeqCst);
+        primary_calls.store(0, Ordering::SeqCst);
+        let fixture = TargetFixture {
+            first_status: 503,
+            second_status: 200,
+            ..Default::default()
+        };
+        let calls = fixture.calls.clone();
+        let (mut state, store, server) = setup(fixture).await;
+        store.codex_fallback.lock().expect("config").enabled = false;
+        state.route_store = Arc::new(StaticRouteStore {
+            codex_route: codex_route_for_account("primary", "token"),
+            kiro_route: static_kiro_route(),
+        });
+        let (result, body) = invoke(state, "/v1/responses", false, "hello").await;
+        assert_eq!(result, StatusCode::OK, "primary {code}: {body}");
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1, "no primary retry for {code}");
+        assert_eq!(calls.lock().expect("calls").len(), 2);
+        let events = store.usage_events.lock().expect("events");
+        assert_eq!(events.len(), 3, "{code}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.full_request_json.is_some())
+                .count(),
+            1
+        );
+        for (index, event) in events.iter().enumerate() {
+            let diag: serde_json::Value =
+                serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("diag"))
+                    .expect("json");
+            assert_eq!(diag["codex_request_chain"]["request_usage_event_id"], events[0].event_id);
+            if index > 0 {
+                assert_eq!(
+                    diag["codex_request_chain"]["previous_usage_event_id"],
+                    events[index - 1].event_id
+                );
+                assert_eq!(
+                    diag["moderation_fallback"]["trace"]["source_usage_event_id"],
+                    event.event_id
+                );
+            }
+        }
+        server.abort();
+    }
+    match previous {
+        Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),
+        None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+    }
+    primary_server.abort();
+}
+
+#[tokio::test]
+async fn codex_key_and_global_limits_enter_chain_and_all_chain_errors_surface_last() {
+    for global in [false, true] {
+        for last_status in [200, 429] {
+            let fixture = TargetFixture {
+                first_status: 503,
+                second_status: last_status,
+                ..Default::default()
+            };
+            let calls = fixture.calls.clone();
+            let (mut state, store, server) = setup(fixture).await;
+            store.codex_fallback.lock().expect("config").enabled = false;
+            let mut route = codex_route_for_account("primary", "token");
+            route.request_max_concurrency = Some(1);
+            state.route_store = Arc::new(StaticRouteStore {
+                codex_route: route,
+                kiro_route: static_kiro_route(),
+            });
+            let _held = state
+                .request_limiter
+                .try_acquire("key:key-usage".into(), Some(1), None)
+                .expect("held permit");
+            if global {
+                state.global_request_limiter =
+                    crate::global_request_limiter::GlobalRequestLimiter::local(Arc::new(
+                        StaticAdminConfigStore {
+                            config: AdminRuntimeConfig {
+                                global_request_rpm_limit: 1,
+                                ..Default::default()
+                            },
+                        },
+                    ));
+                state
+                    .global_request_limiter
+                    .admit()
+                    .await
+                    .expect("first admitted");
+            }
+            let (result, _) = invoke(state, "/v1/responses", false, "hello").await;
+            assert_eq!(result.as_u16(), last_status);
+            assert_eq!(calls.lock().expect("calls").len(), 2);
+            let events = store.usage_events.lock().expect("events");
+            assert_eq!(events.len(), 3);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.full_request_json.is_some())
+                    .count(),
+                1
+            );
+            server.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn codex_stream_failure_after_live_text_continues_through_failed_fallback() {
+    use futures_util::StreamExt;
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream lock");
+    for code in [429, 502, 503] {
+        for endpoint in ["/v1/responses", "/v1/chat/completions", "/api/codex-gateway/v1/messages"]
+        {
+            let release = Arc::new(tokio::sync::Notify::new());
+            let release_upstream = release.clone();
+            let upstream = Router::new().route("/v1/responses", post(move || {
+                let release = release_upstream.clone();
+                async move {
+                    let frames = async_stream::stream! {
+                        let events = [
+                            json!({"type":"response.created","response":{"id":"primary-response","output":[]}}),
+                            json!({"type":"response.output_item.added","output_index":0,"item":{"id":"primary-msg","type":"message","role":"assistant","content":[]}}),
+                            json!({"type":"response.content_part.added","output_index":0,"content_index":0,"item_id":"primary-msg","part":{"type":"output_text","text":""}}),
+                            json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"primary-msg","delta":"primary partial"}),
+                        ];
+                        for event in events { yield Ok::<_, std::io::Error>(Bytes::from(format!("event: {}\ndata: {}\n\n", event["type"].as_str().expect("type"), event))); }
+                        release.notified().await;
+                        let kind = match code { 429 => "rate_limit_exceeded", 503 => "overloaded_error", _ => "server_error" };
+                        yield Ok(Bytes::from(format!("event: response.failed\ndata: {}\n\n", json!({"type":"response.failed","response":{"error":{"code":kind,"message":"primary mid-stream failure"}}}))));
+                    };
+                    ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(frames)).into_response()
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
+            std::env::set_var(
+                "CODEX_UPSTREAM_BASE_URL",
+                format!("http://{}", listener.local_addr().expect("address")),
+            );
+            let upstream_task = tokio::spawn(async move {
+                axum::serve(listener, upstream).await.expect("server");
+            });
+            let fixture = TargetFixture {
+                first_stream_error: code,
+                ..Default::default()
+            };
+            let calls = fixture.calls.clone();
+            let (mut state, store, server) = setup(fixture).await;
+            store.codex_fallback.lock().expect("policy").enabled = false;
+            state.route_store = Arc::new(StaticRouteStore {
+                codex_route: codex_route_for_account("primary", "token"),
+                kiro_route: static_kiro_route(),
+            });
+            let response =
+                super::super::provider_entry(state, request(endpoint, true, "hello")).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut stream = response.into_body().into_data_stream();
+            let mut wire = String::new();
+            while !wire.contains("primary partial") {
+                let chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                    .await
+                    .expect("live text")
+                    .expect("chunk")
+                    .expect("body");
+                wire.push_str(&String::from_utf8_lossy(&chunk));
+            }
+            assert!(calls.lock().expect("calls").is_empty(), "text must be live before fallback");
+            release.notify_one();
+            while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("fallback completes")
+            {
+                wire.push_str(&String::from_utf8_lossy(&chunk.expect("stream body")));
+            }
+            assert_eq!(calls.lock().expect("calls").len(), 2, "{endpoint}: {code}: {wire}");
+            assert!(wire.contains("hello"), "{wire}");
+            assert!(!wire.contains("event: error"), "{wire}");
+            assert!(!wire.contains("mid-stream failure"), "{wire}");
+            // Source stream guards journal on drop; wait only for their local
+            // test-store writes, not for an upstream timer.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if store.usage_events.lock().expect("events").len() == 3 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("all attempts journaled");
+            let events = store.usage_events.lock().expect("events");
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.full_request_json.is_some())
+                    .count(),
+                1
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.status_code >= 400)
+                    .count(),
+                2
+            );
+            let owner = events
+                .iter()
+                .find(|event| event.full_request_json.is_some())
+                .expect("owner");
+            for event in events.iter() {
+                let diag: serde_json::Value =
+                    serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("diag"))
+                        .expect("json");
+                assert_eq!(diag["codex_request_chain"]["request_usage_event_id"], owner.event_id);
+            }
+            drop(events);
+            match previous {
+                Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),
+                None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+            }
+            upstream_task.abort();
+            server.abort();
+        }
+    }
 }

@@ -121,11 +121,13 @@ impl ResponseFeedback {
         };
         p.business_responses += 1;
         let mut fingerprint = None;
+        let mut issued_at_ms = None;
         let mut blocks = None;
         let mut replaced_fingerprint = None;
         let mut accepted = false;
         let outcome = match Ticket::parse(value) {
             Ok(ticket) => {
+                issued_at_ms = Some(ticket.issued_at_ms);
                 blocks = Some(ticket.blocks);
                 fingerprint = Some(ticket.fingerprint.clone());
                 let admission = p.slots.offer(
@@ -150,9 +152,18 @@ impl ResponseFeedback {
         result["accepted"] = json!(accepted);
         result["fingerprint"] = json!(fingerprint);
         result["blocks"] = json!(blocks);
+        result["issued_at_ms"] = json!(issued_at_ms);
+        result["expires_at_ms"] =
+            json!(issued_at_ms.map(|at| at + config.state_ttl_seconds as i64 * 1000));
         result["replaced_fingerprint"] = json!(replaced_fingerprint);
         result["pool_size"] = json!(pool_size);
+        let proxy = Some(self.injection.response_egress.diagnostic(&state.proxies));
         state.events.push_front(ProbeEvent {
+            proxy,
+            event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
+            selection: None,
+            issued_at_ms,
+            expires_at_ms: issued_at_ms.map(|at| at + config.state_ttl_seconds as i64 * 1000),
             source: TicketSource::Business,
             request_kind: self.injection.diagnostic["request_kind"]
                 .as_str()
@@ -181,6 +192,7 @@ impl ResponseFeedback {
             duration_ms: meta.started_at.elapsed().as_millis() as u64,
             // Business usage belongs to the existing usage record, never probe totals.
             input_tokens: 0,
+            input_cached_tokens: 0,
             output_tokens: 0,
         });
         state.events.truncate(200);

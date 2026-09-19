@@ -1,3 +1,5 @@
+use llm_access_core::usage::UsageEvent;
+
 use super::{super::PostgresControlRepository, *};
 
 async fn seed_turn_state_proxy_bindings(url: &str) -> Vec<String> {
@@ -252,6 +254,7 @@ async fn codex_turn_state_round_trips_through_admin_auth_and_restart() {
     config.codex_turn_state.collection_model = "probe-model".into();
     config.codex_turn_state.proxy_group_id = Some("group-a".into());
     config.proxy_groups = vec![llm_access_core::store::ProxyGroup {
+        proxy_weights: std::collections::BTreeMap::from([("proxy-a".into(), 9)]),
         id: "group-a".into(),
         name: "Collection".into(),
         enabled: true,
@@ -269,6 +272,37 @@ async fn codex_turn_state_round_trips_through_admin_auth_and_restart() {
         .expect("read persisted config");
     assert_eq!(saved.codex_turn_state, config.codex_turn_state);
     assert_eq!(saved.proxy_groups, config.proxy_groups);
+}
+
+#[tokio::test]
+async fn turn_state_missing_ticket_migration_preserves_other_settings() {
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let _guard = test_db_guard().await;
+    reset_test_db(&url).await.expect("isolated database");
+    let repo = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("repo");
+    let mut config = repo.get_admin_runtime_config().await.expect("config");
+    config.codex_turn_state.state_fallback = llm_access_core::store::TurnStateFallback::Strict;
+    config.codex_turn_state.collection_model = "custom-collection-model".into();
+    config.codex_turn_state.bind_ticket_to_proxy = true;
+    repo.update_admin_runtime_config(config.clone())
+        .await
+        .expect("save old policy");
+    let client = SqlxClient::connect(&url).await.expect("client");
+    client
+        .batch_execute("DELETE FROM llm_access_schema_migrations WHERE version = 106")
+        .await
+        .expect("migration marker");
+    let restarted = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("apply migration");
+    let saved = restarted.get_admin_runtime_config().await.expect("saved");
+    config.codex_turn_state.state_fallback = llm_access_core::store::TurnStateFallback::ModelChain;
+    assert_eq!(saved.codex_turn_state, config.codex_turn_state);
 }
 
 #[tokio::test]
@@ -323,4 +357,80 @@ async fn turn_state_proxy_binding_migration_is_opt_in_and_preserves_other_settin
             .codex_turn_state
             .bind_ticket_to_proxy
     );
+}
+
+#[tokio::test]
+async fn turn_state_background_rollup_persists_account_only_and_replay_is_idempotent() {
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let _guard = test_db_guard().await;
+    reset_test_db(&url).await.expect("isolated database");
+    seed_turn_state_proxy_bindings(&url).await;
+    let repo = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("repository");
+    let event = UsageEvent {
+        event_id: "turn-state-probe".into(),
+        provider_type: ProviderType::Codex,
+        account_name: Some("fixed-a".into()),
+        model: Some("gpt-6-astra".into()),
+        created_at_ms: 1,
+        input_uncached_tokens: 12,
+        input_cached_tokens: 8,
+        output_tokens: 3,
+        ..Default::default()
+    };
+    let batch = UsageRollupBatch::from_usage_events(
+        "probe-batch".into(),
+        None,
+        1,
+        std::slice::from_ref(&event),
+    )
+    .expect("batch");
+    assert!(batch.deltas.is_empty());
+    assert_eq!(
+        repo.apply_usage_rollup_batches(std::slice::from_ref(&batch))
+            .await
+            .expect("persist")
+            .applied_batch_count,
+        1
+    );
+    assert_eq!(
+        repo.apply_usage_rollup_batches(std::slice::from_ref(&batch))
+            .await
+            .expect("replay")
+            .already_applied_batch_count,
+        1
+    );
+    let usage = repo
+        .get_admin_account_usage(ProviderType::Codex, "fixed-a")
+        .await
+        .expect("usage")
+        .expect("account");
+    assert_eq!(
+        (usage.input_uncached_tokens, usage.input_cached_tokens, usage.output_tokens),
+        (12, 8, 3)
+    );
+    assert_eq!(usage.billable_tokens, 0);
+    // The direct store path follows the same account-only ownership rule.
+    repo.apply_usage_rollups_batch(&[event])
+        .await
+        .expect("direct rollup");
+    let usage = repo
+        .get_admin_account_usage(ProviderType::Codex, "fixed-a")
+        .await
+        .expect("usage")
+        .expect("account");
+    assert_eq!(
+        (usage.input_uncached_tokens, usage.input_cached_tokens, usage.output_tokens),
+        (24, 16, 6)
+    );
+    let client = SqlxClient::connect(&url).await.expect("connection");
+    let rows = client
+        .query("SELECT key_id FROM llm_key_usage_rollups WHERE key_id = ''", &[])
+        .await
+        .expect("key rollups");
+    assert!(rows.is_empty());
 }

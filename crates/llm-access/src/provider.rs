@@ -26,6 +26,7 @@ mod codex_upstream_error;
 mod codex_websocket;
 mod entry;
 mod errors;
+mod fallback_stream;
 mod kiro_capabilities;
 mod kiro_dispatch;
 mod kiro_error;

@@ -1,7 +1,7 @@
 //! Policies for account-bound Codex turn-state collection and reusable proxy
 //! groups.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,17 @@ pub struct ProxyGroup {
     /// Ordered existing proxy IDs; connection credentials remain in proxy
     /// storage.
     pub proxy_config_ids: Vec<String>,
+    /// Relative sampling weights. Unspecified members have weight 1; zero
+    /// excludes a member from collection without removing its membership.
+    #[serde(default)]
+    pub proxy_weights: BTreeMap<String, u32>,
+}
+
+impl ProxyGroup {
+    /// Probability is this weight divided by the available members' total.
+    pub fn weight(&self, proxy_id: &str) -> u32 {
+        self.proxy_weights.get(proxy_id).copied().unwrap_or(1)
+    }
 }
 
 /// Collection strategy, independent of each API key's injection switch.
@@ -51,8 +62,10 @@ pub enum TurnStateAccountMode {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnStateFallback {
-    /// Preserve normal routing and account-ownership checks without injection.
+    /// Dispatch through the key's independent managed model chain.
     #[default]
+    ModelChain,
+    /// Preserve normal routing and account-ownership checks without injection.
     Passthrough,
     /// Reject before dispatch; collection remains exclusively in the
     /// background.
@@ -121,7 +134,7 @@ impl Default for CodexTurnStateConfig {
             check_interval_seconds: 30,
             idle_lifetime_seconds: 1800,
             max_sessions: 4096,
-            state_fallback: TurnStateFallback::Passthrough,
+            state_fallback: TurnStateFallback::ModelChain,
             bind_ticket_to_proxy: false,
         }
     }
@@ -191,6 +204,46 @@ pub fn validate_proxy_groups(groups: &[ProxyGroup]) -> Result<(), String> {
         {
             return Err("proxy groups require 1..=1024 distinct proxy slot IDs".into());
         }
+        if group
+            .proxy_weights
+            .iter()
+            .any(|(id, weight)| !members.contains(id) || *weight > 10_000)
+            || (group.enabled
+                && group
+                    .proxy_config_ids
+                    .iter()
+                    .all(|id| group.weight(id) == 0))
+        {
+            return Err("proxy weights must reference group members, be between 0 and 10000, and \
+                        include a positive weight in enabled groups"
+                .into());
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_weights_default_to_equal_and_validate_members_and_zero_pool() {
+        let mut group: ProxyGroup = serde_json::from_value(serde_json::json!({
+            "id":"group", "name":"Collection", "enabled":true, "proxy_config_ids":["a","b"]
+        }))
+        .expect("existing group without weights");
+        assert_eq!((group.weight("a"), group.weight("b")), (1, 1));
+        group.proxy_weights.insert("a".into(), 3);
+        assert!(validate_proxy_groups(&[group.clone()]).is_ok());
+        group.proxy_weights.insert("missing".into(), 1);
+        assert!(validate_proxy_groups(&[group.clone()]).is_err());
+        group.proxy_weights.remove("missing");
+        group.proxy_weights.insert("a".into(), 10_001);
+        assert!(validate_proxy_groups(&[group.clone()]).is_err());
+        group.proxy_weights.insert("a".into(), 0);
+        group.proxy_weights.insert("b".into(), 0);
+        assert!(validate_proxy_groups(&[group.clone()]).is_err());
+        group.enabled = false;
+        assert!(validate_proxy_groups(&[group]).is_ok());
+    }
 }

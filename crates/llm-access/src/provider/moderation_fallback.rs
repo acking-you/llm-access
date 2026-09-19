@@ -174,19 +174,37 @@ pub(super) fn is_moderation_fallback_hop(headers: &HeaderMap) -> bool {
 }
 
 fn new_moderation_fallback_trace(input: &ModerationFallbackInput) -> ModerationFallbackTrace {
+    let diagnostics = input
+        .usage_meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .unwrap_or_default();
+    let request_chain = serde_json::from_value::<llm_access_core::usage::UsageRequestChain>(
+        diagnostics["codex_request_chain"].clone(),
+    )
+    .ok();
+    let source_usage_event_id = request_chain
+        .as_ref()
+        .and_then(|chain| chain.attempt_usage_event_ids.get(chain.attempt))
+        .cloned()
+        .unwrap_or_else(|| format!("llm-usage-{}", uuid::Uuid::new_v4()));
     ModerationFallbackTrace {
-        trigger: if input.key.codex_fallback.enabled {
-            if input.usage_meta.structured_review_context.is_some() {
+        trigger: match diagnostics["codex_key_route"]["trigger"].as_str() {
+            Some("turn_state_unavailable") => "turn_state_unavailable",
+            Some("codex_primary_error") => "codex_primary_error",
+            _ if input.key.codex_fallback.enabled
+                && input.usage_meta.structured_review_context.is_some() =>
+            {
                 "key_route_review"
-            } else {
-                "key_route"
-            }
-        } else {
-            "moderation"
+            },
+            _ if input.key.codex_fallback.enabled => "key_route",
+            _ => "moderation",
         }
         .into(),
+        source_usage_event_id,
+        request_chain,
         invocation_id: uuid::Uuid::new_v4().to_string(),
-        source_usage_event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
         cursor_usage_event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
         review_id: input.review_id.clone(),
         source_key_id: input.key.key_id.clone(),
@@ -304,6 +322,12 @@ async fn dispatch_fallback_attempt(
         .header(MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER, &trace.source_provider)
         .header(header::CONTENT_TYPE, "application/json")
         .body(upstream_body.clone());
+    if let Some(chain) = &trace.request_chain {
+        request = request.header(
+            llm_access_core::usage::REQUEST_CHAIN_HEADER,
+            serde_json::to_string(chain).expect("request chain serializes"),
+        );
+    }
     if input.config.provider_type == "cursor" {
         request = request
             .header("x-llm-access-cursor-cache-rate-bps", input.key.cursor_cache_hit_rate_bps);
@@ -975,7 +999,12 @@ fn fallback_url(
     query: Option<&str>,
 ) -> Result<String, &'static str> {
     let target_path = match endpoint {
-        "/v1/responses" | "/v1/chat/completions" | "/v1/messages" => endpoint,
+        "/v1/responses"
+        | "/v1/responses/compact"
+        | "/v1/guardian"
+        | "/v1/guardian-classifier"
+        | "/v1/chat/completions"
+        | "/v1/messages" => endpoint,
         "/cc/v1/messages" => "/v1/messages",
         _ => return Err("moderation fallback does not support this endpoint"),
     };
@@ -1037,6 +1066,7 @@ fn should_forward_request_header(name: &HeaderName) -> bool {
             | MODERATION_FALLBACK_INVOCATION_HEADER
             | MODERATION_FALLBACK_SOURCE_USAGE_HEADER
             | MODERATION_FALLBACK_CURSOR_USAGE_HEADER
+            | llm_access_core::usage::REQUEST_CHAIN_HEADER
             | llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER
             | MODERATION_FALLBACK_REVIEW_HEADER
             | MODERATION_FALLBACK_SOURCE_KEY_HEADER

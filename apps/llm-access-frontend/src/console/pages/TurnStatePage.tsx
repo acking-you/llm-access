@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
+import { TurnStateProxyEditor } from "../turn-state-proxy-editor";
 import { DataTable, ErrorNotice, PageHeader, Panel, Pill, ProgressBar, RefreshButton, StatStrip, TypedActionDialog, type Column } from "../components";
 import { gatewayApi } from "../gateway-api";
 import { asObject, compactNumber, formatTime, listAt, numberValue, pathValue, text, type JsonObject, type JsonValue } from "../model";
 
 export const turnStateOutcome = (value: unknown) => ({
-  injected: "已注入", ticket_unavailable: "暂无可用票据", key_disabled: "Key 已关闭", account_paused: "账号暂停",
+  primary_unavailable: "主链路不可用，进入独立模型链", injected: "已注入", model_fallback: "缺票，进入独立模型链", turn_state_http_required: "缺票 fallback 需要 HTTP", ticket_unavailable: "暂无可用票据", key_disabled: "Key 已关闭", account_paused: "账号暂停",
   waiting_for_collection: "等待采集", accepted: "已入池", duplicate: "票据已存在", not_newer: "未延长有效期", response_not_completed: "请求未完整成功", account_changed: "账号已变化", shape_mismatch: "块数不匹配", state_time_rejected: "时间校验失败",
   proxy_group_unavailable: "代理组无可用出口", transport_error: "网络失败", probe_timeout: "采集超时",
   incomplete_response: "响应未完成", missing_state_header: "响应没有票据", invalid_state_envelope: "票据格式不符",
@@ -80,11 +81,11 @@ export function TurnStatePage() {
     <Panel title="代理组" meta="复用系统代理槽位及当前节点的连接配置" actions={<button onClick={() => { setGroup({ id: crypto.randomUUID(), name: "", enabled: true, proxy_config_ids: [] }); setDialogError(null); }}>新建代理组</button>}>
       <DataTable rows={groups} columns={[
         { key: "name", label: "名称" }, { key: "enabled", label: "状态", render: (r) => <Pill tone={r.enabled ? "success" : "neutral"}>{r.enabled ? "启用" : "停用"}</Pill> },
-        { key: "proxy_config_ids", label: "代理成员", render: (r) => (Array.isArray(r.proxy_config_ids) ? r.proxy_config_ids : []).map((id) => text(proxies.find((p) => p.id === id)?.name, text(id))).join("、") },
+        { key: "proxy_config_ids", label: "代理成员 / 权重", render: (r) => (Array.isArray(r.proxy_config_ids) ? r.proxy_config_ids : []).map((id) => `${text(proxies.find((p) => p.id === id)?.name, text(id))} × ${numberValue(asObject(r.proxy_weights)[text(id)], 1)}`).join("、") },
         { key: "id", label: "采集使用", render: (r) => r.id === config.proxy_group_id ? "当前采集组" : "—" },
       ]} rowActions={(r) => <><button onClick={() => { setGroup(r); setDialogError(null); }}>编辑</button><button disabled={pending || r.id === config.proxy_group_id} title={r.id === config.proxy_group_id ? "先在策略中取消使用此组" : "移除代理组"} onClick={() => void save({ proxy_groups: groups.filter((g) => g.id !== r.id) })}>移除</button></>} emptyDescription="没有代理组、后台采集开启且有启用注入的 Codex Key 时，调度器会从账号当前绑定的有效代理自动建立默认组。没有可用代理时沿用账号出口。" />
       <p className="small"><a href="/console/system/proxies">管理系统代理池</a> · 默认组包含账号固定代理及继承的 Codex 全局代理，去重并排除直连、已停用和不存在的代理。生成后可编辑，不自动改写成员；已有代理组时保留原配置。组只引用代理 ID，不复制地址和密码。</p>
-      <p className="muted small">采集按组内顺序轮转，每个账号记录自己的进度，跳过当前节点停用或不存在的代理；每轮最多尝试 {String(config.max_probes_per_round)} 个，下一轮继续。每轮间隔至少 {String(config.probe_cooldown_seconds)} 秒，达到票据目标后停止补票；指定组没有可用成员时暂停采集。</p>
+      <p className="muted small">每次按权重随机抽取，可连续抽中同一代理；概率为该代理权重除以当前可用成员总权重。跳过权重为 0、停用或不存在的代理。每轮最多尝试 {String(config.max_probes_per_round)} 次，间隔至少 {String(config.probe_cooldown_seconds)} 秒，票据充足后停止补票。</p>
     </Panel>
     <Panel title="Key 注入观测" meta={<span>本节点活跃 Key · <a href="/console/codex/keys">修改各 Key 开关</a></span>}>
       <DataTable rows={keys} columns={[
@@ -93,21 +94,21 @@ export function TurnStatePage() {
         { key: "last_seen_ms", label: "最近请求", render: (r) => formatTime(r.last_seen_ms) },
       ]} />
     </Panel>
-    <Panel title="票据补充事件" meta="最近 200 条；票据原文不出现在日志中">
+    <Panel title="票据补充事件" meta={<span>本节点最近 200 条 · <a href="/console/usage?provider=codex&endpoint=%2Finternal%2Fcodex%2Fturn-state%2Fprobe&source=all">查看持久化采集历史</a></span>}>
       <DataTable rows={events} columns={[
         { key: "at_ms", label: "时间", render: (r) => formatTime(r.at_ms) }, { key: "source", label: "来源", render: (r) => r.source === "business" ? "业务回票" : "后台采集" }, { key: "account_name", label: "账号" }, { key: "model", label: "请求模型" }, { key: "request_kind", label: "请求类型", render: (r) => r.is_compact ? <Pill tone="info">Compact</Pill> : text(r.request_kind) },
         { key: "proxy_name", label: "出口", render: (r) => text(r.proxy_name, "账号出口") },
+        { key: "selection", label: "轮次 / 抽取概率", render: (r) => r.selection ? <><div className="mono">{text(pathValue(r, "selection.round_id"))}</div><small>第 {text(pathValue(r, "selection.attempt"))} 次 · 权重 {text(pathValue(r, "selection.weight"))} / {text(pathValue(r, "selection.total_weight"))}</small></> : "—" },
         { key: "result", label: "结果", render: (r) => <Pill tone={r.result === "accepted" ? "success" : "warning"}>{turnStateOutcome(r.result)}</Pill> },
         { key: "fingerprint", label: "票据 / 被替换票据", render: (r) => <span className="mono">{text(r.fingerprint)}{r.replaced_fingerprint ? ` ← ${text(r.replaced_fingerprint)}` : ""}</span> }, { key: "pool_size", label: "池内张数" },
         { key: "http_status", label: "HTTP" }, { key: "blocks", label: "Blocks" }, { key: "duration_ms", label: "耗时 ms" },
+        { key: "issued_at_ms", label: "签发 / 到期", render: (r) => r.issued_at_ms ? <>{formatTime(r.issued_at_ms)}<br />{formatTime(r.expires_at_ms)}</> : "—" },
         { key: "input_tokens", label: "Input / Output", render: (r) => r.source === "business" ? "计入业务 Usage" : r.usage_missing ? "上游未报告" : r.attempted === false ? "未请求" : `${compactNumber(r.input_tokens)} / ${compactNumber(r.output_tokens)}` },
       ]} />
     </Panel>
     <TypedActionDialog open={settings !== null} title="Turn-state 全局策略" description="采集默认开启、standby 模式；注入开关在每个 Codex Key 中配置。默认票据只绑定账号，请求沿用账号原有代理。开启「票据绑定代理」后，注入请求改用票据采集时的出口；无票据时仍按缺票策略处理。关闭后台采集后，业务仍可补票。" initialValue={settings ?? {}} pending={pending} error={dialogError} sparse={false}
-      fieldOptions={{ refresh_mode: ["standby", "on_demand"].map((value) => ({ value, label: value })), account_mode: ["auto", "personal", "team"].map((value) => ({ value, label: value })), state_fallback: [{ value: "passthrough", label: "无票据时正常请求" }, { value: "strict", label: "无票据时拒绝请求" }], proxy_group_id: [{ value: "", label: "账号原有出口" }, ...groups.map((g) => ({ value: text(g.id), label: text(g.name) }))] }}
+      fieldOptions={{ refresh_mode: ["standby", "on_demand"].map((value) => ({ value, label: value })), account_mode: ["auto", "personal", "team"].map((value) => ({ value, label: value })), state_fallback: [{ value: "model_chain", label: "无票据时进入 Key 的独立模型链（默认）" }, { value: "passthrough", label: "无票据时正常请求" }, { value: "strict", label: "无票据时拒绝请求" }], proxy_group_id: [{ value: "", label: "账号原有出口" }, ...groups.map((g) => ({ value: text(g.id), label: text(g.name) }))] }}
       onClose={() => setSettings(null)} onSubmit={(value) => { const next = { ...asObject(value) }; if (!next.proxy_group_id) next.proxy_group_id = null; void save({ codex_turn_state: next }); }} />
-    <TypedActionDialog open={group !== null} title="采集代理组" description="从已有代理池选择成员；采集依次尝试可用成员，遵守账号并发和 RPM。" initialValue={group ?? {}} pending={pending} error={dialogError} sparse={false}
-      fieldMultiOptions={{ proxy_config_ids: proxies.map((p) => ({ value: text(p.id), label: `${text(p.name)} · ${text(p.status)}` })) }}
-      onClose={() => setGroup(null)} onSubmit={(value) => { const next = asObject(value); void save({ proxy_groups: [...groups.filter((g) => g.id !== group?.id), next] }); }} />
+    <TurnStateProxyEditor group={group} proxies={proxies} pending={pending} error={dialogError} onChange={setGroup} onClose={() => setGroup(null)} onSubmit={() => { if (group) void save({ proxy_groups: [...groups.filter((g) => g.id !== group.id), group] }); }} />
   </>;
 }

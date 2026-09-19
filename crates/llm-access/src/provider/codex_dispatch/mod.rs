@@ -12,6 +12,7 @@
 //!                         -> classify recoverable error -> cooldown/failover
 //! ```
 
+pub(super) mod automatic;
 mod cpu;
 mod diagnostics;
 mod dispatch;
@@ -20,12 +21,12 @@ mod response;
 mod retry;
 mod stream;
 
+pub use automatic::dispatch_codex_proxy;
 use diagnostics::*;
 pub(super) use diagnostics::{
     capture_codex_local_rpm_rejection, codex_status_for_error_class,
     maybe_record_codex_upstream_policy_ban,
 };
-pub use dispatch::dispatch_codex_proxy;
 use dispatch::{CodexPreflightEvent, CodexUpstreamOutcome};
 pub use response::codex_status_from_error_json_value;
 use response::{adapt_codex_upstream_response, adapt_codex_upstream_response_from_parts};

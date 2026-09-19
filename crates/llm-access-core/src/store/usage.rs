@@ -345,16 +345,18 @@ impl UsageRollupBatch {
         let mut account_model_deltas =
             BTreeMap::<(String, String, String, String), AccountModelUsageRollupDelta>::new();
         for event in events {
-            let delta = KeyUsageRollupDelta::from_usage_event(event)?;
-            if let Some(last_used_at_ms) = delta.last_used_at_ms {
-                let key = (delta.key_id.clone(), last_used_at_ms);
-                let count = last_used_counts.entry(key).or_insert(0);
-                *count = count.saturating_add(1);
+            if !event.key_id.is_empty() {
+                let delta = KeyUsageRollupDelta::from_usage_event(event)?;
+                if let Some(last_used_at_ms) = delta.last_used_at_ms {
+                    let key = (delta.key_id.clone(), last_used_at_ms);
+                    let count = last_used_counts.entry(key).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+                deltas
+                    .entry(delta.key_id.clone())
+                    .and_modify(|current| current.add_assign(&delta))
+                    .or_insert(delta);
             }
-            deltas
-                .entry(delta.key_id.clone())
-                .and_modify(|current| current.add_assign(&delta))
-                .or_insert(delta);
             if let Some(delta) = AccountModelUsageRollupDelta::from_usage_event(event) {
                 let key = delta.aggregation_key();
                 account_model_deltas
@@ -912,6 +914,27 @@ mod tests {
         provider::{ProtocolFamily, ProviderType},
         usage::{UsageEvent, UsageStreamDetails, UsageTiming},
     };
+
+    #[test]
+    fn background_usage_counts_account_tokens_without_key_quota_or_missing_key_delta() {
+        let event = UsageEvent {
+            account_name: Some("collector-account".into()),
+            model: Some("gpt-6-astra".into()),
+            input_uncached_tokens: 12,
+            input_cached_tokens: 8,
+            output_tokens: 3,
+            ..Default::default()
+        };
+        let batch = UsageRollupBatch::from_usage_events("background".into(), None, 1, &[event])
+            .expect("batch");
+        assert!(batch.deltas.is_empty());
+        assert!(batch.last_used_at_ms_counts.is_empty());
+        assert_eq!(batch.source_event_count, 1);
+        assert_eq!(batch.account_model_deltas.len(), 1);
+        assert_eq!(batch.account_model_deltas[0].input_uncached_tokens, 12);
+        assert_eq!(batch.account_model_deltas[0].input_cached_tokens, 8);
+        assert_eq!(batch.account_model_deltas[0].output_tokens, 3);
+    }
 
     #[test]
     fn rollup_treats_malformed_credit_as_missing_without_dropping_batch() {

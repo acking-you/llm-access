@@ -3658,7 +3658,12 @@ fn spawn_live_events_with_late_retries(
                     .managed_context
                     .as_ref()
                     .and_then(|context| context.request_metadata.moderation_fallback.as_ref())
-                    .is_some_and(|trace| trace.trigger == "key_route"),
+                    .is_some_and(|trace| {
+                        matches!(
+                            trace.trigger.as_str(),
+                            "key_route" | "turn_state_unavailable" | "codex_primary_error"
+                        )
+                    }),
             };
             let retry_policy =
                 LiveLateRetryPolicy::for_request(&retry_context.model, &retry_context.client_type);

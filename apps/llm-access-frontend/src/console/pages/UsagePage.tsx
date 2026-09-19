@@ -21,6 +21,7 @@ import { gatewayApi } from "../gateway-api";
 import { moderationFallback } from "../usage-fallback";
 import { cursorUsageTokens } from "../usage-tokens";
 import { kiroRetrySummary } from "../usage-retry";
+import { UsageRequestChainDetail } from "../UsageRequestChainDetail";
 import { UsageFallbackDetail } from "../UsageFallbackDetail";
 import type { JsonObject, JsonValue, Tone } from "../model";
 import {
@@ -958,6 +959,8 @@ function codexUsagePreSubtraction(row: JsonObject): { rawInput: number; applied:
 function rowBadges(row: JsonObject): UsageBadge[] {
   const badges: UsageBadge[] = [];
   const turnState = asObject(parseJsonObject(row.routing_diagnostics_json).codex_turn_state as JsonValue | undefined);
+  const probe = asObject(parseJsonObject(row.routing_diagnostics_json).codex_turn_state_probe as JsonValue | undefined);
+  if (probe.result) badges.push({ label: `票据采集 · ${turnStateOutcome(probe.result)}`, tone: probe.result === "accepted" ? "success" : "warning" });
   if (turnState.is_compact === true) badges.push({ label: "Compact", tone: "info" });
   if (turnState.outcome) badges.push({ label: `Turn state · ${turnStateOutcome(turnState.outcome)}`, tone: turnState.injected ? "success" : turnState.enabled === false ? "neutral" : "warning" });
   const status = numberValue(row.status_code);
@@ -1481,10 +1484,29 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       <div className="console-usage-badges">{badges.map((badge, index) => <Pill key={`${badge.label}-${index}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>
       {errorSummary ? <div className="console-usage-error"><strong>{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}
 
-      {fallback ? <UsageFallbackDetail fallback={fallback} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : null}
+      {diagnostics.codex_request_chain ? <UsageRequestChainDetail chain={asObject(diagnostics.codex_request_chain)} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : fallback ? <UsageFallbackDetail fallback={fallback} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : null}
 
       <CodexAttemptUsage diagnostics={diagnostics} />
       <CodexSessionUsage diagnostics={diagnostics} />
+      {diagnostics.codex_turn_state_probe ? <DetailSection title="Turn State 后台采集记录">
+        <KeyValueGrid items={[
+          { label: "结果", value: turnStateOutcome(pathValue(diagnostics, "codex_turn_state_probe.result")) },
+          { label: "轮次", value: text(pathValue(diagnostics, "codex_turn_state_probe.selection.round_id")) },
+          { label: "第几次抽取", value: text(pathValue(diagnostics, "codex_turn_state_probe.selection.attempt")) },
+          { label: "采集代理", value: text(pathValue(diagnostics, "codex_turn_state_probe.proxy_name"), "账号出口") },
+          { label: "实际采集出口", value: turnStateProxyLabel(pathValue(diagnostics, "codex_turn_state_probe.proxy")) },
+          { label: "权重 / 可用总权重", value: `${text(pathValue(diagnostics, "codex_turn_state_probe.selection.weight"))} / ${text(pathValue(diagnostics, "codex_turn_state_probe.selection.total_weight"))}` },
+          { label: "实际调用上游", value: pathValue(diagnostics, "codex_turn_state_probe.attempted") ? "是" : "否" },
+          { label: "票据指纹", value: text(pathValue(diagnostics, "codex_turn_state_probe.fingerprint")) },
+          { label: "Blocks", value: text(pathValue(diagnostics, "codex_turn_state_probe.blocks")) },
+          { label: "签发时间", value: formatTime(pathValue(diagnostics, "codex_turn_state_probe.issued_at_ms")) },
+          { label: "到期时间", value: formatTime(pathValue(diagnostics, "codex_turn_state_probe.expires_at_ms")) },
+          { label: "替换的票据", value: text(pathValue(diagnostics, "codex_turn_state_probe.replaced_fingerprint")) },
+          { label: "入池后张数", value: text(pathValue(diagnostics, "codex_turn_state_probe.pool_size")) },
+          { label: "用量归属", value: "账号后台采集，不扣用户 Key 配额" },
+        ]} />
+        <CopyBlock title="完整采集记录" value={JSON.stringify(diagnostics.codex_turn_state_probe, null, 2)} />
+      </DetailSection> : null}
       {diagnostics.codex_turn_state ? <DetailSection title="Turn-state 注入与请求出口（请求时快照）">
         <KeyValueGrid items={[
           { label: "结果", value: turnStateOutcome(pathValue(diagnostics, "codex_turn_state.outcome")) },
@@ -1494,7 +1516,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           { label: "后台采集开关", value: turnStateSettingLabel(pathValue(diagnostics, "codex_turn_state.collection_enabled")) },
           { label: "票据绑定代理", value: turnStateSettingLabel(pathValue(diagnostics, "codex_turn_state.bind_ticket_to_proxy")) },
           { label: "本次是否跟随票据出口", value: turnStateSettingLabel(pathValue(diagnostics, "codex_turn_state.proxy_binding_applied")) },
-          { label: "缺票策略", value: pathValue(diagnostics, "codex_turn_state.state_fallback") === "strict" ? "拒绝请求" : pathValue(diagnostics, "codex_turn_state.state_fallback") === "passthrough" ? "正常请求" : "未记录" },
+          { label: "缺票策略", value: pathValue(diagnostics, "codex_turn_state.state_fallback") === "model_chain" ? "独立模型链" : pathValue(diagnostics, "codex_turn_state.state_fallback") === "strict" ? "拒绝请求" : pathValue(diagnostics, "codex_turn_state.state_fallback") === "passthrough" ? "正常请求" : "未记录" },
           { label: "采集代理组", value: text(pathValue(diagnostics, "codex_turn_state.collection_proxy_group_id"), "账号原有出口") },
           { label: "实际注入", value: pathValue(diagnostics, "codex_turn_state.injected") === true ? "是" : "否" },
           { label: "账号", value: text(pathValue(diagnostics, "codex_turn_state.account_name")) },

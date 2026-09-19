@@ -29,11 +29,6 @@ pub async fn provider_entry_handler(
 }
 /// Authenticate a provider request before handing it to provider dispatch.
 pub async fn provider_entry(state: ProviderState, request: Request<Body>) -> Response {
-    if request.method() == axum::http::Method::POST {
-        if let Err(rejection) = state.global_request_limiter.admit().await {
-            return rejection.into_response();
-        }
-    }
     let authenticated = match authenticate_request(
         state.control_store.as_ref(),
         request.headers(),
@@ -51,6 +46,11 @@ pub async fn provider_entry(state: ProviderState, request: Request<Body>) -> Res
     request
         .extensions_mut()
         .insert(super::CodexCallerCredential(secret));
+    if request.method() == axum::http::Method::POST && key.provider_type != "codex" {
+        if let Err(rejection) = state.global_request_limiter.admit().await {
+            return rejection.into_response();
+        }
+    }
     let _activity_guard = state.request_activity.start(&key.key_id);
     state
         .dispatcher

@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use super::{
     collection_egresses, digest_parts,
     state::{Ticket, TicketSource, HEADER},
-    Egress, ProbeEvent, Target, TurnStateRuntime,
+    Egress, ProbeEvent, ProbeSelection, Target, TurnStateRuntime,
 };
 use crate::{
     codex_refresh,
@@ -156,7 +156,7 @@ impl RefreshTaskProvider for Collector {
         };
         let target = &target;
         let now = chrono::Utc::now().timestamp_millis();
-        let (epoch, mut egresses, cursor) = {
+        let (epoch, mut egresses, mut weights) = {
             let mut state = self.runtime.inner.lock();
             if state
                 .rejections
@@ -166,6 +166,18 @@ impl RefreshTaskProvider for Collector {
                 return Ok(());
             }
             let egresses = collection_egresses(&state, &target.account_egress);
+            let group = state
+                .groups
+                .iter()
+                .find(|g| Some(&g.id) == state.config.proxy_group_id.as_ref());
+            let weights: Vec<_> = egresses
+                .iter()
+                .map(|egress| {
+                    group
+                        .zip(egress.id.as_deref())
+                        .map_or(1, |(group, id)| group.weight(id))
+                })
+                .collect();
             let epoch = state.epoch;
             let Some(p) = state.partitions.get_mut(&target.id) else {
                 return Ok(());
@@ -181,7 +193,7 @@ impl RefreshTaskProvider for Collector {
                 return Ok(());
             }
             p.probing = true;
-            (epoch, egresses, p.cursor)
+            (epoch, egresses, weights)
         };
         // Synchronous Drop also covers cancellation, timeout, and early storage
         // failures.
@@ -198,7 +210,8 @@ impl RefreshTaskProvider for Collector {
                 epoch,
                 ProbeOutcome::failure("proxy_group_unavailable"),
                 0,
-            );
+            )
+            .await?;
             return Ok(());
         }
         let Some(route) = self
@@ -234,7 +247,8 @@ impl RefreshTaskProvider for Collector {
             None
         };
         if let Some(reason) = blocked {
-            self.finish_event(target, None, epoch, ProbeOutcome::failure(reason), 0);
+            self.finish_event(target, None, epoch, ProbeOutcome::failure(reason), 0)
+                .await?;
             return Ok(());
         }
         let ctx = match codex_refresh::ensure_context_for_route(
@@ -252,7 +266,8 @@ impl RefreshTaskProvider for Collector {
                     epoch,
                     ProbeOutcome::failure("auth_refresh_failed"),
                     0,
-                );
+                )
+                .await?;
                 return Err(error);
             },
         };
@@ -284,6 +299,7 @@ impl RefreshTaskProvider for Collector {
         // refresh. A queued account target must not pin a superseded account
         // proxy binding.
         if config.codex_turn_state.proxy_group_id.is_none() {
+            weights = vec![1];
             egresses = vec![Egress {
                 id: None,
                 name: None,
@@ -301,9 +317,9 @@ impl RefreshTaskProvider for Collector {
             p.target.blocks = super::expected_blocks(&config.codex_turn_state, &auth);
             p.target.account_egress.proxy = route.proxy.clone();
         }
-        let budget = egresses
-            .len()
-            .min(config.codex_turn_state.max_probes_per_round as usize);
+        let budget = config.codex_turn_state.max_probes_per_round;
+        let round_id = uuid::Uuid::new_v4().to_string();
+        let total_weight = weights.iter().map(|&weight| u64::from(weight)).sum::<u64>();
         for index in 0..budget {
             {
                 let mut state = self.runtime.inner.lock();
@@ -331,7 +347,19 @@ impl RefreshTaskProvider for Collector {
                 self.runtime.configure(&latest);
                 break;
             }
-            let egress = &egresses[(cursor + index) % egresses.len()];
+            // Independent weighted draws with replacement preserve the configured
+            // probabilities on every attempt, even when the round ends early.
+            let draw = rand::random_range(0..total_weight);
+            let selected = weighted_index(&weights, draw);
+            let egress = &egresses[selected];
+            let selection = ProbeSelection {
+                round_id: round_id.clone(),
+                attempt: index + 1,
+                proxy_group_id: config.codex_turn_state.proxy_group_id.clone(),
+                weight: weights[selected],
+                total_weight,
+                draw,
+            };
             let Ok(_permit) = self.deps.request_limiter.try_acquire(
                 format!("account:codex:{}", route.account_name),
                 route.account_request_max_concurrency,
@@ -341,9 +369,10 @@ impl RefreshTaskProvider for Collector {
                     target,
                     Some(egress),
                     epoch,
-                    ProbeOutcome::failure("account_busy"),
+                    ProbeOutcome::failure("account_busy").with_selection(selection),
                     0,
-                );
+                )
+                .await?;
                 break;
             };
             let Ok(reservation) = reserve_account_rpm(
@@ -357,9 +386,10 @@ impl RefreshTaskProvider for Collector {
                     target,
                     Some(egress),
                     epoch,
-                    ProbeOutcome::failure("local_account_rpm"),
+                    ProbeOutcome::failure("local_account_rpm").with_selection(selection),
                     0,
-                );
+                )
+                .await?;
                 break;
             };
             if self.deps.global_request_limiter.admit().await.is_err() {
@@ -367,9 +397,10 @@ impl RefreshTaskProvider for Collector {
                     target,
                     Some(egress),
                     epoch,
-                    ProbeOutcome::failure("global_request_limit"),
+                    ProbeOutcome::failure("global_request_limit").with_selection(selection),
                     0,
-                );
+                )
+                .await?;
                 break;
             }
             let started = Instant::now();
@@ -385,13 +416,15 @@ impl RefreshTaskProvider for Collector {
             });
             let rejection = outcome.rejected_status;
             let stop = outcome.stop_round;
-            let accepted = self.finish_event(
-                target,
-                Some(egress),
-                epoch,
-                outcome,
-                started.elapsed().as_millis() as u64,
-            );
+            let accepted = self
+                .finish_event(
+                    target,
+                    Some(egress),
+                    epoch,
+                    outcome.with_selection(selection),
+                    started.elapsed().as_millis() as u64,
+                )
+                .await?;
             if let Some(status) = rejection {
                 let cooldown = Duration::from_secs(config.codex_turn_state.probe_cooldown_seconds);
                 if self
@@ -452,6 +485,7 @@ impl Drop for RoundGuard {
 }
 
 struct ProbeOutcome {
+    selection: Option<ProbeSelection>,
     attempted: bool,
     usage_reported: bool,
     ticket: Option<Ticket>,
@@ -463,11 +497,13 @@ struct ProbeOutcome {
     reason: &'static str,
     stop_round: bool,
     input_tokens: u64,
+    input_cached_tokens: u64,
     output_tokens: u64,
 }
 impl ProbeOutcome {
     fn failure(reason: &'static str) -> Self {
         Self {
+            selection: None,
             attempted: false,
             usage_reported: false,
             ticket: None,
@@ -479,20 +515,54 @@ impl ProbeOutcome {
             reason,
             stop_round: false,
             input_tokens: 0,
+            input_cached_tokens: 0,
             output_tokens: 0,
         }
     }
+
+    fn with_selection(mut self, selection: ProbeSelection) -> Self {
+        self.selection = Some(selection);
+        self
+    }
+}
+
+fn weighted_index(weights: &[u32], mut draw: u64) -> usize {
+    for (index, &weight) in weights.iter().enumerate() {
+        if draw < u64::from(weight) {
+            return index;
+        }
+        draw -= u64::from(weight);
+    }
+    unreachable!("draw is below the positive sum of available weights")
 }
 
 impl Collector {
-    fn finish_event(
+    async fn finish_event(
         &self,
         target: &Target,
         egress: Option<&Egress>,
         epoch: u64,
         outcome: ProbeOutcome,
         duration_ms: u64,
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
+        let (accepted, event) =
+            self.finish_event_in_memory(target, egress, epoch, outcome, duration_ms);
+        self.deps
+            .control_store
+            .apply_usage_rollup_owned(event.into_usage())
+            .await
+            .context("persist turn-state collection usage event")?;
+        Ok(accepted)
+    }
+
+    fn finish_event_in_memory(
+        &self,
+        target: &Target,
+        egress: Option<&Egress>,
+        epoch: u64,
+        outcome: ProbeOutcome,
+        duration_ms: u64,
+    ) -> (bool, ProbeEvent) {
         let now = chrono::Utc::now().timestamp_millis();
         let mut state = self.runtime.inner.lock();
         let config = state.config.clone();
@@ -511,8 +581,18 @@ impl Collector {
                 .rejections
                 .insert(target.credential.clone(), (status, until));
         }
-        let blocks = outcome.ticket.as_ref().map(|t| t.blocks);
-        let fingerprint = outcome.ticket.as_ref().map(|t| t.fingerprint.clone());
+        // Keep metadata for returned tickets even when the response failed or
+        // was incomplete. Only the completed-response candidate may enter slots.
+        let returned = outcome.ticket.clone().or_else(|| {
+            outcome
+                .headers
+                .get(HEADER)
+                .and_then(|header| header.to_str().ok())
+                .and_then(|value| Ticket::parse(value).ok())
+        });
+        let blocks = returned.as_ref().map(|t| t.blocks);
+        let fingerprint = returned.as_ref().map(|t| t.fingerprint.clone());
+        let issued_at_ms = returned.as_ref().map(|t| t.issued_at_ms);
         let mut replaced_fingerprint = None;
         let mut pool_size = 0;
         let mut accepted = false;
@@ -543,7 +623,6 @@ impl Collector {
                     }
                 }
                 p.probes += u64::from(outcome.attempted);
-                p.cursor = p.cursor.wrapping_add(1);
                 p.last_probe_ms = Some(now);
                 p.last_result = reason;
                 pool_size = p.slots.len();
@@ -562,7 +641,12 @@ impl Collector {
             blocks, duration_ms, input_tokens = outcome.input_tokens, output_tokens = outcome.output_tokens,
             attempted = outcome.attempted, usage_missing = outcome.attempted && !outcome.usage_reported,
             "codex turn-state collection");
-        state.events.push_front(ProbeEvent {
+        let event = ProbeEvent {
+            proxy: egress.map(|egress| egress.diagnostic(&state.proxies)),
+            event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
+            selection: outcome.selection,
+            issued_at_ms,
+            expires_at_ms: issued_at_ms.map(|at| at + config.state_ttl_seconds as i64 * 1000),
             source: TicketSource::Background,
             request_kind: "background_probe".into(),
             is_compact: false,
@@ -581,10 +665,58 @@ impl Collector {
             blocks,
             duration_ms,
             input_tokens: outcome.input_tokens,
+            input_cached_tokens: outcome.input_cached_tokens,
             output_tokens: outcome.output_tokens,
-        });
+        };
+        state.events.push_front(event.clone());
         state.events.truncate(200);
-        accepted
+        (accepted, event)
+    }
+}
+
+impl ProbeEvent {
+    fn into_usage(self) -> llm_access_core::usage::UsageEvent {
+        use llm_access_core::{
+            provider::{ProtocolFamily, ProviderType},
+            usage::{UsageEvent, UsageTiming},
+        };
+        let diagnostic = json!({
+            "special_request_type": "codex_turn_state_probe", "billing_scope": "background_collection",
+            "codex_turn_state_probe": self,
+        });
+        UsageEvent {
+            event_id: self.event_id,
+            created_at_ms: self.at_ms,
+            provider_type: ProviderType::Codex,
+            protocol_family: ProtocolFamily::OpenAi,
+            // Account-scoped maintenance has no API-key owner. It must never
+            // consume the triggering user's quota or create a synthetic key.
+            key_id: String::new(),
+            key_name: "Turn State 后台采集".into(),
+            account_name: Some(self.account_name),
+            request_method: "POST".into(),
+            request_url: "internal://codex/turn-state/probe".into(),
+            endpoint: "/internal/codex/turn-state/probe".into(),
+            model: Some(self.model.clone()),
+            mapped_model: Some(self.model),
+            status_code: self
+                .http_status
+                .map(i64::from)
+                .unwrap_or(if self.attempted { 502 } else { 0 }),
+            input_uncached_tokens: self
+                .input_tokens
+                .saturating_sub(self.input_cached_tokens)
+                .min(i64::MAX as u64) as i64,
+            input_cached_tokens: self.input_cached_tokens.min(i64::MAX as u64) as i64,
+            output_tokens: self.output_tokens.min(i64::MAX as u64) as i64,
+            usage_missing: self.usage_missing,
+            routing_diagnostics_json: Some(diagnostic.to_string()),
+            timing: UsageTiming {
+                latency_ms: Some(self.duration_ms.min(i64::MAX as u64) as i64),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
     }
 }
 
@@ -686,6 +818,7 @@ async fn probe(
         {
             outcome.usage_reported = true;
             outcome.input_tokens = usage.input_uncached_tokens + usage.input_cached_tokens;
+            outcome.input_cached_tokens = usage.input_cached_tokens;
             outcome.output_tokens = usage.output_tokens;
         }
         match kind {
@@ -738,6 +871,103 @@ mod tests {
     use base64::Engine as _;
 
     use super::*;
+
+    #[test]
+    fn weighted_draws_match_exact_probabilities_and_skip_zero_weights() {
+        let weights = [0, 1, 3, 0, 6];
+        let mut counts = [0; 5];
+        for draw in 0..10 {
+            counts[weighted_index(&weights, draw)] += 1;
+        }
+        assert_eq!(counts, weights);
+    }
+
+    #[tokio::test]
+    async fn collection_history_persists_weight_and_rejected_ticket_without_raw_secret() {
+        use super::super::tests::{auth, key, request, ticket};
+        let runtime = Arc::new(TurnStateRuntime::default());
+        let config = llm_access_core::store::AdminRuntimeConfig::default();
+        let route = crate::provider::tests::codex_route_for_account("a", "token");
+        let selected = runtime
+            .select(
+                &key("key"),
+                &route,
+                &auth("token"),
+                &request("gpt-6-astra"),
+                &HeaderMap::new(),
+                &config,
+            )
+            .expect("selection");
+        let target = runtime.inner.lock().partitions
+            [selected.partition.as_ref().expect("partition")]
+        .target
+        .clone();
+        let store = Arc::new(crate::provider::tests::RecordingControlStore::default());
+        let provider = ProviderState::new(
+            store.clone(),
+            Arc::new(llm_access_core::store::EmptyProviderRouteStore),
+        );
+        let collector = Collector {
+            runtime: runtime.clone(),
+            deps: provider.dispatch_deps(),
+            proxy_store: Arc::new(llm_access_core::store::EmptyAdminProxyStore),
+        };
+        let candidate = ticket(chrono::Utc::now().timestamp_millis(), 10, 9);
+        let mut outcome = ProbeOutcome::failure("incomplete_response");
+        outcome
+            .headers
+            .insert(HEADER, candidate.value.parse().expect("header"));
+        outcome.attempted = true;
+        outcome.status = Some(200);
+        outcome.input_tokens = 15;
+        outcome.input_cached_tokens = 10;
+        outcome.usage_reported = true;
+        let epoch = runtime.inner.lock().epoch;
+        let accepted = collector
+            .finish_event(
+                &target,
+                Some(&target.account_egress),
+                epoch,
+                outcome.with_selection(ProbeSelection {
+                    round_id: "round-a".into(),
+                    attempt: 2,
+                    proxy_group_id: Some("group-a".into()),
+                    weight: 3,
+                    total_weight: 10,
+                    draw: 2,
+                }),
+                100,
+            )
+            .await
+            .expect("durable history");
+        assert!(!accepted);
+        let events = store.usage_events.lock().expect("events");
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert!(event.key_id.is_empty());
+        assert_eq!(event.billable_tokens, 0);
+        assert_eq!((event.input_uncached_tokens, event.input_cached_tokens), (5, 10));
+        let raw = event
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics");
+        assert!(!raw.contains(&candidate.value));
+        let diag: Value = serde_json::from_str(raw).expect("JSON");
+        assert_eq!(diag["codex_turn_state_probe"]["fingerprint"], candidate.fingerprint);
+        assert_eq!(diag["codex_turn_state_probe"]["issued_at_ms"], candidate.issued_at_ms);
+        assert_eq!(diag["codex_turn_state_probe"]["result"], "incomplete_response");
+        assert_eq!(diag["codex_turn_state_probe"]["selection"]["weight"], 3);
+        assert_eq!(diag["codex_turn_state_probe"]["selection"]["attempt"], 2);
+        let batch = llm_access_core::store::UsageRollupBatch::from_usage_events(
+            "history".into(),
+            None,
+            1,
+            &events,
+        )
+        .expect("rollup");
+        assert!(batch.deltas.is_empty());
+        assert!(!batch.account_model_deltas.is_empty());
+    }
 
     #[test]
     fn delayed_probe_keeps_account_ticket_and_uses_header_receipt_time() {
@@ -803,13 +1033,15 @@ mod tests {
                 ..ProbeOutcome::failure("candidate")
             };
             assert_eq!(
-                collector.finish_event(
-                    &target,
-                    Some(&target.account_egress),
-                    epoch,
-                    outcome,
-                    300_000
-                ),
+                collector
+                    .finish_event_in_memory(
+                        &target,
+                        Some(&target.account_egress),
+                        epoch,
+                        outcome,
+                        300_000
+                    )
+                    .0,
                 accepted
             );
         }

@@ -78,12 +78,6 @@ async fn shared_policy_gate(
         return next.run(request).await;
     }
 
-    if request.method() == Method::POST {
-        if let Err(rejection) = state.global_request_limiter.admit().await {
-            return rejection.into_response();
-        }
-    }
-
     let request_started_at = Instant::now();
     let mut phase_ms = BTreeMap::new();
     let auth_started_at = Instant::now();
@@ -129,18 +123,6 @@ async fn shared_policy_gate(
         )
         .into_response();
     };
-    let key_admit_started_at = Instant::now();
-    let key_permit = match state.request_limiter.try_acquire(
-        format!("key:{}", key.key_id),
-        policy.request_max_concurrency,
-        policy.request_min_start_interval_ms,
-    ) {
-        Ok(permit) => permit,
-        Err(rejection) => return limit_error("key", rejection).into_response(),
-    };
-    let key_admit_ms = elapsed_ms(key_admit_started_at);
-    phase_ms.insert("key_limit_admit".to_string(), key_admit_ms);
-    let key_lease: Arc<dyn ManagedRequestLease> = Arc::new(key_permit);
     let moderation_fallback = match trusted_moderation_fallback_trace(
         state.admin.admin_config_store.as_ref(),
         state.admin.scope().provider_type(),
@@ -158,6 +140,26 @@ async fn shared_policy_gate(
             .into_response();
         },
     };
+    let shared_chain = moderation_fallback
+        .as_ref()
+        .is_some_and(|trace| trace.request_chain.is_some());
+    if request.method() == Method::POST && !shared_chain {
+        if let Err(rejection) = state.global_request_limiter.admit().await {
+            return rejection.into_response();
+        }
+    }
+    let key_admit_started_at = Instant::now();
+    let key_permit = match state.request_limiter.try_acquire(
+        format!("key:{}", key.key_id),
+        if shared_chain { None } else { policy.request_max_concurrency },
+        if shared_chain { None } else { policy.request_min_start_interval_ms },
+    ) {
+        Ok(permit) => permit,
+        Err(rejection) => return limit_error("key", rejection).into_response(),
+    };
+    let key_admit_ms = elapsed_ms(key_admit_started_at);
+    phase_ms.insert("key_limit_admit".to_string(), key_admit_ms);
+    let key_lease: Arc<dyn ManagedRequestLease> = Arc::new(key_permit);
     let reasoning_effort = if moderation_fallback.is_some() {
         match request.headers().get("x-llm-access-reasoning-effort") {
             Some(value) => match value
@@ -246,10 +248,12 @@ async fn shared_policy_gate(
             ..llm_access_core::usage::UsageTiming::default()
         },
         phase_ms,
-        // An internal fallback hop still has its own authenticated key. Keep
-        // the target key's logging policy authoritative instead of treating
-        // the presence of a fallback trace as an opt-in.
-        full_request_logging_enabled: key.codex_full_request_logging_enabled,
+        // A trusted request chain retains its payload at the source usage ID.
+        // Ordinary managed requests keep their own key logging policy.
+        full_request_logging_enabled: key.codex_full_request_logging_enabled
+            && !moderation_fallback
+                .as_ref()
+                .is_some_and(|trace| trace.request_chain.is_some()),
         ..ManagedRequestMetadata::default()
     };
     let context = ManagedRequestContext::new(
@@ -325,20 +329,45 @@ fn moderation_fallback_trace(headers: &HeaderMap) -> Option<ModerationFallbackTr
             None | Some("moderation") => "moderation",
             Some("key_route") => "key_route",
             Some("key_route_review") => "key_route_review",
+            Some("turn_state_unavailable") => "turn_state_unavailable",
+            Some("codex_primary_error") => "codex_primary_error",
             _ => return None,
         };
-    let review_id = if trigger != "key_route" {
-        bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER)?
-    } else {
-        bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER).unwrap_or_default()
-    };
+    let review_id =
+        if !matches!(trigger, "key_route" | "turn_state_unavailable" | "codex_primary_error") {
+            bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER)?
+        } else {
+            bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER).unwrap_or_default()
+        };
     let source_key_id = bounded_trace_header(headers, MODERATION_FALLBACK_SOURCE_KEY_HEADER)?;
     let source_provider =
         bounded_trace_header(headers, MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER)?;
     if !matches!(source_provider.as_str(), "codex" | "kiro") {
         return None;
     }
+    let request_chain = match header_text(headers, llm_access_core::usage::REQUEST_CHAIN_HEADER) {
+        None => None,
+        Some(raw) if raw.len() <= 8192 => {
+            let chain: llm_access_core::usage::UsageRequestChain =
+                serde_json::from_str(raw).ok()?;
+            if chain.attempt_usage_event_ids.is_empty()
+                || chain.attempt_usage_event_ids.len() > 9
+                || chain.attempt_usage_event_ids.get(chain.attempt) != Some(&source_usage_event_id)
+                || chain.attempt_usage_event_ids.first() != Some(&chain.request_usage_event_id)
+                || chain.previous_usage_event_id.as_ref()
+                    != chain
+                        .attempt
+                        .checked_sub(1)
+                        .and_then(|index| chain.attempt_usage_event_ids.get(index))
+            {
+                return None;
+            }
+            Some(chain)
+        },
+        Some(_) => return None,
+    };
     Some(ModerationFallbackTrace {
+        request_chain,
         trigger: trigger.into(),
         invocation_id,
         source_usage_event_id,
@@ -721,6 +750,13 @@ mod tests {
         assert!(trace.review_id.is_empty());
         headers.insert(
             llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER,
+            HeaderValue::from_static("turn_state_unavailable"),
+        );
+        let trace = moderation_fallback_trace(&headers).expect("complete ticket fallback trace");
+        assert_eq!(trace.trigger, "turn_state_unavailable");
+        assert!(trace.review_id.is_empty());
+        headers.insert(
+            llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER,
             HeaderValue::from_static("bypass"),
         );
         assert!(moderation_fallback_trace(&headers).is_none());
@@ -766,7 +802,24 @@ mod tests {
             .await
             .expect("save config");
         let mut headers = fallback_headers();
-        for trigger in ["moderation", "key_route", "key_route_review"] {
+        headers.insert(
+            llm_access_core::usage::REQUEST_CHAIN_HEADER,
+            serde_json::json!({
+                "chain_id":"chain-1","request_usage_event_id":"primary-source",
+                "attempt_usage_event_ids":["primary-source","llm-usage-source"],
+                "attempt":1,"previous_usage_event_id":"primary-source"
+            })
+            .to_string()
+            .parse()
+            .expect("chain header"),
+        );
+        for trigger in [
+            "moderation",
+            "key_route",
+            "key_route_review",
+            "turn_state_unavailable",
+            "codex_primary_error",
+        ] {
             headers.insert(
                 llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER,
                 HeaderValue::from_static(trigger),
@@ -786,6 +839,10 @@ mod tests {
                 if let Some(trace) = trace {
                     assert_eq!(trace.cursor_usage_event_id, "llm-usage-cursor");
                     assert_eq!(trace.trigger, trigger);
+                    assert_eq!(
+                        trace.request_chain.expect("chain").request_usage_event_id,
+                        "primary-source"
+                    );
                 }
             }
         }
