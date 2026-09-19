@@ -8,19 +8,19 @@ Codex 请求首次使用账号时注册采集目标。API 现有 `refresh_schedu
 
 ## 账号边界与票据维护
 
-同一账号下跨 Key、跨请求模型共用最多五张票据（包括当前使用的 active）；`collection_model` 仅决定后台探测使用的模型。账号身份、工作区路由及上游地址隔离票据，凭证更新后清除旧票据。HTTP 从请求头注入；WebSocket 从每次 `response.create.client_metadata` 注入。所有经过 Codex 派发的请求都受同一个 Key 开关控制，Guardian 与 compact 不豁免。Compact 同时识别独立 `/responses/compact` 路径和 Responses V2 的 `input[].type=compaction_trigger`，并识别 compaction 请求元数据。
+同一账号下跨 Key、跨请求模型共用最多五张健康可用票据（包括当前使用的 active）；格式错误、块数或长度不符、时间校验失败、请求未完整成功的候选票据均不占容量，但补充事件照常记录；`collection_model` 仅决定后台探测使用的模型。账号身份、工作区路由及上游地址隔离票据，凭证更新后清除旧票据。HTTP 从请求头注入；WebSocket 从每次 `response.create.client_metadata` 注入。所有经过 Codex 派发的请求都受同一个 Key 开关控制，Guardian 与 compact 不豁免。Compact 同时识别独立 `/responses/compact` 路径和 Responses V2 的 `input[].type=compaction_trigger`，并识别 compaction 请求元数据。
 
-`state` 出口策略复用采集票据的代理；也可选择账号原出口、固定代理或采集组的另一可用代理。WebSocket 第一次发送前按选定出口建立连接；长连接后续请求若新票据出口不同，passthrough 模式记录 `websocket_egress_mismatch` 并不注入，strict 模式拒绝该次请求。
+`bind_ticket_to_proxy` 默认关闭：票据只与账号绑定，业务请求继续使用账号当前代理，采集出口仅作为票据来源记录。开启后，注入请求改用票据采集代理。更换账号代理不会废弃已有票据。WebSocket 第一次发送前按选定出口建立连接；长连接后续请求如果需要更换出口，记录 `websocket_egress_mismatch`。
 
-完整成功的后台探测和正常业务响应都可补票。HTTP JSON、SSE 与 WebSocket 必须确认响应完成，再校验账号归属、出口、块数和有效期；只收到 HTTP 200、metadata、未完成响应、断流或失败响应不会入池。后台开关仅控制主动探测，关闭后正常业务仍可补票。
+完整成功的后台探测和正常业务响应都可补票。HTTP JSON、SSE 与 WebSocket 必须确认响应完成，再校验账号归属、信封格式、块数和有效期；只收到 HTTP 200、metadata、未完成响应、断流或失败响应不会入池。后台开关仅控制主动探测，关闭后正常业务仍可补票。
 
 池内去重，空位优先补齐，满五张时仅接受有效期更长的票据，并优先替换最早到期的一张。Standby 模式补齐五张并提前更新临期票据；on-demand 模式只在没有可用票据时主动采集，业务回票仍受五张上限约束。正常业务响应可使已使用的异常票据失效，但不会因票据状态重放业务请求。旧请求的响应通过版本与指纹比对，不会删除更新的 active 票据。401/403 暂停相同凭证的采集，429 遵守 Retry-After 与冷却；采集同时受账号并发、RPM 和全局请求限制约束。
 
-判定参数来自 ccodex：Personal 10 blocks，Team/Business 12 blocks，TTL 3600 秒、提前刷新 1200 秒、过期保护 30 秒，并根据上游 Date 校时。票据始终作为不透明内容；块数与 TTL 是本地判定规则，不是上游公开保证。其他采集预算、超时、闲置清理及出口策略均可在页面修改。
+判定参数来自 ccodex：Personal 10 blocks（217 字节、带 Base64 填充时 292 字符），Team/Business 12 blocks（249 字节、332 字符）。与 ccodex 一样，接受合法的无填充 Base64，例如 Personal 的 290 字符等价于补齐填充后的 292 字符。长度按账号类型及配置计算，不把所有账号硬编码成 292。TTL 3600 秒、提前刷新 1200 秒、过期保护 30 秒，并根据上游 Date 校时。票据始终作为不透明内容；块数与 TTL 是本地判定规则，不是上游公开保证。其他采集预算、超时、闲置清理及出口策略均可在页面修改。
 
 ## 代理组
 
-`AdminRuntimeConfig.proxy_groups` 中每组仅保存已有代理槽位 ID；连接地址、认证及节点覆盖继续由 llm-access 原代理池管理。在 Turn State 页面选择成员，再将组设为采集代理组。不选择组时沿用账号出口；显式指定的组停用或没有可用成员时暂停采集，不改走其他出口。被组或固定出口引用的代理槽位不能直接删除。
+`AdminRuntimeConfig.proxy_groups` 引用已有代理槽位 ID，连接地址、认证及节点覆盖继续由系统代理池管理。无代理组、后台采集开启且有开启注入的 Codex Key 时，调度器从账号当前绑定的有效代理建立默认组；生成后不自动改写成员。显式指定的组停用或没有可用成员时暂停采集。每个成员可设权重，默认 1；每次独立按权重随机抽取，跳过权重 0、停用或不存在的代理。每个事件记录轮次、抽取序号、代理及权重/可用总权重。票据不足时受每轮预算和冷却约束继续补充；达到健康票据目标后停止。
 
 ## 可观测与存储
 
@@ -28,6 +28,8 @@ Codex 请求首次使用账号时注册采集目标。API 现有 `refresh_schedu
 
 每个业务 usage 的 `routing_diagnostics_json.codex_turn_state` 保存最终尝试的注入结果，`codex_turn_state_attempts` 保存各次尝试。字段包括账号、请求模型、请求类型、`is_compact`、`is_guardian`、实际注入布尔值、票据来源/指纹/版本/时间、采集出口和注入出口及未注入原因；Usage 列表显示 Compact 和注入结果标记；详情明确显示是否 Compact、是否注入。`codex_turn_state_collection` 记录该次业务回票是否入池、原因、票据指纹、替换对象和池内数量。采集事件另有结构化服务日志，含账号、模型、出口、HTTP 状态、耗时和 token。
 
-票据、账号/Key 统计与最近补票事件仅在当前 API 进程内存中，重启后重新建立；历史业务注入记录沿现有 usage journal/analytics 管线持久化。完整票据不在状态 API、采集日志或新增 usage 诊断中输出，`x-codex-turn-state` HTTP 头按敏感字段脱敏。
+可用票据池、账号/Key 统计及最近 200 条补票事件是当前 API 进程状态，重启后重新建立。后台补充事件与业务注入记录沿 usage journal/analytics 持久化；后台事件不绑定业务 Key，不扣 Key 配额。拒收事件也保存结果、拒收原因、实际返回的完整票据及实测/期望长度，池内张数仅计算仍健康可用的票据。
+
+按管理员需求，状态 API 与管理员 Usage 详情直接显示完整票据原文并支持复制，同时显示实际长度、补齐 Base64 后长度、期望长度、解码字节数、块数、格式校验及签发/到期时间。实际注入与业务回票分别展示。公共 Usage 视图不包含这些诊断；结构化服务日志不打印票据原文。历史版本没有采集原文的事件明确显示未记录。
 
 配置与 Key 开关通过 PostgreSQL 迁移 0104 持久化，并贯通认证缓存、进程内路由副本和托管派发快照。

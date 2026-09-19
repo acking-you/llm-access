@@ -120,8 +120,9 @@ async fn codex_turn_state_business_http_round_trip_includes_compact_and_guardian
         assert_eq!(diagnostic["codex_turn_state"]["injected"], index != 0);
         assert_eq!(diagnostic["codex_turn_state"]["is_compact"], index == 1 || index == 2);
         assert_eq!(diagnostic["codex_turn_state_collection"]["accepted"], index != 4);
-        for ticket in &tickets {
-            assert!(!diagnostic.to_string().contains(ticket));
+        assert_eq!(diagnostic["codex_turn_state_collection"]["ticket"]["value"], tickets[index]);
+        if index != 0 {
+            assert_eq!(diagnostic["codex_turn_state"]["ticket"]["value"], tickets[0]);
         }
     }
     let status = state.codex_turn_state.status(&config);

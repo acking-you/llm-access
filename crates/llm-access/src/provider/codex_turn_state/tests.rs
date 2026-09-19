@@ -11,6 +11,59 @@ pub(super) fn ticket(at: i64, blocks: u32, salt: u8) -> Ticket {
     bytes[1..9].copy_from_slice(&((at / 1000) as u64).to_be_bytes());
     Ticket::parse(&URL_SAFE_NO_PAD.encode(bytes)).expect("valid test fixture")
 }
+
+#[test]
+fn observations_align_with_ccodex_lengths_and_rejections_never_fill_the_pool() {
+    let now = chrono::Utc::now().timestamp_millis();
+    let personal = ticket(now, 10, 1);
+    let padded = format!("{}==", personal.value);
+    for (value, length) in [(&personal.value, 290), (&padded, 292)] {
+        let observed = TicketObservation::new(value, 10);
+        assert_eq!(observed.value, *value);
+        assert_eq!(observed.observed_length, length);
+        assert_eq!(observed.canonical_length, Some(292));
+        assert_eq!(observed.expected_length, 292);
+        assert_eq!(observed.decoded_bytes, Some(217));
+        assert!(observed.length_matches && observed.format_valid);
+    }
+    let team = TicketObservation::new(&ticket(now, 12, 1).value, 12);
+    assert_eq!(team.expected_length, 332);
+    assert!(team.length_matches);
+    let malformed = TicketObservation::new("not-a-ticket", 10);
+    assert_eq!(malformed.value, "not-a-ticket");
+    assert!(!malformed.format_valid);
+    let mismatch = TicketObservation::new(&ticket(now, 11, 1).value, 10);
+    assert_eq!(mismatch.canonical_length, Some(312));
+    assert!(mismatch.format_valid && !mismatch.length_matches);
+
+    let config = CodexTurnStateConfig::default();
+    let mut slots = Slots::default();
+    for index in 0..12 {
+        assert!(!slots
+            .offer(ticket(now, 11, index), egress(), 10, &config, now, TicketSource::Background)
+            .accepted());
+        assert_eq!(slots.len(), 0);
+    }
+    for index in 0..5 {
+        assert!(slots
+            .offer(ticket(now, 10, index), egress(), 10, &config, now, TicketSource::Background)
+            .accepted());
+        assert_eq!(slots.len(), index as usize + 1);
+    }
+    assert!(!slots
+        .offer(ticket(now, 11, 99), egress(), 10, &config, now, TicketSource::Background)
+        .accepted());
+    assert_eq!(slots.len(), 5);
+    assert!(slots
+        .tickets_status(10, &config, now)
+        .iter()
+        .all(|ticket| ticket.usable && ticket.ticket.length_matches));
+    let expired = now + 3_600_000;
+    assert!(!slots
+        .offer(ticket(now, 10, 99), egress(), 10, &config, expired, TicketSource::Background)
+        .accepted());
+    assert_eq!(slots.len(), 0);
+}
 fn egress() -> Egress {
     Egress {
         id: None,
@@ -167,8 +220,8 @@ fn collection_and_key_injection_switches_are_independent() {
     assert!(injection.value().is_some(), "stopping collection preserves usable tickets");
     let serialized = runtime.status(&config).to_string();
     assert!(
-        !serialized.contains(injection.value().expect("valid test fixture")),
-        "status must not leak opaque state"
+        serialized.contains(injection.value().expect("valid test fixture")),
+        "admin status includes the complete opaque ticket"
     );
 }
 
@@ -302,6 +355,7 @@ fn wire_injection_is_header_only_for_http_and_metadata_for_websocket() {
         key_id: "key".into(),
         partition: None,
         credential: None,
+        expected_blocks: 10,
         snapshot: Some(Snapshot {
             ticket: value.clone(),
             egress: egress(),
@@ -357,7 +411,7 @@ fn strict_mode_applies_to_compaction_while_disabled_key_passes() {
 }
 
 #[test]
-fn usage_and_counters_record_actual_injection_without_raw_ticket() {
+fn admin_usage_and_counters_record_actual_injection_and_ticket() {
     let runtime = TurnStateRuntime::default();
     let config = AdminRuntimeConfig::default();
     let key = key("usage-key");
@@ -381,11 +435,8 @@ fn usage_and_counters_record_actual_injection_without_raw_ticket() {
     .expect("JSON");
     assert_eq!(diagnostics["codex_turn_state"]["injected"], true);
     assert_eq!(diagnostics["codex_turn_state"]["fingerprint"], value.fingerprint);
-    assert!(!meta
-        .routing_diagnostics_json
-        .as_deref()
-        .expect("diagnostics")
-        .contains(&value.value));
+    assert_eq!(diagnostics["codex_turn_state"]["ticket"]["value"], value.value);
+    assert_eq!(diagnostics["codex_turn_state"]["ticket"]["expected_length"], 292);
     assert_eq!(runtime.status(&config)["keys"][0]["injected_requests"], 1);
     let other_proxy = Some(ProviderProxyConfig {
         proxy_url: "http://127.0.0.1:12345".into(),
@@ -511,7 +562,7 @@ fn business_feedback_waits_for_success_and_replenishes_with_collection_disabled(
         let diagnostics = feedback.routing_diagnostics(axum::http::StatusCode::OK, &meta);
         let diagnostics: Value = serde_json::from_str(&diagnostics).expect("JSON");
         assert_eq!(diagnostics["codex_turn_state_collection"]["accepted"], complete && !failed);
-        assert!(!diagnostics.to_string().contains(&value.value));
+        assert_eq!(diagnostics["codex_turn_state_collection"]["ticket"]["value"], value.value);
         assert!(!format!("{meta:?}").contains(&value.value));
         feedback.routing_diagnostics(axum::http::StatusCode::OK, &meta);
     }

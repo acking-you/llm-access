@@ -22,7 +22,10 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use state::{Slots, Snapshot, TicketSource, TicketStatus, HEADER, MAX_TICKETS};
+use state::{
+    expected_length, Slots, Snapshot, TicketObservation, TicketSource, TicketStatus, HEADER,
+    MAX_TICKETS,
+};
 use tokio::sync::Semaphore;
 
 use super::{usage_meta::merge_routing_diagnostics_json, CodexAuthSnapshot, ProviderUsageMetadata};
@@ -137,6 +140,7 @@ pub(crate) struct ProbeSelection {
 
 #[derive(Clone, Serialize)]
 pub(crate) struct ProbeEvent {
+    ticket: Option<TicketObservation>,
     proxy: Option<Value>,
     event_id: String,
     selection: Option<ProbeSelection>,
@@ -183,6 +187,7 @@ struct PartitionStatus {
     account_name: String,
     model: String,
     expected_blocks: u32,
+    expected_length: usize,
     active: Option<TicketStatus>,
     tickets: Vec<TicketStatus>,
     ticket_count: usize,
@@ -208,6 +213,7 @@ pub(super) struct Injection {
     key_id: String,
     partition: Option<String>,
     credential: Option<String>,
+    expected_blocks: u32,
     snapshot: Option<Snapshot>,
     pub egress: Option<Option<ProviderProxyConfig>>,
     diagnostic: Value,
@@ -537,6 +543,7 @@ impl TurnStateRuntime {
                 }
             };
             diagnostic = json!({"enabled": true, "injected": true, "outcome": "injected", "account_name": route.account_name,
+                "ticket": TicketObservation::new(&s.ticket.value, blocks),
                 "model": model, "version": s.version, "fingerprint": s.ticket.fingerprint, "blocks": s.ticket.blocks,
                 "issued_at_ms": s.ticket.issued_at_ms, "expires_at_ms": s.ticket.issued_at_ms + policy.state_ttl_seconds as i64 * 1000,
                 "request_kind": request_kind, "is_compact": is_compact, "is_guardian": is_guardian, "transport": "http", "ticket_source": s.source, "collection_proxy_config_id": s.egress.id, "proxy_config_id": selected.id, "proxy_name": selected.name});
@@ -556,6 +563,8 @@ impl TurnStateRuntime {
             }
         };
         diagnostic["collection_enabled"] = json!(policy.collection_enabled);
+        diagnostic["expected_blocks"] = json!(blocks);
+        diagnostic["expected_length"] = json!(expected_length(blocks));
         diagnostic["bind_ticket_to_proxy"] = json!(policy.bind_ticket_to_proxy);
         diagnostic["proxy_binding_applied"] =
             json!(policy.bind_ticket_to_proxy && snapshot.is_some());
@@ -602,6 +611,7 @@ impl TurnStateRuntime {
             key_id: key.key_id.clone(),
             partition: Some(id),
             credential: Some(credential),
+            expected_blocks: blocks,
             egress: snapshot
                 .as_ref()
                 .filter(|_| policy.bind_ticket_to_proxy)
@@ -652,6 +662,7 @@ impl TurnStateRuntime {
                     account_name: p.target.account_name.clone(),
                     model: p.target.model.clone(),
                     expected_blocks: p.target.blocks,
+                    expected_length: expected_length(p.target.blocks),
                     active: p
                         .slots
                         .status(p.slots.active(), p.target.blocks, &policy, now),

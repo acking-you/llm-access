@@ -1,5 +1,6 @@
 import { turnStateProxyLabel, turnStateSettingLabel } from "../usage-codex";
 import { turnStateOutcome } from "./TurnStatePage";
+import { TurnStateTicketDetail } from "../TurnStateTicketDetail";
 import { CodexAttemptUsage } from "../codex-attempts";
 import { codexUsageEvidence, codexUsageSummary, codexReasonLabels } from "../usage-codex";
 import { CodexSessionUsage } from "../codex-capacity";
@@ -1502,9 +1503,10 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           { label: "签发时间", value: formatTime(pathValue(diagnostics, "codex_turn_state_probe.issued_at_ms")) },
           { label: "到期时间", value: formatTime(pathValue(diagnostics, "codex_turn_state_probe.expires_at_ms")) },
           { label: "替换的票据", value: text(pathValue(diagnostics, "codex_turn_state_probe.replaced_fingerprint")) },
-          { label: "入池后张数", value: text(pathValue(diagnostics, "codex_turn_state_probe.pool_size")) },
+          { label: "入池后可用张数", value: text(pathValue(diagnostics, "codex_turn_state_probe.pool_size")) },
           { label: "用量归属", value: "账号后台采集，不扣用户 Key 配额" },
         ]} />
+        <TurnStateTicketDetail value={pathValue(diagnostics, "codex_turn_state_probe.ticket")} />
         <CopyBlock title="完整采集记录" value={JSON.stringify(diagnostics.codex_turn_state_probe, null, 2)} />
       </DetailSection> : null}
       {diagnostics.codex_turn_state ? <DetailSection title="Turn-state 注入与请求出口（请求时快照）">
@@ -1532,6 +1534,8 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           { label: "被替换票据", value: text(pathValue(diagnostics, "codex_turn_state_collection.replaced_fingerprint")) },
           { label: "响应拒票", value: pathValue(diagnostics, "codex_turn_state_collection.response_state_rejected") === true ? "是，后续请求重新选票" : "否" },
         ]} />
+        {pathValue(diagnostics, "codex_turn_state.ticket") ? <div><h4>实际注入的票据</h4><TurnStateTicketDetail value={pathValue(diagnostics, "codex_turn_state.ticket")} /></div> : null}
+        {pathValue(diagnostics, "codex_turn_state_collection.ticket") ? <div><h4>本次业务返回的票据</h4><TurnStateTicketDetail value={pathValue(diagnostics, "codex_turn_state_collection.ticket")} /></div> : null}
         <CopyBlock title="各次尝试的注入记录" value={JSON.stringify(diagnostics.codex_turn_state_attempts ?? [], null, 2)} />
         <CopyBlock title="上游票据反馈" value={JSON.stringify(diagnostics.codex_turn_state_collection ?? {}, null, 2)} />
       </DetailSection> : null}

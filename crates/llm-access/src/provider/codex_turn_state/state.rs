@@ -14,6 +14,53 @@ const EXPIRY_GUARD_MS: i64 = 30_000;
 const FUTURE_TOLERANCE_MS: i64 = 3_600_000;
 const CLOCK_SKEW_CAP_MS: i64 = 86_400_000;
 
+/// ccodex reports the padded Base64 length of the 57-byte envelope plus
+/// 16-byte ciphertext blocks: personal 10 => 292, Team 12 => 332.
+pub(super) fn expected_length(blocks: u32) -> usize {
+    (57 + 16 * blocks as usize).div_ceil(3) * 4
+}
+
+/// Full values are intentionally available in authenticated admin snapshots
+/// and Usage diagnostics. Public usage views omit routing diagnostics.
+#[derive(Clone, Serialize)]
+pub(crate) struct TicketObservation {
+    pub value: String,
+    pub observed_length: usize,
+    pub canonical_length: Option<usize>,
+    pub expected_length: usize,
+    pub decoded_bytes: Option<usize>,
+    pub blocks: Option<u32>,
+    pub expected_blocks: u32,
+    pub length_matches: bool,
+    pub format_valid: bool,
+    pub format_error: Option<&'static str>,
+}
+
+impl TicketObservation {
+    pub(super) fn new(value: &str, expected_blocks: u32) -> Self {
+        let value = value.trim();
+        let parsed = Ticket::parse(value);
+        let decoded_bytes = (value.len() <= 2048)
+            .then(|| URL_SAFE_NO_PAD.decode(value.trim_end_matches('=')))
+            .and_then(Result::ok)
+            .map(|bytes| bytes.len());
+        let canonical_length = decoded_bytes.map(|bytes| bytes.div_ceil(3) * 4);
+        let expected_length = expected_length(expected_blocks);
+        Self {
+            value: value.into(),
+            observed_length: value.len(),
+            canonical_length,
+            expected_length,
+            decoded_bytes,
+            blocks: parsed.as_ref().ok().map(|ticket| ticket.blocks),
+            expected_blocks,
+            length_matches: canonical_length == Some(expected_length),
+            format_valid: parsed.is_ok(),
+            format_error: parsed.err(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Ticket {
     pub value: String,
@@ -98,6 +145,7 @@ pub(super) struct Slots {
 
 #[derive(Serialize)]
 pub(crate) struct TicketStatus {
+    pub ticket: TicketObservation,
     pub fingerprint: String,
     pub version: u64,
     pub blocks: u32,
@@ -136,6 +184,7 @@ impl Slots {
         source: TicketSource,
     ) -> Admission {
         let now = now_ms.saturating_add(self.clock_skew_ms);
+        self.retain(|s| s.ticket.accepted(now, blocks, config));
         if !ticket.accepted(now, blocks, config) {
             return Admission {
                 outcome: if ticket.blocks != blocks {
@@ -146,7 +195,6 @@ impl Slots {
                 replaced_fingerprint: None,
             };
         }
-        self.retain(|s| s.ticket.accepted(now, blocks, config));
         if self
             .tickets
             .iter()
@@ -268,6 +316,7 @@ impl Slots {
         snapshot.map(|s| {
             let expires_at_ms = s.ticket.issued_at_ms + config.state_ttl_seconds as i64 * 1000;
             TicketStatus {
+                ticket: TicketObservation::new(&s.ticket.value, blocks),
                 fingerprint: s.ticket.fingerprint.clone(),
                 version: s.version,
                 blocks: s.ticket.blocks,

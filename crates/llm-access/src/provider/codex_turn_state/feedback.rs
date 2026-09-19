@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, StatusCode};
 use serde_json::{json, Value};
 
 use super::{
-    state::{Ticket, TicketSource, HEADER},
+    state::{Ticket, TicketObservation, TicketSource, HEADER},
     Injection, ProbeEvent, TurnStateRuntime,
 };
 use crate::provider::ProviderUsageMetadata;
@@ -81,6 +81,12 @@ impl ResponseFeedback {
             "response_state_present": self.headers.contains_key(HEADER), "upstream_status": self.upstream_status,
             "account_name": self.injection.diagnostic["account_name"], "model": self.injection.diagnostic["model"],
             "proxy_config_id": self.injection.response_egress.id, "proxy_name": self.injection.response_egress.name});
+        let observed = self
+            .headers
+            .get(HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| TicketObservation::new(value, self.injection.expected_blocks));
+        result["ticket"] = json!(observed);
         if !status.is_success()
             || !(200..300).contains(&self.upstream_status)
             || !self.completed.load(Ordering::Acquire)
@@ -109,6 +115,7 @@ impl ResponseFeedback {
         };
         p.slots
             .observe_time(&self.headers, self.headers_received_at_ms);
+        p.slots.acquire(p.target.blocks, &config, now);
         let value = self.headers.get(HEADER).and_then(|v| v.to_str().ok());
         if let Some(used) = &self.injection.snapshot {
             let rejected = p.slots.observe(used, value, p.target.blocks, &config, now);
@@ -159,6 +166,7 @@ impl ResponseFeedback {
         result["pool_size"] = json!(pool_size);
         let proxy = Some(self.injection.response_egress.diagnostic(&state.proxies));
         state.events.push_front(ProbeEvent {
+            ticket: observed,
             proxy,
             event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
             selection: None,

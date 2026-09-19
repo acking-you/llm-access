@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use super::{
     collection_egresses, digest_parts,
-    state::{Ticket, TicketSource, HEADER},
+    state::{Ticket, TicketObservation, TicketSource, HEADER},
     Egress, ProbeEvent, ProbeSelection, Target, TurnStateRuntime,
 };
 use crate::{
@@ -591,6 +591,17 @@ impl Collector {
                 .and_then(|value| Ticket::parse(value).ok())
         });
         let blocks = returned.as_ref().map(|t| t.blocks);
+        let expected_blocks = state
+            .partitions
+            .get(&target.id)
+            .filter(|p| p.target.credential == target.credential)
+            .map_or(target.blocks, |p| p.target.blocks);
+        let ticket_observation = outcome
+            .headers
+            .get(HEADER)
+            .and_then(|header| header.to_str().ok())
+            .or_else(|| returned.as_ref().map(|ticket| ticket.value.as_str()))
+            .map(|value| TicketObservation::new(value, expected_blocks));
         let fingerprint = returned.as_ref().map(|t| t.fingerprint.clone());
         let issued_at_ms = returned.as_ref().map(|t| t.issued_at_ms);
         let mut replaced_fingerprint = None;
@@ -605,6 +616,7 @@ impl Collector {
             {
                 p.slots
                     .observe_time(&outcome.headers, outcome.headers_received_at_ms);
+                p.slots.acquire(p.target.blocks, &config, now);
                 if let (Some(ticket), Some(egress)) = (outcome.ticket, egress) {
                     let admission = p.slots.offer(
                         ticket,
@@ -642,6 +654,7 @@ impl Collector {
             attempted = outcome.attempted, usage_missing = outcome.attempted && !outcome.usage_reported,
             "codex turn-state collection");
         let event = ProbeEvent {
+            ticket: ticket_observation,
             proxy: egress.map(|egress| egress.diagnostic(&state.proxies)),
             event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
             selection: outcome.selection,
@@ -883,7 +896,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collection_history_persists_weight_and_rejected_ticket_without_raw_secret() {
+    async fn admin_collection_history_persists_weight_and_rejected_ticket_observation() {
         use super::super::tests::{auth, key, request, ticket};
         let runtime = Arc::new(TurnStateRuntime::default());
         let config = llm_access_core::store::AdminRuntimeConfig::default();
@@ -912,61 +925,77 @@ mod tests {
             deps: provider.dispatch_deps(),
             proxy_store: Arc::new(llm_access_core::store::EmptyAdminProxyStore),
         };
-        let candidate = ticket(chrono::Utc::now().timestamp_millis(), 10, 9);
-        let mut outcome = ProbeOutcome::failure("incomplete_response");
-        outcome
-            .headers
-            .insert(HEADER, candidate.value.parse().expect("header"));
-        outcome.attempted = true;
-        outcome.status = Some(200);
-        outcome.input_tokens = 15;
-        outcome.input_cached_tokens = 10;
-        outcome.usage_reported = true;
+        let now = chrono::Utc::now().timestamp_millis();
+        let cases = [
+            ("incomplete_response", ticket(now, 10, 9).value, false, true),
+            ("invalid_state_envelope", "not-a-ticket".into(), false, false),
+            ("shape_mismatch", ticket(now, 11, 9).value, true, false),
+            ("state_time_rejected", ticket(now - 3_700_000, 10, 9).value, true, true),
+        ];
         let epoch = runtime.inner.lock().epoch;
-        let accepted = collector
-            .finish_event(
-                &target,
-                Some(&target.account_egress),
-                epoch,
-                outcome.with_selection(ProbeSelection {
-                    round_id: "round-a".into(),
-                    attempt: 2,
-                    proxy_group_id: Some("group-a".into()),
-                    weight: 3,
-                    total_weight: 10,
-                    draw: 2,
-                }),
-                100,
+        for (index, (reason, value, completed, length_matches)) in cases.into_iter().enumerate() {
+            let mut outcome = ProbeOutcome::failure(reason);
+            outcome
+                .headers
+                .insert(HEADER, value.parse().expect("header"));
+            if completed {
+                outcome.ticket = Some(Ticket::parse(&value).expect("valid envelope"));
+            }
+            outcome.attempted = true;
+            outcome.status = Some(200);
+            outcome.input_tokens = 15;
+            outcome.input_cached_tokens = 10;
+            outcome.usage_reported = true;
+            let accepted = collector
+                .finish_event(
+                    &target,
+                    Some(&target.account_egress),
+                    epoch,
+                    outcome.with_selection(ProbeSelection {
+                        round_id: "round-a".into(),
+                        attempt: index as u32 + 1,
+                        proxy_group_id: Some("group-a".into()),
+                        weight: 3,
+                        total_weight: 10,
+                        draw: 2,
+                    }),
+                    100,
+                )
+                .await
+                .expect("durable history");
+            assert!(!accepted);
+            assert_eq!(runtime.inner.lock().partitions[&target.id].slots.len(), 0);
+            let events = store.usage_events.lock().expect("events");
+            assert_eq!(events.len(), index + 1);
+            let event = events.last().expect("persisted event");
+            assert!(event.key_id.is_empty());
+            assert_eq!(event.billable_tokens, 0);
+            assert_eq!((event.input_uncached_tokens, event.input_cached_tokens), (5, 10));
+            let diag: Value = serde_json::from_str(
+                event
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .expect("diagnostics"),
             )
-            .await
-            .expect("durable history");
-        assert!(!accepted);
-        let events = store.usage_events.lock().expect("events");
-        assert_eq!(events.len(), 1);
-        let event = &events[0];
-        assert!(event.key_id.is_empty());
-        assert_eq!(event.billable_tokens, 0);
-        assert_eq!((event.input_uncached_tokens, event.input_cached_tokens), (5, 10));
-        let raw = event
-            .routing_diagnostics_json
-            .as_deref()
-            .expect("diagnostics");
-        assert!(!raw.contains(&candidate.value));
-        let diag: Value = serde_json::from_str(raw).expect("JSON");
-        assert_eq!(diag["codex_turn_state_probe"]["fingerprint"], candidate.fingerprint);
-        assert_eq!(diag["codex_turn_state_probe"]["issued_at_ms"], candidate.issued_at_ms);
-        assert_eq!(diag["codex_turn_state_probe"]["result"], "incomplete_response");
-        assert_eq!(diag["codex_turn_state_probe"]["selection"]["weight"], 3);
-        assert_eq!(diag["codex_turn_state_probe"]["selection"]["attempt"], 2);
-        let batch = llm_access_core::store::UsageRollupBatch::from_usage_events(
-            "history".into(),
-            None,
-            1,
-            &events,
-        )
-        .expect("rollup");
-        assert!(batch.deltas.is_empty());
-        assert!(!batch.account_model_deltas.is_empty());
+            .expect("JSON");
+            let probe = &diag["codex_turn_state_probe"];
+            assert_eq!(probe["ticket"]["value"], value);
+            assert_eq!(probe["ticket"]["expected_length"], 292);
+            assert_eq!(probe["ticket"]["length_matches"], length_matches);
+            assert_eq!(probe["result"], reason);
+            assert_eq!(probe["pool_size"], 0);
+            assert_eq!(probe["selection"]["weight"], 3);
+            assert_eq!(probe["selection"]["attempt"], index + 1);
+            let batch = llm_access_core::store::UsageRollupBatch::from_usage_events(
+                "history".into(),
+                None,
+                1,
+                &events,
+            )
+            .expect("rollup");
+            assert!(batch.deltas.is_empty());
+            assert!(!batch.account_model_deltas.is_empty());
+        }
     }
 
     #[test]
