@@ -1,0 +1,303 @@
+//! Opaque envelopes and a bounded, expiry-ordered account ticket pool.
+
+use axum::http;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use llm_access_core::store::{CodexTurnStateConfig, TurnStateRefreshMode};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use super::Egress;
+
+pub(super) const HEADER: &str = "x-codex-turn-state";
+pub(super) const MAX_TICKETS: usize = 5;
+const EXPIRY_GUARD_MS: i64 = 30_000;
+const FUTURE_TOLERANCE_MS: i64 = 3_600_000;
+const CLOCK_SKEW_CAP_MS: i64 = 86_400_000;
+
+#[derive(Clone)]
+pub(super) struct Ticket {
+    pub value: String,
+    pub fingerprint: String,
+    pub issued_at_ms: i64,
+    pub blocks: u32,
+}
+
+impl Ticket {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
+        let value = value.trim();
+        let core = value.trim_end_matches('=');
+        if value.len() > 2048
+            || value.bytes().any(|c| c.is_ascii_whitespace())
+            || value.len() - core.len() > 2
+        {
+            return Err("invalid_state_envelope");
+        }
+        let raw = URL_SAFE_NO_PAD
+            .decode(core)
+            .map_err(|_| "invalid_state_envelope")?;
+        if raw.len() < 73 || raw[0] != 0x80 || (raw.len() - 57) % 16 != 0 {
+            return Err("invalid_state_envelope");
+        }
+        let seconds =
+            u64::from_be_bytes(raw[1..9].try_into().map_err(|_| "invalid_state_envelope")?);
+        if !(1_577_836_800..4_102_444_800).contains(&seconds) {
+            return Err("invalid_state_envelope");
+        }
+        Ok(Self {
+            value: value.into(),
+            fingerprint: URL_SAFE_NO_PAD.encode(&Sha256::digest(value.as_bytes())[..8]),
+            issued_at_ms: seconds as i64 * 1000,
+            blocks: ((raw.len() - 57) / 16) as u32,
+        })
+    }
+
+    fn accepted(&self, now_ms: i64, blocks: u32, config: &CodexTurnStateConfig) -> bool {
+        self.blocks == blocks
+            && self.issued_at_ms <= now_ms.saturating_add(FUTURE_TOLERANCE_MS)
+            && now_ms
+                < self
+                    .issued_at_ms
+                    .saturating_add(config.state_ttl_seconds as i64 * 1000 - EXPIRY_GUARD_MS)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Snapshot {
+    pub ticket: Ticket,
+    pub egress: Egress,
+    pub version: u64,
+    pub source: TicketSource,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TicketSource {
+    Background,
+    Business,
+}
+
+pub(super) struct Admission {
+    pub outcome: &'static str,
+    pub replaced_fingerprint: Option<String>,
+}
+
+impl Admission {
+    pub fn accepted(&self) -> bool {
+        self.outcome == "accepted"
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Slots {
+    tickets: Vec<Snapshot>,
+    active_version: Option<u64>,
+    version: u64,
+    clock_skew_ms: i64,
+    clock_known: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct TicketStatus {
+    pub fingerprint: String,
+    pub version: u64,
+    pub blocks: u32,
+    pub issued_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub remaining_seconds: i64,
+    pub usable: bool,
+    pub proxy_config_id: Option<String>,
+    pub proxy_name: Option<String>,
+    pub source: TicketSource,
+    pub active: bool,
+}
+
+impl Slots {
+    pub fn observe_time(&mut self, headers: &http::HeaderMap, now_ms: i64) {
+        let date = headers
+            .get(http::header::DATE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| chrono::DateTime::parse_from_rfc2822(v).ok());
+        if let Some(date) = date {
+            let offset = date.timestamp_millis().saturating_sub(now_ms);
+            if offset.abs() <= CLOCK_SKEW_CAP_MS {
+                self.clock_skew_ms = offset;
+                self.clock_known = true;
+            }
+        }
+    }
+
+    pub fn offer(
+        &mut self,
+        ticket: Ticket,
+        egress: Egress,
+        blocks: u32,
+        config: &CodexTurnStateConfig,
+        now_ms: i64,
+        source: TicketSource,
+    ) -> Admission {
+        let now = now_ms.saturating_add(self.clock_skew_ms);
+        if !ticket.accepted(now, blocks, config) {
+            return Admission {
+                outcome: if ticket.blocks != blocks {
+                    "shape_mismatch"
+                } else {
+                    "state_time_rejected"
+                },
+                replaced_fingerprint: None,
+            };
+        }
+        self.retain(|s| s.ticket.accepted(now, blocks, config));
+        if self
+            .tickets
+            .iter()
+            .any(|s| s.ticket.fingerprint == ticket.fingerprint)
+        {
+            return Admission {
+                outcome: "duplicate",
+                replaced_fingerprint: None,
+            };
+        }
+        // All tickets use the same TTL: issuance order is also expiry order.
+        let mut replaced_fingerprint = None;
+        if self.tickets.len() == MAX_TICKETS {
+            if ticket.issued_at_ms <= self.tickets[0].ticket.issued_at_ms {
+                return Admission {
+                    outcome: "not_newer",
+                    replaced_fingerprint: None,
+                };
+            }
+            replaced_fingerprint = Some(self.tickets.remove(0).ticket.fingerprint);
+        }
+        self.version = self.version.saturating_add(1);
+        self.tickets.push(Snapshot {
+            ticket,
+            egress,
+            version: self.version,
+            source,
+        });
+        self.tickets
+            .sort_by_key(|s| (s.ticket.issued_at_ms, s.version));
+        self.acquire(blocks, config, now_ms);
+        Admission {
+            outcome: "accepted",
+            replaced_fingerprint,
+        }
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&Snapshot) -> bool) {
+        self.tickets.retain(|s| keep(s));
+        if self.active().is_none() {
+            self.active_version = None;
+        }
+    }
+
+    pub fn active(&self) -> Option<&Snapshot> {
+        self.tickets
+            .iter()
+            .find(|s| Some(s.version) == self.active_version)
+    }
+
+    pub fn len(&self) -> usize {
+        self.tickets.len()
+    }
+
+    pub fn acquire(
+        &mut self,
+        blocks: u32,
+        config: &CodexTurnStateConfig,
+        now_ms: i64,
+    ) -> Option<Snapshot> {
+        let now = now_ms.saturating_add(self.clock_skew_ms);
+        self.retain(|s| s.ticket.accepted(now, blocks, config));
+        let promote = self.active().is_none_or(|active| {
+            config.refresh_mode == TurnStateRefreshMode::Standby
+                && now + config.refresh_before_seconds as i64 * 1000
+                    >= active.ticket.issued_at_ms + config.state_ttl_seconds as i64 * 1000
+        });
+        if promote {
+            self.active_version = self.tickets.last().map(|s| s.version);
+        }
+        self.active().cloned()
+    }
+
+    pub fn needs_collection(
+        &mut self,
+        blocks: u32,
+        config: &CodexTurnStateConfig,
+        now_ms: i64,
+    ) -> bool {
+        let active = self.acquire(blocks, config, now_ms);
+        active.is_none()
+            || (config.refresh_mode == TurnStateRefreshMode::Standby
+                && (self.tickets.len() < MAX_TICKETS
+                    || self.tickets.first().is_some_and(|s| {
+                        now_ms + self.clock_skew_ms + config.refresh_before_seconds as i64 * 1000
+                            >= s.ticket.issued_at_ms + config.state_ttl_seconds as i64 * 1000
+                    })))
+    }
+
+    pub fn observe(
+        &mut self,
+        used: &Snapshot,
+        value: Option<&str>,
+        blocks: u32,
+        config: &CodexTurnStateConfig,
+        now_ms: i64,
+    ) -> bool {
+        let Some(value) = value.filter(|value| !value.is_empty()) else {
+            return false;
+        };
+        let suspect = Ticket::parse(value)
+            .map_or(true, |t| !t.accepted(now_ms + self.clock_skew_ms, blocks, config));
+        if suspect {
+            self.retain(|s| {
+                s.version != used.version || s.ticket.fingerprint != used.ticket.fingerprint
+            });
+            self.acquire(blocks, config, now_ms);
+        }
+        suspect
+    }
+
+    pub fn status(
+        &self,
+        snapshot: Option<&Snapshot>,
+        blocks: u32,
+        config: &CodexTurnStateConfig,
+        now_ms: i64,
+    ) -> Option<TicketStatus> {
+        snapshot.map(|s| {
+            let expires_at_ms = s.ticket.issued_at_ms + config.state_ttl_seconds as i64 * 1000;
+            TicketStatus {
+                fingerprint: s.ticket.fingerprint.clone(),
+                version: s.version,
+                blocks: s.ticket.blocks,
+                issued_at_ms: s.ticket.issued_at_ms,
+                expires_at_ms,
+                remaining_seconds: ((expires_at_ms - now_ms - self.clock_skew_ms) / 1000).max(0),
+                usable: s
+                    .ticket
+                    .accepted(now_ms + self.clock_skew_ms, blocks, config),
+                proxy_config_id: s.egress.id.clone(),
+                proxy_name: s.egress.name.clone(),
+                source: s.source,
+                active: Some(s.version) == self.active_version,
+            }
+        })
+    }
+
+    pub fn clock_status(&self) -> (i64, bool) {
+        (self.clock_skew_ms / 1000, self.clock_known)
+    }
+
+    pub fn tickets_status(
+        &self,
+        blocks: u32,
+        config: &CodexTurnStateConfig,
+        now_ms: i64,
+    ) -> Vec<TicketStatus> {
+        self.tickets
+            .iter()
+            .filter_map(|s| self.status(Some(s), blocks, config, now_ms))
+            .collect()
+    }
+}

@@ -21,6 +21,10 @@ use crate::records::{
 
 pub fn decode_runtime_config_row(row: PgRow) -> anyhow::Result<RuntimeConfigRecord> {
     Ok(RuntimeConfigRecord {
+        codex_turn_state: serde_json::from_str(row.get::<_, &str>(81))
+            .context("decode turn-state policy")?,
+        proxy_groups: serde_json::from_str(row.get::<_, &str>(82))
+            .context("decode proxy groups")?,
         id: row.get(0),
         auth_cache_ttl_seconds: row.get(1),
         max_request_body_bytes: row.get(2),
@@ -170,6 +174,9 @@ fn decode_key_bundle(row: &PgRow) -> anyhow::Result<KeyBundle> {
             codex_fast_mode: core_store::CodexFastMode::parse(
                 row.try_get_optional_string("codex_fast_mode")?.as_deref(),
             ),
+            codex_turn_state_enabled: row
+                .get_optional_bool("codex_turn_state_enabled")
+                .unwrap_or(true),
             codex_responses_lite_enabled: row
                 .get_optional_bool("codex_responses_lite_enabled")
                 .unwrap_or(true),
@@ -282,6 +289,7 @@ pub fn admin_key_from_bundle(bundle: &KeyBundle) -> AdminKey {
         codex_fast_enabled: bundle.route.codex_fast_enabled,
         codex_fast_mode: bundle.route.codex_fast_mode,
         codex_responses_lite_enabled: bundle.route.codex_responses_lite_enabled,
+        codex_turn_state_enabled: bundle.route.codex_turn_state_enabled,
         codex_full_request_logging_enabled: bundle.route.codex_full_request_logging_enabled,
         codex_account_rpm_exempt: bundle.route.codex_account_rpm_exempt,
         codex_strict_session_rejection_enabled: bundle.route.codex_strict_session_rejection_enabled,

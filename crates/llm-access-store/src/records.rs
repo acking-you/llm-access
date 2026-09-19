@@ -84,6 +84,8 @@ pub struct KeyRouteConfig {
     pub codex_fast_mode: llm_access_core::store::CodexFastMode,
     /// Whether model profiles may activate Responses Lite for this key.
     pub codex_responses_lite_enabled: bool,
+    /// Whether this key uses collected account-bound turn-state tickets.
+    pub codex_turn_state_enabled: bool,
     /// Whether every Codex request should retain full request payloads.
     pub codex_full_request_logging_enabled: bool,
     /// Skip account RPM admission and accounting for this Codex key.
@@ -154,6 +156,12 @@ pub struct KeyUsageRollup {
 /// Runtime configuration row.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeConfigRecord {
+    /// Global turn-state policy.
+    #[serde(default)]
+    pub codex_turn_state: core_store::CodexTurnStateConfig,
+    /// Reusable proxy groups.
+    #[serde(default)]
+    pub proxy_groups: Vec<core_store::ProxyGroup>,
     /// Singleton id.
     pub id: String,
     /// Auth cache TTL in seconds.
@@ -525,6 +533,8 @@ fn default_global_request_rpm_limit_record() -> i64 {
 impl Default for RuntimeConfigRecord {
     fn default() -> Self {
         Self {
+            codex_turn_state: Default::default(),
+            proxy_groups: Vec::new(),
             id: "default".to_string(),
             auth_cache_ttl_seconds: core_store::DEFAULT_AUTH_CACHE_TTL_SECONDS as i64,
             max_request_body_bytes: core_store::DEFAULT_MAX_REQUEST_BODY_BYTES as i64,
@@ -646,6 +656,8 @@ impl RuntimeConfigRecord {
     /// Convert the storage row into the admin response view.
     pub fn to_admin_runtime_config(&self) -> AdminRuntimeConfig {
         AdminRuntimeConfig {
+            codex_turn_state: self.codex_turn_state.clone(),
+            proxy_groups: self.proxy_groups.clone(),
             auth_cache_ttl_seconds: self.auth_cache_ttl_seconds as u64,
             max_request_body_bytes: self.max_request_body_bytes as u64,
             global_request_rpm_limit: self.global_request_rpm_limit as u64,
@@ -761,6 +773,8 @@ impl RuntimeConfigRecord {
         self.auth_cache_ttl_seconds = config.auth_cache_ttl_seconds as i64;
         self.max_request_body_bytes = config.max_request_body_bytes as i64;
         self.global_request_rpm_limit = config.global_request_rpm_limit as i64;
+        self.codex_turn_state = config.codex_turn_state.clone();
+        self.proxy_groups = config.proxy_groups.clone();
         self.account_failure_retry_limit = config.account_failure_retry_limit as i64;
         self.codex_client_version = config.codex_client_version.clone();
         self.codex_upstream_error_cooldown_seconds =

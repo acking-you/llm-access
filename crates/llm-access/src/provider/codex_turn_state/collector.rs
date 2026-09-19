@@ -1,0 +1,831 @@
+//! Bounded collection work submitted to the existing API maintenance workers.
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::Context;
+use async_trait::async_trait;
+use axum::{
+    body::Bytes,
+    http::{HeaderMap, Method},
+};
+use eventsource_stream::Eventsource;
+use futures_util::StreamExt;
+use llm_access_core::store::{is_terminal_codex_auth_error, AdminProxyStore};
+use serde_json::{json, Value};
+
+use super::{
+    collection_egresses, digest_parts,
+    state::{Ticket, TicketSource, HEADER},
+    Egress, ProbeEvent, Target, TurnStateRuntime,
+};
+use crate::{
+    codex_refresh,
+    provider::{
+        codex_auth::{
+            add_codex_upstream_headers, codex_upstream_base_url, compute_codex_upstream_url,
+        },
+        codex_capacity_routing::reserve_account_rpm,
+        provider_client, CodexAuthSnapshot, ProviderDispatchDeps, ProviderState,
+    },
+    refresh_scheduler::{RefreshTask, RefreshTaskProvider},
+};
+
+struct Collector {
+    runtime: Arc<TurnStateRuntime>,
+    deps: ProviderDispatchDeps,
+    proxy_store: Arc<dyn AdminProxyStore>,
+}
+
+pub(crate) fn refresh_provider(
+    state: &ProviderState,
+    proxy_store: Arc<dyn AdminProxyStore>,
+) -> Arc<dyn RefreshTaskProvider> {
+    Arc::new(Collector {
+        runtime: state.codex_turn_state.clone(),
+        deps: state.dispatch_deps(),
+        proxy_store,
+    })
+}
+
+#[async_trait]
+impl RefreshTaskProvider for Collector {
+    fn name(&self) -> &'static str {
+        "codex_turn_state"
+    }
+
+    async fn list_tasks(&self) -> anyhow::Result<Vec<RefreshTask>> {
+        let config = self
+            .deps
+            .admin_config_store
+            .get_admin_runtime_config()
+            .await?;
+        self.runtime.configure(&config);
+        self.runtime
+            .update_proxies(self.proxy_store.list_admin_proxy_configs().await?);
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut state = self.runtime.inner.lock();
+        state.last_inventory_ms = Some(now);
+        let idle = config.codex_turn_state.idle_lifetime_seconds as i64 * 1000;
+        state
+            .partitions
+            .retain(|_, p| p.probing || now - p.last_used_ms <= idle);
+        if !config.codex_turn_state.collection_enabled {
+            return Ok(vec![]);
+        }
+        Ok(state
+            .partitions
+            .values()
+            .map(|p| RefreshTask::with_payload(self.name(), p.target.id.clone(), p.target.clone()))
+            .collect())
+    }
+
+    async fn next_delay(&self, _task: &RefreshTask) -> anyhow::Result<Duration> {
+        Ok(Duration::from_secs(self.runtime.inner.lock().config.check_interval_seconds))
+    }
+
+    async fn refresh_task(&self, task: &RefreshTask) -> anyhow::Result<()> {
+        let Some(_slot) = self.runtime.probe_slot.try_acquire().ok() else {
+            return Ok(());
+        };
+        let config = self
+            .deps
+            .admin_config_store
+            .get_admin_runtime_config()
+            .await?;
+        self.runtime.configure(&config);
+        if !config.codex_turn_state.collection_enabled {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        {
+            let mut state = self.runtime.inner.lock();
+            let target = task
+                .payload::<Target>()
+                .context("missing turn-state target")?;
+            let Some(p) = state.partitions.get_mut(&target.id) else {
+                return Ok(());
+            };
+            if p.probing
+                || p.next_probe_ms > now
+                || !p
+                    .slots
+                    .needs_collection(p.target.blocks, &config.codex_turn_state, now)
+            {
+                return Ok(());
+            }
+        }
+        self.runtime
+            .update_proxies(self.proxy_store.list_admin_proxy_configs().await?);
+        let task_target = task
+            .payload::<Target>()
+            .context("missing turn-state target")?;
+        let Some(target) = self
+            .runtime
+            .inner
+            .lock()
+            .partitions
+            .get(&task_target.id)
+            .map(|p| p.target.clone())
+        else {
+            return Ok(());
+        };
+        let target = &target;
+        let now = chrono::Utc::now().timestamp_millis();
+        let (epoch, mut egresses, cursor) = {
+            let mut state = self.runtime.inner.lock();
+            if state
+                .rejections
+                .get(&target.credential)
+                .is_some_and(|(_, until)| *until > now)
+            {
+                return Ok(());
+            }
+            let egresses = collection_egresses(&state, &target.account_egress);
+            let epoch = state.epoch;
+            let Some(p) = state.partitions.get_mut(&target.id) else {
+                return Ok(());
+            };
+            if p.probing
+                || p.next_probe_ms > now
+                || now - p.last_used_ms
+                    > config.codex_turn_state.idle_lifetime_seconds as i64 * 1000
+                || !p
+                    .slots
+                    .needs_collection(p.target.blocks, &config.codex_turn_state, now)
+            {
+                return Ok(());
+            }
+            p.probing = true;
+            (epoch, egresses, p.cursor)
+        };
+        // Synchronous Drop also covers cancellation, timeout, and early storage
+        // failures.
+        let _round = RoundGuard {
+            runtime: self.runtime.clone(),
+            id: target.id.clone(),
+            credential: target.credential.clone(),
+            cooldown: config.codex_turn_state.probe_cooldown_seconds,
+        };
+        if egresses.is_empty() {
+            self.finish_event(
+                target,
+                None,
+                epoch,
+                ProbeOutcome::failure("proxy_group_unavailable"),
+                0,
+            );
+            return Ok(());
+        }
+        let Some(route) = self
+            .deps
+            .route_store
+            .resolve_codex_account_route(&target.account_name)
+            .await?
+        else {
+            self.runtime.inner.lock().partitions.remove(&target.id);
+            return Ok(());
+        };
+        let blocked = if route
+            .cached_error_message
+            .as_deref()
+            .is_some_and(is_terminal_codex_auth_error)
+        {
+            Some("account_auth_rejected")
+        } else if self
+            .deps
+            .codex_account_cooldowns
+            .cooldown_for_account(&route.account_name)
+            .is_some()
+        {
+            Some("account_cooldown")
+        } else if self
+            .deps
+            .codex_account_cooldowns
+            .cooldown_for_model_overload(&route.account_name, &target.model)
+            .is_some()
+        {
+            Some("model_cooldown")
+        } else {
+            None
+        };
+        if let Some(reason) = blocked {
+            self.finish_event(target, None, epoch, ProbeOutcome::failure(reason), 0);
+            return Ok(());
+        }
+        let ctx = match codex_refresh::ensure_context_for_route(
+            &route,
+            self.deps.route_store.as_ref(),
+            false,
+        )
+        .await
+        {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                self.finish_event(
+                    target,
+                    None,
+                    epoch,
+                    ProbeOutcome::failure("auth_refresh_failed"),
+                    0,
+                );
+                return Err(error);
+            },
+        };
+        let auth = CodexAuthSnapshot {
+            access_token: ctx.access_token,
+            account_id: ctx.account_id,
+            installation_id: route.installation_id.clone(),
+            is_fedramp_account: ctx.is_fedramp_account,
+        };
+        let credential = digest_parts(&[
+            &auth.access_token,
+            auth.account_id.as_deref().unwrap_or_default(),
+            &route.rpm_identity,
+            &codex_upstream_base_url(),
+            target.routing_override.as_deref().unwrap_or_default(),
+        ]);
+        if credential != target.credential {
+            let mut state = self.runtime.inner.lock();
+            if state
+                .partitions
+                .get(&target.id)
+                .is_some_and(|p| p.target.credential == target.credential)
+            {
+                state.partitions.remove(&target.id);
+            }
+            return Ok(());
+        }
+        // Re-resolve the account's ordinary egress and envelope rule after auth
+        // refresh. A queued account target must not pin a superseded account
+        // proxy binding.
+        if config.codex_turn_state.proxy_group_id.is_none() {
+            egresses = vec![Egress {
+                id: None,
+                name: None,
+                proxy: route.proxy.clone(),
+            }];
+        }
+        if let Some(p) = self
+            .runtime
+            .inner
+            .lock()
+            .partitions
+            .get_mut(&target.id)
+            .filter(|p| p.target.credential == target.credential)
+        {
+            p.target.blocks = super::expected_blocks(&config.codex_turn_state, &auth);
+            if p.target.account_egress.proxy != route.proxy {
+                p.slots.retain(|s| s.egress.id.is_some());
+                p.target.account_egress.proxy = route.proxy.clone();
+            }
+        }
+        let budget = egresses
+            .len()
+            .min(config.codex_turn_state.max_probes_per_round as usize);
+        for index in 0..budget {
+            {
+                let mut state = self.runtime.inner.lock();
+                if state.epoch != epoch
+                    || !state.partitions.get_mut(&target.id).is_some_and(|p| {
+                        p.target.credential == target.credential
+                            && p.slots.needs_collection(
+                                p.target.blocks,
+                                &config.codex_turn_state,
+                                chrono::Utc::now().timestamp_millis(),
+                            )
+                    })
+                {
+                    break;
+                }
+            }
+            let latest = self
+                .deps
+                .admin_config_store
+                .get_admin_runtime_config()
+                .await?;
+            if latest.codex_turn_state != config.codex_turn_state
+                || latest.proxy_groups != config.proxy_groups
+            {
+                self.runtime.configure(&latest);
+                break;
+            }
+            let egress = &egresses[(cursor + index) % egresses.len()];
+            let Ok(_permit) = self.deps.request_limiter.try_acquire(
+                format!("account:codex:{}", route.account_name),
+                route.account_request_max_concurrency,
+                route.account_request_min_start_interval_ms,
+            ) else {
+                self.finish_event(
+                    target,
+                    Some(egress),
+                    epoch,
+                    ProbeOutcome::failure("account_busy"),
+                    0,
+                );
+                break;
+            };
+            let Ok(reservation) = reserve_account_rpm(
+                &self.deps.rpm_limiter,
+                &format!("codex:{}", route.rpm_identity),
+                route.account_request_rpm_limit,
+                false,
+                Instant::now(),
+            ) else {
+                self.finish_event(
+                    target,
+                    Some(egress),
+                    epoch,
+                    ProbeOutcome::failure("local_account_rpm"),
+                    0,
+                );
+                break;
+            };
+            if self.deps.global_request_limiter.admit().await.is_err() {
+                self.finish_event(
+                    target,
+                    Some(egress),
+                    epoch,
+                    ProbeOutcome::failure("global_request_limit"),
+                    0,
+                );
+                break;
+            }
+            let started = Instant::now();
+            let timeout = Duration::from_secs(config.codex_turn_state.probe_timeout_seconds);
+            let outcome = tokio::time::timeout(
+                timeout,
+                probe(target, &auth, egress, &config.codex_client_version, reservation),
+            )
+            .await
+            .unwrap_or_else(|_| ProbeOutcome {
+                attempted: true,
+                ..ProbeOutcome::failure("probe_timeout")
+            });
+            let rejection = outcome.rejected_status;
+            let stop = outcome.stop_round;
+            let accepted = self.finish_event(
+                target,
+                Some(egress),
+                epoch,
+                outcome,
+                started.elapsed().as_millis() as u64,
+            );
+            if let Some(status) = rejection {
+                let cooldown = Duration::from_secs(config.codex_turn_state.probe_cooldown_seconds);
+                if self
+                    .runtime
+                    .inner
+                    .lock()
+                    .partitions
+                    .get(&target.id)
+                    .is_some_and(|p| p.target.credential == target.credential)
+                {
+                    self.deps
+                        .codex_account_cooldowns
+                        .mark_account_cooldown(&route.account_name, cooldown);
+                }
+                tracing::info!(account = %route.account_name, status, "turn-state collector paused after upstream rejection");
+                break;
+            }
+            if stop {
+                break;
+            }
+            if accepted {
+                let mut state = self.runtime.inner.lock();
+                if let Some(p) = state.partitions.get_mut(&target.id) {
+                    if !p.slots.needs_collection(
+                        p.target.blocks,
+                        &config.codex_turn_state,
+                        chrono::Utc::now().timestamp_millis(),
+                    ) {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct RoundGuard {
+    runtime: Arc<TurnStateRuntime>,
+    id: String,
+    credential: String,
+    cooldown: u64,
+}
+impl Drop for RoundGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self
+            .runtime
+            .inner
+            .lock()
+            .partitions
+            .get_mut(&self.id)
+            .filter(|p| p.target.credential == self.credential)
+        {
+            p.probing = false;
+            p.next_probe_ms = chrono::Utc::now().timestamp_millis() + self.cooldown as i64 * 1000;
+        }
+    }
+}
+
+struct ProbeOutcome {
+    attempted: bool,
+    usage_reported: bool,
+    ticket: Option<Ticket>,
+    headers: HeaderMap,
+    status: Option<u16>,
+    rejected_status: Option<u16>,
+    retry_after_seconds: u64,
+    reason: &'static str,
+    stop_round: bool,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+impl ProbeOutcome {
+    fn failure(reason: &'static str) -> Self {
+        Self {
+            attempted: false,
+            usage_reported: false,
+            ticket: None,
+            headers: HeaderMap::new(),
+            status: None,
+            rejected_status: None,
+            retry_after_seconds: 0,
+            reason,
+            stop_round: false,
+            input_tokens: 0,
+            output_tokens: 0,
+        }
+    }
+}
+
+impl Collector {
+    fn finish_event(
+        &self,
+        target: &Target,
+        egress: Option<&Egress>,
+        epoch: u64,
+        outcome: ProbeOutcome,
+        duration_ms: u64,
+    ) -> bool {
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut state = self.runtime.inner.lock();
+        let config = state.config.clone();
+        // Rejections survive configuration changes; publishing tickets does not.
+        if let Some(status) = outcome.rejected_status {
+            let until = if status == 429 {
+                now + outcome
+                    .retry_after_seconds
+                    .max(config.probe_cooldown_seconds)
+                    .min(604800) as i64
+                    * 1000
+            } else {
+                i64::MAX
+            };
+            state
+                .rejections
+                .insert(target.credential.clone(), (status, until));
+        }
+        let blocks = outcome.ticket.as_ref().map(|t| t.blocks);
+        let fingerprint = outcome.ticket.as_ref().map(|t| t.fingerprint.clone());
+        let mut replaced_fingerprint = None;
+        let mut pool_size = 0;
+        let mut accepted = false;
+        let mut reason = outcome.reason;
+        if state.epoch == epoch && state.config.collection_enabled {
+            if let Some(p) = state
+                .partitions
+                .get_mut(&target.id)
+                .filter(|p| p.target.credential == target.credential)
+            {
+                p.slots.observe_time(&outcome.headers, now);
+                if let (Some(ticket), Some(egress)) = (outcome.ticket, egress) {
+                    let admission = p.slots.offer(
+                        ticket,
+                        egress.clone(),
+                        p.target.blocks,
+                        &config,
+                        now,
+                        TicketSource::Background,
+                    );
+                    accepted = admission.accepted();
+                    reason = admission.outcome;
+                    replaced_fingerprint = admission.replaced_fingerprint;
+                    if accepted {
+                        reason = "accepted";
+                        p.accepted += 1;
+                    }
+                }
+                p.probes += u64::from(outcome.attempted);
+                p.cursor = p.cursor.wrapping_add(1);
+                p.last_probe_ms = Some(now);
+                p.last_result = reason;
+                pool_size = p.slots.len();
+            }
+        } else {
+            reason = "configuration_changed";
+        }
+        state.totals.probes += u64::from(outcome.attempted);
+        state.totals.accepted += u64::from(accepted);
+        state.totals.input_tokens += outcome.input_tokens;
+        state.totals.output_tokens += outcome.output_tokens;
+        state.totals.usage_missing_events +=
+            u64::from(outcome.attempted && !outcome.usage_reported);
+        tracing::info!(account = %target.account_name, model = %target.model,
+            proxy_id = egress.and_then(|e| e.id.as_deref()), result = reason, status = outcome.status,
+            blocks, duration_ms, input_tokens = outcome.input_tokens, output_tokens = outcome.output_tokens,
+            attempted = outcome.attempted, usage_missing = outcome.attempted && !outcome.usage_reported,
+            "codex turn-state collection");
+        state.events.push_front(ProbeEvent {
+            source: TicketSource::Background,
+            request_kind: "background_probe".into(),
+            is_compact: false,
+            fingerprint,
+            replaced_fingerprint,
+            pool_size,
+            attempted: outcome.attempted,
+            usage_missing: outcome.attempted && !outcome.usage_reported,
+            at_ms: now,
+            account_name: target.account_name.clone(),
+            model: target.model.clone(),
+            proxy_config_id: egress.and_then(|e| e.id.clone()),
+            proxy_name: egress.and_then(|e| e.name.clone()),
+            result: reason,
+            http_status: outcome.status,
+            blocks,
+            duration_ms,
+            input_tokens: outcome.input_tokens,
+            output_tokens: outcome.output_tokens,
+        });
+        state.events.truncate(200);
+        accepted
+    }
+}
+
+async fn probe(
+    target: &Target,
+    auth: &CodexAuthSnapshot,
+    egress: &Egress,
+    client_version: &str,
+    reservation: Option<crate::provider::RpmReservation>,
+) -> ProbeOutcome {
+    let mut outcome = ProbeOutcome::failure("transport_error");
+    let Ok(client) = provider_client(egress.proxy.as_ref()) else {
+        return outcome;
+    };
+    let mut headers = HeaderMap::new();
+    if let Some(routing) = &target.routing_override {
+        if let Ok(value) = routing.parse() {
+            headers.insert("x-openai-account-routing-override", value);
+        }
+    }
+    let body = json!({"model": target.model, "instructions": "Reply with OK.",
+        "input": [{"type":"message", "role":"user", "content":[{"type":"input_text", "text":"Reply with OK."}]}],
+        "stream":true, "store":false, "parallel_tool_calls":true, "include":["reasoning.encrypted_content"]});
+    let prepared = llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
+        "/v1/responses",
+        "",
+        Method::POST,
+        &headers,
+        Bytes::from(body.to_string()),
+        1 << 20,
+        client_version,
+    );
+    let Ok(prepared) = prepared else {
+        outcome.reason = "probe_preparation_failed";
+        return outcome;
+    };
+    let Ok(wire) = llm_access_codex::request::prepare_codex_http_request_body(&prepared) else {
+        outcome.reason = "probe_preparation_failed";
+        return outcome;
+    };
+    let url = compute_codex_upstream_url(&codex_upstream_base_url(), &prepared.upstream_path);
+    let request = add_codex_upstream_headers(
+        client.post(url),
+        &headers,
+        &prepared,
+        &wire,
+        auth,
+        client_version,
+    );
+    let Ok(request) = request.build() else {
+        return outcome;
+    };
+    if let Some(reservation) = reservation {
+        reservation.commit();
+    }
+    outcome.attempted = true;
+    let Ok(response) = client.execute(request).await else {
+        return outcome;
+    };
+    outcome.status = Some(response.status().as_u16());
+    outcome.headers = response.headers().clone();
+    outcome.retry_after_seconds =
+        super::super::errors::retry_after_header_duration(response.headers())
+            .map(|duration| duration.as_secs())
+            .unwrap_or_default();
+    if response.status().as_u16() != 200 {
+        outcome.reason = "upstream_http_error";
+        outcome.rejected_status = outcome.status.filter(|s| matches!(s, 401 | 403 | 429));
+        outcome.stop_round = outcome.rejected_status.is_some();
+        return outcome;
+    }
+    let mut total = 0usize;
+    let bounded = response.bytes_stream().map(move |chunk| {
+        let chunk = chunk.map_err(|_| "transport_error")?;
+        total = total.saturating_add(chunk.len());
+        if total > 1 << 20 {
+            return Err("probe_response_too_large");
+        }
+        Ok(chunk)
+    });
+    let mut events = bounded.eventsource();
+    let mut completed = false;
+    let mut failed = false;
+    outcome.reason = "incomplete_response";
+    while let Some(event) = events.next().await {
+        let Ok(event) = event else {
+            return outcome;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
+            continue;
+        };
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or(&event.event);
+        if let Some(usage) =
+            llm_access_codex::response::extract_usage_from_bytes(event.data.as_bytes())
+        {
+            outcome.usage_reported = true;
+            outcome.input_tokens = usage.input_uncached_tokens + usage.input_cached_tokens;
+            outcome.output_tokens = usage.output_tokens;
+        }
+        match kind {
+            "response.completed" => completed = true,
+            "response.failed" | "response.incomplete" | "error" => {
+                failed = true;
+                outcome.stop_round = true;
+                let code = value
+                    .pointer("/response/error/code")
+                    .or_else(|| value.pointer("/error/code"))
+                    .or_else(|| value.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if matches!(code, "rate_limit_exceeded" | "insufficient_quota") {
+                    outcome.rejected_status = Some(429);
+                    outcome.reason = "upstream_rate_limited";
+                } else if matches!(code, "server_is_overloaded" | "slow_down") {
+                    if outcome.rejected_status.is_none() {
+                        outcome.reason = "model_capacity";
+                    }
+                } else if outcome.rejected_status.is_none() {
+                    outcome.reason = "response_failed";
+                }
+            },
+            _ => {},
+        }
+    }
+    if failed || !completed {
+        return outcome;
+    }
+    let Some(value) = outcome.headers.get(HEADER).and_then(|v| v.to_str().ok()) else {
+        outcome.reason = "missing_state_header";
+        return outcome;
+    };
+    match Ticket::parse(value) {
+        Ok(ticket) => {
+            outcome.ticket = Some(ticket);
+            outcome.reason = "candidate";
+        },
+        Err(reason) => outcome.reason = reason,
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{response::IntoResponse, Router};
+    use base64::Engine as _;
+
+    use super::*;
+
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "serialize process-global upstream URL with the provider integration tests"
+    )]
+    async fn collection_uses_selected_proxy_and_requires_completed_response() {
+        let _env = crate::CODEX_UPSTREAM_ENV_LOCK
+            .lock()
+            .expect("upstream environment lock");
+        let now = chrono::Utc::now().timestamp();
+        let mut bytes = vec![7u8; 217];
+        bytes[0] = 0x80;
+        bytes[1..9].copy_from_slice(&(now as u64).to_be_bytes());
+        let ticket = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let count = Arc::new(AtomicUsize::new(0));
+        let received = count.clone();
+        let server_ticket = ticket.clone();
+        let app = Router::new().fallback(move |headers: HeaderMap| {
+            let index = received.fetch_add(1, Ordering::SeqCst);
+            let ticket = server_ticket.clone();
+            async move {
+                assert_eq!(headers["authorization"], "Bearer fixture-token");
+                assert_eq!(headers["chatgpt-account-id"], "account-a");
+                assert!(
+                    !headers.contains_key(HEADER),
+                    "collection cannot bootstrap from a reused ticket"
+                );
+                let (status, body) = match index {
+                    0 => (
+                        200,
+                        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"\
+                         input_tokens\":20,\"output_tokens\":2,\"total_tokens\":22}}}\n\n",
+                    ),
+                    1 => (
+                        200,
+                        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"\
+                         rate_limit_exceeded\"}}}\n\n",
+                    ),
+                    _ => (429, "limited"),
+                };
+                let mut response =
+                    (axum::http::StatusCode::from_u16(status).expect("status"), body)
+                        .into_response();
+                response
+                    .headers_mut()
+                    .insert(HEADER, ticket.parse().expect("ticket header"));
+                response
+                    .headers_mut()
+                    .insert("retry-after", "120".parse().expect("retry header"));
+                response
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("local proxy listener");
+        let address = listener.local_addr().expect("proxy address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("local proxy server")
+        });
+        let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
+        std::env::set_var("CODEX_UPSTREAM_BASE_URL", "http://127.0.0.1:1");
+        let egress = Egress {
+            id: Some("proxy-a".into()),
+            name: Some("Proxy A".into()),
+            proxy: Some(llm_access_core::store::ProviderProxyConfig {
+                proxy_url: format!("http://{address}"),
+                proxy_username: None,
+                proxy_password: None,
+            }),
+        };
+        let target = Target {
+            id: "a".into(),
+            credential: "credential".into(),
+            account_name: "a".into(),
+            model: "gpt-6-astra".into(),
+            routing_override: None,
+            blocks: 10,
+            account_egress: egress.clone(),
+        };
+        let auth = CodexAuthSnapshot {
+            access_token: "fixture-token".into(),
+            account_id: Some("account-a".into()),
+            installation_id: "fixture-installation".into(),
+            is_fedramp_account: false,
+        };
+        let accepted = probe(&target, &auth, &egress, "0.154.0", None).await;
+        let failed = probe(&target, &auth, &egress, "0.154.0", None).await;
+        let limited = probe(&target, &auth, &egress, "0.154.0", None).await;
+        match previous {
+            Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),
+            None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+        }
+        server.abort();
+        assert_eq!(
+            accepted
+                .ticket
+                .expect("successful completed probe ticket")
+                .value,
+            ticket
+        );
+        assert_eq!((accepted.input_tokens, accepted.output_tokens), (20, 2));
+        assert!(accepted.attempted && accepted.usage_reported);
+        assert!(failed.attempted && !failed.usage_reported);
+        assert!(failed.ticket.is_none());
+        assert_eq!(failed.rejected_status, Some(429));
+        assert!(limited.ticket.is_none());
+        assert_eq!(limited.rejected_status, Some(429));
+        assert_eq!(limited.retry_after_seconds, 120);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+    }
+}

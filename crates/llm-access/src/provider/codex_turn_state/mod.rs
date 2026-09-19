@@ -1,0 +1,761 @@
+//! Account-bound tickets maintained by the API's shared scheduler.
+//! Completed business responses and bounded probes replenish the same pool.
+
+mod collector;
+mod feedback;
+mod state;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use axum::http::HeaderMap;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+pub(crate) use collector::refresh_provider;
+pub(super) use feedback::{observe_completion, ResponseFeedback};
+use llm_access_codex::types::PreparedGatewayRequest;
+use llm_access_core::store::{
+    AdminProxyConfig, AdminRuntimeConfig, AuthenticatedKey, CodexTurnStateConfig,
+    ProviderCodexRoute, ProviderProxyConfig, ProxyGroup, TurnStateAccountMode, TurnStateEgressMode,
+    TurnStateFallback,
+};
+use parking_lot::Mutex;
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use state::{Slots, Snapshot, TicketSource, TicketStatus, HEADER, MAX_TICKETS};
+use tokio::sync::Semaphore;
+
+use super::{usage_meta::merge_routing_diagnostics_json, CodexAuthSnapshot, ProviderUsageMetadata};
+
+#[derive(Clone, PartialEq, Eq)]
+struct Egress {
+    id: Option<String>,
+    name: Option<String>,
+    proxy: Option<ProviderProxyConfig>,
+}
+
+#[derive(Clone)]
+struct Target {
+    id: String,
+    credential: String,
+    account_name: String,
+    model: String,
+    routing_override: Option<String>,
+    blocks: u32,
+    account_egress: Egress,
+}
+
+struct Partition {
+    target: Target,
+    slots: Slots,
+    last_used_ms: i64,
+    next_probe_ms: i64,
+    probing: bool,
+    cursor: usize,
+    probes: u64,
+    accepted: u64,
+    business_responses: u64,
+    business_accepted: u64,
+    injections: u64,
+    shape_rejections: u64,
+    last_result: &'static str,
+    last_probe_ms: Option<i64>,
+}
+
+#[derive(Default)]
+struct RuntimeState {
+    config: CodexTurnStateConfig,
+    groups: Vec<ProxyGroup>,
+    epoch: u64,
+    partitions: HashMap<String, Partition>,
+    proxies: HashMap<String, Egress>,
+    rejections: HashMap<String, (u16, i64)>,
+    events: VecDeque<ProbeEvent>,
+    keys: HashMap<String, KeyStatus>,
+    totals: ProbeTotals,
+    last_inventory_ms: Option<i64>,
+}
+
+pub(crate) struct TurnStateRuntime {
+    inner: Mutex<RuntimeState>,
+    probe_slot: Semaphore,
+}
+
+impl Default for TurnStateRuntime {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(RuntimeState::default()),
+            probe_slot: Semaphore::new(1),
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+struct ProbeTotals {
+    probes: u64,
+    accepted: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    usage_missing_events: u64,
+    business_responses: u64,
+    business_accepted: u64,
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct ProbeEvent {
+    source: TicketSource,
+    request_kind: String,
+    is_compact: bool,
+    fingerprint: Option<String>,
+    replaced_fingerprint: Option<String>,
+    pool_size: usize,
+    attempted: bool,
+    usage_missing: bool,
+    at_ms: i64,
+    account_name: String,
+    model: String,
+    proxy_config_id: Option<String>,
+    proxy_name: Option<String>,
+    result: &'static str,
+    http_status: Option<u16>,
+    blocks: Option<u32>,
+    duration_ms: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+#[derive(Clone, Serialize)]
+struct KeyStatus {
+    key_id: String,
+    key_name: String,
+    enabled: bool,
+    injected_requests: u64,
+    missed_requests: u64,
+    disabled_requests: u64,
+    compact_requests: u64,
+    compact_injected_requests: u64,
+    last_seen_ms: i64,
+}
+
+#[derive(Serialize)]
+struct PartitionStatus {
+    id: String,
+    account_name: String,
+    model: String,
+    expected_blocks: u32,
+    active: Option<TicketStatus>,
+    tickets: Vec<TicketStatus>,
+    ticket_count: usize,
+    ticket_capacity: usize,
+    collecting: bool,
+    next_probe_at_ms: i64,
+    last_probe_at_ms: Option<i64>,
+    last_used_at_ms: i64,
+    last_result: &'static str,
+    probes: u64,
+    accepted: u64,
+    business_responses: u64,
+    business_accepted: u64,
+    injections: u64,
+    shape_rejections: u64,
+    clock_skew_seconds: i64,
+    clock_known: bool,
+    rejected_status: Option<u16>,
+}
+
+#[derive(Clone)]
+pub(super) struct Injection {
+    key_id: String,
+    partition: Option<String>,
+    credential: Option<String>,
+    snapshot: Option<Snapshot>,
+    pub egress: Option<Option<ProviderProxyConfig>>,
+    diagnostic: Value,
+    response_egress: Egress,
+    epoch: u64,
+}
+
+impl Injection {
+    pub fn mark_websocket(&mut self) {
+        self.diagnostic["transport"] = json!("websocket");
+    }
+
+    pub fn value(&self) -> Option<&str> {
+        self.snapshot.as_ref().map(|s| s.ticket.value.as_str())
+    }
+
+    pub fn capture(&self, runtime: &TurnStateRuntime, meta: &mut ProviderUsageMetadata) {
+        meta.codex_turn_state_feedback = None;
+        let mut state = runtime.inner.lock();
+        if let Some(key) = state.keys.get_mut(&self.key_id) {
+            if self.diagnostic["is_compact"] == true {
+                key.compact_requests += 1;
+                key.compact_injected_requests += u64::from(self.snapshot.is_some());
+            }
+            if self.snapshot.is_some() {
+                key.injected_requests += 1;
+            } else if !key.enabled {
+                key.disabled_requests += 1;
+            } else {
+                key.missed_requests += 1;
+            }
+        }
+        if self.snapshot.is_some() {
+            if let Some(p) = self
+                .partition
+                .as_ref()
+                .and_then(|id| state.partitions.get_mut(id))
+            {
+                p.injections += 1;
+            }
+        }
+        drop(state);
+        merge_routing_diagnostics_json(
+            meta,
+            &json!({"codex_turn_state": self.diagnostic}).to_string(),
+        );
+        super::usage_meta::append_routing_diagnostic_event(
+            meta,
+            "codex_turn_state_attempts",
+            self.diagnostic.clone(),
+        );
+    }
+
+    pub fn bind_websocket_egress(
+        &mut self,
+        proxy: &Option<ProviderProxyConfig>,
+        strict: bool,
+    ) -> Result<(), &'static str> {
+        if self
+            .egress
+            .as_ref()
+            .is_some_and(|selected| selected != proxy)
+        {
+            self.snapshot = None;
+            self.egress = None;
+            self.diagnostic["injected"] = json!(false);
+            self.diagnostic["outcome"] = json!("websocket_egress_mismatch");
+            if strict {
+                return Err("websocket_egress_mismatch");
+            }
+        }
+        self.diagnostic["transport"] = json!("websocket");
+        if self.response_egress.proxy != *proxy {
+            self.response_egress = Egress {
+                id: None,
+                name: None,
+                proxy: proxy.clone(),
+            };
+        }
+        Ok(())
+    }
+
+    pub fn apply_http(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self.value() {
+            Some(value) => request.header(HEADER, value),
+            None => request,
+        }
+    }
+
+    pub fn apply_body(&self, body: &mut Value, websocket: bool) {
+        if let Some(value) = self.value() {
+            if websocket {
+                if !body.get("client_metadata").is_some_and(Value::is_object) {
+                    body["client_metadata"] = json!({});
+                }
+                body["client_metadata"][HEADER] = json!(value);
+            } else if let Some(metadata) = body
+                .get_mut("client_metadata")
+                .and_then(Value::as_object_mut)
+            {
+                // HTTP owns this value in its request header. Do not send a conflicting body
+                // value.
+                metadata.remove(HEADER);
+            }
+        }
+    }
+}
+
+impl TurnStateRuntime {
+    pub(crate) fn configure(&self, config: &AdminRuntimeConfig) {
+        let mut state = self.inner.lock();
+        if state.config != config.codex_turn_state || state.groups != config.proxy_groups {
+            let shape_changed = state.config.account_mode != config.codex_turn_state.account_mode
+                || state.config.baseline_blocks != config.codex_turn_state.baseline_blocks
+                || state.config.team_blocks != config.codex_turn_state.team_blocks;
+            for p in state.partitions.values_mut() {
+                p.target.model = config.codex_turn_state.collection_model.clone();
+                if shape_changed {
+                    p.slots = Slots::default();
+                    p.next_probe_ms = 0;
+                }
+            }
+            state.epoch = state.epoch.wrapping_add(1);
+            state.config = config.codex_turn_state.clone();
+            state.groups = config.proxy_groups.clone();
+        }
+    }
+
+    /// In-flight probes cannot publish results from an old proxy configuration.
+    pub(crate) fn invalidate_proxies(&self) {
+        let mut state = self.inner.lock();
+        state.epoch = state.epoch.wrapping_add(1);
+        state.proxies.clear();
+        for p in state.partitions.values_mut() {
+            p.slots = Slots::default();
+        }
+    }
+
+    pub(crate) fn update_proxies(&self, proxies: Vec<AdminProxyConfig>) {
+        let proxies: HashMap<_, _> = proxies
+            .into_iter()
+            .filter(|p| p.status == "active")
+            .map(|p| {
+                (p.id.clone(), Egress {
+                    id: Some(p.id),
+                    name: Some(p.name),
+                    proxy: Some(ProviderProxyConfig {
+                        proxy_url: p.proxy_url,
+                        proxy_username: p.proxy_username,
+                        proxy_password: p.proxy_password,
+                    }),
+                })
+            })
+            .collect();
+        let mut state = self.inner.lock();
+        if state.proxies != proxies {
+            state.epoch = state.epoch.wrapping_add(1);
+            for p in state.partitions.values_mut() {
+                p.slots.retain(|s| {
+                    s.egress
+                        .id
+                        .as_ref()
+                        .is_none_or(|id| proxies.get(id) == Some(&s.egress))
+                });
+            }
+            state.proxies = proxies;
+        }
+    }
+
+    pub(super) fn select(
+        &self,
+        key: &AuthenticatedKey,
+        route: &ProviderCodexRoute,
+        auth: &CodexAuthSnapshot,
+        prepared: &PreparedGatewayRequest,
+        headers: &HeaderMap,
+        config: &AdminRuntimeConfig,
+    ) -> Result<Injection, &'static str> {
+        self.configure(config);
+        let now = chrono::Utc::now().timestamp_millis();
+        let model = prepared.model.as_deref().unwrap_or_default();
+        let mut diagnostic = json!({"enabled": key.codex_turn_state_enabled, "injected": false,
+            "outcome": "ticket_unavailable", "account_name": route.account_name, "model": model});
+        let (request_kind, is_compact, is_guardian) = classify_request(prepared, headers);
+        diagnostic["request_kind"] = json!(request_kind);
+        diagnostic["is_compact"] = json!(is_compact);
+        diagnostic["is_guardian"] = json!(is_guardian);
+        diagnostic["transport"] = json!("http");
+        let mut state = self.inner.lock();
+        let idle_ms = state.config.idle_lifetime_seconds as i64 * 1000;
+        state
+            .partitions
+            .retain(|_, p| p.probing || now - p.last_used_ms <= idle_ms);
+        state.keys.retain(|_, k| now - k.last_seen_ms <= idle_ms);
+        let credentials: HashSet<_> = state
+            .partitions
+            .values()
+            .map(|p| p.target.credential.clone())
+            .collect();
+        state
+            .rejections
+            .retain(|credential, (_, until)| *until > now && credentials.contains(credential));
+        let routing_override = super::codex_auth::codex_account_routing_override(headers);
+        let credential = digest_parts(&[
+            &auth.access_token,
+            auth.account_id.as_deref().unwrap_or_default(),
+            &route.rpm_identity,
+            &super::codex_auth::codex_upstream_base_url(),
+            routing_override.as_deref().unwrap_or_default(),
+        ]);
+        let id = digest_parts(&[
+            &route.account_name,
+            auth.account_id.as_deref().unwrap_or_default(),
+            &super::codex_auth::codex_upstream_base_url(),
+            routing_override.as_deref().unwrap_or_default(),
+        ]);
+        let policy = state.config.clone();
+        let blocks = expected_blocks(&policy, auth);
+        if state
+            .partitions
+            .get(&id)
+            .is_some_and(|p| p.target.credential != credential)
+        {
+            state.epoch = state.epoch.wrapping_add(1);
+            state.partitions.remove(&id);
+        }
+        if !state.partitions.contains_key(&id)
+            && state.partitions.len() < policy.max_sessions as usize
+        {
+            state.partitions.insert(id.clone(), Partition {
+                target: Target {
+                    id: id.clone(),
+                    credential: credential.clone(),
+                    account_name: route.account_name.clone(),
+                    model: policy.collection_model.clone(),
+                    routing_override,
+                    blocks,
+                    account_egress: Egress {
+                        id: None,
+                        name: None,
+                        proxy: route.proxy.clone(),
+                    },
+                },
+                slots: Slots::default(),
+                last_used_ms: now,
+                next_probe_ms: 0,
+                probing: false,
+                cursor: 0,
+                probes: 0,
+                accepted: 0,
+                business_responses: 0,
+                business_accepted: 0,
+                injections: 0,
+                shape_rejections: 0,
+                last_result: "waiting_for_collection",
+                last_probe_ms: None,
+            });
+        }
+        let rejected = state.rejections.get(&credential).copied();
+        let mut snapshot = state.partitions.get_mut(&id).and_then(|p| {
+            p.last_used_ms = now;
+            p.target.blocks = blocks;
+            p.target.model = policy.collection_model.clone();
+            if p.target.account_egress.proxy != route.proxy {
+                p.slots.retain(|s| s.egress.id.is_some());
+                p.target.account_egress.proxy = route.proxy.clone();
+            }
+            if key.codex_turn_state_enabled && rejected.is_none() {
+                p.slots.acquire(blocks, &policy, now)
+            } else {
+                None
+            }
+        });
+        if let Some(s) = &snapshot {
+            if s.egress
+                .id
+                .as_ref()
+                .is_some_and(|id| state.proxies.get(id) != Some(&s.egress))
+            {
+                snapshot = None;
+            }
+        }
+        let response_egress = if let Some(s) = &snapshot {
+            let selected = match policy.egress_mode {
+                TurnStateEgressMode::State => s.egress.clone(),
+                TurnStateEgressMode::Account => Egress {
+                    id: None,
+                    name: None,
+                    proxy: route.proxy.clone(),
+                },
+                TurnStateEgressMode::Fixed => policy
+                    .egress_proxy_config_id
+                    .as_ref()
+                    .and_then(|id| state.proxies.get(id))
+                    .cloned()
+                    .ok_or("egress_unavailable")?,
+                TurnStateEgressMode::Random => {
+                    let candidates: Vec<_> = collection_egresses(&state, &Egress {
+                        id: None,
+                        name: None,
+                        proxy: route.proxy.clone(),
+                    })
+                    .into_iter()
+                    .filter(|p| p.id != s.egress.id)
+                    .collect();
+                    if candidates.is_empty() {
+                        return Err("egress_unavailable");
+                    }
+                    candidates[rand::random_range(0..candidates.len())].clone()
+                },
+            };
+            diagnostic = json!({"enabled": true, "injected": true, "outcome": "injected", "account_name": route.account_name,
+                "model": model, "version": s.version, "fingerprint": s.ticket.fingerprint, "blocks": s.ticket.blocks,
+                "issued_at_ms": s.ticket.issued_at_ms, "expires_at_ms": s.ticket.issued_at_ms + policy.state_ttl_seconds as i64 * 1000,
+                "request_kind": request_kind, "is_compact": is_compact, "is_guardian": is_guardian, "transport": "http", "ticket_source": s.source, "collection_proxy_config_id": s.egress.id, "proxy_config_id": selected.id, "proxy_name": selected.name});
+            selected
+        } else {
+            diagnostic["outcome"] = json!(if !key.codex_turn_state_enabled {
+                "key_disabled"
+            } else if rejected.is_some() {
+                "account_paused"
+            } else {
+                "ticket_unavailable"
+            });
+            Egress {
+                id: None,
+                name: None,
+                proxy: route.proxy.clone(),
+            }
+        };
+        if state.keys.len() < 4096 || state.keys.contains_key(&key.key_id) {
+            let entry = state.keys.entry(key.key_id.clone()).or_insert(KeyStatus {
+                key_id: key.key_id.clone(),
+                key_name: key.key_name.clone(),
+                enabled: key.codex_turn_state_enabled,
+                injected_requests: 0,
+                missed_requests: 0,
+                disabled_requests: 0,
+                compact_requests: 0,
+                compact_injected_requests: 0,
+                last_seen_ms: now,
+            });
+            entry.key_name = key.key_name.clone();
+            entry.enabled = key.codex_turn_state_enabled;
+            entry.last_seen_ms = now;
+        }
+        if key.codex_turn_state_enabled
+            && snapshot.is_none()
+            && policy.state_fallback == TurnStateFallback::Strict
+        {
+            if let Some(k) = state.keys.get_mut(&key.key_id) {
+                k.missed_requests += 1;
+                k.compact_requests += u64::from(is_compact);
+            }
+            return Err("state_unavailable");
+        }
+        Ok(Injection {
+            key_id: key.key_id.clone(),
+            partition: Some(id),
+            credential: Some(credential),
+            egress: snapshot.as_ref().map(|_| response_egress.proxy.clone()),
+            snapshot,
+            diagnostic,
+            response_egress,
+            epoch: state.epoch,
+        })
+    }
+
+    pub(super) fn observe(
+        self: &std::sync::Arc<Self>,
+        injection: &Injection,
+        headers: &HeaderMap,
+        status: u16,
+        meta: &mut ProviderUsageMetadata,
+    ) {
+        if injection.partition.is_none() || meta.codex_turn_state_feedback.is_some() {
+            return;
+        }
+        let mut diagnostic = injection.diagnostic.clone();
+        diagnostic["response_state_present"] = json!(headers.contains_key(HEADER));
+        diagnostic["upstream_status"] = json!(status);
+        meta.codex_turn_state_feedback = Some(std::sync::Arc::new(ResponseFeedback::new(
+            self.clone(),
+            injection.clone(),
+            headers,
+            status,
+        )));
+        merge_routing_diagnostics_json(meta, &json!({"codex_turn_state": diagnostic}).to_string());
+    }
+
+    pub(crate) fn status(&self, config: &AdminRuntimeConfig) -> Value {
+        self.configure(config);
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut state = self.inner.lock();
+        let policy = state.config.clone();
+        let rejections = state.rejections.clone();
+        let mut partitions: Vec<_> = state
+            .partitions
+            .values_mut()
+            .map(|p| {
+                p.slots.acquire(p.target.blocks, &policy, now);
+                let (clock_skew_seconds, clock_known) = p.slots.clock_status();
+                PartitionStatus {
+                    id: p.target.id.clone(),
+                    account_name: p.target.account_name.clone(),
+                    model: p.target.model.clone(),
+                    expected_blocks: p.target.blocks,
+                    active: p
+                        .slots
+                        .status(p.slots.active(), p.target.blocks, &policy, now),
+                    tickets: p.slots.tickets_status(p.target.blocks, &policy, now),
+                    ticket_count: p.slots.len(),
+                    ticket_capacity: MAX_TICKETS,
+                    collecting: p.probing,
+                    next_probe_at_ms: p.next_probe_ms,
+                    last_probe_at_ms: p.last_probe_ms,
+                    last_used_at_ms: p.last_used_ms,
+                    last_result: p.last_result,
+                    probes: p.probes,
+                    accepted: p.accepted,
+                    business_responses: p.business_responses,
+                    business_accepted: p.business_accepted,
+                    injections: p.injections,
+                    shape_rejections: p.shape_rejections,
+                    clock_skew_seconds,
+                    clock_known,
+                    rejected_status: rejections
+                        .get(&p.target.credential)
+                        .filter(|(_, until)| *until > now)
+                        .map(|(status, _)| *status),
+                }
+            })
+            .collect();
+        partitions.sort_by(|a, b| (&a.account_name, &a.model).cmp(&(&b.account_name, &b.model)));
+        let mut keys: Vec<_> = state.keys.values().cloned().collect();
+        keys.sort_by(|a, b| a.key_name.cmp(&b.key_name));
+        json!({"config": policy, "proxy_groups": state.groups, "storage": "memory", "scheduler": "api_background_refresh",
+            "sessions": partitions, "keys": keys, "recent_events": state.events, "totals": state.totals,
+            "scheduler_last_scan_at_ms": state.last_inventory_ms, "available_proxy_ids": state.proxies.keys().collect::<Vec<_>>()})
+    }
+}
+
+fn collection_egresses(state: &RuntimeState, account: &Egress) -> Vec<Egress> {
+    let Some(id) = &state.config.proxy_group_id else {
+        return vec![account.clone()];
+    };
+    state
+        .groups
+        .iter()
+        .find(|group| &group.id == id && group.enabled)
+        .into_iter()
+        .flat_map(|group| &group.proxy_config_ids)
+        .filter_map(|id| state.proxies.get(id).cloned())
+        .collect()
+}
+
+fn digest_parts(parts: &[&str]) -> String {
+    let mut digest = Sha256::new();
+    for part in parts {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    URL_SAFE_NO_PAD.encode(digest.finalize())
+}
+
+fn expected_blocks(config: &CodexTurnStateConfig, auth: &CodexAuthSnapshot) -> u32 {
+    match config.account_mode {
+        TurnStateAccountMode::Personal => config.baseline_blocks,
+        TurnStateAccountMode::Team => config.team_blocks,
+        TurnStateAccountMode::Auto => {
+            let claims = auth
+                .access_token
+                .split('.')
+                .nth(1)
+                .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            let hint = claims
+                .as_ref()
+                .and_then(|v| v.get("https://api.openai.com/auth"));
+            let same_account = hint
+                .and_then(|v| v.get("chatgpt_account_id"))
+                .and_then(Value::as_str)
+                == auth.account_id.as_deref();
+            let team = hint
+                .and_then(|v| v.get("chatgpt_plan_type"))
+                .and_then(Value::as_str)
+                .is_some_and(|plan| {
+                    matches!(plan.to_ascii_lowercase().as_str(), "team" | "business")
+                });
+            if same_account && team {
+                config.team_blocks
+            } else {
+                config.baseline_blocks
+            }
+        },
+    }
+}
+
+pub(super) fn classify_request(
+    prepared: &PreparedGatewayRequest,
+    headers: &HeaderMap,
+) -> (&'static str, bool, bool) {
+    let compact_path = prepared
+        .upstream_path
+        .split('?')
+        .next()
+        .is_some_and(|path| path.ends_with("/compact"));
+    let compact_body = serde_json::from_slice::<Value>(&prepared.request_body)
+        .ok()
+        .is_some_and(|body| {
+            body.get("compaction_trigger").is_some()
+                || body
+                    .get("input")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| item["type"] == "compaction_trigger")
+                    })
+                || body
+                    .pointer("/client_metadata/request_kind")
+                    .and_then(Value::as_str)
+                    == Some("compaction")
+        });
+    let compact_header = headers
+        .get("x-codex-turn-metadata")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| serde_json::from_str::<Value>(v).ok())
+        .is_some_and(|v| v["request_kind"] == "compaction");
+    let compact = compact_path || compact_body || compact_header;
+    let guardian = prepared.guardian_role.is_some();
+    let kind = if compact {
+        "compact"
+    } else if guardian {
+        "guardian"
+    } else if prepared.upstream_path.split('?').next() == Some("/v1/responses") {
+        "generation"
+    } else {
+        "other"
+    };
+    (kind, compact, guardian)
+}
+
+pub(super) fn capture_request_classification(
+    meta: &mut ProviderUsageMetadata,
+    prepared: &PreparedGatewayRequest,
+    headers: &HeaderMap,
+) {
+    let (kind, compact, guardian) = classify_request(prepared, headers);
+    let mut diagnostic = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .unwrap_or_else(|| json!({}));
+    if !diagnostic["codex_turn_state"].is_object() {
+        diagnostic["codex_turn_state"] = json!({});
+    }
+    diagnostic["codex_turn_state"]["request_kind"] = json!(kind);
+    diagnostic["codex_turn_state"]["is_compact"] = json!(compact);
+    diagnostic["codex_turn_state"]["is_guardian"] = json!(guardian);
+    meta.routing_diagnostics_json = Some(diagnostic.to_string());
+}
+
+/// Native metadata events carry HTTP-shaped headers, including array values.
+pub(super) fn websocket_state_headers(text: &str) -> Option<HeaderMap> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    if !matches!(
+        value.get("type").and_then(Value::as_str),
+        Some("response.metadata" | "codex.response.metadata")
+    ) {
+        return None;
+    }
+    let mut headers = HeaderMap::new();
+    for (name, mut value) in value.get("headers")?.as_object()? {
+        let canonical = if name.eq_ignore_ascii_case(HEADER) {
+            HEADER
+        } else if name.eq_ignore_ascii_case("date") {
+            "date"
+        } else {
+            continue;
+        };
+        while let Value::Array(items) = value {
+            value = items.first()?;
+        }
+        if let Some(value) = value.as_str().and_then(|v| v.parse().ok()) {
+            headers.insert(canonical, value);
+        }
+    }
+    headers.contains_key(HEADER).then_some(headers)
+}

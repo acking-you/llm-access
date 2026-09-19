@@ -1,3 +1,4 @@
+import { turnStateOutcome } from "./TurnStatePage";
 import { CodexAttemptUsage } from "../codex-attempts";
 import { codexUsageEvidence, codexUsageSummary, codexReasonLabels } from "../usage-codex";
 import { CodexSessionUsage } from "../codex-capacity";
@@ -955,6 +956,9 @@ function codexUsagePreSubtraction(row: JsonObject): { rawInput: number; applied:
 
 function rowBadges(row: JsonObject): UsageBadge[] {
   const badges: UsageBadge[] = [];
+  const turnState = asObject(parseJsonObject(row.routing_diagnostics_json).codex_turn_state as JsonValue | undefined);
+  if (turnState.is_compact === true) badges.push({ label: "Compact", tone: "info" });
+  if (turnState.outcome) badges.push({ label: `Turn state · ${turnStateOutcome(turnState.outcome)}`, tone: turnState.injected ? "success" : turnState.enabled === false ? "neutral" : "warning" });
   const status = numberValue(row.status_code);
   badges.push({ label: `HTTP ${status || "—"}`, tone: status >= 200 && status < 300 ? "success" : "danger" });
   const errorClass = text(row.error_class, "");
@@ -1480,6 +1484,26 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
 
       <CodexAttemptUsage diagnostics={diagnostics} />
       <CodexSessionUsage diagnostics={diagnostics} />
+      {diagnostics.codex_turn_state ? <DetailSection title="Turn-state 注入">
+        <KeyValueGrid items={[
+          { label: "结果", value: turnStateOutcome(pathValue(diagnostics, "codex_turn_state.outcome")) },
+          { label: "请求类型", value: text(pathValue(diagnostics, "codex_turn_state.request_kind")) },
+          { label: "是否 Compact", value: pathValue(diagnostics, "codex_turn_state.is_compact") === true ? "是" : "否" },
+          { label: "实际注入", value: pathValue(diagnostics, "codex_turn_state.injected") === true ? "是" : "否" },
+          { label: "账号", value: text(pathValue(diagnostics, "codex_turn_state.account_name")) },
+          { label: "票据指纹 / 版本", value: `${text(pathValue(diagnostics, "codex_turn_state.fingerprint"))} / ${text(pathValue(diagnostics, "codex_turn_state.version"))}` },
+          { label: "Blocks", value: text(pathValue(diagnostics, "codex_turn_state.blocks")) },
+          { label: "有效期至", value: formatTime(pathValue(diagnostics, "codex_turn_state.expires_at_ms")) },
+          { label: "注入出口", value: text(pathValue(diagnostics, "codex_turn_state.proxy_name"), "账号出口") },
+          { label: "票据来源", value: pathValue(diagnostics, "codex_turn_state.ticket_source") === "business" ? "业务回票" : pathValue(diagnostics, "codex_turn_state.injected") ? "后台采集" : "—" },
+          { label: "本次业务补票", value: turnStateOutcome(pathValue(diagnostics, "codex_turn_state_collection.outcome")) },
+          { label: "回票指纹", value: text(pathValue(diagnostics, "codex_turn_state_collection.fingerprint")) },
+          { label: "被替换票据", value: text(pathValue(diagnostics, "codex_turn_state_collection.replaced_fingerprint")) },
+          { label: "响应拒票", value: pathValue(diagnostics, "codex_turn_state_collection.response_state_rejected") === true ? "是，后续请求重新选票" : "否" },
+        ]} />
+        <CopyBlock title="各次尝试的注入记录" value={JSON.stringify(diagnostics.codex_turn_state_attempts ?? [], null, 2)} />
+        <CopyBlock title="上游票据反馈" value={JSON.stringify(diagnostics.codex_turn_state_collection ?? {}, null, 2)} />
+      </DetailSection> : null}
       <DetailSection title="请求概览">
         <KeyValueGrid items={[
           { label: "Event ID", value: text(detail.id) },

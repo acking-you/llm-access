@@ -541,6 +541,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_client_version_0155_1",
         sql: include_str!("../migrations/postgres/0103_codex_client_version_0155_1.sql"),
     },
+    SqlMigration {
+        version: 104,
+        name: "codex_turn_state",
+        sql: include_str!("../migrations/postgres/0104_codex_turn_state.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

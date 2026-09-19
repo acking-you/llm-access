@@ -21,6 +21,7 @@ mod codex_session_affinity;
 mod codex_session_rejection;
 mod codex_sse;
 mod codex_stream_error;
+pub(crate) mod codex_turn_state;
 mod codex_upstream_error;
 mod codex_websocket;
 mod entry;
@@ -170,6 +171,7 @@ const MAX_PROVIDER_CLIENT_POOL_MAX_IDLE_PER_HOST: usize = 16;
 
 #[derive(Clone)]
 struct CodexDispatchRuntimeConfig {
+    turn_state_config: llm_access_core::store::AdminRuntimeConfig,
     client_version: String,
     account_attempt_limit: usize,
     upstream_error_cooldown: Duration,
@@ -238,6 +240,7 @@ struct ProviderUsageMetadata {
     activity_key_id: Option<String>,
     structured_review_context: Option<StructuredReviewContext>,
     session_lease: Option<Arc<codex_capacity::SessionLease>>,
+    codex_turn_state_feedback: Option<Arc<codex_turn_state::ResponseFeedback>>,
 }
 
 #[derive(Debug, Clone)]
@@ -306,6 +309,7 @@ pub struct ProviderState {
     rpm_limiter: Arc<RpmLimiter>,
     global_request_limiter: Arc<crate::global_request_limiter::GlobalRequestLimiter>,
     codex_session_capacity: Arc<codex_capacity::CodexSessionCapacity>,
+    codex_turn_state: Arc<codex_turn_state::TurnStateRuntime>,
     codex_account_cooldowns: Arc<CodexAccountCooldowns>,
     anthropic_channel_cooldowns: Arc<AnthropicChannelCooldowns>,
     codex_session_affinity: Arc<CodexSessionAffinity>,
@@ -333,6 +337,7 @@ pub struct ProviderDispatchDeps {
     rpm_limiter: Arc<RpmLimiter>,
     global_request_limiter: Arc<crate::global_request_limiter::GlobalRequestLimiter>,
     codex_session_capacity: Arc<codex_capacity::CodexSessionCapacity>,
+    codex_turn_state: Arc<codex_turn_state::TurnStateRuntime>,
     codex_account_cooldowns: Arc<CodexAccountCooldowns>,
     anthropic_channel_cooldowns: Arc<AnthropicChannelCooldowns>,
     codex_session_affinity: Arc<CodexSessionAffinity>,

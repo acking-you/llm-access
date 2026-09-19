@@ -1,0 +1,648 @@
+use std::sync::Arc;
+
+use axum::{body::Bytes, http::Method};
+use llm_access_core::store::{TurnStateFallback, TurnStateRefreshMode};
+
+use super::{state::Ticket, *};
+
+fn ticket(at: i64, blocks: u32, salt: u8) -> Ticket {
+    let mut bytes = vec![salt; 57 + 16 * blocks as usize];
+    bytes[0] = 0x80;
+    bytes[1..9].copy_from_slice(&((at / 1000) as u64).to_be_bytes());
+    Ticket::parse(&URL_SAFE_NO_PAD.encode(bytes)).expect("valid test fixture")
+}
+fn egress() -> Egress {
+    Egress {
+        id: None,
+        name: None,
+        proxy: None,
+    }
+}
+fn key(id: &str) -> AuthenticatedKey {
+    AuthenticatedKey {
+        request_max_concurrency: None,
+        request_min_start_interval_ms: None,
+        key_id: id.into(),
+        key_name: id.into(),
+        provider_type: "codex".into(),
+        protocol_family: "openai".into(),
+        status: "active".into(),
+        quota_billable_limit: 0,
+        billable_tokens_used: 0,
+        codex_responses_lite_enabled: true,
+        codex_turn_state_enabled: true,
+        codex_full_request_logging_enabled: false,
+        codex_account_rpm_exempt: false,
+        kiro_thinking_guard_enabled: false,
+        moderation_fallback_enabled: false,
+        codex_fallback: Default::default(),
+        cursor_cache_hit_rate_bps: 8000,
+        reasoning_effort: Default::default(),
+    }
+}
+fn auth(token: &str) -> CodexAuthSnapshot {
+    CodexAuthSnapshot {
+        access_token: token.into(),
+        account_id: Some("account-id".into()),
+        installation_id: "installation".into(),
+        is_fedramp_account: false,
+    }
+}
+fn request(model: &str) -> PreparedGatewayRequest {
+    llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
+        "/v1/responses",
+        "",
+        Method::POST,
+        &HeaderMap::new(),
+        Bytes::from(json!({"model":model,"input":"Hello","stream":true}).to_string()),
+        1 << 20,
+        "0.153.4",
+    )
+    .expect("valid test fixture")
+}
+fn offer(runtime: &TurnStateRuntime, injection: &Injection, value: Ticket) {
+    let mut state = runtime.inner.lock();
+    let config = state.config.clone();
+    let p = state
+        .partitions
+        .get_mut(injection.partition.as_ref().expect("valid test fixture"))
+        .expect("valid test fixture");
+    assert!(p
+        .slots
+        .offer(
+            value,
+            egress(),
+            10,
+            &config,
+            chrono::Utc::now().timestamp_millis(),
+            TicketSource::Background
+        )
+        .accepted());
+}
+
+#[test]
+fn account_pool_is_shared_across_keys_models_but_not_accounts_or_credentials() {
+    let runtime = TurnStateRuntime::default();
+    let config = AdminRuntimeConfig::default();
+    let route = super::super::tests::codex_route_for_account("a", "token-a");
+    let now = chrono::Utc::now().timestamp_millis();
+    let first = runtime
+        .select(
+            &key("key-a"),
+            &route,
+            &auth("token-a"),
+            &request("gpt-5.5"),
+            &HeaderMap::new(),
+            &config,
+        )
+        .expect("valid test fixture");
+    assert!(first.value().is_none());
+    let value = ticket(now, 10, 1);
+    offer(&runtime, &first, value.clone());
+    let shared = runtime
+        .select(
+            &key("key-b"),
+            &route,
+            &auth("token-a"),
+            &request("gpt-6-astra"),
+            &HeaderMap::new(),
+            &config,
+        )
+        .expect("valid test fixture");
+    assert_eq!(shared.value(), Some(value.value.as_str()));
+    assert_eq!(runtime.inner.lock().partitions.len(), 1);
+    let other = super::super::tests::codex_route_for_account("b", "token-b");
+    assert!(runtime
+        .select(
+            &key("key-b"),
+            &other,
+            &auth("token-b"),
+            &request("gpt-6-astra"),
+            &HeaderMap::new(),
+            &config
+        )
+        .expect("valid test fixture")
+        .value()
+        .is_none());
+    assert!(runtime
+        .select(
+            &key("key-b"),
+            &route,
+            &auth("rotated-token"),
+            &request("gpt-6-astra"),
+            &HeaderMap::new(),
+            &config
+        )
+        .expect("valid test fixture")
+        .value()
+        .is_none());
+}
+
+#[test]
+fn collection_and_key_injection_switches_are_independent() {
+    let runtime = TurnStateRuntime::default();
+    let mut config = AdminRuntimeConfig::default();
+    let route = super::super::tests::codex_route_for_account("a", "token");
+    let mut key = key("key");
+    key.codex_turn_state_enabled = false;
+    let selected = runtime
+        .select(&key, &route, &auth("token"), &request("gpt-5.5"), &HeaderMap::new(), &config)
+        .expect("valid test fixture");
+    assert_eq!(
+        runtime.inner.lock().partitions.len(),
+        1,
+        "disabled keys still register an account for global collection"
+    );
+    offer(&runtime, &selected, ticket(chrono::Utc::now().timestamp_millis(), 10, 1));
+    assert!(runtime
+        .select(&key, &route, &auth("token"), &request("gpt-5.5"), &HeaderMap::new(), &config)
+        .expect("valid test fixture")
+        .value()
+        .is_none());
+    config.codex_turn_state.collection_enabled = false;
+    key.codex_turn_state_enabled = true;
+    let injection = runtime
+        .select(&key, &route, &auth("token"), &request("gpt-5.5"), &HeaderMap::new(), &config)
+        .expect("valid test fixture");
+    assert!(injection.value().is_some(), "stopping collection preserves usable tickets");
+    let serialized = runtime.status(&config).to_string();
+    assert!(
+        !serialized.contains(injection.value().expect("valid test fixture")),
+        "status must not leak opaque state"
+    );
+}
+
+#[test]
+fn standby_promotes_and_stale_response_cannot_reject_new_active() {
+    let now = 1_800_000_000_000;
+    let config = CodexTurnStateConfig::default();
+    let mut slots = Slots::default();
+    slots.offer(ticket(now, 10, 1), egress(), 10, &config, now, TicketSource::Background);
+    let old = slots.acquire(10, &config, now).expect("valid test fixture");
+    slots.offer(
+        ticket(now + 1_000, 10, 2),
+        egress(),
+        10,
+        &config,
+        now + 1_000,
+        TicketSource::Background,
+    );
+    assert_eq!(slots.len(), 2);
+    let promoted = slots
+        .acquire(10, &config, now + 2_401_000)
+        .expect("valid test fixture");
+    assert_ne!(old.version, promoted.version);
+    assert!(slots.observe(&old, Some("invalid"), 10, &config, now + 2_402_000));
+    assert_eq!(
+        slots
+            .acquire(10, &config, now + 2_402_000)
+            .expect("valid test fixture")
+            .version,
+        promoted.version
+    );
+    assert!(slots.observe(&promoted, Some("invalid"), 10, &config, now + 2_402_000));
+    assert!(slots.acquire(10, &config, now + 2_402_000).is_none());
+}
+
+#[test]
+fn on_demand_holds_active_until_expiry() {
+    let now = 1_800_000_000_000;
+    let config = CodexTurnStateConfig {
+        refresh_mode: TurnStateRefreshMode::OnDemand,
+        ..Default::default()
+    };
+    let mut slots = Slots::default();
+    slots.offer(ticket(now, 10, 1), egress(), 10, &config, now, TicketSource::Background);
+    let old = slots.acquire(10, &config, now).expect("valid test fixture");
+    slots.offer(
+        ticket(now + 2_000_000, 10, 2),
+        egress(),
+        10,
+        &config,
+        now + 2_000_000,
+        TicketSource::Background,
+    );
+    assert_eq!(
+        slots
+            .acquire(10, &config, now + 2_500_000)
+            .expect("valid test fixture")
+            .version,
+        old.version
+    );
+    assert_ne!(
+        slots
+            .acquire(10, &config, now + 3_580_000)
+            .expect("valid test fixture")
+            .version,
+        old.version
+    );
+}
+
+#[test]
+fn date_skew_and_envelope_bounds_are_checked_without_decrypting() {
+    let now = 1_800_000_000_000;
+    let config = CodexTurnStateConfig::default();
+    let mut slots = Slots::default();
+    assert!(!slots
+        .offer(
+            ticket(now - 10_000_000, 10, 1),
+            egress(),
+            10,
+            &config,
+            now,
+            TicketSource::Background
+        )
+        .accepted());
+    let upstream = chrono::DateTime::from_timestamp_millis(now - 10_000_000)
+        .expect("valid test fixture")
+        .to_rfc2822();
+    let mut headers = HeaderMap::new();
+    headers.insert("date", upstream.parse().expect("valid test fixture"));
+    slots.observe_time(&headers, now);
+    assert!(slots
+        .offer(
+            ticket(now - 10_000_000, 10, 1),
+            egress(),
+            10,
+            &config,
+            now,
+            TicketSource::Background
+        )
+        .accepted());
+    assert!(!slots
+        .offer(ticket(now, 12, 1), egress(), 10, &config, now, TicketSource::Background)
+        .accepted());
+    assert!(Ticket::parse("malformed").is_err());
+    assert!(Ticket::parse(&format!("{}===", ticket(now, 10, 1).value)).is_err());
+}
+
+#[test]
+fn explicit_unavailable_proxy_group_never_uses_account_egress() {
+    let state = RuntimeState {
+        config: CodexTurnStateConfig {
+            proxy_group_id: Some("pool".into()),
+            ..Default::default()
+        },
+        groups: vec![ProxyGroup {
+            id: "pool".into(),
+            name: "pool".into(),
+            enabled: false,
+            proxy_config_ids: vec!["proxy".into()],
+        }],
+        ..Default::default()
+    };
+    assert!(collection_egresses(&state, &egress()).is_empty());
+}
+
+#[test]
+fn wire_injection_is_header_only_for_http_and_metadata_for_websocket() {
+    let value = ticket(1_800_000_000_000, 10, 1);
+    let injection = Injection {
+        key_id: "key".into(),
+        partition: None,
+        credential: None,
+        snapshot: Some(Snapshot {
+            ticket: value.clone(),
+            egress: egress(),
+            version: 1,
+            source: TicketSource::Background,
+        }),
+        egress: Some(None),
+        diagnostic: json!({}),
+        response_egress: egress(),
+        epoch: 0,
+    };
+    let request = injection
+        .apply_http(reqwest::Client::new().post("http://127.0.0.1/responses"))
+        .build()
+        .expect("valid test fixture");
+    assert_eq!(request.headers()[HEADER], value.value);
+    let mut body = json!({"client_metadata":{"x-codex-turn-state":"old","other":"preserve"}});
+    injection.apply_body(&mut body, false);
+    assert!(body["client_metadata"].get(HEADER).is_none());
+    injection.apply_body(&mut body, true);
+    assert_eq!(body["client_metadata"][HEADER], value.value);
+    assert_eq!(body["client_metadata"]["other"], "preserve");
+}
+
+#[test]
+fn strict_mode_applies_to_compaction_while_disabled_key_passes() {
+    let runtime = TurnStateRuntime::default();
+    let mut config = AdminRuntimeConfig::default();
+    config.codex_turn_state.state_fallback = TurnStateFallback::Strict;
+    let route = super::super::tests::codex_route_for_account("a", "token");
+    assert!(matches!(
+        runtime.select(
+            &key("key"),
+            &route,
+            &auth("token"),
+            &request("gpt-5.5"),
+            &HeaderMap::new(),
+            &config
+        ),
+        Err("state_unavailable")
+    ));
+    let mut disabled = key("key");
+    disabled.codex_turn_state_enabled = false;
+    assert!(runtime
+        .select(&disabled, &route, &auth("token"), &request("gpt-5.5"), &HeaderMap::new(), &config)
+        .is_ok());
+    let mut request = request("gpt-5.5");
+    request.upstream_path = "/v1/responses/compact".into();
+    assert!(matches!(
+        runtime.select(&key("key"), &route, &auth("token"), &request, &HeaderMap::new(), &config),
+        Err("state_unavailable")
+    ));
+}
+
+#[test]
+fn usage_and_counters_record_actual_injection_without_raw_ticket() {
+    let runtime = TurnStateRuntime::default();
+    let config = AdminRuntimeConfig::default();
+    let key = key("usage-key");
+    let route = super::super::tests::codex_route_for_account("account", "token");
+    let request = request("gpt-6-astra");
+    let selected = runtime
+        .select(&key, &route, &auth("token"), &request, &HeaderMap::new(), &config)
+        .expect("register account");
+    let value = ticket(chrono::Utc::now().timestamp_millis(), 10, 1);
+    offer(&runtime, &selected, value.clone());
+    let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+    let mut injection = runtime
+        .select(&key, &route, &auth("token"), &request, &HeaderMap::new(), &config)
+        .expect("select ticket");
+    injection.capture(&runtime, &mut meta);
+    let diagnostics: Value = serde_json::from_str(
+        meta.routing_diagnostics_json
+            .as_deref()
+            .expect("usage diagnostics"),
+    )
+    .expect("JSON");
+    assert_eq!(diagnostics["codex_turn_state"]["injected"], true);
+    assert_eq!(diagnostics["codex_turn_state"]["fingerprint"], value.fingerprint);
+    assert!(!meta
+        .routing_diagnostics_json
+        .as_deref()
+        .expect("diagnostics")
+        .contains(&value.value));
+    assert_eq!(runtime.status(&config)["keys"][0]["injected_requests"], 1);
+    let other_proxy = Some(ProviderProxyConfig {
+        proxy_url: "http://127.0.0.1:12345".into(),
+        proxy_username: None,
+        proxy_password: None,
+    });
+    injection
+        .bind_websocket_egress(&other_proxy, false)
+        .expect("passthrough on pinned connection");
+    injection.capture(&runtime, &mut meta);
+    let status = runtime.status(&config);
+    assert_eq!(status["keys"][0]["injected_requests"], 1);
+    assert_eq!(status["keys"][0]["missed_requests"], 1);
+    assert!(injection.value().is_none());
+}
+
+#[test]
+fn websocket_observations_follow_native_metadata_header_contract() {
+    for kind in ["response.metadata", "codex.response.metadata"] {
+        let event = json!({"type":kind,"headers":{"X-Codex-Turn-State":["ticket", "later"],"Date":"Sun, 20 Sep 2026 00:00:00 GMT"}});
+        let headers = websocket_state_headers(&event.to_string()).expect("native metadata headers");
+        assert_eq!(headers[HEADER], "ticket");
+        assert!(headers.contains_key("date"));
+    }
+    assert!(websocket_state_headers(
+        r#"{"type":"response.completed","headers":{"x-codex-turn-state":"ignored"}}"#
+    )
+    .is_none());
+}
+
+#[test]
+fn pool_is_bounded_and_replaces_earliest_expiry_including_active() {
+    let now = 1_800_000_000_000;
+    let config = CodexTurnStateConfig::default();
+    let mut slots = Slots::default();
+    let first = ticket(now, 10, 1);
+    for index in 0..5 {
+        assert!(slots
+            .offer(
+                ticket(now + index * 1000, 10, index as u8 + 1),
+                egress(),
+                10,
+                &config,
+                now + 5000,
+                TicketSource::Background
+            )
+            .accepted());
+    }
+    assert_eq!(slots.len(), MAX_TICKETS);
+    assert!(!slots.needs_collection(10, &config, now + 5000));
+    assert_eq!(
+        slots
+            .offer(first.clone(), egress(), 10, &config, now + 5000, TicketSource::Business)
+            .outcome,
+        "duplicate"
+    );
+    assert_eq!(
+        slots
+            .offer(
+                ticket(now - 1000, 10, 8),
+                egress(),
+                10,
+                &config,
+                now + 5000,
+                TicketSource::Business
+            )
+            .outcome,
+        "not_newer"
+    );
+    let result = slots.offer(
+        ticket(now + 6000, 10, 9),
+        egress(),
+        10,
+        &config,
+        now + 6000,
+        TicketSource::Business,
+    );
+    assert!(result.accepted());
+    assert_eq!(result.replaced_fingerprint, Some(first.fingerprint));
+    assert_eq!(slots.len(), MAX_TICKETS);
+    assert!(slots.needs_collection(10, &config, now + 2_402_000));
+    let statuses = slots.tickets_status(10, &config, now + 2_402_000);
+    assert!(statuses
+        .windows(2)
+        .all(|w| w[0].expires_at_ms <= w[1].expires_at_ms));
+    assert!(slots.acquire(10, &config, now + 3_610_000).is_none());
+    assert_eq!(slots.len(), 0);
+}
+
+#[test]
+fn business_feedback_waits_for_success_and_replenishes_with_collection_disabled() {
+    let runtime = Arc::new(TurnStateRuntime::default());
+    let mut config = AdminRuntimeConfig::default();
+    config.codex_turn_state.collection_enabled = false;
+    let route = super::super::tests::codex_route_for_account("a", "token");
+    let mut disabled_key = key("disabled");
+    disabled_key.codex_turn_state_enabled = false;
+    let selected = runtime
+        .select(
+            &disabled_key,
+            &route,
+            &auth("token"),
+            &request("gpt-6-astra"),
+            &HeaderMap::new(),
+            &config,
+        )
+        .expect("selection");
+    let value = ticket(chrono::Utc::now().timestamp_millis(), 10, 1);
+    let mut headers = HeaderMap::new();
+    headers.insert(HEADER, value.value.parse().expect("header"));
+    for (complete, failed) in [(false, false), (true, true), (true, false)] {
+        let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+        runtime.observe(&selected, &headers, 200, &mut meta);
+        assert_eq!(runtime.status(&config)["sessions"][0]["ticket_count"], 0);
+        if complete {
+            observe_completion(&meta, r#"{"type":"response.completed"}"#);
+        }
+        if failed {
+            meta.mark_stream_internal_incomplete();
+        }
+        let feedback = meta.codex_turn_state_feedback.as_ref().expect("feedback");
+        let diagnostics = feedback.routing_diagnostics(axum::http::StatusCode::OK, &meta);
+        let diagnostics: Value = serde_json::from_str(&diagnostics).expect("JSON");
+        assert_eq!(diagnostics["codex_turn_state_collection"]["accepted"], complete && !failed);
+        assert!(!diagnostics.to_string().contains(&value.value));
+        assert!(!format!("{meta:?}").contains(&value.value));
+        feedback.routing_diagnostics(axum::http::StatusCode::OK, &meta);
+    }
+    let status = runtime.status(&config);
+    assert_eq!(status["sessions"][0]["ticket_count"], 1);
+    assert_eq!(status["totals"]["business_accepted"], 1, "duplicate finalization is idempotent");
+    assert_eq!(status["totals"]["probes"], 0);
+    assert_eq!(status["sessions"][0]["active"]["source"], "business");
+    let shared = runtime
+        .select(
+            &key("other-key"),
+            &route,
+            &auth("token"),
+            &request("gpt-5.6-sol"),
+            &HeaderMap::new(),
+            &config,
+        )
+        .expect("shared ticket");
+    assert_eq!(shared.value(), Some(value.value.as_str()));
+}
+
+#[test]
+fn business_feedback_does_not_publish_into_replaced_credentials_or_proxy_epoch() {
+    for rotate_credentials in [false, true] {
+        let runtime = Arc::new(TurnStateRuntime::default());
+        let config = AdminRuntimeConfig::default();
+        let route = super::super::tests::codex_route_for_account("a", "token");
+        let selected = runtime
+            .select(
+                &key("key"),
+                &route,
+                &auth("token"),
+                &request("gpt-6-astra"),
+                &HeaderMap::new(),
+                &config,
+            )
+            .expect("selection");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HEADER,
+            ticket(chrono::Utc::now().timestamp_millis(), 10, 1)
+                .value
+                .parse()
+                .expect("header"),
+        );
+        let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+        runtime.observe(&selected, &headers, 200, &mut meta);
+        observe_completion(&meta, r#"{"type":"response.completed"}"#);
+        if rotate_credentials {
+            runtime
+                .select(
+                    &key("key"),
+                    &route,
+                    &auth("new-token"),
+                    &request("gpt-6-astra"),
+                    &HeaderMap::new(),
+                    &config,
+                )
+                .expect("new credential");
+        } else {
+            runtime.invalidate_proxies();
+        }
+        meta.codex_turn_state_feedback
+            .as_ref()
+            .expect("feedback")
+            .routing_diagnostics(axum::http::StatusCode::OK, &meta);
+        assert_eq!(runtime.status(&config)["sessions"][0]["ticket_count"], 0);
+    }
+}
+
+#[test]
+fn compact_v1_v2_and_guardian_are_injected_and_classified() {
+    let runtime = TurnStateRuntime::default();
+    let config = AdminRuntimeConfig::default();
+    let route = super::super::tests::codex_route_for_account("a", "token");
+    let first = runtime
+        .select(
+            &key("key"),
+            &route,
+            &auth("token"),
+            &request("gpt-6-astra"),
+            &HeaderMap::new(),
+            &config,
+        )
+        .expect("selection");
+    let value = ticket(chrono::Utc::now().timestamp_millis(), 10, 1);
+    offer(&runtime, &first, value.clone());
+    for variant in ["v1", "v2", "metadata", "ordinary"] {
+        let mut prepared = request("gpt-6-astra");
+        let mut headers = HeaderMap::new();
+        match variant {
+            "v1" => prepared.upstream_path = "/v1/responses/compact".into(),
+            "v2" => {
+                prepared.request_body = Bytes::from(
+                    json!({"model":"gpt-6-astra","input":[{"type":"compaction_trigger"}]})
+                        .to_string(),
+                )
+            },
+            "metadata" => {
+                headers.insert(
+                    "x-codex-turn-metadata",
+                    r#"{"request_kind":"compaction"}"#.parse().expect("metadata"),
+                );
+            },
+            _ => {},
+        }
+        let injection = runtime
+            .select(&key("key"), &route, &auth("token"), &prepared, &headers, &config)
+            .expect("all requests use pool");
+        assert_eq!(injection.value(), Some(value.value.as_str()));
+        assert_eq!(injection.diagnostic["is_compact"], variant != "ordinary");
+        let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+        injection.capture(&runtime, &mut meta);
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert("x-codex-guardian", "reviewer".parse().expect("guardian role"));
+    let guardian =
+        llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
+            "/v1/responses",
+            "",
+            Method::POST,
+            &headers,
+            Bytes::from(r#"{"model":"gpt-6-astra","input":"review","stream":true}"#),
+            1 << 20,
+            "0.155.1",
+        )
+        .expect("guardian request");
+    assert!(guardian.guardian_role.is_some());
+    let injection = runtime
+        .select(&key("key"), &route, &auth("token"), &guardian, &headers, &config)
+        .expect("guardian injection");
+    assert_eq!(injection.value(), Some(value.value.as_str()));
+    assert_eq!(injection.diagnostic["request_kind"], "guardian");
+    assert_eq!(runtime.status(&config)["keys"][0]["compact_requests"], 3);
+    assert_eq!(runtime.status(&config)["keys"][0]["compact_injected_requests"], 3);
+}

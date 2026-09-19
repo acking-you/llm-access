@@ -189,6 +189,7 @@ fn is_sensitive_header_name(name: &str) -> bool {
             | "x-admin-token"
             | "x-amz-security-token"
             | "x-goog-api-key"
+            | "x-codex-turn-state"
     ) || name.ends_with("-api-key")
 }
 
@@ -351,6 +352,7 @@ mod tests {
                 .expect("valid URL");
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer secret".parse().expect("header value"));
+        headers.insert("x-codex-turn-state", "opaque-ticket".parse().expect("header value"));
         headers.insert("x-amz-security-token", "aws-secret".parse().expect("header value"));
         headers.insert("content-type", "application/json".parse().expect("header value"));
 
@@ -368,6 +370,7 @@ mod tests {
             serde_json::from_str(snapshot.headers_json.as_deref().expect("captured headers"))
                 .expect("valid headers JSON");
         assert_eq!(headers["authorization"][0], REDACTED_VALUE);
+        assert_eq!(headers["x-codex-turn-state"][0], REDACTED_VALUE);
         assert_eq!(headers["x-amz-security-token"][0], REDACTED_VALUE);
         assert_eq!(headers["content-type"][0], "application/json");
     }

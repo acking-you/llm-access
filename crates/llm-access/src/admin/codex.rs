@@ -81,6 +81,7 @@ pub(crate) async fn create_llm_gateway_key(
             .into_response();
     }
     let key = NewAdminKey {
+        codex_turn_state_enabled: request.codex_turn_state_enabled,
         codex_fallback,
         cursor_cache_hit_rate_bps: request.cursor_cache_hit_rate_bps,
         reasoning_effort: request.reasoning_effort,

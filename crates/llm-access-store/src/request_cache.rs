@@ -5,14 +5,14 @@ use anyhow::Context;
 pub use connection::RequestCacheConnection;
 use llm_access_core::store::{
     AdminKiroBalanceView, AdminKiroCacheView, AdminProxyBinding, AdminProxyConfig,
-    CodexRateLimitStatus, DEFAULT_KIRO_COMPACT_TRIGGER_TOKENS,
+    CodexRateLimitStatus, ProviderProxyConfig, DEFAULT_KIRO_COMPACT_TRIGGER_TOKENS,
     DEFAULT_KIRO_CONTEXT_USAGE_MIN_REQUEST_TOKENS, DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS,
-    DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS, ProviderProxyConfig,
+    DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS,
 };
 use redis::AsyncCommands;
 #[cfg(feature = "duckdb-runtime")]
 use redis::Commands;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::records::RuntimeConfigRecord;
@@ -106,6 +106,9 @@ pub(crate) struct CachedAuthenticatedKey {
     pub billable_tokens_used: i64,
     #[serde(default = "default_true")]
     pub codex_responses_lite_enabled: bool,
+    /// Whether this key uses collected account-bound turn-state tickets.
+    #[serde(default = "default_true")]
+    pub codex_turn_state_enabled: bool,
     #[serde(default)]
     pub codex_full_request_logging_enabled: bool,
     /// Skip account RPM admission and accounting for this Codex key.
@@ -422,7 +425,11 @@ pub(crate) fn parse_token_dirty_member(member: &str) -> Option<(&str, &str)> {
 
 /// Inclusive stop rank for `ZREMRANGEBYRANK` when cardinality exceeds `max`.
 pub(crate) fn token_dirty_trim_stop_rank(card: usize, max: usize) -> Option<isize> {
-    if card <= max { None } else { Some((card - max - 1) as isize) }
+    if card <= max {
+        None
+    } else {
+        Some((card - max - 1) as isize)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -468,8 +475,8 @@ mod codex_image_cache_tests {
     use super::{CachedCodexAccountView, CachedCodexRequestSnapshot, CachedKiroRequestSnapshot};
 
     #[test]
-    fn legacy_codex_request_snapshot_defaults_standalone_image_generation_enabled_and_direct_disabled()
-     {
+    fn legacy_codex_request_snapshot_defaults_standalone_image_generation_enabled_and_direct_disabled(
+    ) {
         let snapshot: CachedCodexRequestSnapshot = serde_json::from_value(json!({
             "key": {
                 "key_id": "key-1",
@@ -1186,6 +1193,7 @@ mod tests {
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
             codex_responses_lite_enabled: true,
+            codex_turn_state_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
@@ -1422,6 +1430,7 @@ mod tests {
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
             codex_responses_lite_enabled: false,
+            codex_turn_state_enabled: false,
             codex_full_request_logging_enabled: true,
             codex_account_rpm_exempt: true,
             kiro_thinking_guard_enabled: false,

@@ -67,6 +67,7 @@ pub(crate) async fn create_admin_kiro_key(
     }
     let secret = generate_secret();
     let key = NewAdminKey {
+        codex_turn_state_enabled: true,
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: request.reasoning_effort,
@@ -1360,6 +1361,7 @@ pub(crate) fn normalize_kiro_key_patch(
     request.codex_fast_enabled = None;
     request.codex_fast_mode = None;
     request.codex_responses_lite_enabled = None;
+    request.codex_turn_state_enabled = None;
     request.codex_full_request_logging_enabled = None;
     request.codex_account_rpm_exempt = None;
     request.codex_strict_session_rejection_enabled = None;

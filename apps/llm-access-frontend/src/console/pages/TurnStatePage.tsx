@@ -1,0 +1,111 @@
+import { useCallback, useEffect, useState } from "react";
+import { DataTable, ErrorNotice, PageHeader, Panel, Pill, ProgressBar, RefreshButton, StatStrip, TypedActionDialog, type Column } from "../components";
+import { gatewayApi } from "../gateway-api";
+import { asObject, compactNumber, formatTime, listAt, numberValue, pathValue, text, type JsonObject, type JsonValue } from "../model";
+
+export const turnStateOutcome = (value: unknown) => ({
+  injected: "已注入", ticket_unavailable: "暂无可用票据", key_disabled: "Key 已关闭", account_paused: "账号暂停",
+  waiting_for_collection: "等待采集", accepted: "已入池", duplicate: "票据已存在", not_newer: "未延长有效期", response_not_completed: "请求未完整成功", account_changed: "账号已变化", shape_mismatch: "块数不匹配", state_time_rejected: "时间校验失败",
+  proxy_group_unavailable: "代理组无可用出口", transport_error: "网络失败", probe_timeout: "采集超时",
+  incomplete_response: "响应未完成", missing_state_header: "响应没有票据", invalid_state_envelope: "票据格式不符",
+  upstream_http_error: "上游 HTTP 错误", upstream_rate_limited: "上游限流", model_capacity: "模型容量不足",
+  account_auth_rejected: "账号认证不可用", account_cooldown: "账号冷却中", model_cooldown: "模型冷却中", auth_refresh_failed: "认证刷新失败", account_busy: "账号并发或间隔限制", local_account_rpm: "账号本地 RPM 已满", global_request_limit: "全局请求限制",
+  response_failed: "上游响应失败", configuration_changed: "配置已变化，结果丢弃", websocket_egress_mismatch: "票据出口与长连接不一致",
+  state_unavailable: "严格模式缺票拒绝", egress_unavailable: "注入出口不可用", turn_state_config_unavailable: "注入配置暂不可用",
+}[text(value, "")] ?? text(value));
+
+function TicketCell({ value, ttl }: { value: JsonValue | undefined; ttl: number }) {
+  const ticket = asObject(value);
+  if (!ticket.fingerprint) return <span className="muted">无票据</span>;
+  const remaining = numberValue(ticket.remaining_seconds);
+  return <div style={{ minWidth: 150 }}><Pill tone={ticket.usable ? "success" : "warning"}>{ticket.usable ? `剩余 ${Math.floor(remaining / 60)} 分钟` : "不可用"}</Pill><ProgressBar value={100 * remaining / ttl} /><small className="mono">v{text(ticket.version)} · {text(ticket.fingerprint)}</small><div className="small">{ticket.source === "business" ? "业务回票" : "后台采集"}{ticket.active ? " · 当前使用" : ""}</div><div className="small">{text(ticket.proxy_name, "账号出口")} · {text(ticket.blocks)} blocks</div></div>;
+}
+
+export function TurnStatePage() {
+  const [snapshot, setSnapshot] = useState<JsonObject>({});
+  const [proxies, setProxies] = useState<JsonObject[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [settings, setSettings] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [dialogError, setDialogError] = useState<string | null>(null);
+  const [group, setGroup] = useState<JsonObject | null>(null);
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const status = await gatewayApi.turnState();
+      setSnapshot(status); setError(null);
+    } catch (e) { setError(String(e)); } finally { setLoading(false); }
+  }, []);
+  useEffect(() => { void load(); const timer = window.setInterval(() => { if (!document.hidden) void load(); }, 15000); return () => window.clearInterval(timer); }, [load]);
+  useEffect(() => { void gatewayApi.proxyConfigs().then((v) => setProxies(listAt(v, "proxy_configs"))).catch((e) => setError(String(e))); }, []);
+  const config = asObject(snapshot.config);
+  const sessions = listAt(snapshot, "sessions");
+  const keys = listAt(snapshot, "keys");
+  const groups = listAt(snapshot, "proxy_groups");
+  const events = listAt(snapshot, "recent_events");
+  const total = asObject(snapshot.totals);
+  const injected = keys.reduce((n, k) => n + numberValue(k.injected_requests), 0);
+  const missed = keys.reduce((n, k) => n + numberValue(k.missed_requests), 0);
+  const save = async (body: JsonValue) => {
+    setPending(true); setDialogError(null);
+    try { await gatewayApi.mutate("/admin/llm-gateway/config", "POST", body); setSettings(false); setGroup(null); await load(); }
+    catch (e) { setDialogError(String(e)); if (!settings && !group) setError(String(e)); } finally { setPending(false); }
+  };
+  const columns: Column[] = [
+    { key: "account_name", label: "Codex 账号", render: (r) => <><strong>{text(r.account_name)}</strong><div className="small">基准 {text(r.expected_blocks)} blocks</div></> },
+    { key: "active", label: "Active", render: (r) => <TicketCell value={r.active} ttl={numberValue(config.state_ttl_seconds, 3600)} /> },
+    { key: "tickets", label: "票据池（到期顺序）", render: (r) => <details><summary>{text(r.ticket_count, "0")} / {text(r.ticket_capacity, "5")} 张 · 展开查看</summary>{listAt(r, "tickets").map((ticket) => <div key={text(ticket.fingerprint)} style={{ marginTop: 8 }}><TicketCell value={ticket} ttl={numberValue(config.state_ttl_seconds, 3600)} /></div>)}</details> },
+    { key: "last_result", label: "采集状态", render: (r) => <><Pill tone={r.collecting ? "info" : r.rejected_status ? "danger" : "neutral"}>{r.collecting ? "采集中" : turnStateOutcome(r.last_result)}</Pill><div className="small">{r.rejected_status ? `暂停：HTTP ${text(r.rejected_status)}` : `采集冷却至 ${numberValue(r.next_probe_at_ms) ? formatTime(r.next_probe_at_ms) : "待调度"}`}</div></> },
+    { key: "accepted", label: "采集 / 接受 / 注入", render: (r) => `${compactNumber(r.probes)} / ${compactNumber(r.accepted)} / ${compactNumber(r.injections)}` },
+    { key: "business_accepted", label: "业务回票 / 入池", render: (r) => `${compactNumber(r.business_responses)} / ${compactNumber(r.business_accepted)}` },
+    { key: "shape_rejections", label: "响应拒票", render: (r) => compactNumber(r.shape_rejections) },
+    { key: "clock_skew_seconds", label: "上游时钟偏移", render: (r) => r.clock_known ? `${text(r.clock_skew_seconds)} 秒` : "尚未校时" },
+  ];
+  return <>
+    <PageHeader eyebrow="Codex" title="Turn State" description="账号级采集与 Key 注入" meta={<span>账号共享票据 · 每 15 秒刷新</span>} actions={<><button onClick={() => { setSettings(true); setDialogError(null); }}>采集与注入策略</button><RefreshButton loading={loading} onClick={() => void load()} /></>} />
+    {error ? <ErrorNotice error={error} /> : null}
+    <StatStrip items={[
+      { label: "后台采集", value: config.collection_enabled ? "已开启" : "已关闭", hint: `${text(config.refresh_mode)} · ${text(config.collection_model)}` },
+      { label: "有票据账号", value: `${sessions.filter((r) => pathValue(r, "active.usable")).length} / ${sessions.length}`, hint: "同账号跨 Key、模型复用" },
+      { label: "注入命中", value: injected + missed ? `${(100 * injected / (injected + missed)).toFixed(1)}%` : "—", hint: `${injected} 次注入 · ${missed} 次未注入` },
+      { label: "业务回票", value: compactNumber(total.business_accepted), hint: `${compactNumber(total.business_responses)} 张候选 · 不额外发起请求` },
+      { label: "采集请求", value: compactNumber(total.probes), hint: `${compactNumber(total.accepted)} 次接受 · ${compactNumber(total.input_tokens)} input / ${compactNumber(total.output_tokens)} output · ${compactNumber(total.usage_missing_events)} 次用量未知` },
+    ]} />
+    <Panel title="账号票据池" meta={`本节点内存 · 调度器最近扫描：${snapshot.scheduler_last_scan_at_ms ? formatTime(snapshot.scheduler_last_scan_at_ms) : "尚未扫描"}`}>
+      <p className="muted small">账号首次转发请求后进入采集池，闲置后释放。每账号最多五张票据，优先替换最早到期的票据。正常请求完整成功后可补票；全局开关仅控制后台探测，Key 开关统一控制所有请求的获取和注入，包括 Compact 和 Guardian。探测会消耗账号用量；块数是 ccodex 的本地判定规则。</p>
+      <DataTable rows={sessions} columns={columns} emptyTitle="尚无活跃采集账号" emptyDescription="Codex 账号转发请求后，共享后台调度器会开始维护最多五张票据；正常业务响应也会补充票据。" />
+    </Panel>
+    <Panel title="代理组" meta="复用系统代理槽位及当前节点的连接配置" actions={<button onClick={() => { setGroup({ id: crypto.randomUUID(), name: "", enabled: true, proxy_config_ids: [] }); setDialogError(null); }}>新建代理组</button>}>
+      <DataTable rows={groups} columns={[
+        { key: "name", label: "名称" }, { key: "enabled", label: "状态", render: (r) => <Pill tone={r.enabled ? "success" : "neutral"}>{r.enabled ? "启用" : "停用"}</Pill> },
+        { key: "proxy_config_ids", label: "代理成员", render: (r) => (Array.isArray(r.proxy_config_ids) ? r.proxy_config_ids : []).map((id) => text(proxies.find((p) => p.id === id)?.name, text(id))).join("、") },
+        { key: "id", label: "采集使用", render: (r) => r.id === config.proxy_group_id ? "当前采集组" : "—" },
+      ]} rowActions={(r) => <><button onClick={() => { setGroup(r); setDialogError(null); }}>编辑</button><button disabled={pending || r.id === config.proxy_group_id} title={r.id === config.proxy_group_id ? "先在策略中取消使用此组" : "移除代理组"} onClick={() => void save({ proxy_groups: groups.filter((g) => g.id !== r.id) })}>移除</button></>} emptyDescription="未选择代理组时使用账号原有出口。指定组没有可用成员时暂停采集。" />
+      <p className="small"><a href="/console/system/proxies">管理系统代理池</a> · 组只引用代理 ID，不复制地址和密码。</p>
+    </Panel>
+    <Panel title="Key 注入观测" meta={<span>本节点活跃 Key · <a href="/console/codex/keys">修改各 Key 开关</a></span>}>
+      <DataTable rows={keys} columns={[
+        { key: "key_name", label: "Key" }, { key: "enabled", label: "开关", render: (r) => r.enabled ? "启用" : "关闭" },
+        { key: "injected_requests", label: "注入次数" }, { key: "missed_requests", label: "未命中次数" }, { key: "disabled_requests", label: "关闭注入次数" }, { key: "compact_requests", label: "Compact 请求" }, { key: "compact_injected_requests", label: "Compact 已注入" },
+        { key: "last_seen_ms", label: "最近请求", render: (r) => formatTime(r.last_seen_ms) },
+      ]} />
+    </Panel>
+    <Panel title="票据补充事件" meta="最近 200 条；票据原文不出现在日志中">
+      <DataTable rows={events} columns={[
+        { key: "at_ms", label: "时间", render: (r) => formatTime(r.at_ms) }, { key: "source", label: "来源", render: (r) => r.source === "business" ? "业务回票" : "后台采集" }, { key: "account_name", label: "账号" }, { key: "model", label: "请求模型" }, { key: "request_kind", label: "请求类型", render: (r) => r.is_compact ? <Pill tone="info">Compact</Pill> : text(r.request_kind) },
+        { key: "proxy_name", label: "出口", render: (r) => text(r.proxy_name, "账号出口") },
+        { key: "result", label: "结果", render: (r) => <Pill tone={r.result === "accepted" ? "success" : "warning"}>{turnStateOutcome(r.result)}</Pill> },
+        { key: "fingerprint", label: "票据 / 被替换票据", render: (r) => <span className="mono">{text(r.fingerprint)}{r.replaced_fingerprint ? ` ← ${text(r.replaced_fingerprint)}` : ""}</span> }, { key: "pool_size", label: "池内张数" },
+        { key: "http_status", label: "HTTP" }, { key: "blocks", label: "Blocks" }, { key: "duration_ms", label: "耗时 ms" },
+        { key: "input_tokens", label: "Input / Output", render: (r) => r.source === "business" ? "计入业务 Usage" : r.usage_missing ? "上游未报告" : r.attempted === false ? "未请求" : `${compactNumber(r.input_tokens)} / ${compactNumber(r.output_tokens)}` },
+      ]} />
+    </Panel>
+    <TypedActionDialog open={settings} title="Turn-state 全局策略" description="采集默认开启、standby 模式；注入开关在每个 Codex Key 中配置。关闭后台采集后，正常业务仍可补票，已有有效票据仍可使用。" initialValue={config} pending={pending} error={dialogError} sparse={false}
+      fieldOptions={{ refresh_mode: ["standby", "on_demand"].map((value) => ({ value, label: value })), account_mode: ["auto", "personal", "team"].map((value) => ({ value, label: value })), state_fallback: [{ value: "passthrough", label: "无票据时正常请求" }, { value: "strict", label: "无票据时拒绝请求" }], egress_mode: ["state", "account", "fixed", "random"].map((value) => ({ value, label: value })), proxy_group_id: [{ value: "", label: "账号原有出口" }, ...groups.map((g) => ({ value: text(g.id), label: text(g.name) }))], egress_proxy_config_id: [{ value: "", label: "未选择" }, ...proxies.map((p) => ({ value: text(p.id), label: text(p.name) }))] }}
+      onClose={() => setSettings(false)} onSubmit={(value) => { const next = { ...asObject(value) }; if (!next.proxy_group_id) next.proxy_group_id = null; if (!next.egress_proxy_config_id) next.egress_proxy_config_id = null; void save({ codex_turn_state: next }); }} />
+    <TypedActionDialog open={group !== null} title="采集代理组" description="从已有代理池选择成员；采集依次尝试可用成员，遵守账号并发和 RPM。" initialValue={group ?? {}} pending={pending} error={dialogError} sparse={false}
+      fieldMultiOptions={{ proxy_config_ids: proxies.map((p) => ({ value: text(p.id), label: `${text(p.name)} · ${text(p.status)}` })) }}
+      onClose={() => setGroup(null)} onSubmit={(value) => { const next = asObject(value); void save({ proxy_groups: [...groups.filter((g) => g.id !== group?.id), next] }); }} />
+  </>;
+}

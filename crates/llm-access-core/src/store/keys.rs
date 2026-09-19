@@ -105,6 +105,9 @@ pub struct AdminKey {
     /// Whether model profiles may activate Responses Lite for this key.
     #[serde(default = "default_true")]
     pub codex_responses_lite_enabled: bool,
+    /// Whether this key uses collected account-bound turn-state tickets.
+    #[serde(default = "default_true")]
+    pub codex_turn_state_enabled: bool,
     /// Whether every Codex request should retain full request payload
     /// diagnostics.
     #[serde(default)]
@@ -381,6 +384,9 @@ pub fn apply_admin_key_query(keys: &mut Vec<AdminKey>, query: &AdminKeyPageQuery
 /// New admin key row after request validation and secret generation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewAdminKey {
+    /// Use collected Codex account tickets; defaults are supplied by the admin
+    /// API.
+    pub codex_turn_state_enabled: bool,
     /// Per-key managed-provider chain.
     pub codex_fallback: crate::store::CodexFallbackConfig,
     /// Cursor cache estimate in basis points; only fills missing upstream cache
@@ -459,6 +465,8 @@ pub struct AdminKeyPatch {
     pub codex_fast_mode: Option<CodexFastMode>,
     /// New Codex Responses Lite toggle.
     pub codex_responses_lite_enabled: Option<bool>,
+    /// Whether this key uses collected account-bound turn-state tickets.
+    pub codex_turn_state_enabled: Option<bool>,
     /// New Codex full request logging toggle.
     pub codex_full_request_logging_enabled: Option<bool>,
     /// Skip account RPM admission and accounting for this Codex key.
@@ -544,6 +552,7 @@ mod tests {
             codex_fast_enabled: false,
             codex_fast_mode: CodexFastMode::ForceOff,
             codex_responses_lite_enabled: true,
+            codex_turn_state_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
             codex_strict_session_rejection_enabled: false,

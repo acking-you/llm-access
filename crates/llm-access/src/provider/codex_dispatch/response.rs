@@ -166,6 +166,9 @@ pub(super) async fn adapt_codex_upstream_response(
         };
         usage_meta.mark_post_headers_body();
         usage_meta.mark_stream_finish();
+        if let Some(feedback) = &usage_meta.codex_turn_state_feedback {
+            feedback.mark_completed();
+        }
         let mut completed_response = rewrite_json_value_model_alias(
             completed.response,
             prepared.model.as_deref(),
@@ -405,6 +408,10 @@ pub(super) async fn adapt_codex_upstream_response_from_parts(
         capture_codex_error_classification(&mut usage_meta, error);
     }
     if status.is_success() {
+        super::super::codex_turn_state::observe_completion(
+            &usage_meta,
+            &String::from_utf8_lossy(effective_success_bytes),
+        );
         if let Ok(response) = serde_json::from_slice::<Value>(effective_success_bytes) {
             structured_review::capture_review_usage_decision(&mut usage_meta, &response);
         }

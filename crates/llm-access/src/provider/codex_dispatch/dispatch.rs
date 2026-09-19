@@ -110,6 +110,7 @@ pub async fn dispatch_codex_proxy(
         codex_account_cooldowns,
         codex_session_affinity,
         codex_session_rejection,
+        codex_turn_state,
         request_activity,
         moderation_gate,
         ..
@@ -1042,6 +1043,9 @@ pub async fn dispatch_codex_proxy(
             },
         };
         let mut response = match send_codex_attempt(CodexAttemptContext {
+            turn_state: &codex_turn_state,
+            key: &key,
+            config: &runtime_config.turn_state_config,
             client: &client,
             method: &method,
             upstream_url: &upstream_url,
@@ -1109,6 +1113,9 @@ pub async fn dispatch_codex_proxy(
                         .record_same_account_retry(SameAccountRetryReason::AuthRefresh, delay);
                     tokio::time::sleep(delay).await;
                     response = match send_codex_attempt(CodexAttemptContext {
+                        turn_state: &codex_turn_state,
+                        key: &key,
+                        config: &runtime_config.turn_state_config,
                         client: &client,
                         method: &method,
                         upstream_url: &upstream_url,
@@ -1433,6 +1440,9 @@ pub async fn dispatch_codex_proxy(
                     .to_string(),
                 );
                 response = match send_codex_attempt(CodexAttemptContext {
+                    turn_state: &codex_turn_state,
+                    key: &key,
+                    config: &runtime_config.turn_state_config,
                     client: &client,
                     method: &method,
                     upstream_url: &upstream_url,
@@ -1853,6 +1863,9 @@ async fn dispatch_codex_review_fallback(input: CodexReviewFallbackInput<'_>) -> 
 /// reservation in one helper prevents the normal, auth-refresh, and encrypted
 /// reasoning retry paths from drifting apart.
 struct CodexAttemptContext<'a> {
+    turn_state: &'a std::sync::Arc<super::super::codex_turn_state::TurnStateRuntime>,
+    key: &'a AuthenticatedKey,
+    config: &'a llm_access_core::store::AdminRuntimeConfig,
     client: &'a reqwest::Client,
     method: &'a reqwest::Method,
     upstream_url: &'a str,
@@ -1872,6 +1885,9 @@ async fn send_codex_attempt(
     context: CodexAttemptContext<'_>,
 ) -> Result<reqwest::Response, CodexRequestSendError> {
     let CodexAttemptContext {
+        turn_state,
+        key,
+        config,
         client,
         method,
         upstream_url,
@@ -1886,6 +1902,46 @@ async fn send_codex_attempt(
         allow_same_account_retry,
         usage_meta,
     } = context;
+    usage_meta.codex_turn_state_feedback = None;
+    let injection =
+        turn_state
+            .select(key, route, auth, prepared, request_headers, config)
+            .map_err(|reason| {
+                merge_routing_diagnostics_json(usage_meta, &serde_json::json!({"codex_turn_state": {
+                "enabled": key.codex_turn_state_enabled, "injected": false, "outcome": reason,
+                "account_name": route.account_name,
+            }}).to_string());
+                super::super::codex_turn_state::capture_request_classification(
+                    usage_meta,
+                    prepared,
+                    request_headers,
+                );
+                CodexRequestSendError::Preparation(llm_access_codex::error::CodexGatewayError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    reason,
+                ))
+            })?;
+    let selected_client = injection
+        .egress
+        .as_ref()
+        .map(|proxy| provider_client(proxy.as_ref()))
+        .transpose()
+        .map_err(|_| CodexRequestSendError::Transport)?;
+    let client = selected_client.as_ref().unwrap_or(client);
+    let mut injected_prepared = prepared.clone();
+    if injection.value().is_some()
+        && !prepared.request_body.is_empty()
+        && prepared
+            .content_type
+            .to_ascii_lowercase()
+            .starts_with("application/json")
+    {
+        let mut body: serde_json::Value = serde_json::from_slice(&prepared.request_body)
+            .map_err(|_| CodexRequestSendError::Transport)?;
+        injection.apply_body(&mut body, false);
+        injected_prepared.request_body = Bytes::from(body.to_string());
+    }
+    let prepared = &injected_prepared;
     let compression_request = prepared.clone();
     let wire_body = super::cpu::run(move || prepare_codex_http_request_body(&compression_request))
         .await
@@ -1915,24 +1971,25 @@ async fn send_codex_attempt(
     usage_meta.error_message = None;
     usage_meta.error_class = None;
     usage_meta.error_body = None;
-    let request = add_codex_upstream_headers(
+    let request = injection.apply_http(add_codex_upstream_headers(
         client.request(method.clone(), upstream_url),
         request_headers,
         prepared,
         &wire_body,
         auth,
         client_version,
-    );
+    ));
     let retry_request = || {
-        add_codex_upstream_headers(
+        injection.apply_http(add_codex_upstream_headers(
             client.request(method.clone(), upstream_url),
             request_headers,
             prepared,
             &wire_body,
             auth,
             client_version,
-        )
+        ))
     };
+    injection.capture(turn_state, usage_meta);
     let response = send_codex_request_with_http_retries(
         client,
         request,
@@ -1949,6 +2006,7 @@ async fn send_codex_attempt(
     )
     .await?;
     usage_meta.mark_upstream_headers();
+    turn_state.observe(&injection, response.headers(), response.status().as_u16(), usage_meta);
     Ok(response)
 }
 

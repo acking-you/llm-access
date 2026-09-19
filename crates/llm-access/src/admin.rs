@@ -697,8 +697,14 @@ pub(crate) struct ReviewQueueActionRequest {
     admin_note: Option<String>,
 }
 
+fn default_turn_state_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct CreateLlmGatewayKeyRequest {
+    #[serde(default = "default_turn_state_enabled")]
+    codex_turn_state_enabled: bool,
     #[serde(default)]
     codex_fallback: core_store::CodexFallbackConfig,
     /// Managed-provider cache estimate in basis points; only fills missing
@@ -769,6 +775,7 @@ pub(crate) struct PatchLlmGatewayKeyRequest {
     codex_fast_mode: Option<core_store::CodexFastMode>,
     #[serde(default)]
     codex_responses_lite_enabled: Option<bool>,
+    codex_turn_state_enabled: Option<bool>,
     #[serde(default)]
     codex_full_request_logging_enabled: Option<bool>,
     /// Skip account RPM admission and accounting for this Codex key.

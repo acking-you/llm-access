@@ -15,6 +15,7 @@ async fn codex_fast_mode_defaults_off_and_round_trips_admin_and_dispatch_snapsho
         .expect("repository");
     let key = repo
         .create_admin_key(NewAdminKey {
+            codex_turn_state_enabled: true,
             id: "fast-mode-key".into(),
             name: "Fast test".into(),
             secret: "test-fast-secret".into(),

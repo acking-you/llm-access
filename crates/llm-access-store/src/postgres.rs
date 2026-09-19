@@ -1055,6 +1055,7 @@ mod tests {
     mod key_fast_mode_tests;
     mod rpm_exemption_tests;
     mod session_capacity_tests;
+    mod turn_state_tests;
     use std::{collections::HashSet, sync::OnceLock};
 
     use anyhow::Context;

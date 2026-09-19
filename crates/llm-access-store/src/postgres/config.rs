@@ -4,7 +4,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use llm_access_core::store::{self as core_store, AdminConfigStore, AdminRuntimeConfig};
 
-use super::{PostgresControlRepository, decode::decode_runtime_config_row};
+use super::{decode::decode_runtime_config_row, PostgresControlRepository};
 use crate::records::RuntimeConfigRecord;
 
 impl PostgresControlRepository {
@@ -98,7 +98,8 @@ impl PostgresControlRepository {
                     moderation_fallback_api_key,
                     moderation_fallback_model,
                     global_request_rpm_limit,
-                    moderation_fallback_additional_targets_json
+                    moderation_fallback_additional_targets_json,
+                    codex_turn_state_json, proxy_groups_json
                  FROM llm_runtime_config
                  WHERE id = 'default'",
                 &[],
@@ -174,6 +175,8 @@ impl PostgresControlRepository {
         let fallback_targets_json =
             serde_json::to_string(&record.moderation_fallback_additional_targets)
                 .context("encode moderation fallback targets")?;
+        let turn_state_json = serde_json::to_string(&record.codex_turn_state)?;
+        let proxy_groups_json = serde_json::to_string(&record.proxy_groups)?;
         self.client
             .execute(
                 "INSERT INTO llm_runtime_config (
@@ -238,7 +241,8 @@ impl PostgresControlRepository {
                     moderation_fallback_api_key,
                     moderation_fallback_model,
                     global_request_rpm_limit,
-                    moderation_fallback_additional_targets_json
+                    moderation_fallback_additional_targets_json,
+                    codex_turn_state_json, proxy_groups_json
                 ) VALUES (
                     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
                     $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
@@ -247,7 +251,7 @@ impl PostgresControlRepository {
                     $43, $44, $45, $46, $47, $48, $49, $50::jsonb, $51, $52,
                     $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63,
                     $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76,
-                    $77, $78, $79, $80, $81
+                    $77, $78, $79, $80, $81, $82, $83
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     auth_cache_ttl_seconds = EXCLUDED.auth_cache_ttl_seconds,
@@ -385,7 +389,9 @@ impl PostgresControlRepository {
                         EXCLUDED.moderation_fallback_model,
                     global_request_rpm_limit = EXCLUDED.global_request_rpm_limit,
                     moderation_fallback_additional_targets_json = \
-                 EXCLUDED.moderation_fallback_additional_targets_json",
+                 EXCLUDED.moderation_fallback_additional_targets_json,
+                    codex_turn_state_json = EXCLUDED.codex_turn_state_json,
+                    proxy_groups_json = EXCLUDED.proxy_groups_json",
                 &[
                     &record.id,
                     &record.auth_cache_ttl_seconds,
@@ -468,6 +474,8 @@ impl PostgresControlRepository {
                     &record.moderation_fallback_model,
                     &record.global_request_rpm_limit,
                     &fallback_targets_json,
+                    &turn_state_json,
+                    &proxy_groups_json,
                 ],
             )
             .await

@@ -87,7 +87,10 @@ pub(crate) async fn patch_llm_gateway_proxy_config(
         .patch_admin_proxy_config(&proxy_id, patch)
         .await
     {
-        Ok(Some(proxy)) => Json(proxy).into_response(),
+        Ok(Some(proxy)) => {
+            state.provider_state.turn_state().invalidate_proxies();
+            Json(proxy).into_response()
+        },
         Ok(None) => not_found("LLM gateway proxy config not found").into_response(),
         Err(_) => internal_error("Failed to update llm gateway proxy config").into_response(),
     }
@@ -106,6 +109,21 @@ pub(crate) async fn delete_llm_gateway_proxy_config(
         .can_edit_slot_metadata
     {
         return bad_request("proxy slots can only be deleted on the core node").into_response();
+    }
+    let config = match state.admin_config_store.get_admin_runtime_config().await {
+        Ok(config) => config,
+        Err(_) => {
+            return internal_error("Failed to inspect collection proxy references").into_response()
+        },
+    };
+    if config
+        .proxy_groups
+        .iter()
+        .any(|group| group.proxy_config_ids.contains(&proxy_id))
+        || config.codex_turn_state.egress_proxy_config_id.as_ref() == Some(&proxy_id)
+    {
+        return conflict("proxy slot is referenced by a proxy group or turn-state egress")
+            .into_response();
     }
     let bindings = match state.admin_proxy_store.list_admin_proxy_bindings().await {
         Ok(bindings) => bindings,
@@ -128,11 +146,14 @@ pub(crate) async fn delete_llm_gateway_proxy_config(
         .delete_admin_proxy_config(&proxy_id)
         .await
     {
-        Ok(Some(proxy)) => Json(DeleteResponse {
-            deleted: true,
-            id: proxy.id,
-        })
-        .into_response(),
+        Ok(Some(proxy)) => {
+            state.provider_state.turn_state().invalidate_proxies();
+            Json(DeleteResponse {
+                deleted: true,
+                id: proxy.id,
+            })
+            .into_response()
+        },
         Ok(None) => not_found("LLM gateway proxy config not found").into_response(),
         Err(_) => internal_error("Failed to delete llm gateway proxy config").into_response(),
     }
@@ -151,7 +172,10 @@ pub(crate) async fn reset_llm_gateway_proxy_config_override(
         .reset_admin_proxy_config_override(&proxy_id)
         .await
     {
-        Ok(Some(proxy)) => Json(proxy).into_response(),
+        Ok(Some(proxy)) => {
+            state.provider_state.turn_state().invalidate_proxies();
+            Json(proxy).into_response()
+        },
         Ok(None) => not_found("LLM gateway proxy config not found").into_response(),
         Err(_) => {
             internal_error("Failed to reset llm gateway proxy config override").into_response()

@@ -352,8 +352,14 @@ pub async fn record_codex_usage(
             captured_body_json(&meta.full_request_json).or_else(|| client_request_body_json.clone())
         })
         .flatten();
+    let feedback_diagnostics = meta
+        .codex_turn_state_feedback
+        .as_ref()
+        .map(|feedback| feedback.routing_diagnostics(status, meta));
     let routing_diagnostics_json = codex_usage_routing_diagnostics(
-        meta.routing_diagnostics_json.as_deref(),
+        feedback_diagnostics
+            .as_deref()
+            .or(meta.routing_diagnostics_json.as_deref()),
         &usage,
         configured_pre_subtraction_tokens(meta.routing_diagnostics_json.as_deref()),
     );

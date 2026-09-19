@@ -221,6 +221,7 @@ fn empty_key_patch_request() -> PatchLlmGatewayKeyRequest {
         codex_fast_enabled: None,
         codex_fast_mode: None,
         codex_responses_lite_enabled: None,
+        codex_turn_state_enabled: None,
         codex_full_request_logging_enabled: None,
         codex_account_rpm_exempt: None,
         codex_strict_session_rejection_enabled: None,
@@ -281,6 +282,7 @@ fn sample_kiro_key(policy_override_json: Option<String>) -> core_store::AdminKey
         codex_fast_enabled: true,
         codex_fast_mode: llm_access_core::store::CodexFastMode::Passthrough,
         codex_responses_lite_enabled: true,
+        codex_turn_state_enabled: true,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         codex_strict_session_rejection_enabled: false,
@@ -1899,6 +1901,7 @@ fn normalize_kiro_key_patch_preserves_shared_moderation_toggle() {
         reasoning_effort: None,
         codex_fast_enabled: Some(true),
         codex_responses_lite_enabled: Some(false),
+        codex_turn_state_enabled: Some(false),
         codex_full_request_logging_enabled: Some(true),
         codex_account_rpm_exempt: Some(true),
         ..empty_key_patch_request()
@@ -1917,6 +1920,7 @@ fn normalize_kiro_key_patch_preserves_shared_moderation_toggle() {
 fn normalize_codex_key_patch_preserves_disabled_responses_lite() {
     let patch = normalize_key_patch(PatchLlmGatewayKeyRequest {
         codex_responses_lite_enabled: Some(false),
+        codex_turn_state_enabled: Some(false),
         ..empty_key_patch_request()
     })
     .expect("Codex key patch should normalize");

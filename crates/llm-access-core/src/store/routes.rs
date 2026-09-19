@@ -98,6 +98,8 @@ pub struct AuthenticatedKey {
     pub billable_tokens_used: i64,
     /// Whether this key may activate the Responses Lite wire contract.
     pub codex_responses_lite_enabled: bool,
+    /// Whether this key uses collected account-bound turn-state tickets.
+    pub codex_turn_state_enabled: bool,
     /// Whether every Codex request should retain full request payloads.
     pub codex_full_request_logging_enabled: bool,
     /// Skip account RPM admission and accounting for this Codex key.

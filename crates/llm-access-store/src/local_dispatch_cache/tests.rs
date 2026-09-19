@@ -103,6 +103,7 @@ fn kiro_key(id: &str, hash: &str, names: Vec<&str>) -> KeyDispatchEntry {
         quota_billable_limit: 1_000_000,
         billable_tokens_used: 0,
         codex_responses_lite_enabled: true,
+        codex_turn_state_enabled: true,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,

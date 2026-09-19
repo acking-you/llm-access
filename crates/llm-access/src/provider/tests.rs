@@ -51,6 +51,7 @@ const SAMPLE_PNG_BASE64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
 
 mod codex_alignment;
+mod codex_turn_state;
 mod key_fallback;
 mod review_rate_limit;
 
@@ -505,6 +506,7 @@ impl ControlStore for TestStore {
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
             codex_responses_lite_enabled: true,
+            codex_turn_state_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
@@ -647,6 +649,7 @@ impl AdminKeyStore for StaticReviewAdminKeyStore {
 async fn test_review_admin_key() -> AdminKey {
     llm_access_core::store::EmptyAdminKeyStore
         .create_admin_key(NewAdminKey {
+            codex_turn_state_enabled: true,
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
@@ -1229,6 +1232,7 @@ impl ControlStore for RecordingControlStore {
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
             codex_responses_lite_enabled: true,
+            codex_turn_state_enabled: true,
             codex_full_request_logging_enabled: secret == "codex-logging-secret",
             codex_account_rpm_exempt: self.codex_account_rpm_exempt.load(Ordering::SeqCst),
             kiro_thinking_guard_enabled: self.kiro_thinking_guard_enabled.load(Ordering::SeqCst),
@@ -1498,6 +1502,7 @@ fn usage_meta_for_retry_test() -> super::ProviderUsageMetadata {
         activity_key_id: None,
         structured_review_context: None,
         session_lease: None,
+        codex_turn_state_feedback: None,
     }
 }
 
@@ -2606,6 +2611,7 @@ async fn forced_proxy_route_store_overrides_candidates_and_hydrated_routes() {
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
         codex_responses_lite_enabled: true,
+        codex_turn_state_enabled: true,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
@@ -19741,6 +19747,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
         codex_responses_lite_enabled: true,
+        codex_turn_state_enabled: true,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
@@ -19792,6 +19799,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         activity_key_id: None,
         structured_review_context: None,
         session_lease: None,
+        codex_turn_state_feedback: None,
     };
 
     let route = static_kiro_route();
@@ -19843,6 +19851,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
         codex_responses_lite_enabled: true,
+        codex_turn_state_enabled: true,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
@@ -19894,6 +19903,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         activity_key_id: None,
         structured_review_context: None,
         session_lease: None,
+        codex_turn_state_feedback: None,
     };
 
     let route = static_kiro_route();
@@ -19953,6 +19963,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
         codex_responses_lite_enabled: true,
+        codex_turn_state_enabled: true,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
@@ -20005,6 +20016,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         activity_key_id: None,
         structured_review_context: None,
         session_lease: None,
+        codex_turn_state_feedback: None,
     };
 
     super::record_kiro_usage(super::KiroUsageRecord {
@@ -20079,6 +20091,7 @@ fn provider_usage_metadata_tracks_stream_outcome_fields() {
         activity_key_id: None,
         structured_review_context: None,
         session_lease: None,
+        codex_turn_state_feedback: None,
     };
 
     meta.observe_stream_write(12, Some("message_start"));

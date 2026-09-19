@@ -1316,6 +1316,7 @@ mod tests {
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
             codex_responses_lite_enabled: true,
+            codex_turn_state_enabled: true,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,

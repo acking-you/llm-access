@@ -319,15 +319,19 @@ pub fn router_with_simulator(
     runtime: runtime::LlmAccessRuntime,
 ) -> (Router, Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>) {
     let limiter = global_request_limiter::GlobalRequestLimiter::local(runtime.admin_config_store());
-    let (app, simulator, _) = router_with_global_limiter(runtime, limiter);
+    let (app, simulator, _, _) = router_with_global_limiter(runtime, limiter);
     (app, simulator)
 }
 
 fn router_with_global_limiter(
     runtime: runtime::LlmAccessRuntime,
     limiter: Arc<global_request_limiter::GlobalRequestLimiter>,
-) -> (Router, Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>, provider::CodexSessionPersistence)
-{
+) -> (
+    Router,
+    Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>,
+    provider::CodexSessionPersistence,
+    Arc<dyn refresh_scheduler::RefreshTaskProvider>,
+) {
     let oauth_router = runtime
         .oauth_repository
         .clone()
@@ -367,6 +371,8 @@ fn router_with_global_limiter(
     );
     let kiro_cache_simulator = provider_state.kiro_cache_simulator();
     let session_persistence = provider_state.session_persistence();
+    let turn_state_collector =
+        provider::codex_turn_state::refresh_provider(&provider_state, runtime.admin_proxy_store());
     let state = HttpState {
         provider_state,
         codex_image_gateway,
@@ -405,6 +411,7 @@ fn router_with_global_limiter(
         .route("/readyz", get(readyz))
         .route("/admin/llm-gateway/dispatch-cache", get(admin::get_admin_dispatch_cache))
         .route("/version", get(version))
+        .route("/admin/llm-gateway/turn-state", get(admin::get_codex_turn_state))
         .route(
             "/admin/llm-gateway/config",
             get(admin::get_llm_gateway_config).post(admin::post_llm_gateway_config),
@@ -856,7 +863,7 @@ fn router_with_global_limiter(
         .merge(oauth_router)
         .layer(middleware::from_fn(request_context::request_context_middleware))
         .layer(cors_layer());
-    (app, kiro_cache_simulator, session_persistence)
+    (app, kiro_cache_simulator, session_persistence, turn_state_collector)
 }
 
 /// Build the HTTP router, discarding the cache simulator handle. Retained for
@@ -929,14 +936,29 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         Some(cluster) => Some(cluster.runtime_role().await),
         None => None,
     };
-    if background_status_refresh_enabled_with_role(
+    let background_enabled = background_status_refresh_enabled_with_role(
         config.storage.node_identity.as_ref(),
         cluster_role,
-    ) {
+    );
+    let shutdown_runtime = service_runtime.clone();
+    let admin_config_store = service_runtime.admin_config_store();
+    let listener = tokio::net::TcpListener::bind(config.bind_addr)
+        .await
+        .with_context(|| format!("failed to bind {}", config.bind_addr))?;
+    spawn_allocator_collector();
+    let global_limiter = global_request_limiter::GlobalRequestLimiter::connect(
+        config::resolve_request_cache_config(&config.storage)?,
+        admin_config_store.clone(),
+    )
+    .await?;
+    let (app, kiro_cache_simulator, session_persistence, turn_state_collector) =
+        router_with_global_limiter(service_runtime.clone(), global_limiter);
+    if background_enabled {
         refresh_scheduler::spawn_refresh_scheduler(
             vec![
                 codex_status::refresh_provider(&service_runtime),
                 kiro_status::refresh_provider(&service_runtime),
+                turn_state_collector,
             ],
             refresh_scheduler::RefreshSchedulerConfig::from_env(),
         );
@@ -950,19 +972,7 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
              LLM_ACCESS_BACKGROUND_STATUS_REFRESH_ENABLED"
         );
     }
-    let shutdown_runtime = service_runtime.clone();
-    let admin_config_store = service_runtime.admin_config_store();
-    let listener = tokio::net::TcpListener::bind(config.bind_addr)
-        .await
-        .with_context(|| format!("failed to bind {}", config.bind_addr))?;
-    spawn_allocator_collector();
-    let global_limiter = global_request_limiter::GlobalRequestLimiter::connect(
-        config::resolve_request_cache_config(&config.storage)?,
-        admin_config_store.clone(),
-    )
-    .await?;
-    let (app, kiro_cache_simulator, session_persistence) =
-        router_with_global_limiter(service_runtime, global_limiter);
+
     session_persistence.start();
     let snapshot_handle =
         setup_kiro_cache_snapshot(&config.storage, admin_config_store, kiro_cache_simulator).await;
@@ -1258,7 +1268,7 @@ mod tests {
         for _ in 0..240 {
             limiter.admit().await.expect("fill admission budget");
         }
-        let (app, _, _) = super::router_with_global_limiter(runtime, limiter);
+        let (app, _, _, _) = super::router_with_global_limiter(runtime, limiter);
         for path in
             ["/v1/responses", "/v1/chat/completions", "/v1/messages", "/v1/images/generations"]
         {
@@ -1870,6 +1880,30 @@ mod tests {
         assert!(!config.logs_dir.exists());
 
         std::fs::remove_dir_all(&root).expect("cleanup state root");
+    }
+
+    #[tokio::test]
+    async fn router_serves_account_turn_state_defaults_without_ticket_secrets() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/llm-gateway/turn-state")
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(value["config"]["collection_enabled"], true);
+        assert_eq!(value["config"]["refresh_mode"], "standby");
+        assert_eq!(value["sessions"], serde_json::json!([]));
+        assert!(value.get("tokens").is_none());
     }
 
     #[tokio::test]
