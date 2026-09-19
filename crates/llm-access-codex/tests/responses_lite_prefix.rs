@@ -7,7 +7,7 @@ use llm_access_codex::{
     error::CodexGatewayResult,
     request::{
         prepare_gateway_request_from_bytes_with_policy,
-        prepare_responses_websocket_request_for_endpoint, CodexRequestPolicy,
+        prepare_responses_websocket_request_for_role, CodexGuardianRole, CodexRequestPolicy,
     },
 };
 use serde_json::{json, Value};
@@ -132,7 +132,11 @@ fn guardian_and_reserve_keep_caller_instructions_when_reordering() {
 
 #[test]
 fn websocket_uses_the_same_prefix_order_as_http() {
-    for endpoint in ["/v1/responses", "/v1/guardian", "/v1/guardian-classifier"] {
+    for (endpoint, role) in [
+        ("/v1/responses", None),
+        ("/v1/guardian", Some(CodexGuardianRole::Reviewer)),
+        ("/v1/guardian-classifier", Some(CodexGuardianRole::Classifier)),
+    ] {
         for enabled in [false, true] {
             let body = request(true);
             let (expected_lite, expected) = http(&body, endpoint, enabled).expect("HTTP request");
@@ -140,16 +144,13 @@ fn websocket_uses_the_same_prefix_order_as_http() {
             // WebSocket validates native roles before HTTP's system-role aliasing.
             frame["input"][0]["role"] = json!("developer");
             frame["type"] = json!("response.create");
-            let lite = prepare_responses_websocket_request_for_endpoint(
-                &mut frame,
-                policy(enabled),
-                endpoint,
-            )
-            .expect("WebSocket request");
+            let lite =
+                prepare_responses_websocket_request_for_role(&mut frame, policy(enabled), role)
+                    .expect("WebSocket request");
             assert_eq!(lite, expected_lite);
             assert_eq!(frame["input"], expected["input"]);
             let normalized = frame.clone();
-            prepare_responses_websocket_request_for_endpoint(&mut frame, policy(enabled), endpoint)
+            prepare_responses_websocket_request_for_role(&mut frame, policy(enabled), role)
                 .expect("idempotent WebSocket normalization");
             assert_eq!(frame, normalized);
         }

@@ -19,8 +19,9 @@ use llm_access_codex::{
         align_responses_lite_prefix_ids, apply_cpa_execution_request_identity,
         extract_last_message_content, force_account_installation_id,
         is_codex_usage_pre_subtraction_candidate, is_responses_inference_path,
-        prepare_responses_websocket_request_for_endpoint, resolve_codex_request_identity,
-        validate_codex_identity_headers, CodexRequestPolicy,
+        prepare_responses_websocket_request_for_role, resolve_codex_request_identity,
+        validate_codex_identity_headers, CodexGuardianRole, CodexRequestPolicy,
+        CODEX_GUARDIAN_HEADER,
     },
     response::{extract_usage_from_bytes, subtract_openai_usage_in_value},
     types::{CodexResolvedSessionSource, GatewayResponseAdapter, PreparedGatewayRequest},
@@ -144,9 +145,19 @@ pub async fn codex_websocket_entry(
         };
     let key = authenticated.key;
     let secret = authenticated.secret;
-    let Some(upstream_path) = normalized_websocket_path(uri.path()) else {
+    let Some(client_path) = normalized_websocket_path(uri.path()) else {
         return (StatusCode::NOT_FOUND, "unsupported codex websocket endpoint").into_response();
     };
+    // Current Codex identifies Guardian roles with `x-codex-guardian` and sends
+    // both to `/responses`. Legacy per-role paths still select a role.
+    let guardian_role = match resolve_websocket_guardian_role(&client_path, &headers) {
+        Ok(role) => role,
+        Err(response) => return response,
+    };
+    // Keep the client-facing path for usage attribution; Guardian dials
+    // `/v1/responses` upstream.
+    let upstream_path =
+        if guardian_role.is_some() { "/v1/responses".to_string() } else { client_path.clone() };
     if is_responses_inference_path(&upstream_path) {
         if let Err(error) = validate_codex_identity_headers(&headers) {
             return (error.status, error.message).into_response();
@@ -382,6 +393,35 @@ pub async fn codex_websocket_entry(
     response
 }
 
+/// Resolve the Guardian role for one WebSocket handshake.
+///
+/// `x-codex-guardian` is authoritative; a legacy per-role path still selects a
+/// role for older clients but must not contradict the header.
+fn resolve_websocket_guardian_role(
+    client_path: &str,
+    headers: &HeaderMap,
+) -> Result<Option<CodexGuardianRole>, Response> {
+    let legacy_role = CodexGuardianRole::from_legacy_path(client_path);
+    let Some(raw) = headers.get(CODEX_GUARDIAN_HEADER) else {
+        return Ok(legacy_role);
+    };
+    let reject =
+        |message: &str| Err((StatusCode::BAD_REQUEST, message.to_string()).into_response());
+    let Ok(raw) = raw.to_str() else {
+        return reject("x-codex-guardian must be valid ASCII text");
+    };
+    let Some(header_role) = CodexGuardianRole::from_wire_value(raw) else {
+        return reject("x-codex-guardian must be `reviewer` or `classifier`");
+    };
+    if !is_responses_inference_path(client_path) {
+        return reject("x-codex-guardian is only supported on the Responses WebSocket endpoint");
+    }
+    if legacy_role.is_some_and(|legacy| legacy != header_role) {
+        return reject("x-codex-guardian conflicts with the requested Guardian endpoint");
+    }
+    Ok(Some(header_role))
+}
+
 fn normalized_websocket_path(path: &str) -> Option<String> {
     let path = path
         .strip_prefix("/api/llm-gateway")
@@ -535,19 +575,13 @@ async fn connect_upstream_with_auth_recovery(
     prepared: Option<&PreparedGatewayRequest>,
     mut auth: CodexAuthSnapshot,
 ) -> Result<(ConnectedUpstream, CodexAuthSnapshot), UpstreamConnectFailure> {
-    let guardian = url::Url::parse(url).ok().is_some_and(|url| {
-        matches!(url.path().rsplit('/').next(), Some("guardian" | "guardian-classifier"))
-    });
-    let mut upstream_headers = codex_websocket_upstream_headers(
+    let upstream_headers = codex_websocket_upstream_headers(
         request_headers,
         &auth,
         client_version,
         responses_protocol,
         prepared,
     );
-    if guardian {
-        upstream_headers.remove("x-codex-routing-hint");
-    }
     let first_failure =
         match connect_upstream_with_transport_retry(url, upstream_headers, route.proxy.as_ref())
             .await
@@ -567,16 +601,13 @@ async fn connect_upstream_with_auth_recovery(
         installation_id: route.installation_id.clone(),
         is_fedramp_account: refreshed.is_fedramp_account,
     };
-    let mut upstream_headers = codex_websocket_upstream_headers(
+    let upstream_headers = codex_websocket_upstream_headers(
         request_headers,
         &auth,
         client_version,
         responses_protocol,
         prepared,
     );
-    if guardian {
-        upstream_headers.remove("x-codex-routing-hint");
-    }
     let result =
         connect_upstream_with_transport_retry(url, upstream_headers, route.proxy.as_ref()).await;
     if let Err(failure) = &result {
@@ -736,6 +767,10 @@ async fn relay_websocket(
     mut _account_permit: Option<LimitPermit>,
 ) {
     let endpoint = normalized_websocket_path(usage_uri.path()).expect("validated WebSocket route");
+    // Resolved once from the same handshake that the upgrade validated.
+    let guardian_role = resolve_websocket_guardian_role(&endpoint, &usage_headers)
+        .ok()
+        .flatten();
     let mut response_in_flight = false;
     let mut pending_usage = None::<PendingWebsocketUsage>;
     let mut websocket_session_id = None::<String>;
@@ -795,6 +830,7 @@ async fn relay_websocket(
                     let (value, use_responses_lite) = match validate_client_frame(
                         &text,
                         &endpoint,
+                        guardian_role,
                         &client_version,
                         key.codex_responses_lite_enabled,
                     ) {
@@ -859,6 +895,7 @@ async fn relay_websocket(
                         &usage_headers,
                         use_responses_lite,
                         &endpoint,
+                        guardian_role,
                     ) {
                         Ok(prepared) => prepared,
                         Err(message) => {
@@ -1492,6 +1529,7 @@ async fn relay_websocket(
                         let (value, use_responses_lite) = match validate_client_frame(
                             &text,
                             &endpoint,
+                            guardian_role,
                             &client_version,
                             key.codex_responses_lite_enabled,
                         ) {
@@ -1551,6 +1589,7 @@ async fn relay_websocket(
                                 &usage_headers,
                                 use_responses_lite,
                                 &endpoint,
+                                guardian_role,
                             ) {
                                 Ok(prepared) => prepared,
                                 Err(message) => {
@@ -1909,6 +1948,7 @@ fn websocket_prepared_request(
     headers: &HeaderMap,
     use_responses_lite: bool,
     endpoint: &str,
+    guardian_role: Option<CodexGuardianRole>,
 ) -> Result<PreparedGatewayRequest, String> {
     let canonical_body = Bytes::from(value.to_string());
     let identity =
@@ -1916,7 +1956,11 @@ fn websocket_prepared_request(
     let resolved_session = identity.session;
     Ok(PreparedGatewayRequest {
         original_path: endpoint.to_string(),
-        upstream_path: endpoint.to_string(),
+        upstream_path: if guardian_role.is_some() {
+            "/v1/responses".to_string()
+        } else {
+            endpoint.to_string()
+        },
         method: Method::GET,
         client_request_body: Some(client_request_body),
         request_body: canonical_body.clone(),
@@ -1946,6 +1990,7 @@ fn websocket_prepared_request(
         tool_name_restore_map: BTreeMap::new(),
         billable_multiplier: 1,
         last_message_content: extract_last_message_content(&canonical_body).ok().flatten(),
+        guardian_role,
     })
 }
 
@@ -2243,6 +2288,7 @@ fn adjust_websocket_usage_text(text: &str, terminal: bool, amount: u64) -> Optio
 fn validate_client_frame(
     text: &str,
     endpoint: &str,
+    guardian_role: Option<CodexGuardianRole>,
     client_version: &str,
     responses_lite_enabled: bool,
 ) -> Result<(Value, bool), String> {
@@ -2252,14 +2298,14 @@ fn validate_client_frame(
     let mut value = serde_json::from_str::<Value>(text)
         .map_err(|err| format!("Codex websocket frame is not valid JSON: {err}"))?;
     let use_responses_lite = if is_responses_inference_path(endpoint) {
-        prepare_responses_websocket_request_for_endpoint(
+        prepare_responses_websocket_request_for_role(
             &mut value,
             CodexRequestPolicy {
                 reasoning_effort: None,
                 client_version,
                 responses_lite_enabled,
             },
-            endpoint,
+            guardian_role,
         )
         .map_err(|err| err.message)?
     } else if value
@@ -2487,6 +2533,7 @@ mod tests {
             &root_headers,
             false,
             "/v1/responses",
+            None,
         )
         .expect("parent frame");
         let id = affinity
@@ -2499,17 +2546,22 @@ mod tests {
         child["instructions"] = json!("Guardian instructions");
         child["client_metadata"] = json!({"x-codex-turn-metadata":json!({"session_id":"root-session", "thread_id":"child", "parent_thread_id":"parent-thread"}).to_string()});
         let endpoint = "/v1/guardian-classifier";
-        let (wire, lite) = validate_client_frame(&child.to_string(), endpoint, "0.153.4", true)
-            .expect("Guardian frame");
+        let role = Some(CodexGuardianRole::Classifier);
+        let (wire, lite) =
+            validate_client_frame(&child.to_string(), endpoint, role, "0.153.4", true)
+                .expect("Guardian frame");
         let prepared = websocket_prepared_request(
             &wire,
             Bytes::from(child.to_string()),
             &root_headers,
             lite,
             endpoint,
+            role,
         )
         .expect("child frame");
-        assert_eq!(prepared.upstream_path, endpoint);
+        // Guardian dials `/responses` upstream while usage keeps the client path.
+        assert_eq!(prepared.upstream_path, "/v1/responses");
+        assert_eq!(prepared.original_path, endpoint);
         let child_id = affinity
             .request_id("key-a", &prepared, &config)
             .expect("child affinity");
@@ -2735,15 +2787,21 @@ mod tests {
         let error = validate_client_frame(
             r#"{"type":"response.create","model":"gpt-5.5","input":[],"unknown":true}"#,
             "/v1/responses",
+            None,
             "0.146.0",
             true,
         )
         .expect_err("unknown websocket fields must be rejected");
         assert!(error.contains("unsupported top-level"));
 
-        let error =
-            validate_client_frame(r#"{"event":"session.update"}"#, "/v1/realtime", "0.146.0", true)
-                .expect_err("realtime events require type");
+        let error = validate_client_frame(
+            r#"{"event":"session.update"}"#,
+            "/v1/realtime",
+            None,
+            "0.146.0",
+            true,
+        )
+        .expect_err("realtime events require type");
         assert!(error.contains("requires a non-empty string `type`"));
     }
 
@@ -2768,7 +2826,7 @@ mod tests {
             .to_string();
 
             let (enabled, use_responses_lite) =
-                validate_client_frame(&frame, "/v1/responses", "0.146.0", true)
+                validate_client_frame(&frame, "/v1/responses", None, "0.146.0", true)
                     .expect("enabled websocket Lite request");
             let expected_instructions =
                 llm_access_codex::models::codex_model_transport_profile(model)
@@ -2789,7 +2847,7 @@ mod tests {
             assert_eq!(enabled["access_programs"], json!({"cyber": "standard"}));
 
             let (disabled, use_responses_lite) =
-                validate_client_frame(&frame, "/v1/responses", "0.146.0", false)
+                validate_client_frame(&frame, "/v1/responses", None, "0.146.0", false)
                     .expect("disabled websocket Lite request");
             assert!(!use_responses_lite, "model={model}");
             assert!(disabled.get("instructions").is_some());
@@ -2820,13 +2878,13 @@ mod tests {
         };
 
         let (_, first_standard) =
-            validate_client_frame(&frame("gpt-5.5"), "/v1/responses", "0.146.0", true)
+            validate_client_frame(&frame("gpt-5.5"), "/v1/responses", None, "0.146.0", true)
                 .expect("first standard request");
         let (_, lite) =
-            validate_client_frame(&frame("gpt-5.6-sol"), "/v1/responses", "0.146.0", true)
+            validate_client_frame(&frame("gpt-5.6-sol"), "/v1/responses", None, "0.146.0", true)
                 .expect("Lite request");
         let (_, second_standard) =
-            validate_client_frame(&frame("gpt-5.5"), "/v1/responses", "0.146.0", true)
+            validate_client_frame(&frame("gpt-5.5"), "/v1/responses", None, "0.146.0", true)
                 .expect("second standard request");
 
         assert!(!first_standard);
@@ -2854,6 +2912,7 @@ mod tests {
                 &headers,
                 false,
                 "/v1/responses",
+                None,
             )
             .expect("valid request identity")
         };
@@ -2914,6 +2973,7 @@ mod tests {
             &headers,
             false,
             "/v1/responses",
+            None,
         )
         .expect("valid request identity");
         apply_cpa_execution_request_identity(
@@ -2943,6 +3003,7 @@ mod tests {
             &headers,
             false,
             "/v1/responses",
+            None,
         )
         .expect("valid request identity");
         pin_websocket_session(&mut second_prepared, &session_id)

@@ -31,6 +31,7 @@ use axum::{
     http::{header, HeaderMap, Method, Request, StatusCode},
     response::Response,
 };
+use llm_access_codex::request::{CodexGuardianRole, CODEX_GUARDIAN_HEADER};
 use llm_access_core::{
     provider::{ProtocolFamily, ProviderType},
     store::{
@@ -397,6 +398,10 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
                 .header("thread-id", &reviewer_thread_id)
                 .header("x-codex-parent-thread-id", review.source_identity.parent_thread_id)
                 .header("x-openai-subagent", "guardian")
+                // Our safety/content review is Guardian's asynchronous scoring
+                // role, not the synchronous approval reviewer: it classifies
+                // request content rather than approving a proposed action.
+                .header(CODEX_GUARDIAN_HEADER, CodexGuardianRole::Classifier.wire_value())
                 .header("x-codex-turn-metadata", &turn_metadata)
                 .body(Body::from(request_body.clone()))
                 .map_err(|err| ReviewFailure {

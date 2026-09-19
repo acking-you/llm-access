@@ -6,16 +6,16 @@ use super::*;
 
 #[test]
 fn lite_websocket_continuations_do_not_reintroduce_prefix_items() {
-    for endpoint in ["/v1/responses", "/v1/guardian-classifier"] {
+    for role in [None, Some(CodexGuardianRole::Classifier)] {
         for input in [
             json!([]),
             json!([{"type":"function_call_output", "call_id":"call-keep", "output":"done"}]),
         ] {
             let mut frame = json!({"type":"response.create", "model":"gpt-6-astra", "previous_response_id":"resp-kept", "input":input});
-            assert!(prepare_responses_websocket_request_for_endpoint(
+            assert!(prepare_responses_websocket_request_for_role(
                 &mut frame,
                 CodexRequestPolicy::new("0.153.4"),
-                endpoint,
+                role,
             )
             .expect("valid Lite continuation"));
             assert_eq!(frame["input"], input);
@@ -76,7 +76,10 @@ fn replay_item_ids_follow_codex_rules_on_http_compact_and_websocket() {
 
 #[test]
 fn guardian_http_and_websocket_preserve_review_contract() {
-    for endpoint in ["/v1/guardian", "/v1/guardian-classifier"] {
+    for (endpoint, role) in [
+        ("/v1/guardian", CodexGuardianRole::Reviewer),
+        ("/v1/guardian-classifier", CodexGuardianRole::Classifier),
+    ] {
         for lite in [false, true] {
             for prefix in [false, true] {
                 let mut input = vec![json!({"role":"user", "content":"classify this action"})];
@@ -103,22 +106,40 @@ fn guardian_http_and_websocket_preserve_review_contract() {
                     policy,
                 )
                 .expect("Guardian HTTP request");
-                assert_eq!(prepared.upstream_path, format!("{endpoint}?trace=1"));
+                // Both roles share the `/responses` upstream route while the
+                // client-facing path stays intact for usage attribution.
+                assert_eq!(prepared.upstream_path, "/v1/responses?trace=1");
+                assert_eq!(prepared.original_path, format!("{endpoint}?trace=1"));
+                assert_eq!(prepared.guardian_role, Some(role));
                 assert_eq!(prepared.use_responses_lite, lite);
-                assert_eq!(prepared.billable_multiplier, 1);
+                // Reviewer loses the requested tier and bills at 1x; classifier
+                // keeps `priority` and therefore keeps the fast multiplier.
+                assert_eq!(prepared.billable_multiplier, match role {
+                    CodexGuardianRole::Reviewer => 1,
+                    CodexGuardianRole::Classifier => 2,
+                });
                 let http: Value =
                     serde_json::from_slice(&prepared.request_body).expect("valid protocol fixture");
                 let mut ws = body;
                 ws["type"] = json!("response.create");
                 assert_eq!(
-                    prepare_responses_websocket_request_for_endpoint(&mut ws, policy, endpoint)
+                    prepare_responses_websocket_request_for_role(&mut ws, policy, Some(role))
                         .expect("valid protocol fixture"),
                     lite
                 );
                 for wire in [&http, &ws] {
                     assert!(wire.to_string().contains("Guardian review policy"));
                     assert_eq!(wire["tool_choice"], "none");
-                    assert!(wire.get("service_tier").is_none());
+                    // Codex sends reviewer traffic without a service tier and
+                    // leaves classifier traffic on the requested tier.
+                    match role {
+                        CodexGuardianRole::Reviewer => {
+                            assert!(wire.get("service_tier").is_none())
+                        },
+                        CodexGuardianRole::Classifier => {
+                            assert_eq!(wire["service_tier"], "priority")
+                        },
+                    }
                     assert_eq!(wire["client_metadata"]["parent_response_id"], "resp-parent");
                 }
             }

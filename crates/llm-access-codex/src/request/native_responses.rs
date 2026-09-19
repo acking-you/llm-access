@@ -56,15 +56,19 @@ pub fn set_codex_default_instructions(root: &mut Map<String, Value>) {
 }
 
 /// Apply the pinned model's reasoning and Responses Lite transport contract.
+///
+/// `preserve_instructions` keeps a client-owned system prompt intact. Guardian
+/// requests set it because their policy prompt is the request's whole point;
+/// the caller decides this from the resolved Guardian role rather than the
+/// path, since current Codex sends Guardian traffic to `/responses`.
 pub fn apply_codex_model_transport_profile(
     path: &str,
     root: &mut Map<String, Value>,
     profile: Option<&CodexModelTransportProfile>,
     responses_lite_enabled: bool,
     synthesize_lite_prefix: bool,
+    preserve_instructions: bool,
 ) -> CodexGatewayResult<bool> {
-    let preserve_instructions = super::is_responses_inference_path(path) && path != "/v1/responses";
-    let path = if preserve_instructions { "/v1/responses" } else { path };
     let Some(profile) = profile else {
         if root.get("model").and_then(Value::as_str) == Some("gpt-reserve") {
             // The client resolves this account-specific model. Do not invent a

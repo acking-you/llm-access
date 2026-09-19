@@ -150,6 +150,7 @@ mod tests {
             tool_name_restore_map: Default::default(),
             billable_multiplier: 1,
             last_message_content: None,
+            guardian_role: None,
         }
     }
 

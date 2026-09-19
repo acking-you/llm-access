@@ -6,6 +6,8 @@ use bytes::Bytes;
 use http::Method;
 use serde_json::{Map, Number, Value};
 
+use crate::request::CodexGuardianRole;
+
 /// Source used to resolve the stable Codex session id for affinity and
 /// upstream session headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +146,9 @@ pub struct PreparedGatewayRequest {
     pub billable_multiplier: u64,
     /// Last text-like user content extracted from the original client body.
     pub last_message_content: Option<String>,
+    /// Guardian role for this request, resolved from the `x-codex-guardian`
+    /// header or a legacy per-role gateway path. `None` for ordinary traffic.
+    pub guardian_role: Option<CodexGuardianRole>,
 }
 
 impl PreparedGatewayRequest {

@@ -241,11 +241,38 @@ async fn guardian_http_routes_preserve_instructions_and_parent_response_on_the_w
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("upstream env lock");
-    let captured = Arc::new(CapturedCodexUpstream::default());
+    type GuardianCaptures = Arc<Mutex<Vec<(HeaderMap, serde_json::Value)>>>;
+    let guardian_captures = GuardianCaptures::default();
     let app = Router::new()
-        .route("/v1/guardian", post(fake_codex_responses))
-        .route("/v1/guardian-classifier", post(fake_codex_responses))
-        .with_state(captured.clone());
+        .route(
+            "/v1/responses",
+            post(
+                |State(captured): State<GuardianCaptures>,
+                 headers: HeaderMap,
+                 request: Request<Body>| async move {
+                    // Guardian now shares the `/responses` route, so its body
+                    // arrives zstd-compressed like ordinary Responses traffic.
+                    let body = super::read_codex_upstream_request_body(&headers, request).await;
+                    let frame = serde_json::from_slice::<serde_json::Value>(&body)
+                        .expect("guardian upstream json");
+                    captured
+                        .lock()
+                        .expect("guardian capture")
+                        .push((headers, frame));
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(
+                            "event: response.completed\ndata: \
+                             {\"type\":\"response.completed\",\"response\":{\"id\":\"\
+                             resp-guardian\",\"status\":\"completed\",\"output\":[],\"usage\":{\"\
+                             input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n",
+                        ))
+                        .expect("guardian upstream response")
+                },
+            ),
+        )
+        .with_state(guardian_captures.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener");
@@ -258,33 +285,50 @@ async fn guardian_http_routes_preserve_instructions_and_parent_response_on_the_w
     });
     let state = super::super::ProviderState::new(Arc::new(TestStore), static_codex_route_store());
     let mut statuses = Vec::new();
-    for path in
-        ["/v1/guardian", "/api/llm-gateway/guardian-classifier", "/api/codex-gateway/v1/guardian"]
-    {
+    // Legacy per-role paths plus the current contract: `/responses` with an
+    // explicit `x-codex-guardian` role.
+    let cases = [
+        ("/v1/guardian", None, "reviewer"),
+        ("/api/llm-gateway/guardian-classifier", None, "classifier"),
+        ("/api/codex-gateway/v1/guardian", None, "reviewer"),
+        ("/v1/responses", Some("reviewer"), "reviewer"),
+        ("/v1/responses", Some("classifier"), "classifier"),
+    ];
+    for (path, role_header, _) in cases {
         let body = json!({"model":"gpt-6-astra", "instructions":"Guardian policy", "input":"classify", "tool_choice":"none", "service_tier":"priority", "client_metadata":{"parent_response_id":"resp-parent"}});
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::AUTHORIZATION, "Bearer codex-secret")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(role) = role_header {
+            request = request.header("x-codex-guardian", role);
+        }
         let response = super::super::provider_entry(
             state.clone(),
-            Request::builder()
-                .method("POST")
-                .uri(path)
-                .header(header::AUTHORIZATION, "Bearer codex-secret")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body.to_string()))
-                .expect("request"),
+            request.body(Body::from(body.to_string())).expect("request"),
         )
         .await;
         statuses.push(response.status());
     }
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
     server.abort();
-    assert_eq!(statuses, vec![StatusCode::OK; 3]);
-    let requests = captured.requests.lock().expect("captured requests");
-    assert_eq!(requests.len(), 3);
-    for request in requests.iter() {
-        assert!(request.body.to_string().contains("Guardian policy"));
-        assert_eq!(request.body["tool_choice"], "none");
-        assert_eq!(request.body["client_metadata"]["parent_response_id"], "resp-parent");
-        assert!(request.body.get("service_tier").is_none());
+    assert_eq!(statuses, vec![StatusCode::OK; 5]);
+    let requests = guardian_captures.lock().expect("guardian capture");
+    assert_eq!(requests.len(), 5);
+    for ((headers, body), (_, _, expected_role)) in requests.iter().zip(cases) {
+        assert!(body.to_string().contains("Guardian policy"));
+        assert_eq!(body["tool_choice"], "none");
+        assert_eq!(body["client_metadata"]["parent_response_id"], "resp-parent");
+        assert_eq!(headers["x-codex-guardian"], expected_role);
+        // Codex strips the tier and routing hint for reviewer only.
+        if expected_role == "reviewer" {
+            assert!(body.get("service_tier").is_none());
+            assert!(!headers.contains_key("x-codex-routing-hint"));
+        } else {
+            assert_eq!(body["service_tier"], "priority");
+            assert_eq!(headers["x-codex-routing-hint"], "model=gpt-6-astra;tier=priority");
+        }
     }
 }
 
@@ -301,12 +345,13 @@ async fn assert_guardian_websocket_identity_and_rpm(exempt: bool, fail_first: bo
         .expect("upstream env lock");
     type CapturedFrames = Arc<Mutex<Vec<(HeaderMap, serde_json::Value)>>>;
     let captured = CapturedFrames::default();
-    let upstream = Router::new().route("/v1/guardian-classifier", get(
+    let upstream = Router::new().route("/v1/responses", get(
         move |State(captured): State<CapturedFrames>, headers: HeaderMap, ws: axum::extract::ws::WebSocketUpgrade| async move {
             if fail_first && headers[header::AUTHORIZATION] == "Bearer upstream-token-a" { return (StatusCode::SERVICE_UNAVAILABLE, "temporary overload").into_response(); }
             ws.on_upgrade(move |mut socket| async move {
                 while let Some(Ok(axum::extract::ws::Message::Text(text))) = socket.recv().await {
                     let frame: serde_json::Value = serde_json::from_str(&text).expect("frame");
+                    assert_eq!(headers["x-codex-guardian"], "classifier");
                     captured.lock().expect("capture").push((headers.clone(), frame.clone()));
                     let done = json!({"type":"response.completed", "response":{"id":"resp-child", "status":"completed", "output":frame["input"], "prompt_cache_key":frame["prompt_cache_key"], "client_metadata":frame["client_metadata"], "usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}});
                     if socket.send(axum::extract::ws::Message::Text(done.to_string().into())).await.is_err() { break; }
@@ -472,10 +517,9 @@ async fn assert_guardian_websocket_identity_and_rpm(exempt: bool, fail_first: bo
     assert_eq!(frames[0].1["prompt_cache_key"], frames[1].1["prompt_cache_key"]);
     assert_eq!(frames[1].1["previous_response_id"], "resp-child");
     for (headers, frame) in frames.iter() {
-        assert!(
-            !headers.contains_key("x-codex-routing-hint"),
-            "Guardian must omit ordinary inference routing hints"
-        );
+        // Only the reviewer role suppresses routing hints; classifier traffic
+        // keeps them, matching Codex.
+        assert_eq!(headers["x-codex-routing-hint"], "model=gpt-6-astra");
         assert_eq!(headers[header::AUTHORIZATION], "Bearer upstream-token-b");
         assert_identity_on_wire(headers, frame, "child-thread");
         assert_ne!(frame["prompt_cache_key"], "guardian-v2:parent-thread");

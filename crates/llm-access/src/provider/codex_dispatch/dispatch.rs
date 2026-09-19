@@ -2511,6 +2511,7 @@ mod moderation_fallback_tests {
             tool_name_restore_map: BTreeMap::new(),
             billable_multiplier: 1,
             last_message_content: None,
+            guardian_role: None,
         };
 
         let (fallback_body, response_adapter) =

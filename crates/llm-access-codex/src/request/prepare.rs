@@ -35,7 +35,10 @@ use super::{
         rewrite_responses_path, validate_responses_prompt_source, validate_responses_request,
         validate_responses_stream_options,
     },
-    path::{is_models_path, is_responses_inference_path, is_supported_codex_post_path},
+    path::{
+        is_models_path, is_responses_inference_path, is_supported_codex_post_path,
+        CodexGuardianRole, CODEX_GUARDIAN_HEADER,
+    },
     policy::{normalize_gpt53_codex_spark_request, resolve_billable_multiplier},
     tools::normalize_responses_tool_schemas,
 };
@@ -339,9 +342,12 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
             "Unsupported method for the requested llm gateway endpoint",
         ));
     }
-    // Guardian has its own upstream route but shares the Responses schema.
+    // Current Codex retired the per-role Guardian endpoints: both roles share
+    // `/responses` and are identified by `x-codex-guardian`. The gateway still
+    // accepts the legacy paths from older clients and maps them to a role.
     let inference_path = gateway_path;
-    let guardian = is_responses_inference_path(gateway_path) && gateway_path != "/v1/responses";
+    let guardian_role = resolve_guardian_role(gateway_path, headers)?;
+    let guardian = guardian_role.is_some();
     let gateway_path = if guardian { "/v1/responses" } else { gateway_path };
     let body = decode_gateway_request_body(headers, body, max_request_body_bytes)?;
     let content_type = headers
@@ -361,7 +367,7 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
     } else {
         None
     };
-    if guardian {
+    if guardian_role.is_some_and(CodexGuardianRole::suppresses_tier_and_routing) {
         if let Some(root) = json_value.as_mut().and_then(Value::as_object_mut) {
             root.remove("service_tier");
         }
@@ -428,7 +434,10 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
     let original_path = format!("{inference_path}{query}");
     let mut force_upstream_stream = false;
     let mut response_adapter = GatewayResponseAdapter::Responses;
-    let mut upstream_path = original_path.clone();
+    // Guardian keeps its client-facing path for usage attribution while the
+    // upstream request goes to `/responses` with the role header.
+    let mut upstream_path =
+        if guardian { format!("/v1/responses{query}") } else { original_path.clone() };
     let mut thread_anchor = None;
     let mut tool_name_restore_map = BTreeMap::new();
 
@@ -523,11 +532,12 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
         };
         validate_responses_prompt_source(normalized_path, root)?;
         use_responses_lite = apply_codex_model_transport_profile(
-            if guardian { inference_path } else { normalized_path },
+            normalized_path,
             root,
             trusted_model_profile,
             policy.responses_lite_enabled,
             matches!(gateway_path, "/v1/chat/completions" | "/v1/messages"),
+            guardian,
         )?;
         normalize_gpt53_codex_spark_request(root);
         normalize_responses_tool_schemas(root)?;
@@ -583,6 +593,7 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
         tool_name_restore_map,
         billable_multiplier,
         last_message_content,
+        guardian_role,
     })
 }
 
@@ -595,19 +606,20 @@ pub fn prepare_responses_websocket_request(
     value: &mut Value,
     policy: CodexRequestPolicy<'_>,
 ) -> CodexGatewayResult<bool> {
-    prepare_responses_websocket_request_for_endpoint(value, policy, "/v1/responses")
+    prepare_responses_websocket_request_for_role(value, policy, None)
 }
 
-/// Normalize a Responses or Guardian frame while retaining its inference route.
-pub fn prepare_responses_websocket_request_for_endpoint(
+/// Normalize a Responses or Guardian `response.create` frame.
+///
+/// Current Codex carries the Guardian role in the handshake's
+/// `x-codex-guardian` header rather than the WebSocket path, so the caller
+/// resolves the role and passes it here.
+pub fn prepare_responses_websocket_request_for_role(
     value: &mut Value,
     policy: CodexRequestPolicy<'_>,
-    endpoint: &str,
+    guardian_role: Option<CodexGuardianRole>,
 ) -> CodexGatewayResult<bool> {
-    if !is_responses_inference_path(endpoint) {
-        return Err(bad_request("unsupported Responses WebSocket endpoint"));
-    }
-    let guardian = endpoint != "/v1/responses";
+    let guardian = guardian_role.is_some();
     validate_responses_websocket_request(value, policy.client_version)?;
     let root = value
         .as_object_mut()
@@ -624,7 +636,7 @@ pub fn prepare_responses_websocket_request_for_endpoint(
     {
         set_codex_default_instructions(root);
     }
-    if guardian {
+    if guardian_role.is_some_and(CodexGuardianRole::suppresses_tier_and_routing) {
         root.remove("service_tier");
     }
     strip_responses_input_item_namespaces(root);
@@ -632,11 +644,12 @@ pub fn prepare_responses_websocket_request_for_endpoint(
     normalize_native_responses_request("/v1/responses", root)?;
     validate_responses_prompt_source("/v1/responses", root)?;
     let use_responses_lite = apply_codex_model_transport_profile(
-        endpoint,
+        "/v1/responses",
         root,
         trusted_model_profile,
         policy.responses_lite_enabled,
         false,
+        guardian,
     )?;
     normalize_gpt53_codex_spark_request(root);
     normalize_responses_tool_schemas(root)?;
@@ -675,6 +688,40 @@ fn set_responses_websocket_lite_metadata(
         client_metadata.remove(RESPONSES_LITE_WEBSOCKET_METADATA_KEY);
     }
     Ok(())
+}
+
+/// Resolve the Guardian role for one inference request.
+///
+/// `x-codex-guardian` is authoritative because current Codex sends both roles
+/// to `/responses`. A legacy per-role path still selects a role for older
+/// clients, but it must not contradict an explicit header.
+fn resolve_guardian_role(
+    gateway_path: &str,
+    headers: &HeaderMap,
+) -> CodexGatewayResult<Option<CodexGuardianRole>> {
+    let legacy_role = CodexGuardianRole::from_legacy_path(gateway_path);
+    let Some(raw) = headers
+        .get(CODEX_GUARDIAN_HEADER)
+        .map(|value| {
+            value
+                .to_str()
+                .map_err(|_| bad_request("x-codex-guardian must be valid ASCII text"))
+        })
+        .transpose()?
+    else {
+        return Ok(legacy_role);
+    };
+    let header_role = CodexGuardianRole::from_wire_value(raw)
+        .ok_or_else(|| bad_request("x-codex-guardian must be `reviewer` or `classifier`"))?;
+    if !is_responses_inference_path(gateway_path) {
+        return Err(bad_request(
+            "x-codex-guardian is only supported on the Responses inference endpoint",
+        ));
+    }
+    if legacy_role.is_some_and(|legacy| legacy != header_role) {
+        return Err(bad_request("x-codex-guardian conflicts with the requested Guardian endpoint"));
+    }
+    Ok(Some(header_role))
 }
 
 fn is_responses_prompt_path(gateway_path: &str) -> bool {

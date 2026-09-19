@@ -8,7 +8,10 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use llm_access_codex::{request::CodexHttpRequestBody, types::PreparedGatewayRequest};
+use llm_access_codex::{
+    request::{CodexGuardianRole, CodexHttpRequestBody, CODEX_GUARDIAN_HEADER},
+    types::PreparedGatewayRequest,
+};
 use llm_access_core::{provider::ProtocolFamily, store::AdminConfigStore};
 use serde_json::Value;
 
@@ -258,6 +261,14 @@ fn codex_routing_hint(prepared: &PreparedGatewayRequest) -> Option<String> {
     ) {
         return None;
     }
+    // Codex omits the routing hint for reviewer traffic so the backend selects
+    // the reviewer model itself.
+    if prepared
+        .guardian_role
+        .is_some_and(CodexGuardianRole::suppresses_tier_and_routing)
+    {
+        return None;
+    }
     let model = prepared.model.as_deref()?;
     let body = serde_json::from_slice::<Value>(&prepared.request_body).ok()?;
     let service_tier = body
@@ -297,13 +308,25 @@ pub(super) fn codex_websocket_upstream_headers(
             .unwrap_or_else(|| DEFAULT_WIRE_ORIGINATOR.to_string()),
     );
     insert("version", codex_client_version.to_string());
-    if responses_protocol {
+    let guardian_role = prepared
+        .and_then(|prepared| prepared.guardian_role)
+        .or_else(|| {
+            header_value(request_headers, CODEX_GUARDIAN_HEADER)
+                .as_deref()
+                .and_then(CodexGuardianRole::from_wire_value)
+        });
+    if responses_protocol
+        && !guardian_role.is_some_and(CodexGuardianRole::suppresses_tier_and_routing)
+    {
         if let Some(value) = prepared
             .and_then(codex_routing_hint)
             .or_else(|| header_value(request_headers, "x-codex-routing-hint"))
         {
             insert("x-codex-routing-hint", value);
         }
+    }
+    if let Some(role) = guardian_role {
+        insert(CODEX_GUARDIAN_HEADER, role.wire_value().to_string());
     }
     let session_headers = resolve_codex_upstream_session_headers(request_headers, prepared);
     if let Some(value) = session_headers.session_id {
@@ -490,6 +513,9 @@ pub fn add_codex_upstream_headers(
         .header("x-codex-installation-id", &auth.installation_id);
     if let Some(routing_hint) = codex_routing_hint(prepared) {
         upstream = upstream.header("x-codex-routing-hint", routing_hint);
+    }
+    if let Some(role) = prepared.guardian_role {
+        upstream = upstream.header(CODEX_GUARDIAN_HEADER, role.wire_value());
     }
     if prepared.use_responses_lite {
         upstream = upstream.header("x-openai-internal-codex-responses-lite", "true");

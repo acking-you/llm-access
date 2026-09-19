@@ -58,7 +58,7 @@ pub use normalization::{
     normalize_codex_client_version, normalize_reasoning_effort, normalize_upstream_base_url,
     DEFAULT_CODEX_UPSTREAM_BASE_URL, DEFAULT_CODEX_WIRE_ORIGINATOR,
 };
-pub use path::is_responses_inference_path;
+pub use path::{is_responses_inference_path, CodexGuardianRole, CODEX_GUARDIAN_HEADER};
 pub use policy::{
     align_responses_store_with_upstream, apply_codex_fast_policy,
     apply_codex_fast_policy_with_outcome, apply_gpt53_codex_spark_mapping,
@@ -68,7 +68,7 @@ pub use prepare::{
     prepare_codex_http_request_body, prepare_gateway_request_from_bytes,
     prepare_gateway_request_from_bytes_for_client_version,
     prepare_gateway_request_from_bytes_with_policy, prepare_responses_websocket_request,
-    prepare_responses_websocket_request_for_endpoint, CodexHttpRequestBody, CodexRequestPolicy,
+    prepare_responses_websocket_request_for_role, CodexHttpRequestBody, CodexRequestPolicy,
 };
 pub use session::{
     resolve_codex_session, resolve_codex_thread_id, validate_codex_identity_headers,
@@ -172,6 +172,7 @@ mod tests {
             tool_name_restore_map: Default::default(),
             billable_multiplier: 1,
             last_message_content: None,
+            guardian_role: None,
         }
     }
 
