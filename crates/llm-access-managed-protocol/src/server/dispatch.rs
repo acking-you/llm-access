@@ -171,6 +171,13 @@ impl Dispatch {
     }
 
     fn switch(&mut self, status: u16, message: &str) -> Option<Arc<dyn Provider>> {
+        // A 499 is produced after the downstream has gone away. Replaying the
+        // request on another account/model can create a second upstream run
+        // that the caller will never observe, and may duplicate side effects.
+        // Treat the disconnect as terminal for every dispatch plan.
+        if status == 499 || client_disconnect(message) {
+            return None;
+        }
         if let Some(plan) = &mut self.account_models {
             if !(400..600).contains(&status) || !replay_safe(message) {
                 return None;
@@ -242,6 +249,13 @@ impl Dispatch {
 /// stream nor an ambiguous/active operation is proof that execution stopped.
 fn retryable(status: u16, message: &str) -> bool {
     matches!(status, 401 | 402 | 429 | 500 | 502 | 503 | 504) && replay_safe(message)
+}
+
+fn client_disconnect(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("client response stream disconnected")
+        || lower.contains("downstream disconnected")
+        || lower.contains("client disconnected")
 }
 
 fn replay_safe(message: &str) -> bool {

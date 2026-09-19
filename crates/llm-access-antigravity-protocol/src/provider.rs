@@ -668,6 +668,15 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
             .and_then(Value::as_str)
             .or_else(|| choice.as_str());
         if let Some(mode) = mode {
+            // Cloud Code's Claude adapter rejects thinking together with a
+            // forced tool call. The caller's tool choice is authoritative;
+            // disable only the incompatible thinking block for this turn.
+            if claude && matches!(mode, "tool" | "any" | "required") {
+                r["generationConfig"]
+                    .as_object_mut()
+                    .expect("generation config")
+                    .remove("thinkingConfig");
+            }
             // Hosted Google Search is selected by the presence of the
             // `googleSearch` tool. Gemini does not accept it as a function
             // name in functionCallingConfig.
@@ -1150,6 +1159,25 @@ mod tests {
         assert_eq!(value["generationConfig"]["responseMimeType"], "application/json");
         assert_eq!(value["generationConfig"]["thinkingConfig"]["thinkingBudget"], 128);
         assert_eq!(value["systemInstruction"]["parts"][0]["text"], "Be concise");
+    }
+
+    #[test]
+    fn claude_forced_tool_choice_disables_incompatible_thinking() {
+        let body: MessagesRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 4096,
+            "messages": [{"role":"user","content":"use lookup"}],
+            "tools": [{"name":"lookup","description":"lookup","input_schema":{"type":"object"}}],
+            "tool_choice": {"type":"tool","name":"lookup"},
+            "thinking": {"type":"enabled","budget_tokens":1024}
+        }))
+        .expect("valid Messages request");
+        let request = messages_to_gemini(&body);
+        assert!(request["generationConfig"].get("thinkingConfig").is_none(), "{request}");
+        assert_eq!(
+            request["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"],
+            json!(["lookup"])
+        );
     }
 
     #[test]

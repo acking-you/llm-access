@@ -177,6 +177,22 @@ pub(super) async fn dispatch(input: ModerationFallbackInput) -> Response {
             return response;
         }
         let (status, message) = rejection(response).await;
+        // A client disconnect is terminal. Do not spend another fallback
+        // target on a request whose downstream has already gone away.
+        if status == 499 || client_disconnect(&message) {
+            let protocol =
+                resolved_protocol_family(chain.input.provider_type, &chain.input.endpoint);
+            let trace = chain.trace.as_ref().expect("attempt has trace").clone();
+            return fallback_preflight_failure(
+                &mut chain.input,
+                protocol,
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+                &message,
+                "client_disconnect",
+                &trace,
+            )
+            .await;
+        }
         chain.failed(status, message);
     }
 }
@@ -300,6 +316,9 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
                 return;
             }
             let (status, message) = failure.unwrap_or((502, "moderation fallback stream ended before output".to_string()));
+            if status == 499 || client_disconnect(&message) {
+                return;
+            }
             chain.failed(status, message.clone());
             while chain.has_next() {
                 let mut next = Box::pin(chain.next());
@@ -317,6 +336,9 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
                 }
                 let (status, message) = rejection(response).await;
                 let status = if (200..300).contains(&status) { 502 } else { status };
+                if status == 499 || client_disconnect(&message) {
+                    return;
+                }
                 chain.failed(status, message.clone());
                 if !chain.has_next() {
                     yield Ok(terminal_error(&chain, status));
@@ -328,6 +350,13 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
         }
     };
     build_downstream_response(status, &headers, Body::from_stream(body))
+}
+
+fn client_disconnect(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("client response stream disconnected")
+        || lower.contains("downstream disconnected")
+        || lower.contains("client disconnected")
 }
 
 #[cfg(test)]

@@ -532,6 +532,7 @@ fn parameter_policy_context_and_ambiguous_errors_are_not_replayable() {
     for status in [401, 402, 429, 500, 502, 503, 504] {
         assert!(retryable(status, "explicit upstream rejection"));
     }
+    assert!(!retryable(499, "Client response stream disconnected before completion"));
 }
 
 #[test]
