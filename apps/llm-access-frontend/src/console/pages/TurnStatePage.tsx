@@ -82,8 +82,9 @@ export function TurnStatePage() {
         { key: "name", label: "名称" }, { key: "enabled", label: "状态", render: (r) => <Pill tone={r.enabled ? "success" : "neutral"}>{r.enabled ? "启用" : "停用"}</Pill> },
         { key: "proxy_config_ids", label: "代理成员", render: (r) => (Array.isArray(r.proxy_config_ids) ? r.proxy_config_ids : []).map((id) => text(proxies.find((p) => p.id === id)?.name, text(id))).join("、") },
         { key: "id", label: "采集使用", render: (r) => r.id === config.proxy_group_id ? "当前采集组" : "—" },
-      ]} rowActions={(r) => <><button onClick={() => { setGroup(r); setDialogError(null); }}>编辑</button><button disabled={pending || r.id === config.proxy_group_id} title={r.id === config.proxy_group_id ? "先在策略中取消使用此组" : "移除代理组"} onClick={() => void save({ proxy_groups: groups.filter((g) => g.id !== r.id) })}>移除</button></>} emptyDescription="未选择代理组时使用账号原有出口。指定组没有可用成员时暂停采集。" />
-      <p className="small"><a href="/console/system/proxies">管理系统代理池</a> · 组只引用代理 ID，不复制地址和密码。</p>
+      ]} rowActions={(r) => <><button onClick={() => { setGroup(r); setDialogError(null); }}>编辑</button><button disabled={pending || r.id === config.proxy_group_id} title={r.id === config.proxy_group_id ? "先在策略中取消使用此组" : "移除代理组"} onClick={() => void save({ proxy_groups: groups.filter((g) => g.id !== r.id) })}>移除</button></>} emptyDescription="没有代理组、后台采集开启且有启用注入的 Codex Key 时，调度器会从账号当前绑定的有效代理自动建立默认组。没有可用代理时沿用账号出口。" />
+      <p className="small"><a href="/console/system/proxies">管理系统代理池</a> · 默认组包含账号固定代理及继承的 Codex 全局代理，去重并排除直连、已停用和不存在的代理。生成后可编辑，不自动改写成员；已有代理组时保留原配置。组只引用代理 ID，不复制地址和密码。</p>
+      <p className="muted small">采集按组内顺序轮转，每个账号记录自己的进度，跳过当前节点停用或不存在的代理；每轮最多尝试 {String(config.max_probes_per_round)} 个，下一轮继续。每轮间隔至少 {String(config.probe_cooldown_seconds)} 秒，达到票据目标后停止补票；指定组没有可用成员时暂停采集。</p>
     </Panel>
     <Panel title="Key 注入观测" meta={<span>本节点活跃 Key · <a href="/console/codex/keys">修改各 Key 开关</a></span>}>
       <DataTable rows={keys} columns={[

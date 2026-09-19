@@ -70,8 +70,9 @@ pub struct CodexTurnStateConfig {
     pub collection_model: String,
     /// Active/standby maintenance strategy.
     pub refresh_mode: TurnStateRefreshMode,
-    /// Proxy group used for collection; absent means the account's existing
-    /// egress.
+    /// Proxy group used for collection. With no groups configured, the API
+    /// scheduler bootstraps one from account bindings when injection is
+    /// enabled. Otherwise absent means the account's existing egress.
     pub proxy_group_id: Option<String>,
     /// Selected account plan rule.
     pub account_mode: TurnStateAccountMode,

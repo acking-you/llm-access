@@ -1,5 +1,150 @@
 use super::{super::PostgresControlRepository, *};
 
+async fn seed_turn_state_proxy_bindings(url: &str) -> Vec<String> {
+    seed_test_key_bundle(url).await.expect("key fixture");
+    let client = SqlxClient::connect(url).await.expect("fixture connection");
+    client.batch_execute(r#"
+        INSERT INTO llm_proxy_configs
+            (proxy_config_id, name, proxy_url, status, created_at_ms, updated_at_ms)
+        VALUES ('proxy-a', 'A', 'http://127.0.0.1:19001', 'active', 1, 1),
+               ('proxy-b', 'B', 'http://127.0.0.1:19002', 'active', 1, 1),
+               ('proxy-c', 'C', 'http://127.0.0.1:19003', 'active', 1, 1),
+               ('proxy-disabled', 'Disabled', 'http://127.0.0.1:19004', 'disabled', 1, 1);
+        INSERT INTO llm_proxy_bindings (provider_type, proxy_config_id, updated_at_ms)
+            VALUES ('codex', 'proxy-b', 1);
+        INSERT INTO llm_codex_accounts
+            (account_name, status, auth_json, settings_json, created_at_ms, updated_at_ms)
+        VALUES ('fixed-a', 'active', '{}', '{"proxy_mode":"fixed","proxy_config_id":"proxy-a"}', 1, 1),
+               ('duplicate-a', 'disabled', '{}', '{"proxy_mode":"fixed","proxy_config_id":"proxy-a"}', 1, 1),
+               ('inherited-b', 'active', '{}', '{}', 1, 1),
+               ('direct-c', 'active', '{}', '{"proxy_mode":"none","proxy_config_id":"proxy-c"}', 1, 1),
+               ('disabled-proxy', 'active', '{}', '{"proxy_mode":"fixed","proxy_config_id":"proxy-disabled"}', 1, 1),
+               ('missing-proxy', 'active', '{}', '{"proxy_mode":"fixed","proxy_config_id":"missing"}', 1, 1);
+    "#).await.expect("proxy/account fixtures");
+    // Available IDs come from node-scoped proxy resolution, not the global
+    // table; the caller excludes disabled node overrides as well.
+    vec!["proxy-c".into(), "proxy-b".into(), "proxy-a".into()]
+}
+
+#[tokio::test]
+async fn turn_state_default_proxy_group_bootstraps_once_and_survives_restart() {
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let _guard = test_db_guard().await;
+    reset_test_db(&url).await.expect("isolated database");
+    let available = seed_turn_state_proxy_bindings(&url).await;
+    let repo = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("repository");
+    let peer = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("peer repository");
+    let cache = crate::local_dispatch_cache::LocalDispatchCache::empty();
+    repo.attach_local_dispatch(cache);
+    // Both nodes may see no config row on a fresh installation. Exactly one
+    // must initialize the group without producing duplicates or clobbering it.
+    let (first, second) = tokio::join!(
+        repo.bootstrap_codex_turn_state_proxy_group(&available),
+        peer.bootstrap_codex_turn_state_proxy_group(&available)
+    );
+    assert_ne!(first.expect("first bootstrap"), second.expect("second bootstrap"));
+    let restarted = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("restart");
+    let mut config = restarted
+        .get_admin_runtime_config()
+        .await
+        .expect("persisted config");
+    assert_eq!(config.proxy_groups.len(), 1);
+    assert_eq!(config.proxy_groups[0].proxy_config_ids, ["proxy-a", "proxy-b"]);
+    assert!(config.proxy_groups[0].enabled);
+    assert_eq!(config.codex_turn_state.proxy_group_id.as_deref(), Some("codex-turn-state-default"));
+    assert!(!config.codex_turn_state.bind_ticket_to_proxy);
+    // Explicitly choosing account egress after bootstrap must remain possible.
+    config.codex_turn_state.proxy_group_id = None;
+    config.proxy_groups[0].proxy_config_ids = vec!["proxy-b".into()];
+    config.proxy_groups[0].name = "Operator's group".into();
+    restarted
+        .update_admin_runtime_config(config.clone())
+        .await
+        .expect("operator edit");
+    assert!(!repo
+        .bootstrap_codex_turn_state_proxy_group(&available)
+        .await
+        .expect("rescan"));
+    let saved = restarted.get_admin_runtime_config().await.expect("read");
+    assert_eq!(saved.proxy_groups, config.proxy_groups);
+    assert_eq!(saved.codex_turn_state, config.codex_turn_state);
+}
+
+#[tokio::test]
+async fn turn_state_default_proxy_group_respects_switches_and_existing_config() {
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let _guard = test_db_guard().await;
+    reset_test_db(&url).await.expect("isolated database");
+    let available = seed_turn_state_proxy_bindings(&url).await;
+    let repo = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("repository");
+    let client = SqlxClient::connect(&url).await.expect("fixture connection");
+    assert!(!repo
+        .bootstrap_codex_turn_state_proxy_group(&[])
+        .await
+        .expect("empty catalog"));
+    assert!(!repo
+        .bootstrap_codex_turn_state_proxy_group(&["proxy-c".into()])
+        .await
+        .expect("no bound proxy"));
+    for sql in [
+        "UPDATE llm_keys SET status = 'disabled'",
+        "UPDATE llm_keys SET status = 'active', provider_type = 'kiro'",
+        "UPDATE llm_keys SET provider_type = 'codex'; UPDATE llm_key_route_config SET \
+         codex_turn_state_enabled = FALSE",
+    ] {
+        client.batch_execute(sql).await.expect("key state");
+        assert!(!repo
+            .bootstrap_codex_turn_state_proxy_group(&available)
+            .await
+            .expect("disabled injection"));
+    }
+    client
+        .batch_execute("UPDATE llm_key_route_config SET codex_turn_state_enabled = TRUE")
+        .await
+        .expect("enable injection");
+    let mut config = repo.get_admin_runtime_config().await.expect("config");
+    config.codex_turn_state.collection_enabled = false;
+    config.codex_turn_state.collection_model = "custom-collector".into();
+    config.codex_turn_state.max_probes_per_round = 3;
+    config.account_failure_retry_limit = 7;
+    repo.update_admin_runtime_config(config.clone())
+        .await
+        .expect("save");
+    assert!(!repo
+        .bootstrap_codex_turn_state_proxy_group(&available)
+        .await
+        .expect("disabled collector"));
+    config.codex_turn_state.collection_enabled = true;
+    repo.update_admin_runtime_config(config.clone())
+        .await
+        .expect("enable collector");
+    // Existing-row bootstrap also converges across simultaneous inventory scans.
+    let (a, b) = tokio::join!(
+        repo.bootstrap_codex_turn_state_proxy_group(&available),
+        repo.bootstrap_codex_turn_state_proxy_group(&available)
+    );
+    assert_ne!(a.expect("scan a"), b.expect("scan b"));
+    let saved = repo.get_admin_runtime_config().await.expect("read");
+    config.codex_turn_state.proxy_group_id = saved.codex_turn_state.proxy_group_id.clone();
+    assert_eq!(saved.codex_turn_state, config.codex_turn_state);
+    assert_eq!(saved.account_failure_retry_limit, 7);
+    assert_eq!(saved.proxy_groups[0].proxy_config_ids, ["proxy-a", "proxy-b"]);
+}
+
 #[tokio::test]
 async fn codex_turn_state_round_trips_through_admin_auth_and_restart() {
     let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {

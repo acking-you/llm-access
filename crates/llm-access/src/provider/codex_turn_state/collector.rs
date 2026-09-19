@@ -57,14 +57,36 @@ impl RefreshTaskProvider for Collector {
     }
 
     async fn list_tasks(&self) -> anyhow::Result<Vec<RefreshTask>> {
-        let config = self
+        let mut config = self
             .deps
             .admin_config_store
             .get_admin_runtime_config()
             .await?;
+        let proxies = self.proxy_store.list_admin_proxy_configs().await?;
+        if config.codex_turn_state.collection_enabled
+            && config.codex_turn_state.proxy_group_id.is_none()
+            && config.proxy_groups.is_empty()
+        {
+            let available: Vec<_> = proxies
+                .iter()
+                .filter(|proxy| proxy.status == "active")
+                .map(|proxy| proxy.id.clone())
+                .collect();
+            if self
+                .deps
+                .admin_config_store
+                .bootstrap_codex_turn_state_proxy_group(&available)
+                .await?
+            {
+                config = self
+                    .deps
+                    .admin_config_store
+                    .get_admin_runtime_config()
+                    .await?;
+            }
+        }
         self.runtime.configure(&config);
-        self.runtime
-            .update_proxies(self.proxy_store.list_admin_proxy_configs().await?);
+        self.runtime.update_proxies(proxies);
         let now = chrono::Utc::now().timestamp_millis();
         let mut state = self.runtime.inner.lock();
         state.last_inventory_ms = Some(now);
