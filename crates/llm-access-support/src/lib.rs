@@ -2,6 +2,7 @@
 
 mod chatgpt_cookies;
 pub mod email;
+pub mod gc;
 pub mod provider_auth;
 pub mod provider_http;
 pub mod refresh_lock;

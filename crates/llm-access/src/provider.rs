@@ -310,6 +310,7 @@ pub struct ProviderState {
     rpm_limiter: Arc<RpmLimiter>,
     global_request_limiter: Arc<crate::global_request_limiter::GlobalRequestLimiter>,
     codex_session_capacity: Arc<codex_capacity::CodexSessionCapacity>,
+    gc_wheel: Arc<llm_access_support::gc::GcWheel>,
     codex_turn_state: Arc<codex_turn_state::TurnStateRuntime>,
     codex_account_cooldowns: Arc<CodexAccountCooldowns>,
     anthropic_channel_cooldowns: Arc<AnthropicChannelCooldowns>,

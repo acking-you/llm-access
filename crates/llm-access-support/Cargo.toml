@@ -13,6 +13,7 @@ bytes = { workspace = true }
 http = { workspace = true }
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-native-tls"] }
 llm-access-core = { path = "../llm-access-core" }
+parking_lot = { workspace = true }
 pulldown-cmark = "0.13"
 reqwest = { workspace = true }
 serde = { workspace = true }
@@ -23,4 +24,5 @@ tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"

@@ -105,7 +105,7 @@ pub struct CodexTurnStateConfig {
     pub max_probes_per_round: u32,
     /// Check cadence on the API's shared background workers, in seconds.
     pub check_interval_seconds: u64,
-    /// Forget inactive account partitions after this interval, in seconds.
+    /// Business-request idle lease in seconds; must cover the ticket lifetime.
     pub idle_lifetime_seconds: u64,
     /// Bound the number of in-memory account partitions.
     pub max_sessions: u32,
@@ -132,7 +132,7 @@ impl Default for CodexTurnStateConfig {
             probe_cooldown_seconds: 180,
             max_probes_per_round: 6,
             check_interval_seconds: 30,
-            idle_lifetime_seconds: 1800,
+            idle_lifetime_seconds: 3600,
             max_sessions: 4096,
             state_fallback: TurnStateFallback::ModelChain,
             bind_ticket_to_proxy: false,
@@ -161,6 +161,9 @@ impl CodexTurnStateConfig {
             if !(low..=high).contains(&value) {
                 return Err(format!("codex_turn_state.{name} must be {low}..={high}"));
             }
+        }
+        if self.idle_lifetime_seconds < self.state_ttl_seconds {
+            return Err("idle_lifetime_seconds must be at least state_ttl_seconds".into());
         }
         if self.refresh_before_seconds >= self.state_ttl_seconds {
             return Err("refresh_before_seconds must be shorter than state_ttl_seconds".into());
@@ -225,6 +228,20 @@ pub fn validate_proxy_groups(groups: &[ProxyGroup]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_lease_covers_configured_ticket_lifetime() {
+        let mut config = CodexTurnStateConfig::default();
+        assert_eq!(config.idle_lifetime_seconds, 3600);
+        assert!(config.validate(&[]).is_ok());
+        config.idle_lifetime_seconds = 1800;
+        assert!(config
+            .validate(&[])
+            .expect_err("short lease")
+            .contains("state_ttl_seconds"));
+        config.idle_lifetime_seconds = 7200;
+        assert!(config.validate(&[]).is_ok());
+    }
 
     #[test]
     fn proxy_weights_default_to_equal_and_validate_members_and_zero_pool() {

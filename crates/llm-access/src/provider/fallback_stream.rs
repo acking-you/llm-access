@@ -36,9 +36,6 @@ impl Default for Attempt {
 }
 
 impl Attempt {
-    pub(super) fn committed(&self) -> bool {
-        self.committed
-    }
     pub(super) fn completed(&self) -> bool {
         self.completed && self.decoder.finish().is_ok()
     }

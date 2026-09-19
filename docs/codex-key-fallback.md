@@ -72,11 +72,11 @@ Cursor Key 和 Codex 源 Key 的创建/修改接口接受 `cursor_cache_hit_rate
 
 迁移 `0099_cursor_key_cache_rate.sql` 增加整数配置列。需先应用迁移，再更新 API、Cursor、Antigravity 和控制台；无需重启 usage worker。
 
-## 思考等级、首字和缓存复用
+## 思考等级、首包和缓存复用
 
 所有渠道的 Key 都支持 `reasoning_effort`，取值 `low`、`medium`、`high`、`xhigh`、`max`，默认 `medium`。客户端参数和模型默认值不能覆盖 Key 配置。Codex HTTP / WebSocket、Kiro、Cursor/Grok 和 Antigravity 分别转换为上游支持的 effort、thinking level 或 budget；具体模型不支持的档位按上游能力转换。源 Key 配置经受信内部调用传给模型链，普通客户端不能用内部请求头覆盖。
 
-`codex_fallback.first_output_timeout_seconds` 默认 10，允许 1–300 秒，`null` 关闭。存在后续 Antigravity 时，从首次 Cursor/Grok 调用开始计时，账号重试、相邻 Cursor 目标、连接等待、思考和心跳都不重置计时。到期取消当前尝试，跳过余下 Cursor 目标，只继续 Antigravity 链；Antigravity 不应用这项首字超时。正文或工具调用一旦提交就继续当前流，后续错误不重放内容。旧配置缺少此字段时采用 10 秒。
+`codex_fallback.first_output_timeout_seconds` 默认 10，允许 1–300 秒，`null` 关闭。存在后续 Antigravity 时，每次 Cursor/Grok 调用从发起请求开始等待首个非空上游响应体包；思考、正文和上游心跳都算首包，网关自行发送的 keepalive 不算。收到首包即解除这个期限，后续生成可以超过 10 秒；流式和非流式语义一致，非流式在内部流式收集后返回完整 JSON。首包超时会取消当前尝试、跳过余下 Cursor 目标并继续 Antigravity；Antigravity 不应用此期限。收到部分正文后发生上游错误，仍按同一模型链继续 fallback。旧配置缺少此字段时采用 10 秒。
 
 首段正文立即转发，不再等待结束或工具事件。失败尝试的预备事件不会混入获胜响应。Responses 保留统一的 response ID、顺序事件、工具 call_id/arguments 和 `response.completed.response.usage`：`input_tokens` 包含缓存，`input_tokens_details.cached_tokens` 是缓存子集，`output_tokens` 和 `total_tokens` 与之对应。估算仍独立标记，不伪装成真实缓存。
 

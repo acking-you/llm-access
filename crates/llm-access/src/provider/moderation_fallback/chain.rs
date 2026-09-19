@@ -16,6 +16,7 @@ struct Chain {
     executed_attempts: usize,
     antigravity_only: bool,
     first_output_deadline: Option<tokio::time::Instant>,
+    first_packet: Option<Arc<FirstPacket>>,
     trace: Option<ModerationFallbackTrace>,
     failures: Vec<Value>,
 }
@@ -38,6 +39,7 @@ impl Chain {
             executed_attempts: 0,
             antigravity_only: false,
             first_output_deadline: None,
+            first_packet: None,
             trace: None,
             failures: Vec::new(),
         }
@@ -115,6 +117,7 @@ impl Chain {
                     "previous_attempts": self.failures,
                     "buffer_text_until_tool_or_terminal": false,
                     "first_output_timeout_seconds": input.key.codex_fallback.first_output_timeout_seconds,
+                    "first_output_timeout_scope": "upstream_first_packet",
                     "speculative_buffer_limit_bytes": MAX_PRELUDE_BYTES,
                 }
             })
@@ -128,33 +131,38 @@ impl Chain {
                 .any(|target| target.provider_type == "antigravity"))
         .then_some(self.input.key.codex_fallback.first_output_timeout_seconds)
         .flatten()
-        .map(|seconds| {
-            self.first_output_deadline
-                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(seconds))
-        });
+        .map(|seconds| tokio::time::Instant::now() + Duration::from_secs(seconds));
+        self.first_packet = self
+            .first_output_deadline
+            .map(|_| Arc::new(FirstPacket::default()));
         if let Some(deadline) = self.first_output_deadline {
-            match tokio::time::timeout_at(
-                deadline,
-                dispatch_fallback_attempt(input.clone(), trace.clone()),
-            )
-            .await
-            {
-                Ok(response) => response,
-                Err(_) => {
-                    self.skip_to_antigravity();
-                    fallback_preflight_failure(
-                        &mut input,
-                        resolved_protocol_family(self.input.provider_type, &self.input.endpoint),
-                        StatusCode::GATEWAY_TIMEOUT,
-                        "First visible output deadline exceeded",
-                        "first_output_timeout",
-                        &trace,
-                    )
-                    .await
+            let first_packet = self.first_packet.clone().expect("timed attempt observer");
+            let mut attempt = Box::pin(dispatch_fallback_attempt(
+                input.clone(),
+                trace.clone(),
+                Some(first_packet.clone()),
+            ));
+            tokio::select! {
+                response = &mut attempt => response,
+                _ = first_packet.wait() => {
+                    self.first_output_deadline = None;
+                    attempt.await
                 },
+                _ = tokio::time::sleep_until(deadline) => {
+                    if first_packet.received() {
+                        self.first_output_deadline = None;
+                        return attempt.await;
+                    }
+                    drop(attempt);
+                    self.skip_to_antigravity();
+                    fallback_preflight_failure(&mut input,
+                        resolved_protocol_family(self.input.provider_type, &self.input.endpoint),
+                        StatusCode::GATEWAY_TIMEOUT, "First upstream packet deadline exceeded",
+                        "first_output_timeout", &trace).await
+                }
             }
         } else {
-            dispatch_fallback_attempt(input, trace).await
+            dispatch_fallback_attempt(input, trace, None).await
         }
     }
 
@@ -284,9 +292,15 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
             let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
             let failure = loop {
                 let item = tokio::select! {
-                    _ = tokio::time::sleep_until(deadline), if !attempt.committed() && chain.first_output_deadline.is_some() => {
+                    _ = tokio::time::sleep_until(deadline), if chain.first_output_deadline.is_some() && !chain.first_packet.as_ref().is_some_and(|packet| packet.received()) => {
+                        // Protocol adaptation can consume a heartbeat/reasoning packet
+                        // without yielding downstream data while this select is pending.
+                        if chain.first_packet.as_ref().is_some_and(|packet| packet.received()) {
+                            chain.first_output_deadline = None;
+                            continue;
+                        }
                         chain.skip_to_antigravity();
-                        break (504, "First visible output deadline exceeded".to_string());
+                        break (504, "First upstream packet deadline exceeded".to_string());
                     },
                     item = chunks.next() => item,
                     _ = heartbeat.tick() => {
@@ -378,6 +392,9 @@ mod tests {
         DelayedSuccess,
         SlowHeaders,
         ThinkingOnly,
+        HeartbeatOnly,
+        ChatHeartbeatOnly,
+        SlowFirstPacket,
         TextThenSlowEnd,
         UnusedCursor,
         LargeThinking,
@@ -414,15 +431,41 @@ mod tests {
         if matches!(reply, Reply::SlowHeaders) {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        if matches!(reply, Reply::ThinkingOnly | Reply::TextThenSlowEnd) {
-            let text_first = matches!(reply, Reply::TextThenSlowEnd);
+        if matches!(
+            reply,
+            Reply::ThinkingOnly
+                | Reply::TextThenSlowEnd
+                | Reply::HeartbeatOnly
+                | Reply::ChatHeartbeatOnly
+                | Reply::SlowFirstPacket
+        ) {
+            let text_first = matches!(reply, Reply::TextThenSlowEnd | Reply::ChatHeartbeatOnly);
+            let heartbeat_only = matches!(reply, Reply::HeartbeatOnly | Reply::ChatHeartbeatOnly);
+            let slow_first = matches!(reply, Reply::SlowFirstPacket);
+            let responses = state.responses;
             let frames = stream! {
-                yield Ok::<_, io::Error>(Bytes::from(event("response.created", json!({"type":"response.created","response":{"id":"slow-response","output":[]}}))));
-                let frame = if text_first { event("response.output_text.delta", json!({"type":"response.output_text.delta","delta":"early text"})) } else { event("response.reasoning_summary_text.delta", json!({"type":"response.reasoning_summary_text.delta","delta":"thinking only"})) };
-                yield Ok(Bytes::from(frame));
-                yield Ok(Bytes::from_static(b": heartbeat\n\n"));
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                yield Ok(Bytes::from(event("response.completed", json!({"type":"response.completed","response":{"id":"slow-response","status":"completed","output":[],"usage":{"input_tokens":11,"output_tokens":5}}}))));
+                if slow_first { tokio::time::sleep(Duration::from_secs(2)).await; }
+                if heartbeat_only {
+                    yield Ok::<_, io::Error>(Bytes::from_static(b": upstream heartbeat\n\n"));
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                if responses {
+                    yield Ok(Bytes::from(event("response.created", json!({"type":"response.created","response":{"id":"slow-response","output":[]}}))));
+                    let frame = if text_first { event("response.output_text.delta", json!({"type":"response.output_text.delta","delta":"early text"})) } else { event("response.reasoning_summary_text.delta", json!({"type":"response.reasoning_summary_text.delta","delta":"thinking only"})) };
+                    yield Ok(Bytes::from(frame));
+                } else {
+                    yield Ok(Bytes::from(event("message_start", json!({"type":"message_start","message":{"id":"slow-response","type":"message","role":"assistant","model":"grok-4.6","content":[],"usage":{"input_tokens":11}}}))));
+                    yield Ok(Bytes::from(event("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}))));
+                    yield Ok(Bytes::from(event("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"early text"}}))));
+                }
+                if !slow_first && !heartbeat_only { tokio::time::sleep(Duration::from_secs(2)).await; }
+                if responses {
+                    yield Ok(Bytes::from(event("response.completed", json!({"type":"response.completed","response":{"id":"slow-response","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"early text"}]}],"usage":{"input_tokens":11,"output_tokens":5}}}))));
+                } else {
+                    yield Ok(Bytes::from(event("content_block_stop", json!({"type":"content_block_stop","index":0}))));
+                    yield Ok(Bytes::from(event("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}))));
+                    yield Ok(Bytes::from(event("message_stop", json!({"type":"message_stop"}))));
+                }
             };
             return Response::builder()
                 .header("content-type", "text/event-stream")
@@ -611,9 +654,18 @@ mod tests {
         key_route: bool,
         grouped: bool,
     ) -> (StatusCode, HeaderMap, String, Vec<Value>, Vec<UsageEvent>) {
+        let chat = matches!(replies.first(), Some(Reply::ChatHeartbeatOnly));
         let intermediate_cursor = matches!(replies.get(1), Some(Reply::UnusedCursor));
         let short_deadline = replies.iter().any(|reply| {
-            matches!(reply, Reply::SlowHeaders | Reply::ThinkingOnly | Reply::TextThenSlowEnd)
+            matches!(
+                reply,
+                Reply::SlowHeaders
+                    | Reply::ThinkingOnly
+                    | Reply::TextThenSlowEnd
+                    | Reply::HeartbeatOnly
+                    | Reply::ChatHeartbeatOnly
+                    | Reply::SlowFirstPacket
+            )
         });
         let seen = Arc::new(Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -643,7 +695,13 @@ mod tests {
         let permit = limiter
             .try_acquire("chain".into(), None, None)
             .expect("valid fallback chain fixture");
-        let endpoint = if responses { "/v1/responses" } else { "/v1/messages" };
+        let endpoint = if chat {
+            "/v1/chat/completions"
+        } else if responses {
+            "/v1/responses"
+        } else {
+            "/v1/messages"
+        };
         let body = Bytes::from(json!({"model":"original","stream":streaming,"input":"hello","messages":[{"role":"user","content":"hello"}]}).to_string());
         let config = AdminRuntimeConfig {
             moderation_fallback_base_url: url.clone(),
@@ -679,7 +737,13 @@ mod tests {
             request_headers: HeaderMap::new(),
             client_body: body.clone(),
             body: body.clone(),
-            response_adapter: ModerationFallbackResponseAdapter::Passthrough,
+            response_adapter: if chat {
+                ModerationFallbackResponseAdapter::ResponsesToChat {
+                    tool_name_restore_map: BTreeMap::new(),
+                }
+            } else {
+                ModerationFallbackResponseAdapter::Passthrough
+            },
             config: ModerationFallbackConfig::from(&config),
             capture_success_details: false,
             permit: Arc::new(permit),
@@ -765,8 +829,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deadline_covers_headers_and_reasoning_and_discards_losing_response() {
-        for reply in [Reply::SlowHeaders, Reply::ThinkingOnly] {
+    async fn deadline_covers_missing_headers_or_first_packet_and_discards_losing_response() {
+        for reply in [Reply::SlowHeaders, Reply::SlowFirstPacket] {
             let started = std::time::Instant::now();
             let (_, _, body, seen, events) =
                 exercise_route(vec![reply, Reply::Success, Reply::Success], true, true, true, true)
@@ -795,6 +859,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_packet_disarms_deadline_for_streamed_and_buffered_generation() {
+        for responses in [false, true] {
+            for streaming in [false, true] {
+                for reply in [Reply::ThinkingOnly, Reply::TextThenSlowEnd, Reply::HeartbeatOnly] {
+                    let (status, headers, body, requests, events) = exercise_route(
+                        vec![reply, Reply::Success, Reply::Success],
+                        responses,
+                        streaming,
+                        true,
+                        true,
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(
+                        requests.len(),
+                        1,
+                        "received packet must disarm the generation deadline"
+                    );
+                    assert!(body.contains("slow-response"));
+                    if !streaming {
+                        assert_eq!(requests[0]["stream"], true, "observe first packet internally");
+                        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+                        for event in &events {
+                            let diagnostics: Value = serde_json::from_str(
+                                event
+                                    .routing_diagnostics_json
+                                    .as_deref()
+                                    .expect("chain diagnostics"),
+                            )
+                            .expect("JSON diagnostics");
+                            assert_eq!(
+                                diagnostics["moderation_fallback_chain"]
+                                    ["first_output_timeout_scope"],
+                                "upstream_first_packet"
+                            );
+                            assert_eq!(
+                                diagnostics["moderation_fallback_chain"]
+                                    ["internal_stream_for_first_packet"],
+                                true
+                            );
+                            assert!(diagnostics["moderation_fallback_chain"]["previous_attempts"]
+                                .is_array());
+                        }
+                        let value: Value = serde_json::from_str(&body).expect("buffered contract");
+                        assert_eq!(value["usage"]["output_tokens"], 5);
+                        assert!(
+                            value["status"] == "completed" || value["stop_reason"] == "end_turn"
+                        );
+                    }
+                    assert!(events.iter().all(|event| event.status_code == 200));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_heartbeat_disarms_deadline_even_when_chat_adapter_yields_nothing() {
+        let (status, _, body, requests, events) = exercise_route(
+            vec![Reply::ChatHeartbeatOnly, Reply::Success, Reply::Success],
+            true,
+            true,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(requests.len(), 1, "internal upstream heartbeat must count");
+        assert!(body.contains("early text"));
+        assert!(body.contains("[DONE]"));
+        assert!(events.iter().all(|event| event.status_code == 200));
+    }
+
+    #[tokio::test]
     async fn oversized_reasoning_never_commits_an_unusable_response() {
         let (_, _, body, seen, _) = exercise_route(
             vec![Reply::LargeThinking, Reply::Success, Reply::Success],
@@ -812,7 +949,7 @@ mod tests {
     #[tokio::test]
     async fn deadline_skips_intermediate_cursor_targets() {
         let (_, _, body, seen, _) = exercise_route(
-            vec![Reply::ThinkingOnly, Reply::UnusedCursor, Reply::Success],
+            vec![Reply::SlowFirstPacket, Reply::UnusedCursor, Reply::Success],
             true,
             true,
             true,

@@ -17,9 +17,10 @@ pub struct CodexFallbackTarget {
 pub struct CodexFallbackConfig {
     /// Route inference exclusively through the ordered managed model chain.
     pub enabled: bool,
-    /// Earlier Cursor/Grok attempts must produce visible output within this
-    /// many seconds. Null disables the deadline; the final Antigravity
-    /// chain is never timed out.
+    /// Cursor/Grok attempts must receive the first upstream body packet within
+    /// this many seconds. Any nonempty packet disarms the deadline, including
+    /// reasoning/heartbeat data; it never limits total generation time. Null
+    /// disables it, and the final Antigravity chain has no such deadline.
     pub first_output_timeout_seconds: Option<u64>,
     /// Ordered provider/model choices, independent of the key's Codex group.
     pub targets: Vec<CodexFallbackTarget>,

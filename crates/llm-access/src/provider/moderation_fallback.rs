@@ -2,6 +2,7 @@
 //! rejection.
 
 mod chain;
+mod first_packet;
 
 use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
 
@@ -12,6 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use eventsource_stream::Eventsource;
+use first_packet::FirstPacket;
 use futures_util::StreamExt;
 use llm_access_anthropic_pool::{merge_usage, parse_usage_from_value, AnthropicUsageSummary};
 use llm_access_codex::{
@@ -247,6 +249,7 @@ fn fallback_account_label(meta: &ProviderUsageMetadata) -> String {
 async fn dispatch_fallback_attempt(
     mut input: ModerationFallbackInput,
     trace: ModerationFallbackTrace,
+    first_packet: Option<Arc<FirstPacket>>,
 ) -> Response {
     let protocol_family = resolved_protocol_family(input.provider_type, &input.endpoint);
     let api_key = input.config.api_key.trim();
@@ -263,7 +266,7 @@ async fn dispatch_fallback_attempt(
     }
 
     let target_model = input.config.model.trim().to_string();
-    let upstream_body = match rewrite_request_model(&input.body, &target_model) {
+    let mut upstream_body = match rewrite_request_model(&input.body, &target_model) {
         Ok(body) => body,
         Err(message) => {
             return fallback_preflight_failure(
@@ -277,6 +280,31 @@ async fn dispatch_fallback_attempt(
             .await;
         },
     };
+    // A buffered provider reply hides its first packet until generation ends.
+    // Request streaming internally for timed Cursor attempts, then assemble the
+    // same completed JSON contract when the caller requested a buffered reply.
+    let buffer_stream = first_packet.is_some()
+        && matches!(
+            input.response_adapter.upstream_endpoint(&input.endpoint),
+            "/v1/responses" | "/v1/messages"
+        )
+        && serde_json::from_slice::<Value>(&input.body)
+            .ok()
+            .is_some_and(|body| body["stream"] != true);
+    if buffer_stream {
+        let mut body: Value =
+            serde_json::from_slice(&upstream_body).expect("validated fallback JSON");
+        body["stream"] = json!(true);
+        upstream_body = Bytes::from(serde_json::to_vec(&body).expect("JSON serializes"));
+        let mut diagnostics = input
+            .usage_meta
+            .routing_diagnostics_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or_else(|| json!({}));
+        diagnostics["moderation_fallback_chain"]["internal_stream_for_first_packet"] = json!(true);
+        input.usage_meta.routing_diagnostics_json = Some(diagnostics.to_string());
+    }
     let upstream_url = match fallback_url(
         &input.config.base_url,
         input.response_adapter.upstream_endpoint(&input.endpoint),
@@ -377,7 +405,7 @@ async fn dispatch_fallback_attempt(
     input.usage_meta.mark_upstream_headers();
 
     let mut status = response.status();
-    let response_headers = response.headers().clone();
+    let mut response_headers = response.headers().clone();
     if response_headers
         .get("x-llm-access-context-incomplete")
         .is_some_and(|value| value == "true")
@@ -392,7 +420,8 @@ async fn dispatch_fallback_attempt(
             .to_string(),
         );
     }
-    if is_event_stream(&response_headers) {
+    let upstream_streaming = is_event_stream(&response_headers);
+    if upstream_streaming && !buffer_stream {
         return streaming_response(response, response_headers, ModerationFallbackStreamingInput {
             status,
             protocol_family,
@@ -400,10 +429,11 @@ async fn dispatch_fallback_attempt(
             upstream_body,
             target_model,
             trace,
+            first_packet,
         });
     }
 
-    let response_body = match read_limited_body(response).await {
+    let response_body = match read_limited_body(response, first_packet).await {
         Ok(body) => body,
         Err(message) => {
             return fallback_preflight_failure(
@@ -416,6 +446,30 @@ async fn dispatch_fallback_attempt(
             )
             .await;
         },
+    };
+    let response_body = if upstream_streaming && buffer_stream {
+        match completed_json_from_sse(&response_body, protocol_family) {
+            Ok(body) => {
+                response_headers.insert(
+                    header::CONTENT_TYPE,
+                    "application/json".parse().expect("content type"),
+                );
+                body
+            },
+            Err(message) => {
+                return fallback_preflight_failure(
+                    &mut input,
+                    protocol_family,
+                    StatusCode::BAD_GATEWAY,
+                    &message,
+                    "moderation_fallback_body",
+                    &trace,
+                )
+                .await
+            },
+        }
+    } else {
+        response_body
     };
     if status.is_success() && invalid_completed_response(&response_body) {
         status = StatusCode::BAD_GATEWAY;
@@ -526,6 +580,7 @@ fn adapt_completed_response(
 }
 
 struct ModerationFallbackStreamingInput {
+    first_packet: Option<Arc<FirstPacket>>,
     status: StatusCode,
     protocol_family: ProtocolFamily,
     input: ModerationFallbackInput,
@@ -547,6 +602,7 @@ fn streaming_response(
             response,
             response_headers,
             streaming.protocol_family,
+            streaming.first_packet,
             ModerationFallbackStreamGuard::new(
                 streaming.input,
                 streaming.status,
@@ -561,6 +617,7 @@ fn streaming_response(
             response,
             response_headers,
             tool_name_restore_map,
+            streaming.first_packet,
             ModerationFallbackStreamGuard::new(
                 streaming.input,
                 streaming.status,
@@ -576,10 +633,11 @@ fn passthrough_streaming_response(
     response: reqwest::Response,
     response_headers: HeaderMap,
     protocol_family: ProtocolFamily,
+    first_packet: Option<Arc<FirstPacket>>,
     mut guard: ModerationFallbackStreamGuard,
 ) -> Response {
     let status = guard.status;
-    let mut upstream_stream = fallback_body_stream(response);
+    let mut upstream_stream = fallback_body_stream(response, first_packet);
     let body = stream! {
         let mut observer = FallbackSseObserver::new(protocol_family);
         while let Some(chunk) = upstream_stream.next().await {
@@ -629,10 +687,11 @@ fn chat_streaming_response(
     response: reqwest::Response,
     mut response_headers: HeaderMap,
     tool_name_restore_map: BTreeMap<String, String>,
+    first_packet: Option<Arc<FirstPacket>>,
     mut guard: ModerationFallbackStreamGuard,
 ) -> Response {
     let status = guard.status;
-    let mut upstream_events = fallback_body_stream(response).eventsource();
+    let mut upstream_events = fallback_body_stream(response, first_packet).eventsource();
     let body = stream! {
         let mut observer = FallbackSseObserver::new(ProtocolFamily::OpenAi);
         let mut chat_metadata = ChatStreamMetadata::default();
@@ -1083,12 +1142,16 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
 
 fn fallback_body_stream(
     response: reqwest::Response,
+    first_packet: Option<Arc<FirstPacket>>,
 ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, io::Error>> + Send>> {
     Box::pin(stream! {
         let mut chunks = response.bytes_stream();
         loop {
             match tokio::time::timeout(FALLBACK_BODY_IDLE_TIMEOUT, chunks.next()).await {
-                Ok(Some(Ok(bytes))) => yield Ok(bytes),
+                Ok(Some(Ok(bytes))) => {
+                    if let Some(first_packet) = &first_packet { first_packet.observe(&bytes); }
+                    yield Ok(bytes);
+                },
                 Ok(Some(Err(error))) => { yield Err(io::Error::other(error)); return; },
                 Ok(None) => return,
                 Err(_) => {
@@ -1100,7 +1163,10 @@ fn fallback_body_stream(
     })
 }
 
-async fn read_limited_body(response: reqwest::Response) -> Result<Bytes, String> {
+async fn read_limited_body(
+    response: reqwest::Response,
+    first_packet: Option<Arc<FirstPacket>>,
+) -> Result<Bytes, String> {
     if response
         .content_length()
         .is_some_and(|length| length > MAX_FALLBACK_RESPONSE_BYTES as u64)
@@ -1115,12 +1181,47 @@ async fn read_limited_body(response: reqwest::Response) -> Result<Bytes, String>
     {
         let chunk =
             chunk.map_err(|error| format!("moderation fallback response failed: {error}"))?;
+        if let Some(first_packet) = &first_packet {
+            first_packet.observe(&chunk);
+        }
         if body.len().saturating_add(chunk.len()) > MAX_FALLBACK_RESPONSE_BYTES {
             return Err("moderation fallback response is too large".to_string());
         }
         body.extend_from_slice(&chunk);
     }
     Ok(Bytes::from(body))
+}
+
+fn completed_json_from_sse(bytes: &[u8], protocol: ProtocolFamily) -> Result<Bytes, String> {
+    let value = match protocol {
+        ProtocolFamily::Anthropic => {
+            llm_access_managed_protocol::anthropic::accumulate::message_from_sse(bytes)
+                .map_err(|error| error.to_string())?
+        },
+        ProtocolFamily::OpenAi => {
+            let mut decoder = SseDecoder::new(MAX_FALLBACK_RESPONSE_BYTES);
+            let mut response = None;
+            for event in decoder.push(bytes).map_err(|error| error.to_string())? {
+                if event.data.trim() == "[DONE]" {
+                    continue;
+                }
+                let value: Value =
+                    serde_json::from_str(&event.data).map_err(|error| error.to_string())?;
+                match value["type"].as_str() {
+                    Some("response.completed") => response = value.get("response").cloned(),
+                    Some("response.failed" | "error") => {
+                        return Err("Fallback stream failed before completion".into())
+                    },
+                    _ => {},
+                }
+            }
+            decoder.finish().map_err(|error| error.to_string())?;
+            response.ok_or_else(|| "Fallback stream ended before completion".to_string())?
+        },
+    };
+    serde_json::to_vec(&value)
+        .map(Bytes::from)
+        .map_err(|error| error.to_string())
 }
 
 fn build_downstream_response(status: StatusCode, headers: &HeaderMap, body: Body) -> Response {

@@ -105,20 +105,20 @@ impl ResponseFeedback {
             result["outcome"] = json!("configuration_changed");
             return result;
         }
-        let Some(p) = state
-            .partitions
-            .get_mut(id)
-            .filter(|p| Some(&p.target.credential) == self.injection.credential.as_ref())
-        else {
+        let Some(mut p) = state.partitions.get_mut(id).filter(|p| {
+            p.target.generation == self.injection.generation
+                && Some(&p.target.credential) == self.injection.credential.as_ref()
+        }) else {
             result["outcome"] = json!("account_changed");
             return result;
         };
+        let expected_blocks = p.target.blocks;
         p.slots
             .observe_time(&self.headers, self.headers_received_at_ms);
-        p.slots.acquire(p.target.blocks, &config, now);
+        p.slots.acquire(expected_blocks, &config, now);
         let value = self.headers.get(HEADER).and_then(|v| v.to_str().ok());
         if let Some(used) = &self.injection.snapshot {
-            let rejected = p.slots.observe(used, value, p.target.blocks, &config, now);
+            let rejected = p.slots.observe(used, value, expected_blocks, &config, now);
             p.shape_rejections += u64::from(rejected);
             result["response_state_rejected"] = json!(rejected);
         }
@@ -140,7 +140,7 @@ impl ResponseFeedback {
                 let admission = p.slots.offer(
                     ticket,
                     self.injection.response_egress.clone(),
-                    p.target.blocks,
+                    expected_blocks,
                     &config,
                     now,
                     TicketSource::Business,

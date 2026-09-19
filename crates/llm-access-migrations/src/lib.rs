@@ -556,6 +556,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_turn_state_model_fallback",
         sql: include_str!("../migrations/postgres/0106_codex_turn_state_model_fallback.sql"),
     },
+    SqlMigration {
+        version: 107,
+        name: "codex_turn_state_idle_lease",
+        sql: include_str!("../migrations/postgres/0107_codex_turn_state_idle_lease.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

@@ -116,7 +116,7 @@ pub(super) fn request(model: &str) -> PreparedGatewayRequest {
 fn offer(runtime: &TurnStateRuntime, injection: &Injection, value: Ticket) {
     let mut state = runtime.inner.lock();
     let config = state.config.clone();
-    let p = state
+    let mut p = state
         .partitions
         .get_mut(injection.partition.as_ref().expect("valid test fixture"))
         .expect("valid test fixture");
@@ -366,6 +366,7 @@ fn wire_injection_is_header_only_for_http_and_metadata_for_websocket() {
         diagnostic: json!({}),
         response_egress: egress(),
         epoch: 0,
+        generation: 0,
     };
     let request = injection
         .apply_http(reqwest::Client::new().post("http://127.0.0.1/responses"))
@@ -818,4 +819,119 @@ fn proxy_binding_is_opt_in_and_account_rebind_preserves_tickets() {
     // Editing the collection proxy catalog also preserves account-only tickets.
     runtime.invalidate_proxies();
     assert_eq!(runtime.status(&config)["sessions"][0]["ticket_count"], 1);
+}
+
+async fn advance_gc(seconds: u64) {
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    for _ in 0..256 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn select_gc_account(runtime: &TurnStateRuntime, config: &AdminRuntimeConfig) -> Injection {
+    runtime
+        .select(
+            &key("gc-key"),
+            &super::super::tests::codex_route_for_account("gc-account", "token"),
+            &auth("token"),
+            &request("gpt-6-astra"),
+            &HeaderMap::new(),
+            config,
+        )
+        .expect("selection")
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_pool_survives_thirty_minutes_and_only_business_requests_renew_it() {
+    let runtime = TurnStateRuntime::default();
+    let mut config = AdminRuntimeConfig::default();
+    config.codex_turn_state.collection_enabled = false;
+    let first = select_gc_account(&runtime, &config);
+    offer(&runtime, &first, ticket(chrono::Utc::now().timestamp_millis(), 10, 1));
+    advance_gc(1801).await;
+    assert_eq!(
+        runtime.status(&config)["sessions"]
+            .as_array()
+            .expect("sessions")
+            .len(),
+        1
+    );
+    assert_eq!(runtime.status(&config)["sessions"][0]["gc_remaining_seconds"], 1799);
+    let renewed = select_gc_account(&runtime, &config);
+    assert!(renewed.value().is_some());
+    assert_eq!(first.generation, renewed.generation);
+    advance_gc(1799).await;
+    assert_eq!(runtime.status(&config)["sessions"][0]["gc_remaining_seconds"], 1801);
+    // A response and admin polling do not extend the business lease.
+    offer(&runtime, &renewed, ticket(chrono::Utc::now().timestamp_millis() + 1000, 10, 2));
+    advance_gc(1801).await;
+    let status = runtime.status(&config);
+    assert_eq!(status["sessions"], json!([]));
+    assert_eq!(status["keys"], json!([]));
+    assert_eq!(status["gc"]["accounts_reclaimed"], 1);
+    assert_eq!(status["gc"]["keys_reclaimed"], 1);
+    let recreated = select_gc_account(&runtime, &config);
+    assert_ne!(recreated.generation, first.generation);
+    assert!(recreated.value().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn policy_edits_recompute_from_business_activity_and_old_cleanup_cannot_remove_new_pool() {
+    let runtime = TurnStateRuntime::default();
+    let mut config = AdminRuntimeConfig::default();
+    config.codex_turn_state.state_ttl_seconds = 120;
+    config.codex_turn_state.refresh_before_seconds = 30;
+    config.codex_turn_state.idle_lifetime_seconds = 120;
+    select_gc_account(&runtime, &config);
+    advance_gc(60).await;
+    config.codex_turn_state.idle_lifetime_seconds = 240;
+    assert_eq!(runtime.status(&config)["sessions"][0]["gc_remaining_seconds"], 180);
+    advance_gc(60).await;
+    assert_eq!(runtime.status(&config)["sessions"][0]["gc_remaining_seconds"], 120);
+    advance_gc(60).await;
+    // Shortening cannot remove already queued Arcs; old slots drain naturally.
+    config.codex_turn_state.idle_lifetime_seconds = 120;
+    runtime.configure(&config);
+    assert_eq!(runtime.status(&config)["sessions"][0]["gc_remaining_seconds"], 60);
+    advance_gc(60).await;
+    assert_eq!(runtime.status(&config)["sessions"], json!([]));
+    let fresh = select_gc_account(&runtime, &config);
+    advance_gc(60).await;
+    assert_eq!(runtime.status(&config)["sessions"][0]["gc_remaining_seconds"], 60);
+    assert!(runtime
+        .inner
+        .lock()
+        .partitions
+        .get(fresh.partition.as_ref().expect("id"))
+        .is_some());
+    advance_gc(60).await;
+    assert_eq!(runtime.status(&config)["sessions"], json!([]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_business_response_cannot_populate_recreated_idle_pool() {
+    let runtime = Arc::new(TurnStateRuntime::default());
+    let config = AdminRuntimeConfig::default();
+    let selected = select_gc_account(&runtime, &config);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HEADER,
+        ticket(chrono::Utc::now().timestamp_millis(), 10, 1)
+            .value
+            .parse()
+            .expect("header"),
+    );
+    let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+    runtime.observe(&selected, &headers, 200, &mut meta);
+    observe_completion(&meta, r#"{"type":"response.completed"}"#);
+    advance_gc(3600).await;
+    select_gc_account(&runtime, &config);
+    let result = meta
+        .codex_turn_state_feedback
+        .as_ref()
+        .expect("feedback")
+        .routing_diagnostics(axum::http::StatusCode::OK, &meta);
+    let result: Value = serde_json::from_str(&result).expect("feedback JSON");
+    assert_eq!(result["codex_turn_state_collection"]["outcome"], "account_changed");
+    assert_eq!(runtime.status(&config)["sessions"][0]["ticket_count"], 0);
 }

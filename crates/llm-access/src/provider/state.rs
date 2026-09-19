@@ -36,6 +36,12 @@ use crate::{
 };
 
 impl ProviderState {
+    /// Shared idle-GC wheel for runtime components. Pass this same Arc to new
+    /// consumers so they share the existing memory structure and driver task.
+    pub fn gc_wheel(&self) -> Arc<llm_access_support::gc::GcWheel> {
+        self.gc_wheel.clone()
+    }
+
     pub(crate) fn turn_state(&self) -> Arc<super::codex_turn_state::TurnStateRuntime> {
         self.codex_turn_state.clone()
     }
@@ -133,6 +139,7 @@ impl ProviderState {
         geoip: GeoIpResolver,
         kiro_latency_ranker: Arc<KiroLatencyRanker>,
     ) -> Self {
+        let gc_wheel = llm_access_support::gc::GcWheel::new();
         Self {
             control_store,
             route_store,
@@ -146,7 +153,10 @@ impl ProviderState {
             request_limiter: Arc::new(RequestLimiter::default()),
             rpm_limiter: Arc::new(RpmLimiter::default()),
             codex_session_capacity: Arc::new(super::codex_capacity::CodexSessionCapacity::default()),
-            codex_turn_state: Arc::new(super::codex_turn_state::TurnStateRuntime::default()),
+            codex_turn_state: Arc::new(super::codex_turn_state::TurnStateRuntime::new(
+                gc_wheel.clone(),
+            )),
+            gc_wheel,
             codex_account_cooldowns: Arc::new(CodexAccountCooldowns::default()),
             anthropic_channel_cooldowns: Arc::new(AnthropicChannelCooldowns::default()),
             codex_session_affinity: Arc::new(CodexSessionAffinity::default()),

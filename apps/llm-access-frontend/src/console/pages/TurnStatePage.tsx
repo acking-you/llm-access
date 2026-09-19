@@ -59,6 +59,7 @@ export function TurnStatePage() {
     { key: "active", label: "Active", render: (r) => <TicketCell value={r.active} ttl={numberValue(config.state_ttl_seconds, 3600)} /> },
     { key: "tickets", label: "票据池（到期顺序）", render: (r) => <details><summary>{text(r.ticket_count, "0")} / {text(r.ticket_capacity, "5")} 张 · 展开查看</summary>{listAt(r, "tickets").map((ticket) => <div key={text(ticket.fingerprint)} style={{ marginTop: 8 }}><TicketCell value={ticket} ttl={numberValue(config.state_ttl_seconds, 3600)} /></div>)}</details> },
     { key: "last_result", label: "采集状态", render: (r) => <><Pill tone={r.collecting ? "info" : r.rejected_status ? "danger" : "neutral"}>{r.collecting ? "采集中" : turnStateOutcome(r.last_result)}</Pill><div className="small">{r.rejected_status ? `暂停：HTTP ${text(r.rejected_status)}` : `采集冷却至 ${numberValue(r.next_probe_at_ms) ? formatTime(r.next_probe_at_ms) : "待调度"}`}</div></> },
+    { key: "gc_expires_at_ms", label: "闲置回收", render: (r) => <><div>剩余 {Math.ceil(numberValue(r.gc_remaining_seconds) / 60)} 分钟</div><div className="small">最近请求：{formatTime(r.last_used_at_ms)}</div><div className="small">预计回收：{formatTime(r.gc_expires_at_ms)}</div></> },
     { key: "accepted", label: "采集 / 接受 / 注入", render: (r) => `${compactNumber(r.probes)} / ${compactNumber(r.accepted)} / ${compactNumber(r.injections)}` },
     { key: "business_accepted", label: "业务回票 / 入池", render: (r) => `${compactNumber(r.business_responses)} / ${compactNumber(r.business_accepted)}` },
     { key: "shape_rejections", label: "响应拒票", render: (r) => compactNumber(r.shape_rejections) },
@@ -76,7 +77,8 @@ export function TurnStatePage() {
       { label: "采集请求", value: compactNumber(total.probes), hint: `${compactNumber(total.accepted)} 次接受 · ${compactNumber(total.input_tokens)} input / ${compactNumber(total.output_tokens)} output · ${compactNumber(total.usage_missing_events)} 次用量未知` },
     ]} />
     <Panel title="账号票据池" meta={`本节点内存 · 调度器最近扫描：${snapshot.scheduler_last_scan_at_ms ? formatTime(snapshot.scheduler_last_scan_at_ms) : "尚未扫描"}`}>
-      <p className="muted small">代理组仅用于后台采集，默认不改变业务请求的账号代理；只有开启「票据绑定代理」才跟随票据出口。账号首次转发请求后进入采集池，闲置后释放。每账号最多五张票据，优先替换最早到期的票据。正常请求完整成功后可补票；全局开关仅控制后台探测，Key 开关统一控制所有请求的获取和注入，包括 Compact 和 Guardian。探测会消耗账号用量；块数是 ccodex 的本地判定规则。</p>
+      <p className="muted small">代理组仅用于后台采集，默认不改变业务请求的账号代理；只有开启「票据绑定代理」才跟随票据出口。账号首次转发请求后进入采集池；每次业务请求延长闲置保留期，当前为 {numberValue(config.idle_lifetime_seconds, 3600)} 秒（默认 1 小时，不能短于票据有效期）。后台采集和页面刷新不会续期；关闭采集后仍会按期回收。缩短保留期不会提前撤销旧的到期安排。每账号最多五张票据，优先替换最早到期的票据。正常请求完整成功后可补票；全局开关仅控制后台探测，Key 开关统一控制所有请求的获取和注入，包括 Compact 和 Guardian。探测会消耗账号用量；块数是 ccodex 的本地判定规则。</p>
+      <p className="muted small">本进程累计回收 {text(asObject(snapshot.gc).accounts_reclaimed, "0")} 个账号池、{text(asObject(snapshot.gc).keys_reclaimed, "0")} 个 Key 观测项。续期只延长账号池保留时间，票据自身仍按签发时间过期。</p>
       <DataTable rows={sessions} columns={columns} emptyTitle="尚无活跃采集账号" emptyDescription="Codex 账号转发请求后，共享后台调度器会开始维护最多五张票据；正常业务响应也会补充票据。" />
     </Panel>
     <Panel title="代理组" meta="复用系统代理槽位及当前节点的连接配置" actions={<button onClick={() => { setGroup({ id: crypto.randomUUID(), name: "", enabled: true, proxy_config_ids: [] }); setDialogError(null); }}>新建代理组</button>}>

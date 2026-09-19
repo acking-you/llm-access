@@ -90,10 +90,6 @@ impl RefreshTaskProvider for Collector {
         let now = chrono::Utc::now().timestamp_millis();
         let mut state = self.runtime.inner.lock();
         state.last_inventory_ms = Some(now);
-        let idle = config.codex_turn_state.idle_lifetime_seconds as i64 * 1000;
-        state
-            .partitions
-            .retain(|_, p| p.probing || now - p.last_used_ms <= idle);
         if !config.codex_turn_state.collection_enabled {
             return Ok(vec![]);
         }
@@ -127,14 +123,16 @@ impl RefreshTaskProvider for Collector {
             let target = task
                 .payload::<Target>()
                 .context("missing turn-state target")?;
-            let Some(p) = state.partitions.get_mut(&target.id) else {
+            let Some(mut p) = state.partitions.get_mut(&target.id) else {
                 return Ok(());
             };
-            if p.probing
+            let blocks = p.target.blocks;
+            if p.target.generation != target.generation
+                || p.probing
                 || p.next_probe_ms > now
                 || !p
                     .slots
-                    .needs_collection(p.target.blocks, &config.codex_turn_state, now)
+                    .needs_collection(blocks, &config.codex_turn_state, now)
             {
                 return Ok(());
             }
@@ -161,7 +159,7 @@ impl RefreshTaskProvider for Collector {
             if state
                 .rejections
                 .get(&target.credential)
-                .is_some_and(|(_, until)| *until > now)
+                .is_some_and(|value| value.1 > now)
             {
                 return Ok(());
             }
@@ -179,16 +177,16 @@ impl RefreshTaskProvider for Collector {
                 })
                 .collect();
             let epoch = state.epoch;
-            let Some(p) = state.partitions.get_mut(&target.id) else {
+            let Some(mut p) = state.partitions.get_mut(&target.id) else {
                 return Ok(());
             };
-            if p.probing
+            let blocks = p.target.blocks;
+            if p.target.generation != target.generation
+                || p.probing
                 || p.next_probe_ms > now
-                || now - p.last_used_ms
-                    > config.codex_turn_state.idle_lifetime_seconds as i64 * 1000
                 || !p
                     .slots
-                    .needs_collection(p.target.blocks, &config.codex_turn_state, now)
+                    .needs_collection(blocks, &config.codex_turn_state, now)
             {
                 return Ok(());
             }
@@ -201,6 +199,7 @@ impl RefreshTaskProvider for Collector {
             runtime: self.runtime.clone(),
             id: target.id.clone(),
             credential: target.credential.clone(),
+            generation: target.generation,
             cooldown: config.codex_turn_state.probe_cooldown_seconds,
         };
         if egresses.is_empty() {
@@ -220,7 +219,14 @@ impl RefreshTaskProvider for Collector {
             .resolve_codex_account_route(&target.account_name)
             .await?
         else {
-            self.runtime.inner.lock().partitions.remove(&target.id);
+            let mut state = self.runtime.inner.lock();
+            if state
+                .partitions
+                .get(&target.id)
+                .is_some_and(|p| p.target.generation == target.generation)
+            {
+                state.partitions.remove(&target.id);
+            }
             return Ok(());
         };
         let blocked = if route
@@ -286,11 +292,9 @@ impl RefreshTaskProvider for Collector {
         ]);
         if credential != target.credential {
             let mut state = self.runtime.inner.lock();
-            if state
-                .partitions
-                .get(&target.id)
-                .is_some_and(|p| p.target.credential == target.credential)
-            {
+            if state.partitions.get(&target.id).is_some_and(|p| {
+                p.target.generation == target.generation && p.target.credential == target.credential
+            }) {
                 state.partitions.remove(&target.id);
             }
             return Ok(());
@@ -306,13 +310,15 @@ impl RefreshTaskProvider for Collector {
                 proxy: route.proxy.clone(),
             }];
         }
-        if let Some(p) = self
+        if let Some(mut p) = self
             .runtime
             .inner
             .lock()
             .partitions
             .get_mut(&target.id)
-            .filter(|p| p.target.credential == target.credential)
+            .filter(|p| {
+                p.target.generation == target.generation && p.target.credential == target.credential
+            })
         {
             p.target.blocks = super::expected_blocks(&config.codex_turn_state, &auth);
             p.target.account_egress.proxy = route.proxy.clone();
@@ -324,10 +330,12 @@ impl RefreshTaskProvider for Collector {
             {
                 let mut state = self.runtime.inner.lock();
                 if state.epoch != epoch
-                    || !state.partitions.get_mut(&target.id).is_some_and(|p| {
-                        p.target.credential == target.credential
+                    || !state.partitions.get_mut(&target.id).is_some_and(|mut p| {
+                        let blocks = p.target.blocks;
+                        p.target.generation == target.generation
+                            && p.target.credential == target.credential
                             && p.slots.needs_collection(
-                                p.target.blocks,
+                                blocks,
                                 &config.codex_turn_state,
                                 chrono::Utc::now().timestamp_millis(),
                             )
@@ -433,7 +441,10 @@ impl RefreshTaskProvider for Collector {
                     .lock()
                     .partitions
                     .get(&target.id)
-                    .is_some_and(|p| p.target.credential == target.credential)
+                    .is_some_and(|p| {
+                        p.target.generation == target.generation
+                            && p.target.credential == target.credential
+                    })
                 {
                     self.deps
                         .codex_account_cooldowns
@@ -447,9 +458,10 @@ impl RefreshTaskProvider for Collector {
             }
             if accepted {
                 let mut state = self.runtime.inner.lock();
-                if let Some(p) = state.partitions.get_mut(&target.id) {
+                if let Some(mut p) = state.partitions.get_mut(&target.id) {
+                    let blocks = p.target.blocks;
                     if !p.slots.needs_collection(
-                        p.target.blocks,
+                        blocks,
                         &config.codex_turn_state,
                         chrono::Utc::now().timestamp_millis(),
                     ) {
@@ -466,17 +478,20 @@ struct RoundGuard {
     runtime: Arc<TurnStateRuntime>,
     id: String,
     credential: String,
+    generation: u64,
     cooldown: u64,
 }
 impl Drop for RoundGuard {
     fn drop(&mut self) {
-        if let Some(p) = self
+        if let Some(mut p) = self
             .runtime
             .inner
             .lock()
             .partitions
             .get_mut(&self.id)
-            .filter(|p| p.target.credential == self.credential)
+            .filter(|p| {
+                p.target.generation == self.generation && p.target.credential == self.credential
+            })
         {
             p.probing = false;
             p.next_probe_ms = chrono::Utc::now().timestamp_millis() + self.cooldown as i64 * 1000;
@@ -566,8 +581,22 @@ impl Collector {
         let now = chrono::Utc::now().timestamp_millis();
         let mut state = self.runtime.inner.lock();
         let config = state.config.clone();
+        let rejection_deadline = state
+            .partitions
+            .values()
+            .filter(|p| p.target.credential == target.credential)
+            .map(|p| p.last_used + Duration::from_secs(config.idle_lifetime_seconds))
+            .max();
         // Rejections survive configuration changes; publishing tickets does not.
-        if let Some(status) = outcome.rejected_status {
+        if let (Some(status), Some(rejection_deadline)) = (
+            outcome.rejected_status.filter(|_| {
+                state
+                    .partitions
+                    .values()
+                    .any(|p| p.target.credential == target.credential)
+            }),
+            rejection_deadline,
+        ) {
             let until = if status == 429 {
                 now + outcome
                     .retry_after_seconds
@@ -579,7 +608,7 @@ impl Collector {
             };
             state
                 .rejections
-                .insert(target.credential.clone(), (status, until));
+                .insert(target.credential.clone(), (status, until), rejection_deadline);
         }
         // Keep metadata for returned tickets even when the response failed or
         // was incomplete. Only the completed-response candidate may enter slots.
@@ -594,7 +623,9 @@ impl Collector {
         let expected_blocks = state
             .partitions
             .get(&target.id)
-            .filter(|p| p.target.credential == target.credential)
+            .filter(|p| {
+                p.target.generation == target.generation && p.target.credential == target.credential
+            })
             .map_or(target.blocks, |p| p.target.blocks);
         let ticket_observation = outcome
             .headers
@@ -609,19 +640,18 @@ impl Collector {
         let mut accepted = false;
         let mut reason = outcome.reason;
         if state.epoch == epoch && state.config.collection_enabled {
-            if let Some(p) = state
-                .partitions
-                .get_mut(&target.id)
-                .filter(|p| p.target.credential == target.credential)
-            {
+            if let Some(mut p) = state.partitions.get_mut(&target.id).filter(|p| {
+                p.target.generation == target.generation && p.target.credential == target.credential
+            }) {
+                let blocks = p.target.blocks;
                 p.slots
                     .observe_time(&outcome.headers, outcome.headers_received_at_ms);
-                p.slots.acquire(p.target.blocks, &config, now);
+                p.slots.acquire(blocks, &config, now);
                 if let (Some(ticket), Some(egress)) = (outcome.ticket, egress) {
                     let admission = p.slots.offer(
                         ticket,
                         egress.clone(),
-                        p.target.blocks,
+                        blocks,
                         &config,
                         now,
                         TicketSource::Background,
@@ -638,6 +668,8 @@ impl Collector {
                 p.last_probe_ms = Some(now);
                 p.last_result = reason;
                 pool_size = p.slots.len();
+            } else {
+                reason = "account_changed";
             }
         } else {
             reason = "configuration_changed";
@@ -911,10 +943,14 @@ mod tests {
                 &config,
             )
             .expect("selection");
-        let target = runtime.inner.lock().partitions
-            [selected.partition.as_ref().expect("partition")]
-        .target
-        .clone();
+        let target = runtime
+            .inner
+            .lock()
+            .partitions
+            .get(selected.partition.as_ref().expect("partition"))
+            .expect("pool")
+            .target
+            .clone();
         let store = Arc::new(crate::provider::tests::RecordingControlStore::default());
         let provider = ProviderState::new(
             store.clone(),
@@ -964,7 +1000,17 @@ mod tests {
                 .await
                 .expect("durable history");
             assert!(!accepted);
-            assert_eq!(runtime.inner.lock().partitions[&target.id].slots.len(), 0);
+            assert_eq!(
+                runtime
+                    .inner
+                    .lock()
+                    .partitions
+                    .get(&target.id)
+                    .expect("pool")
+                    .slots
+                    .len(),
+                0
+            );
             let events = store.usage_events.lock().expect("events");
             assert_eq!(events.len(), index + 1);
             let event = events.last().expect("persisted event");
@@ -998,6 +1044,91 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn gc_during_probe_records_result_but_never_updates_recreated_pool() {
+        use super::super::tests::{auth, key, request, ticket};
+        let runtime = Arc::new(TurnStateRuntime::default());
+        let config = llm_access_core::store::AdminRuntimeConfig::default();
+        let route = crate::provider::tests::codex_route_for_account("a", "token");
+        let select = || {
+            runtime
+                .select(
+                    &key("key"),
+                    &route,
+                    &auth("token"),
+                    &request("gpt-6-astra"),
+                    &HeaderMap::new(),
+                    &config,
+                )
+                .expect("selection")
+        };
+        let selected = select();
+        let id = selected.partition.expect("id");
+        let target = runtime
+            .inner
+            .lock()
+            .partitions
+            .get(&id)
+            .expect("pool")
+            .target
+            .clone();
+        let epoch = runtime.inner.lock().epoch;
+        runtime
+            .inner
+            .lock()
+            .partitions
+            .get_mut(&id)
+            .expect("pool")
+            .probing = true;
+        let round = RoundGuard {
+            runtime: runtime.clone(),
+            id: id.clone(),
+            credential: target.credential.clone(),
+            generation: target.generation,
+            cooldown: 180,
+        };
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        for _ in 0..256 {
+            tokio::task::yield_now().await;
+        }
+        assert!(runtime.inner.lock().partitions.is_empty(), "probing does not renew idle lease");
+        select();
+        let provider = ProviderState::new(
+            Arc::new(crate::provider::tests::TestStore),
+            Arc::new(llm_access_core::store::EmptyProviderRouteStore),
+        );
+        let collector = Collector {
+            runtime: runtime.clone(),
+            deps: provider.dispatch_deps(),
+            proxy_store: Arc::new(llm_access_core::store::EmptyAdminProxyStore),
+        };
+        let mut outcome = ProbeOutcome::failure("accepted");
+        let ticket = ticket(chrono::Utc::now().timestamp_millis(), 10, 1);
+        outcome
+            .headers
+            .insert(HEADER, ticket.value.parse().expect("header"));
+        outcome.ticket = Some(ticket);
+        outcome.attempted = true;
+        outcome.status = Some(200);
+        let (accepted, _) = collector.finish_event_in_memory(
+            &target,
+            Some(&target.account_egress),
+            epoch,
+            outcome,
+            20,
+        );
+        assert!(!accepted);
+        drop(round);
+        let state = runtime.inner.lock();
+        assert_eq!(state.partitions.get(&id).expect("pool").slots.len(), 0);
+        assert_eq!(
+            state.partitions.get(&id).expect("pool").next_probe_ms,
+            0,
+            "old guard cannot cool down new pool"
+        );
+        assert_eq!(state.events.front().expect("probe event").result, "account_changed");
+    }
+
     #[test]
     fn delayed_probe_keeps_account_ticket_and_uses_header_receipt_time() {
         use super::super::tests::{auth, key, request, ticket};
@@ -1015,7 +1146,14 @@ mod tests {
             )
             .expect("valid test fixture");
         let id = selected.partition.as_ref().expect("valid test fixture");
-        let target = runtime.inner.lock().partitions[id].target.clone();
+        let target = runtime
+            .inner
+            .lock()
+            .partitions
+            .get(id)
+            .expect("pool")
+            .target
+            .clone();
         let epoch = runtime.inner.lock().epoch;
         let provider = ProviderState::new(
             Arc::new(crate::provider::tests::TestStore),
@@ -1166,6 +1304,7 @@ mod tests {
         };
         let target = Target {
             id: "a".into(),
+            generation: 1,
             credential: "credential".into(),
             account_name: "a".into(),
             model: "gpt-6-astra".into(),

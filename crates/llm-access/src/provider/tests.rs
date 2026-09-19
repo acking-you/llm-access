@@ -11620,7 +11620,9 @@ async fn codex_chat_reviewed_block_uses_cursor_responses_fallback_and_restores_c
         Some("Bearer cursor-fallback-secret")
     );
     assert_eq!(fallback_requests[0].body["model"], "grok-4.6");
-    assert_eq!(fallback_requests[0].body["stream"], false);
+    // The client remains non-streaming; the timed Cursor hop observes packets
+    // internally.
+    assert_eq!(fallback_requests[0].body["stream"], true);
     assert_eq!(fallback_requests[0].body["tools"][0]["name"], "web_search");
     drop(fallback_requests);
     assert_eq!(

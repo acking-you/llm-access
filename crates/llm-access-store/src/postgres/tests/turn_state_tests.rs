@@ -434,3 +434,55 @@ async fn turn_state_background_rollup_persists_account_only_and_replay_is_idempo
         .expect("key rollups");
     assert!(rows.is_empty());
 }
+
+#[tokio::test]
+async fn turn_state_idle_lease_migration_covers_ttl_and_preserves_longer_settings() {
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let _guard = test_db_guard().await;
+    reset_test_db(&url).await.expect("isolated database");
+    let repo = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("repo");
+    repo.update_admin_runtime_config(repo.get_admin_runtime_config().await.expect("defaults"))
+        .await
+        .expect("runtime row");
+    let client = SqlxClient::connect(&url).await.expect("client");
+    for (old, expected) in [
+        (serde_json::json!({}), 3600),
+        (serde_json::json!({"idle_lifetime_seconds":1800}), 3600),
+        (serde_json::json!({"idle_lifetime_seconds":7200}), 7200),
+        (
+            serde_json::json!({"idle_lifetime_seconds":300,"state_ttl_seconds":600,"refresh_before_seconds":120}),
+            600,
+        ),
+    ] {
+        let mut old = old;
+        old["collection_model"] = serde_json::json!("custom-probe");
+        old["bind_ticket_to_proxy"] = serde_json::json!(true);
+        // This fixture intentionally bypasses the new validation to represent
+        // stored configuration from the previous version.
+        client
+            .batch_execute(&format!(
+                "DELETE FROM llm_access_schema_migrations WHERE version = 107; UPDATE \
+                 llm_runtime_config SET codex_turn_state_json = '{}';",
+                old
+            ))
+            .await
+            .expect("old config");
+        let migrated = PostgresControlRepository::connect(&url, None)
+            .await
+            .expect("migration");
+        let saved = migrated
+            .get_admin_runtime_config()
+            .await
+            .expect("saved")
+            .codex_turn_state;
+        assert_eq!(saved.idle_lifetime_seconds, expected);
+        assert_eq!(saved.collection_model, "custom-probe");
+        assert!(saved.bind_ticket_to_proxy);
+        assert!(saved.validate(&[]).is_ok());
+    }
+}

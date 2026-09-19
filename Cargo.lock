@@ -5082,6 +5082,7 @@ dependencies = [
  "http",
  "lettre",
  "llm-access-core",
+ "parking_lot",
  "pulldown-cmark",
  "reqwest 0.12.28",
  "serde",

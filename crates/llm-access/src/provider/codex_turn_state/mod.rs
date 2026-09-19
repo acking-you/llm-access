@@ -7,7 +7,11 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::http::HeaderMap;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -18,6 +22,7 @@ use llm_access_core::store::{
     AdminProxyConfig, AdminRuntimeConfig, AuthenticatedKey, CodexTurnStateConfig,
     ProviderCodexRoute, ProviderProxyConfig, ProxyGroup, TurnStateAccountMode, TurnStateFallback,
 };
+use llm_access_support::gc::{GcMap, GcWheel};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -26,7 +31,7 @@ use state::{
     expected_length, Slots, Snapshot, TicketObservation, TicketSource, TicketStatus, HEADER,
     MAX_TICKETS,
 };
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, time::Instant};
 
 use super::{usage_meta::merge_routing_diagnostics_json, CodexAuthSnapshot, ProviderUsageMetadata};
 
@@ -65,6 +70,7 @@ impl Egress {
 #[derive(Clone)]
 struct Target {
     id: String,
+    generation: u64,
     credential: String,
     account_name: String,
     model: String,
@@ -77,6 +83,7 @@ struct Partition {
     target: Target,
     slots: Slots,
     last_used_ms: i64,
+    last_used: Instant,
     next_probe_ms: i64,
     probing: bool,
     probes: u64,
@@ -89,18 +96,25 @@ struct Partition {
     last_probe_ms: Option<i64>,
 }
 
-#[derive(Default)]
 struct RuntimeState {
     config: CodexTurnStateConfig,
     groups: Vec<ProxyGroup>,
     epoch: u64,
-    partitions: HashMap<String, Partition>,
+    next_generation: u64,
+    partitions: GcMap<String, Partition>,
     proxies: HashMap<String, Egress>,
-    rejections: HashMap<String, (u16, i64)>,
+    rejections: GcMap<String, (u16, i64)>,
     events: VecDeque<ProbeEvent>,
-    keys: HashMap<String, KeyStatus>,
+    keys: GcMap<String, KeyStatus>,
     totals: ProbeTotals,
     last_inventory_ms: Option<i64>,
+}
+
+#[cfg(test)]
+impl Default for RuntimeState {
+    fn default() -> Self {
+        TurnStateRuntime::new(GcWheel::new()).inner.into_inner()
+    }
 }
 
 pub(crate) struct TurnStateRuntime {
@@ -108,12 +122,10 @@ pub(crate) struct TurnStateRuntime {
     probe_slot: Semaphore,
 }
 
+#[cfg(test)]
 impl Default for TurnStateRuntime {
     fn default() -> Self {
-        Self {
-            inner: Mutex::new(RuntimeState::default()),
-            probe_slot: Semaphore::new(1),
-        }
+        Self::new(GcWheel::new())
     }
 }
 
@@ -179,6 +191,8 @@ struct KeyStatus {
     compact_requests: u64,
     compact_injected_requests: u64,
     last_seen_ms: i64,
+    #[serde(skip)]
+    last_seen: Instant,
 }
 
 #[derive(Serialize)]
@@ -196,6 +210,8 @@ struct PartitionStatus {
     next_probe_at_ms: i64,
     last_probe_at_ms: Option<i64>,
     last_used_at_ms: i64,
+    gc_expires_at_ms: i64,
+    gc_remaining_seconds: u64,
     last_result: &'static str,
     probes: u64,
     accepted: u64,
@@ -212,6 +228,7 @@ struct PartitionStatus {
 pub(super) struct Injection {
     key_id: String,
     partition: Option<String>,
+    generation: u64,
     credential: Option<String>,
     expected_blocks: u32,
     snapshot: Option<Snapshot>,
@@ -247,7 +264,7 @@ impl Injection {
     pub fn capture(&self, runtime: &TurnStateRuntime, meta: &mut ProviderUsageMetadata) {
         meta.codex_turn_state_feedback = None;
         let mut state = runtime.inner.lock();
-        if let Some(key) = state.keys.get_mut(&self.key_id) {
+        if let Some(mut key) = state.keys.get_mut(&self.key_id) {
             if self.diagnostic["is_compact"] == true {
                 key.compact_requests += 1;
                 key.compact_injected_requests += u64::from(self.snapshot.is_some());
@@ -261,10 +278,11 @@ impl Injection {
             }
         }
         if self.snapshot.is_some() {
-            if let Some(p) = self
+            if let Some(mut p) = self
                 .partition
                 .as_ref()
                 .and_then(|id| state.partitions.get_mut(id))
+                .filter(|p| p.target.generation == self.generation)
             {
                 p.injections += 1;
             }
@@ -354,13 +372,48 @@ impl Injection {
 }
 
 impl TurnStateRuntime {
+    pub(crate) fn new(gc: Arc<GcWheel>) -> Self {
+        Self {
+            inner: Mutex::new(RuntimeState {
+                config: CodexTurnStateConfig::default(),
+                groups: Vec::new(),
+                epoch: 0,
+                next_generation: 0,
+                partitions: GcMap::new(gc.clone()),
+                rejections: GcMap::new(gc.clone()),
+                keys: GcMap::new(gc),
+                proxies: HashMap::new(),
+                events: VecDeque::new(),
+                totals: ProbeTotals::default(),
+                last_inventory_ms: None,
+            }),
+            probe_slot: Semaphore::new(1),
+        }
+    }
+
     pub(crate) fn configure(&self, config: &AdminRuntimeConfig) {
         let mut state = self.inner.lock();
         if state.config != config.codex_turn_state || state.groups != config.proxy_groups {
             let shape_changed = state.config.account_mode != config.codex_turn_state.account_mode
                 || state.config.baseline_blocks != config.codex_turn_state.baseline_blocks
                 || state.config.team_blocks != config.codex_turn_state.team_blocks;
-            for p in state.partitions.values_mut() {
+            let idle_changed =
+                state.config.idle_lifetime_seconds != config.codex_turn_state.idle_lifetime_seconds;
+            let idle = Duration::from_secs(config.codex_turn_state.idle_lifetime_seconds);
+            if idle_changed {
+                // Only extend references: slots already holding an Arc drain at
+                // their original deadline, even when the policy gets shorter.
+                for p in state.partitions.values() {
+                    state.partitions.renew(&p.target.id, p.last_used + idle);
+                    state
+                        .rejections
+                        .renew(&p.target.credential, p.last_used + idle);
+                }
+                for k in state.keys.values() {
+                    state.keys.renew(&k.key_id, k.last_seen + idle);
+                }
+            }
+            for mut p in state.partitions.values_mut() {
                 p.target.model = config.codex_turn_state.collection_model.clone();
                 if shape_changed {
                     p.slots = Slots::default();
@@ -379,7 +432,7 @@ impl TurnStateRuntime {
         state.proxies.clear();
         if state.config.bind_ticket_to_proxy {
             state.epoch = state.epoch.wrapping_add(1);
-            for p in state.partitions.values_mut() {
+            for mut p in state.partitions.values_mut() {
                 p.slots.retain(|s| s.egress.id.is_none());
             }
         }
@@ -405,7 +458,7 @@ impl TurnStateRuntime {
         if state.proxies != proxies {
             if state.config.bind_ticket_to_proxy {
                 state.epoch = state.epoch.wrapping_add(1);
-                for p in state.partitions.values_mut() {
+                for mut p in state.partitions.values_mut() {
                     p.slots.retain(|s| {
                         s.egress
                             .id
@@ -438,19 +491,8 @@ impl TurnStateRuntime {
         diagnostic["is_guardian"] = json!(is_guardian);
         diagnostic["transport"] = json!("http");
         let mut state = self.inner.lock();
-        let idle_ms = state.config.idle_lifetime_seconds as i64 * 1000;
-        state
-            .partitions
-            .retain(|_, p| p.probing || now - p.last_used_ms <= idle_ms);
-        state.keys.retain(|_, k| now - k.last_seen_ms <= idle_ms);
-        let credentials: HashSet<_> = state
-            .partitions
-            .values()
-            .map(|p| p.target.credential.clone())
-            .collect();
-        state
-            .rejections
-            .retain(|credential, (_, until)| *until > now && credentials.contains(credential));
+        let touched = Instant::now();
+        let deadline = touched + Duration::from_secs(state.config.idle_lifetime_seconds);
         let routing_override = super::codex_auth::codex_account_routing_override(headers);
         let credential = digest_parts(&[
             &auth.access_token,
@@ -467,53 +509,79 @@ impl TurnStateRuntime {
         ]);
         let policy = state.config.clone();
         let blocks = expected_blocks(&policy, auth);
-        if state
+        let credential_changed = state
             .partitions
             .get(&id)
-            .is_some_and(|p| p.target.credential != credential)
-        {
+            .is_some_and(|p| p.target.credential != credential);
+        if credential_changed {
             state.epoch = state.epoch.wrapping_add(1);
-            state.partitions.remove(&id);
+            if let Some(removed) = state.partitions.remove(&id) {
+                if !state
+                    .partitions
+                    .values()
+                    .any(|p| p.target.credential == removed.target.credential)
+                {
+                    state.rejections.remove(&removed.target.credential);
+                }
+            }
         }
+        state.partitions.renew(&id, deadline);
         if !state.partitions.contains_key(&id)
             && state.partitions.len() < policy.max_sessions as usize
         {
-            state.partitions.insert(id.clone(), Partition {
-                target: Target {
-                    id: id.clone(),
-                    credential: credential.clone(),
-                    account_name: route.account_name.clone(),
-                    model: policy.collection_model.clone(),
-                    routing_override,
-                    blocks,
-                    account_egress: Egress {
-                        id: None,
-                        name: None,
-                        proxy: route.proxy.clone(),
+            state.next_generation = state.next_generation.wrapping_add(1);
+            let generation = state.next_generation;
+            state.partitions.insert(
+                id.clone(),
+                Partition {
+                    target: Target {
+                        id: id.clone(),
+                        generation,
+                        credential: credential.clone(),
+                        account_name: route.account_name.clone(),
+                        model: policy.collection_model.clone(),
+                        routing_override,
+                        blocks,
+                        account_egress: Egress {
+                            id: None,
+                            name: None,
+                            proxy: route.proxy.clone(),
+                        },
                     },
+                    slots: Slots::default(),
+                    last_used_ms: now,
+                    last_used: touched,
+                    next_probe_ms: 0,
+                    probing: false,
+                    probes: 0,
+                    accepted: 0,
+                    business_responses: 0,
+                    business_accepted: 0,
+                    injections: 0,
+                    shape_rejections: 0,
+                    last_result: "waiting_for_collection",
+                    last_probe_ms: None,
                 },
-                slots: Slots::default(),
-                last_used_ms: now,
-                next_probe_ms: 0,
-                probing: false,
-                probes: 0,
-                accepted: 0,
-                business_responses: 0,
-                business_accepted: 0,
-                injections: 0,
-                shape_rejections: 0,
-                last_result: "waiting_for_collection",
-                last_probe_ms: None,
-            });
+                deadline,
+            );
         }
-        let rejected = state.rejections.get(&credential).copied();
+        if state
+            .rejections
+            .get(&credential)
+            .is_some_and(|value| value.1 <= now)
+        {
+            state.rejections.remove(&credential);
+        }
+        state.rejections.renew(&credential, deadline);
+        let rejected = state.rejections.get(&credential).map(|value| *value);
         let RuntimeState {
             partitions,
             proxies,
             ..
         } = &mut *state;
-        let snapshot = partitions.get_mut(&id).and_then(|p| {
+        let snapshot = partitions.get_mut(&id).and_then(|mut p| {
             p.last_used_ms = now;
+            p.last_used = touched;
             p.target.blocks = blocks;
             p.target.model = policy.collection_model.clone();
             // Account proxy changes do not invalidate account-owned tickets.
@@ -581,27 +649,36 @@ impl TurnStateRuntime {
         if let Some(s) = &snapshot {
             diagnostic["collection_proxy"] = s.egress.diagnostic(&state.proxies);
         }
-        if state.keys.len() < 4096 || state.keys.contains_key(&key.key_id) {
-            let entry = state.keys.entry(key.key_id.clone()).or_insert(KeyStatus {
-                key_id: key.key_id.clone(),
-                key_name: key.key_name.clone(),
-                enabled: key.codex_turn_state_enabled,
-                injected_requests: 0,
-                missed_requests: 0,
-                disabled_requests: 0,
-                compact_requests: 0,
-                compact_injected_requests: 0,
-                last_seen_ms: now,
-            });
+        state.keys.renew(&key.key_id, deadline);
+        if !state.keys.contains_key(&key.key_id) && state.keys.len() < 4096 {
+            state.keys.insert(
+                key.key_id.clone(),
+                KeyStatus {
+                    key_id: key.key_id.clone(),
+                    key_name: key.key_name.clone(),
+                    enabled: key.codex_turn_state_enabled,
+                    injected_requests: 0,
+                    missed_requests: 0,
+                    disabled_requests: 0,
+                    compact_requests: 0,
+                    compact_injected_requests: 0,
+                    last_seen_ms: now,
+                    last_seen: touched,
+                },
+                deadline,
+            );
+        }
+        if let Some(mut entry) = state.keys.get_mut(&key.key_id) {
             entry.key_name = key.key_name.clone();
             entry.enabled = key.codex_turn_state_enabled;
             entry.last_seen_ms = now;
+            entry.last_seen = touched;
         }
         if key.codex_turn_state_enabled
             && snapshot.is_none()
             && policy.state_fallback == TurnStateFallback::Strict
         {
-            if let Some(k) = state.keys.get_mut(&key.key_id) {
+            if let Some(mut k) = state.keys.get_mut(&key.key_id) {
                 k.missed_requests += 1;
                 k.compact_requests += u64::from(is_compact);
             }
@@ -609,6 +686,7 @@ impl TurnStateRuntime {
         }
         Ok(Injection {
             key_id: key.key_id.clone(),
+            generation: state.partitions.get(&id).map_or(0, |p| p.target.generation),
             partition: Some(id),
             credential: Some(credential),
             expected_blocks: blocks,
@@ -650,12 +728,17 @@ impl TurnStateRuntime {
         let now = chrono::Utc::now().timestamp_millis();
         let mut state = self.inner.lock();
         let policy = state.config.clone();
-        let rejections = state.rejections.clone();
+        let rejections: HashMap<_, _> = state
+            .rejections
+            .values()
+            .map(|entry| (entry.key().clone(), *entry))
+            .collect();
         let mut partitions: Vec<_> = state
             .partitions
             .values_mut()
-            .map(|p| {
-                p.slots.acquire(p.target.blocks, &policy, now);
+            .map(|mut p| {
+                let blocks = p.target.blocks;
+                p.slots.acquire(blocks, &policy, now);
                 let (clock_skew_seconds, clock_known) = p.slots.clock_status();
                 PartitionStatus {
                     id: p.target.id.clone(),
@@ -673,6 +756,8 @@ impl TurnStateRuntime {
                     next_probe_at_ms: p.next_probe_ms,
                     last_probe_at_ms: p.last_probe_ms,
                     last_used_at_ms: p.last_used_ms,
+                    gc_expires_at_ms: now + p.remaining().as_millis() as i64,
+                    gc_remaining_seconds: p.remaining().as_secs(),
                     last_result: p.last_result,
                     probes: p.probes,
                     accepted: p.accepted,
@@ -690,10 +775,11 @@ impl TurnStateRuntime {
             })
             .collect();
         partitions.sort_by(|a, b| (&a.account_name, &a.model).cmp(&(&b.account_name, &b.model)));
-        let mut keys: Vec<_> = state.keys.values().cloned().collect();
+        let mut keys: Vec<_> = state.keys.values().map(|k| k.clone()).collect();
         keys.sort_by(|a, b| a.key_name.cmp(&b.key_name));
         json!({"config": policy, "proxy_groups": state.groups, "storage": "memory", "scheduler": "api_background_refresh",
             "sessions": partitions, "keys": keys, "recent_events": state.events, "totals": state.totals,
+            "gc": {"driver": "shared_timing_wheel", "tick_seconds": 1, "accounts_reclaimed": state.partitions.reclaimed(), "keys_reclaimed": state.keys.reclaimed()},
             "scheduler_last_scan_at_ms": state.last_inventory_ms, "available_proxy_ids": state.proxies.keys().collect::<Vec<_>>()})
     }
 }
