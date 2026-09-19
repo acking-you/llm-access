@@ -38,6 +38,10 @@ pub struct CodexModelTransportProfile {
     pub minimal_client_version: String,
     /// Whether the model requires the Responses Lite wire contract.
     pub use_responses_lite: bool,
+    /// Whether the model accepts durable reasoning-effort
+    /// `configuration_update` input items. Missing catalog metadata keeps
+    /// effort on the ordinary request parameter, matching Codex.
+    pub supports_reasoning_effort_updates: bool,
     /// Whether original-resolution image inputs are accepted.
     pub supports_image_detail_original: bool,
     /// Whether the model advertises support for multiple top-level tool calls.
@@ -122,6 +126,10 @@ fn parse_bundled_transport_profiles() -> Result<HashMap<String, CodexModelTransp
                 .to_string(),
             use_responses_lite: model
                 .get("use_responses_lite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            supports_reasoning_effort_updates: model
+                .get("supports_reasoning_effort_updates")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             supports_image_detail_original: model
@@ -840,6 +848,25 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(ids, vec!["gpt-visible"]);
+    }
+
+    #[test]
+    fn no_pinned_model_yet_accepts_durable_reasoning_effort_updates() {
+        // Codex gates `configuration_update` reasoning items on this capability
+        // and no upstream model advertises it yet, so every pinned profile must
+        // read false. When a model does turn it on, this test fails on purpose:
+        // the gateway then has to decide whether to keep forwarding durable
+        // effort items for that model or defer to the request-level effort.
+        let profiles = super::CODEX_MODEL_TRANSPORT_PROFILES
+            .as_ref()
+            .expect("pinned catalog parses");
+        assert!(!profiles.is_empty());
+        for (slug, profile) in profiles {
+            assert!(
+                !profile.supports_reasoning_effort_updates,
+                "{slug} now advertises durable reasoning-effort updates"
+            );
+        }
     }
 
     #[test]

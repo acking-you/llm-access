@@ -469,16 +469,22 @@ mod tests {
         assert!(outcome.stripped);
         assert_eq!(stripped.billable_multiplier, 1);
 
-        // A request that never asked for fast is untouched and not reported.
-        let (flex, outcome) = apply_codex_fast_policy_with_outcome(
-            &request("flex"),
+        // Codex treats Flex as a plain API request option rather than a fast
+        // hint, so neither non-forcing mode rewrites it or bills it as fast.
+        for mode in [
             llm_access_core::store::CodexFastMode::ForceOff,
-        )
-        .expect("non-fast tier policy");
-        assert_eq!(outcome.requested.as_deref(), Some("flex"));
-        assert_eq!(outcome.effective.as_deref(), Some("flex"));
-        assert!(!outcome.stripped);
-        assert_eq!(flex.billable_multiplier, 1);
+            llm_access_core::store::CodexFastMode::Passthrough,
+        ] {
+            let (flex, outcome) = apply_codex_fast_policy_with_outcome(&request("flex"), mode)
+                .expect("non-fast tier policy");
+            let body: serde_json::Value =
+                serde_json::from_slice(&flex.request_body).expect("flex body json");
+            assert_eq!(body.get("service_tier"), Some(&json!("flex")), "{mode:?}");
+            assert_eq!(outcome.requested.as_deref(), Some("flex"), "{mode:?}");
+            assert_eq!(outcome.effective.as_deref(), Some("flex"), "{mode:?}");
+            assert!(!outcome.stripped, "{mode:?}");
+            assert_eq!(flex.billable_multiplier, 1, "{mode:?}");
+        }
     }
 
     #[test]

@@ -70,25 +70,45 @@ Guardian 的唯一判据:
 验证:`llm-access-codex` 202 项、`llm-access` 908 项通过,workspace 全量 3069 项通过,
 `cargo clippy --workspace --all-targets --locked -- -D warnings` 零告警。
 
-## 2. Workspace routing 头缺失
+## 2. Workspace routing 头(已对齐)
 
 上游 #45812(`rust-v0.155.0-alpha.9`)新增 `x-openai-account-routing-override`
 (`model-provider/src/workspace_routing.rs:12`)。客户端按解析到的 workspace 改写 backend
 origin 并带该头,WS 连接缓存 key 也把它算入,路由请求拒绝 HTTP 重定向。
 
 本仓零命中:既不接收也不透传。多 workspace / 企业账号路由信息会在网关处丢失。
-最小修复是加入 `CODEX_UPSTREAM_PASSTHROUGH_HEADERS`。
 
-## 3. `service_tier: flex` 语义未定义
+### 已完成的改造
+
+**没有**简单加入 `CODEX_UPSTREAM_PASSTHROUGH_HEADERS`,因为上游对该头做了值域约束
+(`workspace_routing.rs:57-64`):只允许 `us` 与 `us_cr`,`NO_CONSTRAINT` 表示**不发**该头,
+其它值直接报错。盲目透传会把无法识别的区域约束当作不透明值送到后端。
+
+`codex_auth.rs` 新增 `codex_account_routing_override()`:仅当客户端给出 Codex 自己
+会发的值时才转发,`NO_CONSTRAINT` 和未知值一律丢弃。HTTP 与 WebSocket 两条路径都接入。
+
+上游对 routed 请求还要求拒绝 HTTP 重定向——本仓 `provider/client.rs:26` 已是
+`redirect::Policy::none()`,这一半本来就满足。
+
+## 3. `service_tier: flex` 语义(已确认并补测)
 
 上游 `ServiceTier` 现为两档(`protocol/src/config_types.rs:539`):
 `Fast → "priority"`、`Flex → "flex"`;#46230(`rust-v0.156.0-alpha.7`)改成在缺少 catalog
 或 fast-mode 支持时也保留用户配置的 Flex。
 
 本仓 `crates/llm-access-codex/src/request/policy.rs` 只认 `fast`/`priority`:
-`flex` 原样透传、计费乘数 1(`request/mod.rs:472` 有测试覆盖),`ForceOff` 也只剥
-fast/priority。行为不算错,但 `ForceOn` 会把 `flex` 覆盖成 `priority`——若 flex 是更低价档,
-这里需要单独定义策略语义,而不是让它落入 fast 开关的默认分支。
+`flex` 原样透传、计费乘数 1,`ForceOff` 也只剥 fast/priority。
+
+### 结论:`ForceOn` 覆盖 flex 是有意行为,保留
+
+我一度把 `ForceOn` 改成放过 flex 以贴合上游,但这会破坏既有用例
+`force-on should override a slower tier`(`request/mod.rs`)。该用例名称明确表达了这是
+运营策略:`ForceOn` 的语义就是「把这个 Key 钉在 priority 档」,与上游客户端「尊重用户
+配置的 tier」不是同一层决策——上游是客户端替用户表达意图,我们是运营方对 Key 施加策略。
+因此已还原,仅补充文档说明。
+
+`ForceOff` 与 `Passthrough` 保持放过 flex,这与上游一致;已补测锁定该语义
+(含 body 实际未被改写、`stripped` 为假、计费乘数为 1)。
 
 ## 4. 图片 `file_id` 引用(已兼容,无需改动)
 
@@ -124,7 +144,7 @@ fast/priority。行为不算错,但 `ForceOn` 会把 `flex` 覆盖成 `priority`
 `request/turn_metadata.rs` 的 header 投影(只剔 `tool_namespaces_info`)与上游
 `compatibility_headers()` 同构。此项无需改动。
 
-## 7. `supports_reasoning_effort_updates` 能力位
+## 7. `supports_reasoning_effort_updates` 能力位(已接入,行为待上游启用)
 
 上游 #46530(`rust-v0.156.0-alpha.7`)新增该模型能力位
 (`protocol/src/openai_models.rs:487`),决定模型是否接受 `configuration_update` 形式的
@@ -134,6 +154,29 @@ reasoning effort 变更;不支持的模型必须使用请求级 effort 并忽略
 仍是「都走请求级参数」。本仓 `codex_models.json` 与 `CodexModelTransportProfile`
 没有这个字段,`configuration_update` 项目前原样透传(`astra_tests.rs:80` 有覆盖)。
 短期无行为差异,等上游给某个模型打开该位时才会分歧。
+
+### 已完成的改造与一个重要发现
+
+`CodexModelTransportProfile` 现在解析该字段,`supports_reasoning_effort_updates`
+进入受信模型画像。
+
+发现:因为**没有任何**上游模型打开该位,`client.rs:878-882` 的实际效果是 Codex 目前
+**总是**把 `configuration_update` 从请求副本里过滤掉(持久化历史保留不变)。而我们是原样
+转发的,这意味着客户端在历史里塞一条 `configuration_update` 就可能盖过运营方在 Key 上
+设置的 `KeyReasoningEffort`。
+
+我一度按上游实现了过滤,但它破坏了三个既有用例(`astra_tests.rs` 两个、
+`alignment_tests.rs` 一个),这些用例明确断言**保留** durable configuration。这是本网关
+有意支持的持久化 effort 能力,不是漂移,所以已还原,未擅自删除该功能。
+
+当前状态:字段已接入但不改变行为,并加了一个 canary 测试
+(`no_pinned_model_yet_accepts_durable_reasoning_effort_updates`)断言所有固定画像该位为
+false。一旦上游给某个模型打开它,该测试会主动失败,届时需要你决定:继续为该模型转发
+durable effort 项,还是改为服从请求级 effort。
+
+**需要你决策的点**:`configuration_update` 能否覆盖 Key 级 `KeyReasoningEffort`?
+如果运营策略应当优先,那么无论上游能力位如何,我们都该在应用 Key effort 时过滤掉客户端
+传入的 durable 覆盖项。这是策略问题而非对齐问题,我没有替你改。
 
 ## 8. 已确认对齐的部分
 
@@ -160,8 +203,9 @@ reasoning effort 变更;不支持的模型必须使用请求级 effort 并忽略
 ## 处理顺序
 
 1. ~~**Guardian**(第 1 条)~~——已完成,见该节「已完成的改造」。
-2. **workspace routing 头**(第 2 条)——最小修复即透传。
-3. `flex` 与 `ForceOn` 的交互语义(第 3 条)。
-4. `supports_reasoning_effort_updates` 字段占位(第 7 条),等上游启用再落实现。
+2. ~~**workspace routing 头**(第 2 条)~~——已完成,带值域校验。
+3. ~~`flex` 与 `ForceOn` 的交互语义(第 3 条)~~——已确认 `ForceOn` 覆盖为有意行为并补测。
+4. ~~`supports_reasoning_effort_updates` 字段占位(第 7 条)~~——字段已接入 + canary 测试;
+   `configuration_update` 与 Key effort 的优先级待决策,见该节。
 5. `DEFAULT_CODEX_CLIENT_VERSION` 抬到 0.155/0.156 需要配 migration(现有序号至
    `0102`),必须与以上协议改造一起做,不能单独抬版本号。

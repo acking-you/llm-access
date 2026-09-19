@@ -70,6 +70,11 @@ pub struct CodexFastPolicyOutcome {
 }
 
 /// Apply the per-key Codex fast policy to the upstream request body.
+///
+/// `ForceOff` and `Passthrough` leave an explicit `flex` tier untouched,
+/// matching Codex, which treats Flex as a plain API request option rather than
+/// a fast-tier hint. `ForceOn` deliberately overrides it: that mode is an
+/// operator decision to put the key on the priority tier.
 pub fn apply_codex_fast_policy(
     prepared: &PreparedGatewayRequest,
     mode: CodexFastMode,

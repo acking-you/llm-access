@@ -20,6 +20,27 @@ use super::{
     CodexTurnMetadataHeader, CodexUpstreamSessionHeaders, DEFAULT_WIRE_ORIGINATOR,
 };
 
+/// Workspace account routing override forwarded to the Codex backend.
+///
+/// Codex resolves this from workspace routing discovery and accepts only a
+/// closed set of values; `NO_CONSTRAINT` routes send no header at all.
+pub(super) const CODEX_ACCOUNT_ROUTING_HEADER: &str = "x-openai-account-routing-override";
+
+/// Values Codex is willing to put in [`CODEX_ACCOUNT_ROUTING_HEADER`].
+const CODEX_ACCOUNT_ROUTING_VALUES: &[&str] = &["us", "us_cr"];
+
+/// Return the account routing override when the client supplied a value Codex
+/// would itself send.
+///
+/// Anything else is dropped rather than forwarded: an unrecognized region
+/// constraint must not reach the backend as an opaque passthrough value.
+pub(super) fn codex_account_routing_override(headers: &HeaderMap) -> Option<String> {
+    let value = header_value(headers, CODEX_ACCOUNT_ROUTING_HEADER)?;
+    CODEX_ACCOUNT_ROUTING_VALUES
+        .contains(&value.as_str())
+        .then_some(value)
+}
+
 const CODEX_UPSTREAM_PASSTHROUGH_HEADERS: &[&str] = &[
     "x-openai-subagent",
     "x-codex-beta-features",
@@ -328,6 +349,9 @@ pub(super) fn codex_websocket_upstream_headers(
     if let Some(role) = guardian_role {
         insert(CODEX_GUARDIAN_HEADER, role.wire_value().to_string());
     }
+    if let Some(routing_override) = codex_account_routing_override(request_headers) {
+        insert(CODEX_ACCOUNT_ROUTING_HEADER, routing_override);
+    }
     let session_headers = resolve_codex_upstream_session_headers(request_headers, prepared);
     if let Some(value) = session_headers.session_id {
         insert("session-id", value.clone());
@@ -516,6 +540,9 @@ pub fn add_codex_upstream_headers(
     }
     if let Some(role) = prepared.guardian_role {
         upstream = upstream.header(CODEX_GUARDIAN_HEADER, role.wire_value());
+    }
+    if let Some(routing_override) = codex_account_routing_override(request_headers) {
+        upstream = upstream.header(CODEX_ACCOUNT_ROUTING_HEADER, routing_override);
     }
     if prepared.use_responses_lite {
         upstream = upstream.header("x-openai-internal-codex-responses-lite", "true");
@@ -718,6 +745,66 @@ mod tests {
             .and_then(reqwest::Body::as_bytes)
             .expect("request body bytes");
         assert_eq!(compressed, wire_body.bytes.as_ref());
+    }
+
+    #[test]
+    fn account_routing_override_is_forwarded_only_for_codex_accepted_values() {
+        let prepared =
+            llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
+                "/v1/responses",
+                "",
+                Method::POST,
+                &HeaderMap::new(),
+                Bytes::from(json!({"model": "gpt-5.6-luna", "input": "hello"}).to_string()),
+                1024 * 1024,
+                "0.144.1",
+            )
+            .expect("responses request should normalize");
+        let auth = CodexAuthSnapshot {
+            access_token: "token".to_string(),
+            account_id: Some("account".to_string()),
+            installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
+            is_fedramp_account: false,
+        };
+        let wire_body = llm_access_codex::request::prepare_codex_http_request_body(&prepared)
+            .expect("Codex HTTP body should encode");
+
+        // `NO_CONSTRAINT` routes send no header at all upstream, and an
+        // unrecognized constraint must not be relayed as an opaque value.
+        for (value, expected) in
+            [("us", Some("us")), ("us_cr", Some("us_cr")), ("NO_CONSTRAINT", None), ("eu", None)]
+        {
+            let mut headers = HeaderMap::new();
+            headers
+                .insert(CODEX_ACCOUNT_ROUTING_HEADER, value.parse().expect("routing header value"));
+            let http = add_codex_upstream_headers(
+                reqwest::Client::new().post("https://example.com/responses"),
+                &headers,
+                &prepared,
+                &wire_body,
+                &auth,
+                "0.144.1",
+            )
+            .build()
+            .expect("request should build");
+            let websocket = codex_websocket_upstream_headers(
+                &headers,
+                &auth,
+                "0.144.1",
+                // responses_protocol
+                true,
+                Some(&prepared),
+            );
+            for observed in [http.headers(), &websocket] {
+                assert_eq!(
+                    observed
+                        .get(CODEX_ACCOUNT_ROUTING_HEADER)
+                        .map(|value| value.to_str().expect("routing header text")),
+                    expected,
+                    "routing override `{value}`"
+                );
+            }
+        }
     }
 
     #[test]
