@@ -42,3 +42,15 @@ test("malformed or historical diagnostics do not invent queue or retry decisions
     {provider_type: "codex", routing_diagnostics_json: "[]"},
   ]), {requests: 2, queued: 0, waitMs: 0, precommitFailures: 0, failovers: 0, stopped: 0, rotations: 0});
 });
+
+
+test("turn-state evidence distinguishes actual egress, settings and missing historical data", async () => {
+  const { turnStateProxyLabel, turnStateSettingLabel } = await import("../src/console/usage-codex.ts");
+  assert.equal(turnStateProxyLabel({kind:"direct"}), "直连");
+  assert.equal(turnStateProxyLabel({kind:"proxy", name:"主代理", endpoint:"http://127.0.0.1:9000"}), "主代理 · http://127.0.0.1:9000");
+  assert.equal(turnStateProxyLabel(undefined), "未记录");
+  assert.match(turnStateProxyLabel({kind:"default"}), /继承进程代理/);
+  assert.equal(turnStateSettingLabel(true), "已开启");
+  assert.equal(turnStateSettingLabel(false), "已关闭");
+  assert.equal(turnStateSettingLabel(undefined), "未记录");
+});

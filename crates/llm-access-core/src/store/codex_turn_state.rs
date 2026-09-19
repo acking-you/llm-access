@@ -59,21 +59,6 @@ pub enum TurnStateFallback {
     Strict,
 }
 
-/// Egress used by requests that inject a collected ticket.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnStateEgressMode {
-    /// Reuse the ticket's collection proxy.
-    #[default]
-    State,
-    /// Keep the account's ordinary proxy binding.
-    Account,
-    /// Use the explicitly selected existing proxy slot.
-    Fixed,
-    /// Select a different available member of the collection proxy group.
-    Random,
-}
-
 /// Global collector settings. Full ticket values are never persisted here.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -112,10 +97,9 @@ pub struct CodexTurnStateConfig {
     pub max_sessions: u32,
     /// Behavior before dispatch when no ticket is available.
     pub state_fallback: TurnStateFallback,
-    /// Egress policy for injected requests.
-    pub egress_mode: TurnStateEgressMode,
-    /// Existing proxy slot used by fixed egress.
-    pub egress_proxy_config_id: Option<String>,
+    /// Override the account's ordinary egress with the injected ticket's
+    /// collection egress. Off by default: tickets are account-bound only.
+    pub bind_ticket_to_proxy: bool,
 }
 
 impl Default for CodexTurnStateConfig {
@@ -137,8 +121,7 @@ impl Default for CodexTurnStateConfig {
             idle_lifetime_seconds: 1800,
             max_sessions: 4096,
             state_fallback: TurnStateFallback::Passthrough,
-            egress_mode: TurnStateEgressMode::State,
-            egress_proxy_config_id: None,
+            bind_ticket_to_proxy: false,
         }
     }
 }
@@ -172,17 +155,6 @@ impl CodexTurnStateConfig {
             if !groups.iter().any(|group| &group.id == id) {
                 return Err("turn-state collection proxy group does not exist".into());
             }
-        }
-        if self.egress_mode == TurnStateEgressMode::Fixed
-            && self
-                .egress_proxy_config_id
-                .as_ref()
-                .is_none_or(|id| id.trim().is_empty())
-        {
-            return Err("fixed turn-state egress requires a proxy slot".into());
-        }
-        if self.egress_mode == TurnStateEgressMode::Random && self.proxy_group_id.is_none() {
-            return Err("random turn-state egress requires a proxy group".into());
         }
         validate_proxy_groups(groups)
     }

@@ -56,3 +56,18 @@ export function codexUsageSummary(usageRows: JsonObject[]) {
   }
   return summary;
 }
+
+// These values are snapshots captured at dispatch, never current admin config.
+export function turnStateProxyLabel(value: unknown): string {
+  const proxy = object(value);
+  if (proxy.kind === "direct") return "直连";
+  if (proxy.kind === "default") return "未显式绑定代理（HTTP 可能继承进程代理）";
+  if (proxy.kind !== "proxy") return "未记录";
+  const name = typeof proxy.name === "string" ? proxy.name : "";
+  const endpoint = typeof proxy.endpoint === "string" ? proxy.endpoint : "";
+  return [name, endpoint].filter(Boolean).join(" · ") || "代理（地址未记录）";
+}
+
+export function turnStateSettingLabel(value: unknown): string {
+  return value === true ? "已开启" : value === false ? "已关闭" : "未记录";
+}

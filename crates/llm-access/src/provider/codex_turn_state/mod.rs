@@ -16,8 +16,7 @@ pub(super) use feedback::{observe_completion, ResponseFeedback};
 use llm_access_codex::types::PreparedGatewayRequest;
 use llm_access_core::store::{
     AdminProxyConfig, AdminRuntimeConfig, AuthenticatedKey, CodexTurnStateConfig,
-    ProviderCodexRoute, ProviderProxyConfig, ProxyGroup, TurnStateAccountMode, TurnStateEgressMode,
-    TurnStateFallback,
+    ProviderCodexRoute, ProviderProxyConfig, ProxyGroup, TurnStateAccountMode, TurnStateFallback,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -33,6 +32,31 @@ struct Egress {
     id: Option<String>,
     name: Option<String>,
     proxy: Option<ProviderProxyConfig>,
+}
+
+impl Egress {
+    fn diagnostic(&self, proxies: &HashMap<String, Egress>) -> Value {
+        let Some(proxy) = &self.proxy else {
+            // HTTP clients preserve reqwest's system/environment proxy behavior.
+            // No explicit binding is not proof of a direct TCP connection.
+            return json!({"kind": "default", "endpoint": null, "proxy_config_id": null, "name": null});
+        };
+        let named = self.id.as_ref().map(|_| self).or_else(|| {
+            proxies
+                .values()
+                .filter(|p| p.proxy.as_ref() == Some(proxy))
+                .min_by_key(|p| &p.id)
+        });
+        let endpoint = url::Url::parse(&proxy.proxy_url).ok().and_then(|url| {
+            let host = url.host()?;
+            Some(match url.port_or_known_default() {
+                Some(port) => format!("{}://{}:{}", url.scheme(), host, port),
+                None => format!("{}://{}", url.scheme(), host),
+            })
+        });
+        json!({"kind": "proxy", "endpoint": endpoint,
+            "proxy_config_id": named.and_then(|p| p.id.as_deref()), "name": named.and_then(|p| p.name.as_deref())})
+    }
 }
 
 #[derive(Clone)]
@@ -179,6 +203,14 @@ pub(super) struct Injection {
 impl Injection {
     pub fn mark_websocket(&mut self) {
         self.diagnostic["transport"] = json!("websocket");
+        if self.response_egress.proxy.is_none() {
+            // The native WebSocket connector explicitly opens TCP without
+            // consulting HTTP proxy environment variables.
+            self.diagnostic["actual_proxy"]["kind"] = json!("direct");
+        }
+        if self.diagnostic["account_proxy"]["kind"] == "default" {
+            self.diagnostic["account_proxy"]["kind"] = json!("direct");
+        }
     }
 
     pub fn value(&self) -> Option<&str> {
@@ -225,20 +257,15 @@ impl Injection {
     pub fn bind_websocket_egress(
         &mut self,
         proxy: &Option<ProviderProxyConfig>,
-        strict: bool,
     ) -> Result<(), &'static str> {
         if self
             .egress
             .as_ref()
             .is_some_and(|selected| selected != proxy)
         {
-            self.snapshot = None;
-            self.egress = None;
-            self.diagnostic["injected"] = json!(false);
-            self.diagnostic["outcome"] = json!("websocket_egress_mismatch");
-            if strict {
-                return Err("websocket_egress_mismatch");
-            }
+            // A fresh selection changed while connecting. Never silently send
+            // a bound ticket on a different proxy or skip its injection.
+            return Err("websocket_egress_mismatch");
         }
         self.diagnostic["transport"] = json!("websocket");
         if self.response_egress.proxy != *proxy {
@@ -247,13 +274,35 @@ impl Injection {
                 name: None,
                 proxy: proxy.clone(),
             };
+            self.diagnostic["actual_proxy"] = self.response_egress.diagnostic(&HashMap::new());
         }
+        self.diagnostic["proxy_binding_applied"] =
+            json!(self.egress.is_some() && self.snapshot.is_some());
+        self.mark_websocket();
         Ok(())
+    }
+
+    pub fn capture_connect_failure(&self, meta: &mut ProviderUsageMetadata) {
+        let mut diagnostic = self.diagnostic.clone();
+        diagnostic["injected"] = json!(false);
+        diagnostic["proxy_binding_applied"] = json!(false);
+        diagnostic["outcome"] = json!("websocket_upstream_handshake_failed");
+        merge_routing_diagnostics_json(meta, &json!({"codex_turn_state": diagnostic}).to_string());
+        super::usage_meta::append_routing_diagnostic_event(
+            meta,
+            "codex_turn_state_attempts",
+            diagnostic,
+        );
     }
 
     pub fn apply_http(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match self.value() {
-            Some(value) => request.header(HEADER, value),
+            Some(value) => {
+                let mut headers = HeaderMap::new();
+                // RequestBuilder::header appends; headers replaces all prior values.
+                headers.insert(HEADER, value.parse().expect("validated ticket header"));
+                request.headers(headers)
+            },
             None => request,
         }
     }
@@ -297,13 +346,15 @@ impl TurnStateRuntime {
         }
     }
 
-    /// In-flight probes cannot publish results from an old proxy configuration.
+    /// Proxy edits affect ticket validity only when proxy binding is enabled.
     pub(crate) fn invalidate_proxies(&self) {
         let mut state = self.inner.lock();
-        state.epoch = state.epoch.wrapping_add(1);
         state.proxies.clear();
-        for p in state.partitions.values_mut() {
-            p.slots = Slots::default();
+        if state.config.bind_ticket_to_proxy {
+            state.epoch = state.epoch.wrapping_add(1);
+            for p in state.partitions.values_mut() {
+                p.slots.retain(|s| s.egress.id.is_none());
+            }
         }
     }
 
@@ -325,14 +376,16 @@ impl TurnStateRuntime {
             .collect();
         let mut state = self.inner.lock();
         if state.proxies != proxies {
-            state.epoch = state.epoch.wrapping_add(1);
-            for p in state.partitions.values_mut() {
-                p.slots.retain(|s| {
-                    s.egress
-                        .id
-                        .as_ref()
-                        .is_none_or(|id| proxies.get(id) == Some(&s.egress))
-                });
+            if state.config.bind_ticket_to_proxy {
+                state.epoch = state.epoch.wrapping_add(1);
+                for p in state.partitions.values_mut() {
+                    p.slots.retain(|s| {
+                        s.egress
+                            .id
+                            .as_ref()
+                            .is_none_or(|id| proxies.get(id) == Some(&s.egress))
+                    });
+                }
             }
             state.proxies = proxies;
         }
@@ -428,13 +481,24 @@ impl TurnStateRuntime {
             });
         }
         let rejected = state.rejections.get(&credential).copied();
-        let mut snapshot = state.partitions.get_mut(&id).and_then(|p| {
+        let RuntimeState {
+            partitions,
+            proxies,
+            ..
+        } = &mut *state;
+        let snapshot = partitions.get_mut(&id).and_then(|p| {
             p.last_used_ms = now;
             p.target.blocks = blocks;
             p.target.model = policy.collection_model.clone();
-            if p.target.account_egress.proxy != route.proxy {
-                p.slots.retain(|s| s.egress.id.is_some());
-                p.target.account_egress.proxy = route.proxy.clone();
+            // Account proxy changes do not invalidate account-owned tickets.
+            p.target.account_egress.proxy = route.proxy.clone();
+            if policy.bind_ticket_to_proxy {
+                p.slots.retain(|s| {
+                    s.egress
+                        .id
+                        .as_ref()
+                        .is_none_or(|id| proxies.get(id) == Some(&s.egress))
+                });
             }
             if key.codex_turn_state_enabled && rejected.is_none() {
                 p.slots.acquire(blocks, &policy, now)
@@ -442,43 +506,15 @@ impl TurnStateRuntime {
                 None
             }
         });
-        if let Some(s) = &snapshot {
-            if s.egress
-                .id
-                .as_ref()
-                .is_some_and(|id| state.proxies.get(id) != Some(&s.egress))
-            {
-                snapshot = None;
-            }
-        }
         let response_egress = if let Some(s) = &snapshot {
-            let selected = match policy.egress_mode {
-                TurnStateEgressMode::State => s.egress.clone(),
-                TurnStateEgressMode::Account => Egress {
+            let selected = if policy.bind_ticket_to_proxy {
+                s.egress.clone()
+            } else {
+                Egress {
                     id: None,
                     name: None,
                     proxy: route.proxy.clone(),
-                },
-                TurnStateEgressMode::Fixed => policy
-                    .egress_proxy_config_id
-                    .as_ref()
-                    .and_then(|id| state.proxies.get(id))
-                    .cloned()
-                    .ok_or("egress_unavailable")?,
-                TurnStateEgressMode::Random => {
-                    let candidates: Vec<_> = collection_egresses(&state, &Egress {
-                        id: None,
-                        name: None,
-                        proxy: route.proxy.clone(),
-                    })
-                    .into_iter()
-                    .filter(|p| p.id != s.egress.id)
-                    .collect();
-                    if candidates.is_empty() {
-                        return Err("egress_unavailable");
-                    }
-                    candidates[rand::random_range(0..candidates.len())].clone()
-                },
+                }
             };
             diagnostic = json!({"enabled": true, "injected": true, "outcome": "injected", "account_name": route.account_name,
                 "model": model, "version": s.version, "fingerprint": s.ticket.fingerprint, "blocks": s.ticket.blocks,
@@ -499,6 +535,23 @@ impl TurnStateRuntime {
                 proxy: route.proxy.clone(),
             }
         };
+        diagnostic["collection_enabled"] = json!(policy.collection_enabled);
+        diagnostic["bind_ticket_to_proxy"] = json!(policy.bind_ticket_to_proxy);
+        diagnostic["proxy_binding_applied"] =
+            json!(policy.bind_ticket_to_proxy && snapshot.is_some());
+        diagnostic["refresh_mode"] = json!(policy.refresh_mode);
+        diagnostic["state_fallback"] = json!(policy.state_fallback);
+        diagnostic["collection_proxy_group_id"] = json!(policy.proxy_group_id);
+        diagnostic["actual_proxy"] = response_egress.diagnostic(&state.proxies);
+        diagnostic["account_proxy"] = Egress {
+            id: None,
+            name: None,
+            proxy: route.proxy.clone(),
+        }
+        .diagnostic(&state.proxies);
+        if let Some(s) = &snapshot {
+            diagnostic["collection_proxy"] = s.egress.diagnostic(&state.proxies);
+        }
         if state.keys.len() < 4096 || state.keys.contains_key(&key.key_id) {
             let entry = state.keys.entry(key.key_id.clone()).or_insert(KeyStatus {
                 key_id: key.key_id.clone(),
@@ -529,7 +582,10 @@ impl TurnStateRuntime {
             key_id: key.key_id.clone(),
             partition: Some(id),
             credential: Some(credential),
-            egress: snapshot.as_ref().map(|_| response_egress.proxy.clone()),
+            egress: snapshot
+                .as_ref()
+                .filter(|_| policy.bind_ticket_to_proxy)
+                .map(|_| response_egress.proxy.clone()),
             snapshot,
             diagnostic,
             response_egress,

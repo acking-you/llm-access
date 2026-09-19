@@ -19,7 +19,7 @@ mod codex_status;
 mod codex_turn_state;
 pub use codex_turn_state::{
     validate_proxy_groups, CodexTurnStateConfig, ProxyGroup, TurnStateAccountMode,
-    TurnStateEgressMode, TurnStateFallback, TurnStateRefreshMode,
+    TurnStateFallback, TurnStateRefreshMode,
 };
 mod config;
 mod empty;

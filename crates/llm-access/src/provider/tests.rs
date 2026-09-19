@@ -452,7 +452,7 @@ async fn assert_provider_neutral_json_error(
 }
 
 #[derive(Default)]
-struct TestStore;
+pub(super) struct TestStore;
 
 #[async_trait]
 impl ControlStore for TestStore {
@@ -1172,6 +1172,7 @@ struct CapturedAnthropicUpstream {
 
 #[derive(Default)]
 struct RecordingControlStore {
+    codex_turn_state_disabled: AtomicBool,
     session_snapshots: Mutex<Vec<llm_access_core::store::CodexSessionSnapshot>>,
     fail_session_restore: AtomicBool,
     session_restore_count: AtomicUsize,
@@ -1232,7 +1233,7 @@ impl ControlStore for RecordingControlStore {
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
             codex_responses_lite_enabled: true,
-            codex_turn_state_enabled: true,
+            codex_turn_state_enabled: !self.codex_turn_state_disabled.load(Ordering::SeqCst),
             codex_full_request_logging_enabled: secret == "codex-logging-secret",
             codex_account_rpm_exempt: self.codex_account_rpm_exempt.load(Ordering::SeqCst),
             kiro_thinking_guard_enabled: self.kiro_thinking_guard_enabled.load(Ordering::SeqCst),

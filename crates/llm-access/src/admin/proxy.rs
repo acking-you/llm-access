@@ -120,10 +120,8 @@ pub(crate) async fn delete_llm_gateway_proxy_config(
         .proxy_groups
         .iter()
         .any(|group| group.proxy_config_ids.contains(&proxy_id))
-        || config.codex_turn_state.egress_proxy_config_id.as_ref() == Some(&proxy_id)
     {
-        return conflict("proxy slot is referenced by a proxy group or turn-state egress")
-            .into_response();
+        return conflict("proxy slot is referenced by a proxy group").into_response();
     }
     let bindings = match state.admin_proxy_store.list_admin_proxy_bindings().await {
         Ok(bindings) => bindings,

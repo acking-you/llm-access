@@ -10,7 +10,7 @@ export const turnStateOutcome = (value: unknown) => ({
   incomplete_response: "响应未完成", missing_state_header: "响应没有票据", invalid_state_envelope: "票据格式不符",
   upstream_http_error: "上游 HTTP 错误", upstream_rate_limited: "上游限流", model_capacity: "模型容量不足",
   account_auth_rejected: "账号认证不可用", account_cooldown: "账号冷却中", model_cooldown: "模型冷却中", auth_refresh_failed: "认证刷新失败", account_busy: "账号并发或间隔限制", local_account_rpm: "账号本地 RPM 已满", global_request_limit: "全局请求限制",
-  response_failed: "上游响应失败", configuration_changed: "配置已变化，结果丢弃", websocket_egress_mismatch: "票据出口与长连接不一致",
+  websocket_upstream_handshake_failed: "上游连接失败，尚未注入", response_failed: "上游响应失败", configuration_changed: "配置已变化，结果丢弃", websocket_egress_mismatch: "票据出口与长连接不一致",
   state_unavailable: "严格模式缺票拒绝", egress_unavailable: "注入出口不可用", turn_state_config_unavailable: "注入配置暂不可用",
 }[text(value, "")] ?? text(value));
 
@@ -26,7 +26,7 @@ export function TurnStatePage() {
   const [proxies, setProxies] = useState<JsonObject[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [settings, setSettings] = useState(false);
+  const [settings, setSettings] = useState<JsonObject | null>(null);
   const [pending, setPending] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [group, setGroup] = useState<JsonObject | null>(null);
@@ -49,7 +49,7 @@ export function TurnStatePage() {
   const missed = keys.reduce((n, k) => n + numberValue(k.missed_requests), 0);
   const save = async (body: JsonValue) => {
     setPending(true); setDialogError(null);
-    try { await gatewayApi.mutate("/admin/llm-gateway/config", "POST", body); setSettings(false); setGroup(null); await load(); }
+    try { await gatewayApi.mutate("/admin/llm-gateway/config", "POST", body); setSettings(null); setGroup(null); await load(); }
     catch (e) { setDialogError(String(e)); if (!settings && !group) setError(String(e)); } finally { setPending(false); }
   };
   const columns: Column[] = [
@@ -63,17 +63,18 @@ export function TurnStatePage() {
     { key: "clock_skew_seconds", label: "上游时钟偏移", render: (r) => r.clock_known ? `${text(r.clock_skew_seconds)} 秒` : "尚未校时" },
   ];
   return <>
-    <PageHeader eyebrow="Codex" title="Turn State" description="账号级采集与 Key 注入" meta={<span>账号共享票据 · 每 15 秒刷新</span>} actions={<><button onClick={() => { setSettings(true); setDialogError(null); }}>采集与注入策略</button><RefreshButton loading={loading} onClick={() => void load()} /></>} />
+    <PageHeader eyebrow="Codex" title="Turn State" description="账号级采集与 Key 注入" meta={<span>账号共享票据 · 每 15 秒刷新</span>} actions={<><button onClick={() => { setSettings(structuredClone(config)); setDialogError(null); }}>采集与注入策略</button><RefreshButton loading={loading} onClick={() => void load()} /></>} />
     {error ? <ErrorNotice error={error} /> : null}
     <StatStrip items={[
       { label: "后台采集", value: config.collection_enabled ? "已开启" : "已关闭", hint: `${text(config.refresh_mode)} · ${text(config.collection_model)}` },
+      { label: "票据绑定代理", value: config.bind_ticket_to_proxy ? "已开启" : "已关闭", hint: config.bind_ticket_to_proxy ? "注入时使用票据采集出口" : "请求沿用账号原有代理" },
       { label: "有票据账号", value: `${sessions.filter((r) => pathValue(r, "active.usable")).length} / ${sessions.length}`, hint: "同账号跨 Key、模型复用" },
       { label: "注入命中", value: injected + missed ? `${(100 * injected / (injected + missed)).toFixed(1)}%` : "—", hint: `${injected} 次注入 · ${missed} 次未注入` },
       { label: "业务回票", value: compactNumber(total.business_accepted), hint: `${compactNumber(total.business_responses)} 张候选 · 不额外发起请求` },
       { label: "采集请求", value: compactNumber(total.probes), hint: `${compactNumber(total.accepted)} 次接受 · ${compactNumber(total.input_tokens)} input / ${compactNumber(total.output_tokens)} output · ${compactNumber(total.usage_missing_events)} 次用量未知` },
     ]} />
     <Panel title="账号票据池" meta={`本节点内存 · 调度器最近扫描：${snapshot.scheduler_last_scan_at_ms ? formatTime(snapshot.scheduler_last_scan_at_ms) : "尚未扫描"}`}>
-      <p className="muted small">账号首次转发请求后进入采集池，闲置后释放。每账号最多五张票据，优先替换最早到期的票据。正常请求完整成功后可补票；全局开关仅控制后台探测，Key 开关统一控制所有请求的获取和注入，包括 Compact 和 Guardian。探测会消耗账号用量；块数是 ccodex 的本地判定规则。</p>
+      <p className="muted small">代理组仅用于后台采集，默认不改变业务请求的账号代理；只有开启「票据绑定代理」才跟随票据出口。账号首次转发请求后进入采集池，闲置后释放。每账号最多五张票据，优先替换最早到期的票据。正常请求完整成功后可补票；全局开关仅控制后台探测，Key 开关统一控制所有请求的获取和注入，包括 Compact 和 Guardian。探测会消耗账号用量；块数是 ccodex 的本地判定规则。</p>
       <DataTable rows={sessions} columns={columns} emptyTitle="尚无活跃采集账号" emptyDescription="Codex 账号转发请求后，共享后台调度器会开始维护最多五张票据；正常业务响应也会补充票据。" />
     </Panel>
     <Panel title="代理组" meta="复用系统代理槽位及当前节点的连接配置" actions={<button onClick={() => { setGroup({ id: crypto.randomUUID(), name: "", enabled: true, proxy_config_ids: [] }); setDialogError(null); }}>新建代理组</button>}>
@@ -101,9 +102,9 @@ export function TurnStatePage() {
         { key: "input_tokens", label: "Input / Output", render: (r) => r.source === "business" ? "计入业务 Usage" : r.usage_missing ? "上游未报告" : r.attempted === false ? "未请求" : `${compactNumber(r.input_tokens)} / ${compactNumber(r.output_tokens)}` },
       ]} />
     </Panel>
-    <TypedActionDialog open={settings} title="Turn-state 全局策略" description="采集默认开启、standby 模式；注入开关在每个 Codex Key 中配置。关闭后台采集后，正常业务仍可补票，已有有效票据仍可使用。" initialValue={config} pending={pending} error={dialogError} sparse={false}
-      fieldOptions={{ refresh_mode: ["standby", "on_demand"].map((value) => ({ value, label: value })), account_mode: ["auto", "personal", "team"].map((value) => ({ value, label: value })), state_fallback: [{ value: "passthrough", label: "无票据时正常请求" }, { value: "strict", label: "无票据时拒绝请求" }], egress_mode: ["state", "account", "fixed", "random"].map((value) => ({ value, label: value })), proxy_group_id: [{ value: "", label: "账号原有出口" }, ...groups.map((g) => ({ value: text(g.id), label: text(g.name) }))], egress_proxy_config_id: [{ value: "", label: "未选择" }, ...proxies.map((p) => ({ value: text(p.id), label: text(p.name) }))] }}
-      onClose={() => setSettings(false)} onSubmit={(value) => { const next = { ...asObject(value) }; if (!next.proxy_group_id) next.proxy_group_id = null; if (!next.egress_proxy_config_id) next.egress_proxy_config_id = null; void save({ codex_turn_state: next }); }} />
+    <TypedActionDialog open={settings !== null} title="Turn-state 全局策略" description="采集默认开启、standby 模式；注入开关在每个 Codex Key 中配置。默认票据只绑定账号，请求沿用账号原有代理。开启「票据绑定代理」后，注入请求改用票据采集时的出口；无票据时仍按缺票策略处理。关闭后台采集后，业务仍可补票。" initialValue={settings ?? {}} pending={pending} error={dialogError} sparse={false}
+      fieldOptions={{ refresh_mode: ["standby", "on_demand"].map((value) => ({ value, label: value })), account_mode: ["auto", "personal", "team"].map((value) => ({ value, label: value })), state_fallback: [{ value: "passthrough", label: "无票据时正常请求" }, { value: "strict", label: "无票据时拒绝请求" }], proxy_group_id: [{ value: "", label: "账号原有出口" }, ...groups.map((g) => ({ value: text(g.id), label: text(g.name) }))] }}
+      onClose={() => setSettings(null)} onSubmit={(value) => { const next = { ...asObject(value) }; if (!next.proxy_group_id) next.proxy_group_id = null; void save({ codex_turn_state: next }); }} />
     <TypedActionDialog open={group !== null} title="采集代理组" description="从已有代理池选择成员；采集依次尝试可用成员，遵守账号并发和 RPM。" initialValue={group ?? {}} pending={pending} error={dialogError} sparse={false}
       fieldMultiOptions={{ proxy_config_ids: proxies.map((p) => ({ value: text(p.id), label: `${text(p.name)} · ${text(p.status)}` })) }}
       onClose={() => setGroup(null)} onSubmit={(value) => { const next = asObject(value); void save({ proxy_groups: [...groups.filter((g) => g.id !== group?.id), next] }); }} />

@@ -750,7 +750,7 @@ async fn relay_websocket(
     account_attempt_limit: usize,
     mut route: ProviderCodexRoute,
     rpm_limiter: Arc<RpmLimiter>,
-    key: AuthenticatedKey,
+    mut key: AuthenticatedKey,
     control_store: Arc<dyn ControlStore>,
     geoip: GeoIpResolver,
     moderation_gate: Arc<ModerationGate>,
@@ -811,14 +811,14 @@ async fn relay_websocket(
             match message {
                 DownstreamMessage::Text(text) => {
                     if !already_admitted {
-                        if let Some(error) = websocket_route_policy_error(
-                            control_store.as_ref(),
-                            &cpa_caller_credential,
-                        )
-                        .await
+                        match current_websocket_key(control_store.as_ref(), &cpa_caller_credential)
+                            .await
                         {
-                            let _ = downstream.send(error).await;
-                            return;
+                            Ok(current) => key = current,
+                            Err(error) => {
+                                let _ = downstream.send(error).await;
+                                return;
+                            },
                         }
                         if let Err(rejection) = review_deps.global_request_limiter.admit().await {
                             let _ = downstream
@@ -1408,6 +1408,7 @@ async fn relay_websocket(
                                     retry_meta = Some(meta);
                                     continue;
                                 }
+                                injection.capture_connect_failure(&mut meta);
                                 tracing::warn!(
                                     account = %route.account_name,
                                     status = failure.status.map(|status| status.as_u16()),
@@ -1607,10 +1608,13 @@ async fn relay_websocket(
                 };
                 match message {
                     DownstreamMessage::Text(text) => {
-                        if let Some(error) = websocket_route_policy_error(control_store.as_ref(), &cpa_caller_credential).await {
-                            let _ = downstream_tx.send(error).await;
-                            let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
-                            break;
+                        match current_websocket_key(control_store.as_ref(), &cpa_caller_credential).await {
+                            Ok(current) => key = current,
+                            Err(error) => {
+                                let _ = downstream_tx.send(error).await;
+                                let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
+                                break;
+                            }
                         }
                         if let Err(rejection) = review_deps.global_request_limiter.admit().await {
                             let _ = downstream_tx.send(DownstreamMessage::Text(rejection.websocket_event().to_string().into())).await;
@@ -1819,8 +1823,8 @@ async fn relay_websocket(
                                     continue;
                                 },
                             };
-                            let injection = match select_websocket_turn_state(&review_deps, &key, &route,
-                                auth.as_ref().expect("admitted account authentication"), &prepared, &usage_headers, Some(&connection_proxy)).await {
+                            let mut injection = match select_websocket_turn_state(&review_deps, &key, &route,
+                                auth.as_ref().expect("admitted account authentication"), &prepared, &usage_headers, None).await {
                                 Ok(injection) => injection,
                                 Err(reason) => {
                                     capture_turn_state_failure(&mut meta, reason);
@@ -1830,6 +1834,43 @@ async fn relay_websocket(
                                     continue;
                                 }
                             };
+                            // Each turn uses its freshly selected egress. A ticket promotion or
+                            // binding toggle may require a new upstream connection between turns.
+                            let desired_proxy = injection.egress.clone().unwrap_or_else(|| route.proxy.clone());
+                            if desired_proxy != connection_proxy {
+                                let mut handshake_route = route.clone();
+                                handshake_route.proxy = desired_proxy.clone();
+                                match connect_upstream_with_auth_recovery(&upstream_url, &usage_headers, &handshake_route,
+                                    route_store.as_ref(), &client_version, true, Some(&prepared),
+                                    auth.as_ref().expect("admitted account authentication").clone()).await {
+                                    Ok((connected, refreshed)) => {
+                                        let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
+                                        (upstream_tx, upstream_rx) = connected.socket.split();
+                                        connection_proxy = desired_proxy;
+                                        auth = Some(refreshed);
+                                        injection = match select_websocket_turn_state(&review_deps, &key, &route,
+                                            auth.as_ref().expect("refreshed authentication"), &prepared, &usage_headers, Some(&connection_proxy)).await {
+                                            Ok(injection) => injection,
+                                            Err(reason) => {
+                                                capture_turn_state_failure(&mut meta, reason);
+                                                super::codex_turn_state::capture_request_classification(&mut meta, &prepared, &usage_headers);
+                                                let _ = record_codex_usage(control_store.as_ref(), &key, &prepared, StatusCode::SERVICE_UNAVAILABLE, &route, missing_codex_usage(), &meta).await;
+                                                let _ = send_local_error(&mut downstream_tx, reason, "turn_state_unavailable").await;
+                                                continue;
+                                            }
+                                        };
+                                    }
+                                    Err(failure) => {
+                                        injection.capture_connect_failure(&mut meta);
+                                        meta.capture_error_class("websocket_upstream_handshake");
+                                        meta.error_message = Some(failure.message.clone());
+                                        let _ = record_codex_usage(control_store.as_ref(), &key, &prepared,
+                                            failure.status.unwrap_or(StatusCode::BAD_GATEWAY), &route, missing_codex_usage(), &meta).await;
+                                        let _ = downstream_tx.send(local_upstream_connect_error_message(&failure)).await;
+                                        continue;
+                                    }
+                                }
+                            }
                             injection.capture(&review_deps.codex_turn_state, &mut meta);
                             let upstream_text = websocket_turn_state_text(&prepared, &injection);
                             if let Some(lease) = &meta.session_lease { lease.mark_sent(Instant::now()); }
@@ -2409,11 +2450,7 @@ async fn select_websocket_turn_state(
         .select(key, route, auth, prepared, headers, &config)?;
     injection.mark_websocket();
     if let Some(proxy) = bound_proxy {
-        injection.bind_websocket_egress(
-            proxy,
-            config.codex_turn_state.state_fallback
-                == llm_access_core::store::TurnStateFallback::Strict,
-        )?;
+        injection.bind_websocket_egress(proxy)?;
     }
     Ok(injection)
 }
@@ -2501,20 +2538,20 @@ fn codex_environment_error_type(status: StatusCode) -> &'static str {
 
 // A socket can outlive a key-policy edit. Recheck the cached authentication
 // snapshot before each new request, before admitting any Codex generation.
-async fn websocket_route_policy_error(
+async fn current_websocket_key(
     control_store: &dyn ControlStore,
     secret: &str,
-) -> Option<DownstreamMessage> {
+) -> Result<AuthenticatedKey, DownstreamMessage> {
     match control_store.authenticate_bearer_secret(secret).await {
         Ok(Some(key)) if key.codex_fallback.enabled || key.moderation_fallback_enabled => {
-            Some(local_error_message(
+            Err(local_error_message(
                 "This key now requires HTTP Responses; retry with POST /v1/responses and full \
                  history.",
                 "websocket_http_required",
             ))
         },
-        Ok(Some(_)) => None,
-        _ => Some(local_error_message(
+        Ok(Some(key)) => Ok(key),
+        _ => Err(local_error_message(
             "Unable to verify the current key routing policy; reconnect before retrying.",
             "key_policy_unavailable",
         )),

@@ -1,3 +1,4 @@
+import { turnStateProxyLabel, turnStateSettingLabel } from "../usage-codex";
 import { turnStateOutcome } from "./TurnStatePage";
 import { CodexAttemptUsage } from "../codex-attempts";
 import { codexUsageEvidence, codexUsageSummary, codexReasonLabels } from "../usage-codex";
@@ -1484,17 +1485,25 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
 
       <CodexAttemptUsage diagnostics={diagnostics} />
       <CodexSessionUsage diagnostics={diagnostics} />
-      {diagnostics.codex_turn_state ? <DetailSection title="Turn-state 注入">
+      {diagnostics.codex_turn_state ? <DetailSection title="Turn-state 注入与请求出口（请求时快照）">
         <KeyValueGrid items={[
           { label: "结果", value: turnStateOutcome(pathValue(diagnostics, "codex_turn_state.outcome")) },
           { label: "请求类型", value: text(pathValue(diagnostics, "codex_turn_state.request_kind")) },
           { label: "是否 Compact", value: pathValue(diagnostics, "codex_turn_state.is_compact") === true ? "是" : "否" },
+          { label: "Key 注入开关", value: turnStateSettingLabel(pathValue(diagnostics, "codex_turn_state.enabled")) },
+          { label: "后台采集开关", value: turnStateSettingLabel(pathValue(diagnostics, "codex_turn_state.collection_enabled")) },
+          { label: "票据绑定代理", value: turnStateSettingLabel(pathValue(diagnostics, "codex_turn_state.bind_ticket_to_proxy")) },
+          { label: "本次是否跟随票据出口", value: turnStateSettingLabel(pathValue(diagnostics, "codex_turn_state.proxy_binding_applied")) },
+          { label: "缺票策略", value: pathValue(diagnostics, "codex_turn_state.state_fallback") === "strict" ? "拒绝请求" : pathValue(diagnostics, "codex_turn_state.state_fallback") === "passthrough" ? "正常请求" : "未记录" },
+          { label: "采集代理组", value: text(pathValue(diagnostics, "codex_turn_state.collection_proxy_group_id"), "账号原有出口") },
           { label: "实际注入", value: pathValue(diagnostics, "codex_turn_state.injected") === true ? "是" : "否" },
           { label: "账号", value: text(pathValue(diagnostics, "codex_turn_state.account_name")) },
           { label: "票据指纹 / 版本", value: `${text(pathValue(diagnostics, "codex_turn_state.fingerprint"))} / ${text(pathValue(diagnostics, "codex_turn_state.version"))}` },
           { label: "Blocks", value: text(pathValue(diagnostics, "codex_turn_state.blocks")) },
           { label: "有效期至", value: formatTime(pathValue(diagnostics, "codex_turn_state.expires_at_ms")) },
-          { label: "注入出口", value: text(pathValue(diagnostics, "codex_turn_state.proxy_name"), "账号出口") },
+          { label: "实际请求代理", value: turnStateProxyLabel(pathValue(diagnostics, "codex_turn_state.actual_proxy")) },
+          { label: "账号原有代理", value: turnStateProxyLabel(pathValue(diagnostics, "codex_turn_state.account_proxy")) },
+          { label: "票据采集代理", value: turnStateProxyLabel(pathValue(diagnostics, "codex_turn_state.collection_proxy")) },
           { label: "票据来源", value: pathValue(diagnostics, "codex_turn_state.ticket_source") === "business" ? "业务回票" : pathValue(diagnostics, "codex_turn_state.injected") ? "后台采集" : "—" },
           { label: "本次业务补票", value: turnStateOutcome(pathValue(diagnostics, "codex_turn_state_collection.outcome")) },
           { label: "回票指纹", value: text(pathValue(diagnostics, "codex_turn_state_collection.fingerprint")) },

@@ -129,8 +129,17 @@ async fn codex_turn_state_business_http_round_trip_includes_compact_and_guardian
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock, reason = "serialize process-global upstream test URL")]
 async fn codex_turn_state_websocket_replenishes_and_injects_compact_metadata() {
+    websocket_turn_state_round_trip(false).await;
+}
+
+#[tokio::test]
+async fn codex_turn_state_websocket_reconnects_for_bound_ticket_and_live_key_toggle() {
+    websocket_turn_state_round_trip(true).await;
+}
+
+#[allow(clippy::await_holding_lock, reason = "serialize process-global upstream test URL")]
+async fn websocket_turn_state_round_trip(bind_proxy: bool) {
     use axum::extract::ws::{Message, WebSocketUpgrade};
     use futures_util::SinkExt;
     use tungstenite::client::IntoClientRequest;
@@ -138,7 +147,7 @@ async fn codex_turn_state_websocket_replenishes_and_injects_compact_metadata() {
         .lock()
         .expect("upstream lock");
     let issued = chrono::Utc::now().timestamp() as u64;
-    let tickets: Vec<_> = (0..3)
+    let tickets: Vec<_> = (0..4)
         .map(|i| {
             let mut bytes = vec![i as u8 + 1; 217];
             bytes[0] = 0x80;
@@ -176,13 +185,74 @@ async fn codex_turn_state_websocket_replenishes_and_injects_compact_metadata() {
     let store = Arc::new(RecordingControlStore::default());
     let mut config = AdminRuntimeConfig::default();
     config.codex_turn_state.collection_enabled = false;
+    config.codex_turn_state.bind_ticket_to_proxy = bind_proxy;
+    let mut tunnels = Vec::new();
+    if bind_proxy {
+        for _ in 0..2 {
+            tunnels.push(spawn_turn_state_connect_proxy(upstream_address).await);
+        }
+    }
+    let mut route = codex_route_for_account("codex-a", "upstream-token");
+    if bind_proxy {
+        route.proxy = Some(tunnels[0].0.clone());
+    }
     let state = super::super::ProviderState::new_with_config_store(
         store.clone(),
-        static_codex_route_store(),
+        Arc::new(StaticRouteStore {
+            codex_route: route.clone(),
+            kiro_route: static_kiro_route(),
+        }),
         Arc::new(StaticAdminConfigStore {
             config: config.clone(),
         }),
     );
+    if bind_proxy {
+        // Seed a completed response collected on B into this account's pool.
+        // The main route remains A; no ticket value appears in the WS handshake.
+        let mut collected_route = route.clone();
+        collected_route.proxy = Some(tunnels[1].0.clone());
+        let key = store
+            .authenticate_bearer_secret("codex-secret")
+            .await
+            .expect("valid test fixture")
+            .expect("valid test fixture");
+        let auth = super::super::CodexAuthSnapshot {
+            access_token: "upstream-token".into(),
+            account_id: None,
+            installation_id: route.installation_id.clone(),
+            is_fedramp_account: false,
+        };
+        let prepared =
+            llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
+                "/v1/responses",
+                "",
+                axum::http::Method::POST,
+                &HeaderMap::new(),
+                Bytes::from(json!({"model":"gpt-6-astra","input":"seed"}).to_string()),
+                1 << 20,
+                "0.155.1",
+            )
+            .expect("valid test fixture");
+        let selected = state
+            .codex_turn_state
+            .select(&key, &collected_route, &auth, &prepared, &HeaderMap::new(), &config)
+            .expect("valid test fixture");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-codex-turn-state", tickets[0].parse().expect("valid test fixture"));
+        let mut meta =
+            super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+        state
+            .codex_turn_state
+            .observe(&selected, &headers, 200, &mut meta);
+        super::super::codex_turn_state::observe_completion(
+            &meta,
+            r#"{"type":"response.completed"}"#,
+        );
+        meta.codex_turn_state_feedback
+            .as_ref()
+            .expect("valid test fixture")
+            .routing_diagnostics(StatusCode::OK, &meta);
+    }
     let gateway = Router::new()
         .route(
             "/v1/responses",
@@ -213,7 +283,10 @@ async fn codex_turn_state_websocket_replenishes_and_injects_compact_metadata() {
     let (mut socket, _) = tokio_tungstenite::connect_async(request)
         .await
         .expect("connect");
-    for index in 0..3 {
+    for index in 0..4 {
+        store
+            .codex_turn_state_disabled
+            .store(index == 2, Ordering::SeqCst);
         let input = if index == 1 {
             json!([{"type":"compaction_trigger"}])
         } else {
@@ -242,13 +315,22 @@ async fn codex_turn_state_websocket_replenishes_and_injects_compact_metadata() {
         None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
     }
     let frames = captured.lock().expect("frames");
-    assert!(frames[0]
-        .pointer("/client_metadata/x-codex-turn-state")
-        .is_none());
+    assert_eq!(
+        frames[0]
+            .pointer("/client_metadata/x-codex-turn-state")
+            .is_some(),
+        bind_proxy
+    );
     assert_eq!(frames[1]["client_metadata"]["x-codex-turn-state"], tickets[0]);
-    assert_eq!(frames[2]["client_metadata"]["x-codex-turn-state"], tickets[0]);
+    assert!(
+        frames[2]
+            .pointer("/client_metadata/x-codex-turn-state")
+            .is_none(),
+        "live key toggle must stop injection on the existing connection"
+    );
+    assert_eq!(frames[3]["client_metadata"]["x-codex-turn-state"], tickets[0]);
     let events = store.usage_events.lock().expect("usage");
-    assert_eq!(events.len(), 3, "metadata events must preserve the pending usage record");
+    assert_eq!(events.len(), 4, "metadata events must preserve the pending usage record");
     for (index, event) in events.iter().enumerate() {
         let diagnostics: serde_json::Value = serde_json::from_str(
             event
@@ -258,8 +340,215 @@ async fn codex_turn_state_websocket_replenishes_and_injects_compact_metadata() {
         )
         .expect("JSON");
         assert_eq!(diagnostics["codex_turn_state"]["transport"], "websocket");
+        assert_eq!(diagnostics["codex_turn_state"]["enabled"], index != 2);
+        assert_eq!(
+            diagnostics["codex_turn_state"]["injected"],
+            index == 1 || index == 3 || (bind_proxy && index == 0)
+        );
+        assert_eq!(diagnostics["codex_turn_state"]["bind_ticket_to_proxy"], bind_proxy);
+        if bind_proxy {
+            assert_eq!(
+                diagnostics["codex_turn_state"]["actual_proxy"]["endpoint"],
+                tunnels[usize::from(index != 2)].0.proxy_url
+            );
+        } else {
+            assert_eq!(diagnostics["codex_turn_state"]["actual_proxy"]["kind"], "direct");
+        }
         assert_eq!(diagnostics["codex_turn_state"]["is_compact"], index == 1);
-        assert_eq!(diagnostics["codex_turn_state_collection"]["accepted"], index != 2);
+        assert_eq!(
+            diagnostics["codex_turn_state_collection"]["accepted"],
+            index != 2 && !(bind_proxy && index == 0)
+        );
     }
-    assert_eq!(state.codex_turn_state.status(&config)["sessions"][0]["ticket_count"], 2);
+    assert_eq!(state.codex_turn_state.status(&config)["sessions"][0]["ticket_count"], 3);
+    if bind_proxy {
+        assert_eq!(tunnels[0].1.load(Ordering::SeqCst), 1, "only the disabled-key turn uses A");
+        assert_eq!(
+            tunnels[1].1.load(Ordering::SeqCst),
+            2,
+            "injected turns connect and reconnect through B"
+        );
+    }
+    for (_, _, task) in tunnels {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize process-global upstream test URL")]
+async fn codex_turn_state_proxy_binding_matches_actual_http_egress_and_usage() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream lock");
+    let mut bytes = vec![7u8; 217];
+    bytes[0] = 0x80;
+    bytes[1..9].copy_from_slice(&(chrono::Utc::now().timestamp() as u64).to_be_bytes());
+    let ticket = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut proxies = Vec::new();
+    let mut servers = Vec::new();
+    for name in ["account", "collection"] {
+        let captured = seen.clone();
+        let returned = ticket.clone();
+        let app = Router::new().fallback(move |uri: axum::http::Uri, headers: HeaderMap| {
+            captured.lock().expect("valid test fixture").push((name, headers));
+            let ticket = returned.clone();
+            async move {
+                let usage = json!({"input_tokens":10,"output_tokens":2,"total_tokens":12});
+                let body = if uri.path().ends_with("/compact") {
+                    json!({"object":"response.compaction","output":[],"usage":usage})
+                } else {
+                    json!({"id":"resp-proxy","object":"response","status":"completed","output":[],"usage":usage})
+                };
+                let mut response = Json(body).into_response();
+                response.headers_mut().insert("x-codex-turn-state", ticket.parse().expect("valid test fixture"));
+                response
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("valid test fixture");
+        proxies.push(ProviderProxyConfig {
+            proxy_url: format!("http://{}", listener.local_addr().expect("valid test fixture")),
+            proxy_username: None,
+            proxy_password: None,
+        });
+        servers.push(tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("valid test fixture");
+        }));
+    }
+    let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
+    // There is no server at this address: only the explicitly selected proxy can
+    // reply.
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", "http://127.0.0.1:9");
+    let store = Arc::new(RecordingControlStore::default());
+    let mut runtime = None;
+    for (index, bound) in [false, false, true, false].into_iter().enumerate() {
+        let mut route = codex_route_for_account("codex-a", "upstream-token");
+        route.proxy = Some(proxies[usize::from(index == 0)].clone());
+        let mut config = AdminRuntimeConfig::default();
+        config.codex_turn_state.collection_enabled = false;
+        config.codex_turn_state.bind_ticket_to_proxy = bound;
+        let mut state = super::super::ProviderState::new_with_config_store(
+            store.clone(),
+            Arc::new(StaticRouteStore {
+                codex_route: route,
+                kiro_route: static_kiro_route(),
+            }),
+            Arc::new(StaticAdminConfigStore {
+                config,
+            }),
+        );
+        if let Some(shared) = &runtime {
+            state.codex_turn_state = Arc::clone(shared);
+        } else {
+            runtime = Some(state.codex_turn_state.clone());
+        }
+        let path = if index == 2 { "/v1/responses/compact" } else { "/v1/responses" };
+        let body = json!({"model":"gpt-6-astra", "input":"hello"});
+        let response = super::super::provider_entry(
+            state,
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::AUTHORIZATION, "Bearer codex-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("valid test fixture"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("valid test fixture");
+        wait_for_usage_event_count(store.as_ref(), index + 1).await;
+    }
+    for server in servers {
+        server.abort();
+    }
+    match previous {
+        Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),
+        None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+    }
+    let requests = seen.lock().expect("valid test fixture");
+    assert_eq!(requests.iter().map(|(proxy, _)| *proxy).collect::<Vec<_>>(), vec![
+        "collection",
+        "account",
+        "collection",
+        "account"
+    ]);
+    let events = store.usage_events.lock().expect("valid test fixture");
+    for (index, event) in events.iter().enumerate() {
+        let diagnostic: serde_json::Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("valid test fixture"),
+        )
+        .expect("valid test fixture");
+        let proxy_index = usize::from(index == 0 || index == 2);
+        assert_eq!(
+            diagnostic["codex_turn_state"]["actual_proxy"]["endpoint"],
+            proxies[proxy_index].proxy_url
+        );
+        assert_eq!(diagnostic["codex_turn_state"]["bind_ticket_to_proxy"], index == 2);
+        assert_eq!(diagnostic["codex_turn_state"]["injected"], index != 0);
+        if index != 0 {
+            assert_eq!(
+                requests[index]
+                    .1
+                    .get_all("x-codex-turn-state")
+                    .iter()
+                    .count(),
+                1
+            );
+            assert_eq!(requests[index].1["x-codex-turn-state"], ticket);
+            assert_eq!(
+                diagnostic["codex_turn_state"]["collection_proxy"]["endpoint"],
+                proxies[1].proxy_url
+            );
+        }
+    }
+}
+
+async fn spawn_turn_state_connect_proxy(
+    target: std::net::SocketAddr,
+) -> (ProviderProxyConfig, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("valid test fixture");
+    let proxy = ProviderProxyConfig {
+        proxy_url: format!("http://{}", listener.local_addr().expect("valid test fixture")),
+        proxy_username: None,
+        proxy_password: None,
+    };
+    let count = Arc::new(AtomicUsize::new(0));
+    let captured = count.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            captured.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") && header.len() < 8192 {
+                    let Ok(byte) = socket.read_u8().await else {
+                        return;
+                    };
+                    header.push(byte);
+                }
+                assert!(header.starts_with(b"CONNECT "));
+                let mut upstream = tokio::net::TcpStream::connect(target)
+                    .await
+                    .expect("valid test fixture");
+                socket
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .expect("valid test fixture");
+                let _ = tokio::io::copy_bidirectional(&mut socket, &mut upstream).await;
+            });
+        }
+    });
+    (proxy, count, task)
 }

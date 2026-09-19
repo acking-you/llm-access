@@ -64,7 +64,7 @@ pub(crate) async fn post_llm_gateway_config(
         Ok(config) => config,
         Err(response) => return response.into_response(),
     };
-    if !config.proxy_groups.is_empty() || config.codex_turn_state.egress_proxy_config_id.is_some() {
+    if !config.proxy_groups.is_empty() {
         let proxies = match state.admin_proxy_store.list_admin_proxy_configs().await {
             Ok(proxies) => proxies,
             Err(_) => {
@@ -76,13 +76,10 @@ pub(crate) async fn post_llm_gateway_config(
             .proxy_groups
             .iter()
             .flat_map(|group| &group.proxy_config_ids)
-            .chain(config.codex_turn_state.egress_proxy_config_id.iter())
             .any(|id| !proxies.iter().any(|proxy| &proxy.id == id))
         {
-            return bad_request(
-                "turn-state proxy groups and fixed egress must reference existing proxy slots",
-            )
-            .into_response();
+            return bad_request("turn-state proxy groups must reference existing proxy slots")
+                .into_response();
         }
     }
     match state

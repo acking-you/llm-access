@@ -277,10 +277,7 @@ impl RefreshTaskProvider for Collector {
             .filter(|p| p.target.credential == target.credential)
         {
             p.target.blocks = super::expected_blocks(&config.codex_turn_state, &auth);
-            if p.target.account_egress.proxy != route.proxy {
-                p.slots.retain(|s| s.egress.id.is_some());
-                p.target.account_egress.proxy = route.proxy.clone();
-            }
+            p.target.account_egress.proxy = route.proxy.clone();
         }
         let budget = egresses
             .len()
@@ -437,6 +434,7 @@ struct ProbeOutcome {
     usage_reported: bool,
     ticket: Option<Ticket>,
     headers: HeaderMap,
+    headers_received_at_ms: i64,
     status: Option<u16>,
     rejected_status: Option<u16>,
     retry_after_seconds: u64,
@@ -452,6 +450,7 @@ impl ProbeOutcome {
             usage_reported: false,
             ticket: None,
             headers: HeaderMap::new(),
+            headers_received_at_ms: 0,
             status: None,
             rejected_status: None,
             retry_after_seconds: 0,
@@ -502,7 +501,8 @@ impl Collector {
                 .get_mut(&target.id)
                 .filter(|p| p.target.credential == target.credential)
             {
-                p.slots.observe_time(&outcome.headers, now);
+                p.slots
+                    .observe_time(&outcome.headers, outcome.headers_received_at_ms);
                 if let (Some(ticket), Some(egress)) = (outcome.ticket, egress) {
                     let admission = p.slots.offer(
                         ticket,
@@ -622,6 +622,7 @@ async fn probe(
     let Ok(response) = client.execute(request).await else {
         return outcome;
     };
+    outcome.headers_received_at_ms = chrono::Utc::now().timestamp_millis();
     outcome.status = Some(response.status().as_u16());
     outcome.headers = response.headers().clone();
     outcome.retry_after_seconds =
@@ -715,6 +716,98 @@ mod tests {
     use base64::Engine as _;
 
     use super::*;
+
+    #[test]
+    fn delayed_probe_keeps_account_ticket_and_uses_header_receipt_time() {
+        use super::super::tests::{auth, key, request, ticket};
+        let runtime = Arc::new(TurnStateRuntime::default());
+        let config = llm_access_core::store::AdminRuntimeConfig::default();
+        let mut route = crate::provider::tests::codex_route_for_account("a", "token");
+        let selected = runtime
+            .select(
+                &key("key"),
+                &route,
+                &auth("token"),
+                &request("gpt-6-astra"),
+                &HeaderMap::new(),
+                &config,
+            )
+            .expect("valid test fixture");
+        let id = selected.partition.as_ref().expect("valid test fixture");
+        let target = runtime.inner.lock().partitions[id].target.clone();
+        let epoch = runtime.inner.lock().epoch;
+        let provider = ProviderState::new(
+            Arc::new(crate::provider::tests::TestStore),
+            Arc::new(llm_access_core::store::EmptyProviderRouteStore),
+        );
+        let collector = Collector {
+            runtime: runtime.clone(),
+            deps: provider.dispatch_deps(),
+            proxy_store: Arc::new(llm_access_core::store::EmptyAdminProxyStore),
+        };
+        route.proxy = Some(llm_access_core::store::ProviderProxyConfig {
+            proxy_url: "http://127.0.0.1:10002".into(),
+            proxy_username: None,
+            proxy_password: None,
+        });
+        runtime
+            .select(
+                &key("key"),
+                &route,
+                &auth("token"),
+                &request("gpt-6-astra"),
+                &HeaderMap::new(),
+                &config,
+            )
+            .expect("valid test fixture");
+        let now = chrono::Utc::now().timestamp_millis();
+        let received = now - 300_000;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "date",
+            chrono::DateTime::from_timestamp_millis(received)
+                .expect("valid test fixture")
+                .to_rfc2822()
+                .parse()
+                .expect("valid test fixture"),
+        );
+        for (age, accepted) in [(3_700_000, false), (300_000, true)] {
+            let outcome = ProbeOutcome {
+                ticket: Some(ticket(now - age, 10, 1)),
+                headers: headers.clone(),
+                headers_received_at_ms: received,
+                attempted: true,
+                status: Some(200),
+                ..ProbeOutcome::failure("candidate")
+            };
+            assert_eq!(
+                collector.finish_event(
+                    &target,
+                    Some(&target.account_egress),
+                    epoch,
+                    outcome,
+                    300_000
+                ),
+                accepted
+            );
+        }
+        let selected = runtime
+            .select(
+                &key("key"),
+                &route,
+                &auth("token"),
+                &request("gpt-6-astra"),
+                &HeaderMap::new(),
+                &config,
+            )
+            .expect("valid test fixture");
+        assert!(
+            selected.value().is_some(),
+            "a proxy rebind does not invalidate an in-flight account ticket"
+        );
+        assert!(selected.egress.is_none(), "the main request keeps its ordinary account proxy");
+        assert_eq!(selected.diagnostic["actual_proxy"]["endpoint"], "http://127.0.0.1:10002");
+    }
 
     #[tokio::test]
     #[allow(

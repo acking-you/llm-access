@@ -97,11 +97,13 @@ async fn codex_turn_state_round_trips_through_admin_auth_and_restart() {
     }
     let mut config = repo.get_admin_runtime_config().await.expect("load config");
     assert!(config.codex_turn_state.collection_enabled);
+    assert!(!config.codex_turn_state.bind_ticket_to_proxy);
     assert_eq!(
         config.codex_turn_state.refresh_mode,
         llm_access_core::store::TurnStateRefreshMode::Standby
     );
     config.codex_turn_state.collection_enabled = false;
+    config.codex_turn_state.bind_ticket_to_proxy = true;
     config.codex_turn_state.collection_model = "probe-model".into();
     config.codex_turn_state.proxy_group_id = Some("group-a".into());
     config.proxy_groups = vec![llm_access_core::store::ProxyGroup {
@@ -122,4 +124,58 @@ async fn codex_turn_state_round_trips_through_admin_auth_and_restart() {
         .expect("read persisted config");
     assert_eq!(saved.codex_turn_state, config.codex_turn_state);
     assert_eq!(saved.proxy_groups, config.proxy_groups);
+}
+
+#[tokio::test]
+async fn turn_state_proxy_binding_migration_is_opt_in_and_preserves_other_settings() {
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let _guard = test_db_guard().await;
+    reset_test_db(&url).await.expect("isolated database");
+    let repo = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("repository");
+    // Persist a row first; a fresh installation has no runtime-config row yet.
+    repo.update_admin_runtime_config(
+        repo.get_admin_runtime_config()
+            .await
+            .expect("valid test fixture"),
+    )
+    .await
+    .expect("valid test fixture");
+    let client = SqlxClient::connect(&url).await.expect("valid test fixture");
+    client.batch_execute(r#"
+        DELETE FROM llm_access_schema_migrations WHERE version = 105;
+        UPDATE llm_runtime_config SET codex_turn_state_json =
+            '{"egress_mode":"state","egress_proxy_config_id":null,"collection_enabled":false,"collection_model":"custom-probe"}';
+    "#).await.expect("valid test fixture");
+    let migrated = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("apply migration");
+    let config = migrated
+        .get_admin_runtime_config()
+        .await
+        .expect("valid test fixture");
+    assert!(!config.codex_turn_state.bind_ticket_to_proxy);
+    assert!(!config.codex_turn_state.collection_enabled);
+    assert_eq!(config.codex_turn_state.collection_model, "custom-probe");
+    let mut config = config;
+    config.codex_turn_state.bind_ticket_to_proxy = true;
+    migrated
+        .update_admin_runtime_config(config)
+        .await
+        .expect("valid test fixture");
+    let restarted = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("valid test fixture");
+    assert!(
+        restarted
+            .get_admin_runtime_config()
+            .await
+            .expect("valid test fixture")
+            .codex_turn_state
+            .bind_ticket_to_proxy
+    );
 }

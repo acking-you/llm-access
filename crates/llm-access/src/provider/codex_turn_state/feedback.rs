@@ -19,6 +19,7 @@ pub(crate) struct ResponseFeedback {
     injection: Injection,
     headers: HeaderMap,
     upstream_status: u16,
+    headers_received_at_ms: i64,
     completed: AtomicBool,
     result: OnceLock<Value>,
 }
@@ -48,6 +49,7 @@ impl ResponseFeedback {
             injection,
             headers: selected,
             upstream_status,
+            headers_received_at_ms: chrono::Utc::now().timestamp_millis(),
             completed: AtomicBool::new(false),
             result: OnceLock::new(),
         }
@@ -105,13 +107,8 @@ impl ResponseFeedback {
             result["outcome"] = json!("account_changed");
             return result;
         };
-        if self.injection.response_egress.id.is_none()
-            && self.injection.response_egress.proxy != p.target.account_egress.proxy
-        {
-            result["outcome"] = json!("configuration_changed");
-            return result;
-        }
-        p.slots.observe_time(&self.headers, now);
+        p.slots
+            .observe_time(&self.headers, self.headers_received_at_ms);
         let value = self.headers.get(HEADER).and_then(|v| v.to_str().ok());
         if let Some(used) = &self.injection.snapshot {
             let rejected = p.slots.observe(used, value, p.target.blocks, &config, now);
@@ -206,5 +203,66 @@ pub(crate) fn observe_completion(meta: &ProviderUsageMetadata, text: &str) {
                 feedback.mark_completed();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use llm_access_core::store::AdminRuntimeConfig;
+
+    use super::{
+        super::tests::{auth, key, request, ticket},
+        *,
+    };
+
+    #[test]
+    fn stream_duration_does_not_extend_ticket_expiry() {
+        let now = chrono::Utc::now().timestamp_millis();
+        let received = now - 300_000;
+        let runtime = Arc::new(TurnStateRuntime::default());
+        let config = AdminRuntimeConfig::default();
+        let route = crate::provider::tests::codex_route_for_account("a", "token");
+        let injection = runtime
+            .select(
+                &key("key"),
+                &route,
+                &auth("token"),
+                &request("gpt-6-astra"),
+                &HeaderMap::new(),
+                &config,
+            )
+            .expect("valid test fixture");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "date",
+            chrono::DateTime::from_timestamp_millis(received)
+                .expect("valid test fixture")
+                .to_rfc2822()
+                .parse()
+                .expect("valid test fixture"),
+        );
+        // Valid at header receipt, expired by stream completion.
+        headers.insert(
+            HEADER,
+            ticket(now - 3_700_000, 10, 1)
+                .value
+                .parse()
+                .expect("valid test fixture"),
+        );
+        let mut feedback = ResponseFeedback::new(runtime.clone(), injection, &headers, 200);
+        feedback.headers_received_at_ms = received;
+        feedback.mark_completed();
+        let meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+        let result = feedback.finish(StatusCode::OK, &meta);
+        assert_eq!(result["outcome"], "state_time_rejected");
+        let status = runtime.status(&config);
+        assert_eq!(status["sessions"][0]["ticket_count"], 0);
+        assert!(
+            status["sessions"][0]["clock_skew_seconds"]
+                .as_i64()
+                .expect("valid test fixture")
+                .abs()
+                <= 1
+        );
     }
 }

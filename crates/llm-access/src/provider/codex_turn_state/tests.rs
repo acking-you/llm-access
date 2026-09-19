@@ -5,7 +5,7 @@ use llm_access_core::store::{TurnStateFallback, TurnStateRefreshMode};
 
 use super::{state::Ticket, *};
 
-fn ticket(at: i64, blocks: u32, salt: u8) -> Ticket {
+pub(super) fn ticket(at: i64, blocks: u32, salt: u8) -> Ticket {
     let mut bytes = vec![salt; 57 + 16 * blocks as usize];
     bytes[0] = 0x80;
     bytes[1..9].copy_from_slice(&((at / 1000) as u64).to_be_bytes());
@@ -18,7 +18,7 @@ fn egress() -> Egress {
         proxy: None,
     }
 }
-fn key(id: &str) -> AuthenticatedKey {
+pub(super) fn key(id: &str) -> AuthenticatedKey {
     AuthenticatedKey {
         request_max_concurrency: None,
         request_min_start_interval_ms: None,
@@ -40,7 +40,7 @@ fn key(id: &str) -> AuthenticatedKey {
         reasoning_effort: Default::default(),
     }
 }
-fn auth(token: &str) -> CodexAuthSnapshot {
+pub(super) fn auth(token: &str) -> CodexAuthSnapshot {
     CodexAuthSnapshot {
         access_token: token.into(),
         account_id: Some("account-id".into()),
@@ -48,7 +48,7 @@ fn auth(token: &str) -> CodexAuthSnapshot {
         is_fedramp_account: false,
     }
 }
-fn request(model: &str) -> PreparedGatewayRequest {
+pub(super) fn request(model: &str) -> PreparedGatewayRequest {
     llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
         "/v1/responses",
         "",
@@ -392,13 +392,14 @@ fn usage_and_counters_record_actual_injection_without_raw_ticket() {
         proxy_password: None,
     });
     injection
-        .bind_websocket_egress(&other_proxy, false)
+        .bind_websocket_egress(&other_proxy)
         .expect("passthrough on pinned connection");
     injection.capture(&runtime, &mut meta);
     let status = runtime.status(&config);
-    assert_eq!(status["keys"][0]["injected_requests"], 1);
-    assert_eq!(status["keys"][0]["missed_requests"], 1);
-    assert!(injection.value().is_none());
+    assert_eq!(status["keys"][0]["injected_requests"], 2);
+    assert_eq!(status["keys"][0]["missed_requests"], 0);
+    assert!(injection.value().is_some());
+    assert_eq!(injection.diagnostic["actual_proxy"]["endpoint"], "http://127.0.0.1:12345");
 }
 
 #[test]
@@ -535,7 +536,8 @@ fn business_feedback_waits_for_success_and_replenishes_with_collection_disabled(
 fn business_feedback_does_not_publish_into_replaced_credentials_or_proxy_epoch() {
     for rotate_credentials in [false, true] {
         let runtime = Arc::new(TurnStateRuntime::default());
-        let config = AdminRuntimeConfig::default();
+        let mut config = AdminRuntimeConfig::default();
+        config.codex_turn_state.bind_ticket_to_proxy = true;
         let route = super::super::tests::codex_route_for_account("a", "token");
         let selected = runtime
             .select(
@@ -645,4 +647,123 @@ fn compact_v1_v2_and_guardian_are_injected_and_classified() {
     assert_eq!(injection.diagnostic["request_kind"], "guardian");
     assert_eq!(runtime.status(&config)["keys"][0]["compact_requests"], 3);
     assert_eq!(runtime.status(&config)["keys"][0]["compact_injected_requests"], 3);
+}
+
+#[test]
+fn http_replaces_client_ticket_header() {
+    let runtime = TurnStateRuntime::default();
+    let config = AdminRuntimeConfig::default();
+    let route = super::super::tests::codex_route_for_account("a", "token");
+    let prepared = request("gpt-6-astra");
+    let mut headers = HeaderMap::new();
+    headers.insert(HEADER, "client-ticket".parse().expect("valid test fixture"));
+    let first = runtime
+        .select(&key("key"), &route, &auth("token"), &prepared, &headers, &config)
+        .expect("valid test fixture");
+    offer(&runtime, &first, ticket(chrono::Utc::now().timestamp_millis(), 10, 1));
+    let injection = runtime
+        .select(&key("key"), &route, &auth("token"), &prepared, &headers, &config)
+        .expect("valid test fixture");
+    let wire = llm_access_codex::request::prepare_codex_http_request_body(&prepared)
+        .expect("valid test fixture");
+    let builder = super::super::codex_auth::add_codex_upstream_headers(
+        reqwest::Client::new().post("http://127.0.0.1/responses"),
+        &headers,
+        &prepared,
+        &wire,
+        &auth("token"),
+        "0.155.1",
+    );
+    let sent = injection
+        .apply_http(builder)
+        .build()
+        .expect("valid test fixture");
+    assert_eq!(
+        sent.headers().get_all(HEADER).iter().count(),
+        1,
+        "the injected header must replace the incoming value"
+    );
+    assert_eq!(sent.headers()[HEADER], injection.value().expect("valid test fixture"));
+}
+
+
+#[test]
+fn proxy_binding_is_opt_in_and_account_rebind_preserves_tickets() {
+    let runtime = Arc::new(TurnStateRuntime::default());
+    let mut config = AdminRuntimeConfig::default();
+    assert!(!config.codex_turn_state.bind_ticket_to_proxy);
+    let mut route = super::super::tests::codex_route_for_account("a", "token");
+    let proxy = |port| {
+        Some(ProviderProxyConfig {
+            proxy_url: format!("http://user:secret@127.0.0.1:{port}/private?token=secret"),
+            proxy_username: Some("separate-user".into()),
+            proxy_password: Some("password".into()),
+        })
+    };
+    route.proxy = proxy(10001);
+    let first = runtime
+        .select(
+            &key("key"),
+            &route,
+            &auth("token"),
+            &request("gpt-6-astra"),
+            &HeaderMap::new(),
+            &config,
+        )
+        .expect("valid test fixture");
+    let value = ticket(chrono::Utc::now().timestamp_millis(), 10, 1);
+    let mut headers = HeaderMap::new();
+    headers.insert(HEADER, value.value.parse().expect("valid test fixture"));
+    let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+    runtime.observe(&first, &headers, 200, &mut meta);
+    observe_completion(&meta, r#"{"type":"response.completed"}"#);
+    // An in-flight business response from A still replenishes the account pool
+    // after its ordinary proxy is changed to B.
+    route.proxy = proxy(10002);
+    runtime
+        .select(
+            &key("key"),
+            &route,
+            &auth("token"),
+            &request("gpt-6-astra"),
+            &HeaderMap::new(),
+            &config,
+        )
+        .expect("valid test fixture");
+    let feedback = meta
+        .codex_turn_state_feedback
+        .as_ref()
+        .expect("valid test fixture");
+    let result: Value =
+        serde_json::from_str(&feedback.routing_diagnostics(axum::http::StatusCode::OK, &meta))
+            .expect("valid test fixture");
+    assert_eq!(result["codex_turn_state_collection"]["accepted"], true);
+    for bound in [false, true, false] {
+        config.codex_turn_state.bind_ticket_to_proxy = bound;
+        let selected = runtime
+            .select(
+                &key("key"),
+                &route,
+                &auth("token"),
+                &request("gpt-6-astra"),
+                &HeaderMap::new(),
+                &config,
+            )
+            .expect("valid test fixture");
+        assert_eq!(selected.value(), Some(value.value.as_str()));
+        assert_eq!(selected.egress, bound.then(|| proxy(10001)));
+        assert_eq!(
+            selected.diagnostic["actual_proxy"]["endpoint"],
+            if bound { "http://127.0.0.1:10001" } else { "http://127.0.0.1:10002" }
+        );
+        assert_eq!(selected.diagnostic["collection_proxy"]["endpoint"], "http://127.0.0.1:10001");
+        assert_eq!(selected.diagnostic["proxy_binding_applied"], bound);
+        let diagnostic = selected.diagnostic.to_string();
+        for secret in ["secret", "password", "separate-user", "private"] {
+            assert!(!diagnostic.contains(secret));
+        }
+    }
+    // Editing the collection proxy catalog also preserves account-only tickets.
+    runtime.invalidate_proxies();
+    assert_eq!(runtime.status(&config)["sessions"][0]["ticket_count"], 1);
 }
