@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { moderationFallback } from "../src/console/usage-fallback.ts";
+import { fallbackRouteEventIds, fallbackRouteStep, moderationFallback } from "../src/console/usage-fallback.ts";
 
 const trace = {
   review_id: "review-fixture",
@@ -126,4 +126,23 @@ test("key-selected chains and nested reviews keep distinct reasons and event lin
     assert.equal(inner.targetProvider, "antigravity");
     assert.equal(inner.sourceEventId, result.sourceEventId);
   }
+});
+
+
+test("route visualization resolves Cursor's provider-side mapped model and preserves all linked usage IDs", () => {
+  const fallback = moderationFallback(source);
+  const ids = fallbackRouteEventIds(fallback, "current-event");
+  assert.deepEqual(ids, ["source-event", "provider-event", "current-event"]);
+  const step = fallbackRouteStep({
+    id: "provider-event",
+    model: "grok-4.6",
+    mapped_model: "cursor-grok-4.6-medium",
+    account_name: "cursor-account",
+    status_code: 200,
+    routing_diagnostics_json: { special_request_type: "codex_key_fallback_provider", transport: "cursor" },
+  }, fallback, "provider-event");
+  assert.equal(step.role, "provider");
+  assert.equal(step.provider, "cursor");
+  assert.equal(step.effectiveModel, "cursor-grok-4.6-medium");
+  assert.equal(step.outcome, "success");
 });

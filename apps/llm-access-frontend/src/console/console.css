@@ -3493,3 +3493,17 @@ html.console-sidebar-collapsed {
 @media (max-width: 720px) {
   .console-codex-fallback-target { grid-template-columns: minmax(0, 1fr); }
 }
+
+.console-fallback-route { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 16px; }
+.console-fallback-route h4 { margin: 0; font-size: 14px; }
+.console-fallback-route-loading { display: flex; align-items: center; gap: 7px; color: var(--muted-foreground); font-size: 12px; }
+.console-fallback-route-list { display: grid; gap: 0; margin: 14px 0 0; padding: 0; list-style: none; }
+.console-fallback-route-step { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 10px; position: relative; }
+.console-fallback-route-marker { width: 24px; height: 24px; display: grid; place-items: center; border: 1px solid var(--border); border-radius: 999px; background: var(--card); color: var(--muted-foreground); font-size: 11px; font-weight: 700; }
+.console-fallback-route-body { min-width: 0; padding-bottom: 18px; }
+.console-fallback-route-body header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.console-fallback-route-model { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 8px 0 5px; }
+.console-fallback-route-model code { overflow-wrap: anywhere; font-size: 12px; }
+.console-fallback-route-body p { margin: 6px 0 0; overflow-wrap: anywhere; white-space: pre-wrap; font-size: 11px; line-height: 1.45; }
+.console-fallback-route-arrow { display: block; margin-top: 10px; color: var(--muted-foreground); font-size: 11px; }
+.console-fallback-route-step:not(:last-child)::before { content: ""; position: absolute; top: 25px; bottom: 0; left: 12px; border-left: 1px dashed var(--border); }

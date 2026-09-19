@@ -18,6 +18,18 @@ export interface ModerationFallback {
   previousAttempts: { model: string; provider: string; status: string; error: string; sourceEventId: string; providerEventId: string }[];
 }
 
+export interface FallbackRouteStep {
+  id: string;
+  role: "source" | "provider";
+  provider: string;
+  account: string;
+  requestedModel: string;
+  effectiveModel: string;
+  statusCode: number;
+  error: string;
+  outcome: "success" | "failure" | "disconnect" | "unknown";
+}
+
 function object(value: unknown): JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as JsonObject : {};
@@ -25,6 +37,47 @@ function object(value: unknown): JsonObject {
 
 function string(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
+}
+
+function number(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+/** Returns every usage ID that belongs to this fallback chain in display order. */
+export function fallbackRouteEventIds(fallback: ModerationFallback, currentId: string): string[] {
+  const ids: string[] = [];
+  for (const attempt of fallback.previousAttempts) ids.push(attempt.sourceEventId, attempt.providerEventId);
+  ids.push(fallback.sourceEventId, fallback.providerEventId, currentId);
+  return [...new Set(ids.filter(Boolean))];
+}
+
+export function fallbackRouteStep(row: JsonObject, fallback: ModerationFallback, id: string): FallbackRouteStep {
+  let parsedDiagnostics = object(row.routing_diagnostics_json);
+  if (typeof row.routing_diagnostics_json === "string") {
+    try { parsedDiagnostics = object(JSON.parse(row.routing_diagnostics_json)); } catch { parsedDiagnostics = {}; }
+  }
+  const previous = fallback.previousAttempts.find((attempt) => attempt.sourceEventId === id || attempt.providerEventId === id);
+  const role = id === fallback.sourceEventId || fallback.previousAttempts.some((attempt) => attempt.sourceEventId === id) ? "source" : "provider";
+  const requestedModel = string(parsedDiagnostics.requested_model) || string(row.model) || (previous?.model ?? "");
+  const effectiveModel = string(parsedDiagnostics.effective_model) || string(row.mapped_model) || requestedModel;
+  const statusCode = number(row.status_code);
+  const error = string(row.error_message) || string(row.error_class);
+  return {
+    id,
+    role,
+    provider: role === "source"
+      ? previous?.provider || string(fallback.targetProvider) || string(parsedDiagnostics.transport)
+      : string(parsedDiagnostics.transport) || previous?.provider || (string(row.account_name).split("/").pop() ?? "") || string(fallback.targetProvider),
+    account: string(row.account_name),
+    requestedModel,
+    effectiveModel,
+    statusCode,
+    error,
+    outcome: row.downstream_disconnect === true || statusCode === 499
+      ? "disconnect"
+      : statusCode >= 200 && statusCode < 300 ? "success"
+      : statusCode > 0 ? "failure" : "unknown",
+  };
 }
 
 /** Both journal producers persist the same trace, at different JSON depths. */

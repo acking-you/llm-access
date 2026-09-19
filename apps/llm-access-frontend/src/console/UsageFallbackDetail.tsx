@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { ErrorNotice, KeyValueGrid, Pill } from "./components";
 import { gatewayApi } from "./gateway-api";
 import { formatTime, listAt, text, type JsonObject } from "./model";
-import type { ModerationFallback } from "./usage-fallback";
+import { fallbackRouteEventIds, fallbackRouteStep, type FallbackRouteStep, type ModerationFallback } from "./usage-fallback";
 
 export function UsageFallbackDetail(props: {
   fallback: ModerationFallback;
@@ -18,6 +18,30 @@ export function UsageFallbackDetail(props: {
   const [retry, setRetry] = useState(0);
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
+  const routeKey = `${props.eventId}|${fallback.sourceEventId}|${fallback.providerEventId}|${fallback.previousAttempts.map((attempt) => `${attempt.sourceEventId}:${attempt.providerEventId}`).join(",")}`;
+  const [routeSteps, setRouteSteps] = useState<FallbackRouteStep[]>([]);
+  const [routeLoading, setRouteLoading] = useState(false);
+
+  useEffect(() => {
+    const ids = fallbackRouteEventIds(fallback, props.eventId);
+    if (!ids.length) {
+      setRouteSteps([]);
+      return;
+    }
+    let active = true;
+    setRouteLoading(true);
+    void Promise.allSettled(ids.map((id) => gatewayApi.usageDetail(undefined, id))).then((results) => {
+      if (!active) return;
+      const rows = new Map<string, JsonObject>();
+      results.forEach((result, index) => {
+        if (result.status === "fulfilled") rows.set(ids[index], result.value);
+      });
+      setRouteSteps(ids.map((id) => fallbackRouteStep(rows.get(id) ?? { id }, fallback, id)));
+    }).finally(() => {
+      if (active) setRouteLoading(false);
+    });
+    return () => { active = false; };
+  }, [routeKey, props.eventId]);
 
   useEffect(() => {
     if (!showReview || !fallback.reviewId) return;
@@ -74,6 +98,31 @@ export function UsageFallbackDetail(props: {
           {attempt.sourceEventId ? <button type="button" onClick={() => props.onOpenEvent(attempt.sourceEventId)}>查看此次用量与错误</button> : null}
         </div>)}
       </div> : null}
+      <section className="console-fallback-route" aria-label="完整路由变化">
+        <div className="console-fallback-heading">
+          <h4>完整路由变化</h4>
+          <Pill tone="info">{routeSteps.length} 个 Usage 节点</Pill>
+        </div>
+        <p className="console-muted">源请求的模型是逻辑目标；内部调用节点显示实际 provider、账号和映射模型。这样可以区分“配置目标 grok-4.6”和 Cursor 实际执行的模型。</p>
+        {routeLoading ? <span className="console-fallback-route-loading" role="status"><LoaderCircle size={15} className="spin" /> 正在加载关联 Usage…</span> : null}
+        {!routeLoading && routeSteps.length ? <ol className="console-fallback-route-list">
+          {routeSteps.map((step, index) => {
+            const statusLabel = step.statusCode ? `HTTP ${step.statusCode}` : "未记录状态";
+            const statusTone = step.outcome === "success" ? "success" : step.outcome === "disconnect" ? "danger" : step.outcome === "failure" ? "warning" : "neutral";
+            const roleLabel = step.role === "source" ? "源请求" : `${step.provider || "Provider"} 内部调用`;
+            return <li key={`${step.id}-${index}`} className={`console-fallback-route-step ${step.outcome}`}>
+              <div className="console-fallback-route-marker">{index + 1}</div>
+              <div className="console-fallback-route-body">
+                <header><strong>{roleLabel}</strong><Pill tone={statusTone}>{statusLabel}</Pill></header>
+                <div className="console-fallback-route-model"><code>{step.requestedModel || "未记录请求模型"}</code><span>→</span><code>{step.effectiveModel || "未记录实际模型"}</code></div>
+                <span className="console-muted">账号：{step.account || "未记录"} · Usage：{step.id}</span>
+                {step.error ? <p>{step.error}</p> : null}
+                {index < routeSteps.length - 1 ? <span className="console-fallback-route-arrow" aria-hidden="true">↓ 下一步</span> : null}
+              </div>
+            </li>;
+          })}
+        </ol> : null}
+      </section>
       {fallback.trigger !== "key_route" || fallback.reviewId ? <div className="console-fallback-review-id">
         <span>Review ID</span>
         <code>{fallback.reviewId || (fallback.trigger === "key_route" ? "本次未触发模型复核" : "未记录")}</code>
