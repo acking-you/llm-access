@@ -113,13 +113,18 @@ async fn codex_version_migration_advances_old_default_but_preserves_custom_value
     repo.update_admin_runtime_config(Default::default())
         .await
         .expect("persist runtime config fixture");
-    for (version, expected) in [("0.153.4", "0.154.0"), ("0.152.0", "0.152.0")] {
+    // Each version migration advances only the default it supersedes, so the
+    // 0.153.4 -> 0.154.0 -> 0.155.1 chain replays end to end while a
+    // custom operator value stays untouched.
+    for (version, expected) in
+        [("0.153.4", "0.155.1"), ("0.154.0", "0.155.1"), ("0.152.0", "0.152.0")]
+    {
         client
             .execute("UPDATE llm_runtime_config SET codex_client_version = $1", &[&version])
             .await
             .expect("version");
         client
-            .batch_execute("DELETE FROM llm_access_schema_migrations WHERE version = 88")
+            .batch_execute("DELETE FROM llm_access_schema_migrations WHERE version IN (88, 103)")
             .await
             .expect("replay migration");
         let repo = PostgresControlRepository::connect(&database_url, None)

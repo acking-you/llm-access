@@ -604,7 +604,7 @@ impl RequestCache {
     const USAGE_CATALOG_CACHE_NAMESPACE: &str = "usage:catalog:v3";
     // v10: older independently deployed services cannot serialize fallback targets.
     // Keep their cached runtime records separate from the expanded contract.
-    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v10";
+    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v11";
     // v5: three-state Fast policy must not reuse snapshots containing only the old
     // boolean.
     const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v5";
@@ -1401,7 +1401,7 @@ mod tests {
             "llma:test:usage:catalog:v3:filter-options:start:-:end:-:key:-:provider:-:filters:-"
                 .to_string()
         );
-        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v10".to_string());
+        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v11".to_string());
         assert_eq!(cache.codex_status_key(), "llma:test:status:codex".to_string());
     }
 

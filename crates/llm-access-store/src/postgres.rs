@@ -1870,6 +1870,7 @@ mod tests {
             ("0.153.0", "0.153.4"),
             ("0.153.4", "0.153.4"),
             ("0.154.0", "0.154.0"),
+            ("0.155.1", "0.155.1"),
             ("custom-build", "custom-build"),
         ] {
             sqlx_core::query::query("UPDATE llm_runtime_config SET codex_client_version = $1")

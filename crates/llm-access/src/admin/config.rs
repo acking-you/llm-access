@@ -843,7 +843,7 @@ mod runtime_response_tests {
             })
             .expect("valid runtime fallback configuration");
         let config = apply_runtime_config_update(config, UpdateAdminRuntimeConfig {
-            codex_client_version: Some("0.154.0".into()),
+            codex_client_version: Some("0.155.1".into()),
             ..Default::default()
         })
         .expect("valid runtime fallback configuration");

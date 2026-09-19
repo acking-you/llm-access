@@ -70,10 +70,12 @@ source-backed design, seven diagrams, routing calculations, and troubleshooting.
 A [standalone HTML edition](docs/codex-identity-routing.html) includes rendered diagrams.
 
 The bundled catalog tracks `openai/codex` commit
-`818f1cca8ccf8899f0f4d59336baebaccf358eed` on upstream main (released CLI
-identity `0.154.0`). This includes mainline changes newer than that release.
-Migration 88 advances only the old default version; runtime-cache v9 prevents
-pre-migration cached settings from masking it after restart.
+`78245b47af2a7aafcabe025828ceecca69db4df1` on upstream main (CLI identity
+`0.155.1`, the newest stable release). That release branched before this commit,
+so the catalog includes mainline changes the released CLI does not carry.
+Each version migration advances only the default it supersedes (88, then 103);
+runtime-cache v11 prevents pre-migration cached settings from masking the new
+default after restart.
 GPT-6-Astra uses Responses Lite; local `ultra` resolves to the upstream catalog's
 multi-agent effort (`xhigh` for Astra). Unpublished daybreak models are excluded.
 Account-specific model availability remains controlled by the upstream account.
