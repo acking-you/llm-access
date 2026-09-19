@@ -186,7 +186,6 @@ pub(super) async fn stream_codex_upstream_response(
     response: reqwest::Response,
     status: StatusCode,
     upstream_headers: reqwest::header::HeaderMap,
-    content_type: String,
     mut ctx: CodexStreamContext,
 ) -> CodexUpstreamOutcome {
     let response_adapter = ctx.prepared.response_adapter;
@@ -530,14 +529,11 @@ pub(super) async fn stream_codex_upstream_response(
         }
         guard.finish_success().await;
     };
-    let response_content_type = if response_adapter != GatewayResponseAdapter::Responses {
-        "text/event-stream"
-    } else {
-        content_type.as_str()
-    };
+    // This path decodes and emits SSE even when the upstream mislabeled its
+    // response. Downstream clients and automatic fallback must see that type.
     let builder = Response::builder()
         .status(status)
-        .header(header::CONTENT_TYPE, response_content_type)
+        .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-store");
     CodexUpstreamOutcome::Responded(
         apply_upstream_response_headers(builder, &upstream_headers)

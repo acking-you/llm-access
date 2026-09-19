@@ -253,7 +253,6 @@ pub(super) async fn adapt_codex_upstream_response(
             response,
             status,
             upstream_headers,
-            content_type,
             CodexStreamContext {
                 prepared,
                 key,

@@ -1040,7 +1040,8 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
                         let kind = match code { 429 => "rate_limit_exceeded", 503 => "overloaded_error", _ => "server_error" };
                         yield Ok(Bytes::from(format!("event: response.failed\ndata: {}\n\n", json!({"type":"response.failed","response":{"error":{"code":kind,"message":"primary mid-stream failure"}}}))));
                     };
-                    ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(frames)).into_response()
+                    // Real Codex upstreams can label an SSE body as JSON.
+                    ([(header::CONTENT_TYPE, "application/json")], Body::from_stream(frames)).into_response()
                 }
             }));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1068,6 +1069,7 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
             let response =
                 super::super::provider_entry(state, request(endpoint, true, "hello")).await;
             assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "text/event-stream");
             let mut stream = response.into_body().into_data_stream();
             let mut wire = String::new();
             while !wire.contains("primary partial") {
