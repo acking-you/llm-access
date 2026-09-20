@@ -649,3 +649,144 @@ fn conditional_stale_binding_cannot_overwrite_rotated_disk_state() {
     assert_ne!(recovered.conversation_id.as_deref(), Some(original.conversation_id.as_str()));
     assert!(!recovered.has_checkpoint);
 }
+
+/// Guard that restores the ambient total-budget setting for other tests.
+struct TotalBudgetEnv;
+
+impl TotalBudgetEnv {
+    fn set(bytes: u64) -> Self {
+        unsafe {
+            std::env::set_var(STORE_MAX_TOTAL_BYTES_ENV, bytes.to_string());
+        }
+        Self
+    }
+}
+
+impl Drop for TotalBudgetEnv {
+    fn drop(&mut self) {
+        unsafe {
+            std::env::remove_var(STORE_MAX_TOTAL_BYTES_ENV);
+        }
+    }
+}
+
+fn seed_sized_conversation(session_id: &str, payload_bytes: usize) {
+    let _ = get_or_create(session_id);
+    let mut blobs = HashMap::new();
+    blobs.insert(session_id.as_bytes().to_vec(), vec![0x5a; payload_bytes]);
+    merge_blobs(session_id, &blobs);
+}
+
+#[test]
+fn resident_total_stays_within_the_configured_budget() {
+    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _budget = TotalBudgetEnv::set(300);
+    reset_for_test();
+
+    for index in 0..8 {
+        seed_sized_conversation(&format!("sess-budget-{index}"), 100);
+    }
+
+    let store = store_lock();
+    assert!(
+        store_resident_bytes(&store) <= 300,
+        "resident total {} must not exceed the budget",
+        store_resident_bytes(&store)
+    );
+}
+
+#[test]
+fn total_budget_eviction_drops_least_recently_used_first() {
+    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _budget = TotalBudgetEnv::set(250);
+    reset_for_test();
+
+    seed_sized_conversation("sess-lru-cold", 100);
+    seed_sized_conversation("sess-lru-warm", 100);
+    // Recency is `last_seen`, and seeding within one millisecond cannot separate
+    // these two. Age the cold entry explicitly.
+    {
+        let mut store = store_lock();
+        store
+            .map
+            .get_mut("sess-lru-cold")
+            .expect("seeded entry")
+            .last_seen = 1;
+    }
+
+    seed_sized_conversation("sess-lru-new", 100);
+
+    let store = store_lock();
+    assert!(store.map.contains_key("sess-lru-new"), "newest must survive");
+    assert!(!store.map.contains_key("sess-lru-cold"), "coldest binding must be evicted first");
+    assert!(store.map.contains_key("sess-lru-warm"), "warmer binding must survive");
+}
+
+#[test]
+fn total_budget_eviction_keeps_a_pinned_live_binding() {
+    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _budget = TotalBudgetEnv::set(150);
+    reset_for_test();
+
+    seed_sized_conversation("sess-pin-budget", 100);
+    let pinned = get("sess-pin-budget").expect("seeded binding");
+    let lease = pin("sess-pin-budget", &pinned.conversation_id).expect("current binding must pin");
+
+    for index in 0..4 {
+        seed_sized_conversation(&format!("sess-pressure-{index}"), 100);
+    }
+
+    assert_eq!(
+        get("sess-pin-budget")
+            .expect("pinned binding must outlive budget pressure")
+            .conversation_id,
+        pinned.conversation_id
+    );
+    drop(lease);
+}
+
+#[test]
+fn total_budget_eviction_never_drops_the_session_being_touched() {
+    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    // A single entry already exceeds this budget.
+    let _budget = TotalBudgetEnv::set(10);
+    reset_for_test();
+
+    seed_sized_conversation("sess-self", 100);
+
+    let store = store_lock();
+    assert!(
+        store.map.contains_key("sess-self"),
+        "the caller's own working set must survive an unsatisfiable budget"
+    );
+}
+
+#[test]
+fn total_budget_eviction_removes_the_persisted_snapshot() {
+    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let env = PersistenceEnv::new();
+    let _budget = TotalBudgetEnv::set(150);
+
+    seed_sized_conversation("sess-disk-evicted", 100);
+    assert!(persist_path("sess-disk-evicted").is_some_and(|path| path.exists()));
+
+    seed_sized_conversation("sess-disk-keeper", 100);
+    flush_pending_persisted_deletes();
+
+    assert!(
+        !persist_path("sess-disk-evicted").is_some_and(|path| path.exists()),
+        "evicted binding must not leave its snapshot on disk"
+    );
+    let _ = env.path();
+}
+
+#[test]
+fn soft_byte_ceiling_leaves_room_for_concurrent_bindings() {
+    // Rotating only near Cursor's ~64 MiB per-conversation ceiling lets a few long
+    // sessions exhaust the process. The soft line must stay far enough below the
+    // default budget that ordinary concurrency fits without eviction churn.
+    assert!(
+        CURSOR_KV_SOFT_MAX_BYTES as u64 * 8 <= DEFAULT_STORE_MAX_TOTAL_BYTES,
+        "soft per-entry ceiling must leave room for several resident bindings"
+    );
+}

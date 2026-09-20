@@ -34,7 +34,21 @@ const MAX_CONVERSATIONS: usize = 10_000;
 // conversation.  Leave enough headroom for a long tool-heavy turn between
 // requests (and for small server-side accounting differences).
 pub(crate) const CURSOR_KV_SOFT_MAX_BLOBS: usize = 3_840;
-pub(crate) const CURSOR_KV_SOFT_MAX_BYTES: usize = 60 * 1024 * 1024;
+// The remote ceiling is not a sane local residency budget: `MAX_CONVERSATIONS`
+// entries at the remote 64 MiB limit would be hundreds of GiB, so rotating only
+// near that ceiling lets a handful of long sessions exhaust the process. Rotate
+// far earlier and pay a more frequent history replay instead; the hard remote
+// bounds still live in `persistence` as decoder guards.
+pub(crate) const CURSOR_KV_SOFT_MAX_BYTES: usize = 8 * 1024 * 1024;
+// Per-entry rotation alone cannot bound the store: entries are evicted by count
+// and the byte ceiling applies to each conversation in isolation. Cap the sum
+// of resident conversations so concurrency cannot outgrow the process budget.
+const DEFAULT_STORE_MAX_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
+const STORE_MAX_TOTAL_BYTES_ENV: &str = "CCP_CURSOR_CONV_STORE_MAX_TOTAL_BYTES";
+
+fn store_max_total_bytes() -> usize {
+    super::settings::env_u64(STORE_MAX_TOTAL_BYTES_ENV, DEFAULT_STORE_MAX_TOTAL_BYTES) as usize
+}
 #[derive(Debug, Clone, Default)]
 pub struct CursorConversation {
     /// Cursor conversation_id (stable UUID for this Claude session).
@@ -120,12 +134,76 @@ fn touch_and_evict(store: &mut Store, session_id: &str, now: u64) {
         store.order.retain(|item| item != &key);
         queue_persisted_delete(&key, removed.as_ref());
     }
+    evict_to_total_budget(store, session_id);
+}
+
+/// Drop the coldest bindings until the resident total fits the budget.
+///
+/// `order` tracks insertion, not use: `touch_and_evict` refreshes `last_seen`
+/// without repositioning the deque, so recency comes from `last_seen` and the
+/// coldest entries are evicted first. Pinned bindings back a live driver and
+/// the just-touched session is the caller's own working set, so both are kept
+/// even when that leaves the total above budget; a request cannot be served by
+/// evicting the binding it is about to use.
+fn evict_to_total_budget(store: &mut Store, session_id: &str) {
+    let budget = store_max_total_bytes();
+    // Runs on every request under `STORE`, so the in-budget path stays a single
+    // pass with no allocation; the candidate sort happens only when over budget.
+    let mut total = 0usize;
+    let mut evictable = 0usize;
+    for (key, conv) in &store.map {
+        let bytes = conversation_resident_bytes(conv);
+        total = total.saturating_add(bytes);
+        if key.as_str() != session_id && !store.pins.contains_key(key) {
+            evictable += 1;
+        }
+    }
+    if total <= budget || evictable == 0 {
+        return;
+    }
+    let mut candidates: Vec<(u64, String)> = Vec::with_capacity(evictable);
+    candidates.extend(
+        store
+            .map
+            .iter()
+            .filter(|(key, _)| key.as_str() != session_id && !store.pins.contains_key(*key))
+            .map(|(key, conv)| (conv.last_seen, key.clone())),
+    );
+    candidates.sort_unstable();
+    for (_, key) in candidates {
+        if total <= budget {
+            break;
+        }
+        let removed = store.map.remove(&key);
+        store.order.retain(|item| item != &key);
+        if let Some(conv) = removed.as_ref() {
+            total = total.saturating_sub(conversation_resident_bytes(conv));
+        }
+        queue_persisted_delete(&key, removed.as_ref());
+    }
 }
 
 fn blob_total_bytes(blobs: &HashMap<Vec<u8>, Vec<u8>>) -> usize {
     blobs
         .values()
         .fold(0usize, |total, value| total.saturating_add(value.len()))
+}
+
+/// Resident cost of one binding: blob payloads plus the opaque checkpoint.
+///
+/// Blob keys and the session id are bounded and small next to the payloads, so
+/// they are deliberately not counted; this tracks what actually grows.
+fn conversation_resident_bytes(conv: &CursorConversation) -> usize {
+    blob_total_bytes(&conv.blobs)
+        .saturating_add(conv.checkpoint.as_ref().map_or(0, |bytes| bytes.len()))
+}
+
+#[cfg(test)]
+fn store_resident_bytes(store: &Store) -> usize {
+    store
+        .map
+        .values()
+        .fold(0usize, |total, conv| total.saturating_add(conversation_resident_bytes(conv)))
 }
 
 fn kv_store_near_limit(conv: &CursorConversation) -> bool {
