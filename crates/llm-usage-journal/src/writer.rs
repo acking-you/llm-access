@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{anyhow, Context, Result};
 use fs2::FileExt;
-use llm_access_core::usage::UsageEvent;
+use llm_access_core::{store::UsageRollupBatch, usage::UsageEvent};
 
 use crate::{
     config::JournalConfig,
@@ -17,6 +17,8 @@ use crate::{
         BlockHeaderV1, FileFooterV1, FileHeaderV1, JournalUsageBatchV1, JournalUsageEventV1,
         FILE_MAGIC_V1, FORMAT_VERSION_V1, SCHEMA_VERSION_V1,
     },
+    wire_rollup_v2::JournalRollupBatchV2,
+    wire_usage_v2::{JournalUsageBatchV2, USAGE_FILE_MAGIC_V2},
     writer_state::JournalWriterState,
 };
 
@@ -27,6 +29,7 @@ pub(crate) const FOOTER_TAG: &[u8; 4] = b"FTR1";
 #[derive(Debug)]
 pub struct JournalWriter {
     config: JournalConfig,
+    accounted: bool,
     active_path: PathBuf,
     file: File,
     rollback_offset: Option<u64>,
@@ -45,6 +48,15 @@ pub struct JournalWriter {
 impl JournalWriter {
     /// Open a journal writer rooted at the configured directory.
     pub fn open(config: JournalConfig) -> Result<Self> {
+        Self::open_version(config, false)
+    }
+
+    /// Open V2 blocks capable of committing an event batch and quota together.
+    pub fn open_accounted(config: JournalConfig) -> Result<Self> {
+        Self::open_version(config, true)
+    }
+
+    fn open_version(config: JournalConfig, accounted: bool) -> Result<Self> {
         fs::create_dir_all(config.root_dir.join("active")).with_context(|| {
             format!(
                 "failed to create journal active dir `{}`",
@@ -93,9 +105,9 @@ impl JournalWriter {
         }
         let created_at_ms = now_ms();
         let header = FileHeaderV1 {
-            magic: *FILE_MAGIC_V1,
+            magic: if accounted { *USAGE_FILE_MAGIC_V2 } else { *FILE_MAGIC_V1 },
             format_version: FORMAT_VERSION_V1,
-            schema_version: SCHEMA_VERSION_V1,
+            schema_version: if accounted { 2 } else { SCHEMA_VERSION_V1 },
             file_sequence,
             created_at_ms,
             writer_id: format!("pid-{}", std::process::id()),
@@ -112,6 +124,7 @@ impl JournalWriter {
         }
 
         Ok(Self {
+            accounted,
             config,
             active_path,
             file,
@@ -139,6 +152,28 @@ impl JournalWriter {
     /// so the caller can retry without duplicating payloads or corrupting the
     /// next block. This API requires an empty in-memory buffer at entry.
     pub fn append_events_and_flush(&mut self, events: &[UsageEvent]) -> Result<()> {
+        self.append_committed(events, None)
+    }
+
+    /// Atomically append one batch with the exact idempotent recovery delta.
+    pub fn append_events_with_rollup(
+        &mut self,
+        events: &[UsageEvent],
+        rollup: &UsageRollupBatch,
+    ) -> Result<()> {
+        anyhow::ensure!(self.accounted, "accounted append requires a V2 writer");
+        anyhow::ensure!(
+            rollup.source_event_count == events.len() as u64,
+            "usage/rollup event count mismatch"
+        );
+        self.append_committed(events, Some(rollup))
+    }
+
+    fn append_committed(
+        &mut self,
+        events: &[UsageEvent],
+        rollup: Option<&UsageRollupBatch>,
+    ) -> Result<()> {
         self.recover_failed_append()?;
         anyhow::ensure!(self.pending_events.is_empty(), "strict append requires a flushed writer");
         let offset = self.file.stream_position()?;
@@ -150,7 +185,17 @@ impl JournalWriter {
             self.uncompressed_bytes,
             self.compressed_bytes,
         );
-        if let Err(error) = self.append_events(events).and_then(|_| self.flush()) {
+        let append = if let Some(rollup) = rollup {
+            // The caller already batches by count/bytes. Keep the recovery
+            // delta and every event in ONE block, including oversized records.
+            self.pending_events
+                .extend(events.iter().map(JournalUsageEventV1::from_usage_event));
+            self.flush_pending_block_with_rollup(Some(rollup))
+                .and_then(|_| self.flush())
+        } else {
+            self.append_events(events).and_then(|_| self.flush())
+        };
+        if let Err(error) = append {
             (
                 self.block_sequence,
                 self.event_count,
@@ -292,6 +337,10 @@ impl JournalWriter {
     }
 
     fn flush_pending_block(&mut self) -> Result<()> {
+        self.flush_pending_block_with_rollup(None)
+    }
+
+    fn flush_pending_block_with_rollup(&mut self, rollup: Option<&UsageRollupBatch>) -> Result<()> {
         self.recover_failed_append()?;
         if self.pending_events.is_empty() {
             return Ok(());
@@ -300,13 +349,28 @@ impl JournalWriter {
             events: std::mem::take(&mut self.pending_events),
         };
         self.pending_uncompressed_bytes = 0;
-        let uncompressed_len = postcard::experimental::serialized_size(&batch)?;
-        // Serialize straight into the compressor. A single event may contain
-        // hundreds of MiB of request details; do not allocate another full copy.
+        // Stream into compression without another complete serialized copy.
         let encoder = zstd::stream::write::Encoder::new(Vec::new(), self.config.zstd_level)
             .context("failed to create usage journal compressor")?;
-        let encoder = postcard::to_io(&batch, encoder)
-            .context("failed to serialize usage journal block into compressor")?;
+        let (batch, uncompressed_len, encoder) = if self.accounted {
+            let current = JournalUsageBatchV2 {
+                events: batch.events,
+                rollup: rollup.map(JournalRollupBatchV2::from_rollup_batch),
+            };
+            let len = postcard::experimental::serialized_size(&current)?;
+            let encoder = postcard::to_io(&current, encoder)?;
+            (
+                JournalUsageBatchV1 {
+                    events: current.events,
+                },
+                len,
+                encoder,
+            )
+        } else {
+            let len = postcard::experimental::serialized_size(&batch)?;
+            let encoder = postcard::to_io(&batch, encoder)?;
+            (batch, len, encoder)
+        };
         let compressed = encoder
             .finish()
             .context("failed to finish usage journal compression")?;
@@ -676,5 +740,67 @@ mod tests {
             timing: UsageTiming::default(),
             stream: UsageStreamDetails::default(),
         }
+    }
+    #[test]
+    fn accounted_block_recovers_both_halves_and_discards_a_torn_tail() {
+        let dir = tempfile::tempdir().expect("accounted journal fixture");
+        let config = JournalConfig {
+            block_max_events: 1,
+            ..JournalConfig::new(dir.path().to_path_buf())
+        };
+        let mut writer = JournalWriter::open_accounted(config.clone()).expect("writer");
+        let events = [test_usage_event("accounted-a"), test_usage_event("accounted-b")];
+        let rollup = UsageRollupBatch::from_usage_events(
+            "quota-original".into(),
+            None,
+            events[0].created_at_ms,
+            &events,
+        )
+        .expect("delta");
+        assert!(writer
+            .append_events_with_rollup(&events[..1], &rollup)
+            .is_err());
+        writer
+            .append_events_with_rollup(&events, &rollup)
+            .expect("atomic batch");
+        let preview = crate::JournalPreviewReader::open(writer.active_path())
+            .expect("preview")
+            .read_last_events(10)
+            .expect("preview V2");
+        assert_eq!(
+            preview.complete_blocks, 1,
+            "accounted batches must not split across event blocks"
+        );
+        assert_eq!(preview.events.len(), 2);
+        let unfinished = [test_usage_event("torn")];
+        let unfinished_delta = UsageRollupBatch::from_usage_events(
+            "quota-torn".into(),
+            None,
+            unfinished[0].created_at_ms,
+            &unfinished,
+        )
+        .expect("delta");
+        writer
+            .append_events_with_rollup(&unfinished, &unfinished_delta)
+            .expect("second block");
+        let len = writer.file.metadata().expect("file metadata").len();
+        writer
+            .file
+            .set_len(len - 3)
+            .expect("simulate interrupted final block write");
+        drop(writer);
+        crate::recover_orphan_active_files(&config).expect("recover");
+        let mut batches = Vec::new();
+        for file in fs::read_dir(dir.path().join("sealed")).expect("sealed") {
+            batches.extend(
+                JournalReader::open(&file.expect("entry").path())
+                    .expect("reader")
+                    .read_all_batches()
+                    .expect("read recovered blocks"),
+            );
+        }
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].events.len(), 2);
+        assert_eq!(batches[0].rollup.as_ref(), Some(&rollup));
     }
 }

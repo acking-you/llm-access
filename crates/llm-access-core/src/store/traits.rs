@@ -118,9 +118,31 @@ pub trait CodexResetCreditStore: Send + Sync {
     ) -> anyhow::Result<CodexResetCreditFinishOutcome>;
 }
 
+/// Admission retained through request processing and durable usage handoff.
+pub trait UsageRequestLease: Send + Sync + std::fmt::Debug {
+    /// Include completed payloads before waiting for the journal writer.
+    fn account_payload_bytes(&self, bytes: usize);
+}
+
 /// Control-plane queries used by request handlers.
 #[async_trait]
 pub trait ControlStore: Send + Sync {
+    /// Reserve usage producer capacity before reading a request body.
+    fn reserve_usage_request(
+        &self,
+        _body_bytes: usize,
+    ) -> anyhow::Result<Option<std::sync::Arc<dyn UsageRequestLease>>> {
+        Ok(None)
+    }
+
+    /// Transfer request admission together with its terminal usage record.
+    async fn apply_usage_rollup_reserved(
+        &self,
+        event: UsageEvent,
+        _lease: Option<std::sync::Arc<dyn UsageRequestLease>>,
+    ) -> anyhow::Result<()> {
+        self.apply_usage_rollup_owned(event).await
+    }
     /// Restore durable Codex identities before accepting mapped requests.
     async fn load_codex_session_snapshots(
         &self,
@@ -1257,6 +1279,16 @@ pub trait PublicStatusStore: Send + Sync {
 /// Analytics sink used by provider runtimes.
 #[async_trait]
 pub trait UsageEventSink: Send + Sync {
+    /// Persist diagnostics and their recovery delta in one journal commit.
+    /// Non-journal sinks retain their existing event-only behavior.
+    async fn append_accounted_usage_events(
+        &self,
+        events: &[UsageEvent],
+        _rollup: &UsageRollupBatch,
+    ) -> anyhow::Result<()> {
+        self.append_usage_events(events).await
+    }
+
     /// Persist a batch of usage events.
     async fn append_usage_events(&self, events: &[UsageEvent]) -> anyhow::Result<()>;
 

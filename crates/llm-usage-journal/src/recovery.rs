@@ -13,6 +13,7 @@ use fs2::FileExt;
 use crate::{
     config::JournalConfig,
     wire::{BlockHeaderV1, FileFooterV1, FileHeaderV1, FILE_MAGIC_V1},
+    wire_usage_v2::USAGE_FILE_MAGIC_V2,
     writer::{
         block_crc32c, parse_sequence_from_file_name, write_file_header, write_record, BLOCK_TAG,
         FOOTER_TAG,
@@ -167,7 +168,9 @@ fn try_recover_one_active_file(
     let mut uncompressed_bytes = 0u64;
     let mut compressed_bytes = 0u64;
 
-    let result = loop {
+    // Keep read errors inside this scope so cleanup also runs for `?` and
+    // CRC errors. A torn final write must not quarantine committed prefixes.
+    let result = (|| loop {
         match read_record_tag(&mut source, source_path)? {
             NextTag::CleanEof => {
                 if block_count == 0 {
@@ -281,6 +284,37 @@ fn try_recover_one_active_file(
                 );
             },
         }
+    })();
+    let result = match result {
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::UnexpectedEof) =>
+        {
+            tracing::warn!(path = %source_path.display(), block_count,
+                "discarding incomplete final usage journal record during recovery");
+            if let Some(output) = output.take() {
+                finalize_recovered_output(output, source_path, RecoveredFooterSummary {
+                    block_count,
+                    event_count,
+                    min_created_at_ms,
+                    max_created_at_ms,
+                    uncompressed_bytes,
+                    compressed_bytes,
+                    created_at_ms: source_header.created_at_ms,
+                })
+                .map(|sealed_path| RecoveryOutcome::Recovered {
+                    sealed_path,
+                })
+            } else {
+                fs::remove_file(source_path)
+                    .with_context(|| {
+                        format!("remove incomplete first journal block `{}`", source_path.display())
+                    })
+                    .map(|()| RecoveryOutcome::DeletedEmpty)
+            }
+        },
+        other => other,
     };
     if result.is_err() {
         if let Some(output) = output {
@@ -330,7 +364,7 @@ fn create_recovered_output(
         )
     })?;
     write_file_header(&mut file, &FileHeaderV1 {
-        magic: *FILE_MAGIC_V1,
+        magic: source_header.magic,
         format_version: source_header.format_version,
         schema_version: source_header.schema_version,
         file_sequence: sequence,
@@ -453,7 +487,7 @@ fn read_file_header(file: &mut File) -> Result<FileHeaderV1> {
     let mut magic = [0u8; 8];
     file.read_exact(&mut magic)
         .context("failed to read orphan active journal magic")?;
-    if &magic != FILE_MAGIC_V1 {
+    if &magic != FILE_MAGIC_V1 && &magic != USAGE_FILE_MAGIC_V2 {
         return Err(anyhow!("invalid orphan active journal magic"));
     }
     let bytes = read_len_prefixed_payload(file, "failed to read orphan active header")?;
@@ -499,6 +533,8 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, io::Write};
+
     use llm_access_core::{
         provider::{ProtocolFamily, ProviderType},
         usage::{UsageEvent, UsageStreamDetails, UsageTiming},
@@ -507,7 +543,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::recover_orphan_active_files;
-    use crate::{JournalConfig, JournalReader, JournalWriter};
+    use crate::{writer::BLOCK_TAG, JournalConfig, JournalReader, JournalWriter};
 
     #[test]
     fn recovery_moves_orphan_active_into_new_sealed_sequence_above_consumed_history() {
@@ -625,6 +661,76 @@ mod tests {
         let orphan_report = recover_orphan_active_files(&config).expect("orphan recovery pass");
         assert_eq!(orphan_report.recovered_files, 1);
         assert!(!second_path.exists());
+    }
+
+    #[test]
+    fn recovery_handles_partial_tags_and_headers_with_or_without_committed_blocks() {
+        let partial_header = [BLOCK_TAG.as_slice(), &12u32.to_le_bytes(), b"x"].concat();
+        for prefix in [false, true] {
+            for tail in [b"BL".as_slice(), partial_header.as_slice()] {
+                let root = tempdir().expect("tempdir");
+                let config = JournalConfig::new(root.path().to_path_buf());
+                let mut writer = JournalWriter::open(config.clone()).expect("writer");
+                if prefix {
+                    writer
+                        .append_events_and_flush(&[test_usage_event("committed")])
+                        .expect("prefix");
+                }
+                let path = writer.active_path().to_owned();
+                drop(writer);
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .expect("active file")
+                    .write_all(tail)
+                    .expect("torn record");
+                let report = recover_orphan_active_files(&config).expect("recover");
+                assert_eq!(report.quarantined_files, 0);
+                assert_eq!(report.recovered_files, u64::from(prefix));
+                assert_eq!(report.deleted_empty_files, u64::from(!prefix));
+                let files = fs::read_dir(root.path().join("sealed"))
+                    .expect("sealed")
+                    .map(|entry| entry.expect("entry").path())
+                    .collect::<Vec<_>>();
+                assert_eq!(files.len(), usize::from(prefix));
+                if prefix {
+                    let batches = JournalReader::open(&files[0])
+                        .expect("reader")
+                        .read_all_batches()
+                        .expect("complete recovered file");
+                    assert_eq!(batches.len(), 1);
+                    assert_eq!(batches[0].events.len(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_quarantines_crc_corruption_without_leaving_a_partial_output() {
+        let root = tempdir().expect("tempdir");
+        let config = JournalConfig::new(root.path().to_path_buf());
+        let mut writer = JournalWriter::open(config.clone()).expect("writer");
+        writer
+            .append_events_and_flush(&[test_usage_event("prefix")])
+            .expect("prefix");
+        writer
+            .append_events_and_flush(&[test_usage_event("corrupt")])
+            .expect("last block");
+        let path = writer.active_path().to_owned();
+        drop(writer);
+        let mut bytes = fs::read(&path).expect("read");
+        *bytes.last_mut().expect("nonempty journal") ^= 1;
+        fs::write(&path, bytes).expect("corrupt final block CRC");
+        let report = recover_orphan_active_files(&config).expect("recover");
+        assert_eq!(report.quarantined_files, 1);
+        assert_eq!(report.recovered_files, 0);
+        assert_eq!(
+            fs::read_dir(root.path().join("sealed"))
+                .expect("sealed")
+                .count(),
+            0,
+            "a failed scan must clean its .recovering output"
+        );
     }
 
     fn test_usage_event(event_id: &str) -> UsageEvent {

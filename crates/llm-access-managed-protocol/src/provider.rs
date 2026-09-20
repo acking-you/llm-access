@@ -138,6 +138,8 @@ impl<T> ManagedRequestLease for T where T: Send + Sync {}
 /// through their terminal lifecycle event.
 #[derive(Debug, Clone, Default)]
 pub struct ManagedRequestMetadata {
+    /// Usage producer reservation retained by completion until durable write.
+    pub usage_reservation: Option<Arc<dyn llm_access_core::store::UsageRequestLease>>,
     /// Authenticated source-key effort, retained through model/account
     /// failover.
     pub key_reasoning_effort: Option<llm_access_core::store::KeyReasoningEffort>,

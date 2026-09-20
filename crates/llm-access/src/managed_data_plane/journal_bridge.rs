@@ -16,7 +16,8 @@ use crate::{
 };
 
 /// Terminal records enter the same byte-bounded batch writer as the main API.
-/// There is no second payload queue or per-record remote-store task.
+/// HTTP admission also bounds records waiting to enter that writer; remote
+/// accounting uses compact rollup batches rather than full request records.
 pub struct ManagedUsageRecorder {
     pub(crate) accounting: Arc<UsageAccounting>,
     pub(crate) flusher: Arc<UsageEventFlusherHandle>,
@@ -52,16 +53,25 @@ impl CompletionSink for ManagedUsageRecorder {
             tracing::error!(request_id = %request.request_id, "managed usage missing key metadata");
             return;
         };
-        drop(request);
-        let event_id = event.event_id.clone();
-        let key_id = event.key_id.clone();
-        let billable_tokens = event.billable_tokens;
-        match self.accounting.enqueue_events_blocking(vec![event]) {
-            Ok(()) => self
-                .dispatch
-                .apply_key_billable_usage(&key_id, billable_tokens),
-            Err(error) => tracing::error!(%event_id, %error, "managed usage writer stopped"),
+        let reservation = request.request_metadata.usage_reservation.clone();
+        if let Some(lease) = &reservation {
+            lease.account_payload_bytes(crate::runtime::estimate_usage_event_bytes(&event));
         }
+        drop(request);
+        let accounting = self.accounting.clone();
+        let dispatch = self.dispatch.clone();
+        // The request reserved producer capacity before reading its body. This
+        // task keeps that reservation until the writer takes ownership; it
+        // cannot become an unbounded second payload queue.
+        tokio::spawn(async move {
+            let event_id = event.event_id.clone();
+            let key_id = event.key_id.clone();
+            let billable_tokens = event.billable_tokens;
+            match accounting.enqueue_reserved(vec![event], reservation).await {
+                Ok(()) => dispatch.apply_key_billable_usage(&key_id, billable_tokens),
+                Err(error) => tracing::error!(%event_id, %error, "managed usage writer stopped"),
+            }
+        });
     }
 }
 

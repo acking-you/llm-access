@@ -176,7 +176,7 @@ pub use traits::{
     AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
     CodexResetCreditStore, ControlStore, ManagedAccountStore, ProviderRouteStore,
     PublicAccessStore, PublicCommunityStore, PublicStatusStore, PublicSubmissionStore,
-    PublicUsageStore, UsageAnalyticsStore, UsageEventSink, UsageRollupBatchSink,
+    PublicUsageStore, UsageAnalyticsStore, UsageEventSink, UsageRequestLease, UsageRollupBatchSink,
 };
 pub use usage::{
     AccountModelUsageRollupDelta, AdminLegacyKiroProxyMigration, KeyUsageRollupDelta,

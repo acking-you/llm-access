@@ -48,6 +48,7 @@ mod submission;
 mod support;
 /// Usage-event helpers.
 pub mod usage;
+mod usage_admission;
 mod usage_budget;
 /// Shared producer-side usage journal used by every llm-access data plane.
 pub mod usage_journal;

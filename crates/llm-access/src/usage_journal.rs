@@ -13,7 +13,7 @@ use std::{
 use anyhow::{anyhow, Context};
 use async_trait::async_trait;
 use llm_access_core::{
-    store::{AdminRuntimeConfig, UsageEventSink},
+    store::{AdminRuntimeConfig, UsageEventSink, UsageRollupBatch},
     usage::UsageEvent,
 };
 use llm_usage_journal::{
@@ -23,6 +23,14 @@ use llm_usage_journal::{
 /// Writer abstraction used to propagate failures to the bounded retrying
 /// writer.
 pub(crate) trait JournalUsageWriter: Send {
+    fn append_accounted(
+        &mut self,
+        events: &[UsageEvent],
+        _rollup: &UsageRollupBatch,
+    ) -> anyhow::Result<()> {
+        self.append_usage_events_strict(events)
+    }
+
     /// Append a batch of usage events.
     fn append_usage_events(&mut self, events: &[UsageEvent]) -> anyhow::Result<()>;
 
@@ -105,6 +113,22 @@ impl JournalUsageEventSink {
 
 #[async_trait]
 impl UsageEventSink for JournalUsageEventSink {
+    async fn append_accounted_usage_events(
+        &self,
+        events: &[UsageEvent],
+        rollup: &UsageRollupBatch,
+    ) -> anyhow::Result<()> {
+        let result = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("usage journal writer mutex poisoned"))
+            .and_then(|mut writer| writer.append_accounted(events, rollup));
+        if result.is_err() {
+            self.write_failures_total.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
     async fn append_usage_event(&self, event: &UsageEvent) -> anyhow::Result<()> {
         self.append_usage_events(std::slice::from_ref(event)).await
     }
@@ -165,7 +189,7 @@ impl DiskJournalUsageWriter {
                 "completed orphan active usage journal recovery before opening producer"
             );
         }
-        let writer = JournalWriter::open(config.clone())?;
+        let writer = JournalWriter::open_accounted(config.clone())?;
         let status = Arc::new(JournalStatusReadState {
             root_dir: config.root_dir.clone(),
             enabled: runtime_config.usage_journal_enabled,
@@ -191,8 +215,10 @@ impl DiskJournalUsageWriter {
 
     fn seal_current_writer(&mut self) -> anyhow::Result<()> {
         self.writer.recover_failed_append()?;
-        let old_writer =
-            std::mem::replace(&mut self.writer, JournalWriter::open(self.config.clone())?);
+        let old_writer = std::mem::replace(
+            &mut self.writer,
+            JournalWriter::open_accounted(self.config.clone())?,
+        );
         self.status
             .active_sequence
             .store(self.writer.active_file_sequence(), Ordering::Release);
@@ -204,6 +230,20 @@ impl DiskJournalUsageWriter {
 }
 
 impl JournalUsageWriter for DiskJournalUsageWriter {
+    fn append_accounted(
+        &mut self,
+        events: &[UsageEvent],
+        rollup: &UsageRollupBatch,
+    ) -> anyhow::Result<()> {
+        if !self.enabled || events.is_empty() {
+            return Ok(());
+        }
+        if self.should_seal()? {
+            self.seal_current_writer()?;
+        }
+        self.writer.append_events_with_rollup(events, rollup)
+    }
+
     fn append_usage_events_strict(&mut self, events: &[UsageEvent]) -> anyhow::Result<()> {
         if !self.enabled {
             return Ok(());

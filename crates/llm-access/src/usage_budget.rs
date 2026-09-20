@@ -1,5 +1,5 @@
 //! Shared byte accounting for queued, batched and currently-writing usage.
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 
@@ -12,7 +12,6 @@ struct State {
 #[derive(Default)]
 pub(crate) struct UsageBudget {
     state: Mutex<State>,
-    changed: Condvar,
     available: Notify,
     pub(crate) flush: Notify,
 }
@@ -62,25 +61,8 @@ impl UsageBudget {
         }
     }
 
-    /// Drop-based managed completion has no async caller. Its bounded wait
-    /// depends only on the dedicated local writer, never a remote database.
-    pub(crate) fn acquire_blocking(
-        self: &Arc<Self>,
-        bytes: usize,
-        limit: usize,
-    ) -> anyhow::Result<UsageBytes> {
-        let mut state = self.state.lock().expect("usage budget");
-        loop {
-            if let Some(permit) = self.take(&mut state, bytes, limit)? {
-                return Ok(permit);
-            }
-            state = self.changed.wait(state).expect("usage budget");
-        }
-    }
-
     pub(crate) fn close(&self) {
         self.state.lock().expect("usage budget").closed = true;
-        self.changed.notify_all();
         self.available.notify_waiters();
     }
 
@@ -94,7 +76,6 @@ impl Drop for UsageBytes {
         let mut state = self.budget.state.lock().expect("usage budget");
         state.bytes = state.bytes.saturating_sub(self.bytes);
         drop(state);
-        self.budget.changed.notify_all();
         self.budget.available.notify_waiters();
     }
 }
@@ -113,10 +94,7 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(20), budget.acquire(1, 100))
             .await
             .is_err());
-        let sync_budget = budget.clone();
-        let sync_waiter = std::thread::spawn(move || sync_budget.acquire_blocking(1, 100).is_err());
         budget.close();
-        assert!(sync_waiter.join().expect("waiter"));
         assert!(budget.acquire(1, 100).await.is_err());
         drop(oversized);
         assert_eq!(budget.used(), 0);

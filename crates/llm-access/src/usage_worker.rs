@@ -18,7 +18,7 @@ use axum::{
     Json, Router,
 };
 use llm_access_core::{
-    store::{UsageEventSink, DEFAULT_USAGE_ANALYTICS_RETENTION_DAYS},
+    store::{UsageEventSink, UsageRollupBatchSink, DEFAULT_USAGE_ANALYTICS_RETENTION_DAYS},
     usage::UsageEvent,
 };
 use llm_access_store::{
@@ -66,6 +66,7 @@ pub struct EdgeUsageWorker {
 
 /// Usage journal consumer.
 pub struct UsageWorker {
+    rollup_sink: Option<Arc<dyn UsageRollupBatchSink>>,
     journal_root: PathBuf,
     state: JournalConsumerState,
     duckdb_usage: Arc<DuckDbUsageRepository>,
@@ -549,6 +550,7 @@ impl UsageWorker {
         }
         let state = JournalConsumerState::open(&journal_root)?;
         Ok(Self {
+            rollup_sink: None,
             journal_root,
             state,
             duckdb_usage,
@@ -559,6 +561,12 @@ impl UsageWorker {
             )),
             cluster_state: None,
         })
+    }
+
+    /// Attach the idempotent quota sink needed to recover V2 journal commits.
+    pub fn with_rollup_sink(mut self, sink: Arc<dyn UsageRollupBatchSink>) -> Self {
+        self.rollup_sink = Some(sink);
+        self
     }
 
     /// Attach optional cluster state used by status surfaces.
@@ -698,6 +706,13 @@ impl UsageWorker {
             let Some(batch) = stream.next_batch()? else {
                 break;
             };
+            if let Some(rollup) = &batch.rollup {
+                self.rollup_sink
+                    .as_ref()
+                    .context("V2 usage journal requires a quota recovery sink")?
+                    .apply_usage_rollup_batches(std::slice::from_ref(rollup))
+                    .await?;
+            }
             processed_blocks = processed_blocks.saturating_add(1);
             let events = batch
                 .events
@@ -1396,6 +1411,71 @@ mod tests {
             response_body: None,
             timing: UsageTiming::default(),
             stream: UsageStreamDetails::default(),
+        }
+    }
+    #[tokio::test]
+    async fn v2_recovery_replays_the_original_quota_id_without_duplicate_accounting() {
+        use llm_access_core::store::{
+            UsageRollupApplyReport, UsageRollupBatch, UsageRollupBatchSink,
+        };
+        #[derive(Default)]
+        struct Quota(std::sync::Mutex<std::collections::HashMap<String, UsageRollupBatch>>);
+        #[async_trait::async_trait]
+        impl UsageRollupBatchSink for Quota {
+            async fn apply_usage_rollup_batches(
+                &self,
+                batches: &[UsageRollupBatch],
+            ) -> anyhow::Result<UsageRollupApplyReport> {
+                let mut seen = self.0.lock().expect("quota recovery fixture");
+                for batch in batches {
+                    if let Some(previous) = seen.get(&batch.batch_id) {
+                        assert_eq!(previous, batch);
+                    } else {
+                        seen.insert(batch.batch_id.clone(), batch.clone());
+                    }
+                }
+                Ok(Default::default())
+            }
+        }
+        for already_applied in [false, true] {
+            let mut fixture = UsageWorkerFixture::new();
+            let quota = Arc::new(Quota::default());
+            fixture.worker = fixture.worker.with_rollup_sink(quota.clone());
+            let event = test_usage_event("v2-crash-recovery");
+            let delta = UsageRollupBatch::from_usage_events(
+                "original-batch-id".into(),
+                Some("cursor".into()),
+                event.created_at_ms,
+                std::slice::from_ref(&event),
+            )
+            .expect("quota recovery fixture");
+            let config = JournalConfig::new(fixture.journal_root.clone());
+            let mut writer =
+                JournalWriter::open_accounted(config.clone()).expect("quota recovery fixture");
+            writer
+                .append_events_with_rollup(std::slice::from_ref(&event), &delta)
+                .expect("quota recovery fixture");
+            drop(writer); // A committed block without a footer, as after a crash.
+            if already_applied {
+                quota
+                    .apply_usage_rollup_batches(std::slice::from_ref(&delta))
+                    .await
+                    .expect("quota recovery fixture");
+            }
+            llm_usage_journal::recover_orphan_active_files(&config)
+                .expect("quota recovery fixture");
+            assert!(fixture
+                .run_one_import()
+                .await
+                .expect("quota recovery fixture"));
+            assert!(fixture.duckdb_event_exists("v2-crash-recovery").await);
+            assert!(!fixture
+                .run_one_import()
+                .await
+                .expect("quota recovery fixture"));
+            let saved = quota.0.lock().expect("quota recovery fixture");
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved["original-batch-id"].deltas[0].billable_tokens, event.billable_tokens);
         }
     }
 }

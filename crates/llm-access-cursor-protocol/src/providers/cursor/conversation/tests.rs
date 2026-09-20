@@ -790,3 +790,26 @@ fn soft_byte_ceiling_leaves_room_for_concurrent_bindings() {
         "soft per-entry ceiling must leave room for several resident bindings"
     );
 }
+
+#[test]
+fn last_lease_release_evicts_over_budget_idle_bindings_without_another_request() {
+    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _env = PersistenceEnv::new();
+    let _budget = TotalBudgetEnv::set(150);
+    seed_sized_conversation("release-a", 100);
+    let a = get("release-a").unwrap();
+    let lease_a = pin("release-a", &a.conversation_id).unwrap();
+    let second_a = pin("release-a", &a.conversation_id).unwrap();
+    seed_sized_conversation("release-b", 100);
+    let b = get("release-b").unwrap();
+    let lease_b = pin("release-b", &b.conversation_id).unwrap();
+    assert_eq!(store_resident_bytes(&store_lock()), 200);
+    drop(lease_a);
+    assert_eq!(store_resident_bytes(&store_lock()), 200);
+    drop(second_a);
+    assert!(store_resident_bytes(&store_lock()) <= 150);
+    assert!(!persist_path("release-a").unwrap().exists());
+    assert!(store_lock().map.contains_key("release-b"));
+    drop(lease_b);
+    assert!(store_lock().pins.is_empty());
+}

@@ -738,7 +738,7 @@ fn usage_flush_config(runtime_config: &AdminRuntimeConfig) -> UsageFlushConfig {
     }
 }
 
-fn estimate_usage_event_bytes(event: &UsageEvent) -> usize {
+pub(crate) fn estimate_usage_event_bytes(event: &UsageEvent) -> usize {
     // Account for allocated String capacity, including a large capture buffer
     // whose final content is short. Shared request bodies are counted
     // conservatively per field without serializing or copying their contents.
@@ -1024,11 +1024,13 @@ fn usage_rollup_retry_backoff(flush_interval: Duration) -> Duration {
 }
 
 struct PendingUsageBatch {
+    reservation: Option<Arc<dyn llm_access_core::store::UsageRequestLease>>,
     events: Vec<UsageEvent>,
     bytes: crate::usage_budget::UsageBytes,
 }
 
 pub(crate) struct UsageAccounting {
+    admission: Arc<crate::usage_admission::UsageAdmission>,
     tx: mpsc::UnboundedSender<PendingUsageBatch>,
     budget: Arc<crate::usage_budget::UsageBudget>,
     runtime_config: Arc<RwLock<AdminRuntimeConfig>>,
@@ -1048,7 +1050,9 @@ impl UsageAccounting {
         let (tx, rx) = mpsc::unbounded_channel();
         let budget = Arc::new(crate::usage_budget::UsageBudget::default());
         let pending_rollups = Arc::new(initial_pending_rollups);
+        let admission = Arc::new(crate::usage_admission::UsageAdmission::from_env()?);
         let handle = spawn_usage_event_flusher(UsageEventFlusherParts {
+            admission: admission.clone(),
             rollup_sink,
             journal_sink,
             analytics_sink,
@@ -1061,6 +1065,7 @@ impl UsageAccounting {
         });
         Ok((
             Arc::new(Self {
+                admission,
                 tx,
                 pending_rollups,
                 budget,
@@ -1152,24 +1157,35 @@ impl UsageAccounting {
             .max(1) as usize
     }
 
+    pub(crate) fn reserve_request(
+        &self,
+        body_bytes: usize,
+    ) -> anyhow::Result<Arc<dyn llm_access_core::store::UsageRequestLease>> {
+        let result = self.admission.reserve(body_bytes);
+        if result.is_err() {
+            self.budget.flush.notify_one();
+        }
+        result
+    }
+
     async fn enqueue_events(&self, events: Vec<UsageEvent>) -> anyhow::Result<()> {
+        self.enqueue_reserved(events, None).await
+    }
+
+    pub(crate) async fn enqueue_reserved(
+        &self,
+        events: Vec<UsageEvent>,
+        reservation: Option<Arc<dyn llm_access_core::store::UsageRequestLease>>,
+    ) -> anyhow::Result<()> {
+        if let Some(lease) = &reservation {
+            lease.account_payload_bytes(events.iter().map(estimate_usage_event_bytes).sum());
+        }
         let mut events = events.into_iter().peekable();
         while events.peek().is_some() {
             let limit = self.byte_limit();
             let (batch, bytes) = take_usage_batch(&mut events, limit);
             let permit = self.budget.acquire(bytes, limit).await?;
-            self.send_events(batch, permit)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn enqueue_events_blocking(&self, events: Vec<UsageEvent>) -> anyhow::Result<()> {
-        let mut events = events.into_iter().peekable();
-        while events.peek().is_some() {
-            let limit = self.byte_limit();
-            let (batch, bytes) = take_usage_batch(&mut events, limit);
-            let permit = self.budget.acquire_blocking(bytes, limit)?;
-            self.send_events(batch, permit)?;
+            self.send_events(batch, permit, reservation.clone())?;
         }
         Ok(())
     }
@@ -1178,17 +1194,23 @@ impl UsageAccounting {
         &self,
         events: Vec<UsageEvent>,
         bytes: crate::usage_budget::UsageBytes,
+        reservation: Option<Arc<dyn llm_access_core::store::UsageRequestLease>>,
     ) -> anyhow::Result<()> {
         self.pending_rollups.add_events(&events)?;
         self.tx
             .send(PendingUsageBatch {
+                reservation,
                 events,
                 bytes,
             })
             .map_err(|error| {
                 let _ = self.pending_rollups.subtract_events(&error.0.events);
                 anyhow!("usage writer has stopped")
-            })
+            })?;
+        if self.admission.is_closed() || self.admission.under_pressure() {
+            self.budget.flush.notify_one();
+        }
+        Ok(())
     }
 }
 
@@ -1300,6 +1322,7 @@ async fn prune_usage_rollup_batch_markers_if_due(
 }
 
 struct UsageEventFlusherParts {
+    admission: Arc<crate::usage_admission::UsageAdmission>,
     rollup_sink: Arc<dyn UsageRollupBatchSink>,
     journal_sink: Arc<JournalUsageEventSink>,
     analytics_sink: Arc<dyn UsageEventSink>,
@@ -1313,11 +1336,13 @@ struct UsageEventFlusherParts {
 
 // Wake blocked producers even if persistence exits by panic.
 struct UsageWriterExit {
+    admission: Arc<crate::usage_admission::UsageAdmission>,
     budget: Arc<crate::usage_budget::UsageBudget>,
     done: watch::Sender<bool>,
 }
 impl Drop for UsageWriterExit {
     fn drop(&mut self) {
+        self.admission.close();
         self.budget.close();
         let _ = self.done.send(true);
     }
@@ -1325,6 +1350,7 @@ impl Drop for UsageWriterExit {
 
 fn spawn_usage_event_flusher(parts: UsageEventFlusherParts) -> Arc<UsageEventFlusherHandle> {
     let UsageEventFlusherParts {
+        admission,
         rollup_sink,
         journal_sink,
         analytics_sink,
@@ -1403,14 +1429,18 @@ fn spawn_usage_event_flusher(parts: UsageEventFlusherParts) -> Arc<UsageEventFlu
         })
     });
     let runtime = tokio::runtime::Handle::current();
+    let flush_budget = budget.clone();
+    let writer_admission = admission.clone();
     let work = async move {
         let _exit = UsageWriterExit {
+            admission: writer_admission,
             budget: budget.clone(),
             done: writer_done,
         };
         let mut buffer = Vec::new();
         let mut buffered_bytes = 0usize;
         let mut permits = Vec::new();
+        let mut reservations = Vec::new();
         let mut flush_count = 0u64;
         let mut unused_retry = UsageRollupRetryState::default();
         let mut closing = false;
@@ -1437,6 +1467,7 @@ fn spawn_usage_event_flusher(parts: UsageEventFlusherParts) -> Arc<UsageEventFlu
                             Some(pending) => {
                                 append_usage_event_batch(&mut buffer, &mut buffered_bytes, pending.events);
                                 permits.push(pending.bytes);
+                                reservations.push(pending.reservation);
                             },
                             None => { closing = true; budget.close(); flush = true; },
                         }
@@ -1458,6 +1489,7 @@ fn spawn_usage_event_flusher(parts: UsageEventFlusherParts) -> Arc<UsageEventFlu
                 };
                 append_usage_event_batch(&mut buffer, &mut buffered_bytes, pending.events);
                 permits.push(pending.bytes);
+                reservations.push(pending.reservation);
             }
             flush |= buffer.len() >= config.batch_size
                 || buffered_bytes >= config.max_buffer_bytes
@@ -1485,6 +1517,7 @@ fn spawn_usage_event_flusher(parts: UsageEventFlusherParts) -> Arc<UsageEventFlu
                 if buffer.is_empty() {
                     forced_flush = false;
                     permits.clear();
+                    reservations.clear();
                     rollup_ready.notify_one();
                 } else {
                     forced_flush = true;
@@ -1505,6 +1538,8 @@ fn spawn_usage_event_flusher(parts: UsageEventFlusherParts) -> Arc<UsageEventFlu
     };
     let join = tokio::task::spawn_blocking(move || runtime.block_on(work));
     Arc::new(UsageEventFlusherHandle {
+        admission,
+        budget: flush_budget,
         shutdown_tx,
         join: Mutex::new(Some(join)),
         rollup_join: Mutex::new(Some(rollup_join)),
@@ -1522,6 +1557,8 @@ fn append_usage_event_batch(
 }
 
 pub(crate) struct UsageEventFlusherHandle {
+    admission: Arc<crate::usage_admission::UsageAdmission>,
+    budget: Arc<crate::usage_budget::UsageBudget>,
     shutdown_tx: watch::Sender<bool>,
     join: Mutex<Option<JoinHandle<()>>>,
     rollup_join: Mutex<Option<JoinHandle<()>>>,
@@ -1529,6 +1566,9 @@ pub(crate) struct UsageEventFlusherHandle {
 
 impl UsageEventFlusherHandle {
     pub(crate) async fn shutdown(&self) {
+        self.admission.close();
+        self.budget.flush.notify_one();
+        self.admission.wait_idle().await;
         let _ = self.shutdown_tx.send(true);
         if let Some(join) = self.join.lock().await.take() {
             if let Err(err) = join.await {
@@ -1581,13 +1621,16 @@ async fn flush_usage_event_buffer(
     };
     if let Err(error) = targets
         .analytics_sink
-        .append_usage_events(state.buffer)
+        .append_accounted_usage_events(state.buffer, &rollup)
         .await
     {
         tracing::error!(%error, count = state.buffer.len(), "{error_message}; retaining bounded batch for retry");
         return;
     }
-    // Payloads are written once. Remote errors can only retry compact rollups.
+    // The journal block contains this exact rollup ID as well as the payload.
+    // If the process exits before publishing the compact backlog, the worker
+    // replays that same delta from the journal, once by batch_id.
+    // Payloads are written once. Remote errors only retry compact rollups.
     state.buffer.clear();
     *state.buffered_bytes = 0;
     *state.flush_count += 1;
@@ -1898,6 +1941,22 @@ impl UsageAccountingControlStore {
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 #[async_trait]
 impl ControlStore for UsageAccountingControlStore {
+    fn reserve_usage_request(
+        &self,
+        bytes: usize,
+    ) -> anyhow::Result<Option<Arc<dyn llm_access_core::store::UsageRequestLease>>> {
+        self.usage_accounting.reserve_request(bytes).map(Some)
+    }
+    async fn apply_usage_rollup_reserved(
+        &self,
+        event: UsageEvent,
+        lease: Option<Arc<dyn llm_access_core::store::UsageRequestLease>>,
+    ) -> anyhow::Result<()> {
+        self.usage_accounting
+            .enqueue_reserved(vec![event], lease)
+            .await
+    }
+
     async fn load_codex_session_snapshots(
         &self,
     ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
@@ -3739,5 +3798,207 @@ mod tests {
         let batches = disk.batches.lock().await;
         assert_eq!(batches.len(), 2);
         assert!(batches.iter().all(|batch| batch.len() == 1));
+    }
+    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reserved_completions_keep_health_responsive_and_bound_pending_producers() {
+        struct SlowDisk {
+            started: tokio::sync::Notify,
+            gate: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl UsageEventSink for SlowDisk {
+            async fn append_usage_events(&self, _: &[UsageEvent]) -> anyhow::Result<()> {
+                if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    self.started.notify_one();
+                    self.gate
+                        .lock()
+                        .expect("usage regression fixture")
+                        .recv_timeout(Duration::from_secs(3))?;
+                }
+                Ok(())
+            }
+        }
+        let (release, rx) = std::sync::mpsc::channel();
+        let disk = Arc::new(SlowDisk {
+            started: Default::default(),
+            gate: std::sync::Mutex::new(rx),
+            calls: Default::default(),
+        });
+        let (_jr, journal) = test_journal_sink();
+        let (_br, backlog) = test_rollup_backlog();
+        let (sink, handle) = super::UsageAccounting::new(
+            Arc::new(RecordingUsageRollupSink::default()),
+            journal,
+            disk.clone(),
+            Arc::new(RwLock::new(AdminRuntimeConfig {
+                usage_event_flush_batch_size: 1,
+                usage_event_flush_max_buffer_bytes: 3 * 256 * 1024,
+                ..Default::default()
+            })),
+            backlog,
+            super::PendingUsageRollups::default(),
+            None,
+        )
+        .expect("usage regression fixture");
+        sink.admission.set_test_limits(3 * 256 * 1024, 3);
+        let leases: Vec<_> = (0..3)
+            .map(|_| sink.reserve_request(0).expect("usage regression fixture"))
+            .collect();
+        let mut leases = leases.into_iter();
+        let mut first = sample_usage_event("reserved-first");
+        first.response_body = Some("x".repeat(1024 * 1024));
+        sink.enqueue_reserved(vec![first], leases.next())
+            .await
+            .expect("usage regression fixture");
+        disk.started.notified().await;
+        let mut tasks = Vec::new();
+        for (i, lease) in leases.enumerate() {
+            let sink = sink.clone();
+            let mut event = sample_usage_event(&format!("reserved-pending-{i}"));
+            event.response_body = Some("x".repeat(1024 * 1024));
+            tasks.push(tokio::spawn(async move {
+                sink.enqueue_reserved(vec![event], Some(lease)).await
+            }));
+        }
+        let start = Instant::now();
+        let ping = tokio::spawn(async { 200 });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(200), ping)
+                .await
+                .expect("usage regression fixture")
+                .expect("usage regression fixture"),
+            200
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        for _ in 0..32 {
+            assert!(sink.reserve_request(0).is_err(), "reject before allocating another body");
+        }
+        let shutdown = tokio::spawn(async move { handle.shutdown().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!shutdown.is_finished(), "shutdown must retain pending completions");
+        release.send(()).expect("usage regression fixture");
+        for task in tasks {
+            task.await
+                .expect("usage regression fixture")
+                .expect("usage regression fixture");
+        }
+        tokio::time::timeout(Duration::from_secs(3), shutdown)
+            .await
+            .expect("usage regression fixture")
+            .expect("usage regression fixture");
+        assert_eq!(sink.budget.used(), 0);
+    }
+
+    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[tokio::test]
+    async fn crash_after_usage_commit_keeps_recoverable_quota_in_the_same_block() {
+        if let Ok(root) = std::env::var("LLM_USAGE_TEST_CRASH_ROOT") {
+            struct CrashSink(Arc<crate::usage_journal::JournalUsageEventSink>);
+            #[async_trait::async_trait]
+            impl UsageEventSink for CrashSink {
+                async fn append_usage_events(&self, _: &[UsageEvent]) -> anyhow::Result<()> {
+                    panic!("accounted entrypoint required")
+                }
+                async fn append_accounted_usage_events(
+                    &self,
+                    events: &[UsageEvent],
+                    rollup: &UsageRollupBatch,
+                ) -> anyhow::Result<()> {
+                    self.0.append_accounted_usage_events(events, rollup).await?;
+                    std::process::exit(0);
+                }
+            }
+            let root = std::path::PathBuf::from(root);
+            let journal = Arc::new(
+                crate::usage_journal::JournalUsageEventSink::open(
+                    root.join("journal"),
+                    &AdminRuntimeConfig {
+                        usage_journal_fsync_interval_ms: 0,
+                        ..Default::default()
+                    },
+                )
+                .expect("usage regression fixture"),
+            );
+            let mut backlog =
+                crate::rollup_backlog::UsageRollupBacklog::open_for_tests(root.join("backlog"))
+                    .expect("usage regression fixture");
+            let mut buffer = vec![sample_usage_event("crash-window")];
+            let mut bytes = super::estimate_usage_event_bytes(&buffer[0]);
+            let mut count = 0;
+            super::flush_usage_event_buffer(
+                super::UsageEventFlushTargets {
+                    rollup_sink: &RecordingUsageRollupSink::default(),
+                    analytics_sink: &CrashSink(journal),
+                    pending_rollups: &super::PendingUsageRollups::default(),
+                    source_node_id: None,
+                },
+                super::UsageEventFlushState {
+                    buffer: &mut buffer,
+                    buffered_bytes: &mut bytes,
+                    flush_count: &mut count,
+                    rollup_retry: &mut Default::default(),
+                    flush_interval: Duration::from_secs(15),
+                    rollup_backlog: &mut backlog,
+                },
+                "crash test",
+            )
+            .await;
+            panic!("exit injection not reached");
+        }
+        let root = tempfile::tempdir().expect("usage regression fixture");
+        let child = std::process::Command::new(
+            std::env::current_exe().expect("usage regression fixture"),
+        )
+        .args([
+            "--exact",
+            "runtime::tests::crash_after_usage_commit_keeps_recoverable_quota_in_the_same_block",
+            "--nocapture",
+        ])
+        .env("LLM_USAGE_TEST_CRASH_ROOT", root.path())
+        .output()
+        .expect("usage regression fixture");
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+        let _reopened = crate::usage_journal::JournalUsageEventSink::open(
+            root.path().join("journal"),
+            &AdminRuntimeConfig::default(),
+        )
+        .expect("usage regression fixture");
+        let mut events = Vec::new();
+        let mut rollups = Vec::new();
+        for path in
+            std::fs::read_dir(root.path().join("journal/sealed")).expect("usage regression fixture")
+        {
+            for batch in llm_usage_journal::JournalReader::open(
+                &path.expect("usage regression fixture").path(),
+            )
+            .expect("usage regression fixture")
+            .read_all_batches()
+            .expect("usage regression fixture")
+            {
+                events.extend(
+                    batch
+                        .events
+                        .into_iter()
+                        .map(|event| event.into_usage_event()),
+                );
+                rollups.extend(batch.rollup);
+            }
+        }
+        assert_eq!(events.len(), 1);
+        assert_eq!(rollups.len(), 1);
+        assert_eq!(rollups[0].source_event_count, 1);
+        assert_eq!(rollups[0].deltas[0].billable_tokens, events[0].billable_tokens);
+        let backlog =
+            crate::rollup_backlog::UsageRollupBacklog::open_for_tests(root.path().join("backlog"))
+                .expect("usage regression fixture");
+        assert!(
+            backlog
+                .read_all_pending_batches()
+                .expect("usage regression fixture")
+                .is_empty(),
+            "exit occurred before the separate backlog write"
+        );
     }
 }

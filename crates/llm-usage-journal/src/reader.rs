@@ -10,10 +10,8 @@ use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    wire::{
-        decode_journal_usage_batch, BlockHeaderV1, FileFooterV1, FileHeaderV1, JournalUsageBatchV1,
-        FILE_MAGIC_V1,
-    },
+    wire::{BlockHeaderV1, FileFooterV1, FileHeaderV1, FILE_MAGIC_V1},
+    wire_usage_v2::{decode_usage_batch, JournalUsageBatch, USAGE_FILE_MAGIC_V2},
     writer::{block_crc32c, BLOCK_TAG, FOOTER_TAG},
 };
 
@@ -47,6 +45,7 @@ pub struct JournalBatchStream {
     hasher: Sha256,
     finished: bool,
     footer: Option<FileFooterV1>,
+    magic: [u8; 8],
 }
 
 /// Reader for one usage journal file.
@@ -115,13 +114,15 @@ impl JournalReader {
             hasher: Sha256::new(),
             finished: false,
             footer: None,
+            magic: *FILE_MAGIC_V1,
         };
-        let _header = read_file_header_hashed(&mut stream)?;
+        let header = read_file_header_hashed(&mut stream)?;
+        stream.magic = header.magic;
         Ok(stream)
     }
 
     /// Read and validate all usage batches in the file.
-    pub fn read_all_batches(&self) -> Result<Vec<JournalUsageBatchV1>> {
+    pub fn read_all_batches(&self) -> Result<Vec<JournalUsageBatch>> {
         let mut stream = self.stream_batches()?;
         let mut batches = Vec::new();
         while let Some(batch) = stream.next_batch()? {
@@ -135,7 +136,7 @@ impl JournalReader {
 impl JournalBatchStream {
     /// Decode the next batch block. Returns `None` once the sealed footer has
     /// been consumed.
-    pub fn next_batch(&mut self) -> Result<Option<JournalUsageBatchV1>> {
+    pub fn next_batch(&mut self) -> Result<Option<JournalUsageBatch>> {
         if self.finished {
             return Ok(None);
         }
@@ -167,7 +168,7 @@ impl JournalBatchStream {
                 decoded.len()
             ));
         }
-        let batch: JournalUsageBatchV1 = decode_journal_usage_batch(&decoded)?;
+        let batch = decode_usage_batch(&decoded, &self.magic)?;
         Ok(Some(batch))
     }
 
@@ -230,7 +231,7 @@ fn read_file_header(file: &mut File) -> Result<FileHeaderV1> {
     let mut magic = [0u8; 8];
     file.read_exact(&mut magic)
         .context("failed to read journal magic")?;
-    if &magic != FILE_MAGIC_V1 {
+    if &magic != FILE_MAGIC_V1 && &magic != USAGE_FILE_MAGIC_V2 {
         return Err(anyhow!("invalid usage journal magic"));
     }
     read_len_prefixed_payload(file)
@@ -240,7 +241,7 @@ fn read_file_header(file: &mut File) -> Result<FileHeaderV1> {
 fn read_file_header_hashed(stream: &mut JournalBatchStream) -> Result<FileHeaderV1> {
     let mut magic = [0u8; 8];
     stream.read_exact_tracked(&mut magic, "failed to read journal magic")?;
-    if &magic != FILE_MAGIC_V1 {
+    if &magic != FILE_MAGIC_V1 && &magic != USAGE_FILE_MAGIC_V2 {
         return Err(anyhow!("invalid usage journal magic"));
     }
     read_len_prefixed_payload_hashed(stream)

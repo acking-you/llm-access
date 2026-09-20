@@ -134,7 +134,7 @@ fn touch_and_evict(store: &mut Store, session_id: &str, now: u64) {
         store.order.retain(|item| item != &key);
         queue_persisted_delete(&key, removed.as_ref());
     }
-    evict_to_total_budget(store, session_id);
+    evict_to_total_budget(store, Some(session_id));
 }
 
 /// Drop the coldest bindings until the resident total fits the budget.
@@ -145,7 +145,7 @@ fn touch_and_evict(store: &mut Store, session_id: &str, now: u64) {
 /// the just-touched session is the caller's own working set, so both are kept
 /// even when that leaves the total above budget; a request cannot be served by
 /// evicting the binding it is about to use.
-fn evict_to_total_budget(store: &mut Store, session_id: &str) {
+fn evict_to_total_budget(store: &mut Store, session_id: Option<&str>) {
     let budget = store_max_total_bytes();
     // Runs on every request under `STORE`, so the in-budget path stays a single
     // pass with no allocation; the candidate sort happens only when over budget.
@@ -154,7 +154,7 @@ fn evict_to_total_budget(store: &mut Store, session_id: &str) {
     for (key, conv) in &store.map {
         let bytes = conversation_resident_bytes(conv);
         total = total.saturating_add(bytes);
-        if key.as_str() != session_id && !store.pins.contains_key(key) {
+        if Some(key.as_str()) != session_id && !store.pins.contains_key(key) {
             evictable += 1;
         }
     }
@@ -166,7 +166,7 @@ fn evict_to_total_budget(store: &mut Store, session_id: &str) {
         store
             .map
             .iter()
-            .filter(|(key, _)| key.as_str() != session_id && !store.pins.contains_key(*key))
+            .filter(|(key, _)| Some(key.as_str()) != session_id && !store.pins.contains_key(*key))
             .map(|(key, conv)| (conv.last_seen, key.clone())),
     );
     candidates.sort_unstable();
@@ -403,7 +403,10 @@ impl Drop for ConversationLease {
         *count = count.saturating_sub(1);
         if *count == 0 {
             store.pins.remove(&self.session_id);
+            evict_to_total_budget(&mut store, None);
         }
+        drop(store);
+        flush_pending_persisted_deletes();
     }
 }
 

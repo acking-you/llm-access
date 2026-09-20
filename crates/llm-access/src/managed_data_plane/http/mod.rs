@@ -143,6 +143,25 @@ async fn shared_policy_gate(
     let shared_chain = moderation_fallback
         .as_ref()
         .is_some_and(|trace| trace.request_chain.is_some());
+    let usage_reservation = match state
+        .usage
+        .accounting
+        .reserve_request(crate::usage_admission::request_body_bytes(&request))
+    {
+        Ok(lease) => lease,
+        Err(error) => {
+            let id = moderation_fallback
+                .as_ref()
+                .map(|trace| trace.cursor_usage_event_id.clone())
+                .unwrap_or_else(|| format!("llm-usage-{}", uuid::Uuid::new_v4()));
+            tracing::warn!(usage_id = %id, %error, "managed request rejected while usage admission is unavailable");
+            return crate::provider::request_usage::attach(
+                ManagedGatewayError::unavailable(error.to_string()).into_response(),
+                id,
+            )
+            .await;
+        },
+    };
     if request.method() == Method::POST && !shared_chain {
         if let Err(rejection) = state.global_request_limiter.admit().await {
             return rejection.into_response();
@@ -200,6 +219,7 @@ async fn shared_policy_gate(
         key.cursor_cache_hit_rate_bps
     };
     let request_metadata = ManagedRequestMetadata {
+        usage_reservation: Some(usage_reservation),
         upstream_headers_timeout: if moderation_fallback.is_some() {
             match request
                 .headers()

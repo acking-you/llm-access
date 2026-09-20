@@ -62,6 +62,16 @@ async fn provider_entry_inner(
     };
     let key = authenticated.key;
     let secret = authenticated.secret;
+    if request.method() == axum::http::Method::POST {
+        if let Err(error) = context.reserve(state.control_store.as_ref(), &request) {
+            return super::request_usage::attach(
+                (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response(),
+                context.id.clone(),
+            )
+            .await;
+        }
+    }
+
 
     let mut request = request;
     request

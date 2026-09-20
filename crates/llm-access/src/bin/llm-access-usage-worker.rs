@@ -43,7 +43,7 @@ fn run() -> anyhow::Result<()> {
         CliCommand::Init(storage) => {
             llm_access::bootstrap_storage(&storage)?;
             return Ok(());
-        }
+        },
         CliCommand::Serve(config) => (config.bind_addr, config.storage),
     };
     llm_access::bootstrap_usage_worker_storage(&storage)?;
@@ -52,10 +52,7 @@ fn run() -> anyhow::Result<()> {
         .block_on(llm_access::cluster::ClusterRuntimeState::from_storage_config(&storage))?;
     let database_url =
         std::env::var(&storage.control_store.database_url_env).with_context(|| {
-            format!(
-                "missing control database env `{}`",
-                storage.control_store.database_url_env
-            )
+            format!("missing control database env `{}`", storage.control_store.database_url_env)
         })?;
     let request_cache_config = resolve_request_cache_config(&storage)?;
     let control_repo: Arc<PostgresControlRepository> = runtime.block_on(async {
@@ -107,6 +104,7 @@ fn run() -> anyhow::Result<()> {
                 runtime_config.usage_journal_consumer_lease_ms,
                 runtime_config.usage_analytics_retention_days,
             )?
+            .with_rollup_sink(control_repo.clone())
             .with_attribution_resolver(Some(Arc::new(
                 llm_access::usage_worker::UsageEventAttributionResolver::new(Arc::clone(
                     &control_repo,
@@ -118,7 +116,7 @@ fn run() -> anyhow::Result<()> {
                 retention_days: primary.retention_days_handle(),
             });
             ClusterUsageWorker::Primary(primary)
-        }
+        },
         llm_access::cluster::NodeRuntimeRole::EdgeSecondary
         | llm_access::cluster::NodeRuntimeRole::Degraded => {
             let cluster_state = cluster_state
@@ -135,7 +133,7 @@ fn run() -> anyhow::Result<()> {
                 source_node_id,
                 runtime_config.usage_journal_consumer_lease_ms,
             )?)
-        }
+        },
     };
     let app = router(&worker);
     std::thread::spawn(move || {
@@ -147,7 +145,7 @@ fn run() -> anyhow::Result<()> {
             Err(err) => {
                 tracing::error!("failed to create usage worker import runtime: {err:#}");
                 return;
-            }
+            },
         };
         if let Err(err) = runtime.block_on(run_import_forever_with_runtime_config(
             worker,
@@ -167,7 +165,7 @@ fn run() -> anyhow::Result<()> {
                 Err(err) => {
                     tracing::error!("failed to create usage worker maintenance runtime: {err:#}");
                     return;
-                }
+                },
             };
             if let Err(err) = runtime.block_on(run_maintenance_forever(maintenance)) {
                 tracing::error!("llm access usage worker maintenance loop stopped: {err:#}");
@@ -220,7 +218,7 @@ async fn run_import_forever_with_runtime_config(
                             runtime_config.usage_analytics_retention_days,
                         );
                     }
-                }
+                },
                 Err(err) => tracing::warn!(
                     "failed to refresh llm access usage worker runtime config: {err:#}"
                 ),

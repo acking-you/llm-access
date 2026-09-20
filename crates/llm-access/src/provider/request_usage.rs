@@ -25,6 +25,7 @@ pub(super) struct RequestUsage {
     recorded: AtomicBool,
     method: Method,
     uri: Uri,
+    reservation: std::sync::OnceLock<Option<Arc<dyn llm_access_core::store::UsageRequestLease>>>,
 }
 impl RequestUsage {
     pub fn new(method: Method, uri: Uri) -> Arc<Self> {
@@ -33,7 +34,22 @@ impl RequestUsage {
             recorded: AtomicBool::new(false),
             method,
             uri,
+            reservation: std::sync::OnceLock::new(),
         })
+    }
+    pub fn reserve(
+        &self,
+        store: &dyn ControlStore,
+        request: &axum::extract::Request,
+    ) -> anyhow::Result<()> {
+        self.reserve_bytes(store, crate::usage_admission::request_body_bytes(request))
+    }
+    fn reserve_bytes(&self, store: &dyn ControlStore, bytes: usize) -> anyhow::Result<()> {
+        if self.reservation.get().is_none() {
+            let lease = store.reserve_usage_request(bytes)?;
+            let _ = self.reservation.set(lease);
+        }
+        Ok(())
     }
     pub async fn record_unhandled(
         &self,
@@ -42,6 +58,14 @@ impl RequestUsage {
         status: StatusCode,
     ) {
         if self.recorded.load(Ordering::Acquire) {
+            return;
+        }
+        // Rejections must not become an unbounded queue of audit waiters when
+        // the journal is already full. They own no parsed request payload.
+        if let Err(error) = self.reserve_bytes(store, 0) {
+            self.recorded.store(true, Ordering::Release);
+            tracing::warn!(usage_id = %self.id, status = status.as_u16(), %error,
+                "request rejected while usage admission is unavailable");
             return;
         }
         let provider = key
@@ -75,7 +99,10 @@ impl RequestUsage {
             error_class: Some("gateway_request_rejected".into()),
             ..Default::default()
         };
-        if let Err(error) = store.apply_usage_rollup_owned(event).await {
+        if let Err(error) = store
+            .apply_usage_rollup_reserved(event, self.reservation.get().cloned().flatten())
+            .await
+        {
             tracing::error!(usage_id=%self.id, %error, "failed to record rejected request");
         } else {
             self.recorded.store(true, Ordering::Release);
@@ -157,7 +184,9 @@ impl ControlStore for RequestUsageStore {
                 event.event_id.clone_from(&self.context.id);
             }
         }
-        self.inner.apply_usage_rollup_owned(event).await
+        self.inner
+            .apply_usage_rollup_reserved(event, self.context.reservation.get().cloned().flatten())
+            .await
     }
     async fn record_codex_image_key_usage(
         &self,
@@ -220,7 +249,7 @@ fn terminal_error(message: &str, id: &str) -> Bytes {
     llm_access_support::sse::encode_sse(Some("error"), &value.to_string())
 }
 
-pub(super) async fn attach(response: Response, id: String) -> Response {
+pub(crate) async fn attach(response: Response, id: String) -> Response {
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         return response;
     }
@@ -332,9 +361,20 @@ mod tests {
     #[tokio::test]
     async fn request_error_id_matches_persisted_usage_even_with_an_absolute_url() {
         #[derive(Default)]
-        struct Store(parking_lot::Mutex<Vec<UsageEvent>>);
+        struct Store {
+            events: parking_lot::Mutex<Vec<UsageEvent>>,
+            saturated: AtomicBool,
+        }
         #[async_trait]
         impl ControlStore for Store {
+            fn reserve_usage_request(
+                &self,
+                _: usize,
+            ) -> anyhow::Result<Option<Arc<dyn llm_access_core::store::UsageRequestLease>>>
+            {
+                anyhow::ensure!(!self.saturated.load(Ordering::Acquire), "writer occupied");
+                Ok(None)
+            }
             async fn load_codex_session_snapshots(
                 &self,
             ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
@@ -368,7 +408,7 @@ mod tests {
                 Ok(None)
             }
             async fn apply_usage_rollup(&self, event: &UsageEvent) -> anyhow::Result<()> {
-                self.0.lock().push(event.clone());
+                self.events.lock().push(event.clone());
                 Ok(())
             }
         }
@@ -394,8 +434,19 @@ mod tests {
         context
             .record_unhandled(store.as_ref(), None, StatusCode::BAD_GATEWAY)
             .await;
-        let events = store.0.lock();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_id, context.id);
+        {
+            let events = store.events.lock();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].event_id, context.id);
+        }
+        // Capacity errors retain a correlation ID in the process log and must
+        // not wait for the same full writer in order to return their 503.
+        store.saturated.store(true, Ordering::Release);
+        let rejected = RequestUsage::new(Method::POST, "/v1/responses".parse().expect("uri"));
+        rejected
+            .record_unhandled(store.as_ref(), None, StatusCode::SERVICE_UNAVAILABLE)
+            .await;
+        assert!(rejected.recorded.load(Ordering::Acquire));
+        assert_eq!(store.events.lock().len(), 1);
     }
 }
