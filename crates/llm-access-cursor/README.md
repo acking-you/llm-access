@@ -92,7 +92,8 @@ Both interfaces support streaming and buffered JSON:
 POST this body to `/v1/messages`. The corresponding `/v1/responses` body is:
 
 ```json
-{"model":"grok-bot:default","max_output_tokens":1024,"stream":true,
+{"model":"grok-bot:grok-4.6","max_output_tokens":2048,"stream":true,
+ "grok_bot":{"parameters":{"effort":"low"}},
  "input":"Hello","tools":[{"type":"web_search"}]}
 ```
 
@@ -110,6 +111,12 @@ Unsupported domain/location constraints, constrained output formats, parallel-to
 disabling and other unsupported tool
 restrictions, forced tool choices and state-only `previous_response_id`
 requests return a request error; send the full conversation history.
+
+The catalog proves inference access, not identical tool support on every model.
+Live tool and hosted-search/fetch acceptance used `grok-bot:grok-4.6`.
+On 2026-09-21, `default` and Haiku tool-bearing requests returned upstream
+`ERROR_PROVIDER_ERROR` / 429; those failures remain visible and allow the
+configured outer fallback chain to continue.
 
 Optional `grok_bot: {"max_mode":true,"parameters":{"context":"1m"}}`
 sets `RequestedModel` (the example context parameter belongs to GPT-5.6 Luna).
