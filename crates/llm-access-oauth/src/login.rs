@@ -507,27 +507,62 @@ impl PendingLogin {
                 id,
                 verifier,
                 provider,
-            } => loop {
-                let response = self
-                    .client
-                    .get(format!("{}/auth/poll", self.endpoints.cursor))
-                    .query(&[("uuid", id.as_str()), ("verifier", verifier.as_str())])
-                    .header(
-                        "x-cursor-client-type",
-                        if *provider == OAuthProvider::GrokBot { "sand" } else { "ide" },
-                    )
-                    .header("x-ghost-mode", "true")
-                    .header("x-new-onboarding-completed", "false")
-                    .send()
-                    .await?;
-                if response.status() == reqwest::StatusCode::NOT_FOUND {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    continue;
-                }
-                return normalized_tokens(*provider, checked_json(response).await?);
-            },
+            } => poll_cursor(&self.client, &self.endpoints.cursor, id, verifier, *provider).await,
         }
     }
+}
+
+/// Grok Bot 0.57.1's production LoginManager: pending resets the error streak,
+/// delays grow from 1s to 10s, and three consecutive failures end pairing.
+/// Never propagate a reqwest error here: its URL contains the PKCE verifier.
+async fn poll_cursor(
+    client: &reqwest::Client,
+    base: &str,
+    id: &str,
+    verifier: &str,
+    provider: OAuthProvider,
+) -> anyhow::Result<Value> {
+    let mut failures = 0;
+    let mut delay = Duration::from_secs(1);
+    for _ in 0..150 {
+        let response = client
+            .get(format!("{base}/auth/poll"))
+            .query(&[("uuid", id), ("verifier", verifier)])
+            .header("content-type", "application/json")
+            .header(
+                "x-cursor-client-type",
+                if provider == OAuthProvider::GrokBot { "sand" } else { "ide" },
+            )
+            .header("x-ghost-mode", "true")
+            .header("x-new-onboarding-completed", "false")
+            .send()
+            .await;
+        match response {
+            Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {
+                failures = 0;
+            },
+            Ok(response) if response.status().is_success() => {
+                if let Ok(value) = response.json().await {
+                    return normalized_tokens(provider, value);
+                }
+                failures += 1;
+            },
+            Ok(response) if response.status() == reqwest::StatusCode::FORBIDDEN => {
+                let value = response.json::<Value>().await.unwrap_or_default();
+                if value["error"] == "sign_in_policy_violation" {
+                    bail!("Cursor sign-in is restricted by the organization's device policy");
+                }
+                failures += 1;
+            },
+            _ => failures += 1,
+        }
+        if failures >= 3 {
+            bail!("Cursor login polling failed three consecutive times");
+        }
+        tokio::time::sleep(delay).await;
+        delay = delay.mul_f64(1.2).min(Duration::from_secs(10));
+    }
+    bail!("Cursor login pairing expired")
 }
 
 fn interval(value: &Value) -> Duration {
@@ -618,6 +653,82 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn bot_login_pending_resets_transient_failure_streak() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let calls = polls.clone();
+        let router = Router::new().route("/auth/poll", get(move || {
+            let calls = calls.clone();
+            async move {
+                let code = match calls.fetch_add(1, Ordering::SeqCst) {
+                    1 => StatusCode::NOT_FOUND,
+                    4 => StatusCode::OK,
+                    _ => StatusCode::BAD_GATEWAY,
+                };
+                (code,Json(json!({"accessToken":"access", "refreshToken":"refresh", "selectedTeamId":42})))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind or serve mock OAuth server");
+        let base = format!("http://{}", listener.local_addr().expect("mock listener address"));
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("bind or serve mock OAuth server")
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build mock HTTP client");
+        let result =
+            poll_cursor(&client, &base, "pairing", "private-verifier", OAuthProvider::GrokBot)
+                .await
+                .expect("complete mock Bot OAuth");
+        assert_eq!(result["selectedTeamId"], 42);
+        assert_eq!(result["oauth_client"], "grok_bot");
+        assert_eq!(polls.load(Ordering::SeqCst), 5);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn bot_login_policy_denial_is_terminal_and_does_not_leak_verifier() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let calls = polls.clone();
+        let router = Router::new().route(
+            "/auth/poll",
+            get(move || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::FORBIDDEN, Json(json!({"error":"sign_in_policy_violation"})))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind or serve mock OAuth server");
+        let base = format!("http://{}", listener.local_addr().expect("mock listener address"));
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("bind or serve mock OAuth server")
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build mock HTTP client");
+        let error =
+            poll_cursor(&client, &base, "pairing", "private-verifier", OAuthProvider::GrokBot)
+                .await
+                .expect_err("device policy must reject login")
+                .to_string();
+        assert!(error.contains("device policy"));
+        assert!(!error.contains("private-verifier"));
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
 
     #[tokio::test]
     async fn remote_device_flows_exchange_codes_without_a_local_callback() {

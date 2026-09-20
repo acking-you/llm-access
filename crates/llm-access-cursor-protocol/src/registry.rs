@@ -53,10 +53,8 @@ impl Registry {
                 .collect(),
         );
 
-        models.insert("grok_bot".into(), vec![
-            "grok-bot:grok-4.5".into(),
-            "grok-bot:claude-fable-5-1".into(),
-        ]);
+        models
+            .insert("grok_bot".into(), vec!["grok-bot:default".into(), "grok-bot:grok-4.5".into()]);
         let mut handlers = BTreeMap::new();
         handlers.insert(
             "grok_bot".into(),
@@ -361,6 +359,8 @@ impl llm_access_managed_protocol::registry::ProviderRegistry for Registry {
     fn advertised_surface_model(&self, provider: &str, model: &str) -> String {
         if provider == "cursor" {
             crate::providers::cursor::model::anthropic_list_model_id(model)
+        } else if provider == "grok_bot" {
+            format!("grok-bot:{}", model.strip_prefix("grok-bot:").unwrap_or(model))
         } else {
             model.to_string()
         }
@@ -610,6 +610,18 @@ mod tests {
             "grok_bot".to_string()
         ]);
         assert!(registry.provider("unknown").is_none());
+    }
+
+    #[test]
+    fn discovered_bot_models_keep_the_bot_transport_prefix() {
+        use llm_access_managed_protocol::registry::ProviderRegistry;
+        let registry = Registry::new();
+        for id in ["grok-4.6", "grok-bot:grok-4.6"] {
+            let surface = registry.advertised_surface_model("grok_bot", id);
+            assert_eq!(surface, "grok-bot:grok-4.6");
+            assert_eq!(registry.provider_for_model(&surface).unwrap().name(), "grok_bot");
+            assert_eq!(registry.wire_model("grok_bot", &surface), "grok-4.6");
+        }
     }
 
     #[test]

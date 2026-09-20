@@ -72,8 +72,12 @@ Use `grok-bot:<exact upstream model id>` to pin the transport in mixed pools.
 A key whose eligible accounts are all Bot accounts also accepts unprefixed
 model IDs. IDs are not limited to a hardcoded catalog; for example
 `grok-bot:claude-fable-5-1` is forwarded as `claude-fable-5-1`. Availability and
-entitlement are decided by the upstream. AgentService model discovery is
-advisory and never filters an explicit Bot model request. The adapter does
+entitlement are decided by the upstream. Model discovery follows desktop 0.57.1: `AiService/AvailableModels` with
+`useModelParameters: true` and `scope: USER_AVAILABLE` (1). The request model
+is each entry's `name`, not `serverModelName`, a variant slug, or a Cursor Agent
+model ID. Discovered IDs keep the `grok-bot:` prefix in `/v1/models` so mixed
+pools retain the Bot transport. This catalog is advisory and never filters an
+explicit Bot model request. The adapter does
 not switch a Bot request to Cursor Agent or Grok Build after an error.
 
 Both interfaces support streaming and buffered JSON:
@@ -122,17 +126,28 @@ on-demand enablement are separate observations. In particular, an upstream
 error. No account-link operation or paid on-demand setting is changed by login
 or by inference-credential binding.
 
-Source: Grok Bot desktop **0.30.0**, and the official host bundle
-[`sand-host-bundle-6c5e8b7.tgz`](https://public-asphr-vm-daemon-bucket.s3.us-east-1.amazonaws.com/sand-host-bundle/sand-host-bundle-6c5e8b7.tgz)
-(SHA-256 `8b14b650f9b7c26539ebd83fb542ae19628e9cc6960053b579a38410902163bd`).
+Source: Grok Bot desktop **0.57.1** (commit
+`c4074f405d36a56b406f11cc6485404ff8b395eb`) and the official host bundle
+[`sand-host-bundle-d31e22f.tgz`](https://public-asphr-vm-daemon-bucket.s3.us-east-1.amazonaws.com/sand-host-bundle/sand-host-bundle-d31e22f.tgz)
+(SHA-256 `6c973cc0eede053c93d378c1edf32eb2d1bd482e96ef35d0800d2b1d5c44414e`).
 Relevant host symbols: `InferenceStreamRequest`, `ProtoPromptExecutor`,
-`createSandInferenceInterceptor`, `InferenceCredentialStore` and
-`GetSandUsageStatusResponse`. The host also supports short-lived box-issued
-`grokBotToken` credentials; they are distinct from normal browser OAuth and
-are not invented or obtained through an undocumented token exchange here.
-The adapter uses the host's Cursor OAuth bearer path. HTTP/protobuf/OAuth
-fixtures verify this implementation locally; live model entitlement and
-account access require an actual authorized upstream account.
+`createSandInferenceInterceptor`, `InferenceCredentialStore`,
+`renewSandBoxInferenceCredential`, `fetchSandModelCatalog`, and
+`GetSandUsageStatusResponse`. This host still obtains its renewable box
+identity from `SAND_INFERENCE_RENEWAL_CREDENTIAL`; browser OAuth does not
+return that credential. Inference uses the renewed Bot bearer, while model
+catalog and dashboard calls use the appropriate session bearer.
+HTTP/protobuf/OAuth fixtures verify the implementation locally; live model
+entitlement and inference access require an actual authorized upstream account.
+
+A live authorized check on 2026-09-20 returned 38 entries from this catalog.
+Ten IDs accepted inference: `default`, `grok-4.6`, `composer-2.5`, `grok-4.5`,
+`gpt-5.6-luna`, `gemini-3.1-pro`, `gpt-5.4-mini`, `claude-haiku-4-5`,
+`gemini-3-flash`, and `gemini-2.5-flash`. The other 28 returned HTTP 403;
+`claude-opus-5` and `gpt-5.6-sol` explicitly reported
+`ERROR_NOT_HIGH_ENOUGH_PERMISSIONS` / model unavailable for Grok Bot inference.
+This is a dated account observation, not a permanent model allow-list.
+Catalog visibility therefore does not establish Bot inference permission.
 
 ## Web tool ownership and execution
 

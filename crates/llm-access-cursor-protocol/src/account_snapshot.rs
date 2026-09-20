@@ -7,17 +7,17 @@
 
 use std::time::Duration;
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use llm_access_core::store::{
     ManagedAccountCredential, ManagedAccountIdentity, ManagedAccountModel, ManagedAccountPlan,
     ManagedAccountProvider, ManagedAccountSnapshot, ManagedAccountUsage, ManagedModelBilledUsage,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const CURSOR_CONNECT_USER_AGENT: &str = "connect-es/1.6.1";
 use llm_access_managed_protocol::account_snapshot::SnapshotUpstreamStatus;
 pub use llm_access_managed_protocol::account_snapshot::{
-    is_snapshot_authentication_error, snapshot_http_status, RefreshedManagedAccountSnapshot,
+    RefreshedManagedAccountSnapshot, is_snapshot_authentication_error, snapshot_http_status,
 };
 
 /// Query the upstream APIs owned by the credential's provider.
@@ -64,16 +64,20 @@ async fn fetch_grok_bot_snapshot_at(
     auth: &Value,
     base: &str,
 ) -> anyhow::Result<RefreshedManagedAccountSnapshot> {
-    let call = |service: &'static str, method: &'static str| {
+    let call = |service: &'static str, method: &'static str, body: Value| {
         let mut request = client
             .post(format!("{}/{service}/{method}", base.trim_end_matches('/')))
             .bearer_auth(token)
             .header("connect-protocol-version", "1")
             .header("x-cursor-client-type", "sand")
-            .header("x-cursor-client-version", "0.30.0")
+            .header("x-cursor-client-version", crate::providers::grok_bot::CLIENT_VERSION)
+            .header("x-cursor-client-os", std::env::consts::OS)
+            .header("x-cursor-checksum", crate::providers::grok_bot::request_checksum(token))
+            .header("x-request-id", uuid::Uuid::new_v4().to_string())
+            .header("user-agent", CURSOR_CONNECT_USER_AGENT)
             .header("x-sand-box-namespace", "prod")
             .header("x-ghost-mode", "true")
-            .json(&json!({}));
+            .json(&body);
         if let Some(team) = auth
             .get("selectedTeamId")
             .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
@@ -93,19 +97,27 @@ async fn fetch_grok_bot_snapshot_at(
         }
     };
     let (me, status, models) = tokio::join!(
-        call("aiserver.v1.DashboardService", "GetMe"),
-        call("aiserver.v1.DashboardService", "GetSandUsageStatus"),
-        call("agent.v1.AgentService", "GetUsableModels")
+        call("aiserver.v1.DashboardService", "GetMe", json!({})),
+        call("aiserver.v1.DashboardService", "GetSandUsageStatus", json!({})),
+        // Grok Bot 0.57.1 desktop: fetchAvailableModels, USER_AVAILABLE = 1.
+        // AgentService/GetUsableModels advertises Cursor Agent slugs instead.
+        call(
+            "aiserver.v1.AiService",
+            "AvailableModels",
+            json!({
+                "useModelParameters": true, "scope": 1,
+            })
+        )
     );
     let me = me.context("fetch Grok Bot identity")?;
     let status = status.context("fetch Grok Bot allowance")?;
     let mut warnings = Vec::new();
     let models = match models {
-        Ok(value) => parse_cursor_models(&value),
+        Ok(value) => parse_grok_bot_models(&value),
         Err(_) => {
             warnings.push(
-                "Cursor model catalog is unavailable; explicit Grok Bot model ids remain accepted \
-                 for upstream validation"
+                "Grok Bot model catalog is unavailable; explicit model ids remain accepted for \
+                 upstream validation"
                     .into(),
             );
             Vec::new()
@@ -524,6 +536,40 @@ fn parse_cursor_models(value: &Value) -> Vec<ManagedAccountModel> {
         .collect()
 }
 
+/// AvailableModels exposes parameterized model names, not AgentService slugs.
+/// Keep the request id (`name`), never the internal `serverModelName` or a
+/// display label. Parameters are supplied separately through `grok_bot`.
+fn parse_grok_bot_models(value: &Value) -> Vec<ManagedAccountModel> {
+    value
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let model_id = value_string(model, "name")?;
+            crate::providers::grok_bot::request::valid_model(&model_id).then(|| {
+                ManagedAccountModel {
+                    model_id,
+                    display_model_id: None,
+                    display_name: value_string(model, "clientDisplayName"),
+                    max_mode: None,
+                    aliases: model
+                        .get("idAliases")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect(),
+                    context_window: value_u64(model, "contextTokenLimit"),
+                    max_completion_tokens: None,
+                    quota: None,
+                }
+            })
+        })
+        .collect()
+}
+
 fn parse_cursor_billed_usage(value: &Value) -> Vec<ManagedModelBilledUsage> {
     let mut usage = value
         .get("aggregations")
@@ -848,7 +894,7 @@ mod tests {
         billing_status: axum::http::StatusCode,
         billing: Value,
     ) -> RefreshedManagedAccountSnapshot {
-        use axum::{http::HeaderMap, routing::get, Json, Router};
+        use axum::{Json, Router, http::HeaderMap, routing::get};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -953,7 +999,7 @@ mod tests {
 
     #[tokio::test]
     async fn bot_allowance_uses_sand_status_and_keeps_catalog_advisory() {
-        use axum::{http::HeaderMap, routing::post, Json, Router};
+        use axum::{Json, Router, http::HeaderMap, routing::post};
         async fn allowance(headers: HeaderMap) -> Json<Value> {
             assert_eq!(headers["x-cursor-client-type"], "sand");
             assert_eq!(headers["x-cursor-team-id"], "42");
@@ -975,7 +1021,7 @@ mod tests {
                     )
                     .route("/aiserver.v1.DashboardService/GetSandUsageStatus", post(allowance))
                     .route(
-                        "/agent.v1.AgentService/GetUsableModels",
+                        "/aiserver.v1.AiService/AvailableModels",
                         post(|| async { axum::http::StatusCode::FORBIDDEN }),
                     ),
             )
@@ -997,6 +1043,55 @@ mod tests {
         assert_eq!(usage.period_end.as_deref(), Some("2026-09-08T00:00:00Z"));
         assert!(usage.total_cost_cents.is_none());
         assert!(!result.snapshot.warnings.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bot_catalog_uses_parameterized_available_models() {
+        use axum::{Json, Router, http::HeaderMap, routing::post};
+        async fn models(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+            assert_eq!(headers["x-cursor-client-type"], "sand");
+            assert_eq!(headers["x-cursor-client-version"], "0.57.1");
+            assert_eq!(body, json!({"useModelParameters":true,"scope":1}));
+            Json(json!({"models":[{
+                "name":"grok-4.6", "clientDisplayName":"Grok 4.6",
+                "serverModelName":"internal-serving-model",
+                "idAliases":["grok-latest"], "contextTokenLimit":256000,
+                "supportsMaxMode":true,
+                "variants":[{"parameterValues":[{"id":"effort","value":"high"}]}]
+            }]}))
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route(
+                        "/aiserver.v1.DashboardService/GetMe",
+                        post(|| async { Json(json!({"email":"fixture@example.test"})) }),
+                    )
+                    .route(
+                        "/aiserver.v1.DashboardService/GetSandUsageStatus",
+                        post(|| async { Json(json!({"usagePercent":0})) }),
+                    )
+                    .route("/aiserver.v1.AiService/AvailableModels", post(models)),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result = fetch_grok_bot_snapshot_at(&client, "fixture", &json!({}), &base)
+            .await
+            .unwrap();
+        let catalog = result.snapshot.models;
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].model_id, "grok-4.6");
+        assert_eq!(catalog[0].display_name.as_deref(), Some("Grok 4.6"));
+        assert_eq!(catalog[0].aliases, ["grok-latest"]);
+        assert_eq!(catalog[0].context_window, Some(256000));
+        assert_eq!(catalog[0].max_mode, None);
+        assert!(result.snapshot.warnings.is_empty());
         server.abort();
     }
 }

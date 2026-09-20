@@ -26,6 +26,15 @@ pub struct GrokBotProvider {
     base: String,
 }
 
+/// Official stable desktop bundle used to verify the Bot wire contract.
+pub const CLIENT_VERSION: &str = "0.57.1";
+
+pub(crate) fn request_checksum(access_token: &str) -> String {
+    inference_auth::current_checksum(&crate::providers::cursor::auth::cursor_account_digest(
+        access_token,
+    ))
+}
+
 /// Check the official renewal exchange and ensure its subject matches the
 /// managed OAuth identity before saving the separate box credential.
 pub async fn validate_inference_credential(

@@ -84,7 +84,7 @@ OAuth UUID 对应登录，账号名称对应 llm-access 稳定路由账号，两
 - Cursor Agent **2026.09.02-c22c1a3** 的内嵌 `cursor-config/dist/auth/login.js`：远程授权使用 `redirectTarget=cli`，完成页面不要求唤起已安装的 Desktop。
 - Cursor Desktop **3.18.25**：`resources/app/out/vs/workbench/workbench.desktop.main.js`，SHA-256 `0742e3a8832ad1ccd22300756bfa16edc2d75f0a598e2cdfab0a987c1aef3679`。定位 `loginDeepControl`、`getPollingEndpoint`、`_performAccessTokenRefresh`、`/auth/logout`。新 Desktop 登录显式保存 `oauth_client: cursor_desktop`，按该包的 `/oauth/token` 契约轮换；旧 Agent 凭据继续使用既有 `/auth/refresh` 契约。
 
-- Grok Bot **0.30.0** Electron bundle：`loginDeepControl` 的 `redirectTarget=sand`、selected team 配对。Linux **0.24.0** Electron 的 `/oauth/token` 使用 Cursor client id，刷新保留真正的 `refresh_token`（与 Desktop 使用 access token 作 refresh 不同）。最新 host `6c5e8b7` 的传输依据见 `../llm-access-cursor/README.md`。
+- Grok Bot **0.57.1** Electron bundle：`loginDeepControl` 的 `redirectTarget=sand`、selected team 配对。`/auth/poll` 从 1 秒逐步退避到 10 秒；404 表示待授权并清零连续错误计数，连续三次失败或设备策略拒绝结束登录。`/oauth/token` 使用 Cursor client id，刷新保留真正的 `refresh_token`。Host `d31e22f` 仍需独立的 box 推理续期凭据，浏览器 OAuth 不会返回该凭据；传输与模型目录依据见 `../llm-access-cursor/README.md`。
 
 ## 验证
 
