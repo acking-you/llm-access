@@ -43,7 +43,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -111,7 +111,61 @@ pub(super) struct CodexRouteSelectionDiagnostics {
     pub model_limit_cooldown_count: u64,
     pub model_overload_cooldown_count: u64,
     pub account_concurrency_count: u64,
+    pub account_rpm_count: u64,
+    pub account_pacing_count: u64,
     pub shortest_cooldown_ms: Option<u64>,
+}
+
+impl CodexRouteSelectionDiagnostics {
+    /// Counts describe observed blockers, not disjoint sets of accounts. A
+    /// route may have several cooldowns, and a waiting selector may inspect
+    /// it again.
+    pub fn blocker_counts(&self) -> BTreeMap<&'static str, u64> {
+        [
+            ("account_cooldown", self.account_cooldown_count),
+            ("model_limit_cooldown", self.model_limit_cooldown_count),
+            ("model_overload_cooldown", self.model_overload_cooldown_count),
+            ("account_concurrency", self.account_concurrency_count),
+            ("account_rpm", self.account_rpm_count),
+            ("account_pacing", self.account_pacing_count),
+        ]
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .collect()
+    }
+
+    pub fn unavailable_message(&self) -> String {
+        let reasons: Vec<_> = self
+            .blocker_counts()
+            .into_iter()
+            .map(|(reason, count)| {
+                let label = match reason {
+                    "account_cooldown" => "account cooldown",
+                    "model_limit_cooldown" => "model quota cooldown",
+                    "model_overload_cooldown" => "model overload cooldown",
+                    "account_concurrency" => "account concurrency limit",
+                    "account_rpm" => "account RPM limit",
+                    "account_pacing" => "account start interval",
+                    _ => reason,
+                };
+                format!("{label}: {count}")
+            })
+            .collect();
+        let message = "No compatible Codex route is currently available";
+        if reasons.is_empty() {
+            message.into()
+        } else {
+            format!("{message}; observed blockers: {}", reasons.join(", "))
+        }
+    }
+
+    pub fn rejection_snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "source": "local_route_selection",
+            "blocker_counts": self.blocker_counts(),
+            "earliest_retry_after_ms": self.shortest_cooldown_ms,
+        })
+    }
 }
 
 pub(super) struct CodexRouteSelectionContext<'a> {
@@ -371,6 +425,7 @@ pub async fn select_codex_route_with_account_permit(
                 codex_all_routes_overloaded_response(
                     context.endpoint,
                     shortest_cooldown.unwrap_or_else(|| Duration::from_secs(1)),
+                    &diagnostics.unavailable_message(),
                 ),
                 &diagnostics,
             ));
@@ -380,6 +435,7 @@ pub async fn select_codex_route_with_account_permit(
                 codex_all_routes_cooling_down_response(
                     context.endpoint,
                     shortest_cooldown.unwrap_or_else(|| Duration::from_secs(1)),
+                    &diagnostics.unavailable_message(),
                 ),
                 &diagnostics,
             ));

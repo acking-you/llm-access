@@ -1,11 +1,12 @@
 import { KeyValueGrid, Pill } from "./components";
 import { formatBytes, formatDuration, formatTime, isObject, text, type JsonObject } from "./model";
-import { codexDecisionLabels, codexReasonLabels, codexUsageEvidence } from "./usage-codex";
+import { codexDecisionLabels, codexPoolRejection, codexReasonLabels, codexUsageEvidence } from "./usage-codex";
 
 export function CodexAttemptUsage({ diagnostics }: { diagnostics: JsonObject }) {
   const evidence = codexUsageEvidence(diagnostics);
+  const rejection = codexPoolRejection(diagnostics);
   const persistence = isObject(diagnostics.codex_session_persistence) ? diagnostics.codex_session_persistence : {};
-  if (!evidence.events.length && !Object.keys(persistence).length) return null;
+  if (!evidence.events.length && !Object.keys(persistence).length && !rejection) return null;
   return <section className="console-account-section">
     <div className="console-section-head"><h3>账号排队、流预检与重试</h3><Pill tone={evidence.stopReason ? "warning" : "info"}>{evidence.stopReason ? codexReasonLabels[evidence.stopReason] ?? evidence.stopReason : "请求过程"}</Pill></div>
     <KeyValueGrid items={[
@@ -13,6 +14,13 @@ export function CodexAttemptUsage({ diagnostics }: { diagnostics: JsonObject }) 
       { label: "输出前失败", value: `${evidence.precommitFailures} 次` },
       { label: "换号决策", value: `${evidence.failovers} 次` },
     ]} />
+    {rejection ? <section aria-label="Codex 选号阻塞原因">
+      <h4>本地选号未获得可用账号</h4>
+      <p className="muted small">该状态来自网关选号。{diagnostics.codex_request_chain ? "整条请求的最终结果见上方请求链。" : ""}</p>
+      {rejection.blockers.length ? <KeyValueGrid items={rejection.blockers.map((blocker) => ({ label: blocker.label, value: `${blocker.count} 次` }))} /> : <p className="muted small">此记录未包含具体阻塞原因计数。</p>}
+      {rejection.earliestRetryMs !== null ? <p className="muted small">记录时最早可重查：{formatDuration(rejection.earliestRetryMs)} 后</p> : null}
+      {rejection.blockers.length ? <p className="muted small">计数为选号时观察到的阻塞次数；同一路由可命中多个条件或被再次检查，不能相加作为账号总数。</p> : null}
+    </section> : null}
     <ol className="console-capacity-timeline">{evidence.events.map((event, index) => <li key={index}>
       <strong>+{formatDuration(event.elapsed_ms)} · {text(event.account, "请求")} · {codexDecisionLabels[text(event.decision)] ?? text(event.decision)}</strong>
       {event.ticket_state ? <span>选号时票据：{({ healthy: "健康可用", suspected_invalid: "疑似失效，作为次选", unavailable: "无可用票据，触发补充" } as Record<string, string>)[text(event.ticket_state)] ?? text(event.ticket_state)}</span> : null}

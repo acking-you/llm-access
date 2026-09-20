@@ -194,7 +194,7 @@ pub(super) async fn select_capacity_route(
                 .extensions_mut()
                 .insert(super::codex_admission::AdmissionRejection {
                     code,
-                    message,
+                    message: message.into(),
                     retry_after_ms: 1000,
                 });
             return Err(response);

@@ -18,11 +18,24 @@ export const codexReasonLabels: Record<string, string> = {
   single_account_overload: "无其他账号，执行有界过载重试", event_limit: "达到前置事件数量上限",
   byte_limit: "达到前置缓冲字节上限", output_or_unknown_event: "收到输出或非前置事件",
   codex_admission_timeout: "账号等待预算耗尽", codex_admission_queue_full: "账号队列已满",
-  codex_no_eligible_account: "可选账号已耗尽", server_is_overloaded: "候选模型均过载",
-  codex_all_routes_cooling_down: "候选账号均冷却", account_rpm_limit_exceeded: "RPM 在预算内无法恢复",
+  codex_no_eligible_account: "可选账号已耗尽", server_is_overloaded: "模型过载或过载冷却",
+  codex_all_routes_cooling_down: "选号受冷却限制", account_rpm_limit_exceeded: "RPM 在预算内无法恢复",
   account_pacing_limit: "发送间隔在预算内无法恢复", root_age: "根达到轮换年龄", excess_roots: "根池可逐步收缩",
   restore_failed: "会话恢复失败", snapshot_failed: "会话快照写入失败",
 };
+
+export function codexPoolRejection(diagnostics: JsonObject) {
+  const rejection = object(diagnostics.codex_pool_rejection);
+  if (rejection.source !== "local_route_selection") return null;
+  const blockers = Object.entries(object(rejection.blocker_counts))
+    .filter(([, count]) => typeof count === "number" && Number.isSafeInteger(count) && count > 0)
+    .map(([reason, count]) => ({ reason, label: codexReasonLabels[reason] ?? reason, count: count as number }));
+  return {
+    blockers,
+    earliestRetryMs: typeof rejection.earliest_retry_after_ms === "number" && Number.isFinite(rejection.earliest_retry_after_ms)
+      ? Math.max(0, rejection.earliest_retry_after_ms) : null,
+  };
+}
 
 export function codexUsageEvidence(diagnostics: JsonObject) {
   const events = rows(diagnostics.codex_attempt_events);

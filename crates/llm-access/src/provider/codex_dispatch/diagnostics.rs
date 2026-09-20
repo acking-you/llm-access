@@ -430,8 +430,8 @@ pub(super) fn resolved_codex_limit_ids_by_account(
 #[derive(Clone, Copy)]
 pub(super) enum CodexLocalRejectionKind<'a> {
     KeyConcurrency { message: &'a str },
-    AllRoutesCoolingDown,
-    AllRoutesOverloaded,
+    RoutesCoolingDown { message: &'a str },
+    RoutesOverloaded { message: &'a str },
 }
 
 impl<'a> CodexLocalRejectionKind<'a> {
@@ -440,16 +440,12 @@ impl<'a> CodexLocalRejectionKind<'a> {
             Self::KeyConcurrency {
                 message,
             } => (message, "key_concurrency", "codex_key_concurrency_limit"),
-            Self::AllRoutesCoolingDown => (
-                "All compatible Codex routes are cooling down",
-                "codex_all_routes_cooling_down",
-                "codex_all_routes_cooling_down",
-            ),
-            Self::AllRoutesOverloaded => (
-                "All compatible Codex routes are temporarily overloaded",
-                "server_overloaded",
-                "server_is_overloaded",
-            ),
+            Self::RoutesCoolingDown {
+                message,
+            } => (message, "codex_all_routes_cooling_down", "codex_all_routes_cooling_down"),
+            Self::RoutesOverloaded {
+                message,
+            } => (message, "server_overloaded", "server_is_overloaded"),
         }
     }
 }
@@ -476,10 +472,12 @@ pub(super) async fn record_codex_local_rejection_usage(
             message,
             Some(code),
         ),
-        CodexLocalRejectionKind::AllRoutesCoolingDown => {
-            codex_all_routes_cooling_down_body(endpoint)
-        },
-        CodexLocalRejectionKind::AllRoutesOverloaded => codex_all_routes_overloaded_body(endpoint),
+        CodexLocalRejectionKind::RoutesCoolingDown {
+            ..
+        } => codex_all_routes_cooling_down_body(endpoint, message),
+        CodexLocalRejectionKind::RoutesOverloaded {
+            ..
+        } => codex_all_routes_overloaded_body(endpoint, message),
     };
     capture_error_body(meta, &error_body);
     record_codex_preflight_failure(CodexPreflightFailureRecord {
@@ -491,7 +489,9 @@ pub(super) async fn record_codex_local_rejection_usage(
             .clone()
             .or_else(|| prepared.model.clone()),
         status: match kind {
-            CodexLocalRejectionKind::AllRoutesOverloaded => StatusCode::SERVICE_UNAVAILABLE,
+            CodexLocalRejectionKind::RoutesOverloaded {
+                ..
+            } => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::TOO_MANY_REQUESTS,
         },
         meta,
@@ -561,6 +561,8 @@ pub(super) fn capture_codex_selection_diagnostics(
             "model_limit_cooldown" => diagnostics.model_limit_cooldown_count,
             "model_overload_cooldown" => diagnostics.model_overload_cooldown_count,
             "account_concurrency" => diagnostics.account_concurrency_count,
+            "account_rpm" => diagnostics.account_rpm_count,
+            "account_pacing" => diagnostics.account_pacing_count,
             _ => 1,
         };
         capture_codex_route_rejection_count(meta, reason, count.max(1));
@@ -569,6 +571,8 @@ pub(super) fn capture_codex_selection_diagnostics(
         || diagnostics.model_limit_cooldown_count > 0
         || diagnostics.model_overload_cooldown_count > 0
         || diagnostics.account_concurrency_count > 0
+        || diagnostics.account_rpm_count > 0
+        || diagnostics.account_pacing_count > 0
     {
         let mut selection = meta
             .routing_diagnostics_json
@@ -582,6 +586,8 @@ pub(super) fn capture_codex_selection_diagnostics(
             ("model_limit_cooldown_count", diagnostics.model_limit_cooldown_count),
             ("model_overload_cooldown_count", diagnostics.model_overload_cooldown_count),
             ("account_concurrency_count", diagnostics.account_concurrency_count),
+            ("account_rpm_count", diagnostics.account_rpm_count),
+            ("account_pacing_count", diagnostics.account_pacing_count),
         ] {
             let previous = selection
                 .get(field)

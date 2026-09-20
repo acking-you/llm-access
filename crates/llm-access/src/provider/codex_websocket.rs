@@ -1061,7 +1061,7 @@ async fn relay_websocket(
                                         .await;
                                         let _ = downstream
                                             .send(local_capacity_error_message(
-                                                rejection.message,
+                                                &rejection.message,
                                                 rejection.code,
                                                 response.status(),
                                                 rejection.retry_after_ms,
@@ -1069,23 +1069,27 @@ async fn relay_websocket(
                                             .await;
                                         return;
                                     }
-                                    let all_model_routes_overloaded = response
+                                    let selection_diagnostics = response
                                         .extensions()
-                                        .get::<CodexRouteSelectionDiagnostics>()
-                                        .is_some_and(|diagnostics| {
+                                        .get::<CodexRouteSelectionDiagnostics>(
+                                    );
+                                    let has_overload_cooldown =
+                                        selection_diagnostics.is_some_and(|diagnostics| {
                                             diagnostics.model_overload_cooldown_count > 0
                                         });
-                                    let (message, error_code) = if all_model_routes_overloaded {
-                                        (
-                                            "all compatible Codex websocket routes are \
-                                             temporarily overloaded",
-                                            "server_is_overloaded",
-                                        )
+                                    let message = selection_diagnostics
+                                        .filter(|diagnostics| !diagnostics.reasons.is_empty())
+                                        .map(CodexRouteSelectionDiagnostics::unavailable_message)
+                                        .unwrap_or_else(|| {
+                                            "codex websocket account selection failed".into()
+                                        });
+                                    let error_code = if has_overload_cooldown {
+                                        "server_is_overloaded"
                                     } else {
-                                        ("codex websocket account selection failed", "bad_gateway")
+                                        "bad_gateway"
                                     };
                                     let _ = downstream
-                                        .send(local_error_message(message, error_code))
+                                        .send(local_error_message(&message, error_code))
                                         .await;
                                     return;
                                 },

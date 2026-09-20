@@ -314,3 +314,168 @@ async fn healthy_ticket_precedes_suspected_affinity_but_capacity_still_applies()
     );
     drop((healthy_permit, suspect_permit));
 }
+
+#[tokio::test]
+async fn mixed_pool_blockers_match_http_usage_and_websocket_rejection_metadata() {
+    for endpoint in ["/v1/responses", "/v1/messages"] {
+        let mut fixture = Fixture::new();
+        for name in ["b", "c", "d", "e", "f"] {
+            let mut route = super::super::tests::codex_route_for_account(name, "token");
+            route.account_request_rpm_limit = 1;
+            route.account_request_max_concurrency = Some(1);
+            if name == "f" {
+                route.account_request_min_start_interval_ms = Some(60_000);
+            }
+            fixture.routes.push(route);
+        }
+        fixture
+            .cooldowns
+            .mark_model_overload_cooldown("a", "gpt-5.5", Duration::from_secs(60));
+        fixture
+            .rpm
+            .try_reserve("codex:b", 1, Instant::now())
+            .expect("reserve RPM")
+            .commit();
+        let _held = fixture
+            .limiter
+            .try_acquire("account:codex:c".into(), Some(1), None)
+            .expect("occupy concurrency");
+        fixture
+            .cooldowns
+            .mark_account_cooldown("d", Duration::from_secs(45));
+        fixture.limits.insert("e".into(), "quota".into());
+        fixture
+            .cooldowns
+            .mark_limit_cooldown("e", "quota", Duration::from_secs(30));
+        drop(
+            fixture
+                .limiter
+                .try_acquire("account:codex:f".into(), Some(1), Some(60_000))
+                .expect("start interval"),
+        );
+        let mut meta = Fixture::meta();
+        meta.routing_diagnostics_json = Some(json!({"codex_request_chain": {}}).to_string());
+        let mut request = fixture.request();
+        request.selection.endpoint = endpoint;
+        let response = admit(request, &mut meta).await.err().expect("pool blocked");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().contains_key("retry-after"));
+        let rejection = response
+            .extensions()
+            .get::<AdmissionRejection>()
+            .expect("WS rejection")
+            .clone();
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .expect("error body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        if endpoint == "/v1/messages" {
+            assert_eq!(body["error"]["type"], "api_error");
+            assert!(body["error"].get("code").is_none());
+        } else {
+            assert_eq!(body["error"]["code"], "server_is_overloaded");
+        }
+        assert_eq!(rejection.code, "server_is_overloaded");
+        assert_eq!(body["error"]["message"], rejection.message);
+        assert_eq!(meta.error_message.as_deref(), Some(rejection.message.as_str()));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                meta.error_body.as_deref().expect("usage error")
+            )
+            .expect("JSON"),
+            body
+        );
+        for reason in [
+            "model overload cooldown",
+            "account RPM limit",
+            "account concurrency limit",
+            "account cooldown",
+            "model quota cooldown",
+            "account start interval",
+        ] {
+            assert!(rejection.message.contains(&format!("{reason}: 1")), "{}", rejection.message);
+        }
+        assert!(!rejection.message.contains("All compatible"));
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            meta.routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("JSON");
+        assert_eq!(diagnostics["codex_pool_rejection"]["source"], "local_route_selection");
+        assert_eq!(
+            diagnostics["codex_pool_rejection"]["blocker_counts"],
+            json!({
+                "model_overload_cooldown": 1, "account_rpm": 1, "account_concurrency": 1,
+                "account_cooldown": 1, "model_limit_cooldown": 1, "account_pacing": 1,
+            })
+        );
+        assert_eq!(fixture.limiter.codex_queue.depth(), 0);
+    }
+}
+
+#[tokio::test]
+async fn rpm_and_pacing_on_one_route_are_both_observable() {
+    let mut fixture = Fixture::new();
+    fixture.routes[0].account_request_min_start_interval_ms = Some(60_000);
+    fixture
+        .rpm
+        .try_reserve("codex:a", 1, Instant::now())
+        .expect("RPM")
+        .commit();
+    drop(
+        fixture
+            .limiter
+            .try_acquire("account:codex:a".into(), Some(1), Some(60_000))
+            .expect("pacing"),
+    );
+    let mut meta = Fixture::meta();
+    let response = reject_unavailable(fixture.request(), &mut meta).expect("rejected");
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let diagnostics: serde_json::Value = serde_json::from_str(
+        meta.routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics"),
+    )
+    .expect("JSON");
+    assert_eq!(
+        diagnostics["codex_pool_rejection"]["blocker_counts"],
+        json!({"account_rpm": 1, "account_pacing": 1})
+    );
+    assert_eq!(meta.error_class.as_deref(), Some("account_rpm_limit"));
+}
+
+#[tokio::test]
+async fn legacy_selection_reports_mixed_cooldowns_without_claiming_every_route_is_overloaded() {
+    let mut fixture = Fixture::new();
+    fixture
+        .routes
+        .push(super::super::tests::codex_route_for_account("b", "token"));
+    fixture
+        .cooldowns
+        .mark_model_overload_cooldown("a", "gpt-5.5", Duration::from_secs(60));
+    fixture
+        .cooldowns
+        .mark_account_cooldown("b", Duration::from_secs(30));
+    let response = super::super::route_selection::select_codex_route_with_account_permit(
+        &fixture.limiter,
+        &fixture.cooldowns,
+        &fixture.routes,
+        &fixture.failed,
+        None,
+        None,
+        fixture.request().selection,
+    )
+    .await
+    .err()
+    .expect("blocked");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
+    let message = body["error"]["message"].as_str().expect("message");
+    assert!(message.contains("model overload cooldown: 1"));
+    assert!(message.contains("account cooldown: 1"));
+    assert!(!message.contains("All compatible"));
+}

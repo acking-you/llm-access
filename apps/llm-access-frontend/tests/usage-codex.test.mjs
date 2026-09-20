@@ -54,3 +54,20 @@ test("turn-state evidence distinguishes actual egress, settings and missing hist
   assert.equal(turnStateSettingLabel(false), "已关闭");
   assert.equal(turnStateSettingLabel(undefined), "未记录");
 });
+
+test("local pool rejection shows each observed blocker without treating 503 as all accounts overloaded", async () => {
+  const { codexPoolRejection } = await import("../src/console/usage-codex.ts");
+  const result = codexPoolRejection({codex_pool_rejection: {
+    source: "local_route_selection", earliest_retry_after_ms: 1500,
+    blocker_counts: {model_overload_cooldown: 1, account_rpm: 2, account_concurrency: 1, account_cooldown: 0},
+  }});
+  assert.deepEqual(result.blockers, [
+    {reason:"model_overload_cooldown", label:"模型过载冷却", count:1},
+    {reason:"account_rpm", label:"RPM 已满", count:2},
+    {reason:"account_concurrency", label:"并发已满", count:1},
+  ]);
+  assert.equal(result.earliestRetryMs, 1500);
+  assert.equal(codexPoolRejection({codex_admission: {error_code:"server_is_overloaded"}}), null);
+  assert.equal(codexPoolRejection({codex_pool_rejection: {source:"upstream"}}), null);
+  assert.deepEqual(codexPoolRejection({codex_pool_rejection: {source:"local_route_selection", blocker_counts:{a:"2",b:-1,c:Infinity,d:0.5}}}), {blockers:[], earliestRetryMs:null});
+});

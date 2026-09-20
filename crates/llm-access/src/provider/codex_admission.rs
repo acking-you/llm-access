@@ -165,13 +165,14 @@ fn survey(request: &AdmissionRequest<'_>, now: Instant) -> Survey {
             (a, b) => a.or(b),
         };
         if let Some(wait) = pacing {
-            result.diagnostics.reasons.insert(
-                if !request.rpm_exempt && rpm.observed >= rpm.limit {
-                    "account_rpm"
-                } else {
-                    "account_pacing"
-                },
-            );
+            if !request.rpm_exempt && rpm.observed >= rpm.limit {
+                result.diagnostics.reasons.insert("account_rpm");
+                result.diagnostics.account_rpm_count += 1;
+            }
+            if interval.is_some() {
+                result.diagnostics.reasons.insert("account_pacing");
+                result.diagnostics.account_pacing_count += 1;
+            }
             result.earliest = shorter(result.earliest, wait);
             if request.preferred == Some(route.account_name.as_str()) && wait <= AFFINITY_GRACE {
                 result.affinity_hold = true;
@@ -235,7 +236,7 @@ fn merge_admission(meta: &mut ProviderUsageMetadata, details: serde_json::Value)
 #[derive(Clone)]
 pub(super) struct AdmissionRejection {
     pub code: &'static str,
-    pub message: &'static str,
+    pub message: String,
     pub retry_after_ms: u64,
 }
 
@@ -265,7 +266,7 @@ fn refusal(
         (
             StatusCode::SERVICE_UNAVAILABLE,
             "server_is_overloaded",
-            "All compatible Codex routes are temporarily overloaded",
+            "No compatible Codex route is currently available",
         )
     } else if survey.diagnostics.account_cooldown_count > 0
         || survey.diagnostics.model_limit_cooldown_count > 0
@@ -273,13 +274,13 @@ fn refusal(
         (
             StatusCode::TOO_MANY_REQUESTS,
             "codex_all_routes_cooling_down",
-            "All compatible Codex routes are cooling down",
+            "No compatible Codex route is currently available",
         )
     } else if survey.concurrency {
         (
             StatusCode::TOO_MANY_REQUESTS,
             "account_concurrency_limit",
-            "All eligible Codex accounts are at their concurrency limit",
+            "No compatible Codex route is currently available",
         )
     } else {
         (
@@ -292,6 +293,17 @@ fn refusal(
             "No Codex account capacity is available within the admission wait budget",
         )
     };
+    let message = if !survey.diagnostics.blocker_counts().is_empty()
+        && !matches!(code, "codex_admission_queue_full" | "codex_admission_timeout")
+    {
+        survey.diagnostics.unavailable_message()
+    } else {
+        message.to_string()
+    };
+    merge_routing_diagnostics_json(
+        meta,
+        &json!({"codex_pool_rejection": survey.diagnostics.rejection_snapshot()}).to_string(),
+    );
     merge_admission(
         meta,
         json!({
@@ -300,14 +312,14 @@ fn refusal(
         }),
     );
     let mut response = if code == "server_is_overloaded" {
-        codex_all_routes_overloaded_response(request.selection.endpoint, wait)
+        codex_all_routes_overloaded_response(request.selection.endpoint, wait, &message)
     } else if code == "codex_all_routes_cooling_down" {
-        codex_all_routes_cooling_down_response(request.selection.endpoint, wait)
+        codex_all_routes_cooling_down_response(request.selection.endpoint, wait, &message)
     } else {
         codex_surface_error_response_with_code(
             request.selection.endpoint,
             status,
-            message,
+            &message,
             Some(code),
         )
     };
@@ -327,7 +339,7 @@ fn refusal(
             .parse()
             .expect("retry seconds"),
     );
-    super::usage_meta::capture_error_message(meta, message);
+    super::usage_meta::capture_error_message(meta, &message);
     meta.capture_error_class(match code {
         "server_is_overloaded" => "server_overloaded",
         "account_rpm_limit_exceeded" => "account_rpm_limit",
@@ -335,15 +347,15 @@ fn refusal(
     });
     let error_body = match code {
         "server_is_overloaded" => {
-            super::errors::codex_all_routes_overloaded_body(request.selection.endpoint)
+            super::errors::codex_all_routes_overloaded_body(request.selection.endpoint, &message)
         },
         "codex_all_routes_cooling_down" => {
-            super::errors::codex_all_routes_cooling_down_body(request.selection.endpoint)
+            super::errors::codex_all_routes_cooling_down_body(request.selection.endpoint, &message)
         },
         _ => super::errors::codex_surface_error_body_with_code(
             request.selection.endpoint,
             status,
-            message,
+            &message,
             Some(code),
         ),
     };

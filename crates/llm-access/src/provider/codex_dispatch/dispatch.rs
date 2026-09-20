@@ -912,6 +912,12 @@ pub async fn dispatch_codex_proxy(
                     return response;
                 }
                 if !diagnostics.reasons.is_empty() {
+                    let message = diagnostics.unavailable_message();
+                    merge_routing_diagnostics_json(
+                        &mut usage_meta,
+                        &json!({"codex_pool_rejection": diagnostics.rejection_snapshot()})
+                            .to_string(),
+                    );
                     record_codex_local_rejection_usage(
                         control_store.as_ref(),
                         &key,
@@ -920,9 +926,13 @@ pub async fn dispatch_codex_proxy(
                         &body,
                         &mut usage_meta,
                         if diagnostics.model_overload_cooldown_count > 0 {
-                            CodexLocalRejectionKind::AllRoutesOverloaded
+                            CodexLocalRejectionKind::RoutesOverloaded {
+                                message: &message,
+                            }
                         } else {
-                            CodexLocalRejectionKind::AllRoutesCoolingDown
+                            CodexLocalRejectionKind::RoutesCoolingDown {
+                                message: &message,
+                            }
                         },
                     )
                     .await;

@@ -273,8 +273,7 @@ pub(crate) fn codex_json_error_with_code(
         })
 }
 
-pub fn codex_all_routes_cooling_down_body(endpoint: &str) -> String {
-    let message = "All compatible Codex routes are cooling down";
+pub fn codex_all_routes_cooling_down_body(endpoint: &str, message: &str) -> String {
     let code = "codex_all_routes_cooling_down";
     if codex_endpoint_prefers_anthropic_errors(endpoint) {
         json!({
@@ -299,7 +298,11 @@ pub fn codex_all_routes_cooling_down_body(endpoint: &str) -> String {
     }
 }
 
-pub fn codex_all_routes_cooling_down_response(endpoint: &str, shortest_wait: Duration) -> Response {
+pub fn codex_all_routes_cooling_down_response(
+    endpoint: &str,
+    shortest_wait: Duration,
+    message: &str,
+) -> Response {
     let retry_after = shortest_wait
         .as_secs()
         .saturating_add(u64::from(shortest_wait.subsec_nanos() > 0))
@@ -308,13 +311,12 @@ pub fn codex_all_routes_cooling_down_response(endpoint: &str, shortest_wait: Dur
         .status(StatusCode::TOO_MANY_REQUESTS)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::RETRY_AFTER, retry_after.to_string())
-        .body(Body::from(codex_all_routes_cooling_down_body(endpoint)))
+        .body(Body::from(codex_all_routes_cooling_down_body(endpoint, message)))
         .unwrap_or_else(|_| {
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to build error").into_response()
         })
 }
-pub fn codex_all_routes_overloaded_body(endpoint: &str) -> String {
-    let message = "All compatible Codex routes are temporarily overloaded";
+pub fn codex_all_routes_overloaded_body(endpoint: &str, message: &str) -> String {
     codex_surface_error_body_with_code(
         endpoint,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -322,7 +324,11 @@ pub fn codex_all_routes_overloaded_body(endpoint: &str) -> String {
         Some("server_is_overloaded"),
     )
 }
-pub fn codex_all_routes_overloaded_response(endpoint: &str, shortest_wait: Duration) -> Response {
+pub fn codex_all_routes_overloaded_response(
+    endpoint: &str,
+    shortest_wait: Duration,
+    message: &str,
+) -> Response {
     let retry_after = shortest_wait
         .as_secs()
         .saturating_add(u64::from(shortest_wait.subsec_nanos() > 0))
@@ -331,7 +337,7 @@ pub fn codex_all_routes_overloaded_response(endpoint: &str, shortest_wait: Durat
         .status(StatusCode::SERVICE_UNAVAILABLE)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::RETRY_AFTER, retry_after.to_string())
-        .body(Body::from(codex_all_routes_overloaded_body(endpoint)))
+        .body(Body::from(codex_all_routes_overloaded_body(endpoint, message)))
         .unwrap_or_else(|_| {
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to build error").into_response()
         })
