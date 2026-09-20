@@ -127,12 +127,22 @@ pub trait UsageRequestLease: Send + Sync + std::fmt::Debug {
 /// Control-plane queries used by request handlers.
 #[async_trait]
 pub trait ControlStore: Send + Sync {
-    /// Reserve usage producer capacity before reading a request body.
+    /// Try reserving usage capacity without waiting, including for rejection
+    /// audits.
     fn reserve_usage_request(
         &self,
         _body_bytes: usize,
     ) -> anyhow::Result<Option<std::sync::Arc<dyn UsageRequestLease>>> {
         Ok(None)
+    }
+
+    /// Reserve before reading a request body, waiting within the producer
+    /// deadline.
+    async fn reserve_usage_request_wait(
+        &self,
+        body_bytes: usize,
+    ) -> anyhow::Result<Option<std::sync::Arc<dyn UsageRequestLease>>> {
+        self.reserve_usage_request(body_bytes)
     }
 
     /// Transfer request admission together with its terminal usage record.

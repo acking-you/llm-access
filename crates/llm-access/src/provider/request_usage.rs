@@ -1,6 +1,6 @@
 //! Allocate correlation before dispatch and attach it at the public HTTP edge.
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 
@@ -25,6 +25,9 @@ pub(super) struct RequestUsage {
     recorded: AtomicBool,
     method: Method,
     uri: Uri,
+    started_at: std::time::Instant,
+    admission_wait_ms: AtomicU64,
+    admission_error: std::sync::OnceLock<String>,
     reservation: std::sync::OnceLock<Option<Arc<dyn llm_access_core::store::UsageRequestLease>>>,
 }
 impl RequestUsage {
@@ -34,15 +37,26 @@ impl RequestUsage {
             recorded: AtomicBool::new(false),
             method,
             uri,
+            started_at: std::time::Instant::now(),
+            admission_wait_ms: AtomicU64::new(0),
+            admission_error: std::sync::OnceLock::new(),
             reservation: std::sync::OnceLock::new(),
         })
     }
-    pub fn reserve(
-        &self,
-        store: &dyn ControlStore,
-        request: &axum::extract::Request,
-    ) -> anyhow::Result<()> {
-        self.reserve_bytes(store, crate::usage_admission::request_body_bytes(request))
+    pub async fn reserve(&self, store: &dyn ControlStore, body_bytes: usize) -> anyhow::Result<()> {
+        if self.reservation.get().is_none() {
+            let started = std::time::Instant::now();
+            let result = store.reserve_usage_request_wait(body_bytes).await;
+            self.admission_wait_ms.store(
+                started.elapsed().as_millis().min(i64::MAX as u128) as u64,
+                Ordering::Release,
+            );
+            if let Err(error) = &result {
+                let _ = self.admission_error.set(error.to_string());
+            }
+            let _ = self.reservation.set(result?);
+        }
+        Ok(())
     }
     fn reserve_bytes(&self, store: &dyn ControlStore, bytes: usize) -> anyhow::Result<()> {
         if self.reservation.get().is_none() {
@@ -53,7 +67,7 @@ impl RequestUsage {
     }
     pub async fn record_unhandled(
         &self,
-        store: &dyn ControlStore,
+        store: Arc<dyn ControlStore>,
         key: Option<&AuthenticatedKey>,
         status: StatusCode,
     ) {
@@ -62,9 +76,10 @@ impl RequestUsage {
         }
         // Rejections must not become an unbounded queue of audit waiters when
         // the journal is already full. They own no parsed request payload.
-        if let Err(error) = self.reserve_bytes(store, 0) {
+        if let Err(error) = self.reserve_bytes(store.as_ref(), 0) {
             self.recorded.store(true, Ordering::Release);
             tracing::warn!(usage_id = %self.id, status = status.as_u16(), %error,
+                usage_admission_wait_ms = self.admission_wait_ms.load(Ordering::Acquire),
                 "request rejected while usage admission is unavailable");
             return;
         }
@@ -92,13 +107,47 @@ impl RequestUsage {
             request_url: self.uri.to_string(),
             endpoint: self.uri.path().into(),
             status_code: i64::from(status.as_u16()),
-            error_message: Some(format!(
-                "Request rejected with HTTP {} before provider usage was recorded",
-                status.as_u16()
-            )),
-            error_class: Some("gateway_request_rejected".into()),
+            timing: llm_access_core::usage::UsageTiming {
+                latency_ms: Some(self.started_at.elapsed().as_millis().min(i64::MAX as u128) as i64),
+                ..Default::default()
+            },
+            routing_diagnostics_json: Some(
+                json!({
+                    "timing_phases_ms": {
+                        "usage_admission_wait": self.admission_wait_ms.load(Ordering::Acquire),
+                    },
+                })
+                .to_string(),
+            ),
+            error_message: Some(self.admission_error.get().cloned().unwrap_or_else(|| {
+                format!(
+                    "Request rejected with HTTP {} before provider usage was recorded",
+                    status.as_u16()
+                )
+            })),
+            error_class: Some(
+                if self.admission_error.get().is_some() {
+                    "usage_admission_unavailable"
+                } else {
+                    "gateway_request_rejected"
+                }
+                .into(),
+            ),
             ..Default::default()
         };
+        if self.admission_error.get().is_some() {
+            // The audit already owns a producer lease, so detached audit work
+            // stays bounded. Returning the timeout must not wait on the writer.
+            self.recorded.store(true, Ordering::Release);
+            let lease = self.reservation.get().cloned().flatten();
+            tokio::spawn(async move {
+                let usage_id = event.event_id.clone();
+                if let Err(error) = store.apply_usage_rollup_reserved(event, lease).await {
+                    tracing::error!(%usage_id, %error, "failed to record admission rejection");
+                }
+            });
+            return;
+        }
         if let Err(error) = store
             .apply_usage_rollup_reserved(event, self.reservation.get().cloned().flatten())
             .await
@@ -130,7 +179,7 @@ pub(crate) async fn middleware(
     let response = CURRENT.scope(context.clone(), next.run(request)).await;
     if !response.status().is_success() && response.status() != StatusCode::SWITCHING_PROTOCOLS {
         context
-            .record_unhandled(state.control_store.as_ref(), None, response.status())
+            .record_unhandled(state.control_store.clone(), None, response.status())
             .await;
     }
     attach(response, context.id.clone()).await
@@ -183,6 +232,10 @@ impl ControlStore for RequestUsageStore {
             if !self.context.recorded.swap(true, Ordering::AcqRel) {
                 event.event_id.clone_from(&self.context.id);
             }
+            add_admission_wait(
+                &mut event,
+                self.context.admission_wait_ms.load(Ordering::Acquire) as i64,
+            );
         }
         self.inner
             .apply_usage_rollup_reserved(event, self.context.reservation.get().cloned().flatten())
@@ -216,6 +269,34 @@ impl ControlStore for RequestUsageStore {
         self.inner
             .record_anthropic_upstream_channel_error(channel, error, at)
             .await
+    }
+}
+
+fn add_admission_wait(event: &mut UsageEvent, wait_ms: i64) {
+    let mut diagnostics = event
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if !diagnostics["timing_phases_ms"].is_object() {
+        diagnostics["timing_phases_ms"] = json!({});
+    }
+    diagnostics["timing_phases_ms"]["usage_admission_wait"] = json!(wait_ms);
+    event.routing_diagnostics_json = Some(diagnostics.to_string());
+    // Main API handler clocks start after producer admission. Shift cumulative
+    // timestamps once on the root event, but leave phase durations unchanged.
+    for elapsed in [
+        &mut event.timing.latency_ms,
+        &mut event.timing.upstream_headers_ms,
+        &mut event.timing.pre_handler_ms,
+        &mut event.timing.first_sse_write_ms,
+        &mut event.timing.stream_finish_ms,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        *elapsed = elapsed.saturating_add(wait_ms);
     }
 }
 
@@ -364,9 +445,25 @@ mod tests {
         struct Store {
             events: parking_lot::Mutex<Vec<UsageEvent>>,
             saturated: AtomicBool,
+            wait_failed: AtomicBool,
+            persisted: tokio::sync::Notify,
+            pause_audit: AtomicBool,
+            resume_audit: tokio::sync::Notify,
         }
         #[async_trait]
         impl ControlStore for Store {
+            async fn reserve_usage_request_wait(
+                &self,
+                bytes: usize,
+            ) -> anyhow::Result<Option<Arc<dyn llm_access_core::store::UsageRequestLease>>>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                anyhow::ensure!(
+                    !self.wait_failed.load(Ordering::Acquire),
+                    "capacity wait timed out"
+                );
+                self.reserve_usage_request(bytes)
+            }
             fn reserve_usage_request(
                 &self,
                 _: usize,
@@ -408,12 +505,23 @@ mod tests {
                 Ok(None)
             }
             async fn apply_usage_rollup(&self, event: &UsageEvent) -> anyhow::Result<()> {
+                if self.pause_audit.load(Ordering::Acquire) {
+                    self.resume_audit.notified().await;
+                }
                 self.events.lock().push(event.clone());
+                self.persisted.notify_one();
                 Ok(())
             }
         }
         let store = Arc::new(Store::default());
         let context = RequestUsage::new(Method::POST, "/v1/responses".parse().expect("uri"));
+        let request = axum::http::Request::new(Body::from("{}"));
+        context
+            .reserve(store.as_ref(), crate::usage_admission::request_body_bytes(&request))
+            .await
+            .expect("admitted");
+        let waited = context.admission_wait_ms.load(Ordering::Acquire) as i64;
+        assert!(waited >= 20);
         let recorder = RequestUsageStore {
             inner: store.clone(),
             context: context.clone(),
@@ -427,26 +535,93 @@ mod tests {
                 request_url: "https://host/v1/responses".into(),
                 request_method: "POST".into(),
                 status_code: 502,
+                timing: llm_access_core::usage::UsageTiming {
+                    latency_ms: Some(100),
+                    first_sse_write_ms: Some(30),
+                    stream_finish_ms: Some(100),
+                    request_body_read_ms: Some(2),
+                    ..Default::default()
+                },
+                routing_diagnostics_json: Some(json!({"provider": "fixture"}).to_string()),
                 ..Default::default()
             })
             .await
             .expect("record");
         context
-            .record_unhandled(store.as_ref(), None, StatusCode::BAD_GATEWAY)
+            .record_unhandled(store.clone(), None, StatusCode::BAD_GATEWAY)
             .await;
         {
             let events = store.events.lock();
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].event_id, context.id);
+            assert_eq!(events[0].timing.latency_ms, Some(100 + waited));
+            assert_eq!(events[0].timing.first_sse_write_ms, Some(30 + waited));
+            assert_eq!(events[0].timing.request_body_read_ms, Some(2));
+            let diagnostics: Value = serde_json::from_str(
+                events[0]
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .expect("diagnostics"),
+            )
+            .expect("json");
+            assert_eq!(diagnostics["provider"], "fixture");
+            assert_eq!(diagnostics["timing_phases_ms"]["usage_admission_wait"], waited);
+        }
+        // A timeout is retained with actual latency when a compact audit fits.
+        store.wait_failed.store(true, Ordering::Release);
+        store.pause_audit.store(true, Ordering::Release);
+        let timed_out = RequestUsage::new(Method::POST, "/v1/responses".parse().expect("uri"));
+        assert!(timed_out
+            .reserve(store.as_ref(), crate::usage_admission::request_body_bytes(&request))
+            .await
+            .is_err());
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            timed_out.record_unhandled(store.clone(), None, StatusCode::SERVICE_UNAVAILABLE),
+        )
+        .await
+        .expect("timeout response must not wait on the audit writer");
+        assert_eq!(store.events.lock().len(), 1);
+        store.resume_audit.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                let persisted = store.persisted.notified();
+                if store.events.lock().len() == 2 {
+                    break;
+                }
+                persisted.await;
+            }
+        })
+        .await
+        .expect("audit persisted");
+        {
+            let events = store.events.lock();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1].event_id, timed_out.id);
+            assert!(events[1].timing.latency_ms.expect("latency") >= 20);
+            let diagnostics: Value = serde_json::from_str(
+                events[1]
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .expect("diagnostics"),
+            )
+            .expect("json");
+            assert!(
+                diagnostics["timing_phases_ms"]["usage_admission_wait"]
+                    .as_i64()
+                    .expect("wait")
+                    >= 20
+            );
+            assert_eq!(events[1].error_class.as_deref(), Some("usage_admission_unavailable"));
         }
         // Capacity errors retain a correlation ID in the process log and must
         // not wait for the same full writer in order to return their 503.
         store.saturated.store(true, Ordering::Release);
         let rejected = RequestUsage::new(Method::POST, "/v1/responses".parse().expect("uri"));
         rejected
-            .record_unhandled(store.as_ref(), None, StatusCode::SERVICE_UNAVAILABLE)
+            .record_unhandled(store.clone(), None, StatusCode::SERVICE_UNAVAILABLE)
             .await;
         assert!(rejected.recorded.load(Ordering::Acquire));
-        assert_eq!(store.events.lock().len(), 1);
+        assert_eq!(store.events.lock().len(), 2);
     }
 }

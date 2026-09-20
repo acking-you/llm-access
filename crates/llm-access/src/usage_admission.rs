@@ -3,20 +3,24 @@
 //!
 //! The journal byte budget bounds accepted records. This separate admission
 //! covers active requests and records still waiting for that budget. Admission
-//! never queues a body: saturation is rejected before reading it. Completion
+//! never reads a body while waiting for capacity. Completion
 //! growth is charged immediately; already-running requests may exceed the
 //! threshold, but no new producer enters until those leases are released.
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
 };
 
 use llm_access_core::store::UsageRequestLease;
 use tokio::sync::Notify;
 
 const MIN_REQUEST_RESERVATION: usize = 256 * 1024;
-const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_MAX_REQUESTS: usize = 32;
+const DEFAULT_WAIT_MS: usize = 10_000;
 
 #[derive(Debug, Clone, Copy)]
 struct Limits {
@@ -40,10 +44,21 @@ struct State {
     limits: Limits,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct UsageAdmission {
     state: Mutex<State>,
     idle: Notify,
+    wait_timeout: Duration,
+}
+
+impl Default for UsageAdmission {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            idle: Notify::new(),
+            wait_timeout: Duration::from_millis(DEFAULT_WAIT_MS as u64),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -65,6 +80,16 @@ impl UsageAdmission {
                 Err(error) => Err(error.into()),
             }
         };
+        let wait_timeout = Duration::from_millis(read(
+            "LLM_ACCESS_USAGE_PRODUCER_WAIT_MS",
+            DEFAULT_WAIT_MS,
+        )? as u64);
+        anyhow::ensure!(
+            tokio::time::Instant::now()
+                .checked_add(wait_timeout)
+                .is_some(),
+            "LLM_ACCESS_USAGE_PRODUCER_WAIT_MS is too large"
+        );
         Ok(Self {
             state: Mutex::new(State {
                 limits: Limits {
@@ -74,6 +99,7 @@ impl UsageAdmission {
                 ..Default::default()
             }),
             idle: Notify::new(),
+            wait_timeout,
         })
     }
     #[cfg(test)]
@@ -87,23 +113,101 @@ impl UsageAdmission {
         self: &Arc<Self>,
         body_bytes: usize,
     ) -> anyhow::Result<Arc<dyn UsageRequestLease>> {
+        self.try_reserve(body_bytes)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "usage journal capacity is occupied; retry after pending records are written"
+            )
+        })
+    }
+
+    fn try_reserve(
+        self: &Arc<Self>,
+        body_bytes: usize,
+    ) -> anyhow::Result<Option<Arc<dyn UsageRequestLease>>> {
         // Raw input and the two possible adapted request views. A minimum also
         // bounds tiny requests and their pending completion task count.
         let bytes = body_bytes.saturating_mul(3).max(MIN_REQUEST_RESERVATION);
         let mut state = self.state.lock().expect("usage admission");
         anyhow::ensure!(!state.closed, "usage journal is shutting down");
-        anyhow::ensure!(
-            state.requests == 0
-                || (state.requests < state.limits.requests
-                    && state.bytes.saturating_add(bytes) <= state.limits.bytes),
-            "usage journal capacity is occupied; retry after pending records are written"
-        );
+        if state.requests != 0
+            && (state.requests >= state.limits.requests
+                || state.bytes.saturating_add(bytes) > state.limits.bytes)
+        {
+            return Ok(None);
+        }
         state.requests += 1;
         state.bytes = state.bytes.saturating_add(bytes);
-        Ok(Arc::new(Lease {
+        Ok(Some(Arc::new(Lease {
             admission: self.clone(),
             bytes: AtomicUsize::new(bytes),
-        }))
+        })))
+    }
+
+    pub(crate) async fn reserve_wait(
+        self: &Arc<Self>,
+        body_bytes: usize,
+        flush: &Notify,
+    ) -> anyhow::Result<Arc<dyn UsageRequestLease>> {
+        let started = tokio::time::Instant::now();
+        let deadline = started + self.wait_timeout;
+        let mut waiting = false;
+        loop {
+            if waiting && tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            // Register before checking capacity so a concurrent release cannot
+            // be lost between the capacity check and the await.
+            let available = self.idle.notified();
+            tokio::pin!(available);
+            available.as_mut().enable();
+            if let Some(lease) = self.try_reserve(body_bytes)? {
+                if waiting {
+                    tracing::info!(
+                        wait_ms = started.elapsed().as_millis() as u64,
+                        body_bytes,
+                        "usage producer admitted after capacity wait"
+                    );
+                }
+                return Ok(lease);
+            }
+            flush.notify_one();
+            if !waiting {
+                let state = self.state.lock().expect("usage admission");
+                tracing::debug!(
+                    body_bytes,
+                    reserved_bytes = state.bytes,
+                    reserved_requests = state.requests,
+                    max_bytes = state.limits.bytes,
+                    max_requests = state.limits.requests,
+                    max_wait_ms = self.wait_timeout.as_millis() as u64,
+                    "usage producer waiting for capacity; requested journal flush"
+                );
+                waiting = true;
+            }
+            if tokio::time::timeout_at(deadline, available).await.is_err() {
+                break;
+            }
+        }
+        let state = self.state.lock().expect("usage admission");
+        let wait_ms = started.elapsed().as_millis() as u64;
+        tracing::warn!(
+            wait_ms,
+            body_bytes,
+            requested_reservation_bytes = body_bytes.saturating_mul(3).max(MIN_REQUEST_RESERVATION),
+            reserved_bytes = state.bytes,
+            reserved_requests = state.requests,
+            max_bytes = state.limits.bytes,
+            max_requests = state.limits.requests,
+            "usage producer capacity wait timed out"
+        );
+        anyhow::bail!(
+            "usage journal capacity wait timed out after {wait_ms} ms (reserved bytes: {}/{}, \
+             requests: {}/{}); retry later",
+            state.bytes,
+            state.limits.bytes,
+            state.requests,
+            state.limits.requests,
+        );
     }
 
     pub(crate) fn under_pressure(&self) -> bool {
@@ -117,6 +221,7 @@ impl UsageAdmission {
     }
     pub(crate) fn close(&self) {
         self.state.lock().expect("usage admission").closed = true;
+        self.idle.notify_waiters();
     }
     pub(crate) async fn wait_idle(&self) {
         loop {
@@ -220,11 +325,118 @@ mod tests {
         let request = axum::http::Request::new(body);
         assert_eq!(request_body_bytes(&request), 64 * 1024 * 1024);
         let admission = Arc::new(UsageAdmission::default());
+        admission.set_test_limits(64 * 1024 * 1024, 32);
         let lease = admission
             .reserve(request_body_bytes(&request))
             .expect("one oversized request");
         assert!(admission.reserve(0).is_err());
         drop(lease);
         assert!(admission.reserve(0).is_ok());
+    }
+
+    #[test]
+    fn default_budget_allows_known_bodies_alongside_one_unknown_body() {
+        let admission = Arc::new(UsageAdmission::default());
+        assert_eq!(admission.state.lock().expect("state").limits.bytes, 256 * 1024 * 1024);
+        assert_eq!(admission.wait_timeout, Duration::from_secs(10));
+        let _unknown = admission.reserve(64 * 1024 * 1024).expect("unknown body");
+        let _known = admission.reserve(3 * 1024 * 1024).expect("known body");
+        assert!(admission.reserve(64 * 1024 * 1024).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_wait_flushes_and_resumes_for_both_byte_and_request_limits() {
+        for (bytes, requests) in [(MIN_REQUEST_RESERVATION, 32), (1024 * 1024, 1)] {
+            let admission = Arc::new(UsageAdmission::default());
+            admission.set_test_limits(bytes, requests);
+            let owner = admission.reserve(0).expect("owner");
+            let flush = Arc::new(Notify::new());
+            let waiter = {
+                let admission = admission.clone();
+                let flush = flush.clone();
+                tokio::spawn(async move { admission.reserve_wait(0, &flush).await })
+            };
+            flush.notified().await;
+            assert!(!waiter.is_finished());
+            assert_eq!(admission.state.lock().expect("state").requests, 1);
+            drop(owner);
+            let next = waiter.await.expect("join").expect("capacity released");
+            assert_eq!(admission.state.lock().expect("state").requests, 1);
+            drop(next);
+            assert_eq!(admission.state.lock().expect("state").requests, 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_wait_uses_one_configured_deadline_across_wakeups() {
+        let admission = Arc::new(UsageAdmission {
+            wait_timeout: Duration::from_millis(125),
+            ..Default::default()
+        });
+        admission.set_test_limits(MIN_REQUEST_RESERVATION, 1);
+        let owner = admission.reserve(0).expect("owner");
+        let flush = Arc::new(Notify::new());
+        let started = tokio::time::Instant::now();
+        let waiter = {
+            let admission = admission.clone();
+            let flush = flush.clone();
+            tokio::spawn(async move { admission.reserve_wait(0, &flush).await })
+        };
+        flush.notified().await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        admission.idle.notify_waiters();
+        flush.notified().await;
+        let error = waiter.await.expect("join").expect_err("still occupied");
+        assert_eq!(started.elapsed(), Duration::from_millis(125));
+        assert!(error.to_string().contains("timed out after 125 ms"));
+        assert_eq!(admission.state.lock().expect("state").requests, 1);
+        drop(owner);
+        assert!(admission.reserve(0).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_released_after_deadline_does_not_admit_an_expired_waiter() {
+        let admission = Arc::new(UsageAdmission::default());
+        admission.set_test_limits(MIN_REQUEST_RESERVATION, 1);
+        let owner = admission.reserve(0).expect("owner");
+        let flush = Notify::new();
+        let waiter = admission.reserve_wait(0, &flush);
+        tokio::pin!(waiter);
+        assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(10)).await;
+        drop(owner);
+        assert!(waiter
+            .await
+            .expect_err("deadline exceeded")
+            .to_string()
+            .contains("timed out"));
+        assert_eq!(admission.state.lock().expect("state").requests, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_waiters_take_no_capacity_and_shutdown_wakes_pending_waiters() {
+        let admission = Arc::new(UsageAdmission::default());
+        admission.set_test_limits(MIN_REQUEST_RESERVATION, 1);
+        let owner = admission.reserve(0).expect("owner");
+        let flush = Arc::new(Notify::new());
+        for cancel in [true, false] {
+            let waiter = {
+                let admission = admission.clone();
+                let flush = flush.clone();
+                tokio::spawn(async move { admission.reserve_wait(0, &flush).await })
+            };
+            flush.notified().await;
+            if cancel {
+                waiter.abort();
+                assert!(waiter.await.expect_err("cancelled").is_cancelled());
+            } else {
+                admission.close();
+                let error = waiter.await.expect("join").expect_err("closed");
+                assert_eq!(error.to_string(), "usage journal is shutting down");
+            }
+            assert_eq!(admission.state.lock().expect("state").requests, 1);
+        }
+        drop(owner);
+        admission.wait_idle().await;
     }
 }

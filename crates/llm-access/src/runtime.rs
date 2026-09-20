@@ -1168,6 +1168,15 @@ impl UsageAccounting {
         result
     }
 
+    pub(crate) async fn reserve_request_wait(
+        &self,
+        body_bytes: usize,
+    ) -> anyhow::Result<Arc<dyn llm_access_core::store::UsageRequestLease>> {
+        self.admission
+            .reserve_wait(body_bytes, &self.budget.flush)
+            .await
+    }
+
     async fn enqueue_events(&self, events: Vec<UsageEvent>) -> anyhow::Result<()> {
         self.enqueue_reserved(events, None).await
     }
@@ -1946,6 +1955,15 @@ impl ControlStore for UsageAccountingControlStore {
         bytes: usize,
     ) -> anyhow::Result<Option<Arc<dyn llm_access_core::store::UsageRequestLease>>> {
         self.usage_accounting.reserve_request(bytes).map(Some)
+    }
+    async fn reserve_usage_request_wait(
+        &self,
+        bytes: usize,
+    ) -> anyhow::Result<Option<Arc<dyn llm_access_core::store::UsageRequestLease>>> {
+        self.usage_accounting
+            .reserve_request_wait(bytes)
+            .await
+            .map(Some)
     }
     async fn apply_usage_rollup_reserved(
         &self,
@@ -3799,6 +3817,52 @@ mod tests {
         assert_eq!(batches.len(), 2);
         assert!(batches.iter().all(|batch| batch.len() == 1));
     }
+    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[tokio::test]
+    async fn producer_wait_forces_flush_before_normal_timer_and_reuses_released_capacity() {
+        let analytics = Arc::new(RecordingUsageEventSink::default());
+        let (_jr, journal) = test_journal_sink();
+        let (_br, backlog) = test_rollup_backlog();
+        let (sink, handle) = super::UsageAccounting::new(
+            Arc::new(RecordingUsageRollupSink::default()),
+            journal,
+            analytics.clone(),
+            Arc::new(RwLock::new(AdminRuntimeConfig {
+                usage_event_flush_batch_size: 256,
+                usage_event_flush_interval_seconds: 3600,
+                ..Default::default()
+            })),
+            backlog,
+            super::PendingUsageRollups::default(),
+            None,
+        )
+        .expect("usage accounting");
+        const MIN_RESERVATION: usize = 256 * 1024;
+        sink.admission.set_test_limits(3 * MIN_RESERVATION, 32);
+        let completed = sink.reserve_request(0).expect("completed lease");
+        let active = sink.reserve_request(0).expect("active lease");
+        sink.enqueue_reserved(vec![sample_usage_event("flush-for-waiter")], Some(completed))
+            .await
+            .expect("enqueue");
+        // Neither producer pressure nor the normal flush thresholds are full.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(analytics.batches.lock().await.is_empty());
+        let admitted = tokio::time::timeout(
+            Duration::from_secs(2),
+            sink.reserve_request_wait(2 * MIN_RESERVATION / 3),
+        )
+        .await
+        .expect("flush did not wake admission")
+        .expect("admitted");
+        assert_eq!(analytics.batches.lock().await.as_slice(), &[vec![
+            "flush-for-waiter".to_string()
+        ]]);
+        drop(admitted);
+        drop(active);
+        handle.shutdown().await;
+        assert_eq!(sink.budget.used(), 0);
+    }
+
     #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reserved_completions_keep_health_responsive_and_bound_pending_producers() {

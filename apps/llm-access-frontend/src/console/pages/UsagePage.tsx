@@ -1042,8 +1042,10 @@ function RawEventInspector(props: { detail: JsonObject }) {
 
 function TimingBreakdown(props: { detail: JsonObject }) {
   const total = Math.max(1, numberValue(props.detail.latency_ms));
+  const phases = asObject(parseJsonObject(props.detail.routing_diagnostics_json).timing_phases_ms);
   const rows: Array<{ label: string; value: unknown; emphasis?: "first" | "total" }> = [
     { label: "整体延迟", value: props.detail.latency_ms, emphasis: "total" },
+    { label: "用量容量等待", value: phases.usage_admission_wait },
     { label: "调度等待", value: props.detail.routing_wait_ms },
     { label: "候选账号解析", value: props.detail.route_resolve_ms },
     { label: "Snapshot 加载", value: props.detail.route_snapshot_ms },
@@ -1081,6 +1083,7 @@ const CURSOR_REQUEST_PHASE_LABELS: Record<string, string> = {
   first_visible_output_elapsed_ms: "首段正文 / 工具（从请求开始）",
   authenticate: "Key 鉴权",
   route_snapshot: "本地路由 Snapshot",
+  usage_admission_wait: "用量容量等待",
   key_limit_admit: "Key 并发准入",
   request_body_read: "读取请求 Body",
   request_json_parse: "JSON 解析",

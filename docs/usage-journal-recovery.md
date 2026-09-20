@@ -17,24 +17,41 @@ synchronously for capacity on an HTTP runtime thread.
 
 The producer limits are separate from flush thresholds:
 
-- `LLM_ACCESS_USAGE_PRODUCER_MAX_BYTES`: 64 MiB by default.
+- `LLM_ACCESS_USAGE_PRODUCER_MAX_BYTES`: 256 MiB (268435456 bytes) by default.
 - `LLM_ACCESS_USAGE_PRODUCER_MAX_REQUESTS`: 32 by default.
+- `LLM_ACCESS_USAGE_PRODUCER_WAIT_MS`: 10000 ms by default. All three values
+  must be positive and are read when each service process starts.
 
 Reservations initially charge three times the known body size for input/adapted
 views, with a 256 KiB minimum. Unknown-length bodies use the 64 MiB HTTP read
-limit as the body size in this estimate, so their initial reservation is
-exclusive under the default budget.
+limit as the body size in this estimate, reserving 192 MiB. Under the default
+budget, one such request can coexist with smaller known-length requests.
 A single oversized request can enter when the producer set is empty. Completed
 payload sizes increase the reservation before any wait for writer capacity.
 Already active requests may grow beyond the admission threshold; further
-requests are rejected before reading their bodies until capacity is released.
+requests request an immediate journal flush and wait asynchronously for capacity
+before reading their bodies. A release wakes pending requests; the original
+deadline is retained across wakeups. Cancellation releases the waiter without
+allocating a reservation, and shutdown wakes waiters immediately. HTTP 503 is
+returned if capacity is still unavailable at the configured deadline.
 These HTTP producer bounds do not cover native WebSocket connections or impose
 a hard ceiling on the entire process RSS.
-Saturation also requests an immediate flush, so completed records do not occupy
+Saturation requests an immediate flush, so completed records do not occupy
 admission solely while waiting for the normal timer. Capacity rejections retain
 their usage ID in the error response. If no admission remains for their compact
 audit record, the main API writes that ID and status to its process log instead
 of queuing another journal waiter; those rejections have no full request body.
+
+Usage records expose this phase as
+`routing_diagnostics_json.timing_phases_ms.usage_admission_wait` in milliseconds,
+and the console shows it as **用量容量等待**. Main API cumulative timings include
+the admission wait once on the root event; managed-provider clocks already begin
+before admission and must not add it twice. Compact timeout audit records include
+their actual elapsed latency and admission wait when audit capacity is available.
+If audit capacity is exhausted too, the usage ID, wait time, and capacity error
+remain in process logs instead of creating an unbounded audit queue. Wait success
+and timeout logs distinguish resumed requests from rejections; timeout diagnostics
+include occupied/requested capacity and request counts.
 
 Shutdown closes producer admission, forces a flush, waits for reserved terminal
 records to finish, then closes and drains the writer. This includes recording

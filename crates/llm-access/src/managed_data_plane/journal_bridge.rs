@@ -343,6 +343,27 @@ mod tests {
     }
 
     #[test]
+    fn admission_wait_is_visible_without_doubling_managed_total_latency() {
+        let mut request = completed_request();
+        request.latency = std::time::Duration::from_millis(7500);
+        request
+            .request_metadata
+            .phase_ms
+            .insert("usage_admission_wait".into(), 5000);
+        let event = event_from_completed(&request).expect("event");
+        assert_eq!(event.timing.latency_ms, Some(7500));
+        assert_eq!(event.timing.stream_finish_ms, Some(7500));
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("json");
+        assert_eq!(diagnostics["timing_phases_ms"]["usage_admission_wait"], 5000);
+    }
+
+    #[test]
     fn bot_account_rollup_preserves_cache_write_pricing_without_changing_key_quota() {
         let mut request = completed_request();
         request.provider = Some("grok_bot".into());

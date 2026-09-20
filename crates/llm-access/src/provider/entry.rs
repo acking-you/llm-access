@@ -55,7 +55,7 @@ async fn provider_entry_inner(
         Err(error) => {
             let response = auth_error_response(error, request.uri().path());
             context
-                .record_unhandled(state.control_store.as_ref(), None, response.status())
+                .record_unhandled(state.control_store.clone(), None, response.status())
                 .await;
             return response;
         },
@@ -63,7 +63,22 @@ async fn provider_entry_inner(
     let key = authenticated.key;
     let secret = authenticated.secret;
     if request.method() == axum::http::Method::POST {
-        if let Err(error) = context.reserve(state.control_store.as_ref(), &request) {
+        if let Err(error) = context
+            .reserve(
+                state.control_store.as_ref(),
+                crate::usage_admission::request_body_bytes(&request),
+            )
+            .await
+        {
+            tracing::warn!(usage_id = %context.id, %error,
+                "request rejected while usage admission is unavailable");
+            context
+                .record_unhandled(
+                    state.control_store.clone(),
+                    Some(&key),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                )
+                .await;
             return super::request_usage::attach(
                 (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response(),
                 context.id.clone(),
@@ -81,7 +96,7 @@ async fn provider_entry_inner(
         if let Err(rejection) = state.global_request_limiter.admit().await {
             let response = rejection.into_response();
             context
-                .record_unhandled(state.control_store.as_ref(), Some(&key), response.status())
+                .record_unhandled(state.control_store.clone(), Some(&key), response.status())
                 .await;
             return response;
         }
@@ -96,7 +111,7 @@ async fn provider_entry_inner(
     let response = state.dispatcher.dispatch(key.clone(), request, deps).await;
     if !response.status().is_success() {
         context
-            .record_unhandled(state.control_store.as_ref(), Some(&key), response.status())
+            .record_unhandled(state.control_store.clone(), Some(&key), response.status())
             .await;
     }
     response

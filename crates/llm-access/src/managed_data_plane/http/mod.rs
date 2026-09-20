@@ -143,11 +143,15 @@ async fn shared_policy_gate(
     let shared_chain = moderation_fallback
         .as_ref()
         .is_some_and(|trace| trace.request_chain.is_some());
-    let usage_reservation = match state
+    let usage_admit_started_at = Instant::now();
+    let reservation_result = state
         .usage
         .accounting
-        .reserve_request(crate::usage_admission::request_body_bytes(&request))
-    {
+        .reserve_request_wait(crate::usage_admission::request_body_bytes(&request))
+        .await;
+    let usage_admit_ms = elapsed_ms(usage_admit_started_at);
+    phase_ms.insert("usage_admission_wait".to_string(), usage_admit_ms);
+    let usage_reservation = match reservation_result {
         Ok(lease) => lease,
         Err(error) => {
             let id = moderation_fallback
@@ -155,6 +159,48 @@ async fn shared_policy_gate(
                 .map(|trace| trace.cursor_usage_event_id.clone())
                 .unwrap_or_else(|| format!("llm-usage-{}", uuid::Uuid::new_v4()));
             tracing::warn!(usage_id = %id, %error, "managed request rejected while usage admission is unavailable");
+            // A compact rejection must not start a second admission wait or
+            // become an unbounded queue of journal tasks under sustained load.
+            if let Ok(lease) = state.usage.accounting.reserve_request(0) {
+                let event = llm_access_core::usage::UsageEvent {
+                    event_id: id.clone(),
+                    created_at_ms: chrono::Utc::now().timestamp_millis(),
+                    provider_type: state.admin.scope().provider_type(),
+                    protocol_family: if request.uri().path().ends_with("/messages") {
+                        llm_access_core::provider::ProtocolFamily::Anthropic
+                    } else {
+                        llm_access_core::provider::ProtocolFamily::OpenAi
+                    },
+                    key_id: key.key_id.clone(),
+                    key_name: key.key_name.clone(),
+                    request_method: request.method().to_string(),
+                    request_url: request.uri().to_string(),
+                    endpoint: request.uri().path().to_string(),
+                    status_code: 503,
+                    timing: llm_access_core::usage::UsageTiming {
+                        latency_ms: Some(elapsed_ms(request_started_at)),
+                        ..Default::default()
+                    },
+                    routing_diagnostics_json: Some(
+                        serde_json::json!({
+                            "timing_phases_ms": phase_ms,
+                        })
+                        .to_string(),
+                    ),
+                    error_class: Some("usage_admission_unavailable".into()),
+                    error_message: Some(error.to_string()),
+                    ..Default::default()
+                };
+                let accounting = state.usage.accounting.clone();
+                tokio::spawn(async move {
+                    let usage_id = event.event_id.clone();
+                    if let Err(write_error) =
+                        accounting.enqueue_reserved(vec![event], Some(lease)).await
+                    {
+                        tracing::error!(%usage_id, %write_error, "failed to record usage admission rejection");
+                    }
+                });
+            }
             return crate::provider::request_usage::attach(
                 ManagedGatewayError::unavailable(error.to_string()).into_response(),
                 id,
