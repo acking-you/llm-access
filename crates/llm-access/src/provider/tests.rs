@@ -446,7 +446,7 @@ async fn assert_provider_neutral_json_error(
     let raw = String::from_utf8(body.to_vec()).expect("utf8 response");
     let body = serde_json::from_str::<serde_json::Value>(&raw).expect("json response");
     assert_eq!(body["error"]["type"], error_type);
-    assert_eq!(body["error"]["message"], message);
+    assert_eq!(without_usage_id(body.clone())["error"]["message"], message);
     assert!(!raw.to_ascii_lowercase().contains("kiro"));
     raw
 }
@@ -4465,7 +4465,7 @@ async fn codex_all_routes_cooling_down_uses_anthropic_rate_limit_envelope_for_me
             .expect("usage error body"),
     )
     .expect("usage error JSON");
-    assert_eq!(usage_body, body);
+    assert_eq!(usage_body, without_usage_id(body));
 }
 
 #[tokio::test]
@@ -4500,7 +4500,7 @@ async fn codex_all_routes_cooling_down_uses_openai_rate_limit_envelope_for_respo
             .expect("usage error body"),
     )
     .expect("usage error JSON");
-    assert_eq!(usage_body, body);
+    assert_eq!(usage_body, without_usage_id(body));
 }
 
 #[test]
@@ -12624,7 +12624,7 @@ async fn codex_dispatch_adapts_upstream_error_for_anthropic_messages() {
         .expect("response body");
     let body = serde_json::from_slice::<serde_json::Value>(&body).expect("json response");
     assert_eq!(body["error"]["type"], "api_error");
-    assert_eq!(body["error"]["message"], "temporary upstream failure");
+    assert_eq!(without_usage_id(body.clone())["error"]["message"], "temporary upstream failure");
 
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
@@ -12698,7 +12698,10 @@ async fn codex_dispatch_adapts_failed_sse_for_anthropic_messages() {
         .expect("response body");
     let body = serde_json::from_slice::<serde_json::Value>(&body).expect("json response");
     assert_eq!(body["error"]["type"], "invalid_request_error");
-    assert_eq!(body["error"]["message"], "tool_choice references a missing tool");
+    assert_eq!(
+        without_usage_id(body.clone())["error"]["message"],
+        "tool_choice references a missing tool"
+    );
 
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
@@ -13792,8 +13795,18 @@ async fn codex_dispatch_records_key_concurrency_rejection_usage() {
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].billable_tokens, 0);
-    assert_eq!(events[0].error_body.as_deref(), Some(response_body.as_str()));
-    assert_eq!(events[0].error_message.as_deref(), response_json["error"]["message"].as_str());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(
+            events[0].error_body.as_deref().expect("error body")
+        )
+        .expect("json"),
+        without_usage_id(response_json.clone())
+    );
+    assert_eq!(response_json["usage_id"], events[0].event_id);
+    assert_eq!(
+        events[0].error_message.as_deref(),
+        without_usage_id(response_json.clone())["error"]["message"].as_str()
+    );
     let diagnostics: serde_json::Value = serde_json::from_str(
         events[0]
             .routing_diagnostics_json
@@ -16076,7 +16089,10 @@ async fn kiro_stream_policy_fallback_prepare_failure_returns_bad_gateway() {
     let response_body =
         serde_json::from_slice::<serde_json::Value>(&response_body).expect("JSON error response");
     assert_eq!(response_body["error"]["type"], "api_error");
-    assert_eq!(response_body["error"]["message"], "Upstream service unavailable.");
+    assert_eq!(
+        without_usage_id(response_body.clone())["error"]["message"],
+        "Upstream service unavailable."
+    );
     assert_eq!(
         captured
             .requests
@@ -18674,7 +18690,7 @@ async fn kiro_dispatch_returns_bad_gateway_for_initial_eventstream_exception() {
         .expect("response body");
     let body = serde_json::from_slice::<serde_json::Value>(&body).expect("JSON error response");
     assert_eq!(body["error"]["type"], "api_error");
-    assert_eq!(body["error"]["message"], "Upstream service unavailable.");
+    assert_eq!(without_usage_id(body.clone())["error"]["message"], "Upstream service unavailable.");
     assert_eq!(captured.requests.lock().expect("requests").len(), 1);
     wait_for_usage_event_count(store.as_ref(), 1).await;
     assert_eq!(store.usage_events.lock().expect("usage events")[0].status_code, 502);
@@ -20498,4 +20514,26 @@ async fn codex_session_restore_failure_is_recorded_then_retried_before_upstream(
         requests[2].body["client_metadata"]["x-codex-parent-thread-id"]
     );
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+}
+
+/// Public errors carry correlation; persisted diagnostics retain original text.
+fn without_usage_id(mut body: serde_json::Value) -> serde_json::Value {
+    if let Some(id) = body
+        .get("usage_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+    {
+        assert!(id.starts_with("llm-usage-"));
+        assert_eq!(body["error"]["usage_id"], id);
+        body.as_object_mut().expect("object").remove("usage_id");
+        body["error"]
+            .as_object_mut()
+            .expect("error")
+            .remove("usage_id");
+        let message = body["error"]["message"].as_str().expect("message");
+        body["error"]["message"] = json!(message
+            .strip_suffix(&format!(" (usage id: {id})"))
+            .expect("message correlation"));
+    }
+    body
 }

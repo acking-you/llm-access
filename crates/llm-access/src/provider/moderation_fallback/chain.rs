@@ -5,7 +5,6 @@ use super::*;
 
 const MAX_PRELUDE_BYTES: usize = 1024 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(10);
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct Chain {
     input: ModerationFallbackInput,
@@ -15,8 +14,6 @@ struct Chain {
     active_index: usize,
     executed_attempts: usize,
     antigravity_only: bool,
-    first_output_deadline: Option<tokio::time::Instant>,
-    first_packet: Option<Arc<FirstPacket>>,
     trace: Option<ModerationFallbackTrace>,
     failures: Vec<Value>,
 }
@@ -38,8 +35,6 @@ impl Chain {
             active_index: 0,
             executed_attempts: 0,
             antigravity_only: false,
-            first_output_deadline: None,
-            first_packet: None,
             trace: None,
             failures: Vec::new(),
         }
@@ -117,14 +112,14 @@ impl Chain {
                     "previous_attempts": self.failures,
                     "buffer_text_until_tool_or_terminal": false,
                     "first_output_timeout_seconds": input.key.codex_fallback.first_output_timeout_seconds,
-                    "first_output_timeout_scope": "upstream_first_packet",
+                    "first_output_timeout_scope": "upstream_http_headers",
                     "speculative_buffer_limit_bytes": MAX_PRELUDE_BYTES,
                 }
             })
             .to_string(),
         );
         self.trace = Some(trace.clone());
-        self.first_output_deadline = (self.input.key.codex_fallback.enabled
+        let headers_deadline = (self.input.key.codex_fallback.enabled
             && target.provider_type == "cursor"
             && self.targets[self.next_index..]
                 .iter()
@@ -132,33 +127,28 @@ impl Chain {
         .then_some(self.input.key.codex_fallback.first_output_timeout_seconds)
         .flatten()
         .map(|seconds| tokio::time::Instant::now() + Duration::from_secs(seconds));
-        self.first_packet = self
-            .first_output_deadline
-            .map(|_| Arc::new(FirstPacket::default()));
-        if let Some(deadline) = self.first_output_deadline {
-            let first_packet = self.first_packet.clone().expect("timed attempt observer");
+        if let Some(deadline) = headers_deadline {
+            let headers_received = Arc::new(HeadersReceived::default());
             let mut attempt = Box::pin(dispatch_fallback_attempt(
                 input.clone(),
                 trace.clone(),
-                Some(first_packet.clone()),
+                Some(headers_received.clone()),
             ));
             tokio::select! {
                 response = &mut attempt => response,
-                _ = first_packet.wait() => {
-                    self.first_output_deadline = None;
+                _ = headers_received.wait() => {
                     attempt.await
                 },
                 _ = tokio::time::sleep_until(deadline) => {
-                    if first_packet.received() {
-                        self.first_output_deadline = None;
+                    if headers_received.received() {
                         return attempt.await;
                     }
                     drop(attempt);
                     self.skip_to_antigravity();
                     fallback_preflight_failure(&mut input,
                         resolved_protocol_family(self.input.provider_type, &self.input.endpoint),
-                        StatusCode::GATEWAY_TIMEOUT, "First upstream packet deadline exceeded",
-                        "first_output_timeout", &trace).await
+                        StatusCode::GATEWAY_TIMEOUT, "Upstream HTTP response headers deadline exceeded",
+                        "upstream_headers_timeout", &trace).await
                 }
             }
         } else {
@@ -229,7 +219,7 @@ pub(super) async fn dispatch(input: ModerationFallbackInput) -> Response {
 async fn rejection(response: Response) -> (u16, String) {
     let status = response.status().as_u16();
     let body = tokio::time::timeout(
-        STREAM_IDLE_TIMEOUT,
+        FALLBACK_BODY_IDLE_TIMEOUT,
         axum::body::to_bytes(response.into_body(), MAX_FALLBACK_RESPONSE_BYTES),
     )
     .await;
@@ -288,20 +278,9 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
         'attempt: loop {
             let mut chunks = response.into_body().into_data_stream();
             let mut attempt = super::super::fallback_stream::Attempt::default();
-            let deadline = chain.first_output_deadline.unwrap_or_else(|| tokio::time::Instant::now() + STREAM_IDLE_TIMEOUT);
             let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
             let failure = loop {
                 let item = tokio::select! {
-                    _ = tokio::time::sleep_until(deadline), if chain.first_output_deadline.is_some() && !chain.first_packet.as_ref().is_some_and(|packet| packet.received()) => {
-                        // Protocol adaptation can consume a heartbeat/reasoning packet
-                        // without yielding downstream data while this select is pending.
-                        if chain.first_packet.as_ref().is_some_and(|packet| packet.received()) {
-                            chain.first_output_deadline = None;
-                            continue;
-                        }
-                        chain.skip_to_antigravity();
-                        break (504, "First upstream packet deadline exceeded".to_string());
-                    },
                     item = chunks.next() => item,
                     _ = heartbeat.tick() => {
                         yield Ok::<Bytes, io::Error>(Bytes::from_static(b": keepalive\n\n"));
@@ -829,8 +808,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deadline_covers_missing_headers_or_first_packet_and_discards_losing_response() {
-        for reply in [Reply::SlowHeaders, Reply::SlowFirstPacket] {
+    async fn deadline_covers_missing_headers_and_discards_losing_response() {
+        for reply in [Reply::SlowHeaders] {
             let started = std::time::Instant::now();
             let (_, _, body, seen, events) =
                 exercise_route(vec![reply, Reply::Success, Reply::Success], true, true, true, true)
@@ -859,10 +838,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_packet_disarms_deadline_for_streamed_and_buffered_generation() {
+    async fn headers_received_disarms_deadline_for_streamed_and_buffered_generation() {
         for responses in [false, true] {
             for streaming in [false, true] {
-                for reply in [Reply::ThinkingOnly, Reply::TextThenSlowEnd, Reply::HeartbeatOnly] {
+                for reply in [
+                    Reply::SlowFirstPacket,
+                    Reply::ThinkingOnly,
+                    Reply::TextThenSlowEnd,
+                    Reply::HeartbeatOnly,
+                ] {
                     let (status, headers, body, requests, events) = exercise_route(
                         vec![reply, Reply::Success, Reply::Success],
                         responses,
@@ -875,11 +859,11 @@ mod tests {
                     assert_eq!(
                         requests.len(),
                         1,
-                        "received packet must disarm the generation deadline"
+                        "received headers must disarm the generation deadline"
                     );
                     assert!(body.contains("slow-response"));
                     if !streaming {
-                        assert_eq!(requests[0]["stream"], true, "observe first packet internally");
+                        assert_eq!(requests[0]["stream"], true, "observe HTTP headers internally");
                         assert_eq!(headers[header::CONTENT_TYPE], "application/json");
                         for event in &events {
                             let diagnostics: Value = serde_json::from_str(
@@ -892,11 +876,11 @@ mod tests {
                             assert_eq!(
                                 diagnostics["moderation_fallback_chain"]
                                     ["first_output_timeout_scope"],
-                                "upstream_first_packet"
+                                "upstream_http_headers"
                             );
                             assert_eq!(
                                 diagnostics["moderation_fallback_chain"]
-                                    ["internal_stream_for_first_packet"],
+                                    ["internal_stream_for_headers"],
                                 true
                             );
                             assert!(diagnostics["moderation_fallback_chain"]["previous_attempts"]
@@ -949,7 +933,7 @@ mod tests {
     #[tokio::test]
     async fn deadline_skips_intermediate_cursor_targets() {
         let (_, _, body, seen, _) = exercise_route(
-            vec![Reply::SlowFirstPacket, Reply::UnusedCursor, Reply::Success],
+            vec![Reply::SlowHeaders, Reply::UnusedCursor, Reply::Success],
             true,
             true,
             true,

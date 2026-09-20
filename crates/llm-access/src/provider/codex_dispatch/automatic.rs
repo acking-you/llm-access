@@ -104,9 +104,12 @@ pub async fn dispatch_codex_proxy(
             },
         };
     let id = uuid::Uuid::new_v4().to_string();
-    let ids: Vec<_> = (0..=key.codex_fallback.targets.len().clamp(1, 8))
+    let mut ids: Vec<_> = (0..=key.codex_fallback.targets.len().clamp(1, 8))
         .map(|index| format!("llm-usage-{id}-{index}"))
         .collect();
+    if let Some(root) = super::super::request_usage::current_id() {
+        ids[0] = root;
+    }
     let chain = UsageRequestChain {
         chain_id: id,
         request_usage_event_id: ids[0].clone(),

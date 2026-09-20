@@ -3,6 +3,7 @@
 
 mod collector;
 mod feedback;
+pub(crate) mod persistence;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -80,6 +81,7 @@ struct Target {
 }
 
 struct Partition {
+    dirty: Arc<tokio::sync::Notify>,
     target: Target,
     slots: Slots,
     last_used_ms: i64,
@@ -94,6 +96,12 @@ struct Partition {
     shape_rejections: u64,
     last_result: &'static str,
     last_probe_ms: Option<i64>,
+}
+
+impl Drop for Partition {
+    fn drop(&mut self) {
+        self.dirty.notify_one();
+    }
 }
 
 struct RuntimeState {
@@ -120,6 +128,8 @@ impl Default for RuntimeState {
 pub(crate) struct TurnStateRuntime {
     inner: Mutex<RuntimeState>,
     probe_slot: Semaphore,
+    dirty: Arc<tokio::sync::Notify>,
+    persistence: persistence::Persistence,
 }
 
 #[cfg(test)]
@@ -388,6 +398,8 @@ impl TurnStateRuntime {
                 last_inventory_ms: None,
             }),
             probe_slot: Semaphore::new(1),
+            dirty: Arc::new(tokio::sync::Notify::new()),
+            persistence: persistence::Persistence::default(),
         }
     }
 
@@ -423,11 +435,13 @@ impl TurnStateRuntime {
             state.epoch = state.epoch.wrapping_add(1);
             state.config = config.codex_turn_state.clone();
             state.groups = config.proxy_groups.clone();
+            self.dirty.notify_one();
         }
     }
 
     /// Proxy edits affect ticket validity only when proxy binding is enabled.
     pub(crate) fn invalidate_proxies(&self) {
+        let _changed = persistence::DirtyOnDrop(&self.dirty);
         let mut state = self.inner.lock();
         state.proxies.clear();
         if state.config.bind_ticket_to_proxy {
@@ -468,6 +482,7 @@ impl TurnStateRuntime {
                 }
             }
             state.proxies = proxies;
+            self.dirty.notify_one();
         }
     }
 
@@ -481,6 +496,7 @@ impl TurnStateRuntime {
         config: &AdminRuntimeConfig,
     ) -> Result<Injection, &'static str> {
         self.configure(config);
+        let _changed = persistence::DirtyOnDrop(&self.dirty);
         let now = chrono::Utc::now().timestamp_millis();
         let model = prepared.model.as_deref().unwrap_or_default();
         let mut diagnostic = json!({"enabled": key.codex_turn_state_enabled, "injected": false,
@@ -514,15 +530,16 @@ impl TurnStateRuntime {
             .get(&id)
             .is_some_and(|p| p.target.credential != credential);
         if credential_changed {
+            // Tickets belong to the stable account partition, not its rotating
+            // OAuth access token. Only invalidate in-flight publication rights.
             state.epoch = state.epoch.wrapping_add(1);
-            if let Some(removed) = state.partitions.remove(&id) {
-                if !state
-                    .partitions
-                    .values()
-                    .any(|p| p.target.credential == removed.target.credential)
-                {
-                    state.rejections.remove(&removed.target.credential);
-                }
+            state.next_generation = state.next_generation.wrapping_add(1);
+            let generation = state.next_generation;
+            if let Some(mut p) = state.partitions.get_mut(&id) {
+                p.target.credential.clone_from(&credential);
+                p.target.generation = generation;
+                p.probing = false;
+                p.next_probe_ms = 0;
             }
         }
         state.partitions.renew(&id, deadline);
@@ -534,6 +551,7 @@ impl TurnStateRuntime {
             state.partitions.insert(
                 id.clone(),
                 Partition {
+                    dirty: self.dirty.clone(),
                     target: Target {
                         id: id.clone(),
                         generation,
@@ -777,7 +795,8 @@ impl TurnStateRuntime {
         partitions.sort_by(|a, b| (&a.account_name, &a.model).cmp(&(&b.account_name, &b.model)));
         let mut keys: Vec<_> = state.keys.values().map(|k| k.clone()).collect();
         keys.sort_by(|a, b| a.key_name.cmp(&b.key_name));
-        json!({"config": policy, "proxy_groups": state.groups, "storage": "memory", "scheduler": "api_background_refresh",
+        let persistence = self.persistence.status();
+        json!({"config": policy, "proxy_groups": state.groups, "storage": if persistence["enabled"] == true {"local_disk"} else {"memory"}, "persistence": persistence, "scheduler": "api_background_refresh",
             "sessions": partitions, "keys": keys, "recent_events": state.events, "totals": state.totals,
             "gc": {"driver": "shared_timing_wheel", "tick_seconds": 1, "accounts_reclaimed": state.partitions.reclaimed(), "keys_reclaimed": state.keys.reclaimed()},
             "scheduler_last_scan_at_ms": state.last_inventory_ms, "available_proxy_ids": state.proxies.keys().collect::<Vec<_>>()})

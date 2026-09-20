@@ -291,11 +291,29 @@ impl RefreshTaskProvider for Collector {
             target.routing_override.as_deref().unwrap_or_default(),
         ]);
         if credential != target.credential {
+            let _changed = super::persistence::DirtyOnDrop(&self.runtime.dirty);
             let mut state = self.runtime.inner.lock();
             if state.partitions.get(&target.id).is_some_and(|p| {
                 p.target.generation == target.generation && p.target.credential == target.credential
             }) {
-                state.partitions.remove(&target.id);
+                let id = digest_parts(&[
+                    &route.account_name,
+                    auth.account_id.as_deref().unwrap_or_default(),
+                    &codex_upstream_base_url(),
+                    target.routing_override.as_deref().unwrap_or_default(),
+                ]);
+                if id != target.id {
+                    state.partitions.remove(&target.id);
+                } else {
+                    state.next_generation = state.next_generation.wrapping_add(1);
+                    let generation = state.next_generation;
+                    if let Some(mut p) = state.partitions.get_mut(&target.id) {
+                        p.target.credential = credential;
+                        p.target.generation = generation;
+                        p.probing = false;
+                        p.next_probe_ms = 0;
+                    }
+                }
             }
             return Ok(());
         }
@@ -483,6 +501,7 @@ struct RoundGuard {
 }
 impl Drop for RoundGuard {
     fn drop(&mut self) {
+        let _changed = super::persistence::DirtyOnDrop(&self.runtime.dirty);
         if let Some(mut p) = self
             .runtime
             .inner
@@ -578,6 +597,7 @@ impl Collector {
         outcome: ProbeOutcome,
         duration_ms: u64,
     ) -> (bool, ProbeEvent) {
+        let _changed = super::persistence::DirtyOnDrop(&self.runtime.dirty);
         let now = chrono::Utc::now().timestamp_millis();
         let mut state = self.runtime.inner.lock();
         let config = state.config.clone();

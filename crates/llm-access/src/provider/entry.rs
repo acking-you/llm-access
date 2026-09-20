@@ -29,6 +29,21 @@ pub async fn provider_entry_handler(
 }
 /// Authenticate a provider request before handing it to provider dispatch.
 pub async fn provider_entry(state: ProviderState, request: Request<Body>) -> Response {
+    if let Ok(context) = super::request_usage::CURRENT.try_with(std::sync::Arc::clone) {
+        return provider_entry_inner(state, request, context).await;
+    }
+    let context =
+        super::request_usage::RequestUsage::new(request.method().clone(), request.uri().clone());
+    let response = super::request_usage::CURRENT
+        .scope(context.clone(), provider_entry_inner(state, request, context.clone()))
+        .await;
+    super::request_usage::attach(response, context.id.clone()).await
+}
+async fn provider_entry_inner(
+    state: ProviderState,
+    request: Request<Body>,
+    context: std::sync::Arc<super::request_usage::RequestUsage>,
+) -> Response {
     let authenticated = match authenticate_request(
         state.control_store.as_ref(),
         request.headers(),
@@ -37,7 +52,13 @@ pub async fn provider_entry(state: ProviderState, request: Request<Body>) -> Res
     .await
     {
         Ok(authenticated) => authenticated,
-        Err(error) => return auth_error_response(error, request.uri().path()),
+        Err(error) => {
+            let response = auth_error_response(error, request.uri().path());
+            context
+                .record_unhandled(state.control_store.as_ref(), None, response.status())
+                .await;
+            return response;
+        },
     };
     let key = authenticated.key;
     let secret = authenticated.secret;
@@ -48,14 +69,27 @@ pub async fn provider_entry(state: ProviderState, request: Request<Body>) -> Res
         .insert(super::CodexCallerCredential(secret));
     if request.method() == axum::http::Method::POST && key.provider_type != "codex" {
         if let Err(rejection) = state.global_request_limiter.admit().await {
-            return rejection.into_response();
+            let response = rejection.into_response();
+            context
+                .record_unhandled(state.control_store.as_ref(), Some(&key), response.status())
+                .await;
+            return response;
         }
     }
     let _activity_guard = state.request_activity.start(&key.key_id);
-    state
-        .dispatcher
-        .dispatch(key, request, state.dispatch_deps())
-        .await
+    let mut deps = state.dispatch_deps();
+    deps.control_store = std::sync::Arc::new(super::request_usage::RequestUsageStore {
+        inner: deps.control_store,
+        context: context.clone(),
+        key_id: key.key_id.clone(),
+    });
+    let response = state.dispatcher.dispatch(key.clone(), request, deps).await;
+    if !response.status().is_success() {
+        context
+            .record_unhandled(state.control_store.as_ref(), Some(&key), response.status())
+            .await;
+    }
+    response
 }
 pub(super) async fn authenticate_request(
     store: &dyn llm_access_core::store::ControlStore,

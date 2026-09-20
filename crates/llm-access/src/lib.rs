@@ -319,7 +319,7 @@ pub fn router_with_simulator(
     runtime: runtime::LlmAccessRuntime,
 ) -> (Router, Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>) {
     let limiter = global_request_limiter::GlobalRequestLimiter::local(runtime.admin_config_store());
-    let (app, simulator, _, _) = router_with_global_limiter(runtime, limiter);
+    let (app, simulator, _, _, _) = router_with_global_limiter(runtime, limiter);
     (app, simulator)
 }
 
@@ -331,6 +331,7 @@ fn router_with_global_limiter(
     Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>,
     provider::CodexSessionPersistence,
     Arc<dyn refresh_scheduler::RefreshTaskProvider>,
+    Arc<provider::codex_turn_state::TurnStateRuntime>,
 ) {
     let oauth_router = runtime
         .oauth_repository
@@ -371,6 +372,7 @@ fn router_with_global_limiter(
     );
     let kiro_cache_simulator = provider_state.kiro_cache_simulator();
     let session_persistence = provider_state.session_persistence();
+    let turn_state_runtime = provider_state.turn_state();
     let turn_state_collector =
         provider::codex_turn_state::refresh_provider(&provider_state, runtime.admin_proxy_store());
     let state = HttpState {
@@ -859,11 +861,15 @@ fn router_with_global_limiter(
         .route("/api/kiro-gateway/{*path}", any(provider_entry_handler))
         .route("/api/codex-gateway/{*path}", any(provider_entry_handler))
         .route("/api/llm-access/{*path}", any(provider_entry_handler))
+        .layer(middleware::from_fn_with_state(
+            state.provider_state.clone(),
+            provider::request_usage::middleware,
+        ))
         .with_state(state)
         .merge(oauth_router)
         .layer(middleware::from_fn(request_context::request_context_middleware))
         .layer(cors_layer());
-    (app, kiro_cache_simulator, session_persistence, turn_state_collector)
+    (app, kiro_cache_simulator, session_persistence, turn_state_collector, turn_state_runtime)
 }
 
 /// Build the HTTP router, discarding the cache simulator handle. Retained for
@@ -878,7 +884,10 @@ fn cors_layer() -> CorsLayer {
         .or_else(|| std::env::var("ALLOWED_ORIGINS").ok())
         .and_then(|value| parse_allowed_origins(&value));
 
-    let layer = CorsLayer::new().allow_methods(Any).allow_headers(Any);
+    let layer = CorsLayer::new()
+        .allow_methods(Any)
+        .allow_headers(Any)
+        .expose_headers([axum::http::HeaderName::from_static("x-llm-usage-id")]);
     match allowed_origins {
         Some(origins) => layer.allow_origin(origins),
         None => layer.allow_origin(Any),
@@ -951,8 +960,19 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         admin_config_store.clone(),
     )
     .await?;
-    let (app, kiro_cache_simulator, session_persistence, turn_state_collector) =
+    let (app, kiro_cache_simulator, session_persistence, turn_state_collector, turn_state_runtime) =
         router_with_global_limiter(service_runtime.clone(), global_limiter);
+    let ticket_directory = std::env::var_os("LLM_ACCESS_CODEX_TURN_STATE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            config
+                .storage
+                .usage_journal_dir
+                .with_file_name("codex-turn-state")
+        });
+    let ticket_persistence = turn_state_runtime
+        .start_persistence(ticket_directory, &service_runtime)
+        .await?;
     if background_enabled {
         refresh_scheduler::spawn_refresh_scheduler(
             vec![
@@ -991,6 +1011,13 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         Ok(Ok(())) => {},
         Ok(Err(error)) => tracing::warn!(%error, "final Codex session snapshot failed"),
         Err(_) => tracing::warn!("final Codex session snapshot timed out"),
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(5), ticket_persistence.shutdown())
+        .await
+    {
+        Ok(Ok(())) => {},
+        Ok(Err(error)) => tracing::error!(%error, "final turn-state snapshot failed"),
+        Err(_) => tracing::error!("final turn-state snapshot timed out"),
     }
     shutdown_runtime.shutdown_usage_events().await;
     result
@@ -1268,7 +1295,7 @@ mod tests {
         for _ in 0..240 {
             limiter.admit().await.expect("fill admission budget");
         }
-        let (app, _, _, _) = super::router_with_global_limiter(runtime, limiter);
+        let (app, _, _, _, _) = super::router_with_global_limiter(runtime, limiter);
         for path in
             ["/v1/responses", "/v1/chat/completions", "/v1/messages", "/v1/images/generations"]
         {
@@ -1511,7 +1538,11 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("body");
-        assert_eq!(String::from_utf8(body.to_vec()).expect("utf8"), "missing bearer token");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("error json");
+        assert!(value["error"]["message"]
+            .as_str()
+            .expect("message")
+            .starts_with("missing bearer token (usage id: "));
     }
 
     #[tokio::test]
@@ -1532,7 +1563,15 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("body");
-        assert_eq!(String::from_utf8(body.to_vec()).expect("utf8"), "missing bearer token");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("error json");
+        assert!(value["error"]["message"]
+            .as_str()
+            .expect("message")
+            .starts_with("missing bearer token (usage id: "));
+        assert!(value["usage_id"]
+            .as_str()
+            .expect("usage id")
+            .starts_with("llm-usage-"));
     }
 
     #[tokio::test]

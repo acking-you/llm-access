@@ -99,6 +99,7 @@ impl ResponseFeedback {
         let Some(id) = &self.injection.partition else {
             return result;
         };
+        let _changed = super::persistence::DirtyOnDrop(&self.runtime.dirty);
         let mut state = self.runtime.inner.lock();
         let config = state.config.clone();
         if state.epoch != self.injection.epoch {
@@ -117,8 +118,10 @@ impl ResponseFeedback {
             .observe_time(&self.headers, self.headers_received_at_ms);
         p.slots.acquire(expected_blocks, &config, now);
         let value = self.headers.get(HEADER).and_then(|v| v.to_str().ok());
-        if let Some(used) = &self.injection.snapshot {
-            let rejected = p.slots.observe(used, value, expected_blocks, &config, now);
+        if self.injection.snapshot.is_some() {
+            let rejected = p
+                .slots
+                .response_rejected(value, expected_blocks, &config, now);
             p.shape_rejections += u64::from(rejected);
             result["response_state_rejected"] = json!(rejected);
         }

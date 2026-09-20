@@ -134,7 +134,7 @@ fn offer(runtime: &TurnStateRuntime, injection: &Injection, value: Ticket) {
 }
 
 #[test]
-fn account_pool_is_shared_across_keys_models_but_not_accounts_or_credentials() {
+fn account_pool_survives_token_rotation_but_never_crosses_accounts() {
     let runtime = TurnStateRuntime::default();
     let config = AdminRuntimeConfig::default();
     let route = super::super::tests::codex_route_for_account("a", "token-a");
@@ -188,7 +188,7 @@ fn account_pool_is_shared_across_keys_models_but_not_accounts_or_credentials() {
         )
         .expect("valid test fixture")
         .value()
-        .is_none());
+        .is_some());
 }
 
 #[test]
@@ -226,7 +226,7 @@ fn collection_and_key_injection_switches_are_independent() {
 }
 
 #[test]
-fn standby_promotes_and_stale_response_cannot_reject_new_active() {
+fn invalid_response_keeps_every_unexpired_ticket_and_active_selection() {
     let now = 1_800_000_000_000;
     let config = CodexTurnStateConfig::default();
     let mut slots = Slots::default();
@@ -245,7 +245,7 @@ fn standby_promotes_and_stale_response_cannot_reject_new_active() {
         .acquire(10, &config, now + 2_401_000)
         .expect("valid test fixture");
     assert_ne!(old.version, promoted.version);
-    assert!(slots.observe(&old, Some("invalid"), 10, &config, now + 2_402_000));
+    assert!(slots.response_rejected(Some("invalid"), 10, &config, now + 2_402_000));
     assert_eq!(
         slots
             .acquire(10, &config, now + 2_402_000)
@@ -253,8 +253,15 @@ fn standby_promotes_and_stale_response_cannot_reject_new_active() {
             .version,
         promoted.version
     );
-    assert!(slots.observe(&promoted, Some("invalid"), 10, &config, now + 2_402_000));
-    assert!(slots.acquire(10, &config, now + 2_402_000).is_none());
+    assert!(slots.response_rejected(Some("invalid"), 10, &config, now + 2_402_000));
+    assert_eq!(slots.len(), 2);
+    assert_eq!(
+        slots
+            .acquire(10, &config, now + 2_402_000)
+            .expect("healthy ticket")
+            .version,
+        promoted.version
+    );
 }
 
 #[test]
@@ -934,4 +941,55 @@ async fn old_business_response_cannot_populate_recreated_idle_pool() {
     let result: Value = serde_json::from_str(&result).expect("feedback JSON");
     assert_eq!(result["codex_turn_state_collection"]["outcome"], "account_changed");
     assert_eq!(runtime.status(&config)["sessions"][0]["ticket_count"], 0);
+}
+
+#[test]
+fn invalid_business_tickets_do_not_evict_any_of_five_healthy_tickets() {
+    let runtime = Arc::new(TurnStateRuntime::default());
+    let config = AdminRuntimeConfig::default();
+    let route = super::super::tests::codex_route_for_account("a", "token");
+    let prepared = request("gpt-5.5");
+    let selected = runtime
+        .select(&key("k"), &route, &auth("token"), &prepared, &HeaderMap::new(), &config)
+        .expect("enroll");
+    let now = chrono::Utc::now().timestamp_millis();
+    for salt in 0..5 {
+        offer(&runtime, &selected, ticket(now - 60_000 + i64::from(salt) * 1000, 10, salt));
+    }
+    let before = runtime.status(&config)["sessions"][0]["tickets"].clone();
+    for value in
+        ["invalid".to_owned(), ticket(now, 11, 90).value, ticket(now - 3_600_000, 10, 91).value]
+    {
+        let injection = runtime
+            .select(&key("k"), &route, &auth("token"), &prepared, &HeaderMap::new(), &config)
+            .expect("select");
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER, value.parse().expect("header"));
+        let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+        runtime.observe(&injection, &headers, 200, &mut meta);
+        observe_completion(&meta, r#"{"type":"response.completed"}"#);
+        let result = meta
+            .codex_turn_state_feedback
+            .as_ref()
+            .expect("feedback")
+            .routing_diagnostics(axum::http::StatusCode::OK, &meta);
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).expect("JSON")["codex_turn_state_collection"]
+                ["accepted"],
+            false
+        );
+        let after = runtime.status(&config);
+        assert_eq!(after["sessions"][0]["ticket_count"], 5);
+        for index in 0..5 {
+            assert_eq!(
+                after["sessions"][0]["tickets"][index]["fingerprint"],
+                before[index]["fingerprint"]
+            );
+        }
+    }
+    offer(&runtime, &selected, ticket(now, 10, 99));
+    let after = runtime.status(&config);
+    assert_eq!(after["sessions"][0]["ticket_count"], 5);
+    assert_eq!(after["sessions"][0]["tickets"][0]["fingerprint"], before[1]["fingerprint"]);
+    assert_eq!(after["sessions"][0]["tickets"][4]["fingerprint"], ticket(now, 10, 99).fingerprint);
 }

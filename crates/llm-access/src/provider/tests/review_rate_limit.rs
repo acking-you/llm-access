@@ -131,7 +131,13 @@ async fn assert_terminal_review_error(
         .expect("valid review rate-limit fixture");
     assert_eq!((review.status_code, source.status_code), (429, 429));
     assert!(!source.session_blocked);
-    assert_eq!(source.response_body.as_deref(), Some(String::from_utf8_lossy(&body).as_ref()));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(
+            source.response_body.as_deref().expect("recorded body")
+        )
+        .expect("json"),
+        super::without_usage_id(serde_json::from_slice(&body).expect("public body"))
+    );
     let diagnostics: serde_json::Value = serde_json::from_str(
         source
             .routing_diagnostics_json

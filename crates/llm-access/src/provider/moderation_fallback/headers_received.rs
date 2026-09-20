@@ -1,22 +1,22 @@
-//! Observe transport data before protocol adaptation or non-stream buffering.
+//! Observe HTTP response headers before body reads or non-stream buffering.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::Notify;
 
 #[derive(Default)]
-pub(super) struct FirstPacket {
+pub(super) struct HeadersReceived {
     received: AtomicBool,
     notify: Notify,
 }
 
-impl FirstPacket {
+impl HeadersReceived {
     pub(super) fn received(&self) -> bool {
         self.received.load(Ordering::Acquire)
     }
 
-    pub(super) fn observe(&self, bytes: &[u8]) {
-        if !bytes.is_empty() && !self.received.swap(true, Ordering::AcqRel) {
+    pub(super) fn observe(&self) {
+        if !self.received.swap(true, Ordering::AcqRel) {
             self.notify.notify_one();
         }
     }

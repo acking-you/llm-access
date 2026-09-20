@@ -3,7 +3,7 @@
 use axum::http;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use llm_access_core::store::{CodexTurnStateConfig, TurnStateRefreshMode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::Egress;
@@ -116,7 +116,7 @@ pub(super) struct Snapshot {
     pub source: TicketSource,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum TicketSource {
     Background,
@@ -284,26 +284,20 @@ impl Slots {
                     })))
     }
 
-    pub fn observe(
-        &mut self,
-        used: &Snapshot,
+    /// A bad candidate says nothing about an already admitted ticket.
+    pub fn response_rejected(
+        &self,
         value: Option<&str>,
         blocks: u32,
         config: &CodexTurnStateConfig,
         now_ms: i64,
     ) -> bool {
-        let Some(value) = value.filter(|value| !value.is_empty()) else {
-            return false;
-        };
-        let suspect = Ticket::parse(value)
-            .map_or(true, |t| !t.accepted(now_ms + self.clock_skew_ms, blocks, config));
-        if suspect {
-            self.retain(|s| {
-                s.version != used.version || s.ticket.fingerprint != used.ticket.fingerprint
-            });
-            self.acquire(blocks, config, now_ms);
-        }
-        suspect
+        value
+            .filter(|value| !value.is_empty())
+            .is_some_and(|value| {
+                Ticket::parse(value)
+                    .map_or(true, |t| !t.accepted(now_ms + self.clock_skew_ms, blocks, config))
+            })
     }
 
     pub fn status(
@@ -348,5 +342,90 @@ impl Slots {
             .iter()
             .filter_map(|s| self.status(Some(s), blocks, config, now_ms))
             .collect()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct DiskSlots {
+    tickets: Vec<DiskTicket>,
+    active_version: Option<u64>,
+    version: u64,
+    clock_skew_ms: i64,
+    clock_known: bool,
+}
+#[derive(Serialize, Deserialize)]
+struct DiskTicket {
+    value: String,
+    egress: super::persistence::DiskEgress,
+    version: u64,
+    source: TicketSource,
+}
+impl DiskSlots {
+    pub(super) fn len(&self) -> usize {
+        self.tickets.len()
+    }
+}
+impl Slots {
+    pub(super) fn disk_snapshot(&self) -> DiskSlots {
+        DiskSlots {
+            tickets: self
+                .tickets
+                .iter()
+                .map(|s| DiskTicket {
+                    value: s.ticket.value.clone(),
+                    egress: (&s.egress).into(),
+                    version: s.version,
+                    source: s.source,
+                })
+                .collect(),
+            active_version: self.active_version,
+            version: self.version,
+            clock_skew_ms: self.clock_skew_ms,
+            clock_known: self.clock_known,
+        }
+    }
+    pub(super) fn restore(
+        disk: DiskSlots,
+        blocks: u32,
+        config: &CodexTurnStateConfig,
+        now: i64,
+        proxies: &std::collections::HashMap<String, Egress>,
+    ) -> Self {
+        let mut slots = Self {
+            clock_skew_ms: disk
+                .clock_skew_ms
+                .clamp(-CLOCK_SKEW_CAP_MS, CLOCK_SKEW_CAP_MS),
+            clock_known: disk.clock_known,
+            ..Self::default()
+        };
+        for s in disk.tickets {
+            let Ok(ticket) = Ticket::parse(&s.value) else {
+                continue;
+            };
+            let egress: Egress = s.egress.into();
+            if config.bind_ticket_to_proxy
+                && egress
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| proxies.get(id) != Some(&egress))
+            {
+                continue;
+            }
+            let admission = slots.offer(ticket, egress, blocks, config, now, s.source);
+            if admission.accepted() {
+                if let Some(added) = slots
+                    .tickets
+                    .iter_mut()
+                    .find(|t| t.version == slots.version)
+                {
+                    added.version = s.version;
+                }
+                slots.version = slots.version.max(s.version);
+            }
+        }
+        slots.version = slots.version.max(disk.version);
+        slots.active_version = disk.active_version;
+        slots.acquire(blocks, config, now);
+        slots
     }
 }
