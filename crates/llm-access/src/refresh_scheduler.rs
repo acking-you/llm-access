@@ -153,6 +153,8 @@ struct ProviderTaskInventory {
 struct SchedulerState {
     // Absolute Unix milliseconds for the next eligible refresh per account.
     next_due_at_ms: HashMap<RefreshTaskKey, i64>,
+    // Explicit wakeups may bypass periodic delays, but never a failed-task retry floor.
+    retry_not_before_ms: HashMap<RefreshTaskKey, i64>,
     // Protects upstreams and storage from duplicate work while a task is
     // already queued or being refreshed by one worker.
     queued_or_running: HashSet<RefreshTaskKey>,
@@ -165,7 +167,12 @@ struct SchedulerState {
 
 impl SchedulerState {
     fn claim_if_due(&mut self, task: &RefreshTask, now_ms: i64) -> bool {
-        if self.queued_or_running.contains(&task.key) {
+        if self.queued_or_running.contains(&task.key)
+            || self
+                .retry_not_before_ms
+                .get(&task.key)
+                .is_some_and(|until| *until > now_ms)
+        {
             return false;
         }
         if self
@@ -178,6 +185,19 @@ impl SchedulerState {
         self.queued_or_running.insert(task.key.clone())
     }
 
+    fn claim_urgent(&mut self, task: &RefreshTask, now_ms: i64) -> bool {
+        if self.queued_or_running.contains(&task.key)
+            || self
+                .retry_not_before_ms
+                .get(&task.key)
+                .is_some_and(|until| *until > now_ms)
+        {
+            return false;
+        }
+        self.next_due_at_ms.remove(&task.key);
+        self.claim_if_due(task, now_ms)
+    }
+
     fn release(&mut self, key: &RefreshTaskKey) {
         self.queued_or_running.remove(key);
     }
@@ -185,6 +205,7 @@ impl SchedulerState {
     fn complete(&mut self, key: &RefreshTaskKey, next_due_at_ms: i64) {
         self.queued_or_running.remove(key);
         self.next_due_at_ms.insert(key.clone(), next_due_at_ms);
+        self.retry_not_before_ms.remove(key);
     }
 
     fn cached_inventory(&self, provider: &'static str, now_ms: i64) -> Option<Arc<[RefreshTask]>> {
@@ -206,6 +227,9 @@ impl SchedulerState {
             .collect::<HashSet<_>>();
         let queued_or_running = &self.queued_or_running;
         self.next_due_at_ms.retain(|key, _| {
+            key.provider != provider || task_keys.contains(key) || queued_or_running.contains(key)
+        });
+        self.retry_not_before_ms.retain(|key, _| {
             key.provider != provider || task_keys.contains(key) || queued_or_running.contains(key)
         });
         let next_task = self
@@ -324,11 +348,9 @@ async fn dispatch_due_tasks_once_at(
     for provider in providers {
         for task in provider.urgent_tasks() {
             let mut state = state.lock().await;
-            if state.queued_or_running.contains(&task.key) {
+            if !state.claim_urgent(&task, now) {
                 continue;
             }
-            state.next_due_at_ms.remove(&task.key);
-            state.claim_if_due(&task, now);
             let queued = QueuedRefreshTask {
                 provider: provider.clone(),
                 task,
@@ -462,7 +484,8 @@ async fn refresh_worker_loop(
             return;
         };
         let key = job.task.key.clone();
-        if let Err(err) = job.provider.refresh_task(&job.task).await {
+        let result = job.provider.refresh_task(&job.task).await;
+        if let Err(err) = &result {
             tracing::warn!(
                 worker_index,
                 provider = key.provider,
@@ -483,8 +506,18 @@ async fn refresh_worker_loop(
                 );
                 FALLBACK_REFRESH_DELAY
             });
-        let next_due = now_ms().saturating_add(duration_ms(delay));
-        state.lock().await.complete(&key, next_due);
+        let finished_at = now_ms();
+        let next_due = finished_at.saturating_add(duration_ms(delay));
+        {
+            let mut state = state.lock().await;
+            state.complete(&key, next_due);
+            if result.is_err() {
+                state.retry_not_before_ms.insert(
+                    key.clone(),
+                    finished_at.saturating_add(duration_ms(DEFAULT_DISPATCH_TICK)),
+                );
+            }
+        }
         // Also retries urgent work that arrived during this refresh or while
         // the bounded queue / a provider's concurrency budget was occupied.
         waker.notify_one();
@@ -680,6 +713,60 @@ mod tests {
         state.complete(&task.key, 1_500);
         assert!(!state.claim_if_due(&task, 1_499));
         assert!(state.claim_if_due(&task, 1_500));
+    }
+
+    #[tokio::test]
+    async fn urgent_refresh_errors_wait_for_retry_floor_without_blocking_other_accounts() {
+        struct FailedProvider;
+        #[async_trait]
+        impl RefreshTaskProvider for FailedProvider {
+            fn name(&self) -> &'static str {
+                "failed"
+            }
+            async fn list_tasks(&self) -> anyhow::Result<Vec<RefreshTask>> {
+                Ok(vec![])
+            }
+            async fn refresh_task(&self, _: &RefreshTask) -> anyhow::Result<()> {
+                anyhow::bail!("control storage temporarily unavailable")
+            }
+            async fn next_delay(&self, _: &RefreshTask) -> anyhow::Result<Duration> {
+                Ok(Duration::from_secs(3600))
+            }
+        }
+        let task = RefreshTask::new("failed", "account");
+        let state = Arc::new(Mutex::new(SchedulerState::default()));
+        let (sender, receiver) = mpsc::channel(1);
+        assert!(state.lock().await.claim_urgent(&task, now_ms()));
+        sender
+            .send(QueuedRefreshTask {
+                provider: Arc::new(FailedProvider),
+                task: task.clone(),
+            })
+            .await
+            .expect("queued");
+        drop(sender);
+        refresh_worker_loop(
+            0,
+            Arc::new(Mutex::new(receiver)),
+            state.clone(),
+            Arc::new(Notify::new()),
+        )
+        .await;
+        let mut state = state.lock().await;
+        let retry_at = state.retry_not_before_ms[&task.key];
+        assert!(!state.claim_urgent(&task, retry_at - 1));
+        assert!(!state.claim_if_due(&task, retry_at - 1));
+        assert!(state.claim_urgent(&RefreshTask::new("failed", "other"), retry_at - 1));
+        assert!(state.claim_urgent(&task, retry_at));
+        state.complete(&task.key, retry_at + 3_600_000);
+        assert!(!state.retry_not_before_ms.contains_key(&task.key));
+        assert!(state.claim_urgent(&task, retry_at));
+        state.release(&task.key);
+        state
+            .retry_not_before_ms
+            .insert(task.key.clone(), retry_at + 5000);
+        state.replace_inventory("failed", vec![], retry_at + 10_000);
+        assert!(!state.retry_not_before_ms.contains_key(&task.key));
     }
 
     #[tokio::test]
