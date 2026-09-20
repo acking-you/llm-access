@@ -25,6 +25,9 @@ async fn dropped_response_body_is_abandoned_not_failed() {
     let (monitor, mut completions) = MonitorHandle::with_completion_channel();
     let request_id = "client-cancelled";
     monitor.request_started(
+        monitor
+            .try_reserve_completion()
+            .expect("completion capacity"),
         request_id,
         Some("session-client-cancelled".to_string()),
         EndpointKind::Messages,
@@ -58,6 +61,9 @@ async fn response_body_read_error_remains_failed_after_wrapper_drop() {
     let (monitor, mut completions) = MonitorHandle::with_completion_channel();
     let request_id = "body-read-error";
     monitor.request_started(
+        monitor
+            .try_reserve_completion()
+            .expect("completion capacity"),
         request_id,
         Some("session-body-read-error".to_string()),
         EndpointKind::Messages,
@@ -511,4 +517,138 @@ fn responses_session_always_assigns_id_when_headers_and_cache_key_missing() {
         resolved.session_id, again.session_id,
         "later /v1/responses turns must reuse the same live slot"
     );
+}
+
+mod request_memory_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::{
+        provider::{PreparedJsonRequest, Provider, RequestContext},
+        registry::ProviderRegistry,
+    };
+
+    struct TrackedBytes(Vec<u8>, Arc<AtomicBool>);
+    impl AsRef<[u8]> for TrackedBytes {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    impl Drop for TrackedBytes {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::SeqCst);
+        }
+    }
+    struct ProbeProvider(Arc<AtomicBool>);
+    #[async_trait::async_trait]
+    impl Provider for ProbeProvider {
+        fn name(&self) -> &'static str {
+            "antigravity"
+        }
+        fn supported_models(&self) -> Vec<String> {
+            vec!["gemini-3-flash".into()]
+        }
+        async fn handle_messages(
+            &self,
+            _body: MessagesRequest,
+            _ctx: RequestContext,
+        ) -> axum::response::Response {
+            assert!(self.0.load(Ordering::SeqCst), "raw JSON still retained at provider entry");
+            tokio::task::yield_now().await;
+            assert!(
+                self.0.load(Ordering::SeqCst),
+                "raw JSON still retained while waiting upstream"
+            );
+            crate::anthropic::json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "probe done",
+            )
+        }
+        async fn handle_count_tokens(
+            &self,
+            body: MessagesRequest,
+            ctx: RequestContext,
+        ) -> axum::response::Response {
+            self.handle_messages(body, ctx).await
+        }
+    }
+    struct Registry(Arc<dyn Provider>);
+    impl ProviderRegistry for Registry {
+        fn provider(&self, _name: &str) -> Option<Arc<dyn Provider>> {
+            Some(self.0.clone())
+        }
+        fn all_supported_models(&self) -> Vec<(String, String)> {
+            vec![("gemini-3-flash".into(), "antigravity".into())]
+        }
+        fn provider_for_model(&self, _model: &str) -> Option<Arc<dyn Provider>> {
+            Some(self.0.clone())
+        }
+    }
+    #[tokio::test]
+    async fn unused_raw_json_is_released_before_provider_await() {
+        for responses in [true, false] {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let value = if responses {
+                json!({"model":"gemini-3-flash","input":"x".repeat(1024*1024)})
+            } else {
+                json!({"model":"gemini-3-flash","messages":[{"role":"user","content":"x".repeat(1024*1024)}]})
+            };
+            let bytes = Bytes::from_owner(TrackedBytes(
+                serde_json::to_vec(&value).unwrap(),
+                dropped.clone(),
+            ));
+            let mut request = axum::http::Request::builder()
+                .uri(if responses { "/v1/responses" } else { "/v1/messages" })
+                .body(Body::empty())
+                .unwrap();
+            request.extensions_mut().insert(PreparedJsonRequest {
+                bytes,
+                value,
+            });
+            let state = Arc::new(super::super::AppState {
+                registry: Arc::new(Registry(Arc::new(ProbeProvider(dropped.clone())))),
+                monitor: None,
+            });
+            let result = if responses {
+                super::super::responses::handler_responses(axum::extract::State(state), request)
+                    .await
+            } else {
+                super::super::handler_messages(axum::extract::State(state), request).await
+            };
+            assert_eq!(result.status(), StatusCode::BAD_REQUEST);
+            assert!(dropped.load(Ordering::SeqCst));
+        }
+    }
+    #[tokio::test]
+    async fn completion_backpressure_precedes_body_polling_and_reuses_outer_reservation() {
+        use super::super::telemetry::reserve_request_completion;
+        for path in ["/v1/messages", "/v1/responses"] {
+            let (monitor, _receiver) = MonitorHandle::with_completion_capacity(1);
+            let slot = monitor.reserve_completion().await.unwrap();
+            let polled = Arc::new(AtomicBool::new(false));
+            let observed = polled.clone();
+            let body = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+                observed.store(true, Ordering::SeqCst);
+                std::task::Poll::Ready(Some(Ok::<_, Infallible>(Bytes::from_static(b"{}"))))
+            }));
+            let mut request = axum::http::Request::builder().uri(path).body(body).unwrap();
+            {
+                let admission = reserve_request_completion(Some(&monitor), &mut request, "test");
+                tokio::pin!(admission);
+                assert!(futures_util::poll!(&mut admission).is_pending());
+                assert!(!polled.load(Ordering::SeqCst));
+            }
+            // The outer policy gate has already reserved this sole slot.
+            // Reserving twice here would deadlock every request at capacity.
+            request.extensions_mut().insert(slot);
+            let admission = reserve_request_completion(Some(&monitor), &mut request, "test");
+            tokio::pin!(admission);
+            let std::task::Poll::Ready(Ok(Some(slot))) = futures_util::poll!(&mut admission) else {
+                panic!("prepared requests must reuse their existing reservation");
+            };
+            drop(slot);
+            assert!(monitor.try_reserve_completion().is_ok());
+        }
+    }
 }

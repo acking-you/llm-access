@@ -174,7 +174,14 @@ mod tests {
     #[tokio::test]
     async fn provider_counts_reach_completion_without_double_counting_cache_or_thoughts() {
         let (monitor, mut completed) = MonitorHandle::with_completion_channel();
-        monitor.request_started("usage", None, EndpointKind::Messages);
+        monitor.request_started(
+            monitor
+                .try_reserve_completion()
+                .expect("completion capacity"),
+            "usage",
+            None,
+            EndpointKind::Messages,
+        );
         let mut tracker = UsageTracker::new(Some(monitor.clone()), "usage".into());
         let raw = json!({"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":70,"candidatesTokenCount":8,"thoughtsTokenCount":12,"totalTokenCount":120}});
         tracker.observe(&raw);

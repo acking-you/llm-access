@@ -25,6 +25,11 @@ pub(crate) trait JournalUsageWriter: Send {
     /// Append a batch of usage events.
     fn append_usage_events(&mut self, events: &[UsageEvent]) -> anyhow::Result<()>;
 
+    /// A failed strict append must allow retrying the same events safely.
+    fn append_usage_events_strict(&mut self, events: &[UsageEvent]) -> anyhow::Result<()> {
+        self.append_usage_events(events)
+    }
+
     /// Consume a batch when the caller already owns its diagnostic payloads.
     fn append_usage_events_owned(&mut self, events: Vec<UsageEvent>) -> anyhow::Result<()> {
         self.append_usage_events(&events)
@@ -63,6 +68,23 @@ impl JournalUsageEventSink {
             status,
             write_failures_total: AtomicU64::new(0),
         }
+    }
+
+    /// Append without hiding a write error. Managed usage consumers retain
+    /// their record and backpressure new requests until this succeeds.
+    pub(crate) fn append_usage_events_strict(&self, events: &[UsageEvent]) -> anyhow::Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let result = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("usage journal writer mutex poisoned"))
+            .and_then(|mut writer| writer.append_usage_events_strict(events));
+        if result.is_err() {
+            self.write_failures_total.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
 
     /// Return producer-side journal status.
@@ -204,6 +226,7 @@ impl DiskJournalUsageWriter {
     }
 
     fn seal_current_writer(&mut self) -> anyhow::Result<()> {
+        self.writer.recover_failed_append()?;
         let old_writer =
             std::mem::replace(&mut self.writer, JournalWriter::open(self.config.clone())?);
         self.status
@@ -217,6 +240,18 @@ impl DiskJournalUsageWriter {
 }
 
 impl JournalUsageWriter for DiskJournalUsageWriter {
+    fn append_usage_events_strict(&mut self, events: &[UsageEvent]) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        // Rotation can fail independently of append. Do it BEFORE this event
+        // so retrying never writes a successfully persisted payload twice.
+        if self.should_seal()? {
+            self.seal_current_writer()?;
+        }
+        self.writer.append_events_and_flush(events)
+    }
+
     fn append_usage_events(&mut self, events: &[UsageEvent]) -> anyhow::Result<()> {
         if !self.enabled {
             return Ok(());
@@ -362,6 +397,63 @@ mod tests {
 
         let status = sink.status_snapshot().expect("status");
         assert_eq!(status.write_failures_total, 1);
+    }
+
+    #[test]
+    fn strict_journal_append_reports_failure_to_the_retrying_consumer() {
+        let root = tempfile::tempdir().expect("journal fault-injection fixture");
+        let status = std::sync::Arc::new(super::JournalStatusReadState {
+            root_dir: root.path().to_path_buf(),
+            enabled: true,
+            active_sequence: std::sync::atomic::AtomicU64::new(0),
+        });
+        let sink = JournalUsageEventSink::from_writer(FailingJournalWriter, status);
+        let event = test_usage_event("retained-for-retry");
+        assert!(sink
+            .append_usage_events_strict(std::slice::from_ref(&event))
+            .is_err());
+        assert_eq!(
+            sink.status_snapshot()
+                .expect("journal fault-injection fixture")
+                .write_failures_total,
+            1
+        );
+    }
+
+    #[test]
+    fn strict_append_rotation_failure_does_not_duplicate_the_retried_payload() {
+        let root = tempfile::tempdir().expect("journal fault-injection fixture");
+        let sink = JournalUsageEventSink::open(root.path().to_path_buf(), &AdminRuntimeConfig {
+            usage_journal_max_file_bytes: 1,
+            ..AdminRuntimeConfig::default()
+        })
+        .expect("journal fault-injection fixture");
+        sink.append_usage_events_strict(&[test_usage_event("before")])
+            .expect("journal fault-injection fixture");
+        let sealed = root.path().join("sealed");
+        std::fs::remove_dir(&sealed).expect("journal fault-injection fixture");
+        std::fs::write(&sealed, b"block rotation").expect("journal fault-injection fixture");
+        assert!(sink
+            .append_usage_events_strict(&[test_usage_event("retry")])
+            .is_err());
+        std::fs::remove_file(&sealed).expect("journal fault-injection fixture");
+        std::fs::create_dir(&sealed).expect("journal fault-injection fixture");
+        sink.append_usage_events_strict(&[test_usage_event("retry")])
+            .expect("journal fault-injection fixture");
+        sink.maintain();
+        let mut ids: Vec<_> = std::fs::read_dir(sealed)
+            .expect("journal fault-injection fixture")
+            .map(|entry| entry.expect("journal fault-injection fixture").path())
+            .flat_map(|path| {
+                llm_usage_journal::JournalReader::open(&path)
+                    .expect("journal fault-injection fixture")
+                    .read_all_batches()
+                    .expect("journal fault-injection fixture")
+            })
+            .flat_map(|batch| batch.events.into_iter().map(|event| event.event_id))
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["before", "retry"]);
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ use std::{
 use anyhow::Context;
 use llm_access_core::{
     provider::{ProtocolFamily, ProviderType, RouteStrategy},
-    store::{UsageEventSink, UsageRollupBatch, UsageRollupBatchSink},
+    store::{UsageRollupBatch, UsageRollupBatchSink},
     usage::{UsageEvent, UsageStreamDetails},
 };
 use llm_access_managed_protocol::monitor::{CompletedRequest, EndpointKind, RequestStatus};
@@ -28,7 +28,7 @@ const ROLLUP_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// The channel is used instead of polling the recent-request ring so a busy
 /// process cannot silently lose records between snapshots.
 pub async fn pump_completed_requests(
-    mut completions: mpsc::UnboundedReceiver<CompletedRequest>,
+    mut completions: mpsc::Receiver<CompletedRequest>,
     journal: Arc<JournalUsageEventSink>,
     rollup_sink: Arc<dyn UsageRollupBatchSink>,
     dispatch: Arc<ManagedDispatchCache>,
@@ -49,6 +49,7 @@ pub async fn pump_completed_requests(
                     );
                     continue;
                 };
+                drop(request);
                 append_journal_until_durable(journal.as_ref(), &event).await;
                 dispatch.apply_key_billable_usage(&event.key_id, event.billable_tokens);
                 let batch = match rollup_batch_for_event(&event) {
@@ -61,12 +62,16 @@ pub async fn pump_completed_requests(
                         continue;
                     },
                 };
+                // Rollups contain only counters. Release full payloads before
+                // awaiting the remote store or its retry backlog.
+                let event_id = event.event_id.clone();
+                drop(event);
                 if let Err(error) = rollup_sink
                     .apply_usage_rollup_batches(std::slice::from_ref(&batch))
                     .await
                 {
                     tracing::error!(
-                        event_id = %event.event_id,
+                        event_id = %event_id,
                         batch_id = %batch.batch_id,
                         "failed to apply Cursor usage rollup; parking durable retry: {error:#}"
                     );
@@ -93,7 +98,7 @@ fn rollup_batch_for_event(event: &UsageEvent) -> anyhow::Result<UsageRollupBatch
 
 async fn append_journal_until_durable(journal: &JournalUsageEventSink, event: &UsageEvent) {
     loop {
-        match journal.append_usage_event(event).await {
+        match journal.append_usage_events_strict(std::slice::from_ref(event)) {
             Ok(()) => return,
             Err(error) => {
                 tracing::error!(

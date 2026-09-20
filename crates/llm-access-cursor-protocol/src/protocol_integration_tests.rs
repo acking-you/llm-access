@@ -110,7 +110,14 @@ async fn cursor_tool_handoff_preserves_usage_provenance_in_responses_sse_and_jso
 
     for counters in [None, Some((0, 0, 0, 0)), Some((100, 7, 80, 15)), Some((10, 2, 10, 0))] {
         let (monitor, mut completions) = MonitorHandle::with_completion_channel();
-        monitor.request_started("usage-tool", Some("session".into()), EndpointKind::Responses);
+        monitor.request_started(
+            monitor
+                .try_reserve_completion()
+                .expect("completion capacity"),
+            "usage-tool",
+            Some("session".into()),
+            EndpointKind::Responses,
+        );
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         let estimate = CursorUsageEstimate {
             input_tokens: 999_999,

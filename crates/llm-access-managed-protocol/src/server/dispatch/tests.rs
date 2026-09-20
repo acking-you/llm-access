@@ -252,7 +252,14 @@ fn context(
     provider: &str,
     monitor: MonitorHandle,
 ) -> RequestContext {
-    monitor.request_started("request", Some("same-session".into()), EndpointKind::Messages);
+    monitor.request_started(
+        monitor
+            .try_reserve_completion()
+            .expect("completion capacity"),
+        "request",
+        Some("same-session".into()),
+        EndpointKind::Messages,
+    );
     monitor.managed_context_resolved("request", &managed);
     monitor.provider_selected("request", provider, "grok-4.6", None);
     RequestContext {
@@ -299,7 +306,7 @@ async fn heartbeats_never_split_sse_strings_or_escapes_after_commit() {
                 },
             ));
             let (managed, _) = both();
-            let (monitor, _) = MonitorHandle::with_completion_channel();
+            let (monitor, _completions) = MonitorHandle::with_completion_channel();
             let state = Dispatch {
                 account_models: None,
                 active: Stub::provider(
@@ -601,7 +608,7 @@ fn chat_prelude_commits_text_tools_and_completed_messages() {
 async fn two_failed_transports_stop_and_return_last_http_error() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let (managed, leases) = both();
-    let (monitor, _) = MonitorHandle::with_completion_channel();
+    let (monitor, _completions) = MonitorHandle::with_completion_channel();
     let ctx = context(managed, "grok", monitor);
     let first = Stub::provider(
         "grok",
@@ -1129,7 +1136,7 @@ async fn trusted_fallback_exhausts_every_account_before_switching_transport() {
                 calls: calls.clone(),
                 replies: Mutex::new([success].into()),
             });
-            let (monitor, _) = MonitorHandle::with_completion_channel();
+            let (monitor, _completions) = MonitorHandle::with_completion_channel();
             let reply = dispatch(
                 first,
                 Some(second),
@@ -1170,7 +1177,7 @@ async fn antigravity_exhausts_all_accounts_even_after_visible_output() {
                 calls: calls.clone(),
                 replies: Mutex::new(replies),
             });
-            let (monitor, _) = MonitorHandle::with_completion_channel();
+            let (monitor, _completions) = MonitorHandle::with_completion_channel();
             let reply = dispatch(
                 provider,
                 None,
@@ -1205,7 +1212,7 @@ async fn ordinary_requests_also_exhaust_the_account_pool() {
                 .collect(),
         ),
     });
-    let (monitor, _) = MonitorHandle::with_completion_channel();
+    let (monitor, _completions) = MonitorHandle::with_completion_channel();
     let reply = dispatch(
         provider,
         None,
@@ -1235,7 +1242,7 @@ async fn independent_chain_exhausts_accounts_after_visible_text() {
             calls: calls.clone(),
             replies: Mutex::new((0..4).map(|_| prelude_rejection(responses, true)).collect()),
         });
-        let (monitor, _) = MonitorHandle::with_completion_channel();
+        let (monitor, _completions) = MonitorHandle::with_completion_channel();
         let reply = dispatch(
             provider,
             None,
@@ -1408,7 +1415,7 @@ async fn antigravity_http_errors_exhaust_pool_but_downstream_cancellation_stops(
                         .collect(),
                 ),
             });
-            let (monitor, _) = MonitorHandle::with_completion_channel();
+            let (monitor, _completions) = MonitorHandle::with_completion_channel();
             let reply = dispatch(
                 provider,
                 None,
@@ -1438,7 +1445,7 @@ async fn antigravity_http_errors_exhaust_pool_but_downstream_cancellation_stops(
             .into(),
         ),
     });
-    let (monitor, _) = MonitorHandle::with_completion_channel();
+    let (monitor, _completions) = MonitorHandle::with_completion_channel();
     let reply = dispatch(
         provider,
         None,

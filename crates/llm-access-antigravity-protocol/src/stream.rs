@@ -298,6 +298,9 @@ mod tests {
         let (monitor, mut completions) =
             llm_access_managed_protocol::monitor::MonitorHandle::with_completion_channel();
         monitor.request_started(
+            monitor
+                .try_reserve_completion()
+                .expect("completion capacity"),
             "stream-usage",
             None,
             llm_access_managed_protocol::monitor::EndpointKind::Responses,

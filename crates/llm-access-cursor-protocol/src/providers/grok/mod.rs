@@ -1011,7 +1011,14 @@ mod tests {
     #[tokio::test]
     async fn streaming_usage_updates_completed_monitor_request() {
         let (monitor, mut completions) = MonitorHandle::with_completion_channel();
-        monitor.request_started("req_1", Some("session_1".into()), EndpointKind::Messages);
+        monitor.request_started(
+            monitor
+                .try_reserve_completion()
+                .expect("completion capacity"),
+            "req_1",
+            Some("session_1".into()),
+            EndpointKind::Messages,
+        );
         monitor.provider_selected("req_1", "grok", "grok-4.5", None);
 
         let upstream = futures_util::stream::iter(vec![Ok(Bytes::from_static(

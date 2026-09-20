@@ -28,7 +28,7 @@ use super::{
     },
     telemetry::{
         FailedResponseLogContext, RequestMonitorGuard, finish_provider_response, provider_selected,
-        start_request_monitor,
+        reserve_request_completion, start_request_monitor,
     },
 };
 use crate::{anthropic::json_error, logging::create_logger, monitor::EndpointKind};
@@ -40,10 +40,15 @@ pub(super) async fn handler_responses(
     dispatch_responses(state, req).await
 }
 
-async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Response {
+async fn dispatch_responses(state: Arc<AppState>, mut req: Request<Body>) -> Response {
     let started_at = Instant::now();
     let log = create_logger("server");
     let req_id = Uuid::new_v4().to_string();
+    let completion =
+        match reserve_request_completion(state.monitor.as_ref(), &mut req, &req_id).await {
+            Ok(completion) => completion,
+            Err(response) => return *response,
+        };
     let headers = req.headers().clone();
     let managed_context = req
         .extensions()
@@ -53,6 +58,7 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         Ok(prepared) => prepared,
         Err(response) => return *response,
     };
+    drop(prepared_json.bytes);
     let value = prepared_json.value;
     if !value.is_object() {
         return json_error(
@@ -117,6 +123,7 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
     ));
     start_request_monitor(
         state.monitor.as_ref(),
+        completion.clone(),
         &req_id,
         session_id.clone(),
         EndpointKind::Responses,

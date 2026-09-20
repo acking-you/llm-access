@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, File},
-    io::Write,
+    io::{Seek, SeekFrom, Write},
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -29,6 +29,7 @@ pub struct JournalWriter {
     config: JournalConfig,
     active_path: PathBuf,
     file: File,
+    rollback_offset: Option<u64>,
     file_sequence: u64,
     created_at_ms: i64,
     block_sequence: u64,
@@ -114,6 +115,7 @@ impl JournalWriter {
             config,
             active_path,
             file,
+            rollback_offset: None,
             file_sequence,
             created_at_ms,
             block_sequence: 0,
@@ -133,6 +135,56 @@ impl JournalWriter {
         self.append_journal_events(events.iter().map(JournalUsageEventV1::from_usage_event))
     }
 
+    /// Append and flush a complete batch, rolling back partial writes on error
+    /// so the caller can retry without duplicating payloads or corrupting the
+    /// next block. This API requires an empty in-memory buffer at entry.
+    pub fn append_events_and_flush(&mut self, events: &[UsageEvent]) -> Result<()> {
+        self.recover_failed_append()?;
+        anyhow::ensure!(self.pending_events.is_empty(), "strict append requires a flushed writer");
+        let offset = self.file.stream_position()?;
+        let checkpoint = (
+            self.block_sequence,
+            self.event_count,
+            self.min_created_at_ms,
+            self.max_created_at_ms,
+            self.uncompressed_bytes,
+            self.compressed_bytes,
+        );
+        if let Err(error) = self.append_events(events).and_then(|_| self.flush()) {
+            (
+                self.block_sequence,
+                self.event_count,
+                self.min_created_at_ms,
+                self.max_created_at_ms,
+                self.uncompressed_bytes,
+                self.compressed_bytes,
+            ) = checkpoint;
+            self.pending_events.clear();
+            self.pending_uncompressed_bytes = 0;
+            self.rollback_offset = Some(offset);
+            // If truncation itself fails, retain the checkpoint. No later
+            // append/flush/seal may write until that rollback succeeds.
+            self.recover_failed_append()
+                .with_context(|| format!("rollback after {error:#}"))?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Finish a failed strict-append rollback before rotating this writer.
+    pub fn recover_failed_append(&mut self) -> Result<()> {
+        if let Some(offset) = self.rollback_offset {
+            self.file
+                .set_len(offset)
+                .context("truncate failed journal append")?;
+            self.file
+                .seek(SeekFrom::Start(offset))
+                .context("seek after journal rollback")?;
+            self.rollback_offset = None;
+        }
+        Ok(())
+    }
+
     /// Append owned events without duplicating their request/response details.
     pub fn append_events_owned(&mut self, events: Vec<UsageEvent>) -> Result<()> {
         self.append_journal_events(
@@ -146,6 +198,7 @@ impl JournalWriter {
         &mut self,
         events: impl IntoIterator<Item = JournalUsageEventV1>,
     ) -> Result<()> {
+        self.recover_failed_append()?;
         for event in events {
             if self.pending_events.len() >= self.config.block_max_events.max(1) {
                 self.flush_pending_block()?;
@@ -239,6 +292,7 @@ impl JournalWriter {
     }
 
     fn flush_pending_block(&mut self) -> Result<()> {
+        self.recover_failed_append()?;
         if self.pending_events.is_empty() {
             return Ok(());
         }
@@ -374,6 +428,63 @@ mod tests {
     use crate::{
         reader::JournalReader, retention, JournalConfig, RollupJournalReader, RollupJournalWriter,
     };
+
+    #[test]
+    fn strict_append_rolls_back_partial_bytes_before_retrying_exactly_once() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = tempfile::tempdir().expect("journal fault-injection fixture");
+        let mut writer = JournalWriter::open(JournalConfig::new(dir.path().to_path_buf()))
+            .expect("journal fault-injection fixture");
+        writer
+            .append_events_and_flush(&[test_usage_event("before")])
+            .expect("journal fault-injection fixture");
+        let offset = writer
+            .file
+            .stream_position()
+            .expect("journal fault-injection fixture");
+        // Force a real write and rollback failure with a read-only handle.
+        let mut readonly =
+            std::fs::File::open(writer.active_path()).expect("journal fault-injection fixture");
+        readonly
+            .seek(SeekFrom::Start(offset))
+            .expect("journal fault-injection fixture");
+        let mut good_file = std::mem::replace(&mut writer.file, readonly);
+        assert!(writer
+            .append_events_and_flush(&[test_usage_event("retry")])
+            .is_err());
+        assert_eq!(writer.rollback_offset, Some(offset));
+        assert!(writer
+            .append_events_and_flush(&[test_usage_event("retry")])
+            .is_err());
+        // A disk-full write can leave a partial block. It must be removed
+        // before retry, including when the initial truncation also failed.
+        good_file
+            .write_all(b"BLK1partial-block")
+            .expect("journal fault-injection fixture");
+        writer.file = good_file;
+        writer
+            .append_events_and_flush(&[test_usage_event("retry")])
+            .expect("journal fault-injection fixture");
+        let sealed = writer
+            .seal_current_file()
+            .expect("journal fault-injection fixture");
+        let reader = JournalReader::open(&sealed).expect("journal fault-injection fixture");
+        assert_eq!(
+            reader
+                .scan_summary()
+                .expect("journal fault-injection fixture")
+                .footer
+                .event_count,
+            2
+        );
+        let ids: Vec<_> = reader
+            .read_all_batches()
+            .expect("journal fault-injection fixture")
+            .into_iter()
+            .flat_map(|batch| batch.events.into_iter().map(|event| event.event_id))
+            .collect();
+        assert_eq!(ids, ["before", "retry"]);
+    }
 
     #[test]
     fn writer_seals_file_with_valid_footer_and_reader_streams_batches_and_summary() {

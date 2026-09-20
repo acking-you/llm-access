@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::{
     anthropic::error::UpstreamErrorDetails,
     logging::Logger,
-    monitor::{EndpointKind, MonitorHandle},
+    monitor::{CompletionReservation, EndpointKind, MonitorHandle},
 };
 
 pub fn monitor_response_body(response: Response, guard: RequestMonitorGuard) -> Response {
@@ -314,15 +314,48 @@ pub(super) fn monitor_failed(
     }
 }
 
+/// The managed policy gate reserves before parsing. Standalone protocol
+/// callers reserve here, also before their body is buffered.
+pub(super) async fn reserve_request_completion(
+    monitor: Option<&MonitorHandle>,
+    request: &mut axum::http::Request<Body>,
+    req_id: &str,
+) -> Result<Option<CompletionReservation>, Box<Response>> {
+    let Some(monitor) = monitor else {
+        return Ok(None);
+    };
+    if let Some(reservation) = request.extensions_mut().remove::<CompletionReservation>() {
+        return Ok(Some(reservation));
+    }
+    monitor.reserve_completion().await.map(Some).map_err(|_| {
+        let usage_id = request
+            .extensions()
+            .get::<crate::provider::ManagedRequestContext>()
+            .and_then(|context| context.request_metadata.usage_event_id.as_deref())
+            .unwrap_or(req_id);
+        Box::new(crate::anthropic::json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "api_error",
+            format!("usage recorder unavailable (usage id: {usage_id})"),
+        ))
+    })
+}
+
 pub(super) fn start_request_monitor(
     monitor: Option<&MonitorHandle>,
+    completion: Option<CompletionReservation>,
     req_id: &str,
     session_id: Option<String>,
     endpoint: EndpointKind,
     managed_context: Option<&crate::provider::ManagedRequestContext>,
 ) {
     if let Some(monitor) = monitor {
-        monitor.request_started(req_id, session_id, endpoint);
+        monitor.request_started(
+            completion.expect("reserve before monitoring"),
+            req_id,
+            session_id,
+            endpoint,
+        );
         if let Some(context) = managed_context {
             monitor.managed_context_resolved(req_id, context);
         }

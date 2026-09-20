@@ -162,6 +162,9 @@ async fn run(stub: Arc<Stub>, original: Value) -> (String, CompletedRequest) {
     let adapter = ResponsesCompatibility::prepare(&mut body, OpaqueContextPolicy::Reject).unwrap();
     let (monitor, mut completions) = MonitorHandle::with_completion_channel();
     monitor.request_started(
+        monitor
+            .try_reserve_completion()
+            .expect("completion capacity"),
         "original-request",
         Some("original-session".into()),
         EndpointKind::Responses,
@@ -308,10 +311,24 @@ async fn malformed_tool_is_regenerated_once_with_history_ids_and_usage_preserved
 #[test]
 fn cancelling_a_correction_retains_partial_usage_in_the_parent() {
     let (parent, mut finished) = MonitorHandle::with_completion_channel();
-    parent.request_started("parent", None, EndpointKind::Responses);
+    parent.request_started(
+        parent
+            .try_reserve_completion()
+            .expect("completion capacity"),
+        "parent",
+        None,
+        EndpointKind::Responses,
+    );
     parent.usage_updated("parent", Some(10), Some(2));
     let (monitor, completions) = MonitorHandle::with_completion_channel();
-    monitor.request_started("correction", None, EndpointKind::Responses);
+    monitor.request_started(
+        monitor
+            .try_reserve_completion()
+            .expect("completion capacity"),
+        "correction",
+        None,
+        EndpointKind::Responses,
+    );
     monitor.usage_updated("correction", Some(20), None);
     drop(RecoveryAttempt {
         monitor,

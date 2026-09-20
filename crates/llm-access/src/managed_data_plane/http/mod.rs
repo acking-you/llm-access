@@ -458,13 +458,32 @@ async fn prepare_request(
     if !matches!(path.as_str(), "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses") {
         return Ok((request, context));
     }
+    // This also applies to trusted fallback hops: accounting/RPM exemptions
+    // must not bypass the process's pending-usage memory bound.
+    let admission_started_at = Instant::now();
+    let completion = state.monitor.reserve_completion().await.map_err(|_| {
+        let usage_id = context
+            .request_metadata
+            .usage_event_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        ManagedGatewayError::unavailable(format!(
+            "usage recorder unavailable (usage id: {usage_id})"
+        ))
+    })?;
+    let mut context = context;
+    context
+        .request_metadata
+        .phase_ms
+        .insert("usage_admission_wait".to_string(), elapsed_ms(admission_started_at));
+    let mut request = request;
+    request.extensions_mut().insert(completion);
     let headers = request.headers().clone();
     let (parts, body) = request.into_parts();
     let body_read_started_at = Instant::now();
     let bytes = to_bytes(body, REQUEST_BODY_LIMIT)
         .await
         .map_err(|_| ManagedGatewayError::invalid_request("request body exceeds 64 MiB"))?;
-    let mut context = context;
     let body_read_ms = elapsed_ms(body_read_started_at);
     context.request_metadata.timing.request_body_read_ms = Some(body_read_ms);
     context
