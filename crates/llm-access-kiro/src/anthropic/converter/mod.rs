@@ -1029,7 +1029,7 @@ mod tests {
     }
 
     #[test]
-    fn convert_request_still_rejects_current_empty_user_message() {
+    fn convert_request_drops_current_empty_user_message() {
         let req = base_request(vec![
             AnthropicMessage {
                 role: "user".to_string(),
@@ -1045,8 +1045,74 @@ mod tests {
             },
         ]);
 
-        let err = convert_request(&req).expect_err("current empty user should reject");
-        assert_eq!(err.to_string(), "message 2 content must not be empty");
+        let normalized = normalize_request(&req).expect("drop empty final turn");
+        assert_eq!(normalized.message_index_map, vec![0]);
+        assert!(normalized
+            .normalization_events
+            .iter()
+            .any(|event| event.message_index == 2 && event.action == "drop_message"));
+        let result = convert_request(&req).expect("use the retained valid user content");
+        assert_eq!(
+            result
+                .conversation_state
+                .current_message
+                .user_input_message
+                .content,
+            "解释一下 Kiro API"
+        );
+    }
+
+
+    #[test]
+    fn empty_upload_placeholders_are_dropped_and_image_only_turn_survives() {
+        for empty in [
+            serde_json::json!(""),
+            serde_json::json!(" \n"),
+            serde_json::json!([]),
+            serde_json::Value::Null,
+            serde_json::json!([{"type":"text","text":" "}]),
+        ] {
+            let image = serde_json::json!([{"type":"image","source":{"type":"base64","media_type":"image/png","data":SAMPLE_PNG_BASE64}}]);
+            let req = base_request(vec![
+                AnthropicMessage {
+                    role: "user".into(),
+                    content: empty.clone(),
+                },
+                AnthropicMessage {
+                    role: "user".into(),
+                    content: image.clone(),
+                },
+                AnthropicMessage {
+                    role: "user".into(),
+                    content: empty,
+                },
+            ]);
+            let normalized = normalize_request(&req).expect("normalize upload placeholders");
+            assert_eq!(normalized.message_index_map, vec![1]);
+            assert_eq!(normalized.request.messages[0].content, image);
+            assert_eq!(
+                normalized
+                    .normalization_events
+                    .iter()
+                    .filter(|event| event.action == "drop_message")
+                    .map(|event| event.message_index)
+                    .collect::<Vec<_>>(),
+                vec![0, 2]
+            );
+            for validate in [true, false] {
+                let result = convert_request_with_validation(&req, validate)
+                    .expect("convert retained image");
+                assert_eq!(
+                    result
+                        .conversation_state
+                        .current_message
+                        .user_input_message
+                        .images
+                        .len(),
+                    1
+                );
+            }
+        }
     }
 
     #[test]
@@ -1767,10 +1833,8 @@ mod tests {
 
         let err = convert_request(&req).expect_err("empty normalized current turn should reject");
         match err {
-            ConversionError::InvalidRequest(message) => {
-                assert!(!message.is_empty());
-            },
-            other => panic!("expected invalid_request_error-equivalent failure, got {other:?}"),
+            ConversionError::EmptyMessages => {},
+            other => panic!("expected no usable messages after cleanup, got {other:?}"),
         }
     }
 
@@ -3076,7 +3140,7 @@ mod tests {
     }
 
     #[test]
-    fn convert_request_validation_toggle_can_bypass_empty_text_rejection() {
+    fn empty_only_requests_do_not_fabricate_a_turn_when_validation_is_disabled() {
         let req = base_request(vec![AnthropicMessage {
             role: "user".to_string(),
             content: serde_json::json!([
@@ -3088,7 +3152,10 @@ mod tests {
         }]);
 
         assert!(convert_request(&req).is_err());
-        assert!(convert_request_with_validation(&req, false).is_ok());
+        assert!(matches!(
+            convert_request_with_validation(&req, false),
+            Err(ConversionError::EmptyMessages)
+        ));
     }
 
     #[test]

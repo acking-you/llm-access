@@ -838,6 +838,21 @@ pub async fn dispatch_kiro_proxy(
                 return response;
             },
         };
+    if !normalized.normalization_events.is_empty() {
+        merge_routing_diagnostics_json(&mut usage_meta, &serde_json::json!({
+            "kiro_request_normalization": {
+                "input_message_count": payload.messages.len(),
+                "retained_message_count": normalized.request.messages.len(),
+                "event_count": normalized.normalization_events.len(),
+                "events": normalized.normalization_events.iter().take(128).map(|event| serde_json::json!({
+                    "message_index": event.message_index, "role": event.role,
+                    "content_block_index": event.content_block_index, "block_type": event.block_type,
+                    "action": event.action, "reason": event.reason,
+                })).collect::<Vec<_>>(),
+                "events_truncated": normalized.normalization_events.len() > 128,
+            }
+        }).to_string());
+    }
     payload.clone_from(&normalized.request);
     let mut token_system = payload.system.clone().unwrap_or_default();
     if let Some(prompt) = request_profile

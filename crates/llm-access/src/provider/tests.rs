@@ -16974,7 +16974,7 @@ async fn kiro_dispatch_keeps_only_the_last_ten_images_before_upstream() {
 }
 
 #[tokio::test]
-async fn kiro_dispatch_sends_opus_images_directly_without_vision_bridge() {
+async fn kiro_dispatch_preserves_opus_images_and_drops_empty_upload_messages() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -16995,7 +16995,7 @@ async fn kiro_dispatch_sends_opus_images_directly_without_vision_bridge() {
                 serde_json::json!({
                     "model": "claude-opus-4-7",
                     "max_tokens": 128,
-                    "messages": [{
+                    "messages": [{"role":"user","content":""}, {
                         "role": "user",
                         "content": [
                             {"type": "text", "text": "What is in this image?"},
@@ -17008,7 +17008,9 @@ async fn kiro_dispatch_sends_opus_images_directly_without_vision_bridge() {
                                 }
                             }
                         ]
-                    }],
+                    }, {"role":"user","content":null}, {"role":"user","content":[]},
+                    {"role":"user","content":[{"type":"text","text":" "}]},
+                    {"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://example.test/disabled-remote-image.png"}}]}],
                     "stream": false
                 })
                 .to_string(),
@@ -17034,6 +17036,28 @@ async fn kiro_dispatch_sends_opus_images_directly_without_vision_bridge() {
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 200);
+    let diagnostics: serde_json::Value = serde_json::from_str(
+        events[0]
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("routing diagnostics"),
+    )
+    .expect("valid diagnostics");
+    let normalization = &diagnostics["kiro_request_normalization"];
+    assert_eq!(normalization["input_message_count"], 6);
+    assert_eq!(normalization["retained_message_count"], 1);
+    let removed: Vec<_> = normalization["events"]
+        .as_array()
+        .expect("normalization events")
+        .iter()
+        .filter(|event| event["action"] == "drop_message")
+        .map(|event| {
+            event["message_index"]
+                .as_u64()
+                .expect("original message index")
+        })
+        .collect();
+    assert_eq!(removed, vec![0, 2, 3, 4, 5]);
 }
 
 #[tokio::test]

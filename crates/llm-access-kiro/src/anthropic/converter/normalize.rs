@@ -41,14 +41,11 @@ pub fn push_normalization_event(
 fn normalize_message(
     message: &crate::anthropic::types::Message,
     message_index: usize,
-    drop_empty_user_noop: bool,
     events: &mut Vec<NormalizationEvent>,
 ) -> Result<Option<crate::anthropic::types::Message>, ConversionError> {
     match &message.content {
         serde_json::Value::String(text) => {
-            if text.trim().is_empty()
-                && (message.role == "assistant" || (message.role == "user" && drop_empty_user_noop))
-            {
+            if text.trim().is_empty() && matches!(message.role.as_str(), "user" | "assistant") {
                 push_normalization_event(
                     events,
                     message_index,
@@ -177,18 +174,7 @@ fn normalize_message(
                 retained_items.push(item.clone());
             }
 
-            if !normalized_any {
-                return Ok(Some(message.clone()));
-            }
-
-            // Keep current-turn user whitespace intact so the explicit
-            // request-validation toggle still controls whether those payloads
-            // are accepted. History-side no-op user turns are removed because
-            // they cannot add context and Kiro rejects empty history entries.
-            if retained_items.is_empty()
-                && message.role != "assistant"
-                && !(message.role == "user" && drop_empty_user_noop)
-            {
+            if !normalized_any && !items.is_empty() {
                 return Ok(Some(message.clone()));
             }
 
@@ -208,6 +194,18 @@ fn normalize_message(
                 normalized.content = serde_json::Value::Array(retained_items);
                 Ok(Some(normalized))
             }
+        },
+        serde_json::Value::Null if matches!(message.role.as_str(), "user" | "assistant") => {
+            push_normalization_event(
+                events,
+                message_index,
+                &message.role,
+                None,
+                None,
+                "drop_message",
+                "null_message_content",
+            );
+            Ok(None)
         },
         _ => Ok(Some(message.clone())),
     }
@@ -441,12 +439,7 @@ pub fn normalize_request(req: &MessagesRequest) -> Result<NormalizedRequest, Con
         }
 
         let drop_empty_user_noop = message.role == "user" && message_index < current_user_start;
-        match normalize_message(
-            message.as_ref(),
-            original_message_index,
-            drop_empty_user_noop,
-            &mut events,
-        )? {
+        match normalize_message(message.as_ref(), original_message_index, &mut events)? {
             Some(normalized) => {
                 message_index_map.push(original_message_index);
                 normalized_messages.push(normalized);
