@@ -333,13 +333,13 @@ fn invalid_typed_replay_ids_are_omitted_without_losing_plaintext_or_tool_pairing
 }
 
 #[test]
-fn fallback_reasoning_replay_cannot_send_content_or_cursor_sentinel_to_codex() {
+fn fallback_reasoning_replay_drops_corrupted_state_and_preserves_plaintext_and_tools() {
     let native = json!({"type":"reasoning","id":"rs_native","summary":[{"type":"summary_text","text":"native summary"}],"encrypted_content":"native-opaque-payload"});
     let mut native_with_output = native.clone();
     native_with_output["content"] = json!([{"type":"reasoning_text","text":"output-only text"}]);
-    let call = json!({"type":"function_call","id":"fc_kept","call_id":"call_kept","name":"lookup","arguments":"{}"});
-    let output = json!({"type":"function_call_output","id":"fco_kept","call_id":"call_kept","output":"result"});
-    let message = json!({"type":"message","role":"assistant","id":"msg_kept","content":[{"type":"output_text","text":"visible answer"}]});
+    let call = json!({"type":"function_call","id":"fc_kept-fallback-1","call_id":"call_kept-fallback-1","name":"lookup","arguments":"{}"});
+    let output = json!({"type":"function_call_output","id":"fco_kept-fallback-1","call_id":"call_kept-fallback-1","output":"result"});
+    let message = json!({"type":"message","role":"assistant","id":"msg_kept-fallback-1","content":[{"type":"output_text","text":"visible answer"}]});
     let mut input: Vec<_> = (0..257)
         .map(|_| json!({"role":"user","content":"history"}))
         .collect();
@@ -347,6 +347,10 @@ fn fallback_reasoning_replay_cannot_send_content_or_cursor_sentinel_to_codex() {
         json!({"id":"rs_resp_fallback_0","type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"fallback reasoning"}],"encrypted_content":"cursor-proxy"}),
         json!({"id":"rs_resp_979cf205468843c2842c81e8e986586a_1","type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"foreign reasoning"}],"encrypted_content":"provider-native-signature"}),
         json!({"id":"rs_resp_979cf205468843c2842c81e8e986586a_2","type":"reasoning","summary":[],"encrypted_content":"opaque-only-foreign-signature"}),
+        json!({"id":"rs_0d1b4c32bc813fdf016aaf962bd25887d1b114425913b72988-fallback-1","type":"reasoning","summary":[{"type":"summary_text","text":"discard this corrupted item"}],"encrypted_content":"ciphertext-bound-to-original-id"}),
+        json!({"id":"rs_short-fallback-1-fallback-2","type":"reasoning","summary":[],"encrypted_content":"nested-relay-ciphertext"}),
+        json!({"id":"cmp_old-fallback-3","type":"compaction","encrypted_content":"original-checkpoint"}),
+        json!({"id":"cmp_old-fallback-4","type":"context_compaction","encrypted_content":"original-context-checkpoint"}),
         native_with_output, call.clone(), output.clone(), message.clone(),
         json!({"role":"user","content":"continue"}),
     ]);
@@ -400,6 +404,23 @@ fn fallback_reasoning_replay_cannot_send_content_or_cursor_sentinel_to_codex() {
             assert_eq!(history, expected);
         }
     }
+}
+
+#[test]
+fn encrypted_replay_filter_requires_a_numeric_relay_suffix_and_preserves_unsigned_items() {
+    let reported_id = "rs_0d1b4c32bc813fdf016aaf962bd25887d1b114425913b72988-fallback-1";
+    assert_eq!(reported_id.len(), 64, "length validation alone cannot catch the corrupted ID");
+    let kept = json!([
+        {"type":"reasoning","id":"rs_original","summary":[],"encrypted_content":"native"},
+        {"type":"reasoning","id":"rs_original-fallback-note","summary":[],"encrypted_content":"native"},
+        {"type":"reasoning","id":"rs_original-fallback-1","summary":[{"type":"summary_text","text":"plaintext"}]},
+        {"type":"compaction","id":"cmp_original","encrypted_content":"native-checkpoint"}
+    ]);
+    let mut body = json!({"input":kept});
+    assert!(!super::native_responses::normalize_input_replay_items(
+        body.as_object_mut().expect("root")
+    ));
+    assert_eq!(body["input"], kept);
 }
 
 #[test]

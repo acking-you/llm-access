@@ -996,6 +996,29 @@ pub(super) fn normalize_input_replay_items(root: &mut Map<String, Value>) -> boo
         let Some(item_obj) = item.as_object_mut() else {
             return true;
         };
+        // Older stream continuations appended -fallback-N to every item ID,
+        // including IDs authenticated by an opaque reasoning/checkpoint payload.
+        // The new ID can still fit the schema's 64-character limit, but cannot
+        // verify against the original ciphertext. Discard the corrupted item;
+        // stripping the suffix would guess at a cryptographically bound identity.
+        if matches!(
+            item_obj.get("type").and_then(Value::as_str),
+            Some("reasoning" | "compaction" | "context_compaction")
+        ) && item_obj
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|content| !content.trim().is_empty())
+            && item_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| id.rsplit_once("-fallback-"))
+                .is_some_and(|(_, attempt)| {
+                    !attempt.is_empty() && attempt.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        {
+            changed = true;
+            return false;
+        }
         if matches!(
             item_obj.get("type").and_then(Value::as_str),
             Some(

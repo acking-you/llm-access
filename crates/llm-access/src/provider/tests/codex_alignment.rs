@@ -749,3 +749,80 @@ async fn rpm_exempt_key_bypasses_full_window_without_counting_and_preserves_pack
         .collect();
     assert_eq!(exempt, vec![json!(false), json!(true), json!(true), json!(true)]);
 }
+
+#[test]
+fn fallback_response_reasoning_round_trips_through_codex_replay_without_changing_bound_id() {
+    use llm_access_managed_protocol::server::stream_relay::Continuation;
+    use llm_access_support::sse::{SseDecoder, SseEvent};
+
+    let native_id = "rs_0d1b4c32bc813fdf016aaf962bd25887d1b114425913b72988";
+    let native = json!({"type":"reasoning","id":native_id,"summary":[],"encrypted_content":"ciphertext-bound-to-native-id"});
+    let mut relay = Continuation::default();
+    relay.next_attempt();
+    let chunks = relay.forward(SseEvent {
+        event: Some("response.completed".into()),
+        data: json!({"type":"response.completed","response":{"id":"resp_native","output":[
+            native,
+            {"type":"message","id":"msg_answer","role":"assistant","content":[{"type":"output_text","text":"answer"}]},
+            {"type":"function_call","id":"fc_lookup","call_id":"call_lookup","name":"lookup","arguments":"{}"}
+        ]}}).to_string(),
+    });
+    let mut decoder = SseDecoder::new(1024 * 1024);
+    let events: Vec<_> = chunks
+        .into_iter()
+        .flat_map(|chunk| decoder.push(&chunk).expect("SSE"))
+        .collect();
+    assert!(decoder.finish().is_ok());
+    let value: Value =
+        serde_json::from_str(&events.last().expect("completion").data).expect("JSON");
+    let mut history = value["response"]["output"]
+        .as_array()
+        .expect("output")
+        .clone();
+    let call_id = history
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .expect("tool")["call_id"]
+        .clone();
+    assert_eq!(call_id, "call_lookup-fallback-1");
+    history.push(json!({"type":"function_call_output","call_id":call_id,"output":"result"}));
+    let mut old_corrupted = native.clone();
+    old_corrupted["id"] = json!(format!("{native_id}-fallback-1"));
+    history.push(old_corrupted);
+    history.push(json!({"role":"user","content":"continue"}));
+    let prepared = llm_access_codex::request::prepare_gateway_request_from_bytes(
+        "/v1/responses",
+        "",
+        axum::http::Method::POST,
+        &HeaderMap::new(),
+        json!({"model":"gpt-5.5","input":history})
+            .to_string()
+            .into(),
+        1_000_000,
+    )
+    .expect("prepare continuation");
+    let aligned = llm_access_codex::request::align_responses_store_with_upstream(
+        &prepared,
+        "https://chatgpt.com/backend-api/codex",
+    )
+    .expect("align continuation");
+    let wire: Value = serde_json::from_slice(&aligned.request_body).expect("upstream JSON");
+    let input = wire["input"].as_array().expect("input");
+    let reasoning: Vec<_> = input
+        .iter()
+        .filter(|item| item["type"] == "reasoning")
+        .collect();
+    assert_eq!(reasoning, vec![&native], "only the intact encrypted item survives replay");
+    for item_type in ["function_call", "function_call_output"] {
+        assert_eq!(
+            input
+                .iter()
+                .find(|item| item["type"] == item_type)
+                .expect("tool pair")["call_id"],
+            call_id
+        );
+    }
+    assert!(input
+        .iter()
+        .any(|item| item["content"][0]["text"] == "answer"));
+}

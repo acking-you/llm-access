@@ -114,6 +114,9 @@ pub struct Continuation {
     attempt: u64,
     partial_messages: BTreeMap<u64, Value>,
     indices: BTreeMap<u64, u64>,
+    // Reasoning/checkpoint ciphertext authenticates the upstream item ID. Pin
+    // it from output_item.added, before ciphertext may arrive in the done frame.
+    bound_item_ids: BTreeSet<String>,
     next_offset: u64,
     tool_offset: u64,
     next_tool_offset: u64,
@@ -149,6 +152,7 @@ impl Continuation {
         self.prior_output
             .extend(std::mem::take(&mut self.output).into_values());
         self.indices.clear();
+        self.bound_item_ids.clear();
         self.tool_offset = self.next_tool_offset;
         chunks
     }
@@ -245,9 +249,22 @@ impl Continuation {
             }
         }
         if self.attempt > 0 {
+            if replay_bound_item(&value["item"])
+                && let Some(id) = value["item"]["id"].as_str()
+            {
+                self.bound_item_ids.insert(id.to_owned());
+            }
+            if kind.starts_with("response.reasoning_")
+                && let Some(id) = value["item_id"].as_str()
+            {
+                self.bound_item_ids.insert(id.to_owned());
+            }
             for pointer in ["/item_id", "/item/id", "/item/call_id"] {
                 if let Some(id) = value.pointer_mut(pointer) {
                     if let Some(original) = id.as_str() {
+                        if pointer != "/item/call_id" && self.bound_item_ids.contains(original) {
+                            continue;
+                        }
                         *id = json!(format!("{original}-fallback-{}", self.attempt));
                     }
                 }
@@ -257,7 +274,11 @@ impl Continuation {
                 .and_then(Value::as_array_mut)
             {
                 for item in output {
+                    let bound = replay_bound_item(item);
                     for field in ["id", "call_id"] {
+                        if field == "id" && bound {
+                            continue;
+                        }
                         if let Some(id) = item.get_mut(field) {
                             if let Some(original) = id.as_str() {
                                 *id = json!(format!("{original}-fallback-{}", self.attempt));
@@ -365,6 +386,13 @@ impl Continuation {
     }
 }
 
+fn replay_bound_item(item: &Value) -> bool {
+    matches!(item["type"].as_str(), Some("reasoning" | "compaction" | "context_compaction"))
+        || item["encrypted_content"]
+            .as_str()
+            .is_some_and(|content| !content.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +401,93 @@ mod tests {
             event: Some(kind.into()),
             data: value.to_string(),
         }
+    }
+
+    fn decode(chunks: Vec<Bytes>) -> Vec<SseEvent> {
+        let mut decoder = SseDecoder::new(1024 * 1024);
+        let events = chunks
+            .into_iter()
+            .flat_map(|chunk| decoder.push(&chunk).expect("valid relayed SSE"))
+            .collect();
+        assert!(decoder.finish().is_ok());
+        events
+    }
+
+    #[test]
+    fn encrypted_item_ids_survive_nested_fallbacks_and_late_ciphertext() {
+        for kind in ["reasoning", "compaction", "context_compaction"] {
+            let mut inner = Continuation::default();
+            let mut outer = Continuation::default();
+            inner.next_attempt();
+            inner.next_attempt();
+            outer.next_attempt();
+            let id = if kind == "reasoning" { "rs_native" } else { "cmp_native" };
+            let added = json!({"id":id,"type":kind,"summary":[]});
+            let mut done = added.clone();
+            done["encrypted_content"] = json!("ciphertext-authenticating-the-native-id");
+            let frames = [
+                json!({"type":"response.output_item.added","output_index":0,"item":added}),
+                json!({"type":"response.reasoning_summary_text.delta","output_index":0,"item_id":id,"delta":"summary"}),
+                json!({"type":"response.output_item.done","output_index":0,"item":done}),
+                json!({"type":"response.completed","response":{"output":[done]}}),
+            ];
+            for frame in frames {
+                let kind = frame["type"].as_str().expect("event type").to_owned();
+                let inner_frames = decode(inner.forward(event(&kind, frame)));
+                let forwarded: Vec<_> = inner_frames
+                    .into_iter()
+                    .flat_map(|frame| decode(outer.forward(frame)))
+                    .collect();
+                assert_eq!(forwarded.len(), 1);
+                let frame: Value = serde_json::from_str(&forwarded[0].data).expect("JSON");
+                for pointer in ["/item/id", "/item_id", "/response/output/0/id"] {
+                    if let Some(value) = frame.pointer(pointer) {
+                        assert_eq!(value, id);
+                    }
+                }
+                for pointer in ["/item/encrypted_content", "/response/output/0/encrypted_content"] {
+                    if let Some(value) = frame.pointer(pointer) {
+                        assert_eq!(value, &done["encrypted_content"]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn final_snapshot_keeps_bound_ids_while_tools_keep_their_attempt_namespace() {
+        let mut relay = Continuation::default();
+        relay.next_attempt();
+        let reasoning = json!({"type":"reasoning","id":"rs_native","summary":[],"encrypted_content":"native-ciphertext"});
+        let tool = json!({"type":"function_call","id":"fc_tool","call_id":"call_tool","name":"lookup","arguments":"{}"});
+        for kind in ["response.output_item.added", "response.output_item.done"] {
+            assert!(
+                relay
+                    .forward(event(kind, json!({"type":kind,"output_index":1,"item":tool})))
+                    .is_empty()
+            );
+        }
+        let frames = decode(relay.forward(event(
+            "response.completed",
+            json!({
+                "type":"response.completed","response":{"output":[reasoning,tool]}
+            }),
+        )));
+        assert_eq!(frames.len(), 3);
+        for frame in &frames[..2] {
+            let frame: Value = serde_json::from_str(&frame.data).expect("JSON");
+            assert_eq!(frame["item"]["id"], "fc_tool-fallback-1");
+            assert_eq!(frame["item"]["call_id"], "call_tool-fallback-1");
+        }
+        let frame: Value = serde_json::from_str(&frames[2].data).expect("JSON");
+        let output = frame["response"]["output"].as_array().expect("output");
+        assert!(output.contains(&reasoning));
+        let tool = output
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .expect("tool");
+        assert_eq!(tool["id"], "fc_tool-fallback-1");
+        assert_eq!(tool["call_id"], "call_tool-fallback-1");
     }
 
     #[test]
