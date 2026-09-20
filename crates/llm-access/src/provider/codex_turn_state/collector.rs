@@ -13,13 +13,13 @@ use axum::{
 };
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
-use llm_access_core::store::{is_terminal_codex_auth_error, AdminProxyStore};
+use llm_access_core::store::{is_terminal_codex_auth_error, AdminProxyStore, CodexTurnStateConfig};
 use serde_json::{json, Value};
 
 use super::{
     collection_egresses, digest_parts,
     state::{Ticket, TicketObservation, TicketSource, HEADER},
-    Egress, ProbeEvent, ProbeSelection, Target, TurnStateRuntime,
+    Egress, Partition, ProbeEvent, ProbeSelection, Target, TurnStateRuntime,
 };
 use crate::{
     codex_refresh,
@@ -61,11 +61,6 @@ impl RefreshTaskProvider for Collector {
     }
 
     fn urgent_tasks(&self) -> Vec<RefreshTask> {
-        // A busy collector will wake the shared scheduler on completion. Do
-        // not repeatedly enqueue work while its single probe slot is occupied.
-        if self.runtime.probe_slot.available_permits() == 0 {
-            return vec![];
-        }
         let state = self.runtime.inner.lock();
         if !state.config.collection_enabled {
             return vec![];
@@ -75,7 +70,8 @@ impl RefreshTaskProvider for Collector {
             .partitions
             .values()
             .filter(|p| {
-                p.refill_requested
+                (p.refill_requested || p.round.is_some())
+                    && p.next_probe_ms <= now
                     && !p.probing
                     && !state
                         .rejections
@@ -130,14 +126,24 @@ impl RefreshTaskProvider for Collector {
             .collect())
     }
 
-    async fn next_delay(&self, _task: &RefreshTask) -> anyhow::Result<Duration> {
-        Ok(Duration::from_secs(self.runtime.inner.lock().config.check_interval_seconds))
+    async fn next_delay(&self, task: &RefreshTask) -> anyhow::Result<Duration> {
+        let state = self.runtime.inner.lock();
+        if let Some(p) = task
+            .payload::<Target>()
+            .and_then(|target| state.partitions.get(&target.id))
+        {
+            if p.round.is_some() || p.refill_requested {
+                return Ok(Duration::from_millis(
+                    p.next_probe_ms
+                        .saturating_sub(chrono::Utc::now().timestamp_millis())
+                        .max(1) as u64,
+                ));
+            }
+        }
+        Ok(Duration::from_secs(state.config.check_interval_seconds))
     }
 
     async fn refresh_task(&self, task: &RefreshTask) -> anyhow::Result<()> {
-        let Some(_slot) = self.runtime.probe_slot.try_acquire().ok() else {
-            return Ok(());
-        };
         let config = self
             .deps
             .admin_config_store
@@ -156,14 +162,8 @@ impl RefreshTaskProvider for Collector {
             let Some(mut p) = state.partitions.get_mut(&target.id) else {
                 return Ok(());
             };
-            let blocks = p.target.blocks;
             if p.target.generation != target.generation
-                || p.probing
-                || (!p.refill_requested
-                    && (p.next_probe_ms > now
-                        || !p
-                            .slots
-                            .needs_collection(blocks, &config.codex_turn_state, now)))
+                || !p.sample_due(&config.codex_turn_state, now)
             {
                 return Ok(());
             }
@@ -185,7 +185,7 @@ impl RefreshTaskProvider for Collector {
         };
         let target = &target;
         let now = chrono::Utc::now().timestamp_millis();
-        let (epoch, mut egresses, mut weights) = {
+        let (epoch, mut egresses, mut weights, round) = {
             let mut state = self.runtime.inner.lock();
             if state
                 .rejections
@@ -211,29 +211,26 @@ impl RefreshTaskProvider for Collector {
             let Some(mut p) = state.partitions.get_mut(&target.id) else {
                 return Ok(());
             };
-            let blocks = p.target.blocks;
             if p.target.generation != target.generation
-                || p.probing
-                || (!p.refill_requested
-                    && (p.next_probe_ms > now
-                        || !p
-                            .slots
-                            .needs_collection(blocks, &config.codex_turn_state, now)))
+                || !p.sample_due(&config.codex_turn_state, now)
             {
                 return Ok(());
             }
-            p.probing = true;
-            p.refill_requested = false;
-            (epoch, egresses, weights)
+            let round = p.begin_sample(&config.codex_turn_state, now);
+            self.runtime.dirty.notify_one();
+            (epoch, egresses, weights, round)
         };
         // Synchronous Drop also covers cancellation, timeout, and early storage
         // failures.
-        let _round = RoundGuard {
+        let mut round_guard = RoundGuard {
             runtime: self.runtime.clone(),
             id: target.id.clone(),
             credential: target.credential.clone(),
             generation: target.generation,
             cooldown: config.codex_turn_state.probe_cooldown_seconds,
+            interval: config.codex_turn_state.probe_interval_seconds,
+            jitter: config.codex_turn_state.probe_jitter_seconds,
+            continue_round: false,
         };
         if egresses.is_empty() {
             self.finish_event(
@@ -344,7 +341,8 @@ impl RefreshTaskProvider for Collector {
                         p.target.credential = credential;
                         p.target.generation = generation;
                         p.probing = false;
-                        p.next_probe_ms = 0;
+                        p.round = None;
+                        p.next_probe_ms = p.next_sample_not_before_ms;
                     }
                 }
             }
@@ -374,154 +372,182 @@ impl RefreshTaskProvider for Collector {
             p.target.blocks = super::expected_blocks(&config.codex_turn_state, &auth);
             p.target.account_egress.proxy = route.proxy.clone();
         }
-        let budget = config.codex_turn_state.max_probes_per_round;
-        let round_id = uuid::Uuid::new_v4().to_string();
-        let total_weight = weights.iter().map(|&weight| u64::from(weight)).sum::<u64>();
-        for index in 0..budget {
+        let latest = self
+            .deps
+            .admin_config_store
+            .get_admin_runtime_config()
+            .await?;
+        if latest.codex_turn_state != config.codex_turn_state
+            || latest.proxy_groups != config.proxy_groups
+        {
+            self.runtime.configure(&latest);
+            return Ok(());
+        }
+        {
+            let state = self.runtime.inner.lock();
+            if state.epoch != epoch
+                || !state.partitions.get(&target.id).is_some_and(|p| {
+                    p.target.generation == target.generation
+                        && p.target.credential == target.credential
+                        && p.round.as_ref().is_some_and(|r| r.id == round.id)
+                })
             {
-                let mut state = self.runtime.inner.lock();
-                if state.epoch != epoch
-                    || !state.partitions.get_mut(&target.id).is_some_and(|mut p| {
-                        let blocks = p.target.blocks;
-                        p.target.generation == target.generation
-                            && p.target.credential == target.credential
-                            && p.slots.needs_collection(
-                                blocks,
-                                &config.codex_turn_state,
-                                chrono::Utc::now().timestamp_millis(),
-                            )
-                    })
-                {
-                    break;
-                }
-            }
-            let latest = self
-                .deps
-                .admin_config_store
-                .get_admin_runtime_config()
-                .await?;
-            if latest.codex_turn_state != config.codex_turn_state
-                || latest.proxy_groups != config.proxy_groups
-            {
-                self.runtime.configure(&latest);
-                break;
-            }
-            // Independent weighted draws with replacement preserve the configured
-            // probabilities on every attempt, even when the round ends early.
-            let draw = rand::random_range(0..total_weight);
-            let selected = weighted_index(&weights, draw);
-            let egress = &egresses[selected];
-            let selection = ProbeSelection {
-                round_id: round_id.clone(),
-                attempt: index + 1,
-                proxy_group_id: config.codex_turn_state.proxy_group_id.clone(),
-                weight: weights[selected],
-                total_weight,
-                draw,
-            };
-            let Ok(_permit) = self.deps.request_limiter.try_acquire(
-                format!("account:codex:{}", route.account_name),
-                route.account_request_max_concurrency,
-                route.account_request_min_start_interval_ms,
-            ) else {
-                self.finish_event(
-                    target,
-                    Some(egress),
-                    epoch,
-                    ProbeOutcome::failure("account_busy").with_selection(selection),
-                    0,
-                )
-                .await?;
-                break;
-            };
-            let Ok(reservation) = reserve_account_rpm(
-                &self.deps.rpm_limiter,
-                &format!("codex:{}", route.rpm_identity),
-                route.account_request_rpm_limit,
-                false,
-                Instant::now(),
-            ) else {
-                self.finish_event(
-                    target,
-                    Some(egress),
-                    epoch,
-                    ProbeOutcome::failure("local_account_rpm").with_selection(selection),
-                    0,
-                )
-                .await?;
-                break;
-            };
-            if self.deps.global_request_limiter.admit().await.is_err() {
-                self.finish_event(
-                    target,
-                    Some(egress),
-                    epoch,
-                    ProbeOutcome::failure("global_request_limit").with_selection(selection),
-                    0,
-                )
-                .await?;
-                break;
-            }
-            let started = Instant::now();
-            let timeout = Duration::from_secs(config.codex_turn_state.probe_timeout_seconds);
-            let outcome = tokio::time::timeout(
-                timeout,
-                probe(target, &auth, egress, &config.codex_client_version, reservation),
-            )
-            .await
-            .unwrap_or_else(|_| ProbeOutcome {
-                attempted: true,
-                ..ProbeOutcome::failure("probe_timeout")
-            });
-            let rejection = outcome.rejected_status;
-            let stop = outcome.stop_round;
-            let accepted = self
-                .finish_event(
-                    target,
-                    Some(egress),
-                    epoch,
-                    outcome.with_selection(selection),
-                    started.elapsed().as_millis() as u64,
-                )
-                .await?;
-            if let Some(status) = rejection {
-                let cooldown = Duration::from_secs(config.codex_turn_state.probe_cooldown_seconds);
-                if self
-                    .runtime
-                    .inner
-                    .lock()
-                    .partitions
-                    .get(&target.id)
-                    .is_some_and(|p| {
-                        p.target.generation == target.generation
-                            && p.target.credential == target.credential
-                    })
-                {
-                    self.deps
-                        .codex_account_cooldowns
-                        .mark_account_cooldown(&route.account_name, cooldown);
-                }
-                tracing::info!(account = %route.account_name, status, "turn-state collector paused after upstream rejection");
-                break;
-            }
-            if stop {
-                break;
-            }
-            if accepted {
-                let mut state = self.runtime.inner.lock();
-                if let Some(mut p) = state.partitions.get_mut(&target.id) {
-                    let blocks = p.target.blocks;
-                    if !p.slots.needs_collection(
-                        blocks,
-                        &config.codex_turn_state,
-                        chrono::Utc::now().timestamp_millis(),
-                    ) {
-                        break;
-                    }
-                }
+                return Ok(());
             }
         }
+        let total_weight = weights.iter().map(|&weight| u64::from(weight)).sum::<u64>();
+        // Independent weighted draws with replacement preserve the configured
+        // probabilities on every attempt, even when the round ends early.
+        let draw = rand::random_range(0..total_weight);
+        let selected = weighted_index(&weights, draw);
+        let egress = &egresses[selected];
+        let selection = ProbeSelection {
+            round_id: round.id.clone(),
+            attempt: round.attempt,
+            proxy_group_id: config.codex_turn_state.proxy_group_id.clone(),
+            weight: weights[selected],
+            total_weight,
+            draw,
+        };
+        let Ok(_permit) = self.deps.request_limiter.try_acquire(
+            format!("account:codex:{}", route.account_name),
+            route.account_request_max_concurrency,
+            route.account_request_min_start_interval_ms,
+        ) else {
+            self.finish_event(
+                target,
+                Some(egress),
+                epoch,
+                ProbeOutcome::failure("account_busy").with_selection(selection),
+                0,
+            )
+            .await?;
+            return Ok(());
+        };
+        let Ok(reservation) = reserve_account_rpm(
+            &self.deps.rpm_limiter,
+            &format!("codex:{}", route.rpm_identity),
+            route.account_request_rpm_limit,
+            false,
+            Instant::now(),
+        ) else {
+            self.finish_event(
+                target,
+                Some(egress),
+                epoch,
+                ProbeOutcome::failure("local_account_rpm").with_selection(selection),
+                0,
+            )
+            .await?;
+            return Ok(());
+        };
+        if self.deps.global_request_limiter.admit().await.is_err() {
+            self.finish_event(
+                target,
+                Some(egress),
+                epoch,
+                ProbeOutcome::failure("global_request_limit").with_selection(selection),
+                0,
+            )
+            .await?;
+            return Ok(());
+        }
+        let started = Instant::now();
+        let timeout = Duration::from_secs(config.codex_turn_state.probe_timeout_seconds);
+        let outcome = tokio::time::timeout(
+            timeout,
+            probe(target, &auth, egress, &config.codex_client_version, reservation),
+        )
+        .await
+        .unwrap_or_else(|_| ProbeOutcome {
+            attempted: true,
+            ..ProbeOutcome::failure("probe_timeout")
+        });
+        let rejection = outcome.rejected_status;
+        let stop = outcome.stop_round;
+        self.finish_event(
+            target,
+            Some(egress),
+            epoch,
+            outcome.with_selection(selection),
+            started.elapsed().as_millis() as u64,
+        )
+        .await?;
+        if let Some(status) = rejection {
+            let cooldown = Duration::from_secs(config.codex_turn_state.probe_cooldown_seconds);
+            if self
+                .runtime
+                .inner
+                .lock()
+                .partitions
+                .get(&target.id)
+                .is_some_and(|p| {
+                    p.target.generation == target.generation
+                        && p.target.credential == target.credential
+                })
+            {
+                self.deps
+                    .codex_account_cooldowns
+                    .mark_account_cooldown(&route.account_name, cooldown);
+            }
+            tracing::info!(account = %route.account_name, status, "turn-state collector paused after upstream rejection");
+            return Ok(());
+        }
+        if stop {
+            return Ok(());
+        }
+        round_guard.continue_round = true;
+
         Ok(())
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct SamplingRound {
+    pub id: String,
+    pub trigger: String,
+    pub attempt: u32,
+    pub limit: u32,
+    pub started_at_ms: i64,
+}
+
+impl Partition {
+    fn sample_due(&mut self, config: &CodexTurnStateConfig, now: i64) -> bool {
+        !self.probing
+            && self.next_probe_ms <= now
+            && (self.round.is_some()
+                || self.refill_requested
+                || self.slots.needs_collection(self.target.blocks, config, now))
+    }
+
+    fn begin_sample(&mut self, config: &CodexTurnStateConfig, now: i64) -> SamplingRound {
+        let round = self.round.get_or_insert_with(|| SamplingRound {
+            id: uuid::Uuid::new_v4().to_string(),
+            trigger: if self.refill_requested { "unhealthy_ticket" } else { "periodic" }.into(),
+            attempt: 0,
+            limit: config.max_probes_per_round,
+            started_at_ms: now,
+        });
+        round.attempt += 1;
+        self.probing = true;
+        self.refill_requested = false;
+        // Persist a conservative deadline while the sample is in flight; a
+        // restart must not replay it immediately or turn spacing into a burst.
+        self.next_probe_ms = now
+            + (config.probe_timeout_seconds
+                + config.probe_interval_seconds
+                + config.probe_jitter_seconds) as i64
+                * 1000;
+        round.clone()
+    }
+
+    pub(super) fn request_refill(&mut self, now: i64) {
+        // Concurrent business failures coalesce into the current finite round.
+        // They never reset its budget or bypass this account's sample spacing.
+        if self.round.is_none() {
+            self.refill_requested = true;
+            self.next_probe_ms = now.max(self.next_sample_not_before_ms);
+        }
     }
 }
 
@@ -531,6 +557,9 @@ struct RoundGuard {
     credential: String,
     generation: u64,
     cooldown: u64,
+    interval: u64,
+    jitter: u64,
+    continue_round: bool,
 }
 impl Drop for RoundGuard {
     fn drop(&mut self) {
@@ -545,13 +574,21 @@ impl Drop for RoundGuard {
                 p.target.generation == self.generation && p.target.credential == self.credential
             })
         {
+            let now = chrono::Utc::now().timestamp_millis();
             p.probing = false;
-            p.next_probe_ms = if p.refill_requested {
-                0
+            p.next_sample_not_before_ms =
+                now + (self.interval + rand::random_range(0..=self.jitter)) as i64 * 1000;
+            if !self.continue_round || p.round.as_ref().is_some_and(|r| r.attempt >= r.limit) {
+                p.round = None;
+            }
+            p.next_probe_ms = if p.round.is_some() || p.refill_requested {
+                p.next_sample_not_before_ms
             } else {
-                chrono::Utc::now().timestamp_millis() + self.cooldown as i64 * 1000
+                p.next_sample_not_before_ms
+                    .max(now + self.cooldown as i64 * 1000)
             };
         }
+        self.runtime.wake_collector();
     }
 }
 
@@ -703,7 +740,7 @@ impl Collector {
                 let blocks = p.target.blocks;
                 p.slots
                     .observe_time(&outcome.headers, outcome.headers_received_at_ms);
-                p.slots.acquire(blocks, &config, now);
+                p.slots.maintain(blocks, &config, now);
                 if let (Some(ticket), Some(egress)) = (outcome.ticket, egress) {
                     let admission = p.slots.offer(
                         ticket,
@@ -717,9 +754,6 @@ impl Collector {
                     reason = admission.outcome;
                     replaced_fingerprint = admission.replaced_fingerprint;
                     if accepted {
-                        if !p.slots.has_suspected_invalid() {
-                            p.refill_requested = false;
-                        }
                         reason = "accepted";
                         p.accepted += 1;
                     }
@@ -980,12 +1014,79 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn refresh_request_during_probe_survives_round_cooldown_and_waits_for_probe_slot() {
+    async fn account_rounds_are_independent_spaced_and_coalesce_business_triggers() {
+        use super::super::tests::{auth, key, request};
+        let runtime = Arc::new(TurnStateRuntime::default());
+        let config = llm_access_core::store::AdminRuntimeConfig::default();
+        let mut ids = Vec::new();
+        for account in ["a", "b"] {
+            let route = crate::provider::tests::codex_route_for_account(account, account);
+            ids.push(
+                runtime
+                    .select(
+                        &key("k"),
+                        &route,
+                        &auth(account),
+                        &request("gpt-6-astra"),
+                        &HeaderMap::new(),
+                        &config,
+                    )
+                    .expect("select")
+                    .partition
+                    .expect("partition"),
+            );
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let (target, first) = {
+            let mut state = runtime.inner.lock();
+            let mut a = state.partitions.get_mut(&ids[0]).expect("a");
+            a.request_refill(now);
+            let first = a.begin_sample(&config.codex_turn_state, now);
+            assert_eq!(first.trigger, "unhealthy_ticket");
+            a.request_refill(now);
+            assert!(!a.refill_requested, "coalesce without stacking another round");
+            assert!(!a.sample_due(&config.codex_turn_state, now));
+            let target = a.target.clone();
+            drop(a);
+            let mut b = state.partitions.get_mut(&ids[1]).expect("b");
+            assert!(b.sample_due(&config.codex_turn_state, now), "a cannot block b");
+            let b_round = b.begin_sample(&config.codex_turn_state, now);
+            assert_eq!(b_round.trigger, "periodic");
+            assert_ne!(b_round.id, first.id);
+            (target, first)
+        };
+        let guard = RoundGuard {
+            runtime: runtime.clone(),
+            id: ids[0].clone(),
+            credential: target.credential.clone(),
+            generation: target.generation,
+            cooldown: 180,
+            interval: 120,
+            jitter: 30,
+            continue_round: true,
+        };
+        drop(guard);
+        let mut state = runtime.inner.lock();
+        let mut a = state.partitions.get_mut(&ids[0]).expect("a");
+        assert!((120_000..=151_000).contains(&(a.next_probe_ms - now)));
+        let due = a.next_probe_ms;
+        a.request_refill(now + 10_000);
+        assert_eq!(a.next_probe_ms, due, "online failures cannot bypass spacing");
+        assert!(!a.sample_due(&config.codex_turn_state, due - 1));
+        assert!(a.sample_due(&config.codex_turn_state, due));
+        let second = a.begin_sample(&config.codex_turn_state, due);
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.attempt, 2);
+        assert_eq!(second.limit, 5);
+    }
+
+    #[tokio::test]
+    async fn collection_round_stops_at_its_budget_and_cancellation_releases_only_its_account() {
         use super::super::tests::{auth, key, request};
         let runtime = Arc::new(TurnStateRuntime::default());
         let config = llm_access_core::store::AdminRuntimeConfig::default();
         let route = crate::provider::tests::codex_route_for_account("a", "token");
-        let selected = runtime
+        let id = runtime
             .select(
                 &key("k"),
                 &route,
@@ -994,51 +1095,56 @@ mod tests {
                 &HeaderMap::new(),
                 &config,
             )
-            .expect("selected");
-        let id = selected.partition.expect("id");
+            .expect("select")
+            .partition
+            .expect("partition");
+        for attempt in 1..=5 {
+            let target = {
+                let mut state = runtime.inner.lock();
+                let mut p = state.partitions.get_mut(&id).expect("partition");
+                let due = p.next_probe_ms;
+                assert!(p.sample_due(&config.codex_turn_state, due));
+                assert_eq!(p.begin_sample(&config.codex_turn_state, due).attempt, attempt);
+                p.target.clone()
+            };
+            drop(RoundGuard {
+                runtime: runtime.clone(),
+                id: id.clone(),
+                credential: target.credential,
+                generation: target.generation,
+                cooldown: 180,
+                interval: 120,
+                jitter: 0,
+                continue_round: true,
+            });
+        }
+        {
+            let state = runtime.inner.lock();
+            let p = state.partitions.get(&id).expect("partition");
+            assert!(p.round.is_none());
+            assert!(!p.probing);
+        }
         let target = {
             let mut state = runtime.inner.lock();
-            let mut p = state.partitions.get_mut(&id).expect("pool");
-            p.probing = true;
-            p.refill_requested = true;
+            let mut p = state.partitions.get_mut(&id).expect("partition");
+            let due = p.next_probe_ms;
+            p.begin_sample(&config.codex_turn_state, due);
             p.target.clone()
         };
-        let provider = ProviderState::new(
-            Arc::new(crate::provider::tests::TestStore),
-            Arc::new(llm_access_core::store::EmptyProviderRouteStore),
-        );
-        let collector = Collector {
-            runtime: runtime.clone(),
-            deps: provider.dispatch_deps(),
-            proxy_store: Arc::new(llm_access_core::store::EmptyAdminProxyStore),
-        };
-        let slot = runtime.probe_slot.try_acquire().expect("slot");
-        let guard = RoundGuard {
+        drop(RoundGuard {
             runtime: runtime.clone(),
             id: id.clone(),
             credential: target.credential,
             generation: target.generation,
-            cooldown: 3600,
-        };
-        assert!(collector.urgent_tasks().is_empty());
-        drop(guard);
-        assert_eq!(
-            runtime
-                .inner
-                .lock()
-                .partitions
-                .get(&id)
-                .expect("pool")
-                .next_probe_ms,
-            0
-        );
-        assert!(collector.urgent_tasks().is_empty(), "no busy-loop while the slot is held");
-        drop(slot);
-        assert_eq!(collector.urgent_tasks().len(), 1);
-        let mut disabled = config.clone();
-        disabled.codex_turn_state.collection_enabled = false;
-        runtime.configure(&disabled);
-        assert!(collector.urgent_tasks().is_empty());
+            cooldown: 180,
+            interval: 120,
+            jitter: 0,
+            continue_round: false,
+        });
+        let state = runtime.inner.lock();
+        let p = state.partitions.get(&id).expect("partition");
+        assert!(!p.probing);
+        assert!(p.round.is_none(), "cancelled or rejected probes stop the round");
     }
 
     #[test]
@@ -1210,6 +1316,9 @@ mod tests {
             credential: target.credential.clone(),
             generation: target.generation,
             cooldown: 180,
+            interval: 120,
+            jitter: 0,
+            continue_round: true,
         };
         tokio::time::advance(Duration::from_secs(3600)).await;
         for _ in 0..256 {

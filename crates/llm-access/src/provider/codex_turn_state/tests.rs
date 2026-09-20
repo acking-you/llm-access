@@ -1065,13 +1065,11 @@ fn suspect_tickets_are_retained_skipped_and_replaced_before_older_healthy_ticket
         assert_eq!(slots.routing_priority(10, &config, now, |_| true), 0);
         assert_eq!(slots.routing_priority(10, &config, now, |_| false), 2);
         assert_eq!(slots.len(), usize::from(count));
-        assert_eq!(
-            slots
-                .acquire(10, &config, now)
-                .expect("healthy first")
-                .version,
-            oldest.version
-        );
+        for _ in 0..count * 2 {
+            let selected = slots.acquire(10, &config, now).expect("healthy first");
+            assert_eq!(selected.version, oldest.version);
+            assert!(selected.suspected_invalid_at_ms.is_none());
+        }
         assert!(slots.needs_collection(10, &config, now));
         for invalid in [ticket(now, 11, 99), ticket(now - 3_700_000, 10, 98)] {
             assert!(!slots
@@ -1095,7 +1093,7 @@ fn suspect_tickets_are_retained_skipped_and_replaced_before_older_healthy_ticket
             "late response cannot mark replacement"
         );
         assert!(!slots.has_suspected_invalid());
-        // All retained suspects remain a last resort, still earliest-expiry first.
+        // All retained suspects rotate only as the final fallback.
         for item in slots.tickets_status(10, &config, now) {
             let mut item_snapshot = oldest.clone();
             item_snapshot.version = item.version;
@@ -1104,13 +1102,27 @@ fn suspect_tickets_are_retained_skipped_and_replaced_before_older_healthy_ticket
         }
         assert_eq!(slots.routing_priority(10, &config, now, |_| true), 1);
         assert_eq!(slots.routing_priority(10, &config, now + 3_700_000, |_| true), 2);
-        assert_eq!(
-            slots
-                .acquire(10, &config, now)
-                .expect("last resort")
-                .version,
-            oldest.version
-        );
+        let mut versions: Vec<_> = slots
+            .tickets_status(10, &config, now)
+            .into_iter()
+            .map(|s| s.version)
+            .collect();
+        versions.sort_unstable();
+        for expected in versions.iter().cycle().take(versions.len() * 2) {
+            slots.maintain(10, &config, now);
+            slots.needs_collection(10, &config, now);
+            assert_eq!(slots.acquire(10, &config, now).expect("fallback").version, *expected);
+        }
+        // A new healthy ticket immediately takes priority over every suspect.
+        assert!(slots
+            .offer(ticket(now + 20_000, 10, 91), egress(), 10, &config, now, TicketSource::Business)
+            .accepted());
+        for _ in 0..count * 2 {
+            let selected = slots.acquire(10, &config, now).expect("healthy restored");
+            assert!(selected.suspected_invalid_at_ms.is_none());
+            assert_eq!(selected.ticket.fingerprint, ticket(now + 20_000, 10, 91).fingerprint);
+        }
+        assert!(slots.acquire(10, &config, now + 3_700_000).is_none());
     }
 }
 
@@ -1156,7 +1168,10 @@ async fn response_312_marks_and_wakes_before_completion_even_on_failed_response(
     let status = runtime.status(&config);
     assert_eq!(status["sessions"][0]["ticket_count"], 5);
     assert_eq!(status["sessions"][0]["refill_requested"], true);
-    assert_eq!(status["sessions"][0]["next_probe_at_ms"], 0);
+    let due = status["sessions"][0]["next_probe_at_ms"]
+        .as_i64()
+        .expect("deadline");
+    assert!((now..=chrono::Utc::now().timestamp_millis()).contains(&due));
     assert_eq!(status["recent_events"][0]["result"], "suspected_invalid");
     assert_eq!(
         status["recent_events"][0]["refresh_trigger_fingerprint"],

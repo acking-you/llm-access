@@ -58,9 +58,13 @@ export function TurnStatePage() {
   };
   const columns: Column[] = [
     { key: "account_name", label: "Codex 账号", render: (r) => <><strong>{text(r.account_name)}</strong><div className="small">期望 {text(r.expected_length)} 字符 · {text(r.expected_blocks)} blocks</div></> },
+    { key: "sampling_round", label: "采样调度", render: (r) => {
+      const round = asObject(r.sampling_round);
+      return <div><div>{round.id ? `${round.trigger === "unhealthy_ticket" ? "异常票据触发" : "定时触发"} · 第 ${text(round.attempt)} / ${text(round.limit)} 次` : r.refill_requested ? "已请求补票" : "等待定时检查"}</div><div className="small">下次：{numberValue(r.next_probe_at_ms) ? formatTime(r.next_probe_at_ms) : "待调度"}</div></div>;
+    } },
     { key: "active", label: "Active", render: (r) => <TicketCell value={r.active} ttl={numberValue(config.state_ttl_seconds, 3600)} /> },
     { key: "tickets", label: "票据池（到期顺序）", render: (r) => <details><summary>{text(r.ticket_count, "0")} / {text(r.ticket_capacity, "5")} 张 · 展开查看</summary>{listAt(r, "tickets").map((ticket) => <div key={text(ticket.fingerprint)} style={{ marginTop: 8 }}><TicketCell value={ticket} ttl={numberValue(config.state_ttl_seconds, 3600)} /></div>)}</details> },
-    { key: "last_result", label: "采集状态", render: (r) => <><Pill tone={r.collecting ? "info" : r.rejected_status ? "danger" : "neutral"}>{r.collecting ? "采集中" : r.refill_requested ? "等待立即补票" : turnStateOutcome(r.last_result)}</Pill><div className="small">{r.rejected_status ? `暂停：HTTP ${text(r.rejected_status)}` : `采集冷却至 ${numberValue(r.next_probe_at_ms) ? formatTime(r.next_probe_at_ms) : "待调度"}`}</div></> },
+    { key: "last_result", label: "采集状态", render: (r) => <><Pill tone={r.collecting ? "info" : r.rejected_status ? "danger" : "neutral"}>{r.collecting ? "采集中" : r.refill_requested ? "等待调度补票" : turnStateOutcome(r.last_result)}</Pill><div className="small">{r.rejected_status ? `暂停：HTTP ${text(r.rejected_status)}` : `采集冷却至 ${numberValue(r.next_probe_at_ms) ? formatTime(r.next_probe_at_ms) : "待调度"}`}</div></> },
     { key: "gc_expires_at_ms", label: "闲置回收", render: (r) => <><div>剩余 {Math.ceil(numberValue(r.gc_remaining_seconds) / 60)} 分钟</div><div className="small">最近请求：{formatTime(r.last_used_at_ms)}</div><div className="small">预计回收：{formatTime(r.gc_expires_at_ms)}</div></> },
     { key: "accepted", label: "采集 / 接受 / 注入", render: (r) => `${compactNumber(r.probes)} / ${compactNumber(r.accepted)} / ${compactNumber(r.injections)}` },
     { key: "business_accepted", label: "业务回票 / 入池", render: (r) => `${compactNumber(r.business_responses)} / ${compactNumber(r.business_accepted)}` },
@@ -96,7 +100,7 @@ export function TurnStatePage() {
         { key: "id", label: "采集使用", render: (r) => r.id === config.proxy_group_id ? "当前采集组" : "—" },
       ]} rowActions={(r) => <><button onClick={() => { setGroup(r); setDialogError(null); }}>编辑</button><button disabled={pending || r.id === config.proxy_group_id} title={r.id === config.proxy_group_id ? "先在策略中取消使用此组" : "移除代理组"} onClick={() => void save({ proxy_groups: groups.filter((g) => g.id !== r.id) })}>移除</button></>} emptyDescription="没有代理组、后台采集开启且有启用注入的 Codex Key 时，调度器会从账号当前绑定的有效代理自动建立默认组。没有可用代理时沿用账号出口。" />
       <p className="small"><a href="/console/system/proxies">管理系统代理池</a> · 默认组包含账号固定代理及继承的 Codex 全局代理，去重并排除直连、已停用和不存在的代理。生成后可编辑，不自动改写成员；已有代理组时保留原配置。组只引用代理 ID，不复制地址和密码。</p>
-      <p className="muted small">每次按权重随机抽取，可连续抽中同一代理；概率为该代理权重除以当前可用成员总权重。跳过权重为 0、停用或不存在的代理。每轮最多尝试 {String(config.max_probes_per_round)} 次，间隔至少 {String(config.probe_cooldown_seconds)} 秒，票据充足后停止补票。</p>
+      <p className="muted small">每次按权重随机抽取代理，可连续抽中同一代理；权重为 0、停用或不存在的代理不参与。每轮最多采样 {String(config.max_probes_per_round)} 次，同账号两次采样间隔为 {String(config.probe_interval_seconds)} 秒 + 0～{String(config.probe_jitter_seconds)} 秒随机抖动。不同账号独立调度；业务发现异常票据或定时补票条件满足时启动一轮，重复触发合并。优先使用未标记且最早生产的票据；全部票据都被标记为失效时，最终备选按 round-robin 轮换。补票仍优先替换疑似失效、即将过期的票据。</p>
     </Panel>
     <Panel title="Key 注入观测" meta={<span>本节点活跃 Key · <a href="/console/codex/keys">修改各 Key 开关</a></span>}>
       <DataTable rows={keys} columns={[

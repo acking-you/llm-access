@@ -580,11 +580,14 @@ async fn codex_turn_state_312_replenishes_on_demand_pool_through_shared_schedule
     let rejected = make_ticket(now, 11, 4);
     let probes = Arc::new(AtomicUsize::new(0));
     let probe_count = probes.clone();
+    let probe_times = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_times = probe_times.clone();
     let returned = replacement.clone();
     let app = Router::new().fallback(move |headers: HeaderMap| {
         let injected = headers.contains_key("x-codex-turn-state");
         let ticket = if injected { rejected.clone() } else {
             probe_count.fetch_add(1, Ordering::SeqCst);
+            recorded_times.lock().expect("probe times").push(std::time::Instant::now());
             returned.clone()
         };
         async move {
@@ -611,7 +614,9 @@ async fn codex_turn_state_312_replenishes_on_demand_pool_through_shared_schedule
     config.codex_turn_state.refresh_mode = llm_access_core::store::TurnStateRefreshMode::OnDemand;
     config.codex_turn_state.check_interval_seconds = 3600;
     config.codex_turn_state.probe_cooldown_seconds = 3600;
-    config.codex_turn_state.max_probes_per_round = 1;
+    config.codex_turn_state.max_probes_per_round = 2;
+    config.codex_turn_state.probe_interval_seconds = 1;
+    config.codex_turn_state.probe_jitter_seconds = 0;
     let mut route = codex_route_for_account("codex-a", "upstream-token");
     route.account_request_min_start_interval_ms = Some(0);
     route.account_request_max_concurrency = Some(4);
@@ -705,18 +710,52 @@ async fn codex_turn_state_312_replenishes_on_demand_pool_through_shared_schedule
     })
     .await
     .expect("immediate successful refill despite one-hour periodic deadline");
-    match previous {
-        Some(v) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", v),
-        None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
-    }
-    server.abort();
     assert_eq!(probes.load(Ordering::SeqCst), 1);
     assert_eq!(status["sessions"][0]["ticket_count"], 2);
     assert_eq!(status["sessions"][0]["active"]["ticket"]["value"], standby);
     assert_eq!(status["sessions"][0]["tickets"][1]["ticket"]["value"], replacement);
     assert_eq!(status["sessions"][0]["refill_requested"], false);
-    wait_for_usage_event_count(store.as_ref(), 2).await;
+    assert_eq!(status["sessions"][0]["sampling_round"]["attempt"], 1);
+    assert_eq!(status["sessions"][0]["sampling_round"]["limit"], 2);
+    let round_id = status["sessions"][0]["sampling_round"]["id"].clone();
+    // Successful refill must not collapse the remaining samples into a burst,
+    // or stop the scheduled round now that the on-demand pool is healthy.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    tokio::time::timeout(Duration::from_secs(7), async {
+        loop {
+            let status = state.codex_turn_state.status(&config);
+            if probes.load(Ordering::SeqCst) == 2
+                && status["sessions"][0]["sampling_round"].is_null()
+                && status["sessions"][0]["collecting"] == false
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("second sample through shared scheduler");
+    match previous {
+        Some(v) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", v),
+        None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+    }
+    server.abort();
+    let times = probe_times.lock().expect("probe times");
+    assert_eq!(times.len(), 2);
+    assert!(times[1].duration_since(times[0]) >= Duration::from_secs(1));
+    drop(times);
+    wait_for_usage_event_count(store.as_ref(), 3).await;
     let events = store.usage_events.lock().expect("usage");
+    let mut attempts: Vec<_> = events
+        .iter()
+        .filter_map(|event| event.routing_diagnostics_json.as_deref())
+        .filter_map(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .filter(|v| v["codex_turn_state_probe"]["selection"]["round_id"] == round_id)
+        .filter_map(|v| v["codex_turn_state_probe"]["selection"]["attempt"].as_u64())
+        .collect();
+    attempts.sort_unstable();
+    assert_eq!(attempts, vec![1, 2]);
     assert!(events.iter().any(|e| e
         .routing_diagnostics_json
         .as_deref()

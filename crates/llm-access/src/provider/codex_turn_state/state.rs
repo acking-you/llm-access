@@ -139,6 +139,7 @@ impl Admission {
 pub(super) struct Slots {
     tickets: Vec<Snapshot>,
     active_version: Option<u64>,
+    last_fallback_version: Option<u64>,
     version: u64,
     clock_skew_ms: i64,
     clock_known: bool,
@@ -241,7 +242,7 @@ impl Slots {
         });
         self.tickets
             .sort_by_key(|s| (s.ticket.issued_at_ms, s.version));
-        self.acquire(blocks, config, now_ms);
+        self.maintain(blocks, config, now_ms);
         Admission {
             outcome: "accepted",
             replaced_fingerprint,
@@ -290,14 +291,52 @@ impl Slots {
         config: &CodexTurnStateConfig,
         now_ms: i64,
     ) -> Option<Snapshot> {
+        self.maintain(blocks, config, now_ms);
+        if self
+            .tickets
+            .iter()
+            .any(|s| s.suspected_invalid_at_ms.is_none())
+        {
+            return self.active().cloned();
+        }
+        // Rotate only the final fallback, when every retained ticket is marked.
+        let selected = self
+            .tickets
+            .iter()
+            .filter(|s| {
+                self.last_fallback_version
+                    .is_none_or(|last| s.version > last)
+            })
+            .min_by_key(|s| s.version)
+            .or_else(|| self.tickets.iter().min_by_key(|s| s.version))?;
+        self.active_version = Some(selected.version);
+        self.last_fallback_version = Some(selected.version);
+        self.active().cloned()
+    }
+
+    /// Expire records and update the displayed active ticket without consuming
+    /// a round-robin turn. Inventory, persistence, and feedback use this path.
+    pub fn maintain(
+        &mut self,
+        blocks: u32,
+        config: &CodexTurnStateConfig,
+        now_ms: i64,
+    ) -> Option<Snapshot> {
         let now = now_ms.saturating_add(self.clock_skew_ms);
         self.retain(|s| s.ticket.accepted(now, blocks, config));
-        // Reuse the earliest-expiring usable ticket. The standby threshold
-        // controls replenishment only, never rotation between healthy tickets.
+        // Healthy tickets retain the original oldest-issued-first policy.
+        // When all are marked, keep the last fallback selection for display.
         self.active_version = self
             .tickets
             .iter()
-            .min_by_key(|s| (s.suspected_invalid_at_ms.is_some(), s.ticket.issued_at_ms, s.version))
+            .filter(|s| s.suspected_invalid_at_ms.is_none())
+            .min_by_key(|s| (s.ticket.issued_at_ms, s.version))
+            .or_else(|| self.active())
+            .or_else(|| {
+                self.tickets
+                    .iter()
+                    .min_by_key(|s| (s.ticket.issued_at_ms, s.version))
+            })
             .map(|s| s.version);
         self.active().cloned()
     }
@@ -329,7 +368,7 @@ impl Slots {
         config: &CodexTurnStateConfig,
         now_ms: i64,
     ) -> bool {
-        let active = self.acquire(blocks, config, now_ms);
+        let active = self.maintain(blocks, config, now_ms);
         active.is_none()
             || self.has_suspected_invalid()
             || (config.refresh_mode == TurnStateRefreshMode::Standby
@@ -406,6 +445,8 @@ impl Slots {
 pub(super) struct DiskSlots {
     tickets: Vec<DiskTicket>,
     active_version: Option<u64>,
+    #[serde(default)]
+    last_fallback_version: Option<u64>,
     version: u64,
     clock_skew_ms: i64,
     clock_known: bool,
@@ -439,6 +480,7 @@ impl Slots {
                 })
                 .collect(),
             active_version: self.active_version,
+            last_fallback_version: self.last_fallback_version,
             version: self.version,
             clock_skew_ms: self.clock_skew_ms,
             clock_known: self.clock_known,
@@ -493,7 +535,8 @@ impl Slots {
         }
         slots.version = slots.version.max(disk.version);
         slots.active_version = disk.active_version;
-        slots.acquire(blocks, config, now);
+        slots.last_fallback_version = disk.last_fallback_version;
+        slots.maintain(blocks, config, now);
         slots
     }
 }

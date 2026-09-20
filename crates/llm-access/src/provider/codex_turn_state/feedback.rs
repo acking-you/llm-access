@@ -80,15 +80,14 @@ impl ResponseFeedback {
         })?;
         p.slots.observe_time(&self.headers, now);
         let blocks = p.target.blocks;
-        p.slots.acquire(blocks, &config, now);
+        p.slots.maintain(blocks, &config, now);
         if !p.slots.mark_suspected_invalid(used, now) {
             return None;
         }
-        p.slots.acquire(blocks, &config, now);
+        p.slots.maintain(blocks, &config, now);
         p.shape_rejections += 1;
         p.business_responses += 1;
-        p.refill_requested = true;
-        p.next_probe_ms = 0;
+        p.request_refill(now);
         p.last_result = "suspected_invalid";
         let pool_size = p.slots.len();
         drop(p);
@@ -138,7 +137,7 @@ impl ResponseFeedback {
         self.runtime.wake_collector();
         tracing::info!(account = %self.injection.diagnostic["account_name"],
             fingerprint = %used.ticket.fingerprint, pool_size,
-            "codex turn-state retained after 312 response; requested immediate renewal");
+            "codex turn-state retained after 312 response; requested scheduled renewal");
         Some(
             json!({"outcome": "suspected_invalid", "response_state_rejected": true, "used_ticket_retained": true, "suspected_invalid_at_ms": now,
             "refresh_trigger_fingerprint": used.ticket.fingerprint, "refill_requested": true,
@@ -215,7 +214,7 @@ impl ResponseFeedback {
         let expected_blocks = p.target.blocks;
         p.slots
             .observe_time(&self.headers, self.headers_received_at_ms);
-        p.slots.acquire(expected_blocks, &config, now);
+        p.slots.maintain(expected_blocks, &config, now);
         let value = self.headers.get(HEADER).and_then(|v| v.to_str().ok());
         if self.injection.snapshot.is_some() {
             let rejected = p
@@ -253,8 +252,11 @@ impl ResponseFeedback {
             },
             Err(reason) => reason,
         };
-        if accepted && !p.slots.has_suspected_invalid() {
-            p.refill_requested = false;
+        let unhealthy =
+            matches!(outcome, "shape_mismatch" | "state_time_rejected" | "invalid_state_envelope");
+        if unhealthy {
+            p.request_refill(now);
+            result["refill_requested"] = json!(true);
         }
         p.business_accepted += u64::from(accepted);
         let pool_size = p.slots.len();
@@ -286,7 +288,7 @@ impl ResponseFeedback {
             fingerprint,
             replaced_fingerprint,
             refresh_trigger_fingerprint: None,
-            refill_requested: false,
+            refill_requested: unhealthy,
             pool_size,
             attempted: true,
             usage_missing: false,
@@ -311,6 +313,10 @@ impl ResponseFeedback {
             output_tokens: 0,
         });
         state.events.truncate(200);
+        drop(state);
+        if unhealthy {
+            self.runtime.wake_collector();
+        }
         tracing::info!(account = %self.injection.diagnostic["account_name"], source = "business", result = outcome, pool_size, "codex turn-state replenishment");
         result
     }

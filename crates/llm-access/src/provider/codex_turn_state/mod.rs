@@ -32,7 +32,7 @@ use state::{
     expected_length, Slots, Snapshot, TicketObservation, TicketSource, TicketStatus, HEADER,
     MAX_TICKETS,
 };
-use tokio::{sync::Semaphore, time::Instant};
+use tokio::time::Instant;
 
 use super::{usage_meta::merge_routing_diagnostics_json, CodexAuthSnapshot, ProviderUsageMetadata};
 
@@ -87,6 +87,8 @@ struct Partition {
     last_used_ms: i64,
     last_used: Instant,
     next_probe_ms: i64,
+    next_sample_not_before_ms: i64,
+    round: Option<collector::SamplingRound>,
     probing: bool,
     refill_requested: bool,
     probes: u64,
@@ -128,7 +130,6 @@ impl Default for RuntimeState {
 
 pub(crate) struct TurnStateRuntime {
     inner: Mutex<RuntimeState>,
-    probe_slot: Semaphore,
     refresh_waker: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
     dirty: Arc<tokio::sync::Notify>,
     persistence: persistence::Persistence,
@@ -223,6 +224,7 @@ struct PartitionStatus {
     collecting: bool,
     refill_requested: bool,
     next_probe_at_ms: i64,
+    sampling_round: Option<collector::SamplingRound>,
     last_probe_at_ms: Option<i64>,
     last_used_at_ms: i64,
     gc_expires_at_ms: i64,
@@ -402,7 +404,6 @@ impl TurnStateRuntime {
                 totals: ProbeTotals::default(),
                 last_inventory_ms: None,
             }),
-            probe_slot: Semaphore::new(1),
             refresh_waker: std::sync::OnceLock::new(),
             dirty: Arc::new(tokio::sync::Notify::new()),
             persistence: persistence::Persistence::default(),
@@ -438,10 +439,11 @@ impl TurnStateRuntime {
                 }
             }
             for mut p in state.partitions.values_mut() {
+                p.round = None;
                 p.target.model = config.codex_turn_state.collection_model.clone();
                 if shape_changed {
                     p.slots = Slots::default();
-                    p.next_probe_ms = 0;
+                    p.next_probe_ms = p.next_sample_not_before_ms;
                 }
             }
             state.epoch = state.epoch.wrapping_add(1);
@@ -590,7 +592,8 @@ impl TurnStateRuntime {
                 p.target.credential.clone_from(&credential);
                 p.target.generation = generation;
                 p.probing = false;
-                p.next_probe_ms = 0;
+                p.round = None;
+                p.next_probe_ms = p.next_sample_not_before_ms;
             }
         }
         state.partitions.renew(&id, deadline);
@@ -621,6 +624,8 @@ impl TurnStateRuntime {
                     last_used_ms: now,
                     last_used: touched,
                     next_probe_ms: 0,
+                    next_sample_not_before_ms: 0,
+                    round: None,
                     probing: false,
                     refill_requested: false,
                     probes: 0,
@@ -808,7 +813,7 @@ impl TurnStateRuntime {
             .values_mut()
             .map(|mut p| {
                 let blocks = p.target.blocks;
-                p.slots.acquire(blocks, &policy, now);
+                p.slots.maintain(blocks, &policy, now);
                 let (clock_skew_seconds, clock_known) = p.slots.clock_status();
                 PartitionStatus {
                     id: p.target.id.clone(),
@@ -825,6 +830,7 @@ impl TurnStateRuntime {
                     collecting: p.probing,
                     refill_requested: p.refill_requested,
                     next_probe_at_ms: p.next_probe_ms,
+                    sampling_round: p.round.clone(),
                     last_probe_at_ms: p.last_probe_ms,
                     last_used_at_ms: p.last_used_ms,
                     gc_expires_at_ms: now + p.remaining().as_millis() as i64,

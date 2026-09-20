@@ -101,7 +101,11 @@ pub struct CodexTurnStateConfig {
     pub probe_timeout_seconds: u64,
     /// Minimum interval between probe rounds, in seconds.
     pub probe_cooldown_seconds: u64,
-    /// Maximum candidate egresses attempted in one round.
+    /// Base delay between samples for the same account, in seconds.
+    pub probe_interval_seconds: u64,
+    /// Additional uniformly random delay in 0..=this value, in seconds.
+    pub probe_jitter_seconds: u64,
+    /// Maximum separately scheduled samples in one collection round.
     pub max_probes_per_round: u32,
     /// Check cadence on the API's shared background workers, in seconds.
     pub check_interval_seconds: u64,
@@ -130,7 +134,9 @@ impl Default for CodexTurnStateConfig {
             refresh_before_seconds: 1200,
             probe_timeout_seconds: 20,
             probe_cooldown_seconds: 180,
-            max_probes_per_round: 6,
+            probe_interval_seconds: 120,
+            probe_jitter_seconds: 30,
+            max_probes_per_round: 5,
             check_interval_seconds: 30,
             idle_lifetime_seconds: 3600,
             max_sessions: 4096,
@@ -153,6 +159,8 @@ impl CodexTurnStateConfig {
             ("refresh_before_seconds", self.refresh_before_seconds, 30, 3599),
             ("probe_timeout_seconds", self.probe_timeout_seconds, 1, 60),
             ("probe_cooldown_seconds", self.probe_cooldown_seconds, 30, 3600),
+            ("probe_interval_seconds", self.probe_interval_seconds, 1, 3600),
+            ("probe_jitter_seconds", self.probe_jitter_seconds, 0, 3600),
             ("max_probes_per_round", u64::from(self.max_probes_per_round), 1, 20),
             ("check_interval_seconds", self.check_interval_seconds, 5, 3600),
             ("idle_lifetime_seconds", self.idle_lifetime_seconds, 60, 86400),
@@ -228,6 +236,26 @@ pub fn validate_proxy_groups(groups: &[ProxyGroup]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampling_defaults_apply_to_existing_json_and_intervals_are_validated() {
+        let mut config: CodexTurnStateConfig = serde_json::from_value(serde_json::json!({
+            "max_probes_per_round": 6,
+            "probe_cooldown_seconds": 180,
+        }))
+        .expect("existing stored configuration");
+        assert_eq!(config.max_probes_per_round, 6, "preserve existing operator settings");
+        assert_eq!(config.probe_interval_seconds, 120);
+        assert_eq!(config.probe_jitter_seconds, 30);
+        assert!(config.validate(&[]).is_ok());
+        config.probe_jitter_seconds = 0;
+        assert!(config.validate(&[]).is_ok());
+        config.probe_interval_seconds = 0;
+        assert!(config.validate(&[]).is_err());
+        config.probe_interval_seconds = 120;
+        config.probe_jitter_seconds = 3601;
+        assert!(config.validate(&[]).is_err());
+    }
 
     #[test]
     fn idle_lease_covers_configured_ticket_lifetime() {

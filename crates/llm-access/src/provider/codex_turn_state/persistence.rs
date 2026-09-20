@@ -96,6 +96,10 @@ struct DiskPartition {
     gc_expires_at_ms: i64,
     next_probe_ms: i64,
     #[serde(default)]
+    next_sample_not_before_ms: i64,
+    #[serde(default)]
+    round: Option<super::collector::SamplingRound>,
+    #[serde(default)]
     refill_requested: bool,
     rejection: Option<(u16, i64)>,
     slots: DiskSlots,
@@ -273,7 +277,9 @@ impl TurnStateRuntime {
                 slots,
                 last_used_ms: disk.last_used_ms,
                 last_used,
-                next_probe_ms: disk.next_probe_ms,
+                next_probe_ms: disk.next_probe_ms.max(disk.next_sample_not_before_ms),
+                next_sample_not_before_ms: disk.next_sample_not_before_ms,
+                round: disk.round.filter(|round| round.attempt < round.limit),
                 probing: false,
                 refill_requested: disk.refill_requested,
                 probes: 0,
@@ -323,7 +329,7 @@ impl TurnStateRuntime {
                 .values_mut()
                 .map(|mut p| {
                     let blocks = p.target.blocks;
-                    p.slots.acquire(blocks, &policy, now);
+                    p.slots.maintain(blocks, &policy, now);
                     DiskPartition {
                         id: p.target.id.clone(),
                         account_name: p.target.account_name.clone(),
@@ -332,6 +338,8 @@ impl TurnStateRuntime {
                         last_used_ms: p.last_used_ms,
                         gc_expires_at_ms: now.saturating_add(p.remaining().as_millis() as i64),
                         next_probe_ms: p.next_probe_ms,
+                        next_sample_not_before_ms: p.next_sample_not_before_ms,
+                        round: p.round.clone(),
                         refill_requested: p.refill_requested,
                         rejection: rejected
                             .get(&p.target.credential)
@@ -458,6 +466,63 @@ mod tests {
         fs::create_dir_all(directory).expect("directory");
         runtime.persistence.status.lock().directory = Some(directory.to_owned());
         (runtime, route, config)
+    }
+
+    #[tokio::test]
+    async fn restart_preserves_sampling_deadline_round_and_fallback_cursor() {
+        let dir = tempfile::tempdir().expect("directory");
+        let (runtime, route, config) = fixture(dir.path());
+        let now = chrono::Utc::now().timestamp_millis();
+        {
+            let mut state = runtime.inner.lock();
+            let mut p = state.partitions.values_mut().next().expect("partition");
+            for _ in 0..5 {
+                let selected = p
+                    .slots
+                    .acquire(10, &config.codex_turn_state, now)
+                    .expect("healthy");
+                assert!(p.slots.mark_suspected_invalid(&selected, now));
+            }
+            assert_eq!(
+                p.slots
+                    .acquire(10, &config.codex_turn_state, now)
+                    .expect("first")
+                    .version,
+                1
+            );
+            p.round = Some(super::super::collector::SamplingRound {
+                id: "round-restart".into(),
+                trigger: "unhealthy_ticket".into(),
+                attempt: 2,
+                limit: 5,
+                started_at_ms: now,
+            });
+            p.next_sample_not_before_ms = now + 120_000;
+            p.next_probe_ms = now + 140_000;
+        }
+        runtime.flush_persistence().await.expect("save");
+        let disk = read_snapshot(dir.path()).expect("read").expect("snapshot");
+        let restored = TurnStateRuntime::default();
+        restored.configure(&config);
+        assert!(restored.restore_account(
+            disk.accounts.into_iter().next().expect("account"),
+            Some(&route),
+            &config
+        ));
+        let mut state = restored.inner.lock();
+        let mut p = state.partitions.values_mut().next().expect("partition");
+        assert_eq!(p.next_probe_ms, now + 140_000);
+        assert_eq!(p.next_sample_not_before_ms, now + 120_000);
+        let round = p.round.as_ref().expect("pending round");
+        assert_eq!(round.id, "round-restart");
+        assert_eq!((round.attempt, round.limit), (2, 5));
+        assert_eq!(
+            p.slots
+                .acquire(10, &config.codex_turn_state, now)
+                .expect("next")
+                .version,
+            2
+        );
     }
 
     #[tokio::test]
