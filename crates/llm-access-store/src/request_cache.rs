@@ -609,9 +609,10 @@ impl RequestCache {
     #[cfg(feature = "duckdb-runtime")]
     // v3: segment totals gained credit_total / credit_missing_events.
     const USAGE_CATALOG_CACHE_NAMESPACE: &str = "usage:catalog:v3";
-    // v10: older independently deployed services cannot serialize fallback targets.
-    // Keep their cached runtime records separate from the expanded contract.
-    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v11";
+    // v12: migration 0107 raises idle retention to the ticket lifetime.
+    // Older independently deployed services can still mirror pre-migration
+    // runtime records; never reuse those entries after the migration.
+    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v12";
     // v5: three-state Fast policy must not reuse snapshots containing only the old
     // boolean.
     const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v5";
@@ -1409,7 +1410,7 @@ mod tests {
             "llma:test:usage:catalog:v3:filter-options:start:-:end:-:key:-:provider:-:filters:-"
                 .to_string()
         );
-        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v11".to_string());
+        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v12".to_string());
         assert_eq!(cache.codex_status_key(), "llma:test:status:codex".to_string());
     }
 
